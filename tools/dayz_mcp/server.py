@@ -868,6 +868,16 @@ SERVER_PERF_WINDOW_MIN_S = 1.0
 SERVER_PERF_WINDOW_MAX_S = 60.0
 SERVER_PERF_SLACK_S = 10.0
 NAV_SNAP_RADIUS_MAX_M = 50.0
+# MCPBridge.c TELEMETRY_OBJECT_AT_MAX_RADIUS: the largest object_at radius
+# ValidateTelemetryArgs accepts (telemetry_read, vehicle_prepare_fixture). A
+# default above it answered bad_args with no hint (G1b run 1792c310, 100 m).
+OBJECT_AT_RADIUS_MAX_M = 50.0
+# Published in the tool input schema (maximum / exclusiveMinimum) without a
+# pydantic constraint, so the handler keeps answering its own named error
+# instead of a pydantic validation message.
+_OBJECT_AT_RADIUS_SCHEMA = Field(
+    json_schema_extra={"exclusiveMinimum": 0.0, "maximum": OBJECT_AT_RADIUS_MAX_M}
+)
 VISIBILITY_RADIUS_MAX_M = 100.0
 # 165a: the most entries one scene holds. Mirrors SCENE_ENTRIES_MAX in
 # addon/scripts/5_Mission/MCPBridge.c, which refuses a spawn past it with
@@ -9351,7 +9361,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         "Read server-side telemetry. Closed mode set object_at|fixture_jsonl "
         "(schema enum; other strings fail validation before the handler). "
         "object_at consumes type (exact GetType match), pos ([x,y,z] as given), "
-        "radius (0 < radius <= 50 metres); path and max_lines are ignored. "
+        "radius (0 < radius <= 50 metres; a larger one is refused with bad_radius "
+        "before the bridge, and the schema maximum names it); path and max_lines are ignored. "
         "Returns {ok,telemetry:{mode,found,type,class_name,pos,orientation,"
         "direction,velocity,health01,declared_slots,attachment_count,"
         "attachment_items,cargo_count,cargo_items,items,items_total,"
@@ -9382,7 +9393,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         mode: TelemetryReadMode,
         type: str = "",
         pos: list[StrictFloat] | None = None,
-        radius: StrictFloat = 0.0,
+        radius: Annotated[StrictFloat, Field(json_schema_extra={"maximum": OBJECT_AT_RADIUS_MAX_M})] = 0.0,
         path: str = "",
         max_lines: StrictInt = 0,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
@@ -9396,7 +9407,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             args = {"mode": mode, "type": type, "pos": _require_vec3(pos, "telemetry_pos"), "radius": float(radius)}
             if args["type"] == "":
                 raise ToolError("bad_type")
-            if args["radius"] <= 0.0 or not math.isfinite(args["radius"]):
+            # The bridge (TELEMETRY_OBJECT_AT_MAX_RADIUS) and the daemon ingress
+            # refuse an object_at radius above 50 m; refuse it here first.
+            if (
+                not math.isfinite(args["radius"])
+                or args["radius"] <= 0.0
+                or args["radius"] > OBJECT_AT_RADIUS_MAX_M
+            ):
                 raise ToolError("bad_radius")
         elif mode == "fixture_jsonl":
             args = {"mode": mode, "path": path, "max_lines": int(max_lines)}
@@ -9425,22 +9442,25 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "wheel on, fuel above 0, its spark plug when vital and its "
             "battery when it needs one; its reply carries the same vehicle "
             "fields as a car's (engine_on_server, speedo, wheel_count, "
-            "fuel_fraction, lights_on_server)."
+            "fuel_fraction, lights_on_server). radius is "
+            "the search radius around pos in metres, a finite number in "
+            "(0, 50] (default 50): the bridge refuses a larger one with "
+            "bad_args, and so does this tool before it asks the bridge."
         )
     )
     async def vehicle_prepare_fixture(
         type: str,
         pos: list[StrictFloat],
-        radius: StrictFloat = 100.0,
+        radius: Annotated[StrictFloat, _OBJECT_AT_RADIUS_SCHEMA] = OBJECT_AT_RADIUS_MAX_M,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
         if not isinstance(type, str) or type == "":
             raise ToolError(_bad_args("type", type, "be a non-empty string"))
         radius_error = _bad_args(
-            "radius", radius, "be a finite number greater than 0"
+            "radius", radius, "be a finite number in (0, 50]"
         )
         radius_value = _finite_float(radius, radius_error)
-        if radius_value <= 0.0:
+        if radius_value <= 0.0 or radius_value > OBJECT_AT_RADIUS_MAX_M:
             raise ToolError(radius_error)
         args = {
             "mode": "object_at",
