@@ -98,6 +98,47 @@ class PrepareFixtureRadiusTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("radius", text)
         self.assertIn("(0, 50]", text)
 
+    async def test_schema_publishes_the_radius_bound(self) -> None:
+        app, _runtime = self._app()
+        tools = {t.name: t for t in await app.list_tools()}
+        limit = _bridge_object_at_max_radius()
+        fixture = tools["vehicle_prepare_fixture"].inputSchema["properties"]["radius"]
+        self.assertEqual(fixture.get("maximum"), limit)
+        self.assertEqual(fixture.get("exclusiveMinimum"), 0.0)
+        self.assertEqual(fixture.get("default"), limit)
+        telemetry = tools["telemetry_read"].inputSchema["properties"]["radius"]
+        self.assertEqual(telemetry.get("maximum"), limit)
+
+    async def test_telemetry_read_object_at_radius_is_bounded_before_the_bridge(self) -> None:
+        app, runtime = self._app()
+        limit = _bridge_object_at_max_radius()
+        base = {"mode": "object_at", "type": "CarScript", "pos": [10.0, 0.0, 20.0], "timeout_s": 1.0}
+        with patch.object(runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})) as call:
+            await app.call_tool("telemetry_read", {**base, "radius": limit})
+        self.assertEqual(call.await_args.args[1]["radius"], limit)
+        state = loopback.ServerState("test-key")
+        from tests.fence_helpers import bind_both_peers
+
+        bind_both_peers(state)
+        status, _body = state.enqueue_command("telemetry_read", dict(call.await_args.args[1]))
+        self.assertEqual(status, 200)
+        for radius in (limit + 0.5, 5000.0, 0.0, -1.0):
+            with self.subTest(radius=radius):
+                with patch.object(runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})) as refused:
+                    with self.assertRaises(Exception) as caught:
+                        await app.call_tool("telemetry_read", {**base, "radius": radius})
+                refused.assert_not_awaited()
+                self.assertIn("bad_radius", str(caught.exception))
+
+    async def test_telemetry_read_fixture_jsonl_still_ignores_radius(self) -> None:
+        app, runtime = self._app()
+        with patch.object(runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})) as call:
+            await app.call_tool(
+                "telemetry_read",
+                {"mode": "fixture_jsonl", "path": "fixture.jsonl", "radius": 5000.0, "timeout_s": 1.0},
+            )
+        self.assertNotIn("radius", call.await_args.args[1])
+
     def test_ingress_refuses_a_radius_the_bridge_would_refuse(self) -> None:
         state = loopback.ServerState("test-key")
         from tests.fence_helpers import bind_both_peers
@@ -152,11 +193,18 @@ class SeatJobDiagnosticsSourceTest(unittest.TestCase):
         self.assertRegex(body, r'Log\("seat dispatch id=" \+ command\.id')
         self.assertIn("dist_m=", body)
         self.assertIn("vector.Distance(human.GetPosition(), vehicle.GetPosition())", body)
+        # read before StartCommand_Vehicle moves the player, and that value is logged
+        self.assertLess(
+            body.index("vector.Distance(human.GetPosition(), vehicle.GetPosition())"),
+            body.index("human.StartCommand_Vehicle("),
+        )
+        self.assertIn('" dist_m=" + seatDistance', body)
 
     def test_a_seat_timeout_logs_what_the_server_reads(self) -> None:
         timeout = _squashed(method_body(BRIDGE, "protected void PostJobTimeout(MCPJob job)"))
-        self.assertIn('if (job.kind == "seat")', timeout)
-        self.assertIn("LogSeatTimeout(job);", timeout)
+        # the call sits in the seat branch, and only there
+        self.assertIn('if (job.kind == "seat") { LogSeatTimeout(job); }', timeout)
+        self.assertEqual(timeout.count("LogSeatTimeout("), 1)
         body = _squashed(method_body(BRIDGE, "protected void LogSeatTimeout(MCPJob job)"))
         for token in (
             '"seat timeout id="',
@@ -199,6 +247,20 @@ class ClientShutdownHolderLogTest(unittest.TestCase):
         self.assertIn("static int Count()", holder)
         self.assertNotIn("Clear()", method_body(holder, "static void Drop(RestCallback cb)"))
 
+    def test_the_holder_count_follows_hold_and_drop(self) -> None:
+        from tests.rest_holder_harness import TranslatedRestHolder
+
+        holder = TranslatedRestHolder()
+        self.assertEqual(holder.Count(), 0)
+        first, second = object(), object()
+        holder.Hold(first)
+        holder.Hold(second)
+        self.assertEqual(holder.Count(), 2)
+        holder.Drop(first)
+        self.assertEqual(holder.Count(), 1)
+        holder.Drop(second)
+        self.assertEqual(holder.Count(), 0)
+
 
 class DocsTest(unittest.TestCase):
     def test_vehicle_doc_corrects_the_467_claim_and_names_the_vanilla_cause(self) -> None:
@@ -217,7 +279,11 @@ class DocsTest(unittest.TestCase):
     def test_changelog_documents_the_exit_leak_as_native_retention(self) -> None:
         text = _squashed(CHANGELOG)
         self.assertIn("Leaked 'MCPClientPollCallback' script instance (1x)", text)
-        self.assertIn("natively retained", text)
+        # native retention is stated as an inference, and Count() as the holder's count
+        self.assertIn("retained natively by RestApi", text)
+        self.assertIn("an inference, not a measurement", text)
+        self.assertIn("`Count()` measures what the script holder still holds", text)
+        self.assertNotIn("is native retention.", text)
         self.assertIn("1792c310", text)
 
 

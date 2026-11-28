@@ -872,6 +872,12 @@ NAV_SNAP_RADIUS_MAX_M = 50.0
 # ValidateTelemetryArgs accepts (telemetry_read, vehicle_prepare_fixture). A
 # default above it answered bad_args with no hint (G1b run 1792c310, 100 m).
 OBJECT_AT_RADIUS_MAX_M = 50.0
+# Published in the tool input schema (maximum / exclusiveMinimum) without a
+# pydantic constraint, so the handler keeps answering its own named error
+# instead of a pydantic validation message.
+_OBJECT_AT_RADIUS_SCHEMA = Field(
+    json_schema_extra={"exclusiveMinimum": 0.0, "maximum": OBJECT_AT_RADIUS_MAX_M}
+)
 VISIBILITY_RADIUS_MAX_M = 100.0
 # 165a: the most entries one scene holds. Mirrors SCENE_ENTRIES_MAX in
 # addon/scripts/5_Mission/MCPBridge.c, which refuses a spawn past it with
@@ -9355,7 +9361,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         "Read server-side telemetry. Closed mode set object_at|fixture_jsonl "
         "(schema enum; other strings fail validation before the handler). "
         "object_at consumes type (exact GetType match), pos ([x,y,z] as given), "
-        "radius (0 < radius <= 50 metres); path and max_lines are ignored. "
+        "radius (0 < radius <= 50 metres; a larger one is refused with bad_radius "
+        "before the bridge, and the schema maximum names it); path and max_lines are ignored. "
         "Returns {ok,telemetry:{mode,found,type,class_name,pos,orientation,"
         "direction,velocity,health01,declared_slots,attachment_count,"
         "attachment_items,cargo_count,cargo_items,items,items_total,"
@@ -9386,7 +9393,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         mode: TelemetryReadMode,
         type: str = "",
         pos: list[StrictFloat] | None = None,
-        radius: StrictFloat = 0.0,
+        radius: Annotated[StrictFloat, Field(json_schema_extra={"maximum": OBJECT_AT_RADIUS_MAX_M})] = 0.0,
         path: str = "",
         max_lines: StrictInt = 0,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
@@ -9400,7 +9407,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             args = {"mode": mode, "type": type, "pos": _require_vec3(pos, "telemetry_pos"), "radius": float(radius)}
             if args["type"] == "":
                 raise ToolError("bad_type")
-            if args["radius"] <= 0.0 or not math.isfinite(args["radius"]):
+            # The bridge (TELEMETRY_OBJECT_AT_MAX_RADIUS) and the daemon ingress
+            # refuse an object_at radius above 50 m; refuse it here first.
+            if (
+                not math.isfinite(args["radius"])
+                or args["radius"] <= 0.0
+                or args["radius"] > OBJECT_AT_RADIUS_MAX_M
+            ):
                 raise ToolError("bad_radius")
         elif mode == "fixture_jsonl":
             args = {"mode": mode, "path": path, "max_lines": int(max_lines)}
@@ -9438,7 +9451,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     async def vehicle_prepare_fixture(
         type: str,
         pos: list[StrictFloat],
-        radius: StrictFloat = OBJECT_AT_RADIUS_MAX_M,
+        radius: Annotated[StrictFloat, _OBJECT_AT_RADIUS_SCHEMA] = OBJECT_AT_RADIUS_MAX_M,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
         if not isinstance(type, str) or type == "":
