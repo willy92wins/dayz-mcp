@@ -16,8 +16,14 @@ zero-argument call with parm 0 as in 3_game/entities/dayzanimal.c:443);
 dBodyGetAngularVelocity 1_core/proto/enphysics.c:158; CGame.SurfaceY
 3_game/global/game.c:1176; EntityAI.GetPersistentID 3_game/entities/entityai.c:3374;
 Object.GetDamageZones 3_game/entities/object.c:1153 and GetHealth01(zone, type)
-object.c:1001; Object.IsKindOf object.c:511; Transport.CrewSize
-3_game/vehicles/transport.c:178 and CrewMember :190.
+object.c:1001; Transport.CrewSize 3_game/vehicles/transport.c:178 and CrewMember :190.
+
+The class check: Object.IsKindOf (object.c:510-514) compares CONFIG class names
+(CGame.ObjectIsKindOf walks ConfigGetObjectFullPath, game.c:1490-1509), and an
+adapter class can be a script class with no config entry (LFHeli_Base is the
+script base of the LFHeli config classes). ModClassMatches therefore also checks
+script inheritance: string.ToType (1_core/proto/enstring.c:95) and
+Class.IsInherited (1_core/proto/enscript.c:23), as entityai.c:2093 does.
 """
 
 from __future__ import annotations
@@ -44,6 +50,7 @@ POPULATE = "protected void PopulateTelemetryObject(Object found, MCPTelemetry te
 TRANSPORT = "protected void PopulateTelemetryTransport(Object found, MCPTelemetry telemetry)"
 MOD = "protected void PopulateTelemetryMod(Object found, MCPTelemetryValidation validation, MCPTelemetry telemetry)"
 READ = "protected MCPModValue ReadModField(Object found, MCPModFieldSpec spec)"
+MATCHES = "protected bool ModClassMatches(Object found, string className)"
 OBJECT_AT = "protected bool DispatchTelemetryObjectAt(MCPTelemetryValidation validation, MCPTelemetry telemetry, MCPResult result)"
 VALIDATE = "protected MCPTelemetryValidation ValidateTelemetryArgs(MCPArgs args)"
 
@@ -173,6 +180,16 @@ class BridgeTextTest(unittest.TestCase):
         self.assertRegex(body, r"\.field = spec\.name;")
         self.assertRegex(body, r"\.type = spec\.type;")
 
+    def test_the_class_check_covers_config_and_script_classes(self) -> None:
+        body = self.body(MATCHES)
+        self.assertIn("found.IsKindOf(className)", body)
+        self.assertIn("className.ToType()", body)
+        self.assertIn("found.IsInherited(", body)
+        self.assertIn("return true;", body)
+        self.assertIn("return false;", body)
+        self.assertIn("ModClassMatches(found, ", self.body(MOD))
+        self.assertNotIn("IsKindOf(", self.body(MOD))
+
     def test_the_mod_block_is_read_after_the_object(self) -> None:
         body = self.body(OBJECT_AT)
         populate = body.find("PopulateTelemetryObject(match, telemetry);")
@@ -197,14 +214,17 @@ class BridgeTextTest(unittest.TestCase):
 
 
 class _Found:
+    """An object whose config or script ancestry holds `kinds`."""
+
     def __init__(self, kinds: set[str]) -> None:
         self.kinds = kinds
         self.asked: list[str] = []
 
-    def IsKindOf(self, name) -> bool:
-        text = name.data.decode("utf-8") if isinstance(name, EnforceString) else str(name)
-        self.asked.append(text)
-        return text in self.kinds
+
+def _matches(found: _Found, name) -> bool:
+    text = name.data.decode("utf-8") if isinstance(name, EnforceString) else str(name)
+    found.asked.append(text)
+    return text in found.kinds
 
 
 class PopulateTelemetryModTest(unittest.TestCase):
@@ -219,6 +239,7 @@ class PopulateTelemetryModTest(unittest.TestCase):
             "TELEMETRY_MOD_MAX_CLASSES": 8,
             "TELEMETRY_MOD_MAX_FIELDS": 32,
             "ReadModField": self.fake_read,
+            "ModClassMatches": _matches,
         }
         for class_name in ("MCPModError", "MCPModValue", "MCPModFieldSpec", "MCPTelemetryValidation"):
             fake_class(messages, class_name, self.namespace)
