@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlparse
 
 from dayz_mcp import (
     anim_timeline,
+    box_reserve,
     box_reservation,
     camera_path,
     daemon_credential,
@@ -3648,6 +3649,7 @@ class ServerState:
             raise ValueError("invalid_live_profile")
         self.live_profile = live_profile
         self.live_admin_enabled = live_admin_enabled
+        self.peer_accreditor = box_reserve.production_peer_accreditor
         self.key = key
         # Loopback port this daemon owns. Only read to seed a bridge config
         # the deploy never wrote; None keeps prepare() failing closed.
@@ -10781,17 +10783,52 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {"error": "lease_invalid"})
             return
         if action == "start":
+            request = body.get("request")
+            phase = None
+            sealed = None
+            if isinstance(request, dict) and (
+                "start_envelope_version" in request or "start_phase" in request
+            ):
+                phase, _spawn, _error = box_reserve.split_envelope(request)
+                accreditor = getattr(self.state, "peer_accreditor", None)
+                sealed = box_reserve.require_sealed_peer(
+                    accreditor, getattr(self, "connection", None)
+                )
+                if sealed is False:
+                    self._json(403, {"error": "sealed_launcher_required"})
+                    return
             # 296b r3: from here on this launch can write client dumps; a run
             # no pre-launch snapshot capped can no longer claim them.
             # 296b r4: the launch is recorded with the run it is for, so a
             # pending bind can tell its own starts from anyone else's.
-            request = body.get("request")
+            # A reserve and an observational retry do not record a launch.
             claimed = None
+            spawn_body = None
             if isinstance(request, dict):
-                claimed = request.get("run_id") or request.get("new_run_id")
-            launch_ticket = self.state.client_dumps.note_launch(claimed)
-            result = lifecycle.start_run(client, token, request)
-            if isinstance(result, dict):
+                nested = request.get("spawn_request")
+                spawn_body = nested if isinstance(nested, dict) else request
+                claimed = spawn_body.get("run_id") or spawn_body.get("new_run_id")
+            observational = False
+            if (
+                phase == "commit"
+                and isinstance(spawn_body, dict)
+                and isinstance(claimed, str)
+            ):
+                existing = lifecycle.manifest.get(claimed)
+                observational = (
+                    existing is not None and existing.state == "RUNNING"
+                )
+            launch_ticket = None
+            if phase != "reserve" and not observational:
+                launch_ticket = self.state.client_dumps.note_launch(claimed)
+            caller_token = box_reserve.publish_sealed_caller(
+                sealed if isinstance(sealed, box_reserve.SealedCaller) else None
+            )
+            try:
+                result = lifecycle.start_run(client, token, request)
+            finally:
+                box_reserve.reset_sealed_caller(caller_token)
+            if isinstance(result, dict) and launch_ticket is not None:
                 self.state.client_dumps.launch_started(
                     launch_ticket, result.get("run_id")
                 )

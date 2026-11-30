@@ -717,7 +717,8 @@ class DaemonIdleHoldProbeTest(unittest.TestCase):
 
     def test_false_without_owned_running_run_or_with_other_lease(self) -> None:
         self._hold_signal_good()
-        self.assertFalse(
+        # v4: sin fila propia protectora el probe habilita work_idle.
+        self.assertTrue(
             daemon.idle_hold_probe(
                 self.state,
                 self.lifecycle,

@@ -1597,6 +1597,15 @@ class SessionCoordinator:
     def _note_renewed_lease(self, lease_id: str) -> None:
         self._renewed_lease.lease_id = lease_id
 
+    def validate_active_lease_readonly(
+        self, client: ClientIdentity, lease_token: str | None
+    ) -> bool:
+        """True when the token is the active lease. Does not move its clocks."""
+
+        with self._condition:
+            lease, _error = self._validate_token_locked(client, lease_token)
+            return lease is not None and lease is self._active
+
     def authorize(
         self,
         client: ClientIdentity,
@@ -2700,14 +2709,19 @@ class SessionCoordinator:
         *,
         operation_id: object = None,
     ) -> str | None:
-        """Audit reason that refuses a new start, or None when it may proceed."""
+        """Audit reason that refuses a new start, or None when it may proceed.
+
+        The ticket is the one on this call or pinned to ``operation_id``.
+        A session-level fallback would let a sibling skip the FIFO.
+        """
 
         from dayz_mcp import shared_box_queue
 
+        supplied = ticket if isinstance(ticket, str) and ticket else None
         with self._condition:
             reason = shared_box_queue.admit(
                 client.session_id,
-                self._bound_ticket(client, ticket, operation_id=operation_id),
+                self._bound_ticket(client, supplied, operation_id=operation_id),
                 now=self._wall_time_fn,
                 root=self._box_io_root(),
             )
@@ -2720,6 +2734,7 @@ class SessionCoordinator:
         run_id: str,
         *,
         operation_id: object = None,
+        mint_if_empty: bool = False,
     ) -> str | None:
         from dayz_mcp import shared_box_queue
 
@@ -2735,6 +2750,7 @@ class SessionCoordinator:
                 run_id,
                 now=self._wall_time_fn,
                 root=self._box_io_root(),
+                mint_if_empty=mint_if_empty,
             )
 
     def box_release_run(self, session_id: str | None, run_id: str) -> None:
@@ -2809,6 +2825,7 @@ class SessionCoordinator:
                 kind=kind,
                 capacity=MAX_SESSION_QUEUE,
                 root=self._box_io_root(),
+                run_active=getattr(self, "_box_run_active", None),
             )
             self._box_apply_removed_locked(outcome.get("removed"))
             response = outcome.get("response")

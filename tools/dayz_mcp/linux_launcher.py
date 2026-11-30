@@ -645,6 +645,37 @@ def _run_lifecycle_child(
     return raw
 
 
+def run_addon_builder_holding_byte1(
+    payload: dict[str, object],
+    *,
+    cancelled: Callable[[], bool],
+    output_sink: Callable[[str, bytes], None] | None,
+    runner: Callable[..., bytes] | None = None,
+) -> bytes:
+    """Hold build-lock byte 1 while AddonBuilder runs. Busy means no builder."""
+
+    from pathlib import Path
+
+    from dayz_mcp import linux_build
+    from dayz_mcp.server_cli import release_supervisor_byte, try_hold_supervisor_byte
+
+    target = payload.get("target")
+    temp = payload.get("temp")
+    root = payload.get("shared_lock_root")
+    held: list[int] | None = None
+    if isinstance(target, str) and target and isinstance(temp, str) and temp:
+        root_path = Path(root) if isinstance(root, str) and root else None
+        held = try_hold_supervisor_byte(target, temp, root=root_path)
+        if held is None:
+            return b'{"ok":false,"error":"build_lock_byte1_busy"}'
+    try:
+        build = runner or linux_build.run_addon_builder
+        return build(payload, cancelled=cancelled, output_sink=output_sink)
+    finally:
+        if held:
+            release_supervisor_byte(held)
+
+
 def _supervise_worker(
     bundle: VerifiedLinuxBundle,
     *,
@@ -724,10 +755,16 @@ def _supervise_worker(
                 elif command is None and cancel_deadline is None:
                     addon_payload = _addon_builder_payload(message)
                     if addon_payload is not None:
-                        from dayz_mcp import linux_build
-
-                        response = linux_build.run_addon_builder(
-                            addon_payload, cancelled=cancel_signal.is_set, output_sink=output_sink
+                        try:
+                            outer = json.loads(canonical_request.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            outer = None
+                        if isinstance(outer, dict) and isinstance(outer.get("shared_lock_root"), str):
+                            addon_payload["shared_lock_root"] = outer["shared_lock_root"]
+                        response = run_addon_builder_holding_byte1(
+                            addon_payload,
+                            cancelled=cancel_signal.is_set,
+                            output_sink=output_sink,
                         )
             except Exception:
                 response = _BROKER_FAILURE

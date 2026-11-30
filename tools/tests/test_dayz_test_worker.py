@@ -56,6 +56,21 @@ class _LostExistingStartBroker(_Broker):
         return await super().invoke(frame)
 
 
+class _RunningReserveBroker(_Broker):
+    async def invoke(self, frame: bytes) -> dict[str, object]:
+        request = native_broker_protocol.decode_request(frame)
+        if request.payload.get("command") == "start":
+            payload = json.loads(request.stdin or b"{}")
+            if payload.get("start_phase") == "reserve":
+                self.requests.append(request)
+                return {
+                    "ok": True,
+                    "state": "RUNNING",
+                    "run_id": request.payload.get("run_id"),
+                }
+        return await super().invoke(frame)
+
+
 class _RejectingStartBroker(_Broker):
     def __init__(self, error: str, *, role: str | None = None) -> None:
         super().__init__()
@@ -89,6 +104,30 @@ class DayzTestWorkerTests(unittest.TestCase):
             provide_readiness=provide_readiness,
             has_assets=has_assets,
         )
+
+    def test_sp1_running_reserve_answer_does_not_build(self) -> None:
+        broker = _RunningReserveBroker()
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "ExampleMod"
+            source.mkdir()
+            policy = dataclasses.replace(POLICY, default_source=str(source))
+            parsed = dayz_test_request.parse_dayz_test_request(
+                _raw(build=True, clean=True, source=str(source)), policies=(policy,)
+            )
+            with self.assertRaises(dayz_test_worker.DayzTestWorkerError):
+                asyncio.run(
+                    dayz_test_worker.execute_dayz_test_worker(
+                        parsed.canonical_bytes,
+                        request_sha256=parsed.sha256,
+                        request_policies=(policy,),
+                        runtime_policy=RUNTIME,
+                        broker=broker,
+                        has_binarizable_assets=lambda _source: False,
+                    )
+                )
+        kinds = [item.kind for item in broker.requests]
+        self.assertNotIn(native_broker_protocol.BrokerKind.ADDON_BUILDER, kinds)
+        self.assertIn("stop", [item.payload.get("command") for item in broker.requests])
 
     def test_server_start_uses_recoverable_ids_then_ack_without_secret_fields(self) -> None:
         broker = _Broker()
@@ -430,13 +469,19 @@ class DayzTestWorkerTests(unittest.TestCase):
         self.assertEqual(
             [(item.kind, item.payload.get("command")) for item in broker.requests],
             [
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start"),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "status"),
                 (native_broker_protocol.BrokerKind.ADDON_BUILDER, None),
                 (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start"),
                 (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "ack"),
                 (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start"),
             ],
         )
-        addon = broker.requests[0].payload
+        addon = next(
+            item.payload
+            for item in broker.requests
+            if item.kind is native_broker_protocol.BrokerKind.ADDON_BUILDER
+        )
         self.assertIs(addon["clear"], True)
         self.assertIs(addon["pack_only"], True)
         client = json.loads(broker.requests[-1].stdin)
@@ -500,9 +545,9 @@ class DayzTestWorkerTests(unittest.TestCase):
             )
 
         self.assertEqual(result.exit_code, 0)
-        self.assertEqual(
-            broker.requests[0].kind,
+        self.assertIn(
             native_broker_protocol.BrokerKind.ADDON_BUILDER,
+            [item.kind for item in broker.requests],
         )
 
     def test_required_basename_rejects_other_sources_before_asset_scan_or_broker(self) -> None:
@@ -574,9 +619,9 @@ class DayzTestWorkerTests(unittest.TestCase):
                         )
                     )
                 self.assertEqual(result.exit_code, 0)
-                self.assertEqual(
-                    broker.requests[0].kind,
+                self.assertIn(
                     native_broker_protocol.BrokerKind.ADDON_BUILDER,
+                    [item.kind for item in broker.requests],
                 )
 
     def test_runtime_with_invalid_build_source_basename_is_rejected(self) -> None:

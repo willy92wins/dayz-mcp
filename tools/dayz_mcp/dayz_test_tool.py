@@ -166,6 +166,7 @@ _TERMINAL_KEYS = frozenset(
 _OPTIONAL_TERMINAL_KEYS = frozenset(
     {
         "attempt_run_id",
+        "build_completed",
         "launch_operation_id",
         "storage_recovery_reason",
         "storage_recovery_hint",
@@ -192,6 +193,7 @@ class WorkerTerminal:
     attestation: dict[str, object] | None = None
     storage_recovery_reason: str | None = None
     storage_recovery_hint: str | None = None
+    build_completed: bool = False
 
 
 class _Runtime(Protocol):
@@ -849,7 +851,7 @@ def parse_worker_terminal(
             exit_code != 0
             or error_code is not None
             or cleanup_degraded
-            or optional - {"attestation"}
+            or optional - {"attestation", "build_completed"}
         ):
             _fail("terminal_invalid")
         attempt_run_id = None
@@ -897,6 +899,7 @@ def parse_worker_terminal(
         storage_recovery_hint=(
             None if storage_recovery is None else storage_recovery[1]
         ),
+        build_completed=value.get("build_completed") is True,
     )
 
 
@@ -2194,6 +2197,8 @@ def _compact_result(
         "server_boot": server_boot,
         "client_exit": client_exit,
     }
+    if terminal.build_completed is True:
+        result["build_completed"] = True
     if terminal.attestation is not None:
         result["attestation"] = terminal.attestation
     if project_mod_replaced:

@@ -28,6 +28,7 @@ from typing import Callable, Mapping, TypeVar
 
 from dayz_mcp import (
     box_holder,
+    box_reserve,
     box_reservation,
     dayz_test_storage,
     launch_focus,
@@ -1859,6 +1860,9 @@ class RunRecord:
     storage_rotated: bool | None = None
     storage_backup: str | None = None
     storage_reset_notice: str | None = None
+    # None on every state except STARTING. "reserved" is the only row that
+    # proves no process was spawned. "spawning" may already have reached Popen.
+    starting_phase: str | None = None
 
     @classmethod
     def from_payload(cls, value: object) -> "RunRecord":
@@ -1885,6 +1889,7 @@ class RunRecord:
             rotated,
             backup,
             notice,
+            value.get("starting_phase"),
         )
         run.validate()
         return run
@@ -1940,6 +1945,24 @@ class RunRecord:
         _validate_storage_rotation(
             self.storage_rotated, self.storage_backup, self.storage_reset_notice
         )
+        if self.starting_phase is not None and self.starting_phase not in {
+            "reserved",
+            "spawning",
+        }:
+            raise ValueError("invalid_run_record")
+        if self.starting_phase is not None and self.state != "STARTING":
+            raise ValueError("invalid_run_record")
+        if self.starting_phase == "reserved" and (
+            self.processes
+            or not self.owner_session_id
+            or not self.owner_lease_id
+            or not _valid_uuid4(self.launch_operation_id)
+            or not _valid_sha256(self.launch_request_sha256)
+            or self.launch_acknowledged is not False
+            or not isinstance(self.daemon_generation_at_launch, str)
+            or not self.daemon_generation_at_launch
+        ):
+            raise ValueError("invalid_run_record")
 
 
 @dataclass(frozen=True)
@@ -2453,6 +2476,7 @@ class RunManifestStore:
         with self._lock:
             released: list[str] = []
             unreconciled: list[str] = []
+            retired: list[str] = []
             previous = dict(self._runs)
             for run_id, current in list(self._runs.items()):
                 run = self._clone(current)
@@ -2460,25 +2484,51 @@ class RunManifestStore:
                     run.owner_session_id = None
                     run.owner_lease_id = None
                     run.state = "RUNNING_IDLE"
+                    run.starting_phase = None
                     released.append(run_id)
+                elif run.state == "STARTING" and run.starting_phase == "reserved":
+                    run.state = "EXITED"
+                    run.starting_phase = None
+                    run.owner_session_id = None
+                    run.owner_lease_id = None
+                    run.processes = []
+                    retired.append(run_id)
                 elif run.state in {"STARTING", "STOPPING"}:
                     run.state = "UNRECONCILED"
+                    run.starting_phase = None
                     run.owner_session_id = None
                     run.owner_lease_id = None
                     unreconciled.append(run_id)
                 else:
                     continue
                 self._runs[run_id] = run
-            if released or unreconciled:
+            if released or unreconciled or retired:
                 try:
                     self._persist_locked()
                 except Exception:
                     self._runs = previous
                     raise
-            return {
+            outcome = {
                 "released": sorted(released),
                 "unreconciled": sorted(unreconciled),
             }
+            # Empty retired stays off the dict: pre-reserve callers compare
+            # the two original keys exactly. A liquidated reservation still
+            # reports the id.
+            if retired:
+                outcome["retired"] = sorted(retired)
+            return outcome
+
+
+_START_PHASE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "dayz_mcp_start_phase", default=None
+)
+_START_ENV: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "dayz_mcp_start_env", default=None
+)
+_START_CALLER: contextvars.ContextVar[object] = contextvars.ContextVar(
+    "dayz_mcp_start_caller", default=None
+)
 
 
 AuditCallback = Callable[[dict[str, object]], object]
@@ -2565,6 +2615,12 @@ class ProcessLifecycle:
         # operation lock cannot keep the stop from reaching this table.
         self._launch_cancel_lock = threading.Lock()
         self._launch_cancels: dict[str, _LaunchCancel] = {}
+        self._starting_deadlines: dict[str, float] = {}
+        self._reserved_callers: dict[str, tuple[int, float]] = {}
+        self._reserved_liquidated: set[str] = set()
+        self._run_box_tickets: dict[str, tuple[str, str]] = {}
+        self.build_budget_s = 7200.0
+        self.spawn_budget_s = 240.0
         # ah-starting-spawn-20261110: launches stopped in their spawn window
         # (RUNNING, launch not yet acknowledged), run_id -> (launch_operation_id,
         # session_id, lease_id) of the stopping owner. ack_run answers
@@ -2953,6 +3009,10 @@ class ProcessLifecycle:
     def _current_generation(self) -> str:
         return self.daemon_generation if isinstance(self.daemon_generation, str) else ""
 
+    def _reserve_generation(self) -> str:
+        current = self._current_generation()
+        return current if current else "generation-unset"
+
     def _retire_run_diagnostic(
         self,
         run: RunRecord,
@@ -2987,6 +3047,8 @@ class ProcessLifecycle:
         # follows a successful persist. stop_run may already have retired.
         binding_reason = _BINDING_REASON_BY_EVENT.get(event, reason)
         self._retire_run_bindings(run.run_id, binding_reason)
+        if getattr(run, "state", "STARTING") != "STARTING" and hasattr(run, "starting_phase"):
+            run.starting_phase = None
         try:
             self.manifest.replace(run)
         except Exception:
@@ -3001,6 +3063,7 @@ class ProcessLifecycle:
             self.coordinator.note_processes_gone(run.run_id, None)
         self._release_parent_anchors_locked()
         self._best_effort_post_persist_retirement(run, event, reason, decision)
+        self._release_run_claim(run.run_id)
         return True
 
     def _best_effort_post_persist_retirement(
@@ -4745,6 +4808,7 @@ class ProcessLifecycle:
             self._invalidate_box_cache()
             if target.state == "EXITED":
                 self._seal_terminal(provisional.run_id, time.time())
+                self._release_run_claim(provisional.run_id)
                 # §2.12 (H6): a launch confirmed then failed leaves no live
                 # process; clear its registry/debt once EXITED is durable.
                 if self.coordinator is not None and hasattr(
@@ -4877,6 +4941,7 @@ class ProcessLifecycle:
                 else:
                     target = RunRecord.from_payload(dataclasses.asdict(provisional))
                     target.state = "EXITED"
+                    target.starting_phase = None
                     target.owner_session_id = None
                     target.owner_lease_id = None
                     target.processes = []
@@ -4895,6 +4960,7 @@ class ProcessLifecycle:
             else:
                 target = RunRecord.from_payload(dataclasses.asdict(provisional))
                 target.state = "UNRECONCILED"
+                target.starting_phase = None
                 if release_owner_on_unreconciled:
                     # S5: the row the audit outcome will describe is already
                     # ownerless. The ordinary stop releases the owner of an
@@ -4926,19 +4992,355 @@ class ProcessLifecycle:
             state=state,
         )
 
-    def start_run(self, client: ClientIdentity, token: str | None, request: object) -> dict[str, object]:
+    def _mono(self) -> float:
+        clock = getattr(self, "monotonic_fn", None)
+        if callable(clock):
+            return float(clock())
+        return time.monotonic()
+
+    def _starting_expired(self, run_id: str) -> bool:
+        deadline = self._starting_deadlines.get(run_id)
+        if deadline is None:
+            return False
+        return self._mono() >= deadline
+
+    def expire_due_starting(self) -> None:
+        now = self._mono()
+        due = [
+            run_id
+            for run_id, deadline in list(self._starting_deadlines.items())
+            if now >= deadline
+        ]
+        for run_id in due:
+            run = self.manifest.get(run_id)
+            if (
+                run is not None
+                and run.state == "STARTING"
+                and run.starting_phase == "reserved"
+            ):
+                self._liquidate_reserved_locked(run_id, "starting_timeout")
+            else:
+                self._starting_deadlines.pop(run_id, None)
+
+    def refresh_starting_claims(self) -> None:
+        """Refresh 3A claims bound to a live STARTING row. The reaper calls this."""
+
+        from dayz_mcp import shared_box_queue
+
+        for run_id, bound in list(self._run_box_tickets.items()):
+            run = self.manifest.get(run_id)
+            if (
+                run is None
+                or run.state != "STARTING"
+                or not isinstance(bound, tuple)
+                or len(bound) != 2
+            ):
+                continue
+            session_id, ticket = bound
+            try:
+                shared_box_queue.touch(
+                    now=time.time(),
+                    session_id=session_id,
+                    holder=session_id[:12],
+                    purpose="dayz-test",
+                    instance="daemon",
+                    ticket=ticket,
+                    new_ticket=None,
+                    done=False,
+                    claim=True,
+                    root=None,
+                )
+            except Exception:
+                continue
+
+    def _release_run_claim(self, run_id: str) -> None:
+        # object.__new__ fixtures never run __init__. No table means no claim.
+        tickets = getattr(self, "_run_box_tickets", None)
+        if not isinstance(tickets, dict):
+            return
+        bound = tickets.pop(run_id, None)
+        if not isinstance(bound, tuple) or len(bound) != 2:
+            return
+        session_id, ticket = bound
+        from dayz_mcp import shared_box_queue
+
+        for _attempt in range(3):
+            try:
+                shared_box_queue.touch(
+                    now=time.time(),
+                    session_id=session_id,
+                    holder=session_id[:12],
+                    purpose="dayz-test",
+                    instance="daemon",
+                    ticket=ticket,
+                    new_ticket=None,
+                    done=True,
+                    claim=False,
+                    root=None,
+                    run_active=lambda _run_id: False,
+                )
+                return
+            except Exception:
+                continue
+
+    def _remember_run_claim(self, run_id: str, session_id: str) -> None:
+        from dayz_mcp.shared_box_queue import document_path
+
+        path = document_path(None)
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        entries = document.get("entries") if isinstance(document, dict) else None
+        if not isinstance(entries, list):
+            return
+        for item in entries:
+            if isinstance(item, dict) and item.get("run_id") == run_id:
+                ticket = item.get("ticket")
+                if isinstance(ticket, str) and ticket:
+                    self._run_box_tickets[run_id] = (session_id, ticket)
+                return
+
+    def _start_box_ticket(self, client: ClientIdentity, parsed: dict[str, object]) -> object:
+        """Ticket on this start. An omitted ticket is the one this session claimed.
+
+        ``box_admit_start(None)`` stays a refusal while the queue is occupied.
+        The lifecycle supplies the claim it already holds so the same session
+        can launch. A sibling that names another ticket is not rewritten.
+        """
+
+        ticket = parsed.get("box_ticket")
+        if isinstance(ticket, str) and ticket:
+            return ticket
+        return self.coordinator._bound_ticket(client, None)
+
+    def _shared_lock_matches(self, envelope: dict) -> bool:
+        from dayz_mcp.server_cli import build_lock_wait_s, shared_root
+
+        root = envelope.get("shared_lock_root")
+        if not isinstance(root, str) or not root:
+            return False
+        try:
+            expected = shared_root()
+        except Exception:
+            return False
+        if not box_reserve.same_directory(root, str(expected)):
+            return False
+        wait = envelope.get("build_lock_wait_s", build_lock_wait_s())
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)):
+            return False
+        if float(wait) > float(build_lock_wait_s()):
+            return False
+        return True
+
+    def _claim_blocks_commit(self, run_id: str, session_id: str) -> bool:
+        from dayz_mcp.shared_box_queue import document_path
+
+        path = document_path(None)
+        if not path.is_file():
+            return False
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return True
+        entries = document.get("entries") if isinstance(document, dict) else None
+        if not isinstance(entries, list) or not entries:
+            return True
+        head = entries[0]
+        if not isinstance(head, dict):
+            return True
+        if head.get("run_id") == run_id and head.get("session_id") == session_id and head.get("state") == "claimed":
+            head["touched_at"] = time.time()
+            try:
+                path.write_text(json.dumps(document), encoding="utf-8")
+            except OSError:
+                return True
+            return False
+        return True
+
+    def _liquidate_reserved_locked(
+        self, run_id: str, reason: str, *, holding: bool = False
+    ) -> dict[str, object]:
+        def body() -> dict[str, object]:
+            run = self.manifest.get(run_id)
+            if run is None:
+                return self._error("run_not_found", 404)
+            if run.state == "EXITED" and not run.processes:
+                self._reserved_liquidated.add(run_id)
+                return {"ok": True, "run_id": run_id, "state": "EXITED"}
+            if not (run.state == "STARTING" and run.starting_phase == "reserved"):
+                return self._error("run_not_reconcilable", 409)
+            cancel = self._launch_cancel_for(run_id)
+            if cancel is not None:
+                cancel.requested.set()
+            target = self.manifest._clone(run)
+            target.state = "EXITED"
+            target.starting_phase = None
+            target.owner_session_id = None
+            target.owner_lease_id = None
+            target.processes = []
+            if not self._commit_retirement(
+                target, "lifecycle_owner_released", reason, "exited"
+            ):
+                return self._error("manifest_failed", 503)
+            self._reserved_liquidated.add(run_id)
+            self._starting_deadlines.pop(run_id, None)
+            self._invalidate_box_cache()
+            self._release_run_claim(run_id)
+            if cancel is not None and not cancel.settled.is_set():
+                self._settle_launch_cancel(run_id, cancel, None, 0)
+            return {"ok": True, "run_id": run_id, "state": "EXITED", "error": reason}
+
+        if holding:
+            return body()
+        with self._operation_lock:
+            return body()
+
+    def _reserve_deadline(self, envelope: dict) -> float:
+        from dayz_mcp.server_cli import build_lock_wait_s
+
+        wait = envelope.get("build_lock_wait_s", build_lock_wait_s())
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)):
+            wait = build_lock_wait_s()
+        wait = min(float(wait), float(build_lock_wait_s()), 3600.0)
+        server_wait = envelope.get("server_wait_s", 0.0)
+        if isinstance(server_wait, bool) or not isinstance(server_wait, (int, float)):
+            server_wait = 0.0
+        budget = (
+            max(0.0, wait)
+            + float(getattr(self, "build_budget_s", box_reserve.DEFAULT_BUILD_BUDGET_S) or box_reserve.DEFAULT_BUILD_BUDGET_S)
+            + float(getattr(self, "spawn_budget_s", box_reserve.DEFAULT_SPAWN_BUDGET_S) or box_reserve.DEFAULT_SPAWN_BUDGET_S)
+            + box_reserve.udp_budget_s(envelope, float(server_wait))
+        )
+        return self._mono() + min(box_reserve.STARTING_DEADLINE_CAP_S, budget)
+
+    def _observe_start_phase(
+        self,
+        client: ClientIdentity,
+        token: str | None,
+        phase: str | None,
+        spawn: object,
+    ) -> dict[str, object] | None:
+        if phase not in {"reserve", "commit"} or not isinstance(spawn, dict):
+            return None
+        new_run_id = spawn.get("new_run_id")
+        if not isinstance(new_run_id, str):
+            return None
+        existing = self.manifest.get(new_run_id)
+        if existing is None:
+            return None
+        if self.coordinator.validate_active_lease_readonly(client, token) is not True:
+            return self._error("lease_invalid", 403)
+        lease_id = getattr(getattr(self.coordinator, "_active", None), "lease_id", None)
+        same = (
+            existing.owner_session_id == client.session_id
+            and existing.owner_lease_id == lease_id
+            and existing.launch_operation_id == spawn.get("launch_operation_id")
+            and existing.launch_request_sha256 == spawn.get("launch_request_sha256")
+            and existing.daemon_generation_at_launch == self._reserve_generation()
+        )
+        if phase == "reserve":
+            if (
+                same
+                and existing.state == "STARTING"
+                and existing.starting_phase == "reserved"
+                and not self._starting_expired(new_run_id)
+            ):
+                return {
+                    "ok": True,
+                    "run_id": new_run_id,
+                    "state": "STARTING",
+                    "starting_phase": "reserved",
+                    "starting_remaining_s": max(
+                        0.0, self._starting_deadlines.get(new_run_id, self._mono()) - self._mono()
+                    ),
+                }
+            if existing.state in {"EXITED", "UNRECONCILED"}:
+                return self._error("starting_timeout", 409)
+            return self._error("launch_identity_conflict", 409)
+        if (
+            phase == "commit"
+            and same
+            and existing.state == "RUNNING"
+        ):
+            return {
+                "ok": True,
+                "run_id": new_run_id,
+                "state": "RUNNING",
+                "starting_remaining_s": max(
+                    0.0, self._starting_deadlines.get(new_run_id, self._mono()) - self._mono()
+                ),
+            }
+        return None
+
+    def _sealed_caller_mismatch(
+        self, phase: str | None, spawn: object
+    ) -> dict[str, object] | None:
+        """403 when commit is not the launcher pid that reserved the run.
+
+        A reserve that recorded no ``SealedCaller`` does not invent one.
+        """
+
+        if phase != "commit" or not isinstance(spawn, dict):
+            return None
+        run_id = spawn.get("new_run_id") or spawn.get("run_id")
+        if not isinstance(run_id, str):
+            return None
+        recorded = self._reserved_callers.get(run_id)
+        if recorded is None:
+            return None
+        caller = _START_CALLER.get()
+        if (
+            isinstance(caller, box_reserve.SealedCaller)
+            and (caller.launcher_pid, caller.launcher_created_utc) == recorded
+        ):
+            return None
+        return self._error("sealed_launcher_required", 403)
+
+    def start_run(
+        self,
+        client: ClientIdentity,
+        token: str | None,
+        request: object,
+        sealed_caller: object = None,
+    ) -> dict[str, object]:
         legacy_error = self._legacy_identity_error()
         if legacy_error is not None:
             return legacy_error
-        command = "lifecycle_start"
-        decision, error = self._authorize(client, token, command)
-        if error is not None:
-            return error
-        authority = self._authority(decision)
-        if authority is None:
-            return self._error("lease_required", 403)
-        self._focus_bind_lease(token, authority[1])
-        return self._start_run_reserved(client, authority, request)
+        phase, spawn, split_error = box_reserve.split_envelope(request)
+        if split_error is not None:
+            return self._error(split_error, 400)
+        if sealed_caller is None:
+            sealed_caller = box_reserve.current_sealed_caller()
+        token_caller = _START_CALLER.set(
+            sealed_caller if isinstance(sealed_caller, box_reserve.SealedCaller) else None
+        )
+        try:
+            mismatch = self._sealed_caller_mismatch(phase, spawn)
+            if mismatch is not None:
+                return mismatch
+            observed = self._observe_start_phase(client, token, phase, spawn)
+            if observed is not None:
+                return observed
+            command = "lifecycle_start"
+            decision, error = self._authorize(client, token, command)
+            if error is not None:
+                return error
+            authority = self._authority(decision)
+            if authority is None:
+                return self._error("lease_required", 403)
+            self._focus_bind_lease(token, authority[1])
+            token_phase = _START_PHASE.set(phase)
+            token_env = _START_ENV.set(request if isinstance(request, dict) else None)
+            try:
+                return self._start_run_reserved(
+                    client, authority, spawn if phase is not None else request
+                )
+            finally:
+                _START_PHASE.reset(token_phase)
+                _START_ENV.reset(token_env)
+        finally:
+            _START_CALLER.reset(token_caller)
 
     def _is_idempotent_launch_retry(
         self,
@@ -5323,6 +5725,89 @@ class ProcessLifecycle:
         finally:
             self._operation_lock.release()
 
+    def _persist_reserved_row(
+        self,
+        client: ClientIdentity,
+        authority: tuple[str, str, str],
+        parsed: dict[str, object],
+        new_run_id: object,
+    ) -> dict[str, object]:
+        if not isinstance(new_run_id, str) or not new_run_id:
+            return self._start_rejection(client, authority, "invalid_run_id")
+        launch_operation_id = parsed.get("launch_operation_id")
+        launch_request_sha256 = parsed.get("launch_request_sha256")
+        if not isinstance(launch_operation_id, str) or not isinstance(launch_request_sha256, str):
+            return self._start_rejection(client, authority, "invalid_start_request")
+        envelope = _START_ENV.get()
+        if not isinstance(envelope, dict):
+            envelope = {}
+        if not self._shared_lock_matches(envelope):
+            self.coordinator.reject_reservation(
+                authority[0], authority[1], authority[2], "shared_lock_root_mismatch", 403
+            )
+            return self._error("shared_lock_root_mismatch", 403)
+        if not self._audit("lifecycle_start", client, "lease_valid", "allowed"):
+            self.coordinator.reject_reservation(
+                authority[0], authority[1], authority[2], "audit_failed"
+            )
+            return self._error("audit_failed", 503)
+        command_id = self._commit_reserved(authority, "lifecycle_start")
+        if command_id is None:
+            return self._error("lease_invalid", 409)
+        provisional = RunRecord(
+            new_run_id,
+            client.session_id,
+            authority[1],
+            "STARTING",
+            str(parsed["label"]),
+            str(parsed["mod"]),
+            str(parsed["profiles"]),
+            str(parsed["mission"]),
+            [],
+            launch_operation_id,
+            launch_request_sha256,
+            False,
+            self._reserve_generation(),
+            starting_phase="reserved",
+        )
+        self._register_launch_cancel(new_run_id)
+        prior = self.manifest.get(new_run_id)
+        try:
+            if prior is None:
+                self.manifest.add(provisional)
+            else:
+                self.manifest.replace(provisional)
+        except Exception:
+            self._finish_committed(authority, command_id)
+            return self._error("manifest_failed", 503)
+        if callable(getattr(self.coordinator, "box_bind_run", None)):
+            bind_reason = self.coordinator.box_bind_run(
+                client, self._start_box_ticket(client, parsed), new_run_id, mint_if_empty=True
+            )
+            if bind_reason:
+                self._finish_committed(authority, command_id)
+                return self._start_rejection(
+                    client, authority, "active_run_exists", audit_reason=str(bind_reason)
+                )
+            self._remember_run_claim(new_run_id, client.session_id)
+        self._finish_committed(authority, command_id)
+        caller = _START_CALLER.get()
+        if isinstance(caller, box_reserve.SealedCaller):
+            self._reserved_callers[new_run_id] = (
+                caller.launcher_pid,
+                caller.launcher_created_utc,
+            )
+        deadline = self._reserve_deadline(envelope)
+        self._starting_deadlines[new_run_id] = deadline
+        self._invalidate_box_cache()
+        return {
+            "ok": True,
+            "run_id": new_run_id,
+            "state": "STARTING",
+            "starting_phase": "reserved",
+            "starting_remaining_s": max(0.0, deadline - self._mono()),
+        }
+
     def _start_run_reserved(
         self, client: ClientIdentity, authority: tuple[str, str, str], request: object,
         steam: Preparation | None = None,
@@ -5415,7 +5900,30 @@ class ProcessLifecycle:
             elif isinstance(new_run_id, str):
                 existing = self.manifest.get(new_run_id)
                 if existing is not None:
-                    if (
+                    phase_now = _START_PHASE.get()
+                    reserved_commit = (
+                        phase_now == "commit"
+                        and existing.state == "STARTING"
+                        and existing.starting_phase == "reserved"
+                        and existing.owner_session_id == client.session_id
+                        and existing.owner_lease_id == authority[1]
+                        and existing.launch_operation_id == launch_operation_id
+                        and existing.launch_request_sha256 == launch_request_sha256
+                        and existing.daemon_generation_at_launch == self._reserve_generation()
+                        and not existing.processes
+                    )
+                    if reserved_commit and self._starting_expired(existing.run_id):
+                        self._liquidate_reserved_locked(
+                            existing.run_id, "starting_timeout", holding=True
+                        )
+                        return self._start_rejection(
+                            client, authority, "starting_timeout"
+                        )
+                    if reserved_commit:
+                        active = [
+                            run for run in active if run.run_id != existing.run_id
+                        ]
+                    elif (
                         existing.owner_session_id != client.session_id
                         or existing.owner_lease_id != authority[1]
                         or existing.launch_operation_id != launch_operation_id
@@ -5425,28 +5933,29 @@ class ProcessLifecycle:
                         return self._start_rejection(
                             client, authority, "launch_identity_conflict"
                         )
-                    if not self._audit(
-                        "lifecycle_start",
-                        client,
-                        "idempotent_retry",
-                        "reused",
-                        run_id=existing.run_id,
-                    ):
-                        self.coordinator.reject_reservation(
-                            authority[0], authority[1], authority[2], "audit_failed"
-                        )
-                        return self._error("audit_failed", 503)
-                    command_id = self._commit_reserved(authority, command)
-                    if command_id is None:
-                        return self._error("lease_invalid", 409)
-                    try:
-                        return {
-                            "ok": True,
-                            "run_id": existing.run_id,
-                            "state": existing.state,
-                        }
-                    finally:
-                        self._finish_committed(authority, command_id)
+                    if not reserved_commit:
+                        if not self._audit(
+                            "lifecycle_start",
+                            client,
+                            "idempotent_retry",
+                            "reused",
+                            run_id=existing.run_id,
+                        ):
+                            self.coordinator.reject_reservation(
+                                authority[0], authority[1], authority[2], "audit_failed"
+                            )
+                            return self._error("audit_failed", 503)
+                        command_id = self._commit_reserved(authority, command)
+                        if command_id is None:
+                            return self._error("lease_invalid", 409)
+                        try:
+                            return {
+                                "ok": True,
+                                "run_id": existing.run_id,
+                                "state": existing.state,
+                            }
+                        finally:
+                            self._finish_committed(authority, command_id)
                 if active:
                     return self._start_rejection(
                         client, authority, "active_run_exists"
@@ -5509,6 +6018,10 @@ class ProcessLifecycle:
                 )
             if self._quarantined():
                 return self._reject_reserved(authority, command, "retail_quarantine")
+            if _START_PHASE.get() == "reserve":
+                return self._persist_reserved_row(
+                    client, authority, parsed, new_run_id
+                )
             # The process arguments decide whether Steam is needed. A forged
             # role label must not bypass the client gate on the direct route.
             if "-server" not in [arg.casefold() for arg in parsed["argv"][1:]]:
@@ -5563,7 +6076,11 @@ class ProcessLifecycle:
                 else str(new_run_id) if isinstance(new_run_id, str) else self.id_fn()
             )
             previous = (
-                RunRecord.from_payload(dataclasses.asdict(existing))
+                None
+                if _START_PHASE.get() == "commit"
+                and existing is not None
+                and existing.starting_phase == "reserved"
+                else RunRecord.from_payload(dataclasses.asdict(existing))
                 if existing is not None
                 else None
             )
@@ -5591,9 +6108,15 @@ class ProcessLifecycle:
                 )
             )
             provisional.state = "STARTING"
+            if (
+                _START_PHASE.get() == "commit"
+                and existing is not None
+                and existing.starting_phase == "reserved"
+            ):
+                provisional.starting_phase = "spawning"
             # The row is cancellable from the instant it can be read. A stop
             # that sees STARTING must find this entry, not race the write.
-            cancel = self._register_launch_cancel(run_id)
+            cancel = self._launch_cancel_for(run_id) or self._register_launch_cancel(run_id)
             try:
                 if existing is None:
                     self.manifest.add(provisional)
@@ -5899,6 +6422,22 @@ class ProcessLifecycle:
                         attempt_started_at=attempt_started_at,
                         cancel=cancel,
                     )
+                if _START_PHASE.get() == "commit" and (
+                    self._starting_expired(run_id)
+                    or not self.coordinator.claim_dispatch(
+                        authority[0], authority[1], command_id, command
+                    )
+                ):
+                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    return self._settle_failed_launch(
+                        client=client,
+                        previous=None,
+                        provisional=provisional,
+                        launched=None,
+                        record=None,
+                        confirmed_error="starting_timeout",
+                        attempt_started_at=attempt_started_at,
+                    )
                 focus_before = self._focus_foreground()
                 self._remember_focus_launch(run_id)
                 self._launch_focus_for_run(client, run_id, authority[1])
@@ -5933,6 +6472,21 @@ class ProcessLifecycle:
                     if not audited:
                         self._add_degradation(settled, "audit_failed")
                     return settled
+                if _START_PHASE.get() == "commit" and self._claim_blocks_commit(
+                    run_id, client.session_id
+                ):
+                    self._liquidate_reserved_locked(
+                        run_id, "launch_cancelled", holding=True
+                    )
+                    return self._settle_failed_launch(
+                        client=client,
+                        previous=None,
+                        provisional=provisional,
+                        launched=None,
+                        record=None,
+                        confirmed_error="active_run_exists",
+                        attempt_started_at=attempt_started_at,
+                    )
                 launched_at = self._server_start_clock()
                 try:
                     launched = self.launcher(
@@ -6006,9 +6560,22 @@ class ProcessLifecycle:
                     )
                 self._confirm_instance(minted, record)
 
+                if self._starting_expired(run_id):
+                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    return self._settle_failed_launch(
+                        client=client,
+                        previous=None,
+                        provisional=provisional,
+                        launched=launched,
+                        record=record,
+                        confirmed_error="starting_timeout",
+                        release_owner_on_unreconciled=True,
+                        attempt_started_at=attempt_started_at,
+                    )
                 completed = RunRecord.from_payload(dataclasses.asdict(provisional))
                 completed.processes.append(record)
                 completed.state = "RUNNING"
+                completed.starting_phase = None
                 # fb-6330: the other instance can name this run from now on; a
                 # failed persist settles below and the settle clears it.
                 self._publish_box_holder(completed, client)
@@ -6064,6 +6631,10 @@ class ProcessLifecycle:
                     "run_id": run_id,
                     "state": "RUNNING",
                 }
+                if run_id in self._starting_deadlines:
+                    result["starting_remaining_s"] = max(
+                        0.0, self._starting_deadlines[run_id] - self._mono()
+                    )
                 self._last_start_error = None
                 if steam is not None:
                     self._store_steam_preparation(client.session_id, run_id, steam)
@@ -6369,8 +6940,11 @@ class ProcessLifecycle:
         ):
             return {"launch_intent": "kept", "reason": "audit_failed", "run_id": run_id}
         completed = RunRecord.from_payload(dataclasses.asdict(run))
+        if run.starting_phase == "reserved":
+            return self._retire_launch_intent(document, "reserved_not_spawned")
         completed.processes.append(record)
         completed.state = "RUNNING"
+        completed.starting_phase = None
         try:
             self.manifest.replace(completed)
         except Exception:
@@ -7492,6 +8066,39 @@ class ProcessLifecycle:
         if isinstance(run_id, str) and run_id:
             starting = self.manifest.get(run_id)
             cancel = self._launch_cancel_for(run_id)
+            if (
+                starting is not None
+                and starting.state == "STARTING"
+                and starting.starting_phase == "reserved"
+            ):
+                if not self._reservation_active(authority, command):
+                    return self._error("lease_invalid", 409)
+                if (
+                    starting.owner_session_id != client.session_id
+                    or starting.owner_lease_id != authority[1]
+                ):
+                    return self._reject_reserved(
+                        authority, command, "run_not_adopted"
+                    )
+                with self._operation_lock:
+                    current = self.manifest.get(run_id)
+                    if (
+                        current is None
+                        or current.state != "STARTING"
+                        or current.starting_phase != "reserved"
+                    ):
+                        return self._reject_reserved(authority, command, "run_not_adopted")
+                    command_id = self._commit_reserved(authority, command)
+                    if command_id is None:
+                        return self._error("lease_invalid", 409)
+                    try:
+                        liquidated = self._liquidate_reserved_locked(
+                            run_id, "launch_cancelled", holding=True
+                        )
+                    finally:
+                        self._finish_committed(authority, command_id)
+                liquidated.pop("error", None)
+                return liquidated
             if (
                 starting is not None
                 and starting.state == "STARTING"
@@ -10131,6 +10738,61 @@ class ProcessLifecycle:
         result: dict[str, object] = {}
         with self._operation_lock:
             self._require_legacy_identity_safe()
+            owned_starting = [
+                run
+                for run in self.manifest.list_runs()
+                if run.owner_session_id == session_id
+                and run.owner_lease_id == lease_id
+                and run.state == "STARTING"
+            ]
+            for original in owned_starting:
+                if original.starting_phase != "reserved":
+                    continue
+                self._liquidate_reserved_locked(
+                    original.run_id, "launch_cancelled", holding=True
+                )
+            left_unreconciled = False
+            for original in owned_starting:
+                if original.starting_phase == "reserved":
+                    continue
+                current = self.manifest.get(original.run_id)
+                if current is None or current.state != "STARTING":
+                    continue
+                cancel = self._launch_cancel_for(current.run_id)
+                if cancel is not None:
+                    cancel.requested.set()
+                durable = RunRecord.from_payload(dataclasses.asdict(current))
+                current.state = "UNRECONCILED"
+                current.starting_phase = None
+                current.owner_session_id = None
+                current.owner_lease_id = None
+                try:
+                    self.manifest.replace(current)
+                except Exception:
+                    result.update({"terminal_safe": False, "error": "cleanup_failed"})
+                    terminal.set()
+                    return CleanupDisposition(False, terminal, result)
+                operation_id = current.launch_operation_id
+                if (
+                    isinstance(operation_id, str)
+                    and re.fullmatch(
+                        r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                        operation_id,
+                    )
+                    is not None
+                ):
+                    self._arm_cleanup_fault(durable, "unreconciled_starting")
+                left_unreconciled = True
+            if left_unreconciled:
+                result.update(
+                    {
+                        "terminal_safe": False,
+                        "error": "unreconciled_starting",
+                        "runs_released": [],
+                    }
+                )
+                terminal.set()
+                return CleanupDisposition(False, terminal, result)
             unacknowledged = [
                 run
                 for run in self.manifest.list_runs()
@@ -11290,6 +11952,19 @@ class ProcessLifecycle:
             run = self.manifest.get(run_id)
             if run is None:
                 return self._error("run_not_found", 404)
+            if (
+                empty
+                and run.state == "EXITED"
+                and not run.processes
+                and run_id in self._reserved_liquidated
+            ):
+                return {"ok": True, "run_id": run_id, "state": "EXITED"}
+            if empty and run.state == "STARTING" and run.starting_phase == "reserved":
+                if not self._starting_expired(run_id):
+                    return self._error("starting_reserved", 409)
+                return self._liquidate_reserved_locked(
+                    run_id, "starting_timeout", holding=True
+                )
             idle_ownerless = (
                 run.state == "RUNNING_IDLE"
                 and run.owner_session_id is None
