@@ -4914,9 +4914,10 @@ def _final_handle_path(handle) -> Path:
 def _profile_root(root: Path) -> Path:
     try:
         root_final = root.resolve(strict=True)
+        info = os.stat(root_final)
     except (OSError, ValueError) as error:
         raise ToolError("bad_profiles") from error
-    if not root_final.is_dir():
+    if not stat.S_ISDIR(info.st_mode):
         raise ToolError("bad_profiles")
     return root_final
 
@@ -4994,9 +4995,23 @@ def _profile_directory(root: Path, path: Path) -> Path:
         resolved = path.resolve(strict=True)
     except (OSError, ValueError) as error:
         raise _profile_io_error(error) from error
-    if not _under_root(root, resolved) or not resolved.is_dir():
+    if not _under_root(root, resolved) or not _stat_is_dir(resolved):
         raise _profile_escape()
     return resolved
+
+
+def _stat_is_dir(path: Path) -> bool:
+    """True when a follow-up stat says ``path`` is a directory.
+
+    ``Path.is_dir`` is not used: a patched or failing ``is_dir`` must not
+    escape ``profile_file`` as a raw ``OSError``.
+    """
+
+    try:
+        info = os.stat(path)
+    except OSError as error:
+        raise _profile_io_error(error) from error
+    return stat.S_ISDIR(info.st_mode)
 
 
 def _walk_profile_directory(root: Path, parts: tuple[str, ...]) -> Path | None:
@@ -5018,7 +5033,7 @@ def _walk_profile_directory(root: Path, parts: tuple[str, ...]) -> Path | None:
             resolved = current.resolve(strict=True)
         except (OSError, ValueError) as error:
             raise _profile_io_error(error) from error
-        if not _under_root(root, resolved) or not resolved.is_dir():
+        if not _under_root(root, resolved) or not _stat_is_dir(resolved):
             raise _profile_escape()
         current = resolved
     return current
@@ -5087,6 +5102,85 @@ def _require_allowed(root: Path, resolved: Path, access: str) -> None:
         raise ToolError("path_not_allowed: profile path matches no adapter " + access + " glob")
 
 
+def _path_from_final_name(text: str) -> Path:
+    """Strip the ``\\\\?\\`` prefix ``GetFinalPathNameByHandleW`` returns."""
+
+    if text.startswith("\\\\?\\UNC\\"):
+        text = "\\\\" + text[8:]
+    elif text.startswith("\\\\?\\"):
+        text = text[4:]
+    return Path(text)
+
+
+@contextmanager
+def _held_profile_folder(root: Path, folder: Path) -> Iterator[Path]:
+    """Hold ``folder`` so it and its ancestors cannot be renamed.
+
+    Windows only. The share mode is read and write, not delete, so a rename
+    of this folder is a sharing violation and a rename of a folder above it
+    is access denied. Files inside can still be created, written, replaced
+    and deleted. The open follows a junction; the final path must still be
+    the folder the walk resolved, under ``root``.
+    """
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create.restype = ctypes.c_void_p
+    # FILE_LIST_DIRECTORY | FILE_TRAVERSE | SYNCHRONIZE, no OPEN_REPARSE_POINT.
+    raw = create(
+        str(folder),
+        0x0001 | 0x0020 | 0x00100000,
+        0x00000001 | 0x00000002,
+        None,
+        3,
+        0x02000000,
+        None,
+    )
+    invalid = ctypes.c_void_p(-1).value
+    if raw is None or raw == invalid:
+        err = ctypes.get_last_error()
+        raise _profile_io_error(OSError(err, os.strerror(err)))
+    try:
+        get_final = kernel.GetFinalPathNameByHandleW
+        get_final.argtypes = [
+            ctypes.c_void_p, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+        ]
+        get_final.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(32768)
+        written = get_final(raw, buffer, 32768, 0)
+        if written == 0 or written >= 32768:
+            err = ctypes.get_last_error()
+            raise _profile_io_error(OSError(err, "GetFinalPathNameByHandleW"))
+        final = _path_from_final_name(buffer.value)
+        if not _under_root(root, final) or not _same_path(final, folder):
+            raise _profile_escape()
+        yield folder
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(raw))
+
+
+def _write_all(descriptor: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    offset = 0
+    while offset < len(view):
+        written = os.write(descriptor, view[offset:])
+        if written <= 0:
+            raise OSError("os.write wrote no bytes")
+        offset += written
+
+
 def _remove_created_dirs(created_dirs: list[Path]) -> None:
     for folder in reversed(created_dirs):
         try:
@@ -5099,38 +5193,39 @@ def _profile_file_read(root: Path, parts: tuple[str, ...]) -> dict[str, Any]:
     parent = _walk_profile_directory(root, parts[:-1])
     if parent is None:
         raise ToolError("file_not_found: profile file is missing")
-    target = parent / parts[-1]
-    info = _profile_lstat(target)
-    if info is None:
-        raise ToolError("file_not_found: profile file is missing")
-    if _profile_reparse(info) or not stat.S_ISREG(info.st_mode):
-        raise _profile_escape()
-    try:
-        handle = open(target, "rb")
-    except FileNotFoundError as error:
-        raise ToolError("file_not_found: profile file is missing") from error
-    except OSError as error:
-        raise _profile_io_error(error) from error
-    with handle:
-        try:
-            final = _final_handle_path(handle)
-        except log_tail.LogTailError as error:
-            raise _profile_io_error(error) from error
-        if not _under_root(root, final):
+    with _held_profile_folder(root, parent):
+        target = parent / parts[-1]
+        info = _profile_lstat(target)
+        if info is None:
+            raise ToolError("file_not_found: profile file is missing")
+        if _profile_reparse(info) or not stat.S_ISREG(info.st_mode):
             raise _profile_escape()
         try:
-            stat_result = os.fstat(handle.fileno())
+            handle = open(target, "rb")
+        except FileNotFoundError as error:
+            raise ToolError("file_not_found: profile file is missing") from error
         except OSError as error:
             raise _profile_io_error(error) from error
-        if stat_result.st_nlink != 1:
-            raise _profile_escape()
-        _require_allowed(root, final, "read")
-        if stat_result.st_size > PROFILE_FILE_MAX_BYTES:
-            raise ToolError("file_too_large: profile file exceeds the read cap")
-        try:
-            payload = handle.read(PROFILE_FILE_MAX_BYTES + 1)
-        except OSError as error:
-            raise _profile_io_error(error) from error
+        with handle:
+            try:
+                final = _final_handle_path(handle)
+            except log_tail.LogTailError as error:
+                raise _profile_io_error(error) from error
+            if not _under_root(root, final):
+                raise _profile_escape()
+            try:
+                stat_result = os.fstat(handle.fileno())
+            except OSError as error:
+                raise _profile_io_error(error) from error
+            if stat_result.st_nlink != 1:
+                raise _profile_escape()
+            _require_allowed(root, final, "read")
+            if stat_result.st_size > PROFILE_FILE_MAX_BYTES:
+                raise ToolError("file_too_large: profile file exceeds the read cap")
+            try:
+                payload = handle.read(PROFILE_FILE_MAX_BYTES + 1)
+            except OSError as error:
+                raise _profile_io_error(error) from error
     if len(payload) > PROFILE_FILE_MAX_BYTES:
         raise ToolError("file_too_large: profile file exceeds the read cap")
     try:
@@ -5158,7 +5253,12 @@ def _profile_file_write(root: Path, parts: tuple[str, ...], payload: bytes) -> i
         except (OSError, ValueError) as error:
             _remove_created_dirs(created_dirs)
             raise _profile_io_error(error) from error
-        if not resolved.is_file():
+        try:
+            followed = os.stat(resolved)
+        except OSError as error:
+            _remove_created_dirs(created_dirs)
+            raise _profile_io_error(error) from error
+        if not stat.S_ISREG(followed.st_mode):
             _remove_created_dirs(created_dirs)
             raise _profile_escape()
         try:
@@ -5185,38 +5285,41 @@ def _profile_file_write(root: Path, parts: tuple[str, ...], payload: bytes) -> i
         temporary = None
 
     try:
-        descriptor, temporary = tempfile.mkstemp(prefix=".profile-", dir=parent)
-        try:
+        with _held_profile_folder(root, parent):
+            descriptor, temporary = tempfile.mkstemp(prefix=".profile-", dir=parent)
             try:
                 landed = _final_handle_path(_Fileno(descriptor))
-            except log_tail.LogTailError:
-                landed = Path(os.path.realpath(temporary))
-        except OSError as error:
-            raise _profile_io_error(error) from error
-        if not _under_root(root, landed) or not _same_path(landed.parent, parent):
-            raise _profile_escape()
-        os.write(descriptor, payload)
-        os.close(descriptor)
-        descriptor = -1
-        again = _walk_profile_directory(root, parts[:-1])
-        if again is None or not _same_path(again, parent):
-            raise _profile_escape()
-        os.replace(temporary, target)
-        temporary = None
-        committed = True
-        info_after = _profile_lstat(target)
-        try:
-            final = target.resolve(strict=True)
-        except (OSError, ValueError) as error:
-            raise _profile_io_error(error) from error
-        if (
-            info_after is None
-            or _profile_reparse(info_after)
-            or not stat.S_ISREG(info_after.st_mode)
-            or info_after.st_nlink != 1
-            or not _under_root(root, final)
-        ):
-            raise _profile_escape()
+            except (log_tail.LogTailError, OSError) as error:
+                raise _profile_io_error(error) from error
+            if not _under_root(root, landed) or not _same_path(landed.parent, parent):
+                raise _profile_escape()
+            _write_all(descriptor, payload)
+            os.close(descriptor)
+            descriptor = -1
+            again = _walk_profile_directory(root, parts[:-1])
+            if again is None or not _same_path(again, parent):
+                raise _profile_escape()
+            os.replace(temporary, target)
+            temporary = None
+            committed = True
+            info_after = _profile_lstat(target)
+            if info_after is None:
+                return len(payload)
+            if (
+                _profile_reparse(info_after)
+                or not stat.S_ISREG(info_after.st_mode)
+                or info_after.st_nlink != 1
+            ):
+                raise _profile_escape()
+            try:
+                final = target.resolve(strict=True)
+            except FileNotFoundError:
+                return len(payload)
+            except (OSError, ValueError) as error:
+                raise _profile_io_error(error) from error
+            if not _under_root(root, final):
+                raise _profile_escape()
+            _require_allowed(root, final, "write")
     except ToolError:
         if not committed:
             _drop_temporary()
@@ -5239,28 +5342,29 @@ def _profile_file_list(root: Path, parts: tuple[str, ...], relative: str) -> lis
         return []
     folder_relative = _real_relative(root, folder)
     files: list[dict[str, Any]] = []
-    try:
-        iterator = os.scandir(folder)
-    except OSError as error:
-        raise _profile_io_error(error) from error
-    with iterator:
-        for entry in iterator:
-            try:
-                if entry.is_symlink():
+    with _held_profile_folder(root, folder):
+        try:
+            iterator = os.scandir(folder)
+        except OSError as error:
+            raise _profile_io_error(error) from error
+        with iterator:
+            for entry in iterator:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    info = os.lstat(entry.path)
+                except OSError:
                     continue
-                info = os.lstat(entry.path)
-            except OSError:
-                continue
-            if info.st_nlink != 1 or _profile_reparse(info) or not stat.S_ISREG(info.st_mode):
-                continue
-            listed = relative + "/" + entry.name
-            policy = entry.name if folder_relative == "" else folder_relative + "/" + entry.name
-            if not mod_adapters.profile_path_allowed(policy, "read"):
-                continue
-            files.append({"path": listed, "bytes": info.st_size})
-    again = _walk_profile_directory(root, parts)
-    if again is None or not _same_path(again, folder):
-        raise _profile_escape()
+                if info.st_nlink != 1 or _profile_reparse(info) or not stat.S_ISREG(info.st_mode):
+                    continue
+                listed = relative + "/" + entry.name
+                policy = entry.name if folder_relative == "" else folder_relative + "/" + entry.name
+                if not mod_adapters.profile_path_allowed(policy, "read"):
+                    continue
+                files.append({"path": listed, "bytes": info.st_size})
+        again = _walk_profile_directory(root, parts)
+        if again is None or not _same_path(again, folder):
+            raise _profile_escape()
     files.sort(key=lambda item: item["path"])
     return files
 
@@ -5295,6 +5399,8 @@ async def execute_profile_file(
     whether the file exists. The live profile is refused fail-closed.
     """
 
+    if sys.platform != "win32":
+        raise ToolError("platform_unsupported: profile_file needs Windows")
     if mode not in _PROFILE_FILE_MODES:
         raise ToolError("bad_args: mode must be list, read or write")
     if mode == "write":
@@ -5304,13 +5410,19 @@ async def execute_profile_file(
         raise ToolError("bad_args: read and list take no content")
     parts = _profile_file_parts(path)
     relative = "/".join(parts)
+    for segment in parts:
+        if re.search(r"~[0-9]", segment):
+            raise ToolError("bad_args: profile path has a short-name segment")
     if mode == "read" and not mod_adapters.profile_path_allowed(relative, "read"):
         raise ToolError("path_not_allowed: profile path matches no adapter read glob")
     if mode == "write" and not mod_adapters.profile_path_allowed(relative, "write"):
         raise ToolError("path_not_allowed: profile path matches no adapter write glob")
     payload: bytes | None = None
     if mode == "write":
-        payload = content.encode("utf-8")
+        try:
+            payload = content.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ToolError("bad_args: content must be valid UTF-8 text") from error
         if len(payload) > PROFILE_FILE_MAX_BYTES:
             raise ToolError("file_too_large: profile file exceeds the write cap")
     if _is_client_authority(config, runtime):

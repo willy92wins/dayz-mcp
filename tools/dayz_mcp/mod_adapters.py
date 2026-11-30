@@ -110,7 +110,7 @@ def _control(name: str, body: object, source: str) -> dict[str, Any]:
         _bad(source, name)
     if not math.isfinite(body["min"]) or not math.isfinite(body["max"]) or body["min"] > body["max"]:
         _bad(source, name)
-    if body["side"] not in {"server", "owner"}:
+    if type(body["side"]) is not str or body["side"] not in {"server", "owner"}:
         _bad(source, name)
     return {"setter": body["setter"], "min": body["min"], "max": body["max"], "side": body["side"]}
 
