@@ -20,7 +20,11 @@ from dayz_mcp.native_debug_state import (
     NativeDebugEvent,
     NativeDebugState,
 )
-from dayz_mcp.native_broker_protocol import BrokerKind
+from dayz_mcp.native_broker_protocol import (
+    BrokerKind,
+    BrokerProtocolError,
+    decode_request,
+)
 from dayz_mcp.native_child_announcement import ChildAnnouncement, ChildAnnouncementDecoder
 
 
@@ -1268,26 +1272,54 @@ def reset_supervisor_build_paths(token: contextvars.Token) -> None:
     _SUPERVISOR_BUILD_PATHS.reset(token)
 
 
+def _decode_supervisor_request_body(
+    canonical_request: bytes,
+) -> dict[str, object] | None:
+    """Decode a DZM1 PRIVATE_WORKER frame, or an explicit raw JSON object."""
+
+    import json
+
+    if type(canonical_request) is not bytes or not canonical_request:
+        return None
+    if canonical_request.startswith(b"DZM1"):
+        try:
+            decoded = decode_request(canonical_request)
+        except BrokerProtocolError:
+            return None
+        if decoded.kind is not BrokerKind.PRIVATE_WORKER:
+            return None
+        raw_body = decoded.stdin
+    elif canonical_request.startswith(b"{"):
+        raw_body = canonical_request
+    else:
+        return None
+    try:
+        body = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return body if isinstance(body, dict) else None
+
+
 def _supervisor_build_byte(
     canonical_request: bytes,
     build_paths: tuple[str, str] | None = None,
 ) -> list[int] | None:
-    """Hold byte 1 for the request's build paths. ``[]`` when there is nothing to hold.
+    """Hold byte 1 for the request's build paths. ``[]`` when there is no build.
 
-    ``dayz_test_request`` has no ``target`` or ``temp``. The accredited runtime
-    publishes those paths. A build with no published paths fails closed.
+    Production passes a DZM1 ``PRIVATE_WORKER`` frame; unit tests may also pass
+    the raw canonical JSON object explicitly. Unreadable frames, non-JSON
+    bodies, and build requests without published paths fail closed (``None``).
     """
-
-    import json
-    from pathlib import Path
 
     from dayz_mcp.server_cli import try_hold_supervisor_byte
 
-    try:
-        body = json.loads(canonical_request.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return []
-    if not isinstance(body, dict):
+    body = _decode_supervisor_request_body(canonical_request)
+    if body is None:
+        return None
+    build_flag = body.get("build")
+    if build_flag is not None and type(build_flag) is not bool:
+        return None
+    if build_flag is False:
         return []
     published = build_paths if build_paths is not None else _SUPERVISOR_BUILD_PATHS.get()
     if published is not None:
@@ -1295,10 +1327,18 @@ def _supervisor_build_byte(
     else:
         target = body.get("target")
         temp = body.get("temp")
-    if body.get("build") is True and (
-        not isinstance(target, str) or not isinstance(temp, str) or not target or not temp
-    ):
-        return None
+    if build_flag is True:
+        if (
+            not isinstance(target, str)
+            or not isinstance(temp, str)
+            or not target
+            or not temp
+        ):
+            return None
+        root = body.get("shared_lock_root")
+        root_path = Path(root) if isinstance(root, str) and root else None
+        held = try_hold_supervisor_byte(target, temp, root=root_path)
+        return held if held else None
     if not isinstance(target, str) or not isinstance(temp, str) or not target or not temp:
         return []
     root = body.get("shared_lock_root")

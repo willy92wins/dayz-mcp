@@ -836,6 +836,8 @@ def parse_worker_terminal(
         or type(value.get("ok")) is not bool
         or type(value.get("exit_code")) is not int
         or value.get("exit_code") != process_exit_code
+        or "build_completed" in value
+        and type(value.get("build_completed")) is not bool
     ):
         _fail("terminal_invalid")
     cleanup_degraded = value["cleanup_degraded"]
@@ -2196,9 +2198,8 @@ def _compact_result(
         "display_timeout_s": None,
         "server_boot": server_boot,
         "client_exit": client_exit,
+        "build_completed": terminal.build_completed is True,
     }
-    if terminal.build_completed is True:
-        result["build_completed"] = True
     if terminal.attestation is not None:
         result["attestation"] = terminal.attestation
     if project_mod_replaced:

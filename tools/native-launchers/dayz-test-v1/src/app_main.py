@@ -65,14 +65,13 @@ def _write_worker_terminal(
     build_completed: bool = False,
 ) -> None:
     body: dict[str, object] = {
+        "build_completed": build_completed is True,
         "cleanup_degraded": cleanup_degraded,
         "error_code": error_code,
         "exit_code": exit_code,
         "ok": exit_code == 0,
         "run_id": run_id,
     }
-    if build_completed is True:
-        body["build_completed"] = True
     if attestation is not None:
         body["attestation"] = attestation
     # Optional. Absent on success and on an older worker. run_id is unchanged:

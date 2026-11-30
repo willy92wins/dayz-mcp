@@ -243,6 +243,9 @@ def _failure_after_cleanup(
         and error.storage_recovery_reason is not None
         else None
     )
+    completed = (
+        error.build_completed if isinstance(error, DayzTestWorkerError) else False
+    )
     if isinstance(error, DayzTestWorkerError):
         if error.attempt_run_id is not None:
             attempt_run_id = error.attempt_run_id
@@ -262,6 +265,7 @@ def _failure_after_cleanup(
                 attestation=attestation,
                 storage_recovery_reason=None if recovery is None else recovery[0],
                 storage_recovery_hint=None if recovery is None else recovery[1],
+                build_completed=completed,
             )
         code = error.code
     elif isinstance(error, asyncio.CancelledError):
@@ -277,6 +281,7 @@ def _failure_after_cleanup(
         attestation=attestation,
         storage_recovery_reason=None if recovery is None else recovery[0],
         storage_recovery_hint=None if recovery is None else recovery[1],
+        build_completed=completed,
     )
 
 
@@ -2055,6 +2060,7 @@ async def _execute_dayz_test_worker_body(
                 await _stop_best_effort(broker, reserved_launch[0])
             raise _failed("build_failed")
         build_completed = True
+        _BUILD_COMPLETED.set(True)
     if cancelled():
         if reserved_launch is not None:
             await _stop_best_effort(broker, reserved_launch[0])
@@ -2219,8 +2225,6 @@ async def _execute_dayz_test_worker_body(
     # equality is WorkerResult(0, run_id), whose build_completed default is
     # False. The bit is published only for the reserve protocol.
     publish_build = finished and "shared_lock_root" in payload
-    if publish_build:
-        _BUILD_COMPLETED.set(True)
     return WorkerResult(
         0,
         run_id,

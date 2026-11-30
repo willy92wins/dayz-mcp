@@ -7827,9 +7827,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             result: dict[str, Any], box_now: dict[str, Any], admitted: object
         ) -> dict[str, Any]:
             if box_was_taken(admitted, box_now):
-                taken_after_build = bool(build)
-                if "build_completed" in result:
-                    taken_after_build = result.get("build_completed") is True
+                taken_after_build = result.get("build_completed") is True
                 return _box_taken_result(
                     result,
                     box_now,
@@ -8210,9 +8208,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 admitted_box = waited.get("box")
                 box_now = None
                 async with client.tool_lock:
-                    retry_after_build = bool(build)
-                    if "build_completed" in result:
-                        retry_after_build = result.get("build_completed") is True
+                    retry_after_build = result.get("build_completed") is True
                     retry_body = (
                         dict(BOX_TAKEN_NO_REBUILD)
                         if retry_after_build
