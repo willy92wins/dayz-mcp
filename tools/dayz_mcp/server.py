@@ -9087,12 +9087,18 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "the bridge. mode is list, read or write. path is relative to that "
             "profile. read and list use the read globs of a mod adapter's "
             "profile_paths; write uses the write globs. deny always wins, and "
-            "matching is case-insensitive. "
+            "matching is case-insensitive, and the decision is taken again on "
+            "the real on-disk names. No junction, link or multiply-linked "
+            "file anywhere in the path, and no 8.3 short name (a segment with "
+            "'~' and a digit is bad_args). "
             f"Read and write are capped at {PROFILE_FILE_MAX_BYTES} bytes. "
-            "write creates missing folders inside the profile. Refused under "
-            "the live profile. Errors: bad_args, path_not_allowed, "
-            "file_too_large, file_not_found, file_not_utf8, lease_required, "
-            "no_active_run, profile_unresolved, live_profile_refused."
+            "write creates missing folders inside the profile. Windows only: "
+            "the folder is held open for the whole operation so it cannot be "
+            "renamed or swapped. Refused under the live profile. Errors: "
+            "bad_args, path_not_allowed, file_too_large, file_not_found, "
+            "file_not_utf8, profile_io_error (an ordinary OS failure, such as "
+            "a file the game holds open), lease_required, no_active_run, "
+            "profile_unresolved, live_profile_refused, platform_unsupported."
         )
     )
     async def profile_file(
