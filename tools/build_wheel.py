@@ -59,6 +59,15 @@ def stage_wheel_tree(
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
 
+    adapters = tools / "dayz_mcp" / "adapters"
+    if adapters.is_dir():
+        adapters_stage = package_stage / "adapters"
+        adapters_stage.mkdir(parents=True, exist_ok=True)
+        for source in sorted(adapters.glob("*.json")):
+            if not source.is_file():
+                continue
+            shutil.copyfile(source, adapters_stage / source.name)
+
     if isinstance(version_json, (bytes, bytearray)):
         data = bytes(version_json)
     elif isinstance(version_json, Path):

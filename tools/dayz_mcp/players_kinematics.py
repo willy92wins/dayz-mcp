@@ -18,7 +18,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from dayz_mcp import evidence, player_trace
+from dayz_mcp import evidence, mod_adapters, player_trace
 
 
 SCHEMA = "dayz-mcp-players-kinematics-v1"
@@ -258,7 +258,10 @@ def _prepare_rows(
         vehicle_class = row.get("vehicle_class")
         if not isinstance(vehicle_class, str) or vehicle_class not in VEHICLE_CLASSES:
             raise _refused("bad_bridge_kinematics_result", f"{where}.vehicle_class")
+        family = mod_adapters.family_for_type(row.get("vehicle_type"))
         copy_row = dict(row)
+        if family is not None:
+            copy_row["vehicle_class"] = family
         if not include_unverified:
             for field in UNVERIFIED_FIELDS:
                 avail_key = f"{field}_available"

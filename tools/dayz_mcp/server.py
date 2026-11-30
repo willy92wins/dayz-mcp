@@ -8,8 +8,10 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -114,7 +116,7 @@ from dayz_mcp.server_freshness import (
     schema_signal,
     source_stale,
 )
-from dayz_mcp import log_tail, result_prune
+from dayz_mcp import log_tail, mod_adapters, result_prune
 from dayz_mcp.loopback import (
     AI_BEHAVIOURS,
     AI_GROUP_COUNT_MAX,
@@ -715,6 +717,8 @@ _CLOSED_SCHEMA_TOOLS: tuple[str, ...] = (
     # A mistyped uids key (e.g. uid=) must not be dropped and silently sample
     # every connected player: unknown keys are refused.
     "players_kinematics",
+    # A mistyped path key must not read or write a profile file on defaults.
+    "profile_file",
     "players_los_cone",
     "loot_los_cone",
     "bot_start",
@@ -4596,10 +4600,27 @@ def _wait_for_response(
     return response
 
 
+_ENTITY_WAIT_KEYS = frozenset({"type", "pos", "radius", "field"})
+_ENTITY_WAIT_COMPARISONS = ("equals", "at_least", "at_most")
+_ENTITY_WAIT_COUNTS = frozenset({"attachment_count", "cargo_count", "items_total"})
+_ENTITY_WAIT_THRESHOLDS = frozenset({"health01"}) | _ENTITY_WAIT_COUNTS
+
+
 def _entity_wait_request(entity: Any) -> dict[str, Any]:
     """Validate the closed predicate before any bridge call or lock."""
-    if not isinstance(entity, dict) or set(entity) != {"type", "pos", "radius", "field", "equals"}:
-        raise ToolError("bad_args: entity requires exactly type,pos,radius,field,equals")
+    if not isinstance(entity, dict):
+        raise ToolError(
+            "bad_args: entity requires type, pos, radius, field and exactly one of equals, at_least, at_most"
+        )
+    comparisons = [name for name in _ENTITY_WAIT_COMPARISONS if name in entity]
+    if set(entity) - _ENTITY_WAIT_KEYS - set(_ENTITY_WAIT_COMPARISONS) or len(comparisons) != 1:
+        raise ToolError(
+            "bad_args: entity requires type, pos, radius, field and exactly one of equals, at_least, at_most"
+        )
+    if not _ENTITY_WAIT_KEYS <= set(entity):
+        raise ToolError(
+            "bad_args: entity requires type, pos, radius, field and exactly one of equals, at_least, at_most"
+        )
     if not isinstance(entity["type"], str) or not entity["type"]:
         raise ToolError("bad_args: entity.type must be non-empty")
     position_value = entity["pos"]
@@ -4616,17 +4637,25 @@ def _entity_wait_request(entity: Any) -> dict[str, Any]:
     if radius <= 0.0 or radius > 50.0:
         raise ToolError("bad_args: entity.radius must be in (0,50]")
     field = entity["field"]
-    expected = entity["equals"]
+    comparison = comparisons[0]
+    expected = entity[comparison]
+    if comparison != "equals" and field not in _ENTITY_WAIT_THRESHOLDS:
+        raise ToolError("bad_args: entity thresholds require health01 or a count field")
     if field == "found":
-        valid = type(expected) is bool
+        valid = comparison == "equals" and type(expected) is bool
     elif field == "health01":
-        valid = type(expected) in (int, float) and 0.0 <= expected <= 1.0 and math.isfinite(expected)
-    elif field in ("attachment_count", "cargo_count", "items_total"):
+        valid = (
+            type(expected) in (int, float)
+            and not isinstance(expected, bool)
+            and 0.0 <= expected <= 1.0
+            and math.isfinite(expected)
+        )
+    elif field in _ENTITY_WAIT_COUNTS:
         valid = type(expected) is int and expected >= 0
     else:
         raise ToolError("bad_args: entity.field is not an instrumented state field")
     if not valid:
-        raise ToolError("bad_args: entity.equals has the wrong type or range for entity.field")
+        raise ToolError("bad_args: entity." + comparison + " has the wrong type or range for entity.field")
     return {"mode": "object_at", "type": entity["type"], "pos": position, "radius": radius}
 
 
@@ -4658,6 +4687,10 @@ def _entity_wait_observation(result: Any, entity: dict[str, Any]) -> tuple[dict[
     if not valid:
         raise ToolError("entity_state_unavailable: invalid field " + field)
     observed["value"] = actual
+    if "at_least" in entity:
+        return observed, actual >= entity["at_least"]
+    if "at_most" in entity:
+        return observed, actual <= entity["at_most"]
     return observed, actual == entity["equals"]
 
 
@@ -4881,9 +4914,10 @@ def _final_handle_path(handle) -> Path:
 def _profile_root(root: Path) -> Path:
     try:
         root_final = root.resolve(strict=True)
+        info = os.stat(root_final)
     except (OSError, ValueError) as error:
         raise ToolError("bad_profiles") from error
-    if not root_final.is_dir():
+    if not stat.S_ISDIR(info.st_mode):
         raise ToolError("bad_profiles")
     return root_final
 
@@ -4919,6 +4953,497 @@ def _walk_profile_parent(root_final: Path, parts: tuple[str, ...]) -> Path | Non
             raise ToolError("bad_args: profile_file escapes the profile")
         current = resolved
     return None
+
+
+PROFILE_FILE_MAX_BYTES = log_tail.MAX_TAIL_BYTES
+_PROFILE_FILE_MODES = frozenset({"list", "read", "write"})
+_REPARSE_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _profile_escape(error: BaseException | None = None) -> ToolError:
+    refused = ToolError("bad_args: profile_file escapes the profile")
+    if error is None:
+        return refused
+    refused.__cause__ = error
+    return refused
+
+
+def _profile_io_error(error: BaseException) -> ToolError:
+    return ToolError(f"profile_io_error: {error}")
+
+
+def _profile_lstat(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as error:
+        raise _profile_io_error(error) from error
+
+
+def _profile_reparse(info: os.stat_result) -> bool:
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return bool(getattr(info, "st_file_attributes", 0) & _REPARSE_ATTRIBUTE)
+
+
+def _profile_directory(root: Path, path: Path) -> Path:
+    info = _profile_lstat(path)
+    if info is None or _profile_reparse(info) or not stat.S_ISDIR(info.st_mode):
+        raise _profile_escape()
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, ValueError) as error:
+        raise _profile_io_error(error) from error
+    if not _under_root(root, resolved) or not _stat_is_dir(resolved):
+        raise _profile_escape()
+    return resolved
+
+
+def _stat_is_dir(path: Path) -> bool:
+    """True when a follow-up stat says ``path`` is a directory.
+
+    ``Path.is_dir`` is not used: a patched or failing ``is_dir`` must not
+    escape ``profile_file`` as a raw ``OSError``.
+    """
+
+    try:
+        info = os.stat(path)
+    except OSError as error:
+        raise _profile_io_error(error) from error
+    return stat.S_ISDIR(info.st_mode)
+
+
+def _walk_profile_directory(root: Path, parts: tuple[str, ...]) -> Path | None:
+    """Existing directory named by ``parts``. None when any component is missing.
+
+    A component that leaves the profile, or a last component that is not a
+    directory, is ``bad_args``. Nothing is created.
+    """
+
+    current = root
+    for part in parts:
+        current = current / part
+        info = _profile_lstat(current)
+        if info is None:
+            return None
+        if _profile_reparse(info):
+            raise _profile_escape()
+        try:
+            resolved = current.resolve(strict=True)
+        except (OSError, ValueError) as error:
+            raise _profile_io_error(error) from error
+        if not _under_root(root, resolved) or not _stat_is_dir(resolved):
+            raise _profile_escape()
+        current = resolved
+    return current
+
+
+def _ensure_profile_parent(root: Path, parent_parts: tuple[str, ...]) -> tuple[Path, list[Path]]:
+    """Walk parent components from ``root``, creating only missing directories.
+
+    An existing component must be a real directory that resolves under
+    ``root``. Each new directory is checked again after ``os.mkdir``.
+    """
+
+    current = root
+    created: list[Path] = []
+    try:
+        for part in parent_parts:
+            current = current / part
+            info = _profile_lstat(current)
+            if info is None:
+                try:
+                    os.mkdir(current)
+                except FileExistsError:
+                    pass
+                except OSError as error:
+                    raise _profile_io_error(error) from error
+                else:
+                    created.append(current)
+            current = _profile_directory(root, current)
+    except ToolError:
+        for folder in reversed(created):
+            try:
+                os.rmdir(folder)
+            except OSError:
+                pass
+        raise
+    return current, created
+
+
+class _Fileno:
+    """The smallest object ``_final_handle_path`` can read a descriptor from."""
+
+    def __init__(self, fileno: int) -> None:
+        self._fileno = fileno
+
+    def fileno(self) -> int:
+        return self._fileno
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    return os.path.normcase(os.path.normpath(str(left))) == os.path.normcase(os.path.normpath(str(right)))
+
+
+def _real_relative(root: Path, resolved: Path) -> str:
+    try:
+        relative = Path(os.path.normcase(str(resolved))).relative_to(Path(os.path.normcase(str(root))))
+    except ValueError as error:
+        raise _profile_escape(error) from error
+    return "/".join(relative.parts)
+
+
+def _require_allowed(root: Path, resolved: Path, access: str) -> None:
+    if not _under_root(root, resolved):
+        raise _profile_escape()
+    real_relative = _real_relative(root, resolved)
+    if not mod_adapters.profile_path_allowed(real_relative, access):
+        raise ToolError("path_not_allowed: profile path matches no adapter " + access + " glob")
+
+
+def _path_from_final_name(text: str) -> Path:
+    """Strip the ``\\\\?\\`` prefix ``GetFinalPathNameByHandleW`` returns."""
+
+    if text.startswith("\\\\?\\UNC\\"):
+        text = "\\\\" + text[8:]
+    elif text.startswith("\\\\?\\"):
+        text = text[4:]
+    return Path(text)
+
+
+@contextmanager
+def _held_profile_folder(root: Path, folder: Path) -> Iterator[Path]:
+    """Hold ``folder`` so it and its ancestors cannot be renamed.
+
+    Windows only. The share mode is read and write, not delete, so a rename
+    of this folder is a sharing violation and a rename of a folder above it
+    is access denied. Files inside can still be created, written, replaced
+    and deleted. The open follows a junction; the final path must still be
+    the folder the walk resolved, under ``root``.
+    """
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create.restype = ctypes.c_void_p
+    # FILE_LIST_DIRECTORY | FILE_TRAVERSE | SYNCHRONIZE, no OPEN_REPARSE_POINT.
+    raw = create(
+        str(folder),
+        0x0001 | 0x0020 | 0x00100000,
+        0x00000001 | 0x00000002,
+        None,
+        3,
+        0x02000000,
+        None,
+    )
+    invalid = ctypes.c_void_p(-1).value
+    if raw is None or raw == invalid:
+        err = ctypes.get_last_error()
+        raise _profile_io_error(OSError(err, os.strerror(err)))
+    try:
+        get_final = kernel.GetFinalPathNameByHandleW
+        get_final.argtypes = [
+            ctypes.c_void_p, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+        ]
+        get_final.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(32768)
+        written = get_final(raw, buffer, 32768, 0)
+        if written == 0 or written >= 32768:
+            err = ctypes.get_last_error()
+            raise _profile_io_error(OSError(err, "GetFinalPathNameByHandleW"))
+        final = _path_from_final_name(buffer.value)
+        if not _under_root(root, final) or not _same_path(final, folder):
+            raise _profile_escape()
+        yield folder
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(raw))
+
+
+def _write_all(descriptor: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    offset = 0
+    while offset < len(view):
+        written = os.write(descriptor, view[offset:])
+        if written <= 0:
+            raise OSError("os.write wrote no bytes")
+        offset += written
+
+
+def _remove_created_dirs(created_dirs: list[Path]) -> None:
+    for folder in reversed(created_dirs):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+
+
+def _profile_file_read(root: Path, parts: tuple[str, ...]) -> dict[str, Any]:
+    parent = _walk_profile_directory(root, parts[:-1])
+    if parent is None:
+        raise ToolError("file_not_found: profile file is missing")
+    with _held_profile_folder(root, parent):
+        target = parent / parts[-1]
+        info = _profile_lstat(target)
+        if info is None:
+            raise ToolError("file_not_found: profile file is missing")
+        if _profile_reparse(info) or not stat.S_ISREG(info.st_mode):
+            raise _profile_escape()
+        try:
+            handle = open(target, "rb")
+        except FileNotFoundError as error:
+            raise ToolError("file_not_found: profile file is missing") from error
+        except OSError as error:
+            raise _profile_io_error(error) from error
+        with handle:
+            try:
+                final = _final_handle_path(handle)
+            except log_tail.LogTailError as error:
+                raise _profile_io_error(error) from error
+            if not _under_root(root, final):
+                raise _profile_escape()
+            try:
+                stat_result = os.fstat(handle.fileno())
+            except OSError as error:
+                raise _profile_io_error(error) from error
+            if stat_result.st_nlink != 1:
+                raise _profile_escape()
+            _require_allowed(root, final, "read")
+            if stat_result.st_size > PROFILE_FILE_MAX_BYTES:
+                raise ToolError("file_too_large: profile file exceeds the read cap")
+            try:
+                payload = handle.read(PROFILE_FILE_MAX_BYTES + 1)
+            except OSError as error:
+                raise _profile_io_error(error) from error
+    if len(payload) > PROFILE_FILE_MAX_BYTES:
+        raise ToolError("file_too_large: profile file exceeds the read cap")
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeError as error:
+        raise ToolError("file_not_utf8: profile file is not UTF-8") from error
+    return {"bytes": len(payload), "content": text}
+
+
+def _profile_file_write(root: Path, parts: tuple[str, ...], payload: bytes) -> int:
+    parent, created_dirs = _ensure_profile_parent(root, parts[:-1])
+    parent_relative = _real_relative(root, parent)
+    requested = parts[-1] if parent_relative == "" else parent_relative + "/" + parts[-1]
+    if not mod_adapters.profile_path_allowed(requested, "write"):
+        _remove_created_dirs(created_dirs)
+        raise ToolError("path_not_allowed: profile path matches no adapter write glob")
+    target = parent / parts[-1]
+    info = _profile_lstat(target)
+    if info is not None:
+        if _profile_reparse(info) or not stat.S_ISREG(info.st_mode):
+            _remove_created_dirs(created_dirs)
+            raise _profile_escape()
+        try:
+            resolved = target.resolve(strict=True)
+        except (OSError, ValueError) as error:
+            _remove_created_dirs(created_dirs)
+            raise _profile_io_error(error) from error
+        try:
+            followed = os.stat(resolved)
+        except OSError as error:
+            _remove_created_dirs(created_dirs)
+            raise _profile_io_error(error) from error
+        if not stat.S_ISREG(followed.st_mode):
+            _remove_created_dirs(created_dirs)
+            raise _profile_escape()
+        try:
+            _require_allowed(root, resolved, "write")
+        except ToolError:
+            _remove_created_dirs(created_dirs)
+            raise
+    temporary: str | None = None
+    descriptor = -1
+    committed = False
+
+    def _drop_temporary() -> None:
+        nonlocal temporary, descriptor
+        if temporary is None or committed:
+            return
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        temporary = None
+
+    try:
+        with _held_profile_folder(root, parent):
+            descriptor, temporary = tempfile.mkstemp(prefix=".profile-", dir=parent)
+            try:
+                landed = _final_handle_path(_Fileno(descriptor))
+            except (log_tail.LogTailError, OSError) as error:
+                raise _profile_io_error(error) from error
+            if not _under_root(root, landed) or not _same_path(landed.parent, parent):
+                raise _profile_escape()
+            _write_all(descriptor, payload)
+            os.close(descriptor)
+            descriptor = -1
+            again = _walk_profile_directory(root, parts[:-1])
+            if again is None or not _same_path(again, parent):
+                raise _profile_escape()
+            os.replace(temporary, target)
+            temporary = None
+            committed = True
+            info_after = _profile_lstat(target)
+            if info_after is None:
+                return len(payload)
+            if (
+                _profile_reparse(info_after)
+                or not stat.S_ISREG(info_after.st_mode)
+                or info_after.st_nlink != 1
+            ):
+                raise _profile_escape()
+            try:
+                final = target.resolve(strict=True)
+            except FileNotFoundError:
+                return len(payload)
+            except (OSError, ValueError) as error:
+                raise _profile_io_error(error) from error
+            if not _under_root(root, final):
+                raise _profile_escape()
+            _require_allowed(root, final, "write")
+    except ToolError:
+        if not committed:
+            _drop_temporary()
+            _remove_created_dirs(created_dirs)
+        raise
+    except OSError as error:
+        if not committed:
+            _drop_temporary()
+            _remove_created_dirs(created_dirs)
+        raise _profile_io_error(error) from error
+    finally:
+        # Only the path mkstemp returned, and only until os.replace consumes it.
+        _drop_temporary()
+    return len(payload)
+
+
+def _profile_file_list(root: Path, parts: tuple[str, ...], relative: str) -> list[dict[str, Any]]:
+    folder = _walk_profile_directory(root, parts)
+    if folder is None:
+        return []
+    folder_relative = _real_relative(root, folder)
+    files: list[dict[str, Any]] = []
+    with _held_profile_folder(root, folder):
+        try:
+            iterator = os.scandir(folder)
+        except OSError as error:
+            raise _profile_io_error(error) from error
+        with iterator:
+            for entry in iterator:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    info = os.lstat(entry.path)
+                except OSError:
+                    continue
+                if info.st_nlink != 1 or _profile_reparse(info) or not stat.S_ISREG(info.st_mode):
+                    continue
+                listed = relative + "/" + entry.name
+                policy = entry.name if folder_relative == "" else folder_relative + "/" + entry.name
+                if not mod_adapters.profile_path_allowed(policy, "read"):
+                    continue
+                files.append({"path": listed, "bytes": info.st_size})
+        again = _walk_profile_directory(root, parts)
+        if again is None or not _same_path(again, folder):
+            raise _profile_escape()
+    files.sort(key=lambda item: item["path"])
+    return files
+
+
+def _profile_file_io(root: Path, mode: str, parts: tuple[str, ...], relative: str, payload: bytes | None) -> dict[str, Any]:
+    if mode == "read":
+        read = _profile_file_read(root, parts)
+        return {"ok": True, "mode": "read", "path": relative, "bytes": read["bytes"], "content": read["content"]}
+    if mode == "write":
+        written = _profile_file_write(root, parts, payload if payload is not None else b"")
+        return {"ok": True, "mode": "write", "path": relative, "bytes": written}
+    return {
+        "ok": True,
+        "mode": "list",
+        "path": relative,
+        "files": _profile_file_list(root, parts, relative),
+    }
+
+
+async def execute_profile_file(
+    runtime: Any,
+    *,
+    mode: str,
+    path: str,
+    content: Any = None,
+    config: Any = None,
+) -> dict[str, Any]:
+    """List, read or write one file under the owned run's server profile.
+
+    Python only: the bridge is never called. Policy runs before any profile
+    IO, and a path outside an adapter glob is refused without revealing
+    whether the file exists. The live profile is refused fail-closed.
+    """
+
+    if sys.platform != "win32":
+        raise ToolError("platform_unsupported: profile_file needs Windows")
+    if mode not in _PROFILE_FILE_MODES:
+        raise ToolError("bad_args: mode must be list, read or write")
+    if mode == "write":
+        if type(content) is not str:
+            raise ToolError("bad_args: write requires content to be a string")
+    elif content is not None:
+        raise ToolError("bad_args: read and list take no content")
+    parts = _profile_file_parts(path)
+    relative = "/".join(parts)
+    for segment in parts:
+        if re.search(r"~[0-9]", segment):
+            raise ToolError("bad_args: profile path has a short-name segment")
+    if mode == "read" and not mod_adapters.profile_path_allowed(relative, "read"):
+        raise ToolError("path_not_allowed: profile path matches no adapter read glob")
+    if mode == "write" and not mod_adapters.profile_path_allowed(relative, "write"):
+        raise ToolError("path_not_allowed: profile path matches no adapter write glob")
+    payload: bytes | None = None
+    if mode == "write":
+        try:
+            payload = content.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ToolError("bad_args: content must be valid UTF-8 text") from error
+        if len(payload) > PROFILE_FILE_MAX_BYTES:
+            raise ToolError("file_too_large: profile file exceeds the write cap")
+    if _is_client_authority(config, runtime):
+        await _refresh_serving_live_profile_no_spawn(runtime, LIVENESS_STATUS_TIMEOUT_S)
+    if not _serving_live_known(runtime) or _serving_live_enabled(config, runtime):
+        raise ToolError(LIVE_PROFILE_REFUSED)
+    _token, lease_id = _held_lease(runtime)
+    session = _caller_session_id(runtime)
+    run = _one_owned_run(await _lifecycle_runs(runtime), session, lease_id)
+
+    def _resolve(stop: Any) -> Path:
+        del stop
+        return _profile_root(Path(_profiles_dir_for_role(run, "server")))
+
+    root = await asyncio.to_thread(_resolve, None)
+
+    def _operate(stop: Any) -> dict[str, Any]:
+        del stop
+        return _profile_file_io(root, mode, parts, relative, payload)
+
+    return await asyncio.to_thread(_operate, None)
 
 
 def _read_contained_handle(
@@ -8563,6 +9088,36 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     # Keyed by run_id (or "__all__" when run_id is None) so cursors do not
     # cross between runs.
     log_marker_state: dict[str, str] = {}
+
+    @app.tool(
+        description=(
+            "List, read or write one file under the SERVER profile of the "
+            "single run the caller's lease owns. Python only: this never calls "
+            "the bridge. mode is list, read or write. path is relative to that "
+            "profile. read and list use the read globs of a mod adapter's "
+            "profile_paths; write uses the write globs. deny always wins, and "
+            "matching is case-insensitive, and the decision is taken again on "
+            "the real on-disk names. No junction, link or multiply-linked "
+            "file anywhere in the path, and no 8.3 short name (a segment with "
+            "'~' and a digit is bad_args). "
+            f"Read and write are capped at {PROFILE_FILE_MAX_BYTES} bytes. "
+            "write creates missing folders inside the profile. Windows only: "
+            "the folder is held open for the whole operation so it cannot be "
+            "renamed or swapped. Refused under the live profile. Errors: "
+            "bad_args, path_not_allowed, file_too_large, file_not_found, "
+            "file_not_utf8, profile_io_error (an ordinary OS failure, such as "
+            "a file the game holds open), lease_required, no_active_run, "
+            "profile_unresolved, live_profile_refused, platform_unsupported."
+        )
+    )
+    async def profile_file(
+        mode: Literal["list", "read", "write"],
+        path: StrictStr,
+        content: StrictStr | None = None,
+    ) -> dict[str, Any]:
+        return await execute_profile_file(
+            runtime, mode=mode, path=path, content=content, config=config
+        )
 
     @app.tool(
         description=(
@@ -13271,7 +13826,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "first three rows of a forced get-in from 6 m), "
             "vehicle_type (Transport.GetType() or ClassName(), or '-' on foot), "
             "and vehicle_class (one of five classes: none, ground for Car or "
-            "Motorbike, water for Boat, aircraft for Helicopter, or unknown). "
+            "Motorbike, water for Boat, aircraft for Helicopter, or unknown; "
+            "a vehicle_type listed in a mod adapter's types reports that "
+            "adapter's family, so LFHeli helicopters report aircraft, instead "
+            "of the engine class). "
             "Gap kinds in strict precedence order: first_sample (no prior sample "
             "for this uid in this trace), clock_not_monotonic (tick_ms <= previous "
             "tick_ms), subject_absent (now_pass - previous_pass > 1, uid missed at "
@@ -14223,11 +14781,15 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "lookback_lines can match text already in the file; a boundary "
             "marker (or lookback_lines=0, then the returned cursor) does not. "
             "entity_state requires "
-            "entity={type,pos,radius,field,equals}; it polls server telemetry_read "
+            "entity={type,pos,radius,field} plus exactly one of equals, at_least "
+            "or at_most; it polls server telemetry_read "
             "object_at with an exact type and radius in (0,50]. field is found "
             "(bool), health01 (0..1), attachment_count, cargo_count or items_total "
-            "(non-negative int). Equality only, no float tolerance. Absence "
-            "satisfies only found=false; missing state and bridge errors abort. "
+            "(non-negative int). at_least and at_most are thresholds only for "
+            "health01 and the three counts, and they are inclusive. Equality "
+            "only otherwise, no float tolerance. Absence never satisfies a "
+            "threshold, including at_most 0; absence satisfies only found=false. "
+            "Missing state and bridge errors abort. "
             "Inventory counts are immediate, not recursive. Querying existence "
             "inherits the engine streaming limits of object_at. This does not "
             "read arbitrary mod members, sorter power, or client SyncVars. "
