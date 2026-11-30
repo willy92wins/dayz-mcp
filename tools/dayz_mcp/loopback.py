@@ -36,6 +36,7 @@ from dayz_mcp import (
     daemon_credential,
     loadout,
     loot_los_cone,
+    mod_adapters,
     orphan_guard,
     pinned_keyfile,
     player_move,
@@ -1774,6 +1775,98 @@ _AI_ORDER_VALIDATORS: dict[str, _FieldValidator] = {
 }
 
 
+# telemetry_read object_at may carry the adapter's mod request. Caps mirror
+# MCPBridge.c TELEMETRY_MOD_MAX_CLASSES and TELEMETRY_MOD_MAX_FIELDS. A getter
+# is a method call on a live object and telemetry_read takes no lease, so the
+# pair is accepted only when it is exactly bridge_mod_args for args["type"].
+TELEMETRY_MOD_MAX_FIELDS = 32
+TELEMETRY_MOD_MAX_CLASSES = 8
+_TELEMETRY_MOD_TYPES = frozenset({"float", "int", "bool", "string"})
+_TELEMETRY_MOD_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TELEMETRY_READ_VARIANTS = (
+    _schema_variant(
+        required=("mode", "type", "pos", "radius"),
+        validators={
+            "mode": _equal_to("object_at"),
+            "type": _is_non_empty_string,
+            "pos": _is_real_vector3,
+            "radius": _SAFE_OBJECT_AT_RADIUS,
+        },
+    ),
+    _schema_variant(
+        required=("mode", "path", "max_lines"),
+        validators={
+            "mode": _equal_to("fixture_jsonl"),
+            "path": _is_string,
+            "max_lines": _integer_in_range(),
+        },
+    ),
+)
+
+
+def _telemetry_mod_identifier(value: object) -> bool:
+    return isinstance(value, str) and _TELEMETRY_MOD_IDENT.fullmatch(value) is not None
+
+
+def _telemetry_mod_request_shape(args: dict) -> bool:
+    """Both lists, within the caps, each spec closed. Caps are checked first."""
+    classes = args.get("mod_classes")
+    fields = args.get("mod_fields")
+    if type(classes) is not list or type(fields) is not list:
+        return False
+    if not 1 <= len(classes) <= TELEMETRY_MOD_MAX_CLASSES:
+        return False
+    if not 1 <= len(fields) <= TELEMETRY_MOD_MAX_FIELDS:
+        return False
+    if any(not _telemetry_mod_identifier(name) for name in classes):
+        return False
+    for spec in fields:
+        if type(spec) is not dict:
+            return False
+        keys = set(spec)
+        has_var = "var" in keys
+        has_getter = "getter" in keys
+        if has_var == has_getter:
+            return False
+        if keys != {"name", "type", "var"} and keys != {"name", "type", "getter"}:
+            return False
+        if not _telemetry_mod_identifier(spec.get("name")):
+            return False
+        if spec.get("type") not in _TELEMETRY_MOD_TYPES:
+            return False
+        slot = spec.get("var") if has_var else spec.get("getter")
+        if not _telemetry_mod_identifier(slot):
+            return False
+    return True
+
+
+def _validate_telemetry_read_args(args: dict) -> tuple[bool, str | None]:
+    """The closed telemetry_read variants, then an object_at mod request.
+
+    A payload that matches a variant is accepted as before. mod_classes and
+    mod_fields travel together or not at all; when they travel they must be
+    exactly mod_adapters.bridge_mod_args(args["type"]).
+    """
+    if not isinstance(args, dict):
+        return False, "bad_args"
+    keys = set(args)
+    if any(_matches_schema_variant(args, keys, variant) for variant in _TELEMETRY_READ_VARIANTS):
+        return True, None
+    if keys != {"mode", "type", "pos", "radius", "mod_classes", "mod_fields"}:
+        return False, "bad_args"
+    base = {key: args[key] for key in ("mode", "type", "pos", "radius")}
+    if not _matches_schema_variant(base, set(base), _TELEMETRY_READ_VARIANTS[0]):
+        return False, "bad_args"
+    if not _telemetry_mod_request_shape(args):
+        return False, "bad_args"
+    expected = mod_adapters.bridge_mod_args(args.get("type"))
+    if expected is None:
+        return False, "bad_args"
+    if args["mod_classes"] != expected["mod_classes"] or args["mod_fields"] != expected["mod_fields"]:
+        return False, "bad_args"
+    return True, None
+
+
 # Command schemas keep the authenticated ingress contract in one place. Variants
 # preserve alternate payload shapes without duplicating command dispatch logic.
 _COMMAND_ARG_SCHEMAS: dict[str, _CommandSchema] = {
@@ -2707,24 +2800,11 @@ _COMMAND_ARG_SCHEMAS: dict[str, _CommandSchema] = {
         )
     ),
     # object_at also carries wait_for(entity_state)'s probe (_entity_wait_request).
+    # The variants stay closed. _validate_telemetry_read_args applies them first,
+    # then the optional mod_classes/mod_fields pair.
     "telemetry_read": _command_schema(
-        _schema_variant(
-            required=("mode", "type", "pos", "radius"),
-            validators={
-                "mode": _equal_to("object_at"),
-                "type": _is_non_empty_string,
-                "pos": _is_real_vector3,
-                "radius": _SAFE_OBJECT_AT_RADIUS,
-            },
-        ),
-        _schema_variant(
-            required=("mode", "path", "max_lines"),
-            validators={
-                "mode": _equal_to("fixture_jsonl"),
-                "path": _is_string,
-                "max_lines": _integer_in_range(),
-            },
-        ),
+        *_TELEMETRY_READ_VARIANTS,
+        delegated=_validate_telemetry_read_args,
     ),
     "query_get_in_condition": _command_schema(
         _schema_variant(

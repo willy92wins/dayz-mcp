@@ -1196,6 +1196,7 @@ class TelemetryHealthGuardTest(unittest.TestCase):
             "Car": no_cast,
             "GetVelocity": lambda _found: (0.0, 0.0, 0.0),
             "VectorToArray": lambda _vec, _arr: None,
+            "PopulateTelemetryTransport": lambda _found, _telemetry: None,
         }
         _health_readable_into(source, self.namespace)
         self.populate = translate(
