@@ -8525,6 +8525,24 @@ class MCPBridge : Managed
 		}
 	}
 
+	// Config ancestry first (Object.IsKindOf). A script base such as LFHeli_Base
+	// has no config class, so the same name is also tried as a script typename.
+	protected bool ModClassMatches(Object found, string className)
+	{
+		if (found.IsKindOf(className))
+		{
+			return true;
+		}
+
+		typename scriptType = className.ToType();
+		if (scriptType && found.IsInherited(scriptType))
+		{
+			return true;
+		}
+
+		return false;
+	}
+
 	// Adapter fields requested on this read. Nothing requested is nothing reported.
 	// Written in the subset tests/enforce_subset_helpers.py translates: while only,
 	// one declaration of each local, and ! on a whole operand.
@@ -8543,7 +8561,7 @@ class MCPBridge : Managed
 			while (classIndex < validation.mod_classes.Count())
 			{
 				className = validation.mod_classes.Get(classIndex);
-				if (found.IsKindOf(className))
+				if (ModClassMatches(found, className))
 				{
 					matched = true;
 				}
