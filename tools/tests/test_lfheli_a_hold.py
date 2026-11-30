@@ -39,8 +39,15 @@ from types import SimpleNamespace
 
 from dayz_mcp import dayz_test_tool, log_tail, server  # noqa: E402
 from dayz_mcp.server import ToolError  # noqa: E402
-from tests.test_lfheli_a_adapters import LFHELI, _doc, _run, _Runtime  # noqa: E402
-from tests.test_lfheli_a_hardening import OUTSIDE_ORIGINAL, OUTSIDE_SECRET, _short_name  # noqa: E402
+from tests.lfheli_a_helpers import (  # noqa: E402
+    LFHELI,
+    OUTSIDE_ORIGINAL,
+    OUTSIDE_SECRET,
+    _doc,
+    _run,
+    _Runtime,
+    _short_name,
+)
 
 WINDOWS = sys.platform == "win32"
 

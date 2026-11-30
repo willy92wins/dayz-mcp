@@ -39,28 +39,21 @@ if str(TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import dayz_test_tool, server  # noqa: E402
 from dayz_mcp.server import ServerConfig, ToolError  # noqa: E402
-from tests.test_lfheli_a_adapters import LFHELI, _doc, _run, _Runtime  # noqa: E402
+from tests.lfheli_a_helpers import (  # noqa: E402
+    LFHELI,
+    OUTSIDE_ORIGINAL,
+    OUTSIDE_SECRET,
+    _doc,
+    _run,
+    _Runtime,
+    _short_name,
+)
 
 WINDOWS = sys.platform == "win32"
-OUTSIDE_SECRET = '{"secret": 1}'
-OUTSIDE_ORIGINAL = "OUTSIDE-ORIGINAL"
 
 
 def _ma():
     return importlib.import_module("dayz_mcp.mod_adapters")
-
-
-def _short_name(path: Path) -> str:
-    import ctypes
-    from ctypes import wintypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-    kernel32.GetShortPathNameW.restype = wintypes.DWORD
-    buffer = ctypes.create_unicode_buffer(1024)
-    if kernel32.GetShortPathNameW(str(path), buffer, 1024) == 0:
-        return path.name
-    return Path(buffer.value).name
 
 
 class _ExclusiveHandle:
