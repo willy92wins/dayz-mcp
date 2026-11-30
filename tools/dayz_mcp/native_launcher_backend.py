@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import ctypes
 import tempfile
 import threading
@@ -19,7 +20,11 @@ from dayz_mcp.native_debug_state import (
     NativeDebugEvent,
     NativeDebugState,
 )
-from dayz_mcp.native_broker_protocol import BrokerKind
+from dayz_mcp.native_broker_protocol import (
+    BrokerKind,
+    BrokerProtocolError,
+    decode_request,
+)
 from dayz_mcp.native_child_announcement import ChildAnnouncement, ChildAnnouncementDecoder
 
 
@@ -1252,6 +1257,95 @@ def _captured_addon_builder_path(image_authority: object) -> str | None:
     return paths[0]
 
 
+_SUPERVISOR_BUILD_PATHS: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "dayz_mcp_supervisor_build_paths", default=None
+)
+
+
+def publish_supervisor_build_paths(target: str, temp: str) -> contextvars.Token:
+    """Paths the Windows supervisor locks. The transaction publishes them."""
+
+    return _SUPERVISOR_BUILD_PATHS.set((target, temp))
+
+
+def reset_supervisor_build_paths(token: contextvars.Token) -> None:
+    _SUPERVISOR_BUILD_PATHS.reset(token)
+
+
+def _decode_supervisor_request_body(
+    canonical_request: bytes,
+) -> dict[str, object] | None:
+    """Decode a DZM1 PRIVATE_WORKER frame, or an explicit raw JSON object."""
+
+    import json
+
+    if type(canonical_request) is not bytes or not canonical_request:
+        return None
+    if canonical_request.startswith(b"DZM1"):
+        try:
+            decoded = decode_request(canonical_request)
+        except BrokerProtocolError:
+            return None
+        if decoded.kind is not BrokerKind.PRIVATE_WORKER:
+            return None
+        raw_body = decoded.stdin
+    elif canonical_request.startswith(b"{"):
+        raw_body = canonical_request
+    else:
+        return None
+    try:
+        body = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _supervisor_build_byte(
+    canonical_request: bytes,
+    build_paths: tuple[str, str] | None = None,
+) -> list[int] | None:
+    """Hold byte 1 for the request's build paths. ``[]`` when there is no build.
+
+    Production passes a DZM1 ``PRIVATE_WORKER`` frame; unit tests may also pass
+    the raw canonical JSON object explicitly. Unreadable frames, non-JSON
+    bodies, and build requests without published paths fail closed (``None``).
+    """
+
+    from dayz_mcp.server_cli import try_hold_supervisor_byte
+
+    body = _decode_supervisor_request_body(canonical_request)
+    if body is None:
+        return None
+    build_flag = body.get("build")
+    if build_flag is not None and type(build_flag) is not bool:
+        return None
+    if build_flag is False:
+        return []
+    published = build_paths if build_paths is not None else _SUPERVISOR_BUILD_PATHS.get()
+    if published is not None:
+        target, temp = published
+    else:
+        target = body.get("target")
+        temp = body.get("temp")
+    if build_flag is True:
+        if (
+            not isinstance(target, str)
+            or not isinstance(temp, str)
+            or not target
+            or not temp
+        ):
+            return None
+        root = body.get("shared_lock_root")
+        root_path = Path(root) if isinstance(root, str) and root else None
+        held = try_hold_supervisor_byte(target, temp, root=root_path)
+        return held if held else None
+    if not isinstance(target, str) or not isinstance(temp, str) or not target or not temp:
+        return []
+    root = body.get("shared_lock_root")
+    root_path = Path(root) if isinstance(root, str) and root else None
+    return try_hold_supervisor_byte(target, temp, root=root_path)
+
+
 def _supervise_created_launcher(
     created: CreatedRegisteredLauncher,
     *,
@@ -1260,6 +1354,7 @@ def _supervise_created_launcher(
     image_authority: _DebugImageAuthority,
     cancel_signal: threading.Event,
     output_sink: Callable[[str, bytes], None] | None = None,
+    build_paths: tuple[str, str] | None = None,
 ) -> int:
     start_deadline = time.monotonic() + _LAUNCHER_START_SECONDS
     request_write_handle = runtime_pipes.stdin_write
@@ -1283,6 +1378,7 @@ def _supervise_created_launcher(
     descendant_started = False
     addon_builder_pids: set[int] = set()
     addon_helper_pids: set[int] = set()
+    supervisor_byte: list[int] | None = None
     addon_helper_launches = 0
     cleanup_complete = False
     second_wait_ran = False
@@ -1515,6 +1611,23 @@ def _supervise_created_launcher(
                 event,
                 current_thread_id=creator_thread_id,
             )
+            if (
+                accepted_direct_kind == BrokerKind.ADDON_BUILDER
+                and not decision.close_job_first
+                and decision.failure_code is None
+                and supervisor_byte is None
+            ):
+                held = _supervisor_build_byte(
+                    canonical_request, build_paths=build_paths
+                )
+                if held is None:
+                    accepted_direct_kind = None
+                    if failure is None:
+                        failure = "build_lock_byte1_busy"
+                    created.close_job()
+                    drain_deadline = time.monotonic() + _DEBUG_DRAIN_SECONDS
+                elif held:
+                    supervisor_byte = held
             if decision.close_job_first:
                 if failure is None:
                     failure = "native_debug_gate_rejected"
@@ -1675,6 +1788,11 @@ def _supervise_created_launcher(
                 )
         raise
     finally:
+        if supervisor_byte is not None:
+            from dayz_mcp.server_cli import release_supervisor_byte
+
+            release_supervisor_byte(supervisor_byte)
+            supervisor_byte = None
         if request_writer is not None and not request_writer.done:
             request_writer.cancel()
             request_writer.join(_DEBUG_DRAIN_SECONDS)
@@ -1746,6 +1864,8 @@ async def launch_registered_native(
     loop = asyncio.get_running_loop()
     result: asyncio.Future[int] = loop.create_future()
     cancel_signal = threading.Event()
+    # ContextVar values do not cross Thread. Capture on this task and pass them in.
+    published_build_paths = _SUPERVISOR_BUILD_PATHS.get()
 
     def worker() -> None:
         pipes: NativeRuntimePipes | None = None
@@ -1765,6 +1885,7 @@ async def launch_registered_native(
                 image_authority=image_authority,
                 cancel_signal=cancel_signal,
                 output_sink=output_sink,
+                build_paths=published_build_paths,
             )
         except NativeLauncherBackendError as error:
             completion = (_set_future_error, error)

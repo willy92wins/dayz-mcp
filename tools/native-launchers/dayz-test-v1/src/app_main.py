@@ -62,8 +62,10 @@ def _write_worker_terminal(
     attestation: dict[str, object] | None = None,
     storage_recovery_reason: str | None = None,
     storage_recovery_hint: str | None = None,
+    build_completed: bool = False,
 ) -> None:
     body: dict[str, object] = {
+        "build_completed": build_completed is True,
         "cleanup_degraded": cleanup_degraded,
         "error_code": error_code,
         "exit_code": exit_code,
@@ -277,7 +279,12 @@ async def _worker_main() -> int:
         except asyncio.CancelledError:
             pass
     _write_worker_terminal(
-        result.exit_code, result.run_id, None, False, attestation=result.attestation
+        result.exit_code,
+        result.run_id,
+        None,
+        False,
+        attestation=result.attestation,
+        build_completed=result.build_completed,
     )
     return result.exit_code
 
@@ -384,6 +391,7 @@ def main() -> int:
                     attestation,
                     storage_recovery_reason,
                     storage_recovery_hint,
+                    build_completed=getattr(error, "build_completed", False) is True,
                 )
             except BaseException:
                 pass

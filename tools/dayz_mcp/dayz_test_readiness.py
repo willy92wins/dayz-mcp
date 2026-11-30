@@ -133,6 +133,8 @@ async def wait_for_owned_udp(
                 {"command": "status", "launch_operation_id": None, "run_id": run_id},
             )
             response = await broker.invoke(frame)
+            if monotonic() >= deadline:
+                return ReadinessResult(False, "readiness_timeout")
             pid, error_code = _server_pid(response, run_id)
             if error_code is not None:
                 return ReadinessResult(False, error_code)
@@ -151,6 +153,8 @@ async def wait_for_owned_udp(
             ):
                 return ReadinessResult(False, "readiness_udp_foreign_owner")
             if bound and all(owner == pid for owner in owners):
+                if monotonic() >= deadline:
+                    return ReadinessResult(False, "readiness_timeout")
                 return ReadinessResult(True, None)
             remaining = deadline - monotonic()
             if remaining <= 0.0:

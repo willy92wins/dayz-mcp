@@ -280,8 +280,21 @@ class _Fixture:
         )
 
 
+def _frame_phase(request: native_broker_protocol.BrokerRequest) -> str | None:
+    if not request.stdin:
+        return None
+    try:
+        body = json.loads(request.stdin.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    phase = body.get("start_phase")
+    return phase if isinstance(phase, str) else None
+
+
 class _RecordingBroker:
-    """Answers the AddonBuilder frame and the server start the worker sends after it.
+    """Answers the reserve/status/commit/stop lifecycle frames and the AddonBuilder frame.
 
     At the AddonBuilder frame it records the payload and what the folder of the
     source it names holds at that moment, which is when binarize walks it.
@@ -293,14 +306,31 @@ class _RecordingBroker:
         build_result: dict[str, object] | None = None,
         build_error: BaseException | None = None,
     ) -> None:
+        self.requests: list[native_broker_protocol.BrokerRequest] = []
         self.kinds: list[native_broker_protocol.BrokerKind] = []
         self.addon_payloads: list[dict[str, object]] = []
         self.stage_views: list[dict[str, tuple[bool, str, bool]]] = []
+        self.reserved_run_id: str | None = None
         self.build_result = dict(BUILT if build_result is None else build_result)
         self.build_error = build_error
 
+    def steps(
+        self,
+    ) -> list[tuple[native_broker_protocol.BrokerKind, str | None, str | None]]:
+        return [
+            (
+                request.kind,
+                request.payload.get("command")
+                if isinstance(request.payload.get("command"), str)
+                else None,
+                _frame_phase(request),
+            )
+            for request in self.requests
+        ]
+
     async def invoke(self, frame: bytes) -> dict[str, object]:
         request = native_broker_protocol.decode_request(frame)
+        self.requests.append(request)
         self.kinds.append(request.kind)
         if request.kind is native_broker_protocol.BrokerKind.ADDON_BUILDER:
             self.addon_payloads.append(dict(request.payload))
@@ -308,8 +338,33 @@ class _RecordingBroker:
             if self.build_error is not None:
                 raise self.build_error
             return dict(self.build_result)
-        if request.payload.get("command") in {"start", "ack"}:
-            return {"ok": True, "state": "RUNNING", "run_id": request.payload["run_id"]}
+        command = request.payload.get("command")
+        run_id = request.payload.get("run_id")
+        if command == "start":
+            if _frame_phase(request) == "reserve":
+                self.reserved_run_id = run_id if isinstance(run_id, str) else None
+                return {
+                    "ok": True,
+                    "state": "STARTING",
+                    "starting_phase": "reserved",
+                    "run_id": run_id,
+                }
+            return {"ok": True, "state": "RUNNING", "run_id": run_id}
+        if command == "status":
+            return {
+                "ok": True,
+                "runs": [
+                    {
+                        "run_id": run_id or self.reserved_run_id,
+                        "state": "STARTING",
+                        "starting_phase": "reserved",
+                    }
+                ],
+            }
+        if command == "ack":
+            return {"ok": True, "state": "RUNNING", "run_id": run_id}
+        if command == "stop":
+            return {"ok": True, "state": "EXITED", "run_id": run_id}
         return {"ok": True}
 
 
@@ -398,6 +453,17 @@ class _StageTestCase(unittest.TestCase):
         self.assertEqual(os.listdir(self.fixture.private_temp), [])
         self.assertEqual(os.listdir(self.fixture.decoy_temp), [])
 
+    def assert_reserved_then_stopped_without_builder(self, broker: _RecordingBroker) -> None:
+        self.assertEqual(
+            broker.steps(),
+            [
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start", "reserve"),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "status", None),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "stop", None),
+            ],
+        )
+        self.assertNotIn(native_broker_protocol.BrokerKind.ADDON_BUILDER, broker.kinds)
+
 
 class BuildStageFrameTest(_StageTestCase):
     def test_binarize_build_runs_from_a_stage_of_junctions_gone_after_the_call(self) -> None:
@@ -408,11 +474,13 @@ class BuildStageFrameTest(_StageTestCase):
 
         self.assertEqual(result, dayz_test_worker.WorkerResult(0, RUN_ID))
         self.assertEqual(
-            broker.kinds,
+            broker.steps(),
             [
-                native_broker_protocol.BrokerKind.ADDON_BUILDER,
-                native_broker_protocol.BrokerKind.LIFECYCLE_CLI,
-                native_broker_protocol.BrokerKind.LIFECYCLE_CLI,
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start", "reserve"),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "status", None),
+                (native_broker_protocol.BrokerKind.ADDON_BUILDER, None, None),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start", "commit"),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "ack", None),
             ],
         )
         stage = self._stage_of(broker)
@@ -541,7 +609,15 @@ class BuildStageCleanupTest(_StageTestCase):
             self._execute(broker)
 
         self.assertEqual(raised.exception.code, "build_failed")
-        self.assertEqual(broker.kinds, [native_broker_protocol.BrokerKind.ADDON_BUILDER])
+        self.assertEqual(
+            broker.steps(),
+            [
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start", "reserve"),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "status", None),
+                (native_broker_protocol.BrokerKind.ADDON_BUILDER, None, None),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "stop", None),
+            ],
+        )
         self.assertEqual(broker.stage_views, [self.fixture.expected_stage()])
         self.assertFalse(os.path.lexists(self._stage_of(broker)))
         self.assert_no_stage_left()
@@ -618,7 +694,7 @@ class BuildStageFailsClosedTest(_StageTestCase):
         code: str,
     ) -> None:
         self.assertEqual(error.code, code)
-        self.assertEqual(broker.kinds, [])
+        self.assert_reserved_then_stopped_without_builder(broker)
         self.assert_no_stage_left()
         self.assert_trees_untouched()
 
@@ -734,7 +810,7 @@ class PrivateTempTest(_StageTestCase):
                         self._execute(broker)
 
                 self.assertEqual(raised.exception.code, "build_stage_unavailable")
-                self.assertEqual(broker.kinds, [])
+                self.assert_reserved_then_stopped_without_builder(broker)
                 self.assertEqual(mkdtemp.call_args_list, [])
                 self.assertEqual(
                     {folder: _stage_folders(folder) - before[folder] for folder in folders},
@@ -756,7 +832,7 @@ class PrivateTempTest(_StageTestCase):
             [call.kwargs.get("dir") for call in mkdtemp.call_args_list],
             [str(self.fixture.private_temp)],
         )
-        self.assertEqual(broker.kinds, [])
+        self.assert_reserved_then_stopped_without_builder(broker)
         self.assert_no_stage_left()
         self.assert_trees_untouched()
 
@@ -775,7 +851,7 @@ class SourceLinkTest(_StageTestCase):
         with self.assertRaises(dayz_test_worker.DayzTestWorkerError) as raised:
             self._execute(broker, has_assets=lambda _source: True)
         self.assertEqual(raised.exception.code, "build_source_link_outside")
-        self.assertEqual(broker.kinds, [])
+        self.assert_reserved_then_stopped_without_builder(broker)
         self.assert_no_stage_left()
         self.assert_trees_untouched()
 
@@ -845,7 +921,7 @@ class ClosureTest(_StageTestCase):
         with self.assertRaises(dayz_test_worker.DayzTestWorkerError) as raised:
             self._execute(broker)
         self.assertEqual(raised.exception.code, "build_source_link_outside")
-        self.assertEqual(broker.kinds, [])
+        self.assert_reserved_then_stopped_without_builder(broker)
         self.assert_no_stage_left()
         self.assert_trees_untouched()
 

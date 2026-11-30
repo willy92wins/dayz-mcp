@@ -156,8 +156,18 @@ def idle_hold_probe(
             or not callable(signal_fn)
         ):
             return False
+        catalog = list(manifest.list_runs())
+        if not catalog:
+            return True
+        for run in catalog:
+            if (
+                getattr(run, "owner_session_id", None) == session_id
+                and getattr(run, "owner_lease_id", None) == lease_id
+                and getattr(run, "state", None) in {"STARTING", "STOPPING", "UNRECONCILED"}
+            ):
+                return False
         owned: list[str] = []
-        for run in manifest.list_runs():
+        for run in catalog:
             if (
                 getattr(run, "owner_session_id", None) == session_id
                 and getattr(run, "owner_lease_id", None) == lease_id
@@ -168,7 +178,13 @@ def idle_hold_probe(
                     return False
                 owned.append(run_id)
         if not owned:
-            return False
+            # EXITED rows are not this lease's work. A live row on another
+            # lease, another session, or an ownerless idle run still holds
+            # the box, so this lease is not work-idle.
+            live = {"RUNNING", "RUNNING_IDLE", "STARTING", "STOPPING", "UNRECONCILED"}
+            if any(getattr(run, "state", None) in live for run in catalog):
+                return False
+            return True
         for run_id in owned:
             if has_bound(run_id) is not True:
                 return False
@@ -215,7 +231,7 @@ def recover_unacknowledged_before_listen(
         if (
             getattr(run, "launch_operation_id", None) is None
             or getattr(run, "launch_acknowledged", True) is not False
-            or getattr(run, "state", "EXITED") == "EXITED"
+            or getattr(run, "state", "EXITED") in {"EXITED", "STARTING"}
         ):
             continue
         session_id = getattr(run, "owner_session_id", None)
@@ -840,12 +856,18 @@ def _activate_server_coordination(
         for run in runs
         if run.state == "RUNNING" and run.owner_session_id is not None
     ]
+    restart_retired = [
+        run.run_id
+        for run in runs
+        if run.state == "STARTING" and getattr(run, "starting_phase", None) == "reserved"
+    ]
     restart_transient = [
         run.run_id
         for run in runs
-        if run.state in {"STARTING", "STOPPING"}
+        if run.state == "STOPPING"
+        or (run.state == "STARTING" and getattr(run, "starting_phase", None) != "reserved")
     ]
-    if restart_owned or restart_transient:
+    if restart_owned or restart_transient or restart_retired:
         if bounded_io(
             audit_writer.write,
             {
@@ -854,6 +876,7 @@ def _activate_server_coordination(
                 "duration_s": 0.0,
                 "decision": "recover_interrupted_lifecycle",
                 "released_run_ids": sorted(restart_owned),
+                "retired_run_ids": sorted(restart_retired),
                 "unreconciled_run_ids": sorted(restart_transient),
             },
         ) is not True:
@@ -876,6 +899,20 @@ def _activate_server_coordination(
     state.audit_writer = audit_writer
     state.retail_probe = orphan_guard.snapshot_retail_processes
     state.lifecycle = lifecycle
+
+    def _box_run_active(run_id: str) -> bool:
+        manifest = getattr(lifecycle, "manifest", None)
+        if manifest is None:
+            return False
+        row = manifest.get(run_id)
+        if row is None:
+            return False
+        return row.state == "STARTING" and row.starting_phase in {
+            "reserved",
+            "spawning",
+        }
+
+    coordinator._box_run_active = _box_run_active
 
 
 # F2.3: this process caches its modules IN MEMORY at import time, so editing one
@@ -1165,6 +1202,12 @@ def install_run_reaper(
         while stop is None or not stop.is_set():
             try:
                 reaped = lifecycle.reap_dead_runs()
+                expire = getattr(lifecycle, "expire_due_starting", None)
+                if callable(expire):
+                    expire()
+                refresh = getattr(lifecycle, "refresh_starting_claims", None)
+                if callable(refresh):
+                    refresh()
             except Exception as exc:  # never let a bad pass kill the reaper thread
                 log(f"REAPER: pass failed: {exc}")
                 reaped = []

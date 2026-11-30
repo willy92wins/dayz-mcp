@@ -265,7 +265,7 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
     ),
     (
         "telemetry_read",
-        {"mode": "object_at", "type": "CarScript", "pos": _POS, "radius": 5000.0},
+        {"mode": "object_at", "type": "CarScript", "pos": _POS, "radius": 50.0},
         "telemetry_read",
     ),
     ("query_get_in_condition", {"pos": _POS, "component": 7}, "query_get_in_condition"),

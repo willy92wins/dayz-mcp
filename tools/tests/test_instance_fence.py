@@ -1770,6 +1770,11 @@ class ExitedBindingInvariantTest(unittest.TestCase):
         "_stop_run": "test_persist_failure_on_stop_retires_binding_and_rejects_late_result",
         "admin_reconcile": "test_persist_failure_on_admin_reconcile_retires_binding_and_rejects_late_result",
         "_settle_failed_launch": None,
+        # A reserved row has no child. Liquidation and restart retirement
+        # assign EXITED after _commit_retirement, or on the manifest store
+        # before persist. None: no separate persist-failure oracle yet.
+        "_liquidate_reserved_locked.body": None,
+        "recover_after_restart": None,
     }
 
     def test_every_literal_exited_site_has_a_runtime_retirement_order_test(self) -> None:

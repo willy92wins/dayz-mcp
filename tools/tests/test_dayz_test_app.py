@@ -147,6 +147,7 @@ class DayzTestAppTerminalTests(unittest.TestCase):
         self.assertEqual(
             _payload(output.getvalue()),
             {
+                "build_completed": False,
                 "cleanup_degraded": False,
                 "error_code": None,
                 "exit_code": 0,
@@ -196,6 +197,7 @@ class DayzTestAppTerminalTests(unittest.TestCase):
                 self.assertEqual(
                     set(payload),
                     {
+                        "build_completed",
                         "cleanup_degraded",
                         "error_code",
                         "exit_code",
@@ -203,6 +205,7 @@ class DayzTestAppTerminalTests(unittest.TestCase):
                         "run_id",
                     },
                 )
+                self.assertIs(payload["build_completed"], False)
                 self.assertTrue(raw[4:].startswith(b"DZW1"))
                 self.assertNotIn(b"DZW2", raw)
                 self.assertEqual(payload["error_code"], code)

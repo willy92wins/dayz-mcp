@@ -13,6 +13,7 @@ import math
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -531,6 +532,7 @@ def touch(
     capacity: int = 64,
     snapshot_fn: Callable[[int], dict] | None = None,
     root: Path | None = None,
+    run_active: Callable[[str], bool] | None = None,
 ) -> dict:
     snap = snapshot_fn or default_snapshot
 
@@ -539,7 +541,7 @@ def touch(
         entries = list(document["entries"])
         removed: list[tuple[str, str]] = []
         if done:
-            entries, gone = _leave(entries, session_id, ticket)
+            entries, gone = _leave(entries, session_id, ticket, run_active=run_active)
             removed.extend(gone)
             return {"version": VERSION, "entries": entries}, {
                 "removed": removed,
@@ -628,7 +630,11 @@ def touch(
 
 
 def _leave(
-    entries: list[dict], session_id: str, ticket: object
+    entries: list[dict],
+    session_id: str,
+    ticket: object,
+    *,
+    run_active: Callable[[str], bool] | None = None,
 ) -> tuple[list[dict], list[tuple[str, str]]]:
     removed: list[tuple[str, str]] = []
     if ticket in (None, ""):
@@ -649,6 +655,15 @@ def _leave(
     kept = []
     for item in entries:
         if item["ticket"] == ticket and item["session_id"] == session_id:
+            bound = item.get("run_id")
+            if (
+                isinstance(bound, str)
+                and bound
+                and run_active is not None
+                and run_active(bound)
+            ):
+                kept.append(item)
+                continue
             removed.append((session_id, item["ticket"]))
             continue
         kept.append(item)
@@ -718,6 +733,7 @@ def bind_run(
     now: float,
     snapshot_fn: Callable[[int], dict] | None = None,
     root: Path | None = None,
+    mint_if_empty: bool = False,
 ) -> str | None:
     """Attach ``run_id`` to the admitted head. Return an audit reason or None."""
 
@@ -730,6 +746,8 @@ def bind_run(
         if not entries:
             # An immediate start must occupy the document so a concurrent
             # box_turn cannot claim the same empty queue and launch too.
+            # ``mint_if_empty`` is accepted for phase 2 callers; #485 releases
+            # minted claims on EXITED/launch_failed via ``release_run``.
             snap = snapshot_fn or default_snapshot
             try:
                 pid, created = _self_owner(snap)
@@ -760,6 +778,9 @@ def bind_run(
             return document, {"write": False, "reason": "box_queue_ahead"}
         if head.get("session_id") != session_id or head.get("state") != "claimed":
             return document, {"write": False, "reason": "box_claim_lost"}
+        bound = head.get("run_id")
+        if isinstance(bound, str) and bound and bound != run_id:
+            return document, {"write": False, "reason": "box_claim_already_bound"}
         head["run_id"] = run_id
         head["touched_at"] = current
         return {"version": VERSION, "entries": entries}, {"reason": None}

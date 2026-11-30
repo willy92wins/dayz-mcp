@@ -97,8 +97,29 @@ class _Broker:
         if request.kind is native_broker_protocol.BrokerKind.ADDON_BUILDER:
             return {"ok": True, "exit_code": 0, "pbo_size": 8192}
         command = request.payload.get("command")
-        if command in {"start", "ack", "adopt"}:
+        if command == "start":
+            raw = request.stdin or b""
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                body = {}
+            phase = body.get("start_phase") if isinstance(body, dict) else None
+            run_id = request.payload.get("run_id")
+            if phase == "reserve":
+                return {
+                    "ok": True,
+                    "state": "STARTING",
+                    "starting_phase": "reserved",
+                    "starting_remaining_s": 30.0,
+                    "run_id": run_id,
+                }
+            return {"ok": True, "state": "RUNNING", "run_id": run_id, "starting_remaining_s": 30.0}
+        if command in {"ack", "adopt"}:
             return {"ok": True, "state": "RUNNING", "run_id": request.payload["run_id"]}
+        if command == "stop":
+            return {"ok": True, "state": "EXITED", "run_id": request.payload.get("run_id")}
+        if command == "status":
+            return {"ok": True, "runs": []}
         return {"ok": True}
 
 
@@ -277,8 +298,18 @@ class BuildLockWaitTests(unittest.TestCase):
             self.assertEqual(result.exit_code, 0)
             self.assertEqual(
                 broker.requests[0].kind,
-                native_broker_protocol.BrokerKind.ADDON_BUILDER,
+                native_broker_protocol.BrokerKind.LIFECYCLE_CLI,
             )
+            self.assertEqual(broker.requests[0].payload.get("command"), "start")
+            reserve_body = json.loads(broker.requests[0].stdin.decode("utf-8"))
+            self.assertEqual(reserve_body.get("start_phase"), "reserve")
+            builder_at = next(
+                index
+                for index, item in enumerate(broker.requests)
+                if item.kind is native_broker_protocol.BrokerKind.ADDON_BUILDER
+            )
+            self.assertGreater(builder_at, 0)
+            self.assertTrue(finished.is_set())
 
     def test_short_wait_answers_build_busy(self) -> None:
         target = r"P:\Mods\@ExampleMod\Addons"
@@ -373,7 +404,28 @@ class BuildLockWaitTests(unittest.TestCase):
                     broker, error = self._cancel_while_waiting(temporary)
                 self.assertLess(time.monotonic() - began, 2)
                 self.assertEqual(error.code, "operation_cancelled")
-                self.assertFalse(broker.requests)
+                kinds = [(item.kind, item.payload.get("command")) for item in broker.requests]
+                self.assertIn(
+                    (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start"),
+                    kinds,
+                )
+                self.assertIn(
+                    (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "stop"),
+                    kinds,
+                )
+                self.assertFalse(
+                    any(
+                        item.kind is native_broker_protocol.BrokerKind.ADDON_BUILDER
+                        for item in broker.requests
+                    )
+                )
+                self.assertFalse(
+                    any(
+                        item.payload.get("command") == "start"
+                        and b'"start_phase":"commit"' in (item.stdin or b"")
+                        for item in broker.requests
+                    )
+                )
             finally:
                 release.set()
                 holder.join(2)
