@@ -234,10 +234,11 @@ class ProfileFileHardeningTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(notes["content"], "NOTES")
             for short in (admin_short, backup_short):
                 with self.subTest(short=short):
-                    message = await self.refused("path_not_allowed|escapes the profile", "read", "Mod/" + short)
+                    # bad_args: the hold oracle refuses short-name-shaped segments up front.
+                    message = await self.refused("bad_args|path_not_allowed|escapes the profile", "read", "Mod/" + short)
                     self.assertNotIn("ADMINKEY", message)
                     self.assertNotIn("BAKSECRET", message)
-            await self.refused("path_not_allowed|escapes the profile", "write", "Mod/" + admin_short, "OVERWRITTEN")
+            await self.refused("bad_args|path_not_allowed|escapes the profile", "write", "Mod/" + admin_short, "OVERWRITTEN")
             listed = await self.call("list", "Mod")
         self.assertEqual([item["path"] for item in listed["files"]], ["Mod/notes.cfg"])
         self.assertEqual(admin.read_text(encoding="utf-8"), "ADMINKEY")
