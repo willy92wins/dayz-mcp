@@ -25,6 +25,16 @@ Follow this sequence whenever you launch, adopt, stop, or hand off a DayZ test r
 8. Release the lease with `session_release` as soon as exclusive work ends. Releasing leaves a live run as `RUNNING_IDLE`; it never stops DayZ.
 9. Run `session_status` before handoff and document any degraded close (`cleanup_degraded` or remaining runs).
 
+## Mod Adapter Recipe: LFHeli Crash
+
+LFHeli (`tools/dayz_mcp/adapters/lfheli.json`) reads `$profile:LFHeli\force_crash` once, 800 ms after each helicopter's EEInit, and only on a DIAG build.
+
+1. With the lease held, call `profile_file(mode="write", path="LFHeli/force_crash", content="1")` before the `world_spawn` of the helicopter: one that already exists never reads it.
+2. Spawn it with `world_spawn`, then `wait_for(condition="log_matches", pattern="[LFHELI-CRASH]")`.
+3. Read the crash sidecar with `profile_file(mode="list", path="LFHeli/crash")` and then `mode="read"`; `LFHeli/crash/0_0_0_0.json` is always refused.
+
+A restart that keeps storage_1 and the profile is `dayz_test_stop` followed by `dayz_test_run` with the same `project` and mods. Pending: not yet measured.
+
 ## Hard Rules
 
 - Acquire a lease before mutating the world or managing owned runs, and release it immediately when the exclusive sequence ends.
