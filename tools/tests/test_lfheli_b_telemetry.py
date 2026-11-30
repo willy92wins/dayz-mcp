@@ -123,20 +123,21 @@ def _telemetry(**overrides: object) -> dict:
 
 
 def _not_transport(**overrides: object) -> dict:
-    return _telemetry(
-        type="WoodenCrate",
-        class_name="WoodenCrate",
-        wheel_count=0,
-        fuel_fraction=0.0,
-        transport=0,
-        agl=0.0,
-        angular_velocity=[],
-        persistent_id=[],
-        zones=[],
-        crew_size=0,
-        crew=[],
-        **overrides,
-    )
+    fields: dict[str, object] = {
+        "type": "WoodenCrate",
+        "class_name": "WoodenCrate",
+        "wheel_count": 0,
+        "fuel_fraction": 0.0,
+        "transport": 0,
+        "agl": 0.0,
+        "angular_velocity": [],
+        "persistent_id": [],
+        "zones": [],
+        "crew_size": 0,
+        "crew": [],
+    }
+    fields.update(overrides)
+    return _telemetry(**fields)
 
 
 LFHELI_VALUES = {
