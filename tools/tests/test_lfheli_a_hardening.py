@@ -161,10 +161,18 @@ class ProfileFileHardeningTest(unittest.IsolatedAsyncioTestCase):
         _winapi.CreateJunction(str(target), str(link))
         self.junctions.append(link)
 
-    def swap_for_junction(self, folder: Path) -> None:
-        """Move a profile folder aside and put a junction to the outside folder in its place."""
-        os.rename(folder, folder.with_name(folder.name + "_moved"))
+    def swap_for_junction(self, folder: Path) -> str:
+        """Move a profile folder aside and put a junction to the outside folder in its place.
+
+        Returns "swapped", or "refused" when the folder cannot be renamed because the
+        call under test holds it open (the Windows sharing rules then forbid the rename).
+        """
+        try:
+            os.rename(folder, folder.with_name(folder.name + "_moved"))
+        except PermissionError:
+            return "refused"
         self.junction(folder, self.outside)
+        return "swapped"
 
     def link_or_skip(self, source: Path, link: Path) -> None:
         try:
@@ -281,36 +289,46 @@ class ProfileFileHardeningTest(unittest.IsolatedAsyncioTestCase):
         (self.profile / "LFHeli" / "crash").mkdir(parents=True)
         (self.outside / "1_2_3_4.json").write_text(OUTSIDE_ORIGINAL, encoding="utf-8")
         real_mkstemp = tempfile.mkstemp
-        swapped: list[bool] = []
+        swapped: list[str] = []
 
         def swapping_mkstemp(*args, **kwargs):
             if not swapped:
-                self.swap_for_junction(self.profile / "LFHeli" / "crash")
-                swapped.append(True)
+                swapped.append(self.swap_for_junction(self.profile / "LFHeli" / "crash"))
             return real_mkstemp(*args, **kwargs)
 
         with patch.object(tempfile, "mkstemp", side_effect=swapping_mkstemp):
-            with self.assertRaises(ToolError):
-                await self.call("write", "LFHeli/crash/1_2_3_4.json", '{"Crashed": true}')
+            await self.assert_write_survives_the_swap(swapped)
         self.assertTrue(swapped, "the write never created its temporary file through tempfile.mkstemp")
         self.assertEqual(self.outside_files(), {"1_2_3_4.json": OUTSIDE_ORIGINAL, "secret.json": OUTSIDE_SECRET})
+
+    async def assert_write_survives_the_swap(self, swapped: list[str]) -> None:
+        """Either the swap happened and the write is refused, or the call held the
+        folder so the swap was refused and the write landed inside the profile."""
+        try:
+            result = await self.call("write", "LFHeli/crash/1_2_3_4.json", '{"Crashed": true}')
+        except ToolError:
+            result = None
+        if swapped == ["refused"]:
+            self.assertIsNotNone(result, "the swap was refused, so the write should have succeeded")
+            written = self.profile / "LFHeli" / "crash" / "1_2_3_4.json"
+            self.assertEqual(written.read_text(encoding="utf-8"), '{"Crashed": true}')
+        else:
+            self.assertIsNone(result, "a write whose folder was swapped must be refused")
 
     @unittest.skipUnless(WINDOWS, "directory junctions are Windows-only")
     async def test_a_swap_before_the_rename_never_writes_outside(self) -> None:
         (self.profile / "LFHeli" / "crash").mkdir(parents=True)
         (self.outside / "1_2_3_4.json").write_text(OUTSIDE_ORIGINAL, encoding="utf-8")
         real_replace = os.replace
-        swapped: list[bool] = []
+        swapped: list[str] = []
 
         def swapping_replace(source, destination, *args, **kwargs):
             if not swapped:
-                self.swap_for_junction(self.profile / "LFHeli" / "crash")
-                swapped.append(True)
+                swapped.append(self.swap_for_junction(self.profile / "LFHeli" / "crash"))
             return real_replace(source, destination, *args, **kwargs)
 
         with patch.object(os, "replace", side_effect=swapping_replace):
-            with self.assertRaises(ToolError):
-                await self.call("write", "LFHeli/crash/1_2_3_4.json", '{"Crashed": true}')
+            await self.assert_write_survives_the_swap(swapped)
         self.assertTrue(swapped, "the write never renamed its temporary file with os.replace")
         self.assertEqual(self.outside_files(), {"1_2_3_4.json": OUTSIDE_ORIGINAL, "secret.json": OUTSIDE_SECRET})
 
@@ -319,19 +337,29 @@ class ProfileFileHardeningTest(unittest.IsolatedAsyncioTestCase):
         self.put("LFHeli/crash/5_6_7_8.json", '{"ok": 1}')
         (self.outside / "1_2_3_4.json").write_text(OUTSIDE_ORIGINAL, encoding="utf-8")
         real_scandir = os.scandir
-        swapped: list[bool] = []
+        swapped: list[str] = []
 
         def swapping_scandir(path=".", *args, **kwargs):
             if not swapped:
-                self.swap_for_junction(self.profile / "LFHeli" / "crash")
-                swapped.append(True)
+                swapped.append(self.swap_for_junction(self.profile / "LFHeli" / "crash"))
             return real_scandir(path, *args, **kwargs)
 
+        message = ""
         with patch.object(os, "scandir", side_effect=swapping_scandir):
-            message = await self.refused("escapes the profile", "list", "LFHeli/crash")
+            try:
+                listed = await self.call("list", "LFHeli/crash")
+            except ToolError as error:
+                listed = None
+                message = str(error)
         self.assertTrue(swapped, "the list never called os.scandir")
-        self.assertNotIn("1_2_3_4", message)
-        self.assertNotIn("secret", message)
+        if swapped == ["refused"]:
+            self.assertIsNotNone(listed, "the swap was refused, so the list should have succeeded")
+            self.assertEqual([item["path"] for item in listed["files"]], ["LFHeli/crash/5_6_7_8.json"])
+        else:
+            self.assertIsNone(listed, "a list whose folder was swapped must be refused")
+            self.assertIn("escapes the profile", message)
+            self.assertNotIn("1_2_3_4", message)
+            self.assertNotIn("secret", message)
 
     # ------------------------------------------------------- live profile
 
