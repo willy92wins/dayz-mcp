@@ -191,6 +191,7 @@ class DaemonStartRefusalTest(unittest.TestCase):
         self.fixture = LifecycleFixture()
         self.addCleanup(self.fixture.close)
         self.state = loopback.ServerState("key", coordination=self.fixture.coordinator)
+        self.state.peer_accreditor = lambda _connection: True
         self.state.lifecycle = self.fixture.lifecycle
 
     def _box_claim_rejections(self) -> list[object]:
@@ -297,7 +298,7 @@ class DaemonStartRefusalTest(unittest.TestCase):
         self.assertIsNone(raised.exception.run_id)
         self.assertFalse(raised.exception.cleanup_degraded)
         # One start, no second start and no stop of a run that never existed.
-        self.assertEqual(broker.commands, ["build", "start"])
+        self.assertEqual(broker.commands, ["start"])
         self.assertEqual(self._box_claim_rejections(), ["box_claimed"])
         self.assertEqual(self.fixture.lifecycle.status(IDENTITY)["runs"], [])
 
@@ -410,7 +411,7 @@ class UnknownRunIdTest(unittest.IsolatedAsyncioTestCase):
 # --- dayz_test_run: the answer, and the wait on_busy=queue asked for ---------
 
 
-def _refused() -> dict[str, object]:
+def _refused(*, build_completed: bool = False) -> dict[str, object]:
     """dayz_test_tool's envelope for a launch the daemon refused."""
     return {
         "status": "failed",
@@ -425,6 +426,7 @@ def _refused() -> dict[str, object]:
         "server_alive": None,
         "client_alive": None,
         "reason": None,
+        "build_completed": build_completed,
     }
 
 
@@ -849,7 +851,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         async def execute(attempt: int) -> dict[str, object]:
             self._take_box()
-            return _refused()
+            return _refused(build_completed=True)
 
         payload = await self._call(execute, build=True)
 
@@ -887,7 +889,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         # own launch registered its run.
         async def execute(attempt: int) -> dict[str, object]:
             self._take_box(launch=False)
-            return _refused()
+            return _refused(build_completed=True)
 
         payload = await self._call(execute, build=True)
 
@@ -953,7 +955,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
                 self.box.runs = [dict(_TAKER_RUN)]
                 busy_at_refusal.append(self.box.busy_answers)
                 refused.set()
-                return _refused()
+                return _refused(build_completed=True)
             self.assertTrue(freed.is_set(), "launched before the box was free")
             return _launched()
 
@@ -995,7 +997,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         async def execute(attempt: int) -> dict[str, object]:
             await asyncio.sleep(0.02)  # the build outlasts wait_for_box_s
             self.box.runs = [dict(_TAKER_RUN)]
-            return _refused()
+            return _refused(build_completed=True)
 
         payload = await self._call(
             execute, build=True, on_busy="queue", wait_for_box_s=0.001
@@ -1043,6 +1045,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         fixture = LifecycleFixture()
         self.addCleanup(fixture.close)
         state = loopback.ServerState("key", coordination=fixture.coordinator)
+        state.peer_accreditor = lambda _connection: True
         state.lifecycle = fixture.lifecycle
         holder = {"port": 2302, "pid": 999998, "name": "python.exe"}
         request = fixture.request()
@@ -1110,7 +1113,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
 
         async def execute(attempt: int) -> dict[str, object]:
             self.box.runs = [dict(_TAKER_RUN)]
-            return _refused()
+            return _refused(build_completed=True)
 
         with patch.object(
             server, "_release_box_wait_ticket", side_effect=slow_release
@@ -1156,7 +1159,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         async def execute(attempt: int) -> dict[str, object]:
             if attempt == 1:
                 self.box.runs = [dict(_TAKER_RUN)]
-                return _refused()
+                return _refused(build_completed=True)
             return _launched()
 
         payload = await self._call(
@@ -1209,7 +1212,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
     async def test_queue_that_times_out_again_answers_the_lost_box(self) -> None:
         async def execute(attempt: int) -> dict[str, object]:
             self.box.runs = [dict(_TAKER_RUN)]
-            return _refused()
+            return _refused(build_completed=True)
 
         payload = await self._call(
             execute, build=True, on_busy="queue", wait_for_box_s=0.3

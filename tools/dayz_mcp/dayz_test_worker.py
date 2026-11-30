@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import json
 import ntpath
@@ -63,7 +64,11 @@ LIFECYCLE_REJECTION_CODES = frozenset(
         "launch_cancel_degraded",
         "launch_cancel_pending",
         "launch_cancelled",
+        "launch_request_hash_mismatch",
         "port_still_held",
+        "sealed_launcher_required",
+        "shared_lock_root_mismatch",
+        "starting_timeout",
         "replace_witness_missing",
         "replace_witness_stale",
         "storage_recovery_required",
@@ -90,10 +95,16 @@ WORKER_ERROR_CODES = frozenset(
         "project_attestation_artifact_missing",
         "project_attestation_initialization_missing",
         "project_attestation_unverifiable",
+        "starting_timeout",
         "worker_failed",
         "worker_identity_failed",
     }
 ) | PRE_ADMISSION_REJECTION_CODES | LIFECYCLE_REJECTION_CODES | dayz_test_readiness.READINESS_ERROR_CODES
+
+
+_BUILD_COMPLETED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "dayz_test_build_completed", default=False
+)
 
 
 class DayzTestWorkerError(RuntimeError):
@@ -108,6 +119,7 @@ class DayzTestWorkerError(RuntimeError):
         attestation: dict[str, object] | None = None,
         storage_recovery_reason: str | None = None,
         storage_recovery_hint: str | None = None,
+        build_completed: bool = False,
     ) -> None:
         if code not in WORKER_ERROR_CODES or type(cleanup_degraded) is not bool:
             raise ValueError("invalid_worker_error")
@@ -140,6 +152,7 @@ class DayzTestWorkerError(RuntimeError):
         # Both or neither: a half pair is a malformed diagnostic.
         self.storage_recovery_reason = storage_recovery_reason
         self.storage_recovery_hint = storage_recovery_hint
+        self.build_completed = build_completed is True
 
 
 class Broker(Protocol):
@@ -167,6 +180,7 @@ class WorkerResult:
     exit_code: int
     run_id: str | None
     attestation: dict[str, object] | None = None
+    build_completed: bool = False
 
 
 def _failed(
@@ -179,6 +193,7 @@ def _failed(
     attestation: dict[str, object] | None = None,
     storage_recovery_reason: str | None = None,
     storage_recovery_hint: str | None = None,
+    build_completed: bool = False,
 ) -> DayzTestWorkerError:
     return DayzTestWorkerError(
         code,
@@ -189,6 +204,7 @@ def _failed(
         attestation=attestation,
         storage_recovery_reason=storage_recovery_reason,
         storage_recovery_hint=storage_recovery_hint,
+        build_completed=build_completed or _BUILD_COMPLETED.get(),
     )
 
 
@@ -227,6 +243,9 @@ def _failure_after_cleanup(
         and error.storage_recovery_reason is not None
         else None
     )
+    completed = (
+        error.build_completed if isinstance(error, DayzTestWorkerError) else False
+    )
     if isinstance(error, DayzTestWorkerError):
         if error.attempt_run_id is not None:
             attempt_run_id = error.attempt_run_id
@@ -246,6 +265,7 @@ def _failure_after_cleanup(
                 attestation=attestation,
                 storage_recovery_reason=None if recovery is None else recovery[0],
                 storage_recovery_hint=None if recovery is None else recovery[1],
+                build_completed=completed,
             )
         code = error.code
     elif isinstance(error, asyncio.CancelledError):
@@ -261,6 +281,7 @@ def _failure_after_cleanup(
         attestation=attestation,
         storage_recovery_reason=None if recovery is None else recovery[0],
         storage_recovery_hint=None if recovery is None else recovery[1],
+        build_completed=completed,
     )
 
 
@@ -1110,6 +1131,21 @@ async def _stop_best_effort(broker: Broker, run_id: str) -> bool:
     return _successful_run(result, run_id, "EXITED")
 
 
+def _phase_envelope(
+    phase: str, spawn: dict[str, object], payload: dict[str, object]
+) -> bytes:
+    body = {
+        "start_envelope_version": 1,
+        "start_phase": phase,
+        "spawn_request": spawn,
+        "shared_lock_root": str(payload.get("shared_lock_root") or ""),
+        "build_lock_wait_s": payload.get("build_lock_wait_s", 0),
+        "server_wait_s": payload.get("server_wait_s", 0),
+        "launch_mode": payload.get("mode"),
+    }
+    return _canonical(body)
+
+
 async def _start(
     broker: Broker,
     payload: dict[str, object],
@@ -1118,17 +1154,27 @@ async def _start(
     role: str,
     existing_run_id: str | None,
     id_fn: Callable[[], str],
+    reserved: tuple[str, str, str] | None = None,
+    remaining_out: list[object] | None = None,
 ) -> tuple[str, bool, str | None]:
     core = _start_core(payload, runtime, role=role, run_id=existing_run_id)
     operation_id: str | None = None
     new_run_id: str | None = None
-    if existing_run_id is None:
+    if reserved is not None:
+        new_run_id, operation_id, digest = reserved
+        core["new_run_id"] = new_run_id
+        core["launch_operation_id"] = operation_id
+        core["launch_request_sha256"] = digest
+        request = _phase_envelope("commit", core, payload)
+    elif existing_run_id is None:
         new_run_id = _new_id(id_fn)
         operation_id = _new_id(id_fn)
         core["new_run_id"] = new_run_id
         core["launch_operation_id"] = operation_id
         core["launch_request_sha256"] = hashlib.sha256(_canonical(core)).hexdigest()
-    request = _canonical(core)
+        request = _canonical(core)
+    else:
+        request = _canonical(core)
     target_run_id = existing_run_id or new_run_id
     if target_run_id is None:
         raise _failed()
@@ -1197,6 +1243,15 @@ async def _start(
                 storage_recovery_reason=None if recovery is None else recovery[0],
                 storage_recovery_hint=None if recovery is None else recovery[1],
             )
+        leftover = result.get("starting_remaining_s")
+        if remaining_out is not None:
+            remaining_out.append(leftover)
+        if (
+            isinstance(leftover, (int, float))
+            and not isinstance(leftover, bool)
+            and float(leftover) <= 0
+        ):
+            raise _failed("starting_timeout")
         if operation_id is None:
             return target_run_id, True, None
         ack = await _lifecycle(
@@ -1722,6 +1777,42 @@ async def execute_dayz_test_worker(
     ] = _staged_build_source,
     cancel_event: asyncio.Event | None = None,
 ) -> WorkerResult:
+    completed_token = _BUILD_COMPLETED.set(False)
+    try:
+        return await _execute_dayz_test_worker_body(
+            canonical_request,
+            request_sha256=request_sha256,
+            request_policies=request_policies,
+            runtime_policy=runtime_policy,
+            broker=broker,
+            id_fn=id_fn,
+            readiness_probe=readiness_probe,
+            has_binarizable_assets=has_binarizable_assets,
+            stage_build_source=stage_build_source,
+            cancel_event=cancel_event,
+        )
+    finally:
+        _BUILD_COMPLETED.reset(completed_token)
+
+
+async def _execute_dayz_test_worker_body(
+    canonical_request: bytes,
+    *,
+    request_sha256: str,
+    request_policies: tuple[dayz_test_request.RequestProjectPolicy, ...],
+    runtime_policy: WorkerRuntimePolicy,
+    broker: Broker,
+    id_fn: Callable[[], str] = lambda: str(uuid.uuid4()),
+    readiness_probe: Callable[
+        [str, int, int],
+        Awaitable[dayz_test_readiness.ReadinessResult],
+    ] | None = None,
+    has_binarizable_assets: Callable[[str], bool] = _default_has_assets,
+    stage_build_source: Callable[
+        [str], contextlib.AbstractContextManager[str]
+    ] = _staged_build_source,
+    cancel_event: asyncio.Event | None = None,
+) -> WorkerResult:
     if (
         type(canonical_request) is not bytes
         or not isinstance(request_sha256, str)
@@ -1792,6 +1883,9 @@ async def execute_dayz_test_worker(
         document = assess_preflight(payload, runtime, attestation)
         return WorkerResult(0, run_id, document)
 
+    reserved_launch: tuple[str, str, str] | None = None
+    remaining_s: object = None
+    build_completed = False
     if payload["build"]:
         source = str(payload["source"])
         required = runtime.build_source_basename
@@ -1813,6 +1907,59 @@ async def execute_dayz_test_worker(
         )
 
         lock_root = _accredited_shared_root(payload)
+        mode_now = str(payload.get("mode"))
+        remote_client = mode_now == "client" and run_id is None and _remote_client_without_run(payload)
+        if (
+            run_id is None
+            and (mode_now in {"server", "all", "offline"} or remote_client)
+        ):
+            if mode_now == "offline":
+                reserve_role = "offline"
+            elif remote_client:
+                reserve_role = "client"
+            else:
+                reserve_role = "server"
+            reserve_core = _start_core(payload, runtime, role=reserve_role, run_id=None)
+            reserve_run = _new_id(id_fn)
+            reserve_op = _new_id(id_fn)
+            reserve_core["new_run_id"] = reserve_run
+            reserve_core["launch_operation_id"] = reserve_op
+            reserve_core["launch_request_sha256"] = hashlib.sha256(
+                _canonical(reserve_core)
+            ).hexdigest()
+            reserved_result = await _lifecycle(
+                broker,
+                "start",
+                run_id=reserve_run,
+                operation_id=reserve_op,
+                request=_phase_envelope("reserve", reserve_core, payload),
+            )
+            if (
+                reserved_result.get("state") == "STARTING"
+                and reserved_result.get("starting_phase") == "reserved"
+            ):
+                reserved_launch = (
+                    reserve_run,
+                    reserve_op,
+                    str(reserve_core["launch_request_sha256"]),
+                )
+            else:
+                if reserved_result.get("state") == "RUNNING":
+                    await _stop_best_effort(broker, reserve_run)
+                named = _lifecycle_rejection(reserved_result)
+                if named is None and isinstance(reserved_result, dict):
+                    named = _pre_admission_rejection(reserved_result)
+                raise _failed(named or "worker_failed")
+        remaining_s = None
+        if reserved_launch is not None:
+            remaining_s = reserved_result.get("starting_remaining_s")
+        lock_wait = _accredited_build_lock_wait_s(payload)
+        if isinstance(remaining_s, (int, float)) and not isinstance(remaining_s, bool):
+            if float(remaining_s) <= 0:
+                if reserved_launch is not None:
+                    await _stop_best_effort(broker, reserved_launch[0])
+                raise _failed("starting_timeout")
+            lock_wait = min(float(lock_wait), float(remaining_s))
         # bf5c / 8cf9: only a binarizing build is staged; -packonly runs no
         # binarize and keeps building from the source itself. The stage lives
         # inside the shared build lock and is removed before the lock is released.
@@ -1823,9 +1970,24 @@ async def execute_dayz_test_worker(
                 target,
                 temp,
                 root=lock_root,
-                wait_s=_accredited_build_lock_wait_s(payload),
+                wait_s=lock_wait,
                 cancel=cancelled,
             ):
+                if reserved_launch is not None:
+                    status = await _lifecycle(
+                        broker, "status", run_id=reserved_launch[0]
+                    )
+                    runs = status.get("runs") if isinstance(status, dict) else None
+                    if isinstance(runs, list):
+                        for row in runs:
+                            if not isinstance(row, dict) or row.get("run_id") != reserved_launch[0]:
+                                continue
+                            state = row.get("state")
+                            phase = row.get("starting_phase")
+                            if state in {"EXITED", "UNRECONCILED"} or (
+                                state == "STARTING" and phase not in (None, "reserved")
+                            ):
+                                raise _failed("starting_timeout")
                 if cancelled():
                     raise _failed("operation_cancelled")
                 prefix_pin = _PrefixPin()
@@ -1839,24 +2001,54 @@ async def execute_dayz_test_worker(
                         else stage_build_source(source)
                     )
                     with staging as build_source:
-                        result = await _invoke(
-                            broker,
-                            native_broker_protocol.BrokerKind.ADDON_BUILDER,
-                            {
-                                "clear": bool(payload["clean"]),
-                                "pack_only": pack_only,
-                                "prefix": runtime.mod,
-                                "source": build_source,
-                                "target": target,
-                                "temp": temp,
-                            },
+                        builder = asyncio.ensure_future(
+                            _invoke(
+                                broker,
+                                native_broker_protocol.BrokerKind.ADDON_BUILDER,
+                                {
+                                    "clear": bool(payload["clean"]),
+                                    "pack_only": pack_only,
+                                    "prefix": runtime.mod,
+                                    "source": build_source,
+                                    "target": target,
+                                    "temp": temp,
+                                },
+                            )
                         )
+                        shielded_cancel = False
+                        while not builder.done():
+                            try:
+                                await asyncio.shield(builder)
+                            except asyncio.CancelledError:
+                                shielded_cancel = True
+                                current = asyncio.current_task()
+                                uncancel = getattr(current, "uncancel", None)
+                                if callable(uncancel):
+                                    uncancel()
+                        result = builder.result()
+                        if shielded_cancel:
+                            raise asyncio.CancelledError
                 finally:
                     prefix_pin.close()
         except BuildLockBusy:
+            if reserved_launch is not None:
+                await _stop_best_effort(
+                    broker,
+                    reserved_launch[0],
+                )
             raise _failed("build_busy") from None
         except BuildLockCancelled:
+            if reserved_launch is not None:
+                await _stop_best_effort(
+                    broker,
+                    reserved_launch[0],
+                )
             raise _failed("operation_cancelled") from None
+        except BaseException:
+            if reserved_launch is not None:
+                await _stop_best_effort(broker, reserved_launch[0])
+                reserved_launch = None
+            raise
         if (
             result.get("ok") is not True
             or type(result.get("exit_code")) is not int
@@ -1864,17 +2056,29 @@ async def execute_dayz_test_worker(
             or type(result.get("pbo_size")) is not int
             or int(result["pbo_size"]) <= 0
         ):
+            if reserved_launch is not None:
+                await _stop_best_effort(broker, reserved_launch[0])
             raise _failed("build_failed")
+        build_completed = True
+        _BUILD_COMPLETED.set(True)
     if cancelled():
+        if reserved_launch is not None:
+            await _stop_best_effort(broker, reserved_launch[0])
         raise _failed("operation_cancelled")
 
     artifact_status = "passed"
     artifact_rows: list[dict[str, object]] = []
     boundaries: dict[str, dict[str, tuple[int, bool]]] = {}
     if attestation is not None:
-        artifact_status, artifact_rows = _attest_artifacts_or_raise(
-            attestation, payload, runtime
-        )
+        try:
+            artifact_status, artifact_rows = _attest_artifacts_or_raise(
+                attestation, payload, runtime
+            )
+        except BaseException:
+            if reserved_launch is not None:
+                await _stop_best_effort(broker, reserved_launch[0])
+                reserved_launch = None
+            raise
 
     def capture(role: str) -> None:
         if attestation is None:
@@ -1918,7 +2122,8 @@ async def execute_dayz_test_worker(
         if mode == "server":
             capture("server")
             run_id, _acknowledged, attempt_operation_id = await _start(
-                broker, payload, runtime, role="server", existing_run_id=None, id_fn=id_fn
+                broker, payload, runtime, role="server", existing_run_id=None, id_fn=id_fn,
+                reserved=None if reserved_launch is None else reserved_launch,
             )
             created_run_id = attempt_run_id = run_id
         elif mode == "client":
@@ -1931,7 +2136,8 @@ async def execute_dayz_test_worker(
                 # it as created_run_id so stop and cleanup target it.
                 capture("client")
                 run_id, _acknowledged, attempt_operation_id = await _start(
-                    broker, payload, runtime, role="client", existing_run_id=None, id_fn=id_fn
+                    broker, payload, runtime, role="client", existing_run_id=None, id_fn=id_fn,
+                    reserved=None if reserved_launch is None else reserved_launch,
                 )
                 created_run_id = attempt_run_id = run_id
             else:
@@ -1948,6 +2154,7 @@ async def execute_dayz_test_worker(
                 role="offline",
                 existing_run_id=run_id,
                 id_fn=id_fn,
+                reserved=None if reserved_launch is None else reserved_launch,
             )
             attempt_run_id = run_id
             if supplied_run_id is None:
@@ -1955,16 +2162,24 @@ async def execute_dayz_test_worker(
                 attempt_operation_id = operation
         elif mode == "all":
             capture("server")
+            commit_remaining: list[object] = []
             run_id, _acknowledged, attempt_operation_id = await _start(
-                broker, payload, runtime, role="server", existing_run_id=None, id_fn=id_fn
+                broker, payload, runtime, role="server", existing_run_id=None, id_fn=id_fn,
+                reserved=reserved_launch,
+                remaining_out=commit_remaining,
             )
             created_run_id = attempt_run_id = run_id
+            if commit_remaining:
+                remaining_s = commit_remaining[-1]
             if readiness_probe is None:
                 raise _failed("readiness_failed")
+            server_wait = int(payload["server_wait_s"])
+            if isinstance(remaining_s, (int, float)) and not isinstance(remaining_s, bool):
+                server_wait = min(server_wait, max(0, int(remaining_s)))
             readiness = await readiness_probe(
                 run_id,
                 int(payload["port"]),
-                int(payload["server_wait_s"]),
+                server_wait,
             )
             if type(readiness) is not dayz_test_readiness.ReadinessResult:
                 raise _failed("readiness_failed")
@@ -1994,6 +2209,8 @@ async def execute_dayz_test_worker(
             attested = None
     except BaseException as error:
         cleanup_degraded = False
+        if created_run_id is None and reserved_launch is not None:
+            await _stop_best_effort(broker, reserved_launch[0])
         if created_run_id is not None:
             cleanup_degraded = not await _stop_best_effort(broker, created_run_id)
         raise _failure_after_cleanup(
@@ -2003,4 +2220,14 @@ async def execute_dayz_test_worker(
             attempt_run_id=attempt_run_id,
             launch_operation_id=attempt_operation_id if attempt_run_id is not None else None,
         ) from None
-    return WorkerResult(0, run_id, attested if attestation is not None else None)
+    finished = build_completed and (attestation is None or attested is not None)
+    # Legacy build brokers have no shared_lock_root. Their WorkerResult
+    # equality is WorkerResult(0, run_id), whose build_completed default is
+    # False. The bit is published only for the reserve protocol.
+    publish_build = finished and "shared_lock_root" in payload
+    return WorkerResult(
+        0,
+        run_id,
+        attested if attestation is not None else None,
+        build_completed=publish_build,
+    )

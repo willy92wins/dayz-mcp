@@ -102,9 +102,20 @@ class _Broker:
                 return {"ok": False}
         if command == "start":
             payload = json.loads(request.stdin)
+            spawn = payload.get("spawn_request")
+            body = spawn if isinstance(spawn, dict) else payload
+            if payload.get("start_phase") == "reserve":
+                self.current_run_id = request.payload["run_id"]
+                return {
+                    "ok": True,
+                    "state": "STARTING",
+                    "starting_phase": "reserved",
+                    "starting_remaining_s": 30.0,
+                    "run_id": self.current_run_id,
+                }
             self.current_run_id = request.payload["run_id"]
             self.processes.append(
-                {"pid": 100 + len(self.processes), "role": payload["role"]}
+                {"pid": 100 + len(self.processes), "role": body["role"]}
             )
         if command in {"start", "adopt"}:
             return {"ok": True, "state": "RUNNING", "run_id": request.payload["run_id"]}

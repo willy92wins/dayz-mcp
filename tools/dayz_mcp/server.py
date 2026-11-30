@@ -7811,8 +7811,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 raise ToolError("dayz_test_failed:RuntimeError")
             return annotated(preflight_result)
 
-        # Match the sealed request: clean only modifies an explicit build.
-        built = bool(build)
+        # S-P7: a reserve refusal is not a completed build. Only the worker's
+        # build_completed bit strips the rebuild on a box-taken retry.
         box_wait_deadline: float | None = None
 
         def box_was_taken(admitted: object, box_now: object) -> bool:
@@ -7827,10 +7827,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             result: dict[str, Any], box_now: dict[str, Any], admitted: object
         ) -> dict[str, Any]:
             if box_was_taken(admitted, box_now):
+                taken_after_build = result.get("build_completed") is True
                 return _box_taken_result(
                     result,
                     box_now,
-                    built=built,
+                    built=taken_after_build,
                     caller_session=caller_session,
                     port=port,
                 )
@@ -8117,6 +8118,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         "error_code": "active_run_exists",
                         "error": "active_run_exists",
                         "audit_reason": "box_claim_lost",
+                        "build_completed": (
+                            isinstance(result, dict)
+                            and result.get("build_completed") is True
+                        ),
                     }
             # The box this launch was admitted over, read under the same lock.
             admitted_box: object = box
@@ -8203,9 +8208,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 admitted_box = waited.get("box")
                 box_now = None
                 async with client.tool_lock:
-                    execute_error, result = await execute(
+                    retry_after_build = result.get("build_completed") is True
+                    retry_body = (
                         dict(BOX_TAKEN_NO_REBUILD)
+                        if retry_after_build
+                        else {"build": build, "clean": clean, "pack_only": pack_only}
                     )
+                    execute_error, result = await execute(retry_body)
             if execute_error is not None:
                 if execute_error.code == "active_run_exists":
                     failed = _failed_active_run_result(

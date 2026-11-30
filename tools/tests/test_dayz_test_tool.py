@@ -1271,9 +1271,11 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "display_timeout_s",
                 "server_boot",
                 "client_exit",
+                "build_completed",
                 "focus",
             },
         )
+        self.assertIs(result["build_completed"], False)
         self.assertIsNone(result["storage_recovery_reason"])
         self.assertEqual(result["focus"], {"mode": "keep", "set": False})
         self.assertEqual(result["status"], "succeeded")
@@ -1432,9 +1434,11 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "display_timeout_s",
                 "server_boot",
                 "client_exit",
+                "build_completed",
                 "focus",
             },
         )
+        self.assertIs(result["build_completed"], False)
         self.assertIsNone(result["storage_recovery_reason"])
         self.assertEqual(result["focus"], {"mode": "keep", "set": False})
         self.assertEqual(result["status"], "failed")
@@ -1524,6 +1528,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "display_timeout_s",
                 "server_boot",
                 "client_exit",
+                "build_completed",
             },
         )
 
@@ -1607,6 +1612,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "display_timeout_s",
                 "server_boot",
                 "client_exit",
+                "build_completed",
             },
         )
 

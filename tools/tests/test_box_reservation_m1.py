@@ -324,7 +324,7 @@ class LifecycleStartTest(unittest.TestCase):
 # --- dayz_test_run ------------------------------------------------------------
 
 
-def _refused() -> dict[str, object]:
+def _refused(*, build_completed: bool = False) -> dict[str, object]:
     """dayz_test_tool's envelope for a launch the daemon refused."""
     return {
         "status": "failed",
@@ -339,6 +339,7 @@ def _refused() -> dict[str, object]:
         "server_alive": None,
         "client_alive": None,
         "reason": None,
+        "build_completed": build_completed,
     }
 
 
@@ -583,7 +584,7 @@ class DayzTestRunReservationTest(unittest.IsolatedAsyncioTestCase):
                 # M1 writes the file after this call's FIFO grant: the
                 # daemon's last look before the spawn refuses the launch.
                 _write_flag(self.flag, age_s=0.0)
-                return _refused()
+                return _refused(build_completed=True)
             return _launched()
 
         async def remove_once_it_waits_again() -> None:
@@ -636,7 +637,7 @@ class DayzTestRunReservationTest(unittest.IsolatedAsyncioTestCase):
         self.runtime.session_status = status_as_m1_starts  # type: ignore[method-assign]
 
         async def execute(attempt: int) -> dict[str, object]:
-            return _refused() if attempt == 1 else _launched()
+            return _refused(build_completed=True) if attempt == 1 else _launched()
 
         payload, _ended = await asyncio.gather(
             self._call(execute, build=True, on_busy="queue", wait_for_box_s=5.0),

@@ -695,6 +695,7 @@ class WorkerNamespaceGateTest(unittest.TestCase):
         stage_calls: list[str] | None = None,
         broker_calls: list[str] | None = None,
         during_broker=None,
+        broker_out: list | None = None,
     ):
         policy, runtime = self._policy(source, mod)
         raw = json.dumps(
@@ -710,9 +711,36 @@ class WorkerNamespaceGateTest(unittest.TestCase):
         ).encode("utf-8")
         parsed = dayz_test_request.parse_dayz_test_request(raw, policies=(policy,))
 
+        def frame_phase(request: native_broker_protocol.BrokerRequest) -> str | None:
+            if not request.stdin:
+                return None
+            try:
+                body = json.loads(request.stdin.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return None
+            if not isinstance(body, dict):
+                return None
+            phase = body.get("start_phase")
+            return phase if isinstance(phase, str) else None
+
         class Broker:
             def __init__(self) -> None:
-                self.requests: list = []
+                self.requests: list[native_broker_protocol.BrokerRequest] = []
+                self.reserved_run_id: str | None = None
+
+            def steps(
+                self,
+            ) -> list[tuple[native_broker_protocol.BrokerKind, str | None, str | None]]:
+                return [
+                    (
+                        request.kind,
+                        request.payload.get("command")
+                        if isinstance(request.payload.get("command"), str)
+                        else None,
+                        frame_phase(request),
+                    )
+                    for request in self.requests
+                ]
 
             async def invoke(self, frame: bytes) -> dict[str, object]:
                 request = native_broker_protocol.decode_request(frame)
@@ -723,7 +751,34 @@ class WorkerNamespaceGateTest(unittest.TestCase):
                     if during_broker is not None:
                         during_broker()
                     return {"ok": True, "exit_code": 0, "pbo_size": 64}
-                return {"ok": True, "state": "RUNNING", "run_id": request.payload.get("run_id")}
+                command = request.payload.get("command")
+                run_id = request.payload.get("run_id")
+                if command == "start":
+                    if frame_phase(request) == "reserve":
+                        self.reserved_run_id = run_id if isinstance(run_id, str) else None
+                        return {
+                            "ok": True,
+                            "state": "STARTING",
+                            "starting_phase": "reserved",
+                            "run_id": run_id,
+                        }
+                    return {"ok": True, "state": "RUNNING", "run_id": run_id}
+                if command == "status":
+                    return {
+                        "ok": True,
+                        "runs": [
+                            {
+                                "run_id": run_id or self.reserved_run_id,
+                                "state": "STARTING",
+                                "starting_phase": "reserved",
+                            }
+                        ],
+                    }
+                if command == "ack":
+                    return {"ok": True, "state": "RUNNING", "run_id": run_id}
+                if command == "stop":
+                    return {"ok": True, "state": "EXITED", "run_id": run_id}
+                return {"ok": True}
 
         def stage(path: str):
             if stage_calls is not None:
@@ -731,6 +786,8 @@ class WorkerNamespaceGateTest(unittest.TestCase):
             return nullcontext(path)
 
         broker = Broker()
+        if broker_out is not None:
+            broker_out.append(broker)
         result = asyncio.run(
             dayz_test_worker.execute_dayz_test_worker(
                 parsed.canonical_bytes,
@@ -752,13 +809,32 @@ class WorkerNamespaceGateTest(unittest.TestCase):
         (bad / "$PBOPREFIX$").write_bytes(b"LFHeli\n")
         stages: list[str] = []
         brokers: list[str] = []
+        bad_brokers: list = []
         with self.assertRaises(dayz_test_worker.DayzTestWorkerError) as raised:
-            self._execute(bad, mod="LFHeli_OH1", stage_calls=stages, broker_calls=brokers)
+            self._execute(
+                bad,
+                mod="LFHeli_OH1",
+                stage_calls=stages,
+                broker_calls=brokers,
+                broker_out=bad_brokers,
+            )
         self.assertEqual(raised.exception.code, "build_namespace_source_mismatch")
         self.assertIsNone(raised.exception.run_id)
         self.assertFalse(raised.exception.cleanup_degraded)
         self.assertEqual(stages, [])
         self.assertEqual(brokers, [])
+        self.assertEqual(
+            bad_brokers[0].steps(),
+            [
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start", "reserve"),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "status", None),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "stop", None),
+            ],
+        )
+        self.assertNotIn(
+            native_broker_protocol.BrokerKind.ADDON_BUILDER,
+            [request.kind for request in bad_brokers[0].requests],
+        )
         good = root / "SimpleGroup"
         good.mkdir()
         (good / "$PBOPREFIX$").write_bytes(b"SimpleGroup\n")
@@ -770,7 +846,16 @@ class WorkerNamespaceGateTest(unittest.TestCase):
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(len(stages), 1)
         self.assertEqual(brokers, ["broker"])
-        self.assertEqual(broker.requests[0].kind, native_broker_protocol.BrokerKind.ADDON_BUILDER)
+        self.assertEqual(
+            broker.steps(),
+            [
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start", "reserve"),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "status", None),
+                (native_broker_protocol.BrokerKind.ADDON_BUILDER, None, None),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start", "commit"),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "ack", None),
+            ],
+        )
 
     def test_marker_stays_open_through_the_broker_and_closes_on_rejection(self) -> None:
         folder = SCRATCH / "pin" / "SimpleGroup"
@@ -789,8 +874,22 @@ class WorkerNamespaceGateTest(unittest.TestCase):
         other.mkdir()
         other_marker = other / "$PBOPREFIX$"
         other_marker.write_bytes(b"LFHeli\n")
-        with self.assertRaises(dayz_test_worker.DayzTestWorkerError):
-            self._execute(other, mod="LFHeli_OH1")
+        rejected_brokers: list = []
+        with self.assertRaises(dayz_test_worker.DayzTestWorkerError) as raised:
+            self._execute(other, mod="LFHeli_OH1", broker_out=rejected_brokers)
+        self.assertEqual(raised.exception.code, "build_namespace_source_mismatch")
+        self.assertEqual(
+            rejected_brokers[0].steps(),
+            [
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start", "reserve"),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "status", None),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "stop", None),
+            ],
+        )
+        self.assertNotIn(
+            native_broker_protocol.BrokerKind.ADDON_BUILDER,
+            [request.kind for request in rejected_brokers[0].requests],
+        )
         self.assertTrue(_exclusive_open(other_marker))
 
     def test_explicit_and_automatic_packonly_admit_a_mismatch(self) -> None:
@@ -809,10 +908,35 @@ class WorkerNamespaceGateTest(unittest.TestCase):
             folder, mod="LFHeli_OH1", pack_only=False, has_assets=False, broker_calls=brokers
         )
         self.assertEqual(result.exit_code, 0)
-        self.assertIs(broker.requests[0].payload["pack_only"], True)
+        addon_frames = [
+            request
+            for request in broker.requests
+            if request.kind is native_broker_protocol.BrokerKind.ADDON_BUILDER
+        ]
+        self.assertEqual(len(addon_frames), 1)
+        self.assertIs(addon_frames[0].payload["pack_only"], True)
+        rejected_brokers: list = []
         with self.assertRaises(dayz_test_worker.DayzTestWorkerError) as raised:
-            self._execute(folder, mod="LFHeli_OH1", pack_only=False, has_assets=True)
+            self._execute(
+                folder,
+                mod="LFHeli_OH1",
+                pack_only=False,
+                has_assets=True,
+                broker_out=rejected_brokers,
+            )
         self.assertEqual(raised.exception.code, "build_namespace_source_mismatch")
+        self.assertEqual(
+            rejected_brokers[0].steps(),
+            [
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "start", "reserve"),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "status", None),
+                (native_broker_protocol.BrokerKind.LIFECYCLE_CLI, "stop", None),
+            ],
+        )
+        self.assertNotIn(
+            native_broker_protocol.BrokerKind.ADDON_BUILDER,
+            [request.kind for request in rejected_brokers[0].requests],
+        )
 
     def test_worker_reproduces_native_limits_and_does_not_fall_back(self) -> None:
         # Falling back on an invalid marker would return the prefix instead.

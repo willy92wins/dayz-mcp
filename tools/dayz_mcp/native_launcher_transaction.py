@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import ntpath
 import os
 import re
@@ -864,6 +865,12 @@ def _accredit_runtime_paths(
     if len(selected) != 1:
         raise ValueError("invalid_dayz_test_path_authority")
     runtime = worker_runtime(selected[0].policy.mod, selected[0].policy.dev_root)
+    from dayz_mcp.native_launcher_backend import publish_supervisor_build_paths
+
+    publish_supervisor_build_paths(
+        ntpath.join(runtime.mods_root, "@" + runtime.mod, "Addons"),
+        ntpath.join(runtime.build_temp_root, runtime.mod),
+    )
     try:
         mission = dayz_test_worker._mission(parsed.payload, runtime)
         directories = dayz_test_worker._effective_directories(
@@ -923,6 +930,25 @@ async def execute_native_launcher_transaction(
     ):
         raise ValueError("invalid_native_launcher_transaction")
     semantic_policies = tuple(item.policy for item in sealed_policies)
+    from dayz_mcp import box_reserve
+    from dayz_mcp.server_cli import build_lock_wait_s, shared_root
+
+    try:
+        incoming = json.loads(raw_request.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        incoming = None
+    if isinstance(incoming, dict):
+        root_text = os.path.normpath(str(shared_root()))
+        if "shared_lock_root" not in incoming:
+            incoming["shared_lock_root"] = root_text
+        elif not box_reserve.same_directory(str(incoming["shared_lock_root"]), root_text):
+            raise ValueError("shared_lock_root_mismatch")
+        policy_wait = float(build_lock_wait_s())
+        if "build_lock_wait_s" not in incoming:
+            incoming["build_lock_wait_s"] = policy_wait
+        elif float(incoming["build_lock_wait_s"]) > policy_wait:
+            raise ValueError("shared_lock_root_mismatch")
+        raw_request = json.dumps(incoming, ensure_ascii=False).encode("utf-8")
     parsed = dayz_test_request.parse_dayz_test_request(
         raw_request, policies=semantic_policies
     )

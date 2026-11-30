@@ -149,12 +149,12 @@ def build_lock_wait_s() -> float:
 
 
 def open_lock_file(path: Path) -> int:
-    """Open or create ``path`` without ``FILE_SHARE_DELETE``.
+    """Open or create ``path`` without ``FILE_SHARE_DELETE`` on Windows.
 
-    The C runtime ``os.open`` shares delete. On this host a second process can
-    then unlink the held file, create a new one at the same path and lock that
-    new file while the first holder still believes it owns the name.
+    POSIX has no ``FILE_SHARE_DELETE`` flag; ``os.open`` is the lock file.
     """
+    if _locking_is_posix():
+        return os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
     import ctypes
     import msvcrt
 
@@ -243,14 +243,45 @@ def _validated_wait_s(wait_s: float | None) -> float:
 
 
 def _prepare_lock_byte(descriptor: int) -> None:
-    if os.fstat(descriptor).st_size == 0:
-        os.write(descriptor, b"\0")
+    size = os.fstat(descriptor).st_size
+    if size < 2:
+        os.lseek(descriptor, 0, os.SEEK_END)
+        os.write(descriptor, b"\0" * (2 - size))
 
 
-def _try_lock_byte(descriptor: int) -> bool:
+def _locking_is_posix() -> bool:
+    """Windows byte locks need ``msvcrt``. A process without it uses POSIX."""
+
+    if os.name != "nt":
+        return True
+    try:
+        import msvcrt
+    except ImportError:
+        return True
+    del msvcrt
+    return False
+
+
+def _posix_lock(descriptor: int, offset: int, unlock: bool) -> bool:
+    import fcntl
+    import struct
+
+    command = getattr(fcntl, "F_OFD_SETLK", fcntl.F_SETLK)
+    lock_type = fcntl.F_UNLCK if unlock else fcntl.F_WRLCK
+    payload = struct.pack("hhllhh", lock_type, os.SEEK_SET, offset, 1, 0, 0)
+    try:
+        fcntl.fcntl(descriptor, command, payload)
+    except OSError:
+        return False
+    return True
+
+
+def _try_lock_region(descriptor: int, offset: int) -> bool:
+    if _locking_is_posix():
+        return _posix_lock(descriptor, offset, False)
     import msvcrt
 
-    os.lseek(descriptor, 0, os.SEEK_SET)
+    os.lseek(descriptor, offset, os.SEEK_SET)
     try:
         msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
     except OSError:
@@ -258,11 +289,75 @@ def _try_lock_byte(descriptor: int) -> bool:
     return True
 
 
+def _unlock_region(descriptor: int, offset: int) -> None:
+    if _locking_is_posix():
+        _posix_lock(descriptor, offset, True)
+        return
+    import msvcrt
+
+    try:
+        os.lseek(descriptor, offset, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+
+
+def _try_lock_byte(descriptor: int) -> bool:
+    return _try_lock_region(descriptor, 0)
+
+
+def _byte1_free(descriptor: int) -> bool:
+    """True when the supervisor byte is not held. The probe does not keep it."""
+
+    if not _try_lock_region(descriptor, 1):
+        return False
+    _unlock_region(descriptor, 1)
+    return True
+
+
+def try_hold_supervisor_byte(*parts: str, root: Path | None = None) -> list[int] | None:
+    """Exclusive non-blocking hold of build-lock byte 1. None when busy."""
+
+    paths = shared_build_lock_paths(*parts, root=root)
+    if not paths:
+        return []
+    directory = paths[0].parent
+    directory.mkdir(parents=True, exist_ok=True)
+    held: list[int] = []
+    for path in paths:
+        descriptor = open_lock_file(path)
+        try:
+            _prepare_lock_byte(descriptor)
+            if not _try_lock_region(descriptor, 1):
+                os.close(descriptor)
+                release_supervisor_byte(held)
+                return None
+        except BaseException:
+            os.close(descriptor)
+            release_supervisor_byte(held)
+            raise
+        held.append(descriptor)
+    return held
+
+
+def release_supervisor_byte(descriptor: int | list[int] | None) -> None:
+    if descriptor is None:
+        return
+    descriptors = descriptor if isinstance(descriptor, list) else [descriptor]
+    for item in descriptors:
+        _unlock_region(item, 1)
+        try:
+            os.close(item)
+        except OSError:
+            pass
+
+
 def _lock_byte(descriptor: int, deadline: float) -> None:
     _prepare_lock_byte(descriptor)
     while True:
-        if _try_lock_byte(descriptor):
+        if _try_lock_byte(descriptor) and _byte1_free(descriptor):
             return
+        _unlock_region(descriptor, 0)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise BuildLockBusy()
@@ -270,13 +365,7 @@ def _lock_byte(descriptor: int, deadline: float) -> None:
 
 
 def _unlock_byte(descriptor: int) -> None:
-    import msvcrt
-
-    try:
-        os.lseek(descriptor, 0, os.SEEK_SET)
-        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-    except OSError:
-        pass
+    _unlock_region(descriptor, 0)
     os.close(descriptor)
 
 
@@ -294,11 +383,12 @@ def shared_build_lock(
     A held lock is polled with ``LK_NBLCK`` until ``wait_s`` (or
     ``build_lock_wait_s``) elapses, then ``BuildLockBusy`` is raised.
     """
-    try:
-        import msvcrt
-    except ImportError as error:
-        raise OSError("build_lock_unavailable") from error
-    del msvcrt
+    if not _locking_is_posix():
+        try:
+            import msvcrt
+        except ImportError as error:
+            raise OSError("build_lock_unavailable") from error
+        del msvcrt
     limit = _validated_wait_s(wait_s)
     paths = shared_build_lock_paths(*parts, root=root)
     if not paths:
@@ -338,11 +428,12 @@ async def async_shared_build_lock(
     """
     import asyncio
 
-    try:
-        import msvcrt
-    except ImportError as error:
-        raise OSError("build_lock_unavailable") from error
-    del msvcrt
+    if not _locking_is_posix():
+        try:
+            import msvcrt
+        except ImportError as error:
+            raise OSError("build_lock_unavailable") from error
+        del msvcrt
     limit = _validated_wait_s(wait_s)
     paths = shared_build_lock_paths(*parts, root=root)
     if not paths:
@@ -361,7 +452,8 @@ async def async_shared_build_lock(
             descriptor = open_lock_file(path)
             try:
                 _prepare_lock_byte(descriptor)
-                while not _try_lock_byte(descriptor):
+                while not (_try_lock_byte(descriptor) and _byte1_free(descriptor)):
+                    _unlock_region(descriptor, 0)
                     if cancel is not None and cancel():
                         raise BuildLockCancelled()
                     remaining = deadline - time.monotonic()
