@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import functools
 import json
+import math
 import re
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -38,6 +39,13 @@ def _string_list(value: object, source: str, key: str) -> list[str]:
     return list(value)
 
 
+def _identifier_list(value: object, source: str, key: str) -> list[str]:
+    items = _string_list(value, source, key)
+    for item in items:
+        _identifier(item, source, item)
+    return items
+
+
 def _identifier(value: object, source: str, label: object) -> str:
     if type(value) is not str or _IDENT.fullmatch(value) is None:
         _bad(source, label)
@@ -52,12 +60,16 @@ def _glob(value: object, source: str) -> str:
     segments = value.replace("\\", "/").split("/")
     if any(segment in {"", ".", ".."} for segment in segments):
         _bad(source, value)
+    for segment in segments:
+        if segment != segment.strip() or segment.endswith(".") or any(ord(char) < 32 or ord(char) == 127 for char in segment):
+            _bad(source, value)
     return value
 
 
 def _field(name: str, body: object, source: str) -> dict[str, Any]:
-    if type(name) is not str or name == "" or not isinstance(body, dict):
+    if type(name) is not str or not isinstance(body, dict):
         _bad(source, name)
+    _identifier(name, source, name)
     unknown = set(body) - {"var", "getter", "type", "enum"}
     if unknown:
         _bad(source, sorted(unknown)[0])
@@ -67,8 +79,9 @@ def _field(name: str, body: object, source: str) -> dict[str, Any]:
         _bad(source, name)
     accessor = "var" if has_var else "getter"
     _identifier(body[accessor], source, body[accessor])
-    if body.get("type") not in _FIELD_TYPES:
-        _bad(source, body.get("type"))
+    field_type = body.get("type")
+    if type(field_type) is not str or field_type not in _FIELD_TYPES:
+        _bad(source, field_type)
     parsed: dict[str, Any] = {accessor: body[accessor], "type": body["type"]}
     if "enum" in body:
         enum = body["enum"]
@@ -76,16 +89,18 @@ def _field(name: str, body: object, source: str) -> dict[str, Any]:
             _bad(source, name)
         cleaned: dict[str, int] = {}
         for label, number in enum.items():
-            if type(label) is not str or label == "" or type(number) is not int:
+            if type(label) is not str or type(number) is not int:
                 _bad(source, label if type(label) is str and label else name)
+            _identifier(label, source, label)
             cleaned[label] = number
         parsed["enum"] = cleaned
     return parsed
 
 
 def _control(name: str, body: object, source: str) -> dict[str, Any]:
-    if type(name) is not str or name == "" or not isinstance(body, dict):
+    if type(name) is not str or not isinstance(body, dict):
         _bad(source, name)
+    _identifier(name, source, name)
     if set(body) != {"setter", "min", "max", "side"}:
         _bad(source, name)
     _identifier(body["setter"], source, body["setter"] if type(body["setter"]) is str else name)
@@ -93,7 +108,9 @@ def _control(name: str, body: object, source: str) -> dict[str, Any]:
         _bad(source, name)
     if isinstance(body["min"], bool) or isinstance(body["max"], bool):
         _bad(source, name)
-    if type(body["side"]) is not str or body["side"] == "":
+    if not math.isfinite(body["min"]) or not math.isfinite(body["max"]) or body["min"] > body["max"]:
+        _bad(source, name)
+    if body["side"] not in {"server", "owner"}:
         _bad(source, name)
     return {"setter": body["setter"], "min": body["min"], "max": body["max"], "side": body["side"]}
 
@@ -110,7 +127,7 @@ def parse_adapter(data: object, *, source: str) -> dict[str, Any]:
         unknown = sorted(set(data) - set(_TOP_KEYS))
         _bad(source, missing[0] if missing else unknown[0])
     family = data["family"]
-    if family not in _FAMILIES:
+    if type(family) is not str or family not in _FAMILIES:
         _bad(source, family)
     fields_in = data["fields"]
     controls_in = data["controls"]
@@ -122,13 +139,13 @@ def parse_adapter(data: object, *, source: str) -> dict[str, Any]:
         unknown = sorted(set(paths_in) - set(_PATH_KINDS))
         _bad(source, missing[0] if missing else unknown[0])
     paths = {kind: [_glob(item, source) for item in _string_list(paths_in[kind], source, kind)] for kind in _PATH_KINDS}
-    write_folded = {item.casefold() for item in paths["write"]}
+    write_folded = {item.replace("\\", "/").lower() for item in paths["write"]}
     for denied in paths["deny"]:
-        if denied.casefold() in write_folded:
+        if denied.replace("\\", "/").lower() in write_folded:
             _bad(source, denied)
     parsed = {
-        "classes": _string_list(data["classes"], source, "classes"),
-        "types": _string_list(data["types"], source, "types"),
+        "classes": _identifier_list(data["classes"], source, "classes"),
+        "types": _identifier_list(data["types"], source, "types"),
         "family": family,
         "fields": {name: _field(name, body, source) for name, body in fields_in.items()},
         "controls": {name: _control(name, body, source) for name, body in controls_in.items()},
@@ -191,7 +208,7 @@ def family_for_type(vehicle_type: object, adapters: dict[str, Any] | None = None
 def _folded_segments(value: str) -> tuple[str, ...] | None:
     if type(value) is not str or value == "":
         return None
-    return tuple(segment.casefold() for segment in value.replace("\\", "/").split("/"))
+    return tuple(segment.lower() for segment in value.replace("\\", "/").split("/"))
 
 
 def _glob_matches(relative: str, pattern: str) -> bool:
