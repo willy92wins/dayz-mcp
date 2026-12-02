@@ -9134,13 +9134,19 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "lines and keep that marker, or use wait_for(log_matches), whose "
             "window is measured from EOF. The mod probe writes to "
             "script_<date>.log, not to the .RPT: a positive control searched "
-            "only in the RPT reads as zero."
+            "only in the RPT reads as zero. Pass role as server, client or "
+            "offline to read only that side's profiles (offline is the "
+            "client side). Pass pattern as a literal, case-sensitive "
+            "substring to return only lines containing it; max_lines then "
+            "counts only matching lines."
         )
     )
     async def logs_since(
         marker: str | dict[str, Any] | None = None,
         max_lines: StrictInt = 200,
         run_id: str | None = None,
+        role: StrictStr | None = None,
+        pattern: StrictStr | None = None,
     ) -> dict[str, Any]:
         """Drain RPT, script and .ADM logs since a previous marker.
 
@@ -9149,6 +9155,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         the encoded JSON string, or the decoded dict
         ``{path: [offset, size, identity]}``. The response ``marker`` stays
         the encoded JSON string so existing consumers keep parsing it.
+
+        ``role`` keeps only one side's profile folders, as in
+        ``wait_for(log_matches, role=...)``. ``pattern`` is a literal,
+        case-sensitive substring, never a regex.
         """
         if (
             not isinstance(max_lines, int)
@@ -9158,8 +9168,26 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             raise ToolError(
                 _bad_args("max_lines", max_lines, "be an int from 1 to 2000")
             )
+        if role is not None and role not in _PROFILE_ROLE_PARENT:
+            raise ToolError('bad_args: role must be "server", "client" or "offline"')
+        if pattern is not None and (
+            not isinstance(pattern, str) or pattern == "" or len(pattern) > 200
+        ):
+            raise ToolError(
+                _bad_args(
+                    "pattern", pattern, "be a non-empty string of at most 200 characters"
+                )
+            )
         client = _client_runtime()
-        marker_key = run_id if run_id is not None else "__all__"
+        base_marker_key = run_id if run_id is not None else "__all__"
+        if role is None and pattern is None:
+            marker_key = base_marker_key
+        else:
+            # A filtered read keeps its own session cursor, so it never
+            # consumes lines of an unfiltered one, nor the reverse.
+            marker_key = json.dumps(
+                [base_marker_key, role, pattern], separators=(",", ":")
+            )
         source = (
             log_marker_state.get(marker_key, "")
             if marker is None
@@ -9182,6 +9210,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         profiles = _profile_dirs_from_runs(runs)
         if not profiles:
             raise ToolError("bad_profiles")
+        if role is not None:
+            profiles = _filter_profiles_for_role(profiles, role)
         start_epoch = _run_start_epoch(runs)
 
         files: list[dict[str, Any]] = []
@@ -9196,7 +9226,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     break
                 try:
                     result = log_tail.read_since(
-                        log_path, markers.get(log_path), max_lines=remaining
+                        log_path,
+                        markers.get(log_path),
+                        max_lines=remaining,
+                        pattern=pattern,
                     )
                 except log_tail.LogTailError as exc:
                     errors.append({"path": log_path, "error": str(exc)})
