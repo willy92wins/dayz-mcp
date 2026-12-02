@@ -1,11 +1,12 @@
-"""B3 (fb-20261028-131200-20dc): names in query_all_players, player_find.
+"""B3 (fb-20261028-131200-20dc): names in query_all_players.
 
 Addon side is a text/structural contract over the .c sources, as in
 test_player_heal_godmode. The search side drives the real tool through
 build_app with a fake bridge runtime, as in test_daemon_query_all_players:
 one match returns it, several raise ambiguous_player_name listing every
 candidate and mutating nothing (the only bridge call is the read), none
-raises player_not_found, and a blank name raises bad_args before any call.
+raises player_not_found, an empty name still lists everyone, and a
+whitespace-only name raises bad_args before any call.
 """
 
 from __future__ import annotations
@@ -89,7 +90,7 @@ class _BridgeRuntime(server.Runtime):
         return None
 
 
-class PlayerFindToolTest(unittest.IsolatedAsyncioTestCase):
+class QueryAllPlayersNameTest(unittest.IsolatedAsyncioTestCase):
     async def _call(self, name, players=PLAYERS, *, ready: bool = True):
         config = server.ServerConfig(mode="embedded", key="b3-test", log_sink=lambda _m: None)
         runtime = _BridgeRuntime(config, {"ok": 1, "players": players}, ready=ready)
@@ -100,7 +101,7 @@ class PlayerFindToolTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_match_returns_name_and_uid(self) -> None:
         app, runtime = await self._call(" bea ")
-        _content, structured = await app.call_tool("player_find", {"name": " bea "})
+        _content, structured = await app.call_tool("query_all_players", {"name": " bea "})
         self.assertEqual(structured["name"], "Bea")
         self.assertEqual(structured["uid"], "76561198000000003")
         self.assertEqual(structured["candidates"], [{"name": "Bea", "uid": "76561198000000003"}])
@@ -109,7 +110,7 @@ class PlayerFindToolTest(unittest.IsolatedAsyncioTestCase):
     async def test_several_matches_error_lists_all_and_mutates_nothing(self) -> None:
         app, runtime = await self._call("ALEX")
         with self.assertRaisesRegex(server.ToolError, "ambiguous_player_name") as caught:
-            await app.call_tool("player_find", {"name": "ALEX"})
+            await app.call_tool("query_all_players", {"name": "ALEX"})
         message = str(caught.exception)
         for uid in ("76561198000000001", "76561198000000002"):
             self.assertIn(uid, message)
@@ -119,11 +120,11 @@ class PlayerFindToolTest(unittest.IsolatedAsyncioTestCase):
     async def test_no_match_is_player_not_found(self) -> None:
         app, _runtime = await self._call("Nobody")
         with self.assertRaisesRegex(server.ToolError, "player_not_found"):
-            await app.call_tool("player_find", {"name": "Nobody"})
+            await app.call_tool("query_all_players", {"name": "Nobody"})
 
     async def test_game_not_ready_propagates_unchanged_not_player_not_found(self) -> None:
         app, runtime = await self._call("Bea", ready=False)
-        _content, structured = await app.call_tool("player_find", {"name": "Bea"})
+        _content, structured = await app.call_tool("query_all_players", {"name": "Bea"})
         self.assertEqual(
             structured,
             {
@@ -145,22 +146,29 @@ class PlayerFindToolTest(unittest.IsolatedAsyncioTestCase):
         ]
         app, runtime = await self._call("Bea", players=rows)
         with self.assertRaisesRegex(server.ToolError, "player_not_found"):
-            await app.call_tool("player_find", {"name": "Bea"})
+            await app.call_tool("query_all_players", {"name": "Bea"})
         self.assertEqual(runtime.loopback.state.calls, ["query_all_players"])
 
     async def test_unicode_name_matches_case_insensitively(self) -> None:
         app, _runtime = await self._call("ñANDÚ", players=[_row("Ñandú", "76561198000000009")])
-        _content, structured = await app.call_tool("player_find", {"name": "ñANDÚ"})
+        _content, structured = await app.call_tool("query_all_players", {"name": "ñANDÚ"})
         self.assertEqual(structured["name"], "Ñandú")
         self.assertEqual(structured["uid"], "76561198000000009")
         self.assertEqual(structured["candidates"], [{"name": "Ñandú", "uid": "76561198000000009"}])
 
     async def test_blank_name_is_bad_args_before_any_bridge_call(self) -> None:
-        for name in ("", "   "):
-            app, runtime = await self._call(name)
-            with self.assertRaisesRegex(server.ToolError, "bad_args"):
-                await app.call_tool("player_find", {"name": name})
-            self.assertEqual(runtime.loopback.state.calls, [])
+        app, runtime = await self._call("   ")
+        with self.assertRaisesRegex(server.ToolError, "bad_args"):
+            await app.call_tool("query_all_players", {"name": "   "})
+        self.assertEqual(runtime.loopback.state.calls, [])
+
+    async def test_empty_name_keeps_listing_every_player(self) -> None:
+        app, runtime = await self._call("")
+        _content, structured = await app.call_tool(
+            "query_all_players", {"name": ""}
+        )
+        self.assertEqual(structured["players"], PLAYERS)
+        self.assertEqual(runtime.loopback.state.calls, ["query_all_players"])
 
 
 if __name__ == "__main__":

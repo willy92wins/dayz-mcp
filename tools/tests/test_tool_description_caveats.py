@@ -82,23 +82,22 @@ class PlayerTeleportSettlementWordingTest(unittest.TestCase):
         self.assertIn("no zero-speed hold exists", text)
 
 
-class KeyPressRouteWordingTest(unittest.TestCase):
-    """1d31: key_press is mission-only; game-level keys go through input_trigger."""
+class InputTriggerRouteWordingTest(unittest.TestCase):
+    """The one key tool describes both script routes and does not overclaim."""
 
-    def test_game_level_route_is_input_trigger_with_game_entry(self) -> None:
-        text = _description("key_press")
-        self.assertIn("Mission.OnKeyPress", text)
-        self.assertIn("the mission handler only", text)
-        self.assertIn(
-            'input_trigger(kind="key", dik=1, entry="game", phase="click")',
-            text,
-        )
+    def test_game_and_mission_routes_are_described(self) -> None:
+        text = _description("input_trigger")
+        self.assertIn("Mission.OnKeyPress/OnKeyRelease only", text)
+        self.assertIn("the mission handlers", text)
         self.assertIn("DayZGame.OnKeyPress/OnKeyRelease", text)
 
-    def test_delivery_is_not_confirmation_of_the_ui_effect(self) -> None:
-        text = _description("key_press")
-        self.assertIn("not confirmation", text)
-        self.assertIn("ui_tree", text)
+    def test_delivery_is_not_confirmation_of_the_effect(self) -> None:
+        text = _description("input_trigger")
+        self.assertIn(
+            "delivered_press and delivered_release mean the bridge called the "
+            "handler, not that anything consumed the key",
+            text,
+        )
         # No claim that the delivered key closes any menu is published.
         self.assertNotIn("closes the menu", text)
         self.assertNotIn("closes an open menu", text)
@@ -161,11 +160,12 @@ class PublishedContractPreservedTest(unittest.TestCase):
         self.assertFalse(params["uid"]["required"])
         self.assertFalse(params["skip_clearance_check"]["required"])
 
-    def test_key_press_parameter_is_dik_not_key(self) -> None:
-        params = _published()["key_press"]["params"]
-        self.assertEqual({"dik", "timeout_s"}, set(params))
-        self.assertTrue(params["dik"]["required"])
+    def test_input_trigger_key_parameter_is_dik_not_key(self) -> None:
+        params = _published()["input_trigger"]["params"]
+        self.assertIn("dik", params)
         self.assertNotIn("key", params)
+        self.assertTrue(params["kind"]["required"])
+        self.assertFalse(params["dik"]["required"])
 
     def test_world_spawn_flags_masks_are_unchanged(self) -> None:
         params = _published()["world_spawn"]["params"]
@@ -194,7 +194,7 @@ class CaveatDiscoveryPathTest(unittest.TestCase):
         for name in (
             "capture_screenshot",
             "player_teleport",
-            "key_press",
+            "input_trigger",
             "world_spawn",
         ):
             self.assertNotIn(name, _INITIAL_CATALOG_NAMES)

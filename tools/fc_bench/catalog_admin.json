@@ -1,7 +1,7 @@
 {
   "meta": {
     "source": "The tools/list answer of --tool-pack admin: name, description and inputSchema of each listed tool, in listing order. Written by fc_bench/export_admin_catalog.py; tests/test_fc_bench_catalog.py fails when it no longer matches the code.",
-    "tools": 23
+    "tools": 22
   },
   "tools": [
     {
@@ -80,32 +80,17 @@
     },
     {
       "name": "query_all_players",
-      "description": "List every connected player.",
+      "description": "List every connected player, or find one by exact name.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "timeout_s": {
             "type": "number"
-          }
-        }
-      }
-    },
-    {
-      "name": "player_find",
-      "description": "Find connected players by exact name.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
+          },
           "name": {
             "type": "string"
-          },
-          "timeout_s": {
-            "type": "number"
           }
-        },
-        "required": [
-          "name"
-        ]
+        }
       }
     },
     {

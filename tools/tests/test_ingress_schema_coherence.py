@@ -31,10 +31,10 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
     ("query_player_state", {}, "query_player_state"),
     ("weapon_state", {}, "weapon_state"),
     ("weapon_state", {"uid": "76561198000000000"}, "weapon_state"),
-    ("hands_take", {"object_id": 1, "uid": "76561198000000000"}, "hands_take"),
     ("inventory_move", {"item_object_id": 1, "op": "to_cargo", "target_object_id": 2, "authority": "client", "uid": "76561198000000000"}, "inventory_move"),
     ("inventory_move", {"item_object_id": 1, "op": "to_hands", "authority": "server", "uid": "76561198000000000"}, "inventory_move"),
-    ("hands_take", {"object_id": 4, "uid": "76561198000000000"}, "hands_take"),
+    ("inventory_move", {"item_object_id": 4, "op": "to_hands", "uid": "76561198000000000"}, "inventory_move"),
+    ("inventory_move", {"item_object_id": 0, "op": "to_attachment", "authority": "client", "target_object_id": 9, "slot": "Body", "uid": "76561198000000000"}, "hands_attach"),
     ("query_all_players", {}, "query_all_players"),
     ("world_spawn", {"type": "CivilianSedan", "pos": _POS}, "world_spawn"),
     (
@@ -143,7 +143,7 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
         "camera_set_focus",
     ),
     (
-        "camera_set_focus",
+        "camera_set",
         {
             "cam_mode": "lookat",
             "cam_pos": [0.0, 2.0, 0.0],
@@ -183,6 +183,7 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
     ),
     ("camera_path_play", {"mode": "state"}, "camera_path_play"),
     ("camera_path_play", {"mode": "stop", "path_id": "a" * 64}, "camera_path_play"),
+    ("camera_path_play", {"mode": "release", "command_id": 5}, "camera_path_release"),
     # f427: both values.
     ("hud_set", {"visible": False}, "hud_set"),
     ("hud_set", {"visible": True, "timeout_s": 2.0}, "hud_set"),
@@ -197,7 +198,7 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
     ),
     ("vehicle_telemetry", {}, "vehicle_telemetry"),
     ("vehicle_telemetry", {"pos": _POS}, "vehicle_telemetry"),
-    ("vehicle_release", {}, "vehicle_release"),
+    ("vehicle_control", {"release": True}, "vehicle_release"),
     # Edges of what the tools accept. A schema that is narrower than its tool
     # anywhere inside these ranges fails here (review R1 of this change: a
     # hypothetical fov <= 0.9 cap passed the first 30 shapes).

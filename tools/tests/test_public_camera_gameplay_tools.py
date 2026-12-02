@@ -19,7 +19,7 @@ from tests.enforce_subset_helpers import translate
 
 
 POSE = {"cam_mode": "orient", "cam_pos": [1.0, 2.0, 3.0], "cam_orientation": [0.0, 90.0, 0.0]}
-NEW_TOOLS = {"gameplay_state", "camera_path_release", "camera_set_focus"}
+NEW_TOOLS = {"gameplay_state"}
 
 
 class PublicGameplayToolTest(_ToolCase):
@@ -27,7 +27,7 @@ class PublicGameplayToolTest(_ToolCase):
         coordinator = SessionCoordinator(audit=lambda _: True)
         client = ClientIdentity.from_payload(_PATH_OWNER)
         self.assertTrue(coordinator.authorize(client, None, "gameplay_state").allowed)
-        for name in ("camera_path_play", "camera_path_release", "camera_set", "camera_set_focus"):
+        for name in ("camera_path_play", "camera_set"):
             decision = coordinator.authorize(client, None, name)
             self.assertFalse(decision.allowed)
             self.assertEqual(decision.error, "lease_required")
@@ -73,9 +73,10 @@ class PublicGameplayToolTest(_ToolCase):
                 app, runtime = build_app(config)
             before = {tool.name for tool in await app.list_tools()}
             self.assertIn("gameplay_state", before)
-            self.assertEqual(NEW_TOOLS <= before, not progressive)
+            mutators = {"camera_path_play", "camera_set"}
+            self.assertEqual(mutators <= before, not progressive)
             runtime.active_lease_token = "catalog-lease"
-            self.assertTrue(NEW_TOOLS <= {tool.name for tool in await app.list_tools()})
+            self.assertTrue(NEW_TOOLS | mutators <= {tool.name for tool in await app.list_tools()})
         for name in NEW_TOOLS:
             self.assertEqual(bridge_readiness._BRIDGE_COMMAND_TOOLS["client"][name], name)
 
@@ -84,7 +85,8 @@ class PublicCameraReleaseToolTest(_ToolCase):
     async def test_dispatch_preserves_matched_for_both_answers(self) -> None:
         for matched in (True, False):
             args, result = await self._forwarded(
-                "camera_path_release", {"command_id": 42, "timeout_s": 2.0},
+                "camera_path_play",
+                {"mode": "release", "command_id": 42, "timeout_s": 2.0},
                 {"ok": 1, "matched": matched},
             )
             self.assertEqual(args, ("camera_path_release", {"command_id": 42}, "client", 2.0))
@@ -95,9 +97,11 @@ class PublicCameraReleaseToolTest(_ToolCase):
     async def test_invalid_id_or_timeout_never_reaches_bridge(self) -> None:
         for command_id in (0, -1, True, 1.0, "42", None):
             with self.subTest(command_id=command_id):
-                await self._refused("camera_path_release", {"command_id": command_id})
-        await self._refused("camera_path_release", {})
-        await self._refused("camera_path_release", {"command_id": 42, "timeout_s": -1.0})
+                await self._refused("camera_path_play", {"mode": "release", "command_id": command_id})
+        await self._refused("camera_path_play", {"mode": "release"})
+        await self._refused(
+            "camera_path_play", {"mode": "release", "command_id": 42, "timeout_s": -1.0}
+        )
 
 
 class PublicCameraFocusToolTest(_ToolCase):
@@ -108,7 +112,7 @@ class PublicCameraFocusToolTest(_ToolCase):
         for pose in poses:
             with self.subTest(pose=pose):
                 args, result = await self._forwarded(
-                    "camera_set_focus", dict(pose, focus_distance=1e9, focus_blur=0.0,
+                    "camera_set", dict(pose, focus_distance=1e9, focus_blur=0.0,
                                              fov=1.0, settle_ticks=4, timeout_s=2.0), _camera_answer(),
                 )
                 expected = dict(
@@ -130,7 +134,7 @@ class PublicCameraFocusToolTest(_ToolCase):
                     {"distance": 1e9, "blur": 0.0, "length": 450.0, "length_near": 100.0, "depth_offset": 10.0},
                 )
         args, result = await self._forwarded(
-            "camera_set_focus",
+            "camera_set",
             dict(
                 POSE,
                 focus_distance=2.5,
@@ -159,7 +163,7 @@ class PublicCameraFocusToolTest(_ToolCase):
                         {"cam_mode": "bad"}, {"cam_pos": [1.0]}, {"fov": -1.0},
                         {"settle_ticks": 601}, {"timeout_s": -1.0}):
             with self.subTest(changes=changes):
-                error = await self._refused("camera_set_focus", dict(good, **changes))
+                error = await self._refused("camera_set", dict(good, **changes))
                 if changes.get("focus_distance") == 1e9 + 1:
                     self.assertIn("bad_args", error)
                 for optional in ("focus_length", "focus_length_near", "focus_depth_offset"):
@@ -168,7 +172,7 @@ class PublicCameraFocusToolTest(_ToolCase):
         for missing in ("focus_distance", "focus_blur"):
             args = dict(good)
             del args[missing]
-            await self._refused("camera_set_focus", args)
+            await self._refused("camera_set", args)
 
 
 class ExecutedGameplayReadTest(unittest.TestCase):

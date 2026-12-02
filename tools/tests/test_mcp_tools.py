@@ -274,7 +274,6 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
             {
                 "session_acquire", "session_wait", "session_heartbeat",
                 "session_release", "session_status", "session_acquire_wait",
-                "lease_acquire",
             }.issubset(tools)
         )
         self.assertNotIn("force_release", tools)

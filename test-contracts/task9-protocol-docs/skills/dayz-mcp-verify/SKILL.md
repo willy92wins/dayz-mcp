@@ -285,7 +285,7 @@ Smoke visual de un vehículo CarScript conducido por MCP, verificado end-to-end 
 Fase 5 del proyecto DayZ-MCP añadió y gateó in-game verbos owner-side que SÍ **conducen** el
 coche (el cliente toma ownership y maneja throttle/steer): `vehicle_get_in_client(pos)` (sienta +
 ownership), `engine_set("start"/"stop")`, `vehicle_control(throttle, steer, brake, handbrake,
-hold_ttl_s)` (control SOSTENIDO, fail-closed), `vehicle_telemetry()`, `vehicle_release()`, y
+hold_ttl_s)` (control SOSTENIDO, fail-closed; `release=True` lo suelta), `vehicle_telemetry()`, y
 `query_get_in_condition(pos, component)` (peer server, diagnostica cuál de los 7 gates de
 `ActionGetInTransport` bloquea). Sobre ellos corre la **escalera de aceptación** rip→conducible:
 rungs ordenados **R1 spawnea → R2 render → R3 get-in disponible → R4 sentado → R5 conduce → R6

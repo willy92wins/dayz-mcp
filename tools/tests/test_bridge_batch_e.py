@@ -357,8 +357,8 @@ class InventoryGiveIdToolTest(unittest.IsolatedAsyncioTestCase):
     async def test_descriptions_name_the_give_id(self) -> None:
         tools = {tool.name: tool for tool in await self.app.list_tools()}
         self.assertIn("object_id", tools["inventory_give"].description)
-        self.assertIn("inventory_give.object_id", tools["hands_take"].description)
-        self.assertNotIn("does not return one", tools["hands_take"].description)
+        self.assertIn("item_object_id", tools["inventory_move"].description)
+        self.assertNotIn("does not return one", tools["inventory_move"].description)
 
 
 class VehicleDirectionContractTest(unittest.TestCase):

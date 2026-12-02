@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed (breaking)
+
+The public surface drops from 123 to 115 tools. No aliases or shims; the homonymous bridge commands are unchanged protocol.
+
+- `lease_acquire`: use `session_acquire_wait`.
+- `camera_set_focus`: use `camera_set` with its five focus fields (it still sends the `camera_set_focus` bridge command).
+- `key_press`: use `input_trigger(kind="key", dik=N, entry="mission")`. With `phase="click"`, `input_trigger` also delivers `OnKeyRelease`; `key_press` delivered only `OnKeyPress`.
+- `player_find`: use `query_all_players(name=...)`, with the same trimmed case-insensitive match and the same `player_not_found` and `ambiguous_player_name` errors.
+- `hands_take`: use `inventory_move(item_object_id=N, op="to_hands", uid=U)`. An item already in the hands answers `already_at_destination` where `hands_take` answered `already_in_hands`.
+- `hands_attach`: use `inventory_move(item_object_id=0, op="to_attachment", authority="client", target_object_id=T, slot=S, uid=U)`.
+- `camera_path_release`: use `camera_path_play(mode="release", command_id=N)`.
+- `vehicle_release`: use `vehicle_control(release=True)`.
+
 ### Added
 
 - Transport telemetry and the mod adapter block (LFHeli PR B, addon and Python). `telemetry_read` object_at on a Transport reports `agl` (height above terrain through `SurfaceY`, not above water), `angular_velocity`, `persistent_id` (null for 0,0,0,0), `zones` (each damage zone with its `health01`), `crew_size` and `crew` (the occupied seat indices, no uid or name); an object that is not a Transport carries none of them, for every command that returns the telemetry object. For a type with a mod adapter (LFHeli), Python sends the adapter's classes and fields, and the bridge reads each declared member (`typename.GetVariableValue`, by its index in the object's own type) or getter (`GameScript.CallFunction`) only after an `IsKindOf` check: the reply has `mod` (values of the declared type), `mod_errors` (`class_mismatch` or `read_failed`; a failed read is never a 0) and `mod_enum` (`state` 5 is `CRASHED`), and an older bridge is refused with `bridge_without_mod_fields`. `wait_for(entity_state)` takes `agl` and `mod.<field>`. The daemon accepts `mod_classes`/`mod_fields` only when they are exactly the adapter's for the requested type (at most 8 classes and 32 fields), so no caller can name a getter of its own. The bridge argument contract (ach `49cc1290c4293fcb`, `MCP_BRIDGE_VERSION` 13) is unchanged, and the flight axes are not part of this change.

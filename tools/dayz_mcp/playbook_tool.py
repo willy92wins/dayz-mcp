@@ -48,7 +48,6 @@ PLAYBOOK_DENIED_TOOLS = frozenset(
         "session_release",
         "session_acquire",
         "session_acquire_wait",
-        "lease_acquire",
         "session_wait",
         "session_cancel",
         "session_heartbeat",

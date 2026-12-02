@@ -17,7 +17,8 @@ COMMAND = "input_describe"
 BRIDGE_PATH = addon_root() / "scripts" / "5_Mission" / "MCPClientBridge.c"
 MESSAGES_PATH = addon_root() / "scripts" / "5_Mission" / "MCPMessages.c"
 PRESSING_SENTENCE = (
-    "Pressing the input is out of scope; use key_press for an OnKeyPress handler."
+    'Pressing the input is out of scope; use input_trigger(kind="key", entry="mission") '
+    "for an OnKeyPress handler."
 )
 EXISTS_RULE = (
     "exists is true only when GetInputByName returns non-null and input.ID() >= 0"

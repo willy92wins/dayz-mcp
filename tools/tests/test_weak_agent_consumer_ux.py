@@ -32,7 +32,7 @@ LOW_LEVEL_TOOLS = (
 
 
 class WeakAgentCatalogTest(unittest.IsolatedAsyncioTestCase):
-    async def test_session_catalog_marks_low_level_and_registers_alias(self) -> None:
+    async def test_session_catalog_marks_low_level_without_alias(self) -> None:
         app, _runtime = build_app(ServerConfig(log_sink=lambda _m: None))
         tools = {tool.name: tool for tool in await app.list_tools()}
         for name in LOW_LEVEL_TOOLS:
@@ -48,18 +48,9 @@ class WeakAgentCatalogTest(unittest.IsolatedAsyncioTestCase):
             (tools["session_acquire_wait"].description or "").startswith("Preferred: "),
             tools["session_acquire_wait"].description,
         )
-        self.assertIn("lease_acquire", tools)
-        self.assertEqual(
-            tools["lease_acquire"].description,
-            "alias of session_acquire_wait",
-        )
+        self.assertNotIn("lease_acquire", tools)
         acquire_fn = app._tool_manager.get_tool("session_acquire_wait").fn
-        alias_fn = app._tool_manager.get_tool("lease_acquire").fn
-        self.assertIs(acquire_fn, alias_fn)
-        self.assertEqual(
-            inspect.signature(acquire_fn),
-            inspect.signature(alias_fn),
-        )
+        self.assertTrue(callable(acquire_fn))
         wait_desc = tools["wait_for"].description or ""
         self.assertIn("players_at_least", wait_desc)
         self.assertIn("players_at_most", wait_desc)

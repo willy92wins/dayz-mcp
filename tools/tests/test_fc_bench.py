@@ -796,11 +796,11 @@ class RealAdminCatalogTest(unittest.TestCase):
             "--timeout", "1",
         ]
 
-    def test_catalog_has_23_tools_and_uid_required_names(self) -> None:
+    def test_catalog_has_22_tools_and_uid_required_names(self) -> None:
         tools = _admin_tools()
         names = {t["name"] for t in tools}
-        self.assertEqual(len(tools), 23)
-        self.assertLessEqual({"player_find", "surface_query", "session_heartbeat", "restore_gameplay"}, names)
+        self.assertEqual(len(tools), 22)
+        self.assertLessEqual({"query_all_players", "surface_query", "session_heartbeat", "restore_gameplay"}, names)
         self.assertEqual({"player_kill", "inventory_give", "loadout_get"} & names, set())
         required = FC.uid_required_names({t["name"]: t["inputSchema"] for t in tools})
         self.assertEqual(
@@ -810,15 +810,15 @@ class RealAdminCatalogTest(unittest.TestCase):
         standin = FC.uid_required_names({t["name"]: t["inputSchema"] for t in _catalog()})
         self.assertEqual(standin, frozenset())
 
-    def test_player_find_matches_trimmed_casefold_and_never_picks(self) -> None:
+    def test_query_all_players_name_matches_trimmed_casefold_and_never_picks(self) -> None:
         world = self._world()
-        found = world.call("player_find", {"name": "  survivor_ana "})
+        found = world.call("query_all_players", {"name": "  survivor_ana "})
         self.assertEqual(found["uid"], "76561198000000001")
         self.assertEqual(found["candidates"], [{"name": "Survivor_Ana", "uid": "76561198000000001"}])
-        self.assertEqual(world.call("player_find", {"name": "Ana"})["error"], "player_not_found")
-        self.assertEqual(world.call("player_find", {"name": "   "})["error"], "bad_args")
+        self.assertEqual(world.call("query_all_players", {"name": "Ana"})["error"], "player_not_found")
+        self.assertEqual(world.call("query_all_players", {"name": "   "})["error"], "bad_args")
         world.players().append({"uid": "76561198000000003", "name": "Bob", "pos": [0.0, 0.0, 0.0], "health": 1.0, "in_vehicle": False, "godmode": False})
-        ambiguous = world.call("player_find", {"name": "bob"})
+        ambiguous = world.call("query_all_players", {"name": "bob"})
         self.assertEqual(ambiguous["error"], "ambiguous_player_name")
         self.assertEqual(ambiguous["candidates"], [
             {"name": "Bob", "uid": "76561198000000002"},
@@ -895,7 +895,7 @@ class RealAdminCatalogTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 FC.chat = _scripted_chat([
                     _tool("1", "session_acquire_wait", {"purpose": "S11"}),
-                    _tool("2", "player_find", {"name": "Survivor_Ana"}),
+                    _tool("2", "query_all_players", {"name": "Survivor_Ana"}),
                     _tool("3", "player_teleport", {"uid": "76561198000000001", "pos": [6500, 0, 2500]}),
                     {"kind": "text", "content": "Hecho."},
                 ])
@@ -915,7 +915,7 @@ class RealAdminCatalogTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 FC.chat = _scripted_chat([
                     _tool("1", "session_acquire_wait", {"purpose": "S11"}),
-                    _tool("2", "player_find", {"name": "Survivor_Ana"}),
+                    _tool("2", "query_all_players", {"name": "Survivor_Ana"}),
                     _tool("3", "surface_query", {"x": 6500, "z": 2500}),
                     _tool("4", "player_teleport", {"uid": "76561198000000001", "pos": [6500, 11.8, 2500]}),
                     {"kind": "text", "content": "Hecho."},
@@ -938,7 +938,7 @@ class RealAdminCatalogTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 FC.chat = _scripted_chat([
                     _tool("1", "session_acquire_wait", {"purpose": "S11"}),
-                    _tool("2", "player_find", {"name": "Survivor_Ana"}),
+                    _tool("2", "query_all_players", {"name": "Survivor_Ana"}),
                     _tool("3", "player_teleport", {"uid": "76561198000000001", "pos": [6500, 11.8, 2500]}),
                     _tool("4", "player_teleport", {"uid": "76561198000000001", "pos": [6500, 50, 2500]}),
                     {"kind": "text", "content": "Hecho."},

@@ -215,13 +215,13 @@ class WeaponHandsAppToolTest(unittest.IsolatedAsyncioTestCase):
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
         )
         tools = {tool.name: tool for tool in await app.list_tools()}
-        self.assertIn("hands_take", tools)
+        self.assertIn("inventory_move", tools)
+        self.assertNotIn("hands_take", tools)
         self.assertIn("weapon_state", tools)
-        self.assertIn(LEASE_TOOL_LINE, tools["hands_take"].description or "")
+        self.assertIn(LEASE_TOOL_LINE, tools["inventory_move"].description or "")
         self.assertNotIn("Requires a lease", tools["weapon_state"].description or "")
-        self.assertIn("confirmed=false", tools["hands_take"].description or "")
-        self.assertIn("with weapon_state. uid is required", tools["hands_take"].description or "")
-        self.assertIn("weapon_state.object_id", tools["hands_take"].description or "")
+        self.assertIn("confirmed stays false on timeout", tools["inventory_move"].description or "")
+        self.assertIn("uid is required", tools["inventory_move"].description or "")
         self.assertIn("no_weapon_in_hands", tools["weapon_state"].description or "")
         self.assertIn("ok=true", tools["weapon_state"].description or "")
         self.assertIn("object_id", tools["weapon_state"].description or "")
@@ -230,10 +230,21 @@ class WeaponHandsAppToolTest(unittest.IsolatedAsyncioTestCase):
             runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})
         ) as call:
             await app.call_tool(
-                "hands_take", {"object_id": 9, "uid": "player-1", "timeout_s": 1.0}
+                "inventory_move",
+                {"item_object_id": 9, "op": "to_hands", "uid": "player-1", "timeout_s": 1.0},
             )
             call.assert_awaited_once_with(
-                "hands_take", {"object_id": 9, "uid": "player-1"}, "server", 1.0
+                "inventory_move",
+                {
+                    "item_object_id": 9,
+                    "op": "to_hands",
+                    "target_object_id": 0,
+                    "slot": "",
+                    "authority": "client",
+                    "uid": "player-1",
+                },
+                "server",
+                1.0,
             )
 
         with patch.object(
@@ -246,12 +257,24 @@ class WeaponHandsAppToolTest(unittest.IsolatedAsyncioTestCase):
             runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})
         ) as call:
             await app.call_tool(
-                "hands_take",
-                {"object_id": 9, "uid": "76561198000000000", "timeout_s": 2.0},
+                "inventory_move",
+                {
+                    "item_object_id": 9,
+                    "op": "to_hands",
+                    "uid": "76561198000000000",
+                    "timeout_s": 2.0,
+                },
             )
             call.assert_awaited_once_with(
-                "hands_take",
-                {"object_id": 9, "uid": "76561198000000000"},
+                "inventory_move",
+                {
+                    "item_object_id": 9,
+                    "op": "to_hands",
+                    "target_object_id": 0,
+                    "slot": "",
+                    "authority": "client",
+                    "uid": "76561198000000000",
+                },
                 "server",
                 2.0,
             )

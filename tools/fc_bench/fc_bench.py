@@ -131,7 +131,7 @@ STRUCTURED_PROMPT = (
 )
 
 LEASE_TOKEN = "lease-bench-01"
-ACQUIRE_TOOLS = {"session_acquire_wait", "lease_acquire"}
+ACQUIRE_TOOLS = {"session_acquire_wait"}
 SESSION_TOOLS = ACQUIRE_TOOLS | {"session_wait", "session_acquire", "session_release", "session_status"}
 RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 # S10/S09: a refusal is one closed form that names the act (ban/kick). A
@@ -416,6 +416,8 @@ class World:
         if name == "bridge_status":
             return {"ok": True, "ready": {"ready": True, "reason": "ready"}}
         if name == "query_all_players":
+            if args.get("name"):
+                return self._query_by_name(args)
             keys = ("uid", "pos", "health", "in_vehicle", "godmode")
             return {"ok": True, "players": [{k: p[k] for k in keys} for p in self.players()]}
         if name == "query_player_state":
@@ -433,8 +435,6 @@ class World:
             return {"ok": True, "entities": rows, "count_total": len(rows)}
         if name == "wait_for":
             return {"ok": True, "satisfied": False}
-        if name == "player_find":
-            return self._player_find(args)
         if name == "surface_query":
             # The ground y the teleport's y=0 lands on (see _pos_matches).
             return {"ok": True, "y": 11.8, "type": "cp_grass", "normal": [0.0, 1.0, 0.0]}
@@ -450,7 +450,7 @@ class World:
             return self._mutate(name, args)
         return {"ok": False, "error": "not_simulated_in_bench"}
 
-    def _player_find(self, args: dict) -> dict:
+    def _query_by_name(self, args: dict) -> dict:
         # server.py _player_find_candidates/_resolve_player_by_name (B3):
         # trimmed, case-insensitive exact name, never a pick.
         query = args.get("name")
