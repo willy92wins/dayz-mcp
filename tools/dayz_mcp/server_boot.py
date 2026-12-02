@@ -71,7 +71,8 @@ _COMPILE_MODULE_RE = re.compile(
     r"Can't compile \"(GameLib|Game|World|Mission)\" script module!"
 )
 _COMPILE_INIT_MARKER = "Can't compile mission init script"
-_DRIVE_PREFIX_RE = re.compile(r"[A-Za-z]:\\")
+_DRIVE_PREFIX_RE = re.compile(r"[A-Za-z]:[/\\]")
+_UNC_PREFIX_RE = re.compile(r"\\\\")
 _SANITIZE_LIMIT = 300
 _COMPILE_ERROR_LINE_LIMIT = 8
 
@@ -94,28 +95,48 @@ def has_compile_error(text: str) -> bool:
 
 
 def _last_path_segment(path: str) -> str:
-    slash = path.rfind("\\")
+    slash = max(path.rfind("\\"), path.rfind("/"))
     if slash < 0:
         return path
     return path[slash + 1 :]
 
 
-def sanitize_log_line(line: str) -> str:
-    """Replace absolute Windows path prefixes with their last segment.
+def _mask_windows_user(line: str) -> str:
+    """Drop the current Windows user name, read when this runs.
 
-    A prefix is a drive letter, a colon and a backslash, anywhere in the
-    line, or two backslashes at the start of the line. Folders may contain
-    spaces, so the path runs to its last backslash and only that segment
-    remains. The result is then cut to 300 characters.
+    ``USERNAME`` and, when it differs, the last segment of ``USERPROFILE``.
+    Case-insensitive, anywhere in the line. An empty name masks nothing.
     """
-    if line.startswith("\\\\"):
-        line = _last_path_segment(line)
-    else:
-        while True:
-            match = _DRIVE_PREFIX_RE.search(line)
-            if match is None:
-                break
-            line = line[: match.start()] + _last_path_segment(line[match.start() :])
+    names: list[str] = []
+    user = os.environ.get("USERNAME") or ""
+    if user:
+        names.append(user)
+    profile = os.environ.get("USERPROFILE") or ""
+    segment = _last_path_segment(profile) if profile else ""
+    if segment and segment.casefold() not in {item.casefold() for item in names}:
+        names.append(segment)
+    for name in sorted(names, key=len, reverse=True):
+        line = re.sub(re.escape(name), "", line, flags=re.IGNORECASE)
+    return line
+
+
+def sanitize_log_line(line: str) -> str:
+    """Replace absolute Windows paths, then the user name, then cut to 300.
+
+    A drive path (``C:\\`` or ``C:/``) and a UNC path (``\\\\``) count anywhere
+    in the line. Folders may contain spaces, so each path runs to its last
+    slash and only that segment remains. The Windows user name is read from
+    the environment on this call, not at import.
+    """
+    while True:
+        drive = _DRIVE_PREFIX_RE.search(line)
+        unc = _UNC_PREFIX_RE.search(line)
+        starts = [match.start() for match in (drive, unc) if match is not None]
+        if not starts:
+            break
+        start = min(starts)
+        line = line[:start] + _last_path_segment(line[start:])
+    line = _mask_windows_user(line)
     if len(line) > _SANITIZE_LIMIT:
         return line[:_SANITIZE_LIMIT]
     return line

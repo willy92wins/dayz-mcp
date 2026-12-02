@@ -1063,6 +1063,9 @@ _COMPILE_ERROR_REMEDIATION_STOP = (
     + " Close it with dayz_test_stop, which closes only that run."
 )
 _COMPILE_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+# Creation times come from the coarse system clock and can read a few
+# milliseconds before time.time().
+_COMPILE_ERROR_CTIME_FLOOR_TOLERANCE_S = 0.1
 
 
 def _server_boot_clock() -> float:
@@ -1180,6 +1183,36 @@ def _compile_error_token(code: object) -> str:
     return "dayz_test_stop_failed"
 
 
+def _created_at_or_after_floor(path: Path | None, floor_s: float) -> bool:
+    """True when ``path`` was created at or after this launch's floor.
+
+    The server_boot probe may still select an older file: it allows two
+    seconds of slack and then the newest write. A marker in that file does
+    not rename or close this launch. No slack on this check.
+    """
+    if path is None:
+        return False
+    try:
+        return path.stat().st_ctime >= floor_s - _COMPILE_ERROR_CTIME_FLOOR_TOLERANCE_S
+    except OSError:
+        return False
+
+
+def _marker_in_appended_text(text: str, already: int) -> tuple[bool, int]:
+    """Whether ``text`` grew a compile marker past ``already``.
+
+    Only the new suffix is scanned, pulled back to the previous newline so a
+    marker is not split across iterations. ``already`` past the end rescans.
+    """
+    if already > len(text):
+        already = 0
+    start = already
+    if start > 0:
+        newline = text.rfind("\n", 0, start)
+        start = 0 if newline < 0 else newline + 1
+    return server_boot.has_compile_error(text[start:]), len(text)
+
+
 def _publish_compile_sink(
     sink: dict[str, object] | None,
     rpt_text: str,
@@ -1273,6 +1306,8 @@ async def _collect_server_boot(
         last_countdown = False
         compile_rpt_text = ""
         compile_script_text = ""
+        compile_rpt_scanned = 0
+        compile_script_scanned = 0
         compile_marker = False
 
         while True:
@@ -1291,8 +1326,6 @@ async def _collect_server_boot(
             if selected_rpt is not None:
                 rpt_text = server_boot.read_log_text(selected_rpt)
                 compile_rpt_text = rpt_text
-                if server_boot.has_compile_error(rpt_text):
-                    compile_marker = True
                 last_countdown = server_boot.has_termination_countdown(rpt_text)
                 if _past_deadline():
                     break
@@ -1305,8 +1338,6 @@ async def _collect_server_boot(
                 else:
                     script_text = server_boot.read_log_text(selected_script)
                     compile_script_text = script_text
-                    if server_boot.has_compile_error(script_text):
-                        compile_marker = True
                     last_script_report = server_boot.parse_script_log(script_text)
                     if _past_deadline():
                         break
@@ -1321,6 +1352,23 @@ async def _collect_server_boot(
                         if _past_deadline():
                             break
 
+            # Marker work stays after this iteration's reads and the deadline
+            # checks main already does. Only bytes appended since the previous
+            # pass are scanned, and only from a file created at or after floor.
+            if _created_at_or_after_floor(selected_rpt, floor_s):
+                rpt_hit, compile_rpt_scanned = _marker_in_appended_text(
+                    compile_rpt_text, compile_rpt_scanned
+                )
+            else:
+                rpt_hit = False
+            if _created_at_or_after_floor(selected_script, floor_s):
+                script_hit, compile_script_scanned = _marker_in_appended_text(
+                    compile_script_text, compile_script_scanned
+                )
+            else:
+                script_hit = False
+            if rpt_hit or script_hit:
+                compile_marker = True
             # A compile marker is terminal for this poll, including the first
             # read: the dialog is already up, so waiting out the budget adds nothing.
             if compile_marker or not terminal_ok:
@@ -1334,7 +1382,19 @@ async def _collect_server_boot(
                 break
             await _server_boot_sleep(min(_SERVER_BOOT_POLL_INTERVAL_S, remaining))
 
-        _publish_compile_sink(compile_sink, compile_rpt_text, compile_script_text)
+        # Same floor rule as the poll: a marker in a file created before this
+        # launch does not count, whichever file the probe selected.
+        rpt_for_compile = (
+            compile_rpt_text
+            if _created_at_or_after_floor(selected_rpt, floor_s)
+            else ""
+        )
+        script_for_compile = (
+            compile_script_text
+            if _created_at_or_after_floor(selected_script, floor_s)
+            else ""
+        )
+        _publish_compile_sink(compile_sink, rpt_for_compile, script_for_compile)
         if last_script_report is None:
             return None
         return server_boot.compose_server_boot(
@@ -2691,9 +2751,14 @@ async def _execute_request(
                 closed_status = await runtime.lifecycle_status()
             except Exception:
                 closed_status = None
-            server_alive, _closed_client = _liveness_from_status(
+            server_alive, client_alive = _liveness_from_status(
                 closed_status, terminal.run_id
             )
+            # The projection read before the close still says the client is
+            # up. Mode all republishes it from this post-close status. The
+            # bridge snapshot is the one already read (M19: no second read).
+            if _mode_starts_client(public_mode):
+                readiness = _project_launch_readiness(client_alive, bridge_snapshot)
             terminal = replace(
                 terminal,
                 ok=False,
