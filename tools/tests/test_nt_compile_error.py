@@ -14,7 +14,9 @@ Pure parser, in ``server_boot``:
 - ``sanitize_log_line(line) -> str``: every absolute Windows path prefix (a drive
   letter, a colon and a backslash, or two backslashes at the start of the line)
   is replaced by its last segment, also when a folder of the path holds
-  spaces; the result is cut to its first 300 characters.
+  spaces; the result is cut to its first 300 characters. Masking the Windows
+  user name always ends and leaves no trace of it, also when the name is a
+  piece of the placeholder or a single letter.
 - ``compile_error_lines(text) -> list[str]``: the lines of ``text`` that contain
   ``SCRIPT    (E)`` or are a marker, in file order, each sanitized, at most 8.
 
@@ -59,6 +61,7 @@ import json
 import os
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1214,6 +1217,50 @@ class SanitizeReviewR2Test(unittest.TestCase):
             for line, expected in cases:
                 with self.subTest(line=line):
                     self.assertEqual(server_boot.sanitize_log_line(line), expected)
+
+
+class MaskTerminatesTest(unittest.TestCase):
+    """A user name that is a piece of the placeholder, or a single letter, still ends."""
+
+    LINE = "SCRIPT    (E): UserActionsComponent.c(12): Undefined variable 'user'"
+    CHILD = (
+        "import json, os, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "os.environ['USERNAME'] = sys.argv[2]\n"
+        "os.environ['USERPROFILE'] = 'C:\\\\Users\\\\' + sys.argv[2]\n"
+        "from dayz_mcp import server_boot\n"
+        "print(json.dumps(server_boot.sanitize_log_line(sys.argv[3])))\n"
+    )
+    LIMIT_S = 20
+
+    def _sanitize_in_child(self, name: str) -> str:
+        # A child process, so a masking loop that never ends fails this test
+        # instead of hanging the suite.
+        try:
+            done = subprocess.run(
+                [sys.executable, "-B", "-c", self.CHILD, str(_TOOLS_DIR), name, self.LINE],
+                capture_output=True,
+                text=True,
+                timeout=self.LIMIT_S,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail(f"sanitize_log_line did not end within {self.LIMIT_S} s with USERNAME={name!r}")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    def test_a_name_inside_the_placeholder_or_a_single_letter_ends_and_is_gone(self) -> None:
+        for name in ("User", "user", "s", "u", "e", "r", "se"):
+            with self.subTest(name=name):
+                cleaned = self._sanitize_in_child(name)
+                self.assertNotIn(name.casefold(), cleaned.casefold())
+
+    def test_only_the_name_is_masked(self) -> None:
+        cleaned = self._sanitize_in_child("User")
+        self.assertIn("ActionsComponent.c(12): Undefined variable '", cleaned)
+
+    def test_a_name_outside_the_placeholder_is_a_control(self) -> None:
+        cleaned = self._sanitize_in_child("ReviewUser")
+        self.assertIn("UserActionsComponent.c(12): Undefined variable 'user'", cleaned)
 
 
 # Answers of main 0c6edb06 for the two no-marker scenarios above, normalized
