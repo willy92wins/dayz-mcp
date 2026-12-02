@@ -172,12 +172,14 @@ class ReadSinceFilterTest(unittest.TestCase):
 class _App:
     """The registered tools over a client runtime that reaches no daemon."""
 
-    def __init__(self, case: unittest.IsolatedAsyncioTestCase) -> None:
+    def __init__(
+        self, case: unittest.IsolatedAsyncioTestCase, *, platform: str = "codex"
+    ) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         case.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         config = ServerConfig(
-            mode="client", key="k", port=12345, client_platform="codex", log_sink=lambda _m: None
+            mode="client", key="k", port=12345, client_platform=platform, log_sink=lambda _m: None
         )
         self.runtime = _fixture_client_runtime(config)
         with patch.object(server, "ClientRuntime", return_value=self.runtime):
@@ -393,7 +395,9 @@ class LogsSinceUnchangedTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_the_description_keeps_main_and_adds_role_and_pattern(self) -> None:
-        fixture = _App(self)
+        # The claude platform lists the full description; codex lists a compact
+        # first sentence that would hide both texts.
+        fixture = _App(self, platform="claude")
         tools = {tool.name: tool for tool in await fixture.app.list_tools()}
         description = tools["logs_since"].description
         added = description.replace(GOLDEN_DESCRIPTION, "", 1)
@@ -467,7 +471,15 @@ GOLDEN_UNFILTERED: list[dict[str, object]] = [{'files': [{'lines': ['client rpt 
   'marker': '{"<root>\\\\_client\\\\profiles\\\\DayZDiag_x64_2026-12-02_04-00-10.RPT":[41,41,1355337815],"<root>\\\\_client\\\\profiles\\\\script_2026-12-02_04-00-10.log":[207,207,517351278],"<root>\\\\_server\\\\profiles\\\\script_2026-12-02_04-00-00.log":[136,136,3616801443]}',
   'ok': 1}]
 GOLDEN_DESCRIPTION: str = ("Read RPT/script log lines appended since a marker, from the active run's _server and _client "
- 'profiles. …')
+ 'profiles. Without a marker, reads the tail of the current launch -- each file is capped at '
+ 'its last 256 KiB -- never a historic dump. No lease. Pass back the marker this tool returns '
+ 'unchanged: encoded JSON string or the decoded object {path:[offset,size,identity]}. The '
+ 'marker advances only to the end of the lines RETURNED, never to EOF: without a marker, '
+ 'max_lines=1 marks one line INTO the launch tail and a later read from it replays the whole '
+ "boot. To mark 'now', read with a large max_lines until a call returns 0 new lines and keep "
+ 'that marker, or use wait_for(log_matches), whose window is measured from EOF. The mod probe '
+ 'writes to script_<date>.log, not to the .RPT: a positive control searched only in the RPT '
+ 'reads as zero.')
 
 
 if __name__ == "__main__":
