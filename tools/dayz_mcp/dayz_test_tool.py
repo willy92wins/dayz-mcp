@@ -1063,9 +1063,9 @@ _COMPILE_ERROR_REMEDIATION_STOP = (
     + " Close it with dayz_test_stop, which closes only that run."
 )
 _COMPILE_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-# Creation times come from the coarse system clock and can read a few
-# milliseconds before time.time().
-_COMPILE_ERROR_CTIME_FLOOR_TOLERANCE_S = 0.1
+# The coarse Windows file clock lags by up to about 15.6 ms (measured here
+# up to 1.4 ms), so a creation time can sit slightly before time.time().
+_COMPILE_ERROR_CTIME_FLOOR_TOLERANCE_S = 0.02
 
 
 def _server_boot_clock() -> float:
@@ -1183,19 +1183,41 @@ def _compile_error_token(code: object) -> str:
     return "dayz_test_stop_failed"
 
 
-def _created_at_or_after_floor(path: Path | None, floor_s: float) -> bool:
-    """True when ``path`` was created at or after this launch's floor.
+def _created_at_or_after_floor(created_s: float | None, floor_s: float) -> bool:
+    """True when ``created_s`` is at or after this launch's floor.
 
-    The server_boot probe may still select an older file: it allows two
-    seconds of slack and then the newest write. A marker in that file does
-    not rename or close this launch. No slack on this check.
+    ``created_s`` is the creation time from ``os.stat``. The server_boot probe
+    may still select an older file: it allows two seconds of slack and then
+    the newest write. A marker in that file does not rename or close this
+    launch.
     """
-    if path is None:
+    if created_s is None:
         return False
+    return created_s >= floor_s - _COMPILE_ERROR_CTIME_FLOOR_TOLERANCE_S
+
+
+def _stat_marker_log(path: Path, text: str) -> os.stat_result | None:
+    """Stat ``path`` only when ``text`` already holds a marker."""
+    if not server_boot.has_compile_error(text):
+        return None
     try:
-        return path.stat().st_ctime >= floor_s - _COMPILE_ERROR_CTIME_FLOOR_TOLERANCE_S
+        return os.stat(path)
     except OSError:
-        return False
+        return None
+
+
+def _creation_s(info: os.stat_result | None) -> float | None:
+    """Creation time of a marker log, or None when it was not stat'd."""
+    if info is None:
+        return None
+    # st_birthtime is the creation time (3.14 Windows st_ctime is metadata change; 3.11 has no st_birthtime).
+    birth = getattr(info, "st_birthtime", None)
+    if birth is None:
+        birth = info.st_ctime
+    try:
+        return float(birth)
+    except (TypeError, ValueError):
+        return None
 
 
 def _marker_in_appended_text(text: str, already: int) -> tuple[bool, int]:
@@ -1211,6 +1233,37 @@ def _marker_in_appended_text(text: str, already: int) -> tuple[bool, int]:
         newline = text.rfind("\n", 0, start)
         start = 0 if newline < 0 else newline + 1
     return server_boot.has_compile_error(text[start:]), len(text)
+
+
+def _marker_progress(
+    text: str,
+    scanned: int,
+    info: os.stat_result | None,
+    previous_identity: tuple[int, int] | None,
+) -> tuple[bool, int, tuple[int, int] | None]:
+    """Scan ``text`` for a marker, from the start when the file was replaced.
+
+    A shorter file, or a different identity on the stat of a file that holds
+    a marker, is not an append: the suffix of the previous read is a different
+    file. Identity is ``(st_dev, st_ino)`` from that stat.
+    """
+    identity = previous_identity
+    if info is not None:
+        identity = (int(info.st_dev), int(info.st_ino))
+        if (
+            len(text) < scanned
+            or previous_identity is None
+            or identity != previous_identity
+        ):
+            scanned = 0
+    elif len(text) < scanned:
+        scanned = 0
+    hit, scanned = _marker_in_appended_text(text, scanned)
+    # Same-length rewrite of the same file: the suffix is not an append, and
+    # the marker sits in bytes already scanned. The text is already in hand.
+    if info is not None and not hit:
+        hit, scanned = _marker_in_appended_text(text, 0)
+    return hit, scanned, identity
 
 
 def _publish_compile_sink(
@@ -1308,6 +1361,10 @@ async def _collect_server_boot(
         compile_script_text = ""
         compile_rpt_scanned = 0
         compile_script_scanned = 0
+        compile_rpt_ctime: float | None = None
+        compile_script_ctime: float | None = None
+        compile_rpt_identity: tuple[int, int] | None = None
+        compile_script_identity: tuple[int, int] | None = None
         compile_marker = False
 
         while True:
@@ -1326,6 +1383,8 @@ async def _collect_server_boot(
             if selected_rpt is not None:
                 rpt_text = server_boot.read_log_text(selected_rpt)
                 compile_rpt_text = rpt_text
+                rpt_info = _stat_marker_log(selected_rpt, rpt_text)
+                compile_rpt_ctime = _creation_s(rpt_info)
                 last_countdown = server_boot.has_termination_countdown(rpt_text)
                 if _past_deadline():
                     break
@@ -1335,9 +1394,13 @@ async def _collect_server_boot(
                         break
                 if selected_script is None:
                     last_script_report = None
+                    script_info = None
+                    compile_script_ctime = None
                 else:
                     script_text = server_boot.read_log_text(selected_script)
                     compile_script_text = script_text
+                    script_info = _stat_marker_log(selected_script, script_text)
+                    compile_script_ctime = _creation_s(script_info)
                     last_script_report = server_boot.parse_script_log(script_text)
                     if _past_deadline():
                         break
@@ -1351,22 +1414,49 @@ async def _collect_server_boot(
                         pbo_measured = True
                         if _past_deadline():
                             break
+            else:
+                rpt_info = None
+                script_info = None
 
             # Marker work stays after this iteration's reads and the deadline
-            # checks main already does. Only bytes appended since the previous
-            # pass are scanned, and only from a file created at or after floor.
-            if _created_at_or_after_floor(selected_rpt, floor_s):
-                rpt_hit, compile_rpt_scanned = _marker_in_appended_text(
-                    compile_rpt_text, compile_rpt_scanned
+            # checks main already does. Creation time is os.stat, and only a
+            # file whose text holds a marker is stat'd. A shorter file, or one
+            # whose identity changed, is scanned from the start; an append is
+            # scanned from the new bytes.
+            if _created_at_or_after_floor(compile_rpt_ctime, floor_s):
+                rpt_hit, compile_rpt_scanned, compile_rpt_identity = _marker_progress(
+                    compile_rpt_text,
+                    compile_rpt_scanned,
+                    rpt_info,
+                    compile_rpt_identity,
                 )
             else:
                 rpt_hit = False
-            if _created_at_or_after_floor(selected_script, floor_s):
-                script_hit, compile_script_scanned = _marker_in_appended_text(
-                    compile_script_text, compile_script_scanned
+                _, compile_rpt_scanned, compile_rpt_identity = _marker_progress(
+                    compile_rpt_text,
+                    compile_rpt_scanned,
+                    None,
+                    compile_rpt_identity,
+                )
+            if _created_at_or_after_floor(compile_script_ctime, floor_s):
+                (
+                    script_hit,
+                    compile_script_scanned,
+                    compile_script_identity,
+                ) = _marker_progress(
+                    compile_script_text,
+                    compile_script_scanned,
+                    script_info,
+                    compile_script_identity,
                 )
             else:
                 script_hit = False
+                _, compile_script_scanned, compile_script_identity = _marker_progress(
+                    compile_script_text,
+                    compile_script_scanned,
+                    None,
+                    compile_script_identity,
+                )
             if rpt_hit or script_hit:
                 compile_marker = True
             # A compile marker is terminal for this poll, including the first
@@ -1383,15 +1473,16 @@ async def _collect_server_boot(
             await _server_boot_sleep(min(_SERVER_BOOT_POLL_INTERVAL_S, remaining))
 
         # Same floor rule as the poll: a marker in a file created before this
-        # launch does not count, whichever file the probe selected.
+        # launch does not count, whichever file the probe selected. The time
+        # is the os.stat taken when that text held a marker.
         rpt_for_compile = (
             compile_rpt_text
-            if _created_at_or_after_floor(selected_rpt, floor_s)
+            if _created_at_or_after_floor(compile_rpt_ctime, floor_s)
             else ""
         )
         script_for_compile = (
             compile_script_text
-            if _created_at_or_after_floor(selected_script, floor_s)
+            if _created_at_or_after_floor(compile_script_ctime, floor_s)
             else ""
         )
         _publish_compile_sink(compile_sink, rpt_for_compile, script_for_compile)

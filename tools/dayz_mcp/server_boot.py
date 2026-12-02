@@ -72,8 +72,12 @@ _COMPILE_MODULE_RE = re.compile(
 )
 _COMPILE_INIT_MARKER = "Can't compile mission init script"
 _DRIVE_PREFIX_RE = re.compile(r"[A-Za-z]:[/\\]")
-_UNC_PREFIX_RE = re.compile(r"\\\\")
+# Two slashes of either kind, anywhere: \\server or //server.
+_UNC_PREFIX_RE = re.compile(r"//|\\\\")
+# A path stops at the first of these after its start. A drive colon is not one.
+_PATH_END_RE = re.compile(r"\(|:|'|\"|, ")
 _SANITIZE_LIMIT = 300
+_USER_PLACEHOLDER = "<user>"
 _COMPILE_ERROR_LINE_LIMIT = 8
 
 
@@ -101,32 +105,71 @@ def _last_path_segment(path: str) -> str:
     return path[slash + 1 :]
 
 
+def _profile_alias(profile: str) -> str:
+    """Last component of ``USERPROFILE`` after trailing slashes of either kind."""
+    trimmed = profile.rstrip("\\/")
+    if not trimmed:
+        return ""
+    return _last_path_segment(trimmed)
+
+
+def _mask_token(name: str) -> str:
+    """A stand-in that does not itself contain ``name``."""
+    if re.search(re.escape(name), _USER_PLACEHOLDER, flags=re.IGNORECASE):
+        return "<\u200buser>"
+    return _USER_PLACEHOLDER
+
+
 def _mask_windows_user(line: str) -> str:
-    """Drop the current Windows user name, read when this runs.
+    """Mask the current Windows user name, read when this runs.
 
     ``USERNAME`` and, when it differs, the last segment of ``USERPROFILE``.
-    Case-insensitive, anywhere in the line. An empty name masks nothing.
+    Case-insensitive, anywhere in the line. Each hit becomes a placeholder,
+    repeated until none remain, so the pieces around a hit cannot rejoin
+    into the name. An empty name masks nothing.
     """
     names: list[str] = []
     user = os.environ.get("USERNAME") or ""
     if user:
         names.append(user)
     profile = os.environ.get("USERPROFILE") or ""
-    segment = _last_path_segment(profile) if profile else ""
+    segment = _profile_alias(profile) if profile else ""
     if segment and segment.casefold() not in {item.casefold() for item in names}:
         names.append(segment)
     for name in sorted(names, key=len, reverse=True):
-        line = re.sub(re.escape(name), "", line, flags=re.IGNORECASE)
+        pattern = re.compile(re.escape(name), re.IGNORECASE)
+        token = _mask_token(name)
+        while pattern.search(line):
+            line = pattern.sub(token, line, count=1)
     return line
+
+
+def _strip_one_absolute_path(line: str, start: int) -> str:
+    """Keep only the last segment of the path that begins at ``start``.
+
+    The path runs up to the first ``(``, ``:`` (other than a drive colon),
+    quote or ``", "`` after its start, or to the end of the line when none
+    of those appear. Only separators inside that span are stripped, so a
+    slash later in the message stays.
+    """
+    region = line[start:]
+    search_from = 2 if re.match(r"[A-Za-z]:", region) else 0
+    term = _PATH_END_RE.search(region, search_from)
+    if term is None:
+        head, tail = region, ""
+    else:
+        head, tail = region[: term.start()], region[term.start() :]
+    return line[:start] + _last_path_segment(head) + tail
 
 
 def sanitize_log_line(line: str) -> str:
     """Replace absolute Windows paths, then the user name, then cut to 300.
 
-    A drive path (``C:\\`` or ``C:/``) and a UNC path (``\\\\``) count anywhere
-    in the line. Folders may contain spaces, so each path runs to its last
-    slash and only that segment remains. The Windows user name is read from
-    the environment on this call, not at import.
+    A drive path (``C:\\`` or ``C:/``) and a UNC path (two slashes, ``\\\\``
+    or ``//``) count anywhere in the line. Each path keeps its last segment
+    and stops before the message that follows it. The Windows user name is
+    read from the environment on this call, not at import, and replaced by
+    a placeholder.
     """
     while True:
         drive = _DRIVE_PREFIX_RE.search(line)
@@ -134,8 +177,7 @@ def sanitize_log_line(line: str) -> str:
         starts = [match.start() for match in (drive, unc) if match is not None]
         if not starts:
             break
-        start = min(starts)
-        line = line[:start] + _last_path_segment(line[start:])
+        line = _strip_one_absolute_path(line, min(starts))
     line = _mask_windows_user(line)
     if len(line) > _SANITIZE_LIMIT:
         return line[:_SANITIZE_LIMIT]
