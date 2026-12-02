@@ -6,11 +6,14 @@ Written as the oracle before the implementation. PopulateTelemetryMod runs as a
 restricted translation of its real Enforce body (tests/enforce_subset_helpers.py)
 against fakes, so its class check and its failure path are exercised, not only
 read. The methods that call engine functions with `out` parameters
-(GetClassVar, CallFunction, GetPersistentID) cannot run in that translation and
-are checked on their text.
+(CallFunction, GetPersistentID) cannot run in that translation and are checked on
+their text here; ReadModField runs, with its out values written back, in
+tests/test_lfheli_b_mod_read.py.
 
-API lines, P:\\scripts (DayZ 1.30): EnScript.GetClassVar 1_core/proto/enscript.c:188
-(returns 1 on success, :168-187); ScriptModule.CallFunction enscript.c:146 (true
+API lines, P:\\scripts (DayZ 1.30): typename.GetVariableCount, GetVariableName
+and GetVariableValue 1_core/proto/enconvert.c:565-568 (EnScript.GetClassVar,
+enscript.c:188, returns 0 in game even when it read the member, LB-P2);
+ScriptModule.CallFunction enscript.c:146 (true
 on success, :140-145), called as GetGame().GameScript (3_game/global/game.c:12;
 zero-argument call with parm 0 as in 3_game/entities/dayzanimal.c:443);
 dBodyGetAngularVelocity 1_core/proto/enphysics.c:158; CGame.SurfaceY
@@ -166,11 +169,12 @@ class BridgeTextTest(unittest.TestCase):
 
     def test_read_mod_field_returns_null_on_every_failed_read(self) -> None:
         body = self.body(READ)
-        self.assertIn("EnScript.GetClassVar(found, spec.var, 0, ", body)
+        self.assertNotIn("GetClassVar", body)
+        self.assertIn(".GetVariableValue(found, ", body)
         self.assertIn("GetGame().GameScript.CallFunction(found, spec.getter, ", body)
-        calls = len(re.findall(r"GetClassVar\(|CallFunction\(", body))
+        calls = len(re.findall(r"GetVariableValue\(|CallFunction\(", body))
         guarded = len(
-            re.findall(r"if \([^{};]*(?:GetClassVar|CallFunction)\([^{};]*\) \{ return null; \}", body)
+            re.findall(r"if \([^{};]*(?:GetVariableValue|CallFunction)\([^{};]*\) \{ return null; \}", body)
         )
         self.assertGreaterEqual(calls, 2)
         self.assertEqual(guarded, calls, "every engine read must sit in an if whose block is only return null")
