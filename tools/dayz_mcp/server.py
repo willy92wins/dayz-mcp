@@ -9213,7 +9213,22 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             # lacks this side, and a retired run is not an active side.
             profile_windows: list[tuple[str, float | None]] = []
             for run in runs:
-                if not run.get("processes"):
+                processes = run.get("processes")
+                launched: set[str] = set()
+                if isinstance(processes, list):
+                    for proc in processes:
+                        role_name = (
+                            proc.get("role")
+                            if isinstance(proc, dict)
+                            else getattr(proc, "role", None)
+                        )
+                        if isinstance(role_name, str) and role_name:
+                            launched.add(role_name)
+                if role == "server":
+                    eligible = "server" in launched
+                else:
+                    eligible = bool(launched & {"client", "offline"})
+                if not eligible:
                     continue
                 try:
                     run_profiles = _filter_profiles_for_role(
