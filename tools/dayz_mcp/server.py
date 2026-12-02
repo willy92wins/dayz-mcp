@@ -9145,8 +9145,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         marker: str | dict[str, Any] | None = None,
         max_lines: StrictInt = 200,
         run_id: str | None = None,
-        role: StrictStr | None = None,
-        pattern: StrictStr | None = None,
+        # Not `StrictStr | None`: FastMCP pre-parses a JSON-looking string
+        # whose annotation is not plain `str`, so "null" would become None
+        # and "{}" a dict before the bad_args checks below run. `str = None`
+        # keeps the annotation exactly `str`; Pydantic does not validate the
+        # default, so omission still arrives as None.
+        role: str = None,
+        pattern: str = None,
     ) -> dict[str, Any]:
         """Drain RPT, script and .ADM logs since a previous marker.
 
@@ -9202,17 +9207,41 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         runs = [item for item in (status.get("runs") or []) if isinstance(item, dict)]
         if run_id is not None:
             runs = [item for item in runs if item.get("run_id") == run_id]
-        candidates = [
-            item.get("profiles") for item in runs if item.get("profiles")
-        ]
-        if not candidates:
-            raise ToolError("no_active_run")
-        profiles = _profile_dirs_from_runs(runs)
-        if not profiles:
-            raise ToolError("bad_profiles")
         if role is not None:
-            profiles = _filter_profiles_for_role(profiles, role)
-        start_epoch = _run_start_epoch(runs)
+            # Each active run keeps its own launch window: a global window
+            # over every run would drop an older run's logs when a newer run
+            # lacks this side, and a retired run is not an active side.
+            profile_windows: list[tuple[str, float | None]] = []
+            for run in runs:
+                if not run.get("processes"):
+                    continue
+                try:
+                    run_profiles = _filter_profiles_for_role(
+                        _profile_dirs_from_runs([run]), role
+                    )
+                except ToolError as error:
+                    if str(error) != "profile_unresolved":
+                        raise
+                    continue
+                run_start = _run_start_epoch([run])
+                profile_windows.extend(
+                    (profiles_dir, run_start) for profiles_dir in run_profiles
+                )
+            if not profile_windows:
+                raise ToolError("profile_unresolved")
+        else:
+            candidates = [
+                item.get("profiles") for item in runs if item.get("profiles")
+            ]
+            if not candidates:
+                raise ToolError("no_active_run")
+            profiles = _profile_dirs_from_runs(runs)
+            if not profiles:
+                raise ToolError("bad_profiles")
+            start_epoch = _run_start_epoch(runs)
+            profile_windows = [
+                (profiles_dir, start_epoch) for profiles_dir in profiles
+            ]
 
         files: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
@@ -9220,7 +9249,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         updated = dict(markers)
         # Only logs from this launch: DayZ writes the RPT and the script log
         # CONCURRENTLY, and a profiles dir also holds months of older files.
-        for profiles_dir in profiles:
+        for profiles_dir, start_epoch in profile_windows:
             for log_path in _current_launch_logs(profiles_dir, start_epoch):
                 if remaining <= 0:
                     break
@@ -9238,7 +9267,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 # withholds lines for the next call instead of skipping them.
                 updated[log_path] = result["marker"]
                 remaining -= len(result["lines"])
-                if not result["lines"] and not result["rotated"]:
+                # A truncated filtered file is listed even with no match:
+                # dropping it would make a byte cap look like nothing new.
+                if (
+                    not result["lines"]
+                    and not result["rotated"]
+                    and not (pattern is not None and result["truncated"])
+                ):
                     continue
                 files.append(
                     {

@@ -337,6 +337,10 @@ def read_since(
                 # Keep the NEWEST bytes: on a burst the tail diagnoses the run.
                 start = size - max_bytes
                 truncated = True
+            starts_inside_line = False
+            if pattern is not None and start > 0:
+                handle.seek(start - 1)
+                starts_inside_line = handle.read(1) != b"\n"
             handle.seek(start)
             payload = handle.read(max_bytes)
             new_identity = _identity_for_window(
@@ -375,6 +379,13 @@ def read_since(
         lines = []
         examined = 0
         position = 0
+        if starts_inside_line:
+            # The window cut this line: its fragment is not a line, so it is
+            # never matched, but the marker still advances over it.
+            first_newline = complete.find(b"\n")
+            if first_newline != -1:
+                position = first_newline + 1
+                examined = position
         while position < len(complete):
             newline = complete.find(b"\n", position)
             if newline == -1:
