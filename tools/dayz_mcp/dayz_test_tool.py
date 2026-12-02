@@ -1042,6 +1042,30 @@ def _client_profile_roots(
 
 _SERVER_BOOT_POLL_INTERVAL_S = 0.5
 _SERVER_BOOT_MAX_WAIT_S = 60.0
+# Terminals the worker already closed. A compile marker on this launch's logs
+# renames these, and only these, to compile_error. The run is not stopped again.
+_COMPILE_ERROR_FROM_CODES = frozenset(
+    {
+        "readiness_timeout",
+        "server_start_hung",
+        "readiness_run_not_running",
+        "readiness_server_pid_dead",
+        "worker_failed",
+    }
+)
+_COMPILE_ERROR_REMEDIATION = (
+    "The scripts of this run do not compile (the first lines are in "
+    "compile_error_lines). Fix them and rebuild before relaunching; "
+    "relaunching the same files fails the same way."
+)
+_COMPILE_ERROR_REMEDIATION_STOP = (
+    _COMPILE_ERROR_REMEDIATION
+    + " Close it with dayz_test_stop, which closes only that run."
+)
+_COMPILE_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+# The coarse Windows file clock lags by up to about 15.6 ms (measured here
+# up to 1.4 ms), so a creation time can sit slightly before time.time().
+_COMPILE_ERROR_CTIME_FLOOR_TOLERANCE_S = 0.02
 
 
 def _server_boot_clock() -> float:
@@ -1152,6 +1176,144 @@ def _measure_server_boot_pbos(
     return vanilla_files, mod_files
 
 
+def _compile_error_token(code: object) -> str:
+    """An identifier safe to publish as ``compile_error_stop.error``."""
+    if isinstance(code, str) and _COMPILE_ERROR_CODE_RE.fullmatch(code):
+        return code
+    return "dayz_test_stop_failed"
+
+
+def _created_at_or_after_floor(created_s: float | None, floor_s: float) -> bool:
+    """True when ``created_s`` is at or after this launch's floor.
+
+    ``created_s`` is the creation time from ``os.stat``. The server_boot probe
+    may still select an older file: it allows two seconds of slack and then
+    the newest write. A marker in that file does not rename or close this
+    launch.
+    """
+    if created_s is None:
+        return False
+    return created_s >= floor_s - _COMPILE_ERROR_CTIME_FLOOR_TOLERANCE_S
+
+
+def _stat_marker_log(path: Path, text: str) -> os.stat_result | None:
+    """Stat ``path`` only when ``text`` already holds a marker."""
+    if not server_boot.has_compile_error(text):
+        return None
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
+def _creation_s(info: os.stat_result | None) -> float | None:
+    """Creation time of a marker log, or None when it was not stat'd."""
+    if info is None:
+        return None
+    # st_birthtime is the creation time (3.14 Windows st_ctime is metadata change; 3.11 has no st_birthtime).
+    birth = getattr(info, "st_birthtime", None)
+    if birth is None:
+        birth = info.st_ctime
+    try:
+        return float(birth)
+    except (TypeError, ValueError):
+        return None
+
+
+def _marker_in_appended_text(text: str, already: int) -> tuple[bool, int]:
+    """Whether ``text`` grew a compile marker past ``already``.
+
+    Only the new suffix is scanned, pulled back to the previous newline so a
+    marker is not split across iterations. ``already`` past the end rescans.
+    """
+    if already > len(text):
+        already = 0
+    start = already
+    if start > 0:
+        newline = text.rfind("\n", 0, start)
+        start = 0 if newline < 0 else newline + 1
+    return server_boot.has_compile_error(text[start:]), len(text)
+
+
+def _marker_progress(
+    text: str,
+    scanned: int,
+    info: os.stat_result | None,
+    previous_identity: tuple[int, int] | None,
+) -> tuple[bool, int, tuple[int, int] | None]:
+    """Scan ``text`` for a marker, from the start when the file was replaced.
+
+    A shorter file, or a different identity on the stat of a file that holds
+    a marker, is not an append: the suffix of the previous read is a different
+    file. Identity is ``(st_dev, st_ino)`` from that stat.
+    """
+    identity = previous_identity
+    if info is not None:
+        identity = (int(info.st_dev), int(info.st_ino))
+        if (
+            len(text) < scanned
+            or previous_identity is None
+            or identity != previous_identity
+        ):
+            scanned = 0
+    elif len(text) < scanned:
+        scanned = 0
+    hit, scanned = _marker_in_appended_text(text, scanned)
+    # Same-length rewrite of the same file: the suffix is not an append, and
+    # the marker sits in bytes already scanned. The text is already in hand.
+    if info is not None and not hit:
+        hit, scanned = _marker_in_appended_text(text, 0)
+    return hit, scanned, identity
+
+
+def _publish_compile_sink(
+    sink: dict[str, object] | None,
+    rpt_text: str,
+    script_text: str,
+) -> None:
+    """Record this launch's marker and the lines to publish.
+
+    The script log wins when it holds a marker; otherwise the RPT. The
+    server_boot dict is not involved.
+    """
+    if sink is None:
+        return
+    script_hit = server_boot.has_compile_error(script_text)
+    rpt_hit = server_boot.has_compile_error(rpt_text)
+    if script_hit:
+        lines = server_boot.compile_error_lines(script_text)
+    elif rpt_hit:
+        lines = server_boot.compile_error_lines(rpt_text)
+    else:
+        lines = []
+    sink["marker"] = script_hit or rpt_hit
+    sink["lines"] = lines
+
+
+async def _stop_compile_error_run(
+    runtime: _Runtime, run_id: str
+) -> dict[str, object]:
+    """Close ``run_id`` by the ``dayz_test_stop`` route.
+
+    One sealed kill request for this run, through the launcher. The launch
+    transaction has already released its lease, and the daemon refuses
+    ``/lifecycle/stop`` without one, so this does not call ``lifecycle_stop``
+    and does not kill a process itself. A failed close leaves the run for
+    ``dayz_test_stop``.
+    """
+    try:
+        stopped = await execute_dayz_test_stop(runtime, run_id)
+    except Exception as error:
+        return {
+            "stopped": False,
+            "error": _compile_error_token(_safe_failure_code(error)),
+        }
+    if isinstance(stopped, dict) and stopped.get("status") == "succeeded":
+        return {"stopped": True, "error": None}
+    code = stopped.get("error_code") if isinstance(stopped, dict) else None
+    return {"stopped": False, "error": _compile_error_token(code)}
+
+
 async def _collect_server_boot(
     *,
     raw_request: bytes,
@@ -1162,6 +1324,7 @@ async def _collect_server_boot(
     terminal_ok: bool,
     floor_s: float | None,
     server_wait_s: int | None,
+    compile_sink: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
     if preflight or floor_s is None or public_mode not in {"server", "all"}:
         return None
@@ -1194,6 +1357,15 @@ async def _collect_server_boot(
         mod_files: dict[str, int] | None = None
         last_script_report: server_boot.ScriptLogReport | None = None
         last_countdown = False
+        compile_rpt_text = ""
+        compile_script_text = ""
+        compile_rpt_scanned = 0
+        compile_script_scanned = 0
+        compile_rpt_ctime: float | None = None
+        compile_script_ctime: float | None = None
+        compile_rpt_identity: tuple[int, int] | None = None
+        compile_script_identity: tuple[int, int] | None = None
+        compile_marker = False
 
         while True:
             if _past_deadline():
@@ -1210,6 +1382,9 @@ async def _collect_server_boot(
                     break
             if selected_rpt is not None:
                 rpt_text = server_boot.read_log_text(selected_rpt)
+                compile_rpt_text = rpt_text
+                rpt_info = _stat_marker_log(selected_rpt, rpt_text)
+                compile_rpt_ctime = _creation_s(rpt_info)
                 last_countdown = server_boot.has_termination_countdown(rpt_text)
                 if _past_deadline():
                     break
@@ -1219,8 +1394,13 @@ async def _collect_server_boot(
                         break
                 if selected_script is None:
                     last_script_report = None
+                    script_info = None
+                    compile_script_ctime = None
                 else:
                     script_text = server_boot.read_log_text(selected_script)
+                    compile_script_text = script_text
+                    script_info = _stat_marker_log(selected_script, script_text)
+                    compile_script_ctime = _creation_s(script_info)
                     last_script_report = server_boot.parse_script_log(script_text)
                     if _past_deadline():
                         break
@@ -1234,8 +1414,54 @@ async def _collect_server_boot(
                         pbo_measured = True
                         if _past_deadline():
                             break
+            else:
+                rpt_info = None
+                script_info = None
 
-            if not terminal_ok:
+            # Marker work stays after this iteration's reads and the deadline
+            # checks main already does. Creation time is os.stat, and only a
+            # file whose text holds a marker is stat'd. A shorter file, or one
+            # whose identity changed, is scanned from the start; an append is
+            # scanned from the new bytes.
+            if _created_at_or_after_floor(compile_rpt_ctime, floor_s):
+                rpt_hit, compile_rpt_scanned, compile_rpt_identity = _marker_progress(
+                    compile_rpt_text,
+                    compile_rpt_scanned,
+                    rpt_info,
+                    compile_rpt_identity,
+                )
+            else:
+                rpt_hit = False
+                _, compile_rpt_scanned, compile_rpt_identity = _marker_progress(
+                    compile_rpt_text,
+                    compile_rpt_scanned,
+                    None,
+                    compile_rpt_identity,
+                )
+            if _created_at_or_after_floor(compile_script_ctime, floor_s):
+                (
+                    script_hit,
+                    compile_script_scanned,
+                    compile_script_identity,
+                ) = _marker_progress(
+                    compile_script_text,
+                    compile_script_scanned,
+                    script_info,
+                    compile_script_identity,
+                )
+            else:
+                script_hit = False
+                _, compile_script_scanned, compile_script_identity = _marker_progress(
+                    compile_script_text,
+                    compile_script_scanned,
+                    None,
+                    compile_script_identity,
+                )
+            if rpt_hit or script_hit:
+                compile_marker = True
+            # A compile marker is terminal for this poll, including the first
+            # read: the dialog is already up, so waiting out the budget adds nothing.
+            if compile_marker or not terminal_ok:
                 break
             if last_countdown or (
                 last_script_report is not None and last_script_report.complete
@@ -1246,6 +1472,20 @@ async def _collect_server_boot(
                 break
             await _server_boot_sleep(min(_SERVER_BOOT_POLL_INTERVAL_S, remaining))
 
+        # Same floor rule as the poll: a marker in a file created before this
+        # launch does not count, whichever file the probe selected. The time
+        # is the os.stat taken when that text held a marker.
+        rpt_for_compile = (
+            compile_rpt_text
+            if _created_at_or_after_floor(compile_rpt_ctime, floor_s)
+            else ""
+        )
+        script_for_compile = (
+            compile_script_text
+            if _created_at_or_after_floor(compile_script_ctime, floor_s)
+            else ""
+        )
+        _publish_compile_sink(compile_sink, rpt_for_compile, script_for_compile)
         if last_script_report is None:
             return None
         return server_boot.compose_server_boot(
@@ -2563,6 +2803,7 @@ async def _execute_request(
             observed_status, storage_run_id, storage_operation
         )
     )
+    compile_sink: dict[str, object] = {}
     server_boot_report = await _collect_server_boot(
         raw_request=raw_request,
         verified_bundle=verified_bundle,
@@ -2572,7 +2813,49 @@ async def _execute_request(
         terminal_ok=terminal.ok,
         floor_s=server_boot_floor_s,
         server_wait_s=server_wait_s,
+        compile_sink=compile_sink,
     )
+    # The worker_failed and server_start_hung rewrites above have already
+    # settled the terminal. A marker renames only the codes the worker has
+    # already closed, or a call that reached this poll with the port open.
+    compile_marker = compile_sink.get("marker") is True
+    compile_lines = compile_sink.get("lines")
+    if not isinstance(compile_lines, list) or not all(
+        isinstance(item, str) for item in compile_lines
+    ):
+        compile_lines = []
+    compile_stop: dict[str, object] | None = None
+    if (
+        compile_marker
+        and compile_lines
+        and not preflight
+        and public_mode in {"server", "all"}
+    ):
+        if not terminal.ok and terminal.error_code in _COMPILE_ERROR_FROM_CODES:
+            terminal = replace(terminal, error_code="compile_error")
+        elif terminal.ok and isinstance(terminal.run_id, str) and terminal.run_id:
+            # Lease is already released (inbox 3997, just after
+            # parse_worker_terminal). /lifecycle/stop without one is refused,
+            # so the close is the sealed kill request dayz_test_stop builds.
+            compile_stop = await _stop_compile_error_run(runtime, terminal.run_id)
+            try:
+                closed_status = await runtime.lifecycle_status()
+            except Exception:
+                closed_status = None
+            server_alive, client_alive = _liveness_from_status(
+                closed_status, terminal.run_id
+            )
+            # The projection read before the close still says the client is
+            # up. Mode all republishes it from this post-close status. The
+            # bridge snapshot is the one already read (M19: no second read).
+            if _mode_starts_client(public_mode):
+                readiness = _project_launch_readiness(client_alive, bridge_snapshot)
+            terminal = replace(
+                terminal,
+                ok=False,
+                error_code="compile_error",
+                exit_code=1,
+            )
     if (
         terminal.ok
         and not preflight
@@ -2613,7 +2896,13 @@ async def _execute_request(
         client_alive=client_alive,
         readiness=readiness,
         remediation=(
-            _SERVER_START_HUNG_REMEDIATION
+            _COMPILE_ERROR_REMEDIATION_STOP
+            if terminal.error_code == "compile_error"
+            and isinstance(compile_stop, dict)
+            and compile_stop.get("stopped") is False
+            else _COMPILE_ERROR_REMEDIATION
+            if terminal.error_code == "compile_error"
+            else _SERVER_START_HUNG_REMEDIATION
             if terminal.error_code == SERVER_START_HUNG
             else _NAMESPACE_SOURCE_MISMATCH_REMEDIATION
             if terminal.error_code == _NAMESPACE_SOURCE_MISMATCH
@@ -2644,6 +2933,10 @@ async def _execute_request(
         result.pop("client_exit", None)
     if focus_reached:
         result["focus"] = {"mode": focus, "set": focus_set}
+    if result.get("error_code") == "compile_error":
+        result["compile_error_lines"] = list(compile_lines)
+        if compile_stop is not None:
+            result["compile_error_stop"] = compile_stop
     if not terminal.ok and terminal.error_code == WORKER_INTERNAL_FAILURE:
         # 4fdf: the stage is known here, the exception class is not (see above).
         result["reason"] = WORKER_INTERNAL_FAILURE_REASON
