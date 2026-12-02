@@ -9284,7 +9284,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     async def profile_file(
         mode: Literal["list", "read", "write"],
         path: StrictStr,
-        content: StrictStr | None = None,
+        # Bare str so FastMCP pre_parse_json leaves JSON-looking text as text.
+        content: str = None,
     ) -> dict[str, Any]:
         return await execute_profile_file(
             runtime, mode=mode, path=path, content=content, config=config
