@@ -1124,6 +1124,98 @@ class ModeAllCloseTest(_ToolCase):
             self.assertIsNot(result["process_alive"], True)
 
 
+# ------------------------------------------------- review round 2 (Sol, P1/P2)
+
+import time as _real_time
+
+
+class _FrozenWallClock:
+    """dayz_test_tool's ``time`` module with time() pinned, so the launch floor is known."""
+
+    def __init__(self, value: float) -> None:
+        self._value = value
+
+    def time(self) -> float:
+        return self._value
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(_real_time, name)
+
+
+@unittest.skipUnless(os.name == "nt", "creation times are set through SetFileTime")
+class FloorToleranceTest(_ToolCase):
+    """The allowance under the launch floor covers the coarse file clock (~16 ms), no more."""
+
+    async def _run_with_files(self, created_offset: float, *, failed: bool) -> tuple["_Env", "_StopRuntime", dict]:
+        env = _Env(self)
+        floor = _real_time.time()
+
+        def write() -> None:
+            env.write_logs(RPT_HEADER, MODULE_LINES + DETAIL_LINE + MARKER_LINE)
+            for path in (env.rpt, env.script_log):
+                _set_times(path, created=floor + created_offset, written=floor + 1.0)
+
+        runtime = _StopRuntime(
+            _status_for("readiness_timeout") if failed else {"runs": [env.run_row(alive=True)]}
+        )
+        terminal = _terminal_for("readiness_timeout") if failed else dict(_OK)
+        with patch.object(dayz_test_tool, "time", _FrozenWallClock(floor)):
+            result = await env.run(runtime, terminal, on_executing=write, mode="server")
+        return env, runtime, result
+
+    async def test_a_file_created_50_ms_before_the_floor_does_not_count(self) -> None:
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                env, _runtime, result = await self._run_with_files(-0.05, failed=failed)
+                self.assert_no_compile_error(result)
+                self.assertEqual(env.kills(), [])
+
+    async def test_a_file_created_5_ms_before_the_floor_still_counts(self) -> None:
+        env, runtime, result = await self._run_with_files(-0.005, failed=False)
+        self.assert_closed_or_left(result, env, runtime)
+        _env, _runtime, failed = await self._run_with_files(-0.005, failed=True)
+        self.assertEqual(failed["error_code"], "compile_error")
+
+
+class SanitizeReviewR2Test(unittest.TestCase):
+    def test_unc_with_forward_slashes(self) -> None:
+        self.assertEqual(server_boot.sanitize_log_line("//filesrv/share/Dept/init.c(3): e"), "init.c(3): e")
+        self.assertEqual(
+            server_boot.sanitize_log_line("SCRIPT    (E): //filesrv/share/x.c(1): e"),
+            "SCRIPT    (E): x.c(1): e",
+        )
+
+    def test_masking_never_rejoins_the_user_name(self) -> None:
+        with patch.dict(os.environ, {"USERNAME": "ReviewUser", "USERPROFILE": "C:\\Users\\ReviewUser"}):
+            for line in ("SCRIPT    (E): ReviewREVIEWUSERUser", "SCRIPT    (E): xReviewUserReviewUserx"):
+                with self.subTest(line=line):
+                    self.assertNotIn("reviewuser", server_boot.sanitize_log_line(line).casefold())
+
+    def test_the_profile_alias_with_a_trailing_slash_is_masked(self) -> None:
+        for profile in ("C:\\Users\\OtherAlias\\", "C:/Users/OtherAlias/", "C:\\Users\\OtherAlias"):
+            with self.subTest(profile=profile):
+                with patch.dict(os.environ, {"USERNAME": "ReviewUser", "USERPROFILE": profile}):
+                    cleaned = server_boot.sanitize_log_line("SCRIPT    (E): owner otheralias here")
+                self.assertNotIn("otheralias", cleaned.casefold())
+
+    def test_a_path_ends_before_the_message_that_follows_it(self) -> None:
+        with patch.dict(os.environ, {"USERNAME": "SomeoneElse", "USERPROFILE": "C:\\Users\\SomeoneElse"}):
+            cases = (
+                ("C:\\Project\\init.c(3): Unknown operator '/'", "init.c(3): Unknown operator '/'"),
+                (
+                    "SCRIPT    (E): C:/Users/ReviewUser/My Project/init.c(3): Unknown operator '/'",
+                    "SCRIPT    (E): init.c(3): Unknown operator '/'",
+                ),
+                (
+                    "SCRIPT    (E): \\\\filesrv\\share\\My Project\\x.c(1): can't use a\\b here",
+                    "SCRIPT    (E): x.c(1): can't use a\\b here",
+                ),
+            )
+            for line, expected in cases:
+                with self.subTest(line=line):
+                    self.assertEqual(server_boot.sanitize_log_line(line), expected)
+
+
 # Answers of main 0c6edb06 for the two no-marker scenarios above, normalized
 # (temporary root replaced by <root>, elapsed_s dropped).
 GOLDEN_FAILED_NO_MARKER: dict[str, object] = {'artifacts_paths': ['<root>\\Suite\\_server\\profiles'],
