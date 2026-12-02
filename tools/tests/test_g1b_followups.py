@@ -164,7 +164,7 @@ class VehicleEnterTimeoutTextTest(unittest.TestCase):
         self.assertIn("query_all_players", message)
         self.assertIn("in_vehicle", message)
         self.assertIn("client", message)
-        self.assertIn("vehicle_get_in_client", message)
+        self.assertIn("vehicle_enter with authority='client'", message)
 
     def test_other_verbs_keep_a_bare_timeout(self) -> None:
         for cmd in ("world_spawn", "scene_clear", "vehicle_prepare_fixture", None):
@@ -273,7 +273,7 @@ class DocsTest(unittest.TestCase):
 
     def test_vehicle_doc_says_vehicle_enter_never_seats_the_client(self) -> None:
         text = _squashed(VEHICLE_DOC)
-        self.assertIn("`vehicle_enter` seats the server's player only", text)
+        self.assertIn("`vehicle_enter(authority=\"server\")` seats the server's player only", text)
         self.assertIn("run 1792c310", text)
 
     def test_changelog_documents_the_exit_leak_as_native_retention(self) -> None:

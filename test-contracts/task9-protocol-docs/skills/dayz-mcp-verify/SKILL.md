@@ -11,7 +11,7 @@ description: >
   "spawn + captura + raycast automatizado", "test in-game sin teclas". Cubre objetos estáticos,
   items/armas, edificios (NO puertas), placement de vehículos, y la **escalera de aceptación de coches
   conducibles** (rip→conducible: spawn → render → get-in → conducir → sentido de ruedas, vía los verbos
-  owner-side `vehicle_get_in_client`/`engine_set`/`vehicle_control`/`vehicle_telemetry` + orquestador
+  owner-side `vehicle_enter(authority="client")`/`engine_set`/`vehicle_control`/`vehicle_telemetry` + orquestador
   `references/drive_ladder.py`). Úsala también para: "estrenar/iterar un coche conducible", "acceptance
   ladder", "drive_ladder". NO cubre otras acciones de player ni UI (puertas, inventario interactivo,
   disparar) — esas quedan a test manual.
@@ -41,7 +41,8 @@ arranca ni mata el juego.
 
 Antes del flujo operativo, leer el protocolo canónico:
 `C:\Users\guill\ObsidianVault\AI\20_Runbooks\dayz-mcp-agent-session-protocol.md`.
-La secuencia exclusiva es `session_acquire` → `session_wait` (máximo 30 s por llamada) → uso →
+La secuencia exclusiva es `session_ticket(op="open", purpose=...)` → si quedó en cola,
+`session_ticket(op="wait", ticket=...)` (máximo 30 s por llamada) → uso →
 `session_release` → `session_status`; `session_heartbeat` solo renueva mientras el trabajo
 exclusivo está activo. Todo lifecycle se identifica por `run_id`: compartir mod no concede
 ownership. El gate post-mutation reconcilia el resultado antes del release y el gate
@@ -133,7 +134,7 @@ Todos parten de spawn. `world_spawn(type=<classname>, pos=[x,y,z])` → PASS si 
   asiento. `telemetry_read` → `engine_on_server`, `wheel_count`, `fuel_fraction`.
 - `vehicle_enter` SIENTA al player (placement/asiento). Para CONDUCIR: la escalera de
   drivability (§DRIVABILITY + `references/acceptance-ladder.md`) cubre conducción autónoma vía los verbos owner-side
-  (`vehicle_get_in_client`/`engine_set`/`vehicle_control`/`vehicle_telemetry`).
+  (`vehicle_enter(authority="client")`/`engine_set`/`vehicle_control`/`vehicle_telemetry`).
 
 ## CAPTURAR ARMA ALZADA / ADS (raise client-side) [VERIFIED-SR2M gate iter36→37]
 
@@ -283,7 +284,7 @@ Smoke visual de un vehículo CarScript conducido por MCP, verificado end-to-end 
 ## DRIVABILITY + ESCALERA DE ACEPTACIÓN (resumen — detalle en reference)
 
 Fase 5 del proyecto DayZ-MCP añadió y gateó in-game verbos owner-side que SÍ **conducen** el
-coche (el cliente toma ownership y maneja throttle/steer): `vehicle_get_in_client(pos)` (sienta +
+coche (el cliente toma ownership y maneja throttle/steer): `vehicle_enter(pos, authority="client")` (sienta +
 ownership), `engine_set("start"/"stop")`, `vehicle_control(throttle, steer, brake, handbrake,
 hold_ttl_s)` (control SOSTENIDO, fail-closed; `release=True` lo suelta), `vehicle_telemetry()`, y
 `query_get_in_condition(pos, component)` (peer server, diagnostica cuál de los 7 gates de
@@ -346,7 +347,7 @@ Cross-ref `dayz-vehicles` (drive_ladder). Origen: re-sello LFHeli X5EF (2026-07-
 
 ## (added 2026-07-18 s37) Conditioning server-side de un coche custom (OnDebugSpawn real)
 
-`vehicle_get_in_client` ejecuta OnDebugSpawn CLIENT-side = no-op bajo autoridad del server
+`vehicle_enter(authority="client")` ejecuta OnDebugSpawn CLIENT-side = no-op bajo autoridad del server
 (sintoma: `vehicle_fixture_ready=1` enganoso con `wheel_count=0`/`fuel=0` en telemetria
 server). Para condicionar de verdad (ruedas+fluidos autoritativos) sin tocar codigo:
 `vehicle_enter(pos)` (asiento server) y despues raw enqueue
@@ -356,5 +357,5 @@ SERVER-side (MCPBridge.c:2104-2112) y el micro-drive de 0.5 s es despreciable. O
 `vehicle_prepare_fixture` NO sirve fuera del Mercedes (hardcode `MERCEDES_AMGLF` en
 MCPBridge.c:835 y loopback.py:113; chip abierto para generalizarlo). El raw `/enqueue`
 exige `{identity, lease_token}` en el body ademas de `?key=` (la identity/token salen de
-`session_acquire`). gear idx de `vehicle_telemetry`: 0=R, 1=N, 2=1a ... 7=6a.
+`session_ticket(op="open")`). gear idx de `vehicle_telemetry`: 0=R, 1=N, 2=1a ... 7=6a.
 Verificado in-game SUB_BRZ s37 (wheel_count 0->4, fuel 1.0, kit completo, run B3 a 6a).

@@ -629,7 +629,8 @@ class ClientAcquireWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("1800", str(wait_schema))
         self.assertNotIn("ctx", acquire_schema["properties"])
         self.assertEqual(
-            set(tools["session_cancel"].inputSchema["properties"]), {"ticket"}
+            set(tools["session_ticket"].inputSchema["properties"]),
+            {"op", "purpose", "ticket", "timeout_s"},
         )
 
     async def test_public_acquire_wait_forwards_none_and_any_positive_finite_value(

@@ -124,8 +124,8 @@ class SeatDescriptionsTest(unittest.IsolatedAsyncioTestCase):
             _squashed(self.tools["vehicle_enter"].description or ""),
         )
 
-    async def test_vehicle_get_in_client_says_which_step_reads_which_seat(self) -> None:
-        description = _squashed(self.tools["vehicle_get_in_client"].description or "")
+    async def test_vehicle_enter_client_authority_says_which_step_reads_which_seat(self) -> None:
+        description = _squashed(self.tools["vehicle_enter"].description or "")
         self.assertIn(
             "action_use checks an action's ActionCondition on the client, where "
             "ActionSwitchLights reads this client seat",
@@ -133,11 +133,11 @@ class SeatDescriptionsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn(
             "the lights toggle in the action's server step, which reads "
-            "vehicle_enter's server seat",
+            "authority='server' seating",
             description,
         )
-        self.assertIn("vehicle_enter runs no client get-in", description)
-        self.assertIn("vehicle_enter in a second car seats only the server's player", description)
+        self.assertIn("authority='server' runs no client get-in", description)
+        self.assertIn("authority='server' in a second car seats only the server's player", description)
         self.assertNotIn("with either alone", description)
         self.assertNotIn("still fail until vehicle_enter", description)
 
@@ -148,14 +148,14 @@ class SeatDescriptionsTest(unittest.IsolatedAsyncioTestCase):
             "with no loose object of that class in range it answers object_not_found",
             description,
         )
-        self.assertIn("the item it attaches as item_object_id", description)
+        self.assertIn("the created item's id as item_object_id", description)
 
 
 class VehicleTestingDocTest(unittest.TestCase):
     def test_step_three_reads_seated_as_the_server_seat(self) -> None:
         text = VEHICLE_DOC.read_text(encoding="utf-8")
         start = text.index("3. `vehicle_enter` near the fixture pos")
-        step = _squashed(text[start : text.index("4. `vehicle_get_in_client`", start)])
+        step = _squashed(text[start : text.index("4. `vehicle_enter(authority=\"client\")`", start)])
         self.assertIn(
             "`seated=1` means the server read the player it seated in the driver "
             "seat of that car once the get-in ended (`IsSeatReady`).",

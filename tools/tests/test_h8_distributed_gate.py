@@ -116,7 +116,7 @@ class H8DistributedGateTests(unittest.TestCase):
     def test_roles_bind_context_to_observed_generation_not_acquire_payload(self) -> None:
         source_a = source_of(gate._run_a)
         status_index = source_a.index('initial_status = _tool_result(')
-        acquire_index = source_a.index('"session_acquire"')
+        acquire_index = source_a.index('"session_ticket"')
         launch_index = source_a.index("_start_fixture(")
         ready_index = source_a.index("ready0 = _wait_bridge_ready(proxy)")
         self.assertLess(status_index, acquire_index)

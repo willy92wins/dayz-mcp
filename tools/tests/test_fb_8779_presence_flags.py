@@ -268,12 +268,12 @@ class PresenceFlagProducerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_infected_drive_sends_both_flags_beside_the_values(self) -> None:
         _command, args = await self._sent(
-            "infected_drive", {**_INFECTED, "heading": 270.0, "speed": 0.0}
+            "npc_drive", {**_INFECTED, "heading": 270.0, "speed": 0.0}
         )
         self.assertEqual((args.get("heading"), args.get("speed")), (270.0, 0.0))
         self.assertIs(args.get("heading_set"), True)
         self.assertIs(args.get("speed_set"), True)
-        _command, released = await self._sent("infected_drive", {**_INFECTED, "mode": "release"})
+        _command, released = await self._sent("npc_drive", {**_INFECTED, "mode": "release"})
         for key in ("heading", "heading_set", "speed", "speed_set"):
             with self.subTest(release_key=key):
                 self.assertNotIn(key, released)

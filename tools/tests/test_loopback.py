@@ -472,7 +472,7 @@ class LoopbackTest(unittest.TestCase):
             "query_get_in_condition",
             "object_delete",
             "notify_players",
-            "vehicle_get_in_client",
+            "vehicle_enter",
             "engine_set",
             "vehicle_control",
             "vehicle_telemetry",

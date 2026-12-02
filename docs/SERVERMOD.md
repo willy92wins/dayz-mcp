@@ -77,10 +77,10 @@ que en su propio camino de ejecución llegan bajo otro nombre a uno de esos
 comandos:
 
 - Cámara y vista: `camera_get`, `camera_path_play`, `camera_set`, `dev_free_camera_set`, `hud_set`, `player_look_at`, `player_view_set`, `restore_gameplay`
-- UI y chat: `chat_read`, `gameplay_state`, `ui_click`, `ui_dialog`, `ui_focus`, `ui_map_set`, `ui_menu_set`, `ui_pause`, `ui_reload_layout`, `ui_set_text`, `ui_tree`
-- Input, acciones y jugador: `action_cursor`, `action_hold`, `action_use`, `actor_emote`, `anim_timeline`, `input_describe`, `input_trigger`, `player_move`, `player_respawn`, `player_trace`
-- Vehículos y armas: `engine_set`, `vehicle_control`, `vehicle_get_in_client`, `vehicle_telemetry`, `vehicle_trace`, `weapon_aim`, `weapon_fire`, `weapon_raise`, `weapon_sights`
-- Bajo otro nombre: `object_delete`, `playbook_run`, `player_teleport`, `scene_clear`, `session_release`
+- UI y chat: `chat_read`, `gameplay_state`, `ui_click`, `ui_dialog`, `ui_focus`, `ui_menu_set`, `ui_reload_layout`, `ui_set_text`, `ui_tree`
+- Input, acciones y jugador: `action_cursor`, `action_use`, `actor_emote`, `anim_timeline`, `input_describe`, `input_trigger`, `player_move`, `player_respawn`, `player_trace`
+- Vehículos y armas: `engine_set`, `vehicle_control`, `vehicle_telemetry`, `vehicle_trace`, `weapon_aim`, `weapon_fire`, `weapon_raise`, `weapon_sights`
+- Bajo otro nombre: `object_delete`, `playbook_run`, `player_teleport`, `session_release`, `vehicle_enter`
 
 Dentro de las directas de `CLIENT_COMMANDS` (`tools/dayz_mcp/server.py`),
 todas fallan enteras sin el bridge del cliente (con foco, `camera_set` manda
@@ -94,7 +94,7 @@ manda `action_use`, `action_use_door`, `action_use_component` o
 
 En las que llegan bajo otro nombre en su propio camino
 (`tools/dayz_mcp/server.py`):
-`object_delete` (`tools/dayz_mcp/server.py:7686-7701`) y `scene_clear`
+`object_delete` (`tools/dayz_mcp/server.py:7686-7701`) y su camino de escena
 (`tools/dayz_mcp/server.py:7629-7642`) pasan por `_client_seat_refusal`
 (`tools/dayz_mcp/server.py:7495-7577`, que comprueba `_client_peer_probeable`
 en `tools/dayz_mcp/peer_liveness.py:29-38` para leer `vehicle_telemetry` en el
@@ -209,7 +209,7 @@ seis lecturas directas de cliente que llegan a `call_bridge`: `camera_get`,
 `binding_not_ready`, y sin cliente `BOUND` es `client_not_polling`). Antes de
 `call_bridge`, `action_cursor` (`tools/dayz_mcp/action_cursor.py:495-497`),
 `player_look_at` (`tools/dayz_mcp/look_at_control.py:216-225`, tras validar el
-lease), `action_hold` (`tools/dayz_mcp/server.py:11745-11755`) y `action_use`
+lease), `action_use(hold=True)` (`tools/dayz_mcp/server.py:11745-11755`) y `action_use`
 con `door_index`, `component_index` o `hands`/`self`
 (`tools/dayz_mcp/server.py:11662-11670`) comprueban el censo anunciado en
 `bridge_status` y fallan al momento con `bridge_capability_missing`,
@@ -299,7 +299,7 @@ primera sin consumidor); fuera de las admitidas sin sondeos del cliente,
 también ajustan o reparten la espera `actor_emote` con
 `max(_timeout(timeout_s), wait_s + ACTOR_EMOTE_WAIT_SLACK_S)` y
 `ACTOR_EMOTE_WAIT_SLACK_S = 5.0` s (`tools/dayz_mcp/loopback.py:1412` y
-`tools/dayz_mcp/server.py:10433-10436`), `action_hold` exigiendo `timeout_s >=
+`tools/dayz_mcp/server.py:10433-10436`), `action_use(hold=True)` exigiendo `timeout_s >=
 hold_timeout_s + HOLD_CALL_MARGIN_S` (`HOLD_CALL_MARGIN_S = 15.0` s en
 `tools/dayz_mcp/action_hold.py:22` y `tools/dayz_mcp/action_hold.py:202-206`) y
 repartiendo un único `deadline` entre `bridge_status_payload`,

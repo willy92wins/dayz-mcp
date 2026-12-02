@@ -45,6 +45,8 @@ from tests.fence_helpers import (
 
 
 COMMAND = "ui_pause"
+TOOL = "ui_menu_set"
+MAP_TOOL = "ui_map_set"
 MENU_INGAME_ID = 9  # vanilla MENU_INGAME on 1.30.164289
 DAYZ_GAME_STATE_IN_GAME = 5
 SCRIPTS = addon_root() / "scripts"
@@ -280,7 +282,7 @@ def _census_ui_pause_function(source: str) -> str:
 
 def _tool_error_text(exc: BaseException) -> str:
     message = str(exc)
-    wrapper = f"Error executing tool {COMMAND}: "
+    wrapper = f"Error executing tool {TOOL}: "
     return message[len(wrapper) :] if message.startswith(wrapper) else message
 
 
@@ -755,9 +757,9 @@ class UiPauseCensusTest(unittest.TestCase):
         self.assertNotIn(COMMAND, _source(SERVER_BRIDGE_PATH))
         fixture = json.loads(CENSUS_FIXTURE.read_text(encoding="utf-8"))
         self.assertNotIn(COMMAND, fixture["peers"]["server"])
-        self.assertEqual(fixture["peers"]["client"].get(COMMAND), COMMAND)
+        self.assertIsNone(fixture["peers"]["client"][COMMAND])
         self.assertNotIn(COMMAND, _BRIDGE_COMMAND_TOOLS["server"])
-        self.assertEqual(_BRIDGE_COMMAND_TOOLS["client"].get(COMMAND), COMMAND)
+        self.assertIsNone(_BRIDGE_COMMAND_TOOLS["client"][COMMAND])
         self.assertNotIn(COMMAND, server.SERVER_ARG_CONTRACT)
 
     def test_stale_client_census_flags_ui_pause_missing(self) -> None:
@@ -772,7 +774,7 @@ class UiPauseCensusTest(unittest.TestCase):
             registered,
         )
         self.assertEqual(result["state"], "mismatch")
-        self.assertEqual(result["registered_without_announced_command"], [COMMAND])
+        self.assertEqual(result["registered_without_announced_command"], [TOOL])
 
 
 class UiPauseEnforceTest(unittest.TestCase):
@@ -2199,8 +2201,8 @@ class UiPauseToolTest(unittest.IsolatedAsyncioTestCase):
 
     async def _tool(self):
         tools = {tool.name: tool for tool in await self.app.list_tools()}
-        self.assertIn(COMMAND, tools)
-        return tools[COMMAND]
+        self.assertIn(TOOL, tools)
+        return tools[TOOL]
 
     async def test_registered_tool_schema_and_description(self) -> None:
         tool = await self._tool()
@@ -2210,8 +2212,16 @@ class UiPauseToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ui_click", description)
         self.assertIn("continuebtn", description)
         schema = tool.inputSchema
-        self.assertEqual(set(schema["properties"]), {"timeout_s"})
-        self.assertEqual(schema.get("required") or [], [])
+        self.assertEqual(
+            set(schema["properties"]),
+            {"menu", "open", "scale", "center", "timeout_s"},
+        )
+        self.assertEqual(set(schema.get("required") or []), {"menu"})
+        tools_names = {
+            item.name for item in self.app._tool_manager.list_tools()
+        }
+        self.assertNotIn(COMMAND, tools_names)
+        self.assertNotIn(MAP_TOOL, tools_names)
 
     async def test_tool_targets_client_and_returns_both_menu_ids_verbatim(self) -> None:
         bridge_reply = {
@@ -2220,13 +2230,13 @@ class UiPauseToolTest(unittest.IsolatedAsyncioTestCase):
         }
         call = AsyncMock(return_value=bridge_reply)
         with patch.object(self.runtime, "call_bridge", new=call):
-            raw = await self.app.call_tool(COMMAND, {"timeout_s": 3.5})
+            raw = await self.app.call_tool(TOOL, {"menu": "pause", "timeout_s": 3.5})
         call.assert_awaited_once_with(COMMAND, {}, "client", 3.5)
         self.assertEqual(_tool_json(raw), bridge_reply)
 
         call_default = AsyncMock(return_value=bridge_reply)
         with patch.object(self.runtime, "call_bridge", new=call_default):
-            await self.app.call_tool(COMMAND, {})
+            await self.app.call_tool(TOOL, {"menu": "pause"})
         call_default.assert_awaited_once_with(
             COMMAND, {}, "client", DEFAULT_TOOL_TIMEOUT_S
         )
@@ -2274,7 +2284,7 @@ class UiPauseToolTest(unittest.IsolatedAsyncioTestCase):
                 "ui_pause": {"menu_id_before": -1, "menu_id_after": MENU_INGAME_ID},
                 "gameplay": None,
             }
-            ok_raw = await self.app.call_tool(COMMAND, {})
+            ok_raw = await self.app.call_tool(TOOL, {"menu": "pause"})
             ok_payload = _tool_json(ok_raw)
             self.assertEqual(ok_payload["ok"], 1)
             self.assertEqual(
@@ -2291,7 +2301,7 @@ class UiPauseToolTest(unittest.IsolatedAsyncioTestCase):
                         "ui_pause": {"menu_id_before": 10, "menu_id_after": 10},
                     }
                     with self.assertRaises(ToolError) as raised:
-                        await self.app.call_tool(COMMAND, {})
+                        await self.app.call_tool(TOOL, {"menu": "pause"})
                     self.assertEqual(_tool_error_text(raised.exception), error_code)
                     self.assertEqual(
                         str(server._bridge_error(fake_wire_result, COMMAND)),

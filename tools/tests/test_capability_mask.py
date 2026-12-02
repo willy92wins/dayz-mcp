@@ -400,7 +400,7 @@ class OldFormatCompatibilityTest(unittest.TestCase):
             compared["client_peer"]["capabilities"][
                 "registered_without_announced_command"
             ],
-            ["ui_map_set", "ui_menu_set"],
+            ["ui_menu_set"],
         )
         status, body = state.enqueue_command("gameplay_state", {}, peer="client")
         self.assertEqual(status, 200, body)

@@ -916,8 +916,8 @@ _PLAYER_RESPAWN_COMMANDS = frozenset({"player_respawn", "player_respawn_survivor
 VEHICLE_ENTER_TIMEOUT_TEXT = (
     "the server get-in was not confirmed in time and is not cancelled: read "
     "query_all_players (in_vehicle) before a retry; vehicle_enter seats the "
-    "server's player only, the client stays on foot (vehicle_get_in_client is "
-    "the client seat)"
+    "server's player only, the client stays on foot (vehicle_enter with "
+    "authority='client' is the client seat)"
 )
 
 PLAYER_ALIVE_CONSCIOUS_TEXT = (

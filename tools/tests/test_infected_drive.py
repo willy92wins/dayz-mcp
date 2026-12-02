@@ -38,6 +38,7 @@ from tests.lease_helpers import SequentialIds
 
 
 COMMAND = "infected_drive"
+TOOL = "npc_drive"
 DRIVE_RELEASE = "infected_drive_release"
 BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
 DRIVE = addon_root() / "scripts" / "5_Mission" / "MCP_InfectedDrive.c"
@@ -202,7 +203,7 @@ class InfectedDriveToolTest(unittest.IsolatedAsyncioTestCase):
         self.app, self.runtime = server.build_app(
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
         )
-        self.tool = self.app._tool_manager.get_tool(COMMAND)
+        self.tool = self.app._tool_manager.get_tool(TOOL)
 
     async def _forwarded(self, arguments: dict) -> tuple:
         with patch.object(
@@ -215,7 +216,7 @@ class InfectedDriveToolTest(unittest.IsolatedAsyncioTestCase):
                 }
             ),
         ) as call:
-            await self.app.call_tool(COMMAND, arguments)
+            await self.app.call_tool(TOOL, arguments)
         call.assert_awaited_once()
         return call.await_args.args
 
@@ -224,7 +225,7 @@ class InfectedDriveToolTest(unittest.IsolatedAsyncioTestCase):
             self.runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})
         ) as call:
             with self.assertRaises(Exception) as caught:
-                await self.app.call_tool(COMMAND, arguments)
+                await self.app.call_tool(TOOL, arguments)
         call.assert_not_awaited()
         return _tool_error_text(caught.exception)
 
@@ -234,17 +235,20 @@ class InfectedDriveToolTest(unittest.IsolatedAsyncioTestCase):
         parameters = self.tool.parameters
         self.assertEqual(
             set(parameters["properties"]),
-            {"type", "pos", "heading", "speed", "mode", "timeout_s"},
+            {"object_id", "type", "pos", "heading", "speed", "mode", "timeout_s"},
         )
-        self.assertEqual(parameters.get("required"), ["type", "pos"])
         self.assertTrue(command_requires_lease(COMMAND))
         self.assertNotIn(COMMAND, READ_ONLY_COMMANDS)
         self.assertTrue(self.tool.description.startswith(server.LEASE_TOOL_LINE))
         self.assertIn(
             "The bridge re-applies the drive on every server tick until "
-            "mode='release', the infected's death or deletion, or the end of "
-            "the lease that sent it; to release it, pos is the infected's "
-            "current position (the infected is looked up by type within 25 m of pos).",
+            "mode='release', the NPC's death or deletion, or the end of the "
+            "lease that sent it.",
+            self.tool.description,
+        )
+        self.assertIn(
+            "To release an infected, pos is the infected's current position "
+            "(the infected is looked up by type within 25 m of pos).",
             self.tool.description,
         )
         for stale in (
@@ -293,9 +297,19 @@ class InfectedDriveToolTest(unittest.IsolatedAsyncioTestCase):
                 {"type": INFECTED_TYPE, "pos": list(POS), "speed": 1.0},
                 "be provided when mode is omitted",
             ),
+            (
+                {"type": INFECTED_TYPE, "pos": list(POS), "heading": 90.0, "speed": "walk"},
+                "be a finite number",
+            ),
         ):
             with self.subTest(arguments=arguments):
                 self.assertIn(part, await self._refused(arguments))
+
+    async def test_the_survivor_selector_is_not_mixed_with_type_pos(self) -> None:
+        message = await self._refused(
+            {"object_id": 7, "type": INFECTED_TYPE, "pos": list(POS), "heading": 90.0, "speed": 2.5}
+        )
+        self.assertIn("pass object_id or type+pos, not both", message)
 
 
 class InfectedDriveBrokerTest(unittest.TestCase):

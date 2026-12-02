@@ -70,7 +70,7 @@ class V13DescriptionsTest(unittest.IsolatedAsyncioTestCase):
         for name in ("query_player_state", "query_all_players"):
             with self.subTest(tool=name):
                 description = self._description(name)
-                self.assertIn("vehicle_get_in_client seats only the client", description)
+                self.assertIn('vehicle_enter(authority="client") seats only the client', description)
                 self.assertIn(
                     "the server-side body does not travel with the client-owned car",
                     description,
@@ -143,8 +143,10 @@ class UnknownSpawnTypeTextTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.await_args.args[1]["type"], "vehicle")
 
     async def test_an_empty_type_is_named_too(self) -> None:
-        message, _call = await self._spawn_error("", "unknown_type")
-        self.assertTrue(message.startswith("unknown_type: type '' is not"), message)
+        # "" is also what an omitted type reads as, now that items can replace it.
+        message, call = await self._spawn_error("", "unknown_type")
+        self.assertEqual(message, "bad_args: type '' must be a non-empty string")
+        call.assert_not_awaited()
 
     async def test_a_long_type_is_cut_in_the_echo(self) -> None:
         spawn_type = "Land_" + "x" * 95

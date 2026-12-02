@@ -88,15 +88,16 @@ class BotSchemaTest(unittest.IsolatedAsyncioTestCase):
             await self.app.call_tool(tool, arguments)
         return call.await_args.args
 
-    def test_closed_schemas_and_allowlist(self) -> None:
-        start = self.tools["bot_start"]
-        stop = self.tools["bot_stop"]
-        self.assertEqual(set(start.parameters["properties"]), {"object_id", "action", "ttl_s", "timeout_s"})
-        self.assertEqual(start.parameters.get("required"), ["object_id", "action"])
-        self.assertIs(start.parameters.get("additionalProperties"), False)
-        self.assertEqual(set(stop.parameters["properties"]), {"object_id", "timeout_s"})
-        self.assertEqual(stop.parameters.get("required"), ["object_id"])
-        self.assertIs(stop.parameters.get("additionalProperties"), False)
+    def test_closed_schema_and_allowlist(self) -> None:
+        bot = self.tools["bot"]
+        self.assertIsNone(self.tools.get("bot_start"))
+        self.assertIsNone(self.tools.get("bot_stop"))
+        self.assertEqual(
+            set(bot.parameters["properties"]),
+            {"op", "object_id", "action", "ttl_s", "timeout_s"},
+        )
+        self.assertEqual(bot.parameters.get("required"), ["op", "object_id"])
+        self.assertIs(bot.parameters.get("additionalProperties"), False)
         self.assertEqual(loopback.BOT_START_ACTIONS, ALLOWED_ACTIONS)
         self.assertEqual(loopback.BOT_START_INVENTORY_ACTIONS, REFUSED_INVENTORY_ACTIONS)
         self.assertNotIn("PLAYER_BOT_STOP_CURRENT", loopback.BOT_START_ACTIONS)
@@ -104,7 +105,7 @@ class BotSchemaTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(loopback.BOT_START_ACTIONS), 6)
 
     async def test_inventory_actions_refused_with_script_exception_reason_and_six_forwarded(self) -> None:
-        description = self.tools["bot_start"].description
+        description = self.tools["bot"].description
         actions_clause = description.split(
             "action is one of the 1.30 debug transitions (", 1
         )[1].split(").", 1)[0]
@@ -113,7 +114,9 @@ class BotSchemaTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(action, loopback.BOT_START_ACTIONS, action)
                 self.assertIn(action, actions_clause, action)
                 self.assertEqual(
-                    await self._forwarded("bot_start", {"object_id": 4, "action": action}),
+                    await self._forwarded(
+                        "bot", {"op": "start", "object_id": 4, "action": action}
+                    ),
                     ("bot_start", {"object_id": 4, "action": action, "bot_ttl_s": 5.0}, "server", 15.0),
                 )
         for action in REFUSED_INVENTORY_ACTIONS:
@@ -128,7 +131,9 @@ class BotSchemaTest(unittest.IsolatedAsyncioTestCase):
                     actions_clause,
                     f"{action} must stay out of the bot_start action list",
                 )
-                error = await self._refused("bot_start", {"object_id": 4, "action": action})
+                error = await self._refused(
+                    "bot", {"op": "start", "object_id": 4, "action": action}
+                )
                 self.assertIn(
                     f"bad_args: action {action!r} must not be one of the vanilla bot inventory actions: "
                     "they raise vanilla script exceptions on a server dummy",
@@ -139,7 +144,9 @@ class BotSchemaTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("be one of the debug-bot action names", error, action)
         for unknown in ("PLAYER_BOT_STOP_CURRENT", "PLAYER_BOT_TEST_SWAP_C2H", "NOT_A_BOT_ACTION"):
             with self.subTest(unknown=unknown):
-                error = await self._refused("bot_start", {"object_id": 4, "action": unknown})
+                error = await self._refused(
+                    "bot", {"op": "start", "object_id": 4, "action": unknown}
+                )
                 self.assertIn(
                     f"bad_args: action {unknown!r} must be one of the debug-bot action names",
                     error,
@@ -156,25 +163,37 @@ class BotSchemaTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_wire_and_malformed_arguments(self) -> None:
         self.assertEqual(
-            await self._forwarded("bot_start", {"object_id": 4, "action": ACTION}),
+            await self._forwarded("bot", {"op": "start", "object_id": 4, "action": ACTION}),
             ("bot_start", {"object_id": 4, "action": ACTION, "bot_ttl_s": 5.0}, "server", 15.0),
         )
         self.assertEqual(
-            await self._forwarded("bot_stop", {"object_id": 4}),
+            await self._forwarded("bot", {"op": "stop", "object_id": 4}),
             ("bot_stop", {"object_id": 4}, "server", 15.0),
         )
-        for tool, arguments, part in (
-            ("bot_start", {"object_id": 0, "action": ACTION}, "positive"),
-            ("bot_start", {"object_id": 4, "action": "PLAYER_BOT_STOP_CURRENT"}, "action"),
-            ("bot_start", {"object_id": 4, "action": "12"}, "action"),
-            ("bot_start", {"object_id": 4, "action": ACTION, "ttl_s": 0}, "(0, 30]"),
-            ("bot_start", {"object_id": 4, "action": ACTION, "ttl_s": 31}, "(0, 30]"),
-            ("bot_start", {"object_id": 4, "action": ACTION, "extra": 1}, "unexpected arguments: extra"),
-            ("bot_stop", {"object_id": -1}, "positive"),
-            ("bot_stop", {"id": 4}, "unexpected arguments: id"),
+        for arguments, part in (
+            ({"op": "start", "object_id": 0, "action": ACTION}, "positive"),
+            ({"op": "start", "object_id": 4, "action": "PLAYER_BOT_STOP_CURRENT"}, "action"),
+            ({"op": "start", "object_id": 4, "action": "12"}, "action"),
+            ({"op": "start", "object_id": 4, "action": ACTION, "ttl_s": 0}, "(0, 30]"),
+            ({"op": "start", "object_id": 4, "action": ACTION, "ttl_s": 31}, "(0, 30]"),
+            ({"op": "start", "object_id": 4, "action": ACTION, "extra": 1}, "unexpected arguments: extra"),
+            ({"op": "stop", "object_id": -1}, "positive"),
+            ({"op": "stop", "id": 4}, "unexpected arguments: id"),
+            ({"op": "bogus", "object_id": 4}, "be one of 'start' or 'stop'"),
         ):
-            with self.subTest(tool=tool, arguments=arguments):
-                self.assertIn(part, await self._refused(tool, arguments))
+            with self.subTest(arguments=arguments):
+                self.assertIn(part, await self._refused("bot", arguments))
+
+    async def test_start_only_parameters_are_refused_on_stop(self) -> None:
+        for arguments in (
+            {"op": "stop", "object_id": 4, "action": ACTION},
+            {"op": "stop", "object_id": 4, "ttl_s": 6.0},
+        ):
+            with self.subTest(arguments=arguments):
+                self.assertIn(
+                    "only applies to op='start'",
+                    await self._refused("bot", arguments),
+                )
 
 
 class BotAdmissionTest(unittest.TestCase):
@@ -420,7 +439,7 @@ class BotSourceTest(unittest.TestCase):
         self.assertEqual(server.SERVER_ARG_CONTRACT["bot_stop"], ("object_id",))
         self.assertIn("bot_start", loopback.SERVER_COMMANDS)
         self.assertIn("bot_stop", loopback.SERVER_COMMANDS)
-        self.assertIn('"bot_start": "bot_start"', Path(_TOOLS_DIR / "dayz_mcp" / "bridge_readiness.py").read_text(encoding="utf-8"))
+        self.assertIn('"bot_start": "bot"', Path(_TOOLS_DIR / "dayz_mcp" / "bridge_readiness.py").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

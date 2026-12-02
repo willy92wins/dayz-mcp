@@ -250,9 +250,7 @@ COERCIBLE_ALLOWLIST.update(
             "the handler accepts only an int from 1 to 8"
         ),
         ("action_use", "action"): "free text Enforce action class name",
-        ("action_hold", "action"): "free text Enforce action class name",
-        ("action_hold", "classname"): "free text target GetType()",
-        ("bot_start", "action"): _ENUM_LIKE_STR,
+        ("bot", "action"): _ENUM_LIKE_STR,
         ("action_use", "classname"): "free text target GetType()",
         ("anim_timeline", "mode"): _ENUM_LIKE_STR,
         ("anim_timeline", "trace_id"): "free text trace id",
@@ -268,7 +266,6 @@ COERCIBLE_ALLOWLIST.update(
         ),
         ("capture_screenshot", "save_dir"): "free text directory",
         ("dayz_knowledge_find", "query"): "free text search substring",
-        ("dayz_knowledge_show", "name"): "free text symbol name",
         ("dayz_test_run", "project"): "free text project name",
         ("dayz_test_run", "mode"): (
             "bare str gated by a wrapper enum before pydantic; leftover values are names"
@@ -302,8 +299,9 @@ COERCIBLE_ALLOWLIST.update(
         ("exec_enforce", "main_fn"): (
             "free text entry function name; empty is the default"
         ),
-        ("infected_drive", "type"): "free text classname",
-        ("infected_drive", "mode"): _OPTIONAL_ID,
+        ("http_capture", "op"): (
+            "variant selector; an invalid value returns bad_args with the list"
+        ),
         ("inventory_give", "classname"): "free text classname",
         ("inventory_give", "dest"): _ENUM_LIKE_STR,
         ("inventory_give", "uid"): "free text player id, empty means first human",
@@ -350,12 +348,14 @@ COERCIBLE_ALLOWLIST.update(
         ("scene_raycast", "method"): _ENUM_LIKE_STR,
         ("scene_raycast", "ignore"): _ENUM_LIKE_STR,
         ("scene_raycast", "intersect"): _ENUM_LIKE_STR,
-        ("session_acquire", "purpose"): "free text purpose",
         ("session_acquire_wait", "purpose"): "free text purpose",
-        ("session_cancel", "ticket"): "free text ticket",
         ("session_heartbeat", "lease_token"): "free text token",
         ("session_release", "lease_token"): "free text token",
-        ("session_wait", "ticket"): "free text ticket",
+        ("session_ticket", "op"): (
+            "variant selector; an invalid value returns bad_args with the list"
+        ),
+        ("session_ticket", "purpose"): "free text purpose",
+        ("session_ticket", "ticket"): "free text ticket",
         ("telemetry_read", "type"): "free text classname",
         ("telemetry_read", "path"): "free text path",
         ("ui_click", "path"): "free text widget path",

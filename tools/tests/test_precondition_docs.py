@@ -154,7 +154,7 @@ class PreconditionDocsTest(unittest.IsolatedAsyncioTestCase):
             "protected bool DispatchPlayerTeleport(",
         )
         self.assertIn('result.error = "occupant_client_seated"', body)
-        get_in = _tool_description(self.app, "vehicle_get_in_client")
+        get_in = _tool_description(self.app, "vehicle_enter")
         self.assertIn("occupant_client_seated", get_in)
         self.assertIn("One car per run", get_in)
         self.assertIn("does not survive the run", description)

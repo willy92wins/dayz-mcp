@@ -14,7 +14,7 @@ about the site, not about the tools.
 **Issue #302:** `object_delete` refuses with `ok=false`,
 `error=vehicle_client_seated`, `deleted=0` and the requested `object_id`
 when client telemetry shows a client-owned seated occupant. Since #312
-`scene_clear` runs the same check and refuses the same way, with the
+`object_delete(scene_id=...)` runs the same check and refuses the same way, with the
 requested `scene_id` instead of an `object_id`. No delete is
 sent to the server. The current telemetry has no server registry `object_id`
 (`addon/scripts/5_Mission/MCPClientBridge.c:3188-3291`), so the guard
@@ -25,7 +25,7 @@ Exit through the client exit flow (for example, `action_use`
 `ActionGetOutTransport` when its conditions permit it), confirm `seated=false`
 with `vehicle_telemetry`, then retry the deletion. `vehicle_control(release=True)`
 does not exit the seat. If the exit is refused, stop the cleanup; do not use a raw
-server delete or `scene_clear` to bypass this guard. For server-authoritative
+server delete or the scene-level `object_delete(scene_id=...)` to bypass this guard. For server-authoritative
 seating use `vehicle_enter`; it does not itself perform a client exit.
 
 Outside live, the guard returns `ok=false`, `error=vehicle_seat_unverified`,
@@ -95,15 +95,15 @@ do not establish that deleting an occupied vehicle is safe on DayZ 1.30.
 Issue #298 records a vanilla 1.30 NULL exception in `CarScript.EngineGetRPM`
 from `CarHud.RefreshVehicleHud` after an occupied vehicle is deleted, followed
 by the client ceasing to poll. The bridge workaround requests a dismount from
-all crew positions, including passengers, before `object_delete` or
-`scene_clear` deletes any vehicle in the deletion hierarchy. It waits for the
+all crew positions, including passengers, before `object_delete` deletes any
+vehicle in the deletion hierarchy (by `object_id` or by `scene_id`). It waits for the
 occupants to leave and rechecks on a later server tick before deletion. That
 delay separates the exit and deletion across frames; it does not prove that
 the client has received the exit or refreshed its HUD.
 
 An invalid exit command or an exit that has not completed after 5 s returns
 `vehicle_eject_failed`. The vehicle and its registry id remain for retry;
-`scene_clear` deletes nothing on this refusal. Its raw bridge result records
+the scene-level `object_delete(scene_id=...)` deletes nothing on this refusal. Its raw bridge result records
 survivors in `errors`/`error_ids`; the MCP tool reports the error token, so use
 `scene_entities` to inspect surviving entries. Some occupants may already have left. The `scene_shared`
 check runs before any dismount request. Synchronous inventory cleanup also
@@ -221,7 +221,7 @@ seat-verification channel is needed to support live deletion safely.
 2. `world_spawn` the vehicle at the site (`flags: 0`; y=0 grounds it).
 3. `vehicle_prepare_fixture` (`mode: object_at`) at the real spawn position.
 4. `restore_gameplay` + `vehicle_control(release=True)` (clean slate), then
-   `vehicle_get_in_client` and assert: `seated`, `seat == "driver"`,
+   `vehicle_enter(authority="client")` and assert: `seated`, `seat == "driver"`,
    `vehicle_fixture_ready`, `is_owner` true, `is_authority_owner` false,
    `net_strategy == 2`, non-empty `owner_identity`, integer net id pair.
 5. `engine_set start`; assert `engine_on_server` via `vehicle_telemetry`.
@@ -246,8 +246,8 @@ A vehicle field arrives only from a verb that fills it. `seated`, `seat`,
 `net_strategy`, `is_owner`, `is_authority_owner`, `owner_identity` and the net
 id pair are dropped from every other verb's result (`OWNED_SCALAR_FIELDS` in
 `tools/dayz_mcp/result_prune.py`; fb-20260823-130809-a412): `vehicle_telemetry`
-carries all of them but `vehicle_fixture_ready`; `vehicle_get_in_client` all but
-`engine_on_server`, `speedo_max` and `gear`; `vehicle_enter` `seated` and `seat`;
+carries all of them but `vehicle_fixture_ready`; `vehicle_enter(authority="client")` all but
+`engine_on_server`, `speedo_max` and `gear`; `vehicle_enter(authority="server")` `seated` and `seat`;
 `vehicle_prepare_fixture` `vehicle_fixture_ready`; `engine_set` and
 `vehicle_control` only `engine_on_server`. Those two replies confirm the
 command reached the vehicle and are not telemetry, so read a car's gear,
@@ -297,7 +297,7 @@ server replica is.
    (`JOB_TIMEOUT_S`) have passed, whatever `timeout_s` is, so a `timeout` can
    still end seated: read `query_all_players` (`in_vehicle`) before retrying.
    Assert `seated` and `seat == "driver"`.
-4. `vehicle_get_in_client`: the client-ownership half, which `engine_set`,
+4. `vehicle_enter(authority="client")`: the client-ownership half, which `engine_set`,
    `vehicle_control` and `vehicle_trace` require and which does not place
    the player in the server crew (its description in
    `tools/dayz_mcp/server.py`). Assert the client ladder's step-4 contract.
@@ -334,15 +334,15 @@ Measured by the Auditor in one client plus one server on Chernarus
 (`Boat_01_Orange`, `CivilianSedan`, PBO of main `ace3c3a`). Read, not
 re-measured: the code citations are the 1.30.164289 vanilla scripts.
 
-- **`vehicle_enter` seats the server's player only.** It runs
+- **`vehicle_enter(authority="server")` seats the server's player only.** It runs
   `StartCommand_Vehicle` on the server (`DispatchVehicleEnter`) and never the
   client get-in, so for every transport the client stays on foot until
-  `vehicle_get_in_client` seats it. In the run, the boat's `vehicle_enter`
+  `vehicle_enter(authority="client")` seats it. In the run, the boat's `vehicle_enter(authority="server")`
   answered `timeout` (5 s, `JOB_TIMEOUT_S`) with the player 45 m from the boat,
   and the server then read the player in the boat (`query_all_players`
   `in_vehicle` 1) while the client was not seated; the way out the run used was
-  `player_kill`, `player_respawn` and `vehicle_get_in_client`. The car's
-  `vehicle_enter` seated in 1.75 s with the player 12 m away. Distance and
+  `player_kill`, `player_respawn` and `vehicle_enter(authority="client")`. The car's
+  `vehicle_enter(authority="server")` seated in 1.75 s with the player 12 m away. Distance and
   transport type are confounded in that one pair, so neither is established as
   the cause of the timeout. The bridge now logs `seat dispatch ... dist_m=`
   when it starts the get-in and `seat timeout ... command= transport_match=
@@ -358,7 +358,7 @@ re-measured: the code citations are the 1.30.164289 vanilla scripts.
   `ActionSwitchLights` (`CarScript` and `MotorbikeScript` register it), so
   `GetActions` returns a null array for a boat and the line throws once per
   frame for any player seated in one. It starts with the seat
-  (03:20:50.186 against the `vehicle_get_in_client` call at 03:20:50) whichever
+  (03:20:50.186 against the `vehicle_enter(authority="client")` call at 03:20:50) whichever
   way the seat is made, and the addon defines no `GetActions` and no
   `ToggleVehicleLightsActionInput` override. The vanilla scripts of `164078`
   and `164200` have the same lines. The #467 description says "No `SCRIPT (E)`
@@ -395,7 +395,7 @@ against one live game:
 | Ox Alpha (free) | opencode, external skills disabled | yes | 132.5 m | deleted + released | PASS |
 
 Every lane drove `session_acquire_wait -> world_spawn -> vehicle_prepare_fixture
--> vehicle_get_in_client -> engine_set -> vehicle_control -> vehicle_telemetry
+-> vehicle_enter(authority="client") -> engine_set -> vehicle_control -> vehicle_telemetry
 -> object_anim(object_id) -> object_delete -> session_release` and emitted its
 own verdict JSON. Evidence: `ma_cert_report.json` + per-lane transcripts in the
 session archive.

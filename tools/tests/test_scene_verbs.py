@@ -149,7 +149,12 @@ class SceneAdmissionTest(unittest.TestCase):
             with self.subTest(verb=verb):
                 self.assertIn(verb, loopback.SERVER_COMMANDS)
                 self.assertIn(verb, loopback._CAPABILITY_ADMISSION_COMMANDS)
-                self.assertEqual(server._BRIDGE_COMMAND_TOOLS["server"][verb], verb)
+                # scene_clear and world_spawn_batch are sent by object_delete
+                # and world_spawn, so they front no tool of their own.
+                self.assertEqual(
+                    server._BRIDGE_COMMAND_TOOLS["server"][verb],
+                    verb if verb == "scene_entities" else None,
+                )
         self.assertNotIn("world_spawn", loopback._CAPABILITY_ADMISSION_COMMANDS)
         self.assertEqual(SERVER_ARG_CONTRACT["scene_entities"], ("scene_id",))
         self.assertEqual(SERVER_ARG_CONTRACT["scene_clear"], ("scene_id",))
@@ -228,8 +233,8 @@ class SceneLeaseTest(unittest.TestCase):
         self.assertTrue(command_requires_lease("scene_clear"))
         self.assertTrue(command_requires_lease("world_spawn_batch"))
         self.assertIn("scene_entities", tool_catalog._INITIAL_READ_TOOL_NAMES)
-        self.assertNotIn("scene_clear", tool_catalog._INITIAL_READ_TOOL_NAMES)
-        self.assertNotIn("world_spawn_batch", tool_catalog._INITIAL_READ_TOOL_NAMES)
+        self.assertNotIn("object_delete", tool_catalog._INITIAL_READ_TOOL_NAMES)
+        self.assertNotIn("world_spawn", tool_catalog._INITIAL_READ_TOOL_NAMES)
 
     def test_scene_id_rule_and_bounds(self) -> None:
         self.assertEqual(loopback.SCENE_ID_MAX_CHARS, 64)
@@ -259,8 +264,11 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
         call.assert_awaited_once()
         return call.await_args.args, _content_json(result)
 
-    async def _forwarded_after_seat_check(self, tool: str, arguments: dict, answer: dict | None = None):
-        # #312: scene_clear runs the #302 client seat check of object_delete first.
+    async def _forwarded_after_seat_check(
+        self, tool: str, arguments: dict, answer: dict | None = None,
+        command: str | None = None,
+    ):
+        # #312: the scene path runs the #302 client seat check of object_delete first.
         reply = {"ok": 1} if answer is None else answer
         call = AsyncMock(side_effect=lambda cmd, *_args:
                          {"ok": 1, "seated": 0} if cmd == "vehicle_telemetry" else reply)
@@ -268,7 +276,10 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.runtime, "bridge_status_payload", new=status), \
                 patch.object(self.runtime, "call_bridge", new=call):
             result = await self.app.call_tool(tool, arguments)
-        self.assertEqual([item.args[0] for item in call.await_args_list], ["vehicle_telemetry", tool])
+        self.assertEqual(
+            [item.args[0] for item in call.await_args_list],
+            ["vehicle_telemetry", command or tool],
+        )
         return call.await_args.args, _content_json(result)
 
     async def _refused(self, tool: str, arguments: dict) -> str:
@@ -280,10 +291,10 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
         return _tool_error_text(caught.exception)
 
     async def _batch(self, arguments: dict, answer: Any = None):
-        """world_spawn_batch against a fake bridge. answer(group, args) answers each
-        command (or raises); by default every item is created, ids counting on from
-        1000000000. Returns the (cmd, args, peer, timeout_s) of every command and the
-        tool's reply."""
+        """world_spawn with items against a fake bridge. answer(group, args) answers
+        each command (or raises); by default every item is created, ids counting on
+        from 1000000000. Returns the (cmd, args, peer, timeout_s) of every command
+        and the tool's reply."""
         calls: list[tuple[str, dict[str, Any], str, float]] = []
 
         async def call_bridge(cmd: str, args: dict, peer: str, timeout_s: float) -> dict:
@@ -294,38 +305,50 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
             return answer(len(calls) - 1, args, first_id)
 
         with patch.object(self.runtime, "call_bridge", new=call_bridge):
-            result = await self.app.call_tool("world_spawn_batch", arguments)
+            result = await self.app.call_tool("world_spawn", arguments)
         return calls, _content_json(result)
 
     def test_signatures(self) -> None:
         self.assertEqual(
-            set(self.tools["world_spawn_batch"].parameters["properties"]),
-            {"items", "per_tick", "scene_id", "timeout_s"},
+            set(self.tools["world_spawn"].parameters["properties"]),
+            {
+                "type", "pos", "flags", "rotation", "lifetime_s", "items",
+                "per_tick", "scene_id", "timeout_s",
+            },
         )
-        self.assertEqual(self.tools["world_spawn_batch"].parameters["required"], ["items"])
-        self.assertEqual(self.tools["world_spawn_batch"].parameters["properties"]["per_tick"]["default"], 10)
-        self.assertIs(self.tools["world_spawn_batch"].parameters.get("additionalProperties"), False)
+        self.assertEqual(self.tools["world_spawn"].parameters.get("required", []), [])
+        self.assertEqual(self.tools["world_spawn"].parameters["properties"]["per_tick"]["default"], 10)
         # items is list[Any]: every element reaches the tool's own check, which
         # names it, instead of a frontier error.
-        items = self.tools["world_spawn_batch"].parameters["properties"]["items"]
+        items = self.tools["world_spawn"].parameters["properties"]["items"]["anyOf"][0]
         self.assertEqual(items["type"], "array")
         self.assertNotIn("type", items.get("items", {}))
-        for name in ("scene_entities", "scene_clear"):
+        for name in ("scene_entities", "object_delete"):
             with self.subTest(tool=name):
-                self.assertEqual(set(self.tools[name].parameters["properties"]), {"scene_id", "timeout_s"})
-                self.assertEqual(self.tools[name].parameters["required"], ["scene_id"])
+                self.assertIn("scene_id", self.tools[name].parameters["properties"])
+                self.assertIn("timeout_s", self.tools[name].parameters["properties"])
+        self.assertEqual(
+            set(self.tools["object_delete"].parameters["properties"]),
+            {"object_id", "scene_id", "timeout_s"},
+        )
+        self.assertEqual(self.tools["object_delete"].parameters.get("required", []), [])
+        self.assertEqual(
+            set(self.tools["scene_entities"].parameters["properties"]),
+            {"scene_id", "timeout_s"},
+        )
+        self.assertEqual(self.tools["scene_entities"].parameters["required"], ["scene_id"])
         self.assertIn("scene_id", self.tools["world_spawn"].parameters["properties"])
         self.assertNotIn("scene_id", self.tools["world_spawn"].parameters.get("required", []))
 
     def test_descriptions_state_the_lease_and_the_session_scope(self) -> None:
-        for name in ("world_spawn_batch", "scene_clear"):
+        for name in ("world_spawn", "object_delete"):
             self.assertTrue(self.tools[name].description.startswith(server.LEASE_TOOL_LINE), name)
         self.assertFalse(self.tools["scene_entities"].description.startswith(server.LEASE_TOOL_LINE))
         self.assertIn("No lease", self.tools["scene_entities"].description)
-        for name in ("world_spawn", "world_spawn_batch", "scene_entities", "scene_clear"):
+        for name in ("world_spawn", "scene_entities", "object_delete"):
             with self.subTest(tool=name):
                 self.assertIn("does not survive a restart", self.tools[name].description)
-        batch = self.tools["world_spawn_batch"].description
+        batch = self.tools["world_spawn"].description
         self.assertIn("DayZInfected gets ECE_INITAI", batch)
         self.assertIn("partial", batch)
         self.assertIn("y null", batch)
@@ -343,7 +366,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(claim=claim):
                 self.assertIn(claim, batch)
         self.assertNotIn("does not stall", batch)
-        clear = self.tools["scene_clear"].description
+        clear = self.tools["object_delete"].description
         self.assertIn("never touches the server's storage", clear)
         self.assertIn("scene_shared", clear)
         self.assertIn("deleted out of it", clear)
@@ -351,11 +374,9 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("one seated in it must leave before deletion", clear)
         self.assertNotIn("Nothing else is touched", clear)
         # The cap: entries are never dropped, so a deleted one still counts.
-        for name in ("world_spawn", "world_spawn_batch"):
-            with self.subTest(cap=name):
-                self.assertIn(server.SCENE_CAP_LINE, self.tools[name].description)
+        self.assertIn(server.SCENE_CAP_LINE, self.tools["world_spawn"].description)
         self.assertIn("never drops one", server.SCENE_CAP_LINE)
-        self.assertIn("scene_clear frees no room", server.SCENE_CAP_LINE)
+        self.assertIn("object_delete with scene_id frees no room", server.SCENE_CAP_LINE)
         self.assertIn("keep counting toward the 2048 a scene holds", clear)
 
     async def test_world_spawn_sends_scene_id_only_when_one_is_named(self) -> None:
@@ -373,25 +394,34 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_bad_scene_id_is_bad_args_naming_it_on_every_tool(self) -> None:
         calls = (
             ("world_spawn", {"type": "Barrel_Green", "pos": [1.0, 2.0, 3.0]}),
-            ("world_spawn_batch", {"items": [ITEM]}),
+            ("world_spawn", {"items": [ITEM]}),
             ("scene_entities", {}),
-            ("scene_clear", {}),
+            ("object_delete", {}),
         )
         for tool, base in calls:
             for bad in BAD_SCENE_IDS:
                 with self.subTest(tool=tool, scene_id=bad):
                     text = await self._refused(tool, {**base, "scene_id": bad})
                     self.assertIn("bad_args: scene_id", text)
-        for tool in ("scene_entities", "scene_clear"):
+        for tool in ("scene_entities", "object_delete"):
             with self.subTest(tool=tool, scene_id=""):
                 self.assertIn("bad_args: scene_id", await self._refused(tool, {"scene_id": ""}))
 
-    async def test_scene_entities_and_scene_clear_send_the_scene_alone(self) -> None:
-        for tool in ("scene_entities", "scene_clear"):
-            with self.subTest(tool=tool):
-                forward = self._forwarded_after_seat_check if tool == "scene_clear" else self._forwarded
-                args, _result = await forward(tool, {"scene_id": "Take-01_b", "timeout_s": 4})
-                self.assertEqual(args, (tool, {"scene_id": "Take-01_b"}, "server", 4.0))
+    async def test_scene_entities_and_object_delete_send_the_scene_alone(self) -> None:
+        args, _result = await self._forwarded(
+            "scene_entities", {"scene_id": "Take-01_b", "timeout_s": 4}
+        )
+        self.assertEqual(
+            args, ("scene_entities", {"scene_id": "Take-01_b"}, "server", 4.0)
+        )
+        args, _result = await self._forwarded_after_seat_check(
+            "object_delete",
+            {"scene_id": "Take-01_b", "timeout_s": 4},
+            command="scene_clear",
+        )
+        self.assertEqual(
+            args, ("scene_clear", {"scene_id": "Take-01_b"}, "server", 4.0)
+        )
 
     async def test_batch_wire_items(self) -> None:
         calls, _result = await self._batch(
@@ -503,7 +533,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
 
                 with patch.object(self.runtime, "call_bridge", new=call_bridge):
                     with self.assertRaises(Exception) as caught:
-                        await self.app.call_tool("world_spawn_batch", {"items": [ITEM] * 3, "per_tick": 1})
+                        await self.app.call_tool("world_spawn", {"items": [ITEM] * 3, "per_tick": 1})
                 self.assertIn(error, _tool_error_text(caught.exception))
                 self.assertEqual(sent, [1])
 
@@ -533,7 +563,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(self.runtime, "call_bridge", new=call_bridge):
             with self.assertRaises(asyncio.CancelledError):
-                await self.app.call_tool("world_spawn_batch", {"items": [ITEM] * 3, "per_tick": 1})
+                await self.app.call_tool("world_spawn", {"items": [ITEM] * 3, "per_tick": 1})
         self.assertEqual(len(calls), 2)
 
     async def test_two_calls_reach_the_bridge_one_at_a_time(self) -> None:
@@ -558,7 +588,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
             replies = await asyncio.gather(
                 *(
                     self.app.call_tool(
-                        "world_spawn_batch", {"items": [ITEM] * 2, "per_tick": 1, "scene_id": scene_id}
+                        "world_spawn", {"items": [ITEM] * 2, "per_tick": 1, "scene_id": scene_id}
                     )
                     for scene_id in ("A", "B")
                 )
@@ -579,7 +609,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
             ({"items": [ITEM], "timeout_s": 301}, "bad_timeout"),
         ):
             with self.subTest(arguments={k: v for k, v in arguments.items() if k != "items"}):
-                self.assertIn(part, await self._refused("world_spawn_batch", arguments))
+                self.assertIn(part, await self._refused("world_spawn", arguments))
 
     async def test_a_malformed_item_refuses_the_call_naming_its_index(self) -> None:
         cases = (
@@ -619,7 +649,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
                 # per_tick 1: the bad item is in the fourth group, and still
                 # nothing is sent.
                 items = [ITEM, ITEM, ITEM, bad, ITEM]
-                self.assertIn(part, await self._refused("world_spawn_batch", {"items": items, "per_tick": 1}))
+                self.assertIn(part, await self._refused("world_spawn", {"items": items, "per_tick": 1}))
 
     async def test_batch_reply_rows_carry_only_what_is_true_of_them(self) -> None:
         def answer(group: int, args: dict, first_id: int) -> dict:
@@ -683,7 +713,9 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
                 "carried_scene_id": "",
             },
         }
-        _args, result = await self._forwarded_after_seat_check("scene_clear", {"scene_id": "a"}, answer)
+        _args, result = await self._forwarded_after_seat_check(
+            "object_delete", {"scene_id": "a"}, answer, command="scene_clear"
+        )
         self.assertEqual(
             result["scene_clear"], {"deleted": 2, "already_deleted": 1, "errors": 0, "error_ids": []}
         )
