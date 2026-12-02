@@ -38,7 +38,7 @@ class ProfileFileContentTest(unittest.IsolatedAsyncioTestCase):
             self.app, _built = build_app(config)
         self.seen: list[tuple[str, str, object]] = []
 
-        async def fake_execute(_runtime, *, mode, path, content, config):
+        async def fake_execute(_runtime, *, mode, path, content, config, project=None):
             self.seen.append((mode, path, content))
             return {"ok": 1}
 
@@ -72,10 +72,10 @@ class ProfileFileContentTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("valid string", str(raised.exception))
                 self.assertEqual(len(self.seen), before)
 
-    async def test_the_schema_keeps_the_same_three_parameters(self) -> None:
+    async def test_the_schema_keeps_content_optional_among_its_parameters(self) -> None:
         tools = {tool.name: tool for tool in await self.app.list_tools()}
         schema = tools["profile_file"].inputSchema
-        self.assertEqual(set(schema["properties"]), {"mode", "path", "content"})
+        self.assertEqual(set(schema["properties"]), {"mode", "path", "content", "project"})
         self.assertNotIn("content", schema.get("required", []))
 
     def test_the_annotation_names_the_pre_parse(self) -> None:
