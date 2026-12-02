@@ -415,6 +415,140 @@ class LogsSinceUnchangedTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("pattern", tools["logs_since"].inputSchema.get("required", []))
 
 
+# ------------------------------------------------- review round 1 (Sol, P1/P2)
+
+
+class PreparseTest(unittest.IsolatedAsyncioTestCase):
+    """role and pattern reach logs_since as the caller wrote them.
+
+    FastMCP pre-parses a JSON-looking string argument whose annotation is not
+    plain ``str`` (``func_metadata.pre_parse_json``): "null" would become None
+    and silently turn a filtered read into an unfiltered one.
+    """
+
+    async def test_pattern_null_is_the_literal_text(self) -> None:
+        fixture = _App(self)
+        fixture.server_only()
+        _write(fixture.server_log, ["plain", "has null", "has {}", "has [1]"])
+        filtered = await fixture.call(pattern="null")
+        self.assertEqual(fixture.lines(filtered), {fixture.server_log.name: ["has null"]})
+        unfiltered = await fixture.call()
+        self.assertEqual(
+            fixture.lines(unfiltered),
+            {fixture.server_log.name: ["plain", "has null", "has {}", "has [1]"]},
+        )
+
+    async def test_json_looking_patterns_are_literal(self) -> None:
+        for pattern, expected in (("{}", ["has {}"]), ("[1]", ["has [1]"])):
+            with self.subTest(pattern=pattern):
+                fixture = _App(self)
+                fixture.server_only()
+                _write(fixture.server_log, ["plain", "has null", "has {}", "has [1]"])
+                response = await fixture.call(pattern=pattern)
+                self.assertEqual(fixture.lines(response), {fixture.server_log.name: expected})
+
+    async def test_role_null_is_bad_args(self) -> None:
+        fixture = _App(self)
+        with self.assertRaises(Exception) as raised:
+            await fixture.call(role="null")
+        self.assertIn("bad_args", str(raised.exception))
+
+
+class RoleWindowPerRunTest(unittest.IsolatedAsyncioTestCase):
+    """With role, each eligible active run keeps its own launch window."""
+
+    def _two_runs(self, fixture: _App, *, a_alive: bool) -> tuple[Path, Path]:
+        now = datetime.now(timezone.utc)
+        a_server = fixture.root / "A" / "_server" / "profiles"
+        b_client = fixture.root / "B" / "_client" / "profiles"
+        a_server.mkdir(parents=True)
+        b_client.mkdir(parents=True)
+        a_log = a_server / "script_2026-12-02_03-59-00.log"
+        b_log = b_client / "script_2026-12-02_04-00-50.log"
+        _write(a_log, ["before", "match in A"])
+        _write(b_log, ["client line", "match in B"])
+        a_written = (now - timedelta(seconds=50)).timestamp() if a_alive else now.timestamp()
+        os.utime(a_log, (a_written, a_written))
+
+        def stamp(seconds_ago: int) -> str:
+            return (now - timedelta(seconds=seconds_ago)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        run_a = {
+            "run_id": "run-a",
+            "mod": "@ExampleMod",
+            "profiles": str(a_server),
+            "state": "RUNNING_IDLE" if a_alive else "EXITED",
+            "processes": [{"pid": 5001, "role": "server", "creation_time_utc": stamp(60)}] if a_alive else [],
+            "_dirs": [str(a_server)],
+        }
+        run_b = {
+            "run_id": "run-b",
+            "mod": "@ExampleMod",
+            "profiles": str(b_client),
+            "state": "RUNNING_IDLE",
+            "processes": [{"pid": 5002, "role": "client", "creation_time_utc": stamp(10)}],
+            "_dirs": [str(b_client)],
+        }
+        fixture.runtime.lifecycle_status.return_value = {"runs": [run_a, run_b]}
+        return a_log, b_log
+
+    async def test_an_older_server_run_is_read_although_a_newer_run_has_no_server(self) -> None:
+        fixture = _App(self)
+        a_log, _b_log = self._two_runs(fixture, a_alive=True)
+        response = await fixture.call(role="server", pattern="match")
+        self.assertEqual(fixture.lines(response), {a_log.name: ["match in A"]})
+        by_run = await fixture.call(role="server", pattern="match", run_id="run-a")
+        self.assertEqual(fixture.lines(by_run), {a_log.name: ["match in A"]})
+
+    async def test_a_retired_run_is_not_an_active_side(self) -> None:
+        fixture = _App(self)
+        self._two_runs(fixture, a_alive=False)
+        with self.assertRaises(Exception) as raised:
+            await fixture.call(role="server", pattern="match")
+        self.assertIn("profile_unresolved", str(raised.exception))
+        client = await fixture.call(role="client", pattern="match")
+        self.assertEqual(
+            fixture.lines(client), {"script_2026-12-02_04-00-50.log": ["match in B"]}
+        )
+
+
+class FilteredTruncationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / "script_x.log"
+
+    def test_a_window_that_starts_inside_a_line_does_not_match_its_fragment(self) -> None:
+        self.path.write_bytes(b"x" * 50 + b" prefix match\r\n" + b"tail match\r\n")
+        size = len(self.path.read_bytes())
+        window = len(b"fix match\r\ntail match\r\n")
+        result = log_tail.read_since(str(self.path), None, max_bytes=window, pattern="match")
+        self.assertIs(result["truncated"], True)
+        self.assertEqual(result["lines"], ["tail match"])
+        self.assertEqual(result["marker"].offset, size)
+
+    def test_a_window_that_starts_on_a_line_keeps_that_line(self) -> None:
+        self.path.write_bytes(b"x" * 50 + b"\nfirst match\ntail match\n")
+        window = len(b"first match\ntail match\n")
+        result = log_tail.read_since(str(self.path), None, max_bytes=window, pattern="match")
+        self.assertEqual(result["lines"], ["first match", "tail match"])
+
+
+class FilteredTruncationToolTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_byte_cap_with_no_returned_match_is_still_reported(self) -> None:
+        fixture = _App(self)
+        fixture.server_only()
+        _write(fixture.server_log, ["match one"])
+        first = await fixture.call(role="server", pattern="match")
+        self.assertEqual(fixture.lines(first), {fixture.server_log.name: ["match one"]})
+        with fixture.server_log.open("a", encoding="utf-8") as handle:
+            handle.write("match two\n" + "x\n" * (log_tail.MAX_TAIL_BYTES // 2 + 10))
+        second = await fixture.call(role="server", pattern="match")
+        entries = [item for item in second["files"] if Path(item["path"]).name == fixture.server_log.name]
+        self.assertEqual(len(entries), 1, second["files"])
+        self.assertIs(entries[0]["truncated"], True)
+
+
 # main 0c6edb06 answers for the fixtures above (paths under the temporary root
 # replaced by <root>). Filled from main before the implementation.
 GOLDEN_READ_SINCE: list[dict[str, object]] = [{'identity': 480337664,
