@@ -77,7 +77,9 @@ _UNC_PREFIX_RE = re.compile(r"//|\\\\")
 # A path stops at the first of these after its start. A drive colon is not one.
 _PATH_END_RE = re.compile(r"\(|:|'|\"|, ")
 _SANITIZE_LIMIT = 300
-_USER_PLACEHOLDER = "<user>"
+# Fixed stand-in. A Windows user name cannot contain "*", so one replacement
+# cannot put the name back into the line.
+_USER_MASK = "***"
 _COMPILE_ERROR_LINE_LIMIT = 8
 
 
@@ -113,20 +115,14 @@ def _profile_alias(profile: str) -> str:
     return _last_path_segment(trimmed)
 
 
-def _mask_token(name: str) -> str:
-    """A stand-in that does not itself contain ``name``."""
-    if re.search(re.escape(name), _USER_PLACEHOLDER, flags=re.IGNORECASE):
-        return "<\u200buser>"
-    return _USER_PLACEHOLDER
-
-
 def _mask_windows_user(line: str) -> str:
     """Mask the current Windows user name, read when this runs.
 
     ``USERNAME`` and, when it differs, the last segment of ``USERPROFILE``.
-    Case-insensitive, anywhere in the line. Each hit becomes a placeholder,
-    repeated until none remain, so the pieces around a hit cannot rejoin
-    into the name. An empty name masks nothing.
+    Longest name first. Each name is one case-insensitive ``re.sub`` of the
+    escaped name, and every hit becomes ``***``. One pass: the stand-in
+    never contains the name, and it keeps the pieces around a hit apart.
+    An empty name masks nothing.
     """
     names: list[str] = []
     user = os.environ.get("USERNAME") or ""
@@ -137,10 +133,7 @@ def _mask_windows_user(line: str) -> str:
     if segment and segment.casefold() not in {item.casefold() for item in names}:
         names.append(segment)
     for name in sorted(names, key=len, reverse=True):
-        pattern = re.compile(re.escape(name), re.IGNORECASE)
-        token = _mask_token(name)
-        while pattern.search(line):
-            line = pattern.sub(token, line, count=1)
+        line = re.sub(re.escape(name), _USER_MASK, line, flags=re.IGNORECASE)
     return line
 
 
@@ -168,8 +161,8 @@ def sanitize_log_line(line: str) -> str:
     A drive path (``C:\\`` or ``C:/``) and a UNC path (two slashes, ``\\\\``
     or ``//``) count anywhere in the line. Each path keeps its last segment
     and stops before the message that follows it. The Windows user name is
-    read from the environment on this call, not at import, and replaced by
-    a placeholder.
+    read from the environment on this call, not at import, and replaced in
+    one pass by ``***``.
     """
     while True:
         drive = _DRIVE_PREFIX_RE.search(line)
