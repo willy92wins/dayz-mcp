@@ -65,6 +65,74 @@ def parse_script_log(text: str) -> ScriptLogReport:
     )
 
 
+# Closed set. A script module that fails to compile names one of these four,
+# or the mission init script. Any other "Can't compile" line is not this failure.
+_COMPILE_MODULE_RE = re.compile(
+    r"Can't compile \"(GameLib|Game|World|Mission)\" script module!"
+)
+_COMPILE_INIT_MARKER = "Can't compile mission init script"
+_DRIVE_PREFIX_RE = re.compile(r"[A-Za-z]:\\")
+_SANITIZE_LIMIT = 300
+_COMPILE_ERROR_LINE_LIMIT = 8
+
+
+def is_compile_error_marker(line: str) -> bool:
+    """True when ``line`` contains a closed compile-failure marker.
+
+    The marker is ``Can't compile "X" script module!`` with X one of GameLib,
+    Game, World or Mission, or ``Can't compile mission init script``. A log
+    time or a ``SCRIPT    (E)`` prefix does not change the match.
+    """
+    if _COMPILE_INIT_MARKER in line:
+        return True
+    return _COMPILE_MODULE_RE.search(line) is not None
+
+
+def has_compile_error(text: str) -> bool:
+    """True when some line of ``text`` is a compile-error marker."""
+    return any(is_compile_error_marker(line) for line in text.splitlines())
+
+
+def _last_path_segment(path: str) -> str:
+    slash = path.rfind("\\")
+    if slash < 0:
+        return path
+    return path[slash + 1 :]
+
+
+def sanitize_log_line(line: str) -> str:
+    """Replace absolute Windows path prefixes with their last segment.
+
+    A prefix is a drive letter, a colon and a backslash, anywhere in the
+    line, or two backslashes at the start of the line. Folders may contain
+    spaces, so the path runs to its last backslash and only that segment
+    remains. The result is then cut to 300 characters.
+    """
+    if line.startswith("\\\\"):
+        line = _last_path_segment(line)
+    else:
+        while True:
+            match = _DRIVE_PREFIX_RE.search(line)
+            if match is None:
+                break
+            line = line[: match.start()] + _last_path_segment(line[match.start() :])
+    if len(line) > _SANITIZE_LIMIT:
+        return line[:_SANITIZE_LIMIT]
+    return line
+
+
+def compile_error_lines(text: str) -> list[str]:
+    """``SCRIPT    (E)`` lines and marker lines, in order, sanitized, at most 8."""
+    lines: list[str] = []
+    for line in text.splitlines():
+        if _SCRIPT_ERROR_MARKER not in line and not is_compile_error_marker(line):
+            continue
+        lines.append(sanitize_log_line(line))
+        if len(lines) >= _COMPILE_ERROR_LINE_LIMIT:
+            break
+    return lines
+
+
 def has_termination_countdown(rpt_text: str) -> bool:
     """True when the server RPT contains a ``[Server] :: termination in:`` line."""
     return any(
