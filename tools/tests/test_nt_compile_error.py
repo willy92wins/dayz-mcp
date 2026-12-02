@@ -942,6 +942,188 @@ class NexoTrainAdapterTest(unittest.TestCase):
         self.assertNotIn("LFHeli", source)
 
 
+# ------------------------------------------------- review round 1 (Sol, P1/P2)
+
+CLIENT_PID = 4244
+
+
+def _set_times(path: Path, *, created: float, written: float) -> None:
+    """Set creation and last-write times apart (Windows only)."""
+    import ctypes
+    import msvcrt
+
+    os.utime(path, (written, written))
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_file_time = kernel32.SetFileTime
+    set_file_time.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    set_file_time.restype = ctypes.c_int
+
+    def ticks(value: float) -> ctypes.c_uint64:
+        return ctypes.c_uint64(int(value * 10_000_000) + 116_444_736_000_000_000)
+
+    creation, write = ticks(created), ticks(written)
+    with open(path, "r+b") as handle:
+        osf = msvcrt.get_osfhandle(handle.fileno())
+        if not set_file_time(
+            ctypes.c_void_p(osf), ctypes.byref(creation), ctypes.byref(write), ctypes.byref(write)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+@unittest.skipUnless(os.name == "nt", "creation times are set through SetFileTime")
+class MarkerOfThisLaunchOnlyTest(_ToolCase):
+    """A marker counts only in a file created at or after this launch started.
+
+    The server_boot probe admits an RPT created up to 2 s before the launch and
+    picks the newest by write time, and pairs the script log by its stamp and
+    write time. A file created before the launch must not turn this launch
+    into compile_error, nor close it.
+    """
+
+    def _older_rpt_with_marker(self, env: "_Env") -> None:
+        import time
+
+        now = time.time()
+        old = env.server_profiles / "DayZDiag_x64_2026-12-02_03-59-59.RPT"
+        old.write_text(RPT_HEADER + DETAIL_LINE + MARKER_LINE, encoding="utf-8")
+        old_script = env.server_profiles / "script_2026-12-02_03-59-59.log"
+        old_script.write_text(MODULE_LINES + DETAIL_LINE + MARKER_LINE, encoding="utf-8")
+        env.write_logs(RPT_HEADER, MODULE_LINES + MISSION_LINE)
+        _set_times(old, created=now - 1.0, written=now + 5.0)
+        _set_times(old_script, created=now - 1.0, written=now + 5.0)
+        _set_times(env.rpt, created=now, written=now + 1.0)
+        _set_times(env.script_log, created=now, written=now + 1.0)
+
+    async def test_an_older_rpt_inside_the_slack_does_not_close_a_good_launch(self) -> None:
+        env = _Env(self)
+        runtime = _StopRuntime({"runs": [env.run_row(alive=True)]})
+        result = await env.run(
+            runtime, dict(_OK), on_executing=lambda: self._older_rpt_with_marker(env), mode="server"
+        )
+        self.assert_no_compile_error(result)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(env.kills(), [])
+
+    async def test_an_older_rpt_inside_the_slack_does_not_rename_a_failure(self) -> None:
+        env = _Env(self)
+        runtime = _StopRuntime(_status_for("readiness_timeout"))
+        result = await env.run(
+            runtime,
+            _terminal_for("readiness_timeout"),
+            on_executing=lambda: self._older_rpt_with_marker(env),
+            mode="server",
+        )
+        self.assertEqual(result["error_code"], "readiness_timeout")
+        self.assert_no_compile_error(result)
+
+    async def test_a_script_log_of_the_same_stamp_created_before_the_launch(self) -> None:
+        import time
+
+        env = _Env(self)
+
+        def write() -> None:
+            now = time.time()
+            env.write_logs(RPT_HEADER, MODULE_LINES + DETAIL_LINE + MARKER_LINE)
+            _set_times(env.script_log, created=now - 1.0, written=now + 1.0)
+            _set_times(env.rpt, created=now, written=now + 0.5)
+
+        runtime = _StopRuntime({"runs": [env.run_row(alive=True)]})
+        result = await env.run(runtime, dict(_OK), on_executing=write, mode="server")
+        self.assert_no_compile_error(result)
+        self.assertEqual(env.kills(), [])
+
+    async def test_a_marker_created_after_the_launch_still_counts(self) -> None:
+        """Positive control for the three cases above."""
+        import time
+
+        env = _Env(self)
+
+        def write() -> None:
+            now = time.time()
+            env.write_logs(RPT_HEADER, MODULE_LINES + DETAIL_LINE + MARKER_LINE)
+            _set_times(env.script_log, created=now, written=now + 1.0)
+            _set_times(env.rpt, created=now, written=now + 0.5)
+
+        runtime = _StopRuntime({"runs": [env.run_row(alive=True)]})
+        result = await env.run(runtime, dict(_OK), on_executing=write, mode="server")
+        self.assert_closed_or_left(result, env, runtime)
+
+
+class SanitizeReviewTest(unittest.TestCase):
+    def test_forward_slash_drive_paths(self) -> None:
+        line = "SCRIPT    (E): C:/Users/ReviewUser/My Project/init.c(3): Unknown type 'Y'"
+        self.assertEqual(
+            server_boot.sanitize_log_line(line), "SCRIPT    (E): init.c(3): Unknown type 'Y'"
+        )
+
+    def test_unc_path_inside_the_line(self) -> None:
+        line = "SCRIPT    (E): \\\\filesrv\\share\\Users\\ReviewUser\\My Project\\init.c(3): Unknown type 'Y'"
+        self.assertEqual(
+            server_boot.sanitize_log_line(line), "SCRIPT    (E): init.c(3): Unknown type 'Y'"
+        )
+
+    def test_the_windows_user_name_never_survives(self) -> None:
+        lines = (
+            "SCRIPT    (E): cannot open C:\\Users\\ReviewUser",
+            "SCRIPT    (E): cannot open C:/Users/ReviewUser",
+            "SCRIPT    (E): owner reviewuser of the file",
+            "SCRIPT    (E): \\\\filesrv\\home\\ReviewUser",
+        )
+        with patch.dict(os.environ, {"USERNAME": "ReviewUser", "USERPROFILE": "C:\\Users\\ReviewUser"}):
+            for line in lines:
+                with self.subTest(line=line):
+                    cleaned = server_boot.sanitize_log_line(line)
+                    self.assertNotIn("reviewuser", cleaned.casefold())
+                    self.assertIsNone(_ABS_PATH.search(cleaned), cleaned)
+                    self.assertIsNone(re.search(r"[A-Za-z]:/", cleaned), cleaned)
+
+    def test_compile_error_lines_apply_the_same_rules(self) -> None:
+        text = (
+            "SCRIPT    (E): C:/Users/ReviewUser/My Project/init.c(3): Unknown type 'Y'\n"
+            "SCRIPT    (E): \\\\filesrv\\share\\ReviewUser\\x.c(1): e\n"
+            + MARKER_LINE
+        )
+        with patch.dict(os.environ, {"USERNAME": "ReviewUser", "USERPROFILE": "C:\\Users\\ReviewUser"}):
+            lines = server_boot.compile_error_lines(text)
+        self.assertEqual(
+            lines,
+            [
+                "SCRIPT    (E): init.c(3): Unknown type 'Y'",
+                "SCRIPT    (E): x.c(1): e",
+                "04:36:54.701 SCRIPT    (E): Can't compile \"World\" script module!",
+            ],
+        )
+
+
+class ModeAllCloseTest(_ToolCase):
+    async def test_after_a_close_the_client_is_not_reported_alive(self) -> None:
+        env = _Env(self)
+        row = env.run_row(alive=True)
+        row["processes"] = [
+            {"role": "server", "pid": LIVE_PID},
+            {"role": "client", "pid": CLIENT_PID},
+        ]
+        runtime = _StopRuntime({"runs": [row]})
+        with patch.object(
+            dayz_test_tool, "_pid_alive", side_effect=lambda pid: pid in {LIVE_PID, CLIENT_PID}
+        ):
+            result = await env.run(
+                runtime,
+                dict(_OK),
+                on_executing=lambda: env.write_logs(RPT_HEADER, MODULE_LINES + MARKER_LINE),
+                mode="all",
+            )
+        outcome = self.assert_closed_or_left(result, env, runtime)
+        if outcome == "closed":
+            self.assertIsNot(result["client_alive"], True)
+            self.assertIsNot(result["process_alive"], True)
+
+
 # Answers of main 0c6edb06 for the two no-marker scenarios above, normalized
 # (temporary root replaced by <root>, elapsed_s dropped).
 GOLDEN_FAILED_NO_MARKER: dict[str, object] = {'artifacts_paths': ['<root>\\Suite\\_server\\profiles'],
