@@ -133,11 +133,46 @@ class MCPLeaseCloseCensus
 	}
 };
 
+// One damage zone of a Transport, as GetDamageZones names it and GetHealth01 reads it.
+class MCPZoneHealth
+{
+	string zone;
+	float health01;
+};
+
+// One adapter field read. Exactly one of the value slots is the declared type.
+class MCPModValue
+{
+	string field;
+	string type;
+	float float_value;
+	int int_value;
+	bool bool_value;
+	string string_value;
+};
+
+// One adapter field that was not read. reason is class_mismatch or read_failed.
+class MCPModError
+{
+	string field;
+	string reason;
+};
+
+// One field the telemetry_read caller asked the bridge to read, by var or by getter.
+class MCPModFieldSpec
+{
+	string name;
+	string var;
+	string getter;
+	string type;
+};
+
 // Command args. A key absent from the command JSON reaches the handler as 0 or
 // false, not as the constructor value (fb-20260930-065425-8779: an object_anim
 // read wrote phase 0 and a partial world_weather_set zeroed the other levels).
 // So a value that must be left alone when absent travels with a bool <field>_set,
 // true beside the value. An absent flag reads false and the value is not read.
+// An absent array may arrive as an empty array. The bridge treats an empty mod list as not sent.
 class MCPArgs
 {
 	string type;
@@ -399,6 +434,9 @@ class MCPArgs
 	// players_los_cone: half-cone yaw angle in degrees, strictly above 0 and
 	// at most LOS_CONE_HALF_YAW_MAX_DEG. An absent key reads 0, which the bridge refuses.
 	float half_yaw_deg;
+	// telemetry_read object_at, only when a mod adapter asked. An absent array may arrive empty; the bridge treats an empty mod list as not sent.
+	ref array<string> mod_classes;
+	ref array<ref MCPModFieldSpec> mod_fields;
 
 	void MCPArgs()
 	{
@@ -568,6 +606,15 @@ class MCPTelemetry
 	int line_count_read;
 	ref MCPTelemetryFixtureLine last_valid;
 	string parse_error;
+	bool transport;
+	float agl;
+	ref array<float> angular_velocity;
+	ref array<int> persistent_id;
+	ref array<ref MCPZoneHealth> zones;
+	int crew_size;
+	ref array<int> crew;
+	ref array<ref MCPModValue> mod;
+	ref array<ref MCPModError> mod_errors;
 
 	void MCPTelemetry()
 	{
@@ -580,6 +627,12 @@ class MCPTelemetry
 		cargo_items = new array<string>();
 		declared_slots = new array<string>();
 		last_valid = new MCPTelemetryFixtureLine();
+		angular_velocity = new array<float>();
+		persistent_id = new array<int>();
+		zones = new array<ref MCPZoneHealth>();
+		crew = new array<int>();
+		mod = new array<ref MCPModValue>();
+		mod_errors = new array<ref MCPModError>();
 	}
 };
 
@@ -2119,4 +2172,6 @@ class MCPTelemetryValidation
 	vector pos;
 	float radius;
 	int max_lines;
+	ref array<string> mod_classes;
+	ref array<ref MCPModFieldSpec> mod_fields;
 };

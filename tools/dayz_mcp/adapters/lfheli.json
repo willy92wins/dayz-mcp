@@ -1,0 +1,93 @@
+{
+  "classes": [
+    "LFHeli_Base"
+  ],
+  "types": [
+    "LFHeli_Placeholder",
+    "LFHeli_OH1",
+    "LFHeli_HH60G",
+    "LFHeli_HH60G_V18",
+    "LFHeli_OH1_W"
+  ],
+  "family": "aircraft",
+  "fields": {
+    "state": {
+      "var": "m_State",
+      "type": "int",
+      "enum": {
+        "PARKED": 0,
+        "SPOOLING": 1,
+        "GROUND_READY": 2,
+        "FLIGHT": 3,
+        "EMERGENCY_RECOVERY": 4,
+        "CRASHED": 5,
+        "SPIKE": 6
+      }
+    },
+    "rotor": {
+      "var": "m_RotorSpin",
+      "type": "float"
+    },
+    "collective": {
+      "var": "m_CollectiveNet",
+      "type": "float"
+    },
+    "collective_level": {
+      "var": "m_CollectiveLevel",
+      "type": "int"
+    },
+    "recover_active": {
+      "var": "m_RecoverActiveNet",
+      "type": "bool"
+    },
+    "engine_on_synced": {
+      "getter": "LFHeliEngineOnSynced",
+      "type": "bool"
+    },
+    "store_crashed": {
+      "var": "m_StoreCrashed",
+      "type": "bool"
+    },
+    "agl": {
+      "getter": "LFHeliHudAGL",
+      "type": "float"
+    },
+    "vertical_speed": {
+      "getter": "LFHeliHudVerticalSpeed",
+      "type": "float"
+    },
+    "heading_deg": {
+      "getter": "LFHeliHudHeadingDeg",
+      "type": "float"
+    },
+    "ground_speed_kmh": {
+      "getter": "LFHeliHudGroundSpeedKmh",
+      "type": "float"
+    },
+    "fuel_fraction": {
+      "getter": "LFHeliHudFuelFraction",
+      "type": "float"
+    }
+  },
+  "controls": {},
+  "profile_paths": {
+    "read": [
+      "LFHeli/crash/*.json",
+      "LFHeli/*.json"
+    ],
+    "write": [
+      "LFHeli/force_crash",
+      "LFHeli/crash/*.json"
+    ],
+    "deny": [
+      "LFHeli/crash/0_0_0_0.json"
+    ]
+  },
+  "log_tags": [
+    "[LFHELI-CRASH]",
+    "[LFHELI-STORE]",
+    "[LFHELI-IGNITION]",
+    "[LFHELI-BOOT]",
+    "[LFHELI-TUNING]"
+  ]
+}

@@ -65,6 +65,130 @@ def parse_script_log(text: str) -> ScriptLogReport:
     )
 
 
+# Closed set. A script module that fails to compile names one of these four,
+# or the mission init script. Any other "Can't compile" line is not this failure.
+_COMPILE_MODULE_RE = re.compile(
+    r"Can't compile \"(GameLib|Game|World|Mission)\" script module!"
+)
+_COMPILE_INIT_MARKER = "Can't compile mission init script"
+_DRIVE_PREFIX_RE = re.compile(r"[A-Za-z]:[/\\]")
+# Two slashes of either kind, anywhere: \\server or //server.
+_UNC_PREFIX_RE = re.compile(r"//|\\\\")
+# A path stops at the first of these after its start. A drive colon is not one.
+_PATH_END_RE = re.compile(r"\(|:|'|\"|, ")
+_SANITIZE_LIMIT = 300
+# Fixed stand-in. A Windows user name cannot contain "*", so one replacement
+# cannot put the name back into the line.
+_USER_MASK = "***"
+_COMPILE_ERROR_LINE_LIMIT = 8
+
+
+def is_compile_error_marker(line: str) -> bool:
+    """True when ``line`` contains a closed compile-failure marker.
+
+    The marker is ``Can't compile "X" script module!`` with X one of GameLib,
+    Game, World or Mission, or ``Can't compile mission init script``. A log
+    time or a ``SCRIPT    (E)`` prefix does not change the match.
+    """
+    if _COMPILE_INIT_MARKER in line:
+        return True
+    return _COMPILE_MODULE_RE.search(line) is not None
+
+
+def has_compile_error(text: str) -> bool:
+    """True when some line of ``text`` is a compile-error marker."""
+    return any(is_compile_error_marker(line) for line in text.splitlines())
+
+
+def _last_path_segment(path: str) -> str:
+    slash = max(path.rfind("\\"), path.rfind("/"))
+    if slash < 0:
+        return path
+    return path[slash + 1 :]
+
+
+def _profile_alias(profile: str) -> str:
+    """Last component of ``USERPROFILE`` after trailing slashes of either kind."""
+    trimmed = profile.rstrip("\\/")
+    if not trimmed:
+        return ""
+    return _last_path_segment(trimmed)
+
+
+def _mask_windows_user(line: str) -> str:
+    """Mask the current Windows user name, read when this runs.
+
+    ``USERNAME`` and, when it differs, the last segment of ``USERPROFILE``.
+    Longest name first. Each name is one case-insensitive ``re.sub`` of the
+    escaped name, and every hit becomes ``***``. One pass: the stand-in
+    never contains the name, and it keeps the pieces around a hit apart.
+    An empty name masks nothing.
+    """
+    names: list[str] = []
+    user = os.environ.get("USERNAME") or ""
+    if user:
+        names.append(user)
+    profile = os.environ.get("USERPROFILE") or ""
+    segment = _profile_alias(profile) if profile else ""
+    if segment and segment.casefold() not in {item.casefold() for item in names}:
+        names.append(segment)
+    for name in sorted(names, key=len, reverse=True):
+        line = re.sub(re.escape(name), _USER_MASK, line, flags=re.IGNORECASE)
+    return line
+
+
+def _strip_one_absolute_path(line: str, start: int) -> str:
+    """Keep only the last segment of the path that begins at ``start``.
+
+    The path runs up to the first ``(``, ``:`` (other than a drive colon),
+    quote or ``", "`` after its start, or to the end of the line when none
+    of those appear. Only separators inside that span are stripped, so a
+    slash later in the message stays.
+    """
+    region = line[start:]
+    search_from = 2 if re.match(r"[A-Za-z]:", region) else 0
+    term = _PATH_END_RE.search(region, search_from)
+    if term is None:
+        head, tail = region, ""
+    else:
+        head, tail = region[: term.start()], region[term.start() :]
+    return line[:start] + _last_path_segment(head) + tail
+
+
+def sanitize_log_line(line: str) -> str:
+    """Replace absolute Windows paths, then the user name, then cut to 300.
+
+    A drive path (``C:\\`` or ``C:/``) and a UNC path (two slashes, ``\\\\``
+    or ``//``) count anywhere in the line. Each path keeps its last segment
+    and stops before the message that follows it. The Windows user name is
+    read from the environment on this call, not at import, and replaced in
+    one pass by ``***``.
+    """
+    while True:
+        drive = _DRIVE_PREFIX_RE.search(line)
+        unc = _UNC_PREFIX_RE.search(line)
+        starts = [match.start() for match in (drive, unc) if match is not None]
+        if not starts:
+            break
+        line = _strip_one_absolute_path(line, min(starts))
+    line = _mask_windows_user(line)
+    if len(line) > _SANITIZE_LIMIT:
+        return line[:_SANITIZE_LIMIT]
+    return line
+
+
+def compile_error_lines(text: str) -> list[str]:
+    """``SCRIPT    (E)`` lines and marker lines, in order, sanitized, at most 8."""
+    lines: list[str] = []
+    for line in text.splitlines():
+        if _SCRIPT_ERROR_MARKER not in line and not is_compile_error_marker(line):
+            continue
+        lines.append(sanitize_log_line(line))
+        if len(lines) >= _COMPILE_ERROR_LINE_LIMIT:
+            break
+    return lines
+
+
 def has_termination_countdown(rpt_text: str) -> bool:
     """True when the server RPT contains a ``[Server] :: termination in:`` line."""
     return any(
