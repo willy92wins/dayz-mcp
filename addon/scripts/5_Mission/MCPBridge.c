@@ -22,6 +22,8 @@ class MCPBridge : Managed
 	protected const int MAX_JSONL_LINE_CHARS = 4096;
 	protected const float RAYCAST_MAX_RADIUS = 5.0;
 	protected const float TELEMETRY_OBJECT_AT_MAX_RADIUS = 50.0;
+	protected const int TELEMETRY_MOD_MAX_CLASSES = 8;
+	protected const int TELEMETRY_MOD_MAX_FIELDS = 32;
 	// F3.4 / F3.6: fixed lookup radius when type+pos resolve an in-world object.
 	protected const float OBJECT_LOOKUP_RADIUS = 25.0;
 	// object_resolve only. Callers pass this radius; it is not the 25 m lookup.
@@ -7832,6 +7834,67 @@ class MCPBridge : Managed
 		return validation;
 	}
 
+	// A mod list counts as sent only when it is present and holds at least one
+	// element. DayZ 1.30 can deliver an absent array as empty, so an empty list
+	// is the same as no request. One list without the other is refused. Both
+	// lists are copied only after the class and field caps and each spec check.
+	protected bool CopyTelemetryModRequest(MCPArgs args, MCPTelemetryValidation validation)
+	{
+		int classCount = 0;
+		int fieldCount = 0;
+		if (args.mod_classes)
+		{
+			classCount = args.mod_classes.Count();
+		}
+
+		if (args.mod_fields)
+		{
+			fieldCount = args.mod_fields.Count();
+		}
+
+		if (classCount == 0 && fieldCount == 0)
+		{
+			return true;
+		}
+
+		if ((classCount > 0 && fieldCount == 0) || (classCount == 0 && fieldCount > 0))
+		{
+			return false;
+		}
+
+		if (classCount > TELEMETRY_MOD_MAX_CLASSES)
+		{
+			return false;
+		}
+
+		if (fieldCount > TELEMETRY_MOD_MAX_FIELDS)
+		{
+			return false;
+		}
+
+		int specIndex = 0;
+		MCPModFieldSpec modSpec;
+		while (specIndex < args.mod_fields.Count())
+		{
+			modSpec = args.mod_fields.Get(specIndex);
+			if (modSpec.name == "" || modSpec.type == "")
+			{
+				return false;
+			}
+
+			if ((modSpec.var == "" && modSpec.getter == "") || (modSpec.var != "" && modSpec.getter != ""))
+			{
+				return false;
+			}
+
+			specIndex = specIndex + 1;
+		}
+
+		validation.mod_classes = args.mod_classes;
+		validation.mod_fields = args.mod_fields;
+		return true;
+	}
+
 	protected MCPTelemetryValidation ValidateTelemetryArgs(MCPArgs args)
 	{
 		MCPTelemetryValidation validation = new MCPTelemetryValidation();
@@ -7865,6 +7928,12 @@ class MCPBridge : Managed
 			validation.type = args.type;
 			validation.pos = Vector(x, y, z);
 			validation.radius = args.radius;
+			if (!CopyTelemetryModRequest(args, validation))
+			{
+				validation.error = "bad_args";
+				return validation;
+			}
+
 			validation.ok = true;
 			return validation;
 		}
@@ -8297,6 +8366,7 @@ class MCPBridge : Managed
 		}
 
 		PopulateTelemetryObject(match, telemetry);
+		PopulateTelemetryMod(match, validation, telemetry);
 		// Top-level lifetime for this EntityAI. A non-EntityAI omits it.
 		// Zero remaining_s or max_s is a real reading (entityai.c:3380, :3387).
 		EntityAI lifetimeEntity = EntityAI.Cast(match);
@@ -8423,6 +8493,279 @@ class MCPBridge : Managed
 			// Transport.LightIsOn: true when lights are on (transport.c:229-230).
 			telemetry.lights_on_server = car.LightIsOn();
 		}
+
+		PopulateTelemetryTransport(found, telemetry);
+	}
+
+	// Generic Transport readings. A non-Transport leaves the marker false and
+	// the arrays empty; the Python prune then drops them. No player uid or name.
+	protected void PopulateTelemetryTransport(Object found, MCPTelemetry telemetry)
+	{
+		Transport transport = Transport.Cast(found);
+		if (!transport)
+		{
+			return;
+		}
+
+		telemetry.transport = true;
+		vector position = found.GetPosition();
+		telemetry.agl = position[1] - GetGame().SurfaceY(position[0], position[2]);
+		VectorToArray(dBodyGetAngularVelocity(transport), telemetry.angular_velocity);
+		int id1 = 0;
+		int id2 = 0;
+		int id3 = 0;
+		int id4 = 0;
+		transport.GetPersistentID(id1, id2, id3, id4);
+		telemetry.persistent_id.Insert(id1);
+		telemetry.persistent_id.Insert(id2);
+		telemetry.persistent_id.Insert(id3);
+		telemetry.persistent_id.Insert(id4);
+		if (HealthReadable(found))
+		{
+			TStringArray zones = new TStringArray();
+			found.GetDamageZones(zones);
+			int zoneIndex = 0;
+			MCPZoneHealth zoneHealth;
+			while (zoneIndex < zones.Count())
+			{
+				zoneHealth = new MCPZoneHealth();
+				zoneHealth.zone = zones.Get(zoneIndex);
+				zoneHealth.health01 = found.GetHealth01(zoneHealth.zone, "");
+				telemetry.zones.Insert(zoneHealth);
+				zoneIndex = zoneIndex + 1;
+			}
+		}
+
+		telemetry.crew_size = transport.CrewSize();
+		int seatIndex = 0;
+		while (seatIndex < telemetry.crew_size)
+		{
+			if (transport.CrewMember(seatIndex))
+			{
+				telemetry.crew.Insert(seatIndex);
+			}
+
+			seatIndex = seatIndex + 1;
+		}
+	}
+
+	// Config ancestry first (Object.IsKindOf). A script base such as LFHeli_Base
+	// has no config class, so the same name is also tried as a script typename.
+	protected bool ModClassMatches(Object found, string className)
+	{
+		if (found.IsKindOf(className))
+		{
+			return true;
+		}
+
+		typename scriptType = className.ToType();
+		if (scriptType && found.IsInherited(scriptType))
+		{
+			return true;
+		}
+
+		return false;
+	}
+
+	// Adapter fields requested on this read. Nothing requested is nothing reported.
+	// Written in the subset tests/enforce_subset_helpers.py translates: while only,
+	// one declaration of each local, and ! on a whole operand.
+	protected void PopulateTelemetryMod(Object found, MCPTelemetryValidation validation, MCPTelemetry telemetry)
+	{
+		if (validation.mod_fields == null)
+		{
+			return;
+		}
+
+		int classIndex = 0;
+		bool matched = false;
+		string className = "";
+		if (validation.mod_classes != null)
+		{
+			while (classIndex < validation.mod_classes.Count())
+			{
+				className = validation.mod_classes.Get(classIndex);
+				if (ModClassMatches(found, className))
+				{
+					matched = true;
+				}
+
+				classIndex = classIndex + 1;
+			}
+		}
+
+		int fieldIndex = 0;
+		MCPModFieldSpec spec;
+		MCPModValue value;
+		MCPModError error;
+		while (fieldIndex < validation.mod_fields.Count())
+		{
+			spec = validation.mod_fields.Get(fieldIndex);
+			if (!matched)
+			{
+				error = new MCPModError();
+				error.field = spec.name;
+				error.reason = "class_mismatch";
+				telemetry.mod_errors.Insert(error);
+			}
+			else
+			{
+				value = ReadModField(found, spec);
+				if (!value)
+				{
+					error = new MCPModError();
+					error.field = spec.name;
+					error.reason = "read_failed";
+					telemetry.mod_errors.Insert(error);
+				}
+				else
+				{
+					telemetry.mod.Insert(value);
+				}
+			}
+
+			fieldIndex = fieldIndex + 1;
+		}
+	}
+
+	// Index of one variable on a type, inherited variables included. -1 when no name matches.
+	protected int ModVariableIndex(typename owner, string member)
+	{
+		int index = 0;
+		int count = 0;
+		string name = "";
+
+		count = owner.GetVariableCount();
+		while (index < count)
+		{
+			name = owner.GetVariableName(index);
+			if (name == member)
+			{
+				return index;
+			}
+
+			index = index + 1;
+		}
+
+		return -1;
+	}
+
+	// One spec, one slot. A failed engine read returns null and never a zero.
+	// GetClassVar is not used: its return is 0 even when it read the member.
+	protected MCPModValue ReadModField(Object found, MCPModFieldSpec spec)
+	{
+		float floatValue = 0.0;
+		int intValue = 0;
+		bool boolValue = false;
+		string stringValue = "";
+		MCPModValue value;
+		typename ownerType;
+		int variableIndex = 0;
+
+		if (spec.var != "")
+		{
+			ownerType = found.Type();
+			variableIndex = ModVariableIndex(ownerType, spec.var);
+			if (variableIndex < 0)
+			{
+				return null;
+			}
+		}
+
+		if (spec.type == "float")
+		{
+			if (spec.var != "")
+			{
+				if (!ownerType.GetVariableValue(found, variableIndex, floatValue))
+				{
+					return null;
+				}
+			}
+			else
+			{
+				if (!GetGame().GameScript.CallFunction(found, spec.getter, floatValue, 0))
+				{
+					return null;
+				}
+			}
+
+			value = new MCPModValue();
+			value.field = spec.name;
+			value.type = spec.type;
+			value.float_value = floatValue;
+			return value;
+		}
+		else if (spec.type == "int")
+		{
+			if (spec.var != "")
+			{
+				if (!ownerType.GetVariableValue(found, variableIndex, intValue))
+				{
+					return null;
+				}
+			}
+			else
+			{
+				if (!GetGame().GameScript.CallFunction(found, spec.getter, intValue, 0))
+				{
+					return null;
+				}
+			}
+
+			value = new MCPModValue();
+			value.field = spec.name;
+			value.type = spec.type;
+			value.int_value = intValue;
+			return value;
+		}
+		else if (spec.type == "bool")
+		{
+			if (spec.var != "")
+			{
+				if (!ownerType.GetVariableValue(found, variableIndex, boolValue))
+				{
+					return null;
+				}
+			}
+			else
+			{
+				if (!GetGame().GameScript.CallFunction(found, spec.getter, boolValue, 0))
+				{
+					return null;
+				}
+			}
+
+			value = new MCPModValue();
+			value.field = spec.name;
+			value.type = spec.type;
+			value.bool_value = boolValue;
+			return value;
+		}
+		else if (spec.type == "string")
+		{
+			if (spec.var != "")
+			{
+				if (!ownerType.GetVariableValue(found, variableIndex, stringValue))
+				{
+					return null;
+				}
+			}
+			else
+			{
+				if (!GetGame().GameScript.CallFunction(found, spec.getter, stringValue, 0))
+				{
+					return null;
+				}
+			}
+
+			value = new MCPModValue();
+			value.field = spec.name;
+			value.type = spec.type;
+			value.string_value = stringValue;
+			return value;
+		}
+
+		return null;
 	}
 
 	// fb-20261127-181405-b95f: a fixture reply for a motorbike carries the vehicle

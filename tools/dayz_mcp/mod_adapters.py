@@ -189,6 +189,50 @@ def load_adapters(directory: str | Path | None = None) -> dict[str, dict[str, An
     return _load_directory(Path(directory))
 
 
+def adapter_for_type(vehicle_type: object) -> dict[str, Any] | None:
+    """The adapter whose ``types`` contain ``vehicle_type`` exactly, or None.
+
+    Always reads through ``load_adapters`` so a test patch of that function
+    is the document source.
+    """
+    if type(vehicle_type) is not str:
+        return None
+    for document in load_adapters().values():
+        if not isinstance(document, dict):
+            continue
+        types = document.get("types")
+        if isinstance(types, list) and vehicle_type in types:
+            return document
+    return None
+
+
+def bridge_mod_args(vehicle_type: object) -> dict[str, Any] | None:
+    """``mod_classes`` and ``mod_fields`` for an adapter type, or None.
+
+    Field specs follow the adapter's order. Each spec is ``name``, ``type``
+    and exactly one of ``var`` or ``getter``, and those names come only from
+    the adapter.
+    """
+    adapter = adapter_for_type(vehicle_type)
+    if adapter is None:
+        return None
+    classes = adapter.get("classes")
+    fields = adapter.get("fields")
+    if not isinstance(classes, list) or not isinstance(fields, dict):
+        return None
+    mod_fields: list[dict[str, str]] = []
+    for name, body in fields.items():
+        if not isinstance(body, dict):
+            return None
+        spec: dict[str, str] = {"name": name, "type": body["type"]}
+        if "var" in body:
+            spec["var"] = body["var"]
+        else:
+            spec["getter"] = body["getter"]
+        mod_fields.append(spec)
+    return {"mod_classes": list(classes), "mod_fields": mod_fields}
+
+
 def family_for_type(vehicle_type: object, adapters: dict[str, Any] | None = None) -> str | None:
     """Family of an adapter whose ``types`` contain ``vehicle_type`` exactly."""
     if type(vehicle_type) is not str:

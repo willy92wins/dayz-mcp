@@ -331,6 +331,43 @@ def _owned_by_another_command(command: str, key: str) -> bool:
     return owners is not None and command not in owners
 
 
+# Generic Transport members of MCPTelemetry. The bridge fills them for every
+# Transport and leaves the marker false (and the members at defaults) otherwise.
+# `transport` itself is only that marker and never a published field.
+_TELEMETRY_TRANSPORT_FIELDS = (
+    "agl",
+    "angular_velocity",
+    "persistent_id",
+    "zones",
+    "crew_size",
+    "crew",
+)
+
+
+def _telemetry_container_blank(value: Any) -> bool:
+    return value is None or value == [] or value == {}
+
+
+def _prune_telemetry_block(telemetry: dict[str, Any]) -> dict[str, Any]:
+    """Copy of one MCPTelemetry with the transport marker and empty mod lists applied.
+
+    The marker is always dropped. Unless it was true (1 or True), the generic
+    Transport fields are dropped too. A persistent_id of four zeros is null.
+    ``mod`` and ``mod_errors`` are dropped when both are empty or absent.
+    """
+    block = dict(telemetry)
+    marker = block.pop("transport", None)
+    if marker not in (1, True):
+        for key in _TELEMETRY_TRANSPORT_FIELDS:
+            block.pop(key, None)
+    elif block.get("persistent_id") == [0, 0, 0, 0]:
+        block["persistent_id"] = None
+    if _telemetry_container_blank(block.get("mod")) and _telemetry_container_blank(block.get("mod_errors")):
+        block.pop("mod", None)
+        block.pop("mod_errors", None)
+    return block
+
+
 def prune_unfilled_fields(command: str, result: dict[str, Any]) -> dict[str, Any]:
     """Return `result` without the reference fields this verb never filled.
 
@@ -352,4 +389,7 @@ def prune_unfilled_fields(command: str, result: dict[str, Any]) -> dict[str, Any
         and not _owned_by_another_command(command, key)
         and key not in NEVER_FILLED_SCALAR_FIELDS
     }
+    telemetry = pruned.get("telemetry")
+    if isinstance(telemetry, dict):
+        pruned["telemetry"] = _prune_telemetry_block(telemetry)
     return pruned
