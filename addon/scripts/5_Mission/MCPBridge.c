@@ -8628,7 +8628,30 @@ class MCPBridge : Managed
 		}
 	}
 
+	// Index of one variable on a type, inherited variables included. -1 when no name matches.
+	protected int ModVariableIndex(typename owner, string member)
+	{
+		int index = 0;
+		int count = 0;
+		string name = "";
+
+		count = owner.GetVariableCount();
+		while (index < count)
+		{
+			name = owner.GetVariableName(index);
+			if (name == member)
+			{
+				return index;
+			}
+
+			index = index + 1;
+		}
+
+		return -1;
+	}
+
 	// One spec, one slot. A failed engine read returns null and never a zero.
+	// GetClassVar is not used: its return is 0 even when it read the member.
 	protected MCPModValue ReadModField(Object found, MCPModFieldSpec spec)
 	{
 		float floatValue = 0.0;
@@ -8636,12 +8659,24 @@ class MCPBridge : Managed
 		bool boolValue = false;
 		string stringValue = "";
 		MCPModValue value;
+		typename ownerType;
+		int variableIndex = 0;
+
+		if (spec.var != "")
+		{
+			ownerType = found.Type();
+			variableIndex = ModVariableIndex(ownerType, spec.var);
+			if (variableIndex < 0)
+			{
+				return null;
+			}
+		}
 
 		if (spec.type == "float")
 		{
 			if (spec.var != "")
 			{
-				if (!EnScript.GetClassVar(found, spec.var, 0, floatValue))
+				if (!ownerType.GetVariableValue(found, variableIndex, floatValue))
 				{
 					return null;
 				}
@@ -8664,7 +8699,7 @@ class MCPBridge : Managed
 		{
 			if (spec.var != "")
 			{
-				if (!EnScript.GetClassVar(found, spec.var, 0, intValue))
+				if (!ownerType.GetVariableValue(found, variableIndex, intValue))
 				{
 					return null;
 				}
@@ -8687,7 +8722,7 @@ class MCPBridge : Managed
 		{
 			if (spec.var != "")
 			{
-				if (!EnScript.GetClassVar(found, spec.var, 0, boolValue))
+				if (!ownerType.GetVariableValue(found, variableIndex, boolValue))
 				{
 					return null;
 				}
@@ -8710,7 +8745,7 @@ class MCPBridge : Managed
 		{
 			if (spec.var != "")
 			{
-				if (!EnScript.GetClassVar(found, spec.var, 0, stringValue))
+				if (!ownerType.GetVariableValue(found, variableIndex, stringValue))
 				{
 					return null;
 				}
