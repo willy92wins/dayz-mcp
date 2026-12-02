@@ -69,7 +69,11 @@ class _Proxy:
 
 
 class _Bridge:
-    """runtime.call_bridge: one script per command, the last answer repeats."""
+    """runtime.call_bridge: one script per command, the last answer repeats.
+
+    A call that costs more than the timeout it was given times out, as the
+    real one does: the clock moves by the timeout and a ToolError is raised.
+    """
 
     def __init__(self, runtime: Any, costs: dict[str, float], **script: object) -> None:
         self.runtime = runtime
@@ -87,6 +91,9 @@ class _Bridge:
     ) -> dict[str, Any]:
         assert self.runtime.tool_lock.locked(), f"{cmd} without the tool lock"
         self.calls.append((cmd, copy.deepcopy(args), peer, timeout_s, self.now))
+        if self.costs[cmd] > timeout_s + 1e-9:
+            self.now += timeout_s
+            raise ToolError(f"timeout waiting for {cmd} id=1; {peer} peer last polled 0.1 s ago")
         self.now += self.costs[cmd]
         answers = self.script[cmd]
         answer = answers.pop(0) if len(answers) > 1 else answers[0]
@@ -203,6 +210,33 @@ class EngineServerReadbackTest(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(seconds, 0.0)
             self.assertLessEqual(seconds, 0.25 + 1e-9)
         self.assertLessEqual(self.bridge.now - reads[0][4], 3.0 + 0.05 + 1e-6)
+
+    async def test_a_last_read_cut_short_keeps_the_last_reading(self) -> None:
+        # The 3 s end in the middle of a read for most read times. The server
+        # was read, and it did not agree: that is false, not "could not read".
+        for cost in (0.08, 0.12, 0.2, 0.31, 0.45, 0.8):
+            with self.subTest(read_s=cost):
+                result = await self._call(telemetry_read=_server(0), costs={"telemetry_read": cost})
+                self.assertIs(result["state_confirmed"], False)
+                self.assertEqual(result["engine_on_server"], 0)
+                self.assertIsNotNone(result["engine_on_server"])
+                self.assertEqual(result["server_readback"], "found")
+                reads = self.bridge.reads()
+                self.assertLessEqual(self.bridge.now - reads[0][4], 3.0 + 1e-6)
+
+    async def test_an_error_after_a_reading_keeps_the_reading(self) -> None:
+        for error in (ToolError("timeout waiting for telemetry_read id=9; x"), ToolError("ambiguous_fixture")):
+            with self.subTest(str(error)):
+                result = await self._call(
+                    "stop", engine_set=_client(0), telemetry_read=[_server(1), _server(1), error]
+                )
+                self.assertIs(result["state_confirmed"], False)
+                self.assertEqual((result["engine_on_server"], result["server_readback"]), (1, "found"))
+
+    async def test_a_server_too_slow_for_the_window_is_a_timeout(self) -> None:
+        result = await self._call(telemetry_read=_server(1), costs={"telemetry_read": 3.5})
+        self._assert_unread(result, "timeout")
+        self.assertEqual(len(self.bridge.reads()), 1)
 
     async def test_the_whole_call_stays_within_timeout_s(self) -> None:
         result = await self._call(timeout_s=1.0, telemetry_read=_server(0))
