@@ -549,6 +549,52 @@ class FilteredTruncationToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(entries[0]["truncated"], True)
 
 
+# ------------------------------------------------- review round 2 (Sol, P1-2)
+
+
+class RoleNeedsThatProcessTest(unittest.IsolatedAsyncioTestCase):
+    """A side counts only when the run launched a process of that side.
+
+    The real resolver lists a run's sibling profile folder too, so a
+    server-only run in a dev root that holds a _client folder from an earlier
+    launch must still answer profile_unresolved for role client.
+    """
+
+    def _server_only_with_old_client_folder(self, fixture: _App) -> None:
+        run = dict(fixture.both_sides)
+        run["processes"] = [run["processes"][0]]
+        run["_dirs"] = [str(fixture.client_profiles), str(fixture.server_profiles)]
+        fixture.runtime.lifecycle_status.return_value = {"runs": [run]}
+
+    async def test_role_client_on_a_server_only_run_is_profile_unresolved(self) -> None:
+        for kwargs in ({}, {"run_id": "run-a"}):
+            for role in ("client", "offline"):
+                with self.subTest(role=role, **kwargs):
+                    fixture = _App(self)
+                    self._server_only_with_old_client_folder(fixture)
+                    with self.assertRaises(Exception) as raised:
+                        await fixture.call(role=role, pattern="[NT]", **kwargs)
+                    self.assertIn("profile_unresolved", str(raised.exception))
+
+    async def test_role_server_on_that_run_still_reads_the_server_side(self) -> None:
+        fixture = _App(self)
+        self._server_only_with_old_client_folder(fixture)
+        response = await fixture.call(role="server")
+        self.assertEqual(set(fixture.lines(response)), {fixture.server_log.name})
+
+    async def test_an_offline_process_counts_as_the_client_side(self) -> None:
+        fixture = _App(self)
+        run = dict(fixture.both_sides)
+        run["processes"] = [dict(run["processes"][1], role="offline")]
+        run["_dirs"] = [str(fixture.client_profiles)]
+        fixture.runtime.lifecycle_status.return_value = {"runs": [run]}
+        response = await fixture.call(role="offline", pattern="[NT] route source")
+        self.assertEqual(
+            fixture.lines(response),
+            {fixture.client_log.name: ["04:37:02.000 [NT] route source kind=pbo0 side=client"]},
+        )
+
+
 # main 0c6edb06 answers for the fixtures above (paths under the temporary root
 # replaced by <root>). Filled from main before the implementation.
 GOLDEN_READ_SINCE: list[dict[str, object]] = [{'identity': 480337664,
