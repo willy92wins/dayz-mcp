@@ -302,15 +302,11 @@ COERCIBLE_ALLOWLIST.update(
         ("exec_enforce", "main_fn"): (
             "free text entry function name; empty is the default"
         ),
-        ("hands_attach", "slot"): "free text slot name",
-        ("hands_attach", "uid"): "free text player id, empty means first human",
-        ("hands_take", "uid"): "free text player id, empty means first human",
         ("infected_drive", "type"): "free text classname",
         ("infected_drive", "mode"): _OPTIONAL_ID,
         ("inventory_give", "classname"): "free text classname",
         ("inventory_give", "dest"): _ENUM_LIKE_STR,
         ("inventory_give", "uid"): "free text player id, empty means first human",
-        ("lease_acquire", "purpose"): "free text purpose",
         ("loadout_apply", "loadout"): (
             "object: any JSON value arrives unconverted, and the tool answers "
             "bad_args with its path for all but a loadout object"
@@ -771,8 +767,8 @@ class WireCoercionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_strict_dik_rejects_false(self) -> None:
         with self.assertRaises(ToolError):
-            await _arrived(self.app, "key_press", {"dik": False})
-        arrived = await _arrived(self.app, "key_press", {"dik": 0})
+            await _arrived(self.app, "input_trigger", {"kind": "key", "dik": False})
+        arrived = await _arrived(self.app, "input_trigger", {"kind": "key", "dik": 0})
         self.assertEqual(arrived["dik"], 0)
 
     async def test_union_numeric_branch_false_arrives_as_zero(self) -> None:

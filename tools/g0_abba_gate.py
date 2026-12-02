@@ -1705,7 +1705,7 @@ def _prepare_plan(site_pos: list[float]) -> list[str]:
             {"type": VEHICLE_TYPE, "pos": "S.pos_real", "radius": 8.0, "timeout_s": 30.0},
         ),
         _call_text("restore_gameplay", {"timeout_s": 30.0}),
-        _call_text("vehicle_release", {"timeout_s": 30.0}),
+        _call_text("vehicle_control", {"release": True, "timeout_s": 30.0}),
         _call_text("vehicle_get_in_client", {"pos": "S.pos_real", "timeout_s": 30.0}),
         _call_text("engine_set", {"mode": "start", "timeout_s": 30.0}),
         _call_text("vehicle_telemetry", {"timeout_s": 30.0}),
@@ -1739,7 +1739,7 @@ def _run_cell_plan() -> list[str]:
 def _finish_plan() -> list[str]:
     return [
         _call_text("vehicle_telemetry", {"timeout_s": 30.0}),
-        "IF not_seated: " + _call_text("vehicle_release", {"timeout_s": 30.0}),
+        "IF not_seated: " + _call_text("vehicle_control", {"release": True, "timeout_s": 30.0}),
         "IF not_seated: " + _call_text("object_delete", {"object_id": "S.object_id", "timeout_s": 30.0}),
         "IF not_seated: " + _call_text("restore_gameplay", {"timeout_s": 30.0}),
         _call_text(
@@ -1757,7 +1757,7 @@ def _finish_plan() -> list[str]:
             {"action": "ActionGetOutTransport", "classname": VEHICLE_TYPE, "pos": "STOPPED.pos_real", "radius": 8.0, "timeout_s": 30.0},
         ),
         "REPEAT <=5s: " + _call_text("vehicle_telemetry", {"timeout_s": 30.0}),
-        _call_text("vehicle_release", {"timeout_s": 30.0}),
+        _call_text("vehicle_control", {"release": True, "timeout_s": 30.0}),
         "IF not_seated: " + _call_text("object_delete", {"object_id": "S.object_id", "timeout_s": 30.0}),
         "ELSE forced: " + _call_text("object_delete", {"object_id": "S.object_id", "timeout_s": 30.0})
         + " + REPEAT <=5s: " + _call_text("vehicle_telemetry", {"timeout_s": 30.0}),

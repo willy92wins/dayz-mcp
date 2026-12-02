@@ -130,8 +130,10 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         # 177 before either batch, plus both additions.
         # + 4 from c703 (object_set_health health01/object_id/pos/timeout_s).
         # + 1 from 035a (vehicle_telemetry pos; timeout_s was already counted).
-        # + 1 from B3 (player_find timeout_s; name is a string).
-        # + 12 from 263-T (gameplay_state, camera_path_release, camera_set_focus).
+        # + 1 from B3 (query_all_players name, a string, so not in this census).
+        # + 12 from 263-T (gameplay_state, camera_path_release, camera_set_focus);
+        # later the camera_path_play command_id and camera_set focus fields
+        # absorbed the same numeric shapes, and the 8 group-A tools are gone.
         # + 1 from 173a (ai_group_spawn timeout_s; count is untyped so 1.5/true
         # read bad_args, pos and waypoints are lists, the rest strings).
         # + 2 from 3ca5 (ai_group_order group_id/timeout_s; behaviour,
@@ -157,7 +159,7 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         # list, include_unverified a bool).
         # + 3 from loot_los_cone (radius_m/half_yaw_deg/timeout_s; uids a string
         # list, include_unverified a bool).
-        self.assertEqual(len(rows), 277)
+        self.assertEqual(len(rows), 255)
         self.assertIn(("loot_los_cone", "radius_m", "float"), rows)
         self.assertIn(("loot_los_cone", "half_yaw_deg", "float"), rows)
         self.assertIn(("loot_los_cone", "timeout_s", "float"), rows)
@@ -187,7 +189,7 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("ui_map_set", "timeout_s", "float"), rows)
         self.assertIn(("query_player_state", "trigger_cursor", "int"), rows)
         self.assertIn(("query_player_state", "trigger_run", "int"), rows)
-        self.assertIn(("player_find", "timeout_s", "float"), rows)
+        self.assertIn(("query_all_players", "timeout_s", "float"), rows)
         self.assertIn(("object_set_health", "health01", "float"), rows)
         self.assertIn(("object_set_health", "object_id", "int"), rows)
         self.assertIn(("object_set_health", "pos", "vector"), rows)
@@ -216,18 +218,15 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("survivor_drive", "heading", "float"), rows)
         self.assertIn(("survivor_drive", "timeout_s", "float"), rows)
         self.assertIn(("camera_path_play", "timeout_s", "float"), rows)
-        for tool in ("camera_set", "camera_set_focus"):
-            for name in (
-                "focus_distance",
-                "focus_blur",
-                "focus_length",
-                "focus_length_near",
-                "focus_depth_offset",
-            ):
-                self.assertIn((tool, name, "float"), rows)
+        for name in (
+            "focus_distance",
+            "focus_blur",
+            "focus_length",
+            "focus_length_near",
+            "focus_depth_offset",
+        ):
+            self.assertIn(("camera_set", name, "float"), rows)
         self.assertIn(("hud_set", "timeout_s", "float"), rows)
-        self.assertIn(("hands_attach", "object_id", "int"), rows)
-        self.assertIn(("hands_attach", "timeout_s", "float"), rows)
         self.assertIn(("inventory_move", "item_object_id", "int"), rows)
         self.assertIn(("inventory_move", "target_object_id", "int"), rows)
         self.assertIn(("inventory_move", "timeout_s", "float"), rows)
@@ -261,7 +260,7 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("vehicle_door", "timeout_s", "float"), rows)
         self.assertIn(("anim_timeline", "sample_hz", "int"), rows)
         self.assertIn(("anim_timeline", "timeout_s", "float"), rows)
-        self.assertIn(("lease_acquire", "max_wait_s", "float"), rows)
+        self.assertIn(("session_acquire_wait", "max_wait_s", "float"), rows)
         self.assertIn(("exec_enforce", "timeout_s", "float"), rows)
         self.assertIn(("object_anim", "phase", "float"), rows)
         self.assertIn(("scene_raycast", "from_pos", "vector"), rows)
@@ -271,8 +270,6 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("inventory_attach", "pos", "vector"), rows)
         self.assertIn(("inventory_attach", "object_id", "int"), rows)
         self.assertIn(("inventory_attach", "timeout_s", "float"), rows)
-        self.assertIn(("hands_take", "object_id", "int"), rows)
-        self.assertIn(("hands_take", "timeout_s", "float"), rows)
         self.assertIn(("weapon_state", "timeout_s", "float"), rows)
         self.assertIn(("object_doors", "pos", "vector"), rows)
         self.assertIn(("object_doors", "object_id", "int"), rows)

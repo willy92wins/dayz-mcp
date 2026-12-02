@@ -1160,11 +1160,11 @@ class CameraPathToolTest(_ToolCase):
             "camera turned on",
             "another camera turned on from outside the bridge ends it only if the engine then reports the "
             "path's camera inactive",
-            "When the lease that played it ends, the daemon sends no camera_path_release: the client's lease "
+            "When the lease that played it ends, the daemon sends no camera path release: the client's lease "
             "close stops the path before it restores gameplay and the camera. A reachable client whose fresh "
             "census lacks the close gets none and owes nothing (close_not_supported), so its path plays on; "
             "any other client the close does not reach leaves it owed (lease_end.unconfirmed)",
-            "the client bridge bound to the run does not announce both camera_path_play and camera_path_release",
+            "the client bridge bound to the run does not announce both the play and its release",
             "With no client bound, the loopback's binding fence refuses the call first (legacy_unbound",
             "there is no Camera.InterpolateTo",
             "Catmull-Rom",
@@ -1199,7 +1199,7 @@ class CameraSetFocusTest(_ToolCase):
             "length_near": 100.0,
             "depth_offset": 10.0,
         }
-        for tool in ("camera_set", "camera_set_focus"):
+        for tool in ("camera_set",):
             for label, arguments in (
                 ("orient", dict(_ORIENT)),
                 ("lookat", {"cam_mode": "lookat", "cam_pos": [1.0, 2.0, 3.0], "look_at": [4.0, 5.0, 6.0]}),
@@ -1237,7 +1237,7 @@ class CameraSetFocusTest(_ToolCase):
             "length_near": 450.0,
             "depth_offset": 12.0,
         }
-        for tool in ("camera_set", "camera_set_focus"):
+        for tool in ("camera_set",):
             with self.subTest(tool=tool):
                 args, result = await self._forwarded(tool, dict(_ORIENT, **explicit), _camera_answer())
                 self.assertEqual(args[0], "camera_set_focus")
@@ -1246,7 +1246,7 @@ class CameraSetFocusTest(_ToolCase):
                 self.assertEqual(loopback.validate_command_args(args[0], args[1]), (True, None))
                 self.assertEqual(result["focus_applied"], expected_echo)
         args, result = await self._forwarded(
-            "camera_set_focus",
+            "camera_set",
             dict(_ORIENT, focus_distance=2.5, focus_blur=0.75, focus_length=400.0),
             _camera_answer(),
         )
@@ -1324,7 +1324,7 @@ class CameraSetFocusTest(_ToolCase):
                 self.assertIn(expected, await self._refused("camera_set", dict(_ORIENT, **extra)))
 
         base = dict(_ORIENT, focus_distance=2.0, focus_blur=1.0)
-        for tool in ("camera_set", "camera_set_focus"):
+        for tool in ("camera_set",):
             for param in ("focus_length", "focus_length_near", "focus_depth_offset"):
                 for bad, expected in (
                     (
@@ -1499,28 +1499,12 @@ class CameraSetFocusTest(_ToolCase):
             "an echo of the values sent, not a read-back",
             "post-processing video option, which is not measured",
             "bridge_capability_missing",
-            "the client bridge bound to the run does not announce camera_set_focus",
+            "the client bridge bound to the run does not announce the focus command",
             "with no client bound, the loopback's binding fence refuses it first (legacy_unbound",
         ):
             with self.subTest(tool="camera_set", phrase=phrase):
                 self.assertIn(phrase, description)
-        focus_description = self.tools["camera_set_focus"].description or ""
-        for phrase in (
-            "CGame.OverrideDOF",
-            "focus_length (default 450)",
-            "focus_length_near (default 100)",
-            "focus_depth_offset (default 10), from vanilla's Close up preset",
-            "Measured in game: focus_length sets how much what lies beyond focus_distance blurs and "
-            "focus_length_near how much what lies nearer blurs (2000 also blurs a subject at focus_distance); "
-            "focus_depth_offset 0 draws no blur.",
-            "turned off on camera release, on every camera_set and on camera_path_play",
-            "focus_applied {distance, blur, length, length_near, depth_offset}",
-            "an echo of the values sent, not a read-back",
-            "post-processing video option, which is not measured",
-        ):
-            with self.subTest(tool="camera_set_focus", phrase=phrase):
-                self.assertIn(phrase, focus_description)
-        for text in (description, focus_description):
+        for text in (description,):
             self.assertNotIn("SetFocus", text)
             self.assertNotIn("depth-of-field video option", text)
             self.assertNotIn("keeps the last focus", text)
@@ -1747,7 +1731,7 @@ class CensusTest(unittest.TestCase):
                 self.assertEqual(result["state"], "match" if release_present else "mismatch")
                 self.assertEqual(
                     result["registered_without_announced_command"],
-                    [] if release_present else ["camera_path_play", "camera_path_release"],
+                    [] if release_present else ["camera_path_play"],
                 )
 
     def test_the_client_announces_and_dispatches_each_command(self) -> None:
@@ -1761,13 +1745,13 @@ class CensusTest(unittest.TestCase):
 
     def test_the_fixture_and_the_readiness_map_name_their_tools(self) -> None:
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))["peers"]["client"]
-        expected = {"camera_path_play": "camera_path_play", "camera_set_focus": "camera_set_focus", "hud_set": "hud_set"}
+        expected = {"camera_path_play": "camera_path_play", "camera_set_focus": None, "hud_set": "hud_set"}
         for command, tool in expected.items():
             with self.subTest(command=command):
                 self.assertEqual(fixture[command], tool)
                 self.assertEqual(server._BRIDGE_COMMAND_TOOLS["client"][command], tool)
 
-    def test_the_release_is_public_and_still_supports_internal_cleanup(self) -> None:
+    def test_the_release_is_sent_by_play_and_still_supports_internal_cleanup(self) -> None:
         source = _source(BRIDGE)
         self.assertIn("camera_path_release", announced_caps(source))
         self.assertIn("camera_path_release", dispatch_census(source))
@@ -1779,11 +1763,12 @@ class CensusTest(unittest.TestCase):
         self.assertEqual(loopback._CLIENT_ANNOUNCED_COMMANDS["camera_path_release"], "bridge_capability_missing")
         self.assertEqual(loopback._CLIENT_ANNOUNCED_WITH, {"camera_path_play": "camera_path_release"})
         self.assertTrue(command_requires_lease("camera_path_release"))
-        # Public, with the same internal cleanup command and release builder.
+        # Sent by camera_path_play mode=release, with the same internal cleanup
+        # command and release builder.
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))["peers"]["client"]
         self.assertIn("camera_path_release", fixture)
-        self.assertEqual(fixture["camera_path_release"], "camera_path_release")
-        self.assertEqual(server._BRIDGE_COMMAND_TOOLS["client"]["camera_path_release"], "camera_path_release")
+        self.assertIsNone(fixture["camera_path_release"])
+        self.assertIsNone(server._BRIDGE_COMMAND_TOOLS["client"]["camera_path_release"])
         registry = {source: (target, build) for source, target, build in loopback.RELEASE_REGISTRY}
         target, build = registry["camera_path_play"]
         self.assertEqual(target, "camera_path_release")

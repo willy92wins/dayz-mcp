@@ -640,8 +640,8 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
         "entities_query": "entities_query",
         "exec_enforce": None,  # not a public tool by decision
         "lease_close": None,  # internal: broker lease close, not a public tool
-        "hands_attach": "hands_attach",
-        "hands_take": "hands_take",
+        "hands_attach": None,  # sent by inventory_move with item_object_id=0
+        "hands_take": None,  # no tool sends it since the hands_take tool was removed
         "infected_drive": "infected_drive",
         "inventory_attach": "inventory_attach",
         "inventory_give": "inventory_give",
@@ -700,9 +700,9 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
         "anim_timeline": "anim_timeline",
         "camera_get": "camera_get",
         "camera_path_play": "camera_path_play",
-        "camera_path_release": "camera_path_release",
+        "camera_path_release": None,  # sent by camera_path_play mode=release
         "camera_set": "camera_set",
-        "camera_set_focus": "camera_set_focus",
+        "camera_set_focus": None,  # sent by camera_set with the focus fields
         "chat_read": "chat_read",
         "dev_free_camera_set": "dev_free_camera_set",
         "engine_set": "engine_set",
@@ -710,7 +710,7 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
         "hud_set": "hud_set",
         "input_describe": "input_describe",
         "input_trigger": "input_trigger",
-        "key_press": "key_press",
+        "key_press": None,  # no tool sends it since the key_press tool was removed
         "lease_close_client": None,  # internal: broker lease close, not a public tool
         "player_look_at": "player_look_at",
         "player_look_at_release": None,
@@ -736,13 +736,24 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
         "ui_tree": "ui_tree",
         "vehicle_control": "vehicle_control",
         "vehicle_get_in_client": "vehicle_get_in_client",
-        "vehicle_release": "vehicle_release",
+        "vehicle_release": None,  # sent by vehicle_control release=true
         "vehicle_telemetry": "vehicle_telemetry",
         "vehicle_trace": "vehicle_trace",
         "weapon_aim": "weapon_aim",
         "weapon_fire": "weapon_fire",
         "weapon_raise": "weapon_raise",
         "weapon_sights": "weapon_sights",
+    },
+}
+
+
+# peer -> surviving tool -> bridge command it also needs announced.
+_TOOL_NEEDS_COMMAND: dict[str, dict[str, str]] = {
+    "server": {"inventory_move": "hands_attach"},
+    "client": {
+        "camera_path_play": "camera_path_release",
+        "camera_set": "camera_set_focus",
+        "vehicle_control": "vehicle_release",
     },
 }
 
@@ -798,8 +809,12 @@ def _compare_bridge_capabilities(
     announced_tools = {mapping[item] for item in announced_set if mapping.get(item)}
     # A play without its lease-end release cannot be admitted by loopback.
     # Report the same capability requirement here instead of a false match.
-    if peer == "client" and "camera_path_release" not in announced_set:
-        announced_tools.discard("camera_path_play")
+    # The other rows are commands that used to front their own tool and are
+    # now sent by a surviving one: a bridge that does not announce the command
+    # still shows up as that tool not announced.
+    for tool, command in _TOOL_NEEDS_COMMAND.get(peer, {}).items():
+        if command not in announced_set:
+            announced_tools.discard(tool)
     optional_tools = {
         mapping[item]
         for item in EXPANSION_AI_COMMANDS

@@ -1,7 +1,7 @@
 # DayZ-MCP
 
 **An MCP server that puts an agent's hands on a running DayZ: build a mod, launch the
-game, put the world into a state, act, and read back what the engine did — 123 typed
+game, put the world into a state, act, and read back what the engine did — 115 typed
 tools, server-authoritative, no keyboard, no OCR.**
 
 Two things fall out of that, and both are new for this game:
@@ -29,7 +29,7 @@ frame, raycast a placement, record a 20 Hz drive trace as a regression fixture
 | Step | Tool(s) | What it does |
 |---|---|---|
 | **Build + launch** | `dayz_test_run(project, mode, build=True, …)` | Packs the mod with AddonBuilder, starts a diag server and/or client with it loaded, waits for readiness. Managed run, returns a `run_id`. |
-| **Set up the scene** | `world_spawn`, `world_spawn_batch`, `player_teleport`, `player_heal`, `player_godmode`, `object_set_health`, `vehicle_enter`, `inventory_attach`, `inventory_give`, `loadout_apply`, `hands_attach`, `hands_take`, `world_time_set`, `world_weather_set`, `engine_set` | Put the world into the state the test needs — deterministically, from script. Heal a player at once, seated or not, or switch its godmode. Set one object's Health and read it back. Spawn up to 200 objects in one call, sent in groups of `per_tick` that the bridge each creates in one server tick, every one registered under a scene when given a `scene_id`. |
+| **Set up the scene** | `world_spawn`, `world_spawn_batch`, `player_teleport`, `player_heal`, `player_godmode`, `object_set_health`, `vehicle_enter`, `inventory_attach`, `inventory_give`, `inventory_move`, `loadout_apply`, `world_time_set`, `world_weather_set`, `engine_set` | Put the world into the state the test needs — deterministically, from script. Heal a player at once, seated or not, or switch its godmode. Set one object's Health and read it back. Spawn up to 200 objects in one call, sent in groups of `per_tick` that the bridge each creates in one server tick, every one registered under a scene when given a `scene_id`. |
 | **Act** | `vehicle_control`, `object_anim`, `vehicle_door`, `camera_set`, `camera_path_play`, `dev_free_camera_set`, `hud_set`, `player_view_set`, `notify_players`, `weapon_raise`, `weapon_aim`, `weapon_fire`, `weapon_sights`, `input_trigger`, `player_move`, `actor_emote`, `survivor_drive` | Drive, animate, open or close a car door, frame the shot (focus included), move the camera along a keyed path, turn DayZDiag's free camera on or off, hide the HUD, set the local player's first or third person view, raise, aim and fire the local weapon, click, hold or press a key through the script key handlers, walk the on-foot player in a direction or to a point, play an emote on it, and walk a spawned survivor on the server. |
 | **Iterate the UI** | `ui_reload_layout`, `ui_tree`, `ui_dialog`, `ui_pause`, `ui_menu_set`, `ui_map_set`, `capture_screenshot` | Reload a `.layout` written into the client's profile directory and read back the rectangles the engine computed for it. The file is re-read on every call, so a panel can be edited and re-measured in seconds instead of one repack-and-boot per change. `ui_dialog` is the client modal (acknowledge/confirm/form) for the local player; `ui_pause` opens the client pause menu like Esc; `ui_menu_set` opens or closes the 2D map and `ui_map_set` sets its scale and centre. |
 | **Observe** | `wait_for`, `logs_since`, `chat_read`, `query_player_state`, `weapon_state`, `object_inspect`, `object_doors`, `loadout_get`, `input_describe`, `world_time_get`, `scene_entities`, `vehicle_telemetry`, `vehicle_trace`, `player_trace`, `anim_timeline`, `scene_raycast`, `surface_query`, `server_perf`, `nav_path_query`, `players_visibility`, `capture_screenshot` | Structured state from the server, log tails and client chat lines since a cursor, 20 Hz vehicle and on-foot player traces, client action/animation-phase timelines, raycasts, frames. Building door flags, registered input bindings, the in-game clock, what a scene holds, the server frame rate with its entity counts, a navmesh path and which players could see a point are reads. Data an agent can assert on, not pixels to squint at. |
@@ -105,18 +105,18 @@ read back in `MissionServer`. No synthesised keystrokes, no OCR. The one excepti
 visual capture — `MakeScreenshot` writes nothing unless the client starts with `-autotest` (T165276),
 and dayz-mcp does not start it that way yet, so frames come from an external window grab of the rendered client, which only reads pixels.
 
-**123 tools (+ `exec_enforce` when an allowlist is configured)** across world, player,
+**115 tools (+ `exec_enforce` when an allowlist is configured)** across world, player,
 vehicle, camera, telemetry, lifecycle, knowledge and session coordination:
-`action_cursor`, `action_hold`, `action_use`, `actor_emote`, `ai_group_order`, `ai_group_spawn`, `ai_group_state`, `anim_timeline`, `bridge_status`, `camera_get`, `camera_path_play`, `camera_path_release`, `camera_set`, `camera_set_focus`, `capture_screenshot`, `chat_read`, `gameplay_state`,
-`dayz_knowledge_find`, `dayz_knowledge_prepare`, `dayz_knowledge_show`, `dayz_knowledge_status`, `dayz_test_close`, `dayz_test_foreground`, `dayz_test_run`, `dayz_test_stop`, `dev_free_camera_set`, `engine_set`, `entities_query`, `hands_attach`, `hands_take`, `http_capture_read`, `http_capture_start`, `http_capture_stop`, `hud_set`, `infected_drive`, `input_describe`, `input_trigger`, `inventory_attach`, `inventory_give`, `inventory_move`, `key_press`,
-`lease_acquire`, `list_projects`, `loadout_apply`, `loadout_get`, `logs_since`, `loot_los_cone`, `nav_path_query`, `notify_players`, `object_anim`,
+`action_cursor`, `action_hold`, `action_use`, `actor_emote`, `ai_group_order`, `ai_group_spawn`, `ai_group_state`, `anim_timeline`, `bridge_status`, `camera_get`, `camera_path_play`, `camera_set`, `capture_screenshot`, `chat_read`, `gameplay_state`,
+`dayz_knowledge_find`, `dayz_knowledge_prepare`, `dayz_knowledge_show`, `dayz_knowledge_status`, `dayz_test_close`, `dayz_test_foreground`, `dayz_test_run`, `dayz_test_stop`, `dev_free_camera_set`, `engine_set`, `entities_query`, `http_capture_read`, `http_capture_start`, `http_capture_stop`, `hud_set`, `infected_drive`, `input_describe`, `input_trigger`, `inventory_attach`, `inventory_give`, `inventory_move`,
+`list_projects`, `loadout_apply`, `loadout_get`, `logs_since`, `loot_los_cone`, `nav_path_query`, `notify_players`, `object_anim`,
 `object_delete`, `object_doors`, `object_inspect`, `object_resolve`, `object_set_health`, `pipeline_feedback`, `pipeline_inbox`,
-`pipeline_resolve`, `playbook_reload`, `playbook_run`, `player_find`, `player_godmode`, `player_heal`, `player_kill`, `player_look_at`, `player_move`, `player_respawn`, `player_set_stance`, `player_teleport`, `player_trace`, `player_view_set`, `players_kinematics`, `players_los_cone`, `players_visibility`, `bot_start`, `bot_stop`, `profile_file`, `query_all_players`, `query_get_in_condition`,
+`pipeline_resolve`, `playbook_reload`, `playbook_run`, `player_godmode`, `player_heal`, `player_kill`, `player_look_at`, `player_move`, `player_respawn`, `player_set_stance`, `player_teleport`, `player_trace`, `player_view_set`, `players_kinematics`, `players_los_cone`, `players_visibility`, `bot_start`, `bot_stop`, `profile_file`, `query_all_players`, `query_get_in_condition`,
 `query_player_state`, `restore_gameplay`, `scene_clear`, `scene_entities`, `scene_raycast`, `server_perf`, `session_acquire`,
 `session_acquire_wait`, `session_cancel`, `session_heartbeat`, `session_release`,
 `session_status`, `session_wait`, `surface_query`, `survivor_drive`, `telemetry_read`, `ui_click`, `ui_dialog`, `ui_focus`, `ui_map_set`, `ui_menu_set`, `ui_pause`, `ui_reload_layout`,
 `ui_set_text`, `ui_tree`, `vehicle_control`, `vehicle_door`, `vehicle_enter`, `vehicle_get_in_client`,
-`vehicle_prepare_fixture`, `vehicle_release`, `vehicle_telemetry`, `vehicle_trace`,
+`vehicle_prepare_fixture`, `vehicle_telemetry`, `vehicle_trace`,
 `wait_for`, `weapon_aim`, `weapon_fire`, `weapon_raise`, `weapon_sights`, `weapon_state`, `world_spawn`, `world_spawn_batch`, `world_time_get`, `world_time_set`, `world_weather_set`.
 Several agent sessions can share one running game through a single daemon that owns
 the port and hands out leases. The full surface, the transport and the security
@@ -137,14 +137,15 @@ the playing command id. A successful play replaces a running play and reports
 its id as `camera_path.replaced_command_id`; `busy` still rejects an exclusive
 job. The daemon settles lease tracking on the client's terminal `finished`
 report. Explicit mode=stop keeps its existing last-pose behavior.
-`camera_path_release(command_id)` is public and requires the same lease as play;
-the daemon also sends it internally when it abandons a delivered play (a
-cancelled or timed-out call), but not at lease end, where the client's lease
-close stops the path. A matching command_id
+`camera_path_play(mode="release", command_id=N)` requires the same lease as play;
+the daemon also sends the internal `camera_path_release` command when it
+abandons a delivered play (a cancelled or timed-out call), but not at lease end,
+where the client's lease close stops the path. A matching command_id
 aborts the path and releases camera/gameplay (`matched=true`); a stale id cannot
-stop its successor (`matched=false`). The LIVE tool pack still excludes it.
-`camera_set_focus` exposes the existing camera setter with required focus
-distance and blur, sharing `camera_set`'s validation and lease rules.
+stop its successor (`matched=false`).
+`camera_set` exposes the existing camera setter with optional focus distance,
+blur, length, near length and depth offset, sharing the same validation and
+lease rules.
 `gameplay_state()` reads controls (bridge flag and vanilla engine view), the
 HUD widget's Show flag, HUD_HIDE/QUICKBAR_HIDE and the bridge's simulation flag
 without a lease or state changes. Use it after `restore_gameplay` alongside

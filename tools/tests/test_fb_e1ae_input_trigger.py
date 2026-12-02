@@ -869,7 +869,7 @@ class InputTriggerToolTest(unittest.IsolatedAsyncioTestCase):
             "No OS input and no focus.",
             "kind=key sends dik (0..255, ESC is 1)",
             "entry=game (default), DayZGame.OnKeyPress/OnKeyRelease",
-            "entry=mission, Mission.OnKeyPress/OnKeyRelease only, what key_press calls",
+            "entry=mission, Mission.OnKeyPress/OnKeyRelease only, the mission handlers",
             "phase=click (default) presses, releases on the next client tick and "
             "answers after the release",
             "phase=hold presses, releases after hold_s (required, 0 < hold_s <= 10)",

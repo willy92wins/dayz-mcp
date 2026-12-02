@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed (breaking)
+
+The public surface drops from 123 to 115 tools. No aliases or shims; the homonymous bridge commands are unchanged protocol.
+
+- `lease_acquire`: use `session_acquire_wait`.
+- `camera_set_focus`: use `camera_set` with its five focus fields (it still sends the `camera_set_focus` bridge command).
+- `key_press`: use `input_trigger(kind="key", dik=N, entry="mission")`. With `phase="click"`, `input_trigger` also delivers `OnKeyRelease`; `key_press` delivered only `OnKeyPress`.
+- `player_find`: use `query_all_players(name=...)`, with the same trimmed case-insensitive match and the same `player_not_found` and `ambiguous_player_name` errors.
+- `hands_take`: use `inventory_move(item_object_id=N, op="to_hands", uid=U)`. An item already in the hands answers `already_at_destination` where `hands_take` answered `already_in_hands`.
+- `hands_attach`: use `inventory_move(item_object_id=0, op="to_attachment", authority="client", target_object_id=T, slot=S, uid=U)`.
+- `camera_path_release`: use `camera_path_play(mode="release", command_id=N)`.
+- `vehicle_release`: use `vehicle_control(release=True)`.
+
 ### Added
 
 - `tools/dayz_mcp/adapters/nexotrain.json`: data-only adapter (classes, types, fields and controls empty, family `ground`, profile read glob `NexoTrain/*/*.jsonl`, write and deny empty, log tag `[NT]`). The loader is unchanged.

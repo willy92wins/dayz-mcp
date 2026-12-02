@@ -293,7 +293,7 @@ class DumpToolOnceTests(unittest.IsolatedAsyncioTestCase):
     def test_n5_vehicle_trace_source_has_one_call_bridge(self) -> None:
         source = Path(inspect.getfile(server)).read_text(encoding="utf-8")
         start = source.index("async def vehicle_trace(")
-        end = source.index("async def vehicle_release(")
+        end = source.index("async def anim_timeline(")
         self.assertEqual(source[start:end].count("call_bridge"), 1)
 
 
