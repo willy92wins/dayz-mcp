@@ -14,9 +14,10 @@ Pure parser, in ``server_boot``:
 - ``sanitize_log_line(line) -> str``: every absolute Windows path prefix (a drive
   letter, a colon and a backslash, or two backslashes at the start of the line)
   is replaced by its last segment, also when a folder of the path holds
-  spaces; the result is cut to its first 300 characters. Masking the Windows
-  user name always ends and leaves no trace of it, also when the name is a
-  piece of the placeholder or a single letter.
+  spaces; the result is cut to its first 300 characters. The Windows user
+  name is replaced by ``***`` in one pass, case-insensitively: masking always
+  ends, also for a single-letter name, and the pieces around a hit never
+  rebuild the name.
 - ``compile_error_lines(text) -> list[str]``: the lines of ``text`` that contain
   ``SCRIPT    (E)`` or are a marker, in file order, each sanitized, at most 8.
 
@@ -1233,12 +1234,12 @@ class MaskTerminatesTest(unittest.TestCase):
     )
     LIMIT_S = 20
 
-    def _sanitize_in_child(self, name: str) -> str:
+    def _sanitize_in_child(self, name: str, line: str | None = None) -> str:
         # A child process, so a masking loop that never ends fails this test
         # instead of hanging the suite.
         try:
             done = subprocess.run(
-                [sys.executable, "-B", "-c", self.CHILD, str(_TOOLS_DIR), name, self.LINE],
+                [sys.executable, "-B", "-c", self.CHILD, str(_TOOLS_DIR), name, line or self.LINE],
                 capture_output=True,
                 text=True,
                 timeout=self.LIMIT_S,
@@ -1261,6 +1262,13 @@ class MaskTerminatesTest(unittest.TestCase):
     def test_a_name_outside_the_placeholder_is_a_control(self) -> None:
         cleaned = self._sanitize_in_child("ReviewUser")
         self.assertIn("UserActionsComponent.c(12): Undefined variable 'user'", cleaned)
+
+    def test_masking_never_rebuilds_the_name(self) -> None:
+        # Deleting "User" from "UsUserer" leaves "User"; the *** placeholder
+        # keeps the pieces apart.
+        cleaned = self._sanitize_in_child("User", "SCRIPT    (E): UsUserer")
+        self.assertNotIn("user", cleaned.casefold())
+        self.assertEqual(cleaned, "SCRIPT    (E): Us***er")
 
 
 # Answers of main 0c6edb06 for the two no-marker scenarios above, normalized
