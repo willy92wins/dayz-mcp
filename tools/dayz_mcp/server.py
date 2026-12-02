@@ -4604,6 +4604,136 @@ _ENTITY_WAIT_KEYS = frozenset({"type", "pos", "radius", "field"})
 _ENTITY_WAIT_COMPARISONS = ("equals", "at_least", "at_most")
 _ENTITY_WAIT_COUNTS = frozenset({"attachment_count", "cargo_count", "items_total"})
 _ENTITY_WAIT_THRESHOLDS = frozenset({"health01"}) | _ENTITY_WAIT_COUNTS
+_MOD_REASONS = frozenset({"class_mismatch", "read_failed"})
+_MOD_WIRE_KEYS = ("field", "type", "float_value", "int_value", "bool_value", "string_value")
+
+
+def _mod_slot_value(entry: dict[str, Any], kind: str) -> tuple[Any, bool]:
+    """The declared slot of one wire mod entry, or (None, False) when it is not that type.
+
+    bool accepts 0/1 as well as a real bool. int is never a bool. float is a
+    finite real and is published as float.
+    """
+    if kind == "float":
+        raw = entry.get("float_value")
+        if isinstance(raw, bool) or type(raw) not in (int, float) or not math.isfinite(float(raw)):
+            return None, False
+        return float(raw), True
+    if kind == "int":
+        raw = entry.get("int_value")
+        if type(raw) is not int:
+            return None, False
+        return raw, True
+    if kind == "bool":
+        raw = entry.get("bool_value")
+        if type(raw) is bool:
+            return raw, True
+        if type(raw) is int and raw in (0, 1):
+            return bool(raw), True
+        return None, False
+    if kind == "string":
+        raw = entry.get("string_value")
+        if type(raw) is not str:
+            return None, False
+        return raw, True
+    return None, False
+
+
+def _publish_mod_fields(telemetry: dict[str, Any], vehicle_type: object) -> None:
+    """Turn wire mod lists into typed maps, or drop them when this read did not ask.
+
+    Shared by telemetry_read and wait_for(entity_state). Mutates ``telemetry``,
+    which is already the pruned copy the runtime returned. A type with no
+    adapter, or a read that did not find the object, keeps no mod key.
+    """
+    asked = mod_adapters.bridge_mod_args(vehicle_type)
+    found = telemetry.get("found") in (True, 1)
+    if asked is None or not found:
+        telemetry.pop("mod", None)
+        telemetry.pop("mod_errors", None)
+        telemetry.pop("mod_enum", None)
+        return
+    if "mod" not in telemetry and "mod_errors" not in telemetry:
+        raise ToolError("bridge_without_mod_fields: telemetry reply has neither mod nor mod_errors")
+    mod_list = telemetry["mod"] if "mod" in telemetry else []
+    error_list = telemetry["mod_errors"] if "mod_errors" in telemetry else []
+    if type(mod_list) is not list or type(error_list) is not list:
+        raise ToolError("bad_bridge_mod_result: mod lists are not lists")
+    adapter = mod_adapters.adapter_for_type(vehicle_type) or {}
+    fields = adapter.get("fields")
+    if not isinstance(fields, dict):
+        raise ToolError("bad_bridge_mod_result: adapter has no fields")
+    values: dict[str, Any] = {}
+    errors: dict[str, str] = {}
+    for entry in mod_list:
+        if not isinstance(entry, dict) or any(key not in entry for key in _MOD_WIRE_KEYS):
+            raise ToolError("bad_bridge_mod_result: mod entry is missing a wire slot")
+        name = entry.get("field")
+        if type(name) is not str or name not in fields or name in values or name in errors:
+            raise ToolError("bad_bridge_mod_result: mod entry field does not match the request")
+        body = fields[name]
+        if not isinstance(body, dict) or entry.get("type") != body.get("type"):
+            raise ToolError("bad_bridge_mod_result: mod entry type does not match the adapter")
+        parsed, ok = _mod_slot_value(entry, body["type"])
+        if not ok:
+            raise ToolError("bad_bridge_mod_result: mod entry slot does not match its type")
+        values[name] = parsed
+    for entry in error_list:
+        if not isinstance(entry, dict):
+            raise ToolError("bad_bridge_mod_result: mod_errors entry is not an object")
+        name = entry.get("field")
+        reason = entry.get("reason")
+        if type(name) is not str or name not in fields or name in values or name in errors:
+            raise ToolError("bad_bridge_mod_result: mod_errors field does not match the request")
+        if reason not in _MOD_REASONS:
+            raise ToolError("bad_bridge_mod_result: mod_errors reason is not class_mismatch or read_failed")
+        errors[name] = reason
+    if any(name not in values and name not in errors for name in fields):
+        raise ToolError("bad_bridge_mod_result: a requested field is in neither mod nor mod_errors")
+    labels: dict[str, str] = {}
+    for name, body in fields.items():
+        if name not in values or not isinstance(body, dict):
+            continue
+        enum_map = body.get("enum")
+        if not isinstance(enum_map, dict):
+            continue
+        value = values[name]
+        for label, number in enum_map.items():
+            if type(label) is str and number == value:
+                labels[name] = label
+                break
+    telemetry["mod"] = {name: values[name] for name in fields if name in values}
+    telemetry["mod_errors"] = {name: errors[name] for name in fields if name in errors}
+    telemetry["mod_enum"] = labels
+
+
+def _entity_wait_field_kind(vehicle_type: object, field: object) -> str | None:
+    """Closed kind of an entity_state field, or None when it is not instrumented.
+
+    ``mod.<name>`` must be a field the adapter of ``vehicle_type`` declares.
+    Anything else under ``mod.`` is bad_args before a probe.
+    """
+    if field == "found":
+        return "found"
+    if field == "health01":
+        return "health01"
+    if field in _ENTITY_WAIT_COUNTS:
+        return "count"
+    if field == "agl":
+        return "agl"
+    if type(field) is not str or not field.startswith("mod."):
+        return None
+    name = field[4:]
+    adapter = mod_adapters.adapter_for_type(vehicle_type)
+    fields = adapter.get("fields") if isinstance(adapter, dict) else None
+    if not isinstance(fields, dict) or name not in fields or not isinstance(fields[name], dict):
+        raise ToolError("bad_args: entity.field is not an instrumented state field")
+    mapped = {"float": "mod_float", "int": "mod_int", "bool": "mod_bool", "string": "mod_string"}.get(
+        fields[name].get("type")
+    )
+    if mapped is None:
+        raise ToolError("bad_args: entity.field is not an instrumented state field")
+    return mapped
 
 
 def _entity_wait_request(entity: Any) -> dict[str, Any]:
@@ -4639,24 +4769,43 @@ def _entity_wait_request(entity: Any) -> dict[str, Any]:
     field = entity["field"]
     comparison = comparisons[0]
     expected = entity[comparison]
-    if comparison != "equals" and field not in _ENTITY_WAIT_THRESHOLDS:
+    kind = _entity_wait_field_kind(entity["type"], field)
+    if kind is None:
+        raise ToolError("bad_args: entity.field is not an instrumented state field")
+    if comparison != "equals" and kind not in {"health01", "count", "agl", "mod_float", "mod_int"}:
         raise ToolError("bad_args: entity thresholds require health01 or a count field")
-    if field == "found":
+    if kind == "found":
         valid = comparison == "equals" and type(expected) is bool
-    elif field == "health01":
+    elif kind == "health01":
         valid = (
             type(expected) in (int, float)
             and not isinstance(expected, bool)
             and 0.0 <= expected <= 1.0
             and math.isfinite(expected)
         )
-    elif field in _ENTITY_WAIT_COUNTS:
+    elif kind == "count":
         valid = type(expected) is int and expected >= 0
+    elif kind == "agl" or kind == "mod_float":
+        valid = (
+            type(expected) in (int, float)
+            and not isinstance(expected, bool)
+            and math.isfinite(expected)
+        )
+    elif kind == "mod_int":
+        valid = type(expected) is int
+    elif kind == "mod_bool":
+        valid = comparison == "equals" and type(expected) is bool
+    elif kind == "mod_string":
+        valid = comparison == "equals" and type(expected) is str
     else:
-        raise ToolError("bad_args: entity.field is not an instrumented state field")
+        valid = False
     if not valid:
         raise ToolError("bad_args: entity." + comparison + " has the wrong type or range for entity.field")
-    return {"mode": "object_at", "type": entity["type"], "pos": position, "radius": radius}
+    request = {"mode": "object_at", "type": entity["type"], "pos": position, "radius": radius}
+    mod_args = mod_adapters.bridge_mod_args(entity["type"])
+    if mod_args is not None:
+        request.update(mod_args)
+    return request
 
 
 def _entity_wait_observation(result: Any, entity: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -4675,15 +4824,37 @@ def _entity_wait_observation(result: Any, entity: dict[str, Any]) -> tuple[dict[
     observed = {"found": bool(found), "field": field}
     if field != "found" and not found:
         return observed, False
-    if field not in telemetry:
-        raise ToolError("entity_state_unavailable: missing field " + field)
-    actual = bool(found) if field == "found" else telemetry[field]
-    if field == "health01":
-        valid = type(actual) in (int, float) and 0.0 <= actual <= 1.0 and math.isfinite(actual)
-    elif field == "found":
+    kind = _entity_wait_field_kind(entity["type"], field)
+    if kind == "agl":
+        if "agl" not in telemetry:
+            raise ToolError("entity_state_unavailable: missing field " + field)
+        actual = telemetry["agl"]
+        valid = (
+            type(actual) in (int, float)
+            and not isinstance(actual, bool)
+            and math.isfinite(actual)
+        )
+    elif kind in {"mod_float", "mod_int", "mod_bool", "mod_string"}:
+        _publish_mod_fields(telemetry, entity["type"])
+        name = field[4:]
+        mod_errors = telemetry.get("mod_errors")
+        if isinstance(mod_errors, dict) and name in mod_errors:
+            raise ToolError("entity_state_unavailable: mod field " + name)
+        mod_values = telemetry.get("mod")
+        if not isinstance(mod_values, dict) or name not in mod_values:
+            raise ToolError("entity_state_unavailable: missing field " + field)
+        actual = mod_values[name]
         valid = True
     else:
-        valid = type(actual) is int and actual >= 0
+        if field not in telemetry:
+            raise ToolError("entity_state_unavailable: missing field " + field)
+        actual = bool(found) if field == "found" else telemetry[field]
+        if field == "health01":
+            valid = type(actual) in (int, float) and 0.0 <= actual <= 1.0 and math.isfinite(actual)
+        elif field == "found":
+            valid = True
+        else:
+            valid = type(actual) is int and actual >= 0
     if not valid:
         raise ToolError("entity_state_unavailable: invalid field " + field)
     observed["value"] = actual
@@ -9113,7 +9284,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     async def profile_file(
         mode: Literal["list", "read", "write"],
         path: StrictStr,
-        content: StrictStr | None = None,
+        # Bare str so FastMCP pre_parse_json leaves JSON-looking text as text.
+        content: str = None,
     ) -> dict[str, Any]:
         return await execute_profile_file(
             runtime, mode=mode, path=path, content=content, config=config
@@ -10016,12 +10188,21 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         "items_truncated}}; item arrays are classnames with a 16-entry cap per "
         "array, counts uncapped, immediate inventory only; cars additionally "
         "populate engine_on_server,speedo,wheel_count,fuel_fraction,lights_on_server (defaults on "
-        "non-cars are not measurements); zero matches is a successful return with "
+        "non-cars are not measurements). A Transport also reports agl (height above "
+        "terrain through SurfaceY, not above water), angular_velocity, persistent_id "
+        "(null for 0,0,0,0), zones (each with health01), crew_size and crew (the occupied "
+        "seat indices). Those generic Transport fields appear only for a Transport. "
+        "For a type with a mod adapter, object_at also returns mod, mod_errors and mod_enum; "
+        "mod_errors reasons are class_mismatch and read_failed. An adapter type whose reply "
+        "has neither mod nor mod_errors raises ToolError(bridge_without_mod_fields); a reply "
+        "that does not match the adapter raises ToolError(bad_bridge_mod_result). "
+        "Zero matches is a successful return with "
         "found:false. Multiple exact-type matches raise ToolError("
         "ambiguous_fixture); that is an MCP tool error, not a returned dict. "
-        "object_at reads only those instrumented fields: "
-        "it does not reach arbitrary script members, mod getters, or synchronized "
-        "variables of a modded entity, and does not check client-side replication. "
+        "Beyond a mod adapter's declared fields, object_at does not reach "
+        "arbitrary script members, getters, flight-control axes or "
+        "synchronized variables of a modded entity, and does not check "
+        "client-side replication. "
         "fixture_jsonl consumes path and max_lines; type/pos/radius are ignored. "
         "path must be a direct child of $mission:dayz_mcp/ (no subdirectories or "
         "'..'); max_lines=0 means 64, positive values are capped at 64, negative "
@@ -10062,12 +10243,18 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 or args["radius"] > OBJECT_AT_RADIUS_MAX_M
             ):
                 raise ToolError("bad_radius")
+            mod_args = mod_adapters.bridge_mod_args(type)
+            if mod_args is not None:
+                args.update(mod_args)
         elif mode == "fixture_jsonl":
             args = {"mode": mode, "path": path, "max_lines": int(max_lines)}
         else:
             raise ToolError("bad_mode")
         async with runtime.tool_lock:
-            return await runtime.call_bridge("telemetry_read", args, "server", _timeout(timeout_s))
+            result = await runtime.call_bridge("telemetry_read", args, "server", _timeout(timeout_s))
+        if mode == "object_at" and isinstance(result, dict) and isinstance(result.get("telemetry"), dict):
+            _publish_mod_fields(result["telemetry"], type)
+        return result
 
     @app.tool(description="Diagnose whether a normal get-in would be available on a vehicle and which gate blocks it. Pass a concrete `component` (a seat/action component index, not the default -1): with the default the bridge returns a partial diagnostic (`partial=true`, `available=false`, `first_block=\"no_component\"`) that only lists per-seat occupancy/through/area and never reports reachability or a usable `available`.")
     async def query_get_in_condition(
@@ -14868,14 +15055,19 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "or at_most; it polls server telemetry_read "
             "object_at with an exact type and radius in (0,50]. field is found "
             "(bool), health01 (0..1), attachment_count, cargo_count or items_total "
-            "(non-negative int). at_least and at_most are thresholds only for "
-            "health01 and the three counts, and they are inclusive. Equality "
+            "(non-negative int), agl (a finite number) or mod.<field> declared by "
+            "the adapter of entity.type. at_least and at_most are inclusive "
+            "thresholds for health01, the three counts, agl, and float or int "
+            "mod.<field> values (int expects an int, float a finite number). "
+            "bool and string mod.<field> values take equals only. When entity.type "
+            "has a mod adapter the probe carries that adapter's mod_classes and "
+            "mod_fields, whatever field is waited on. Equality "
             "only otherwise, no float tolerance. Absence never satisfies a "
             "threshold, including at_most 0; absence satisfies only found=false. "
             "Missing state and bridge errors abort. "
             "Inventory counts are immediate, not recursive. Querying existence "
             "inherits the engine streaming limits of object_at. This does not "
-            "read arbitrary mod members, sorter power, or client SyncVars. "
+            "read undeclared mod members, sorter power, or client SyncVars. "
             "pattern is a plain SUBSTRING, not a "
             r"regex: pass '[MOD]', never '\[MOD\]'. For log_matches, marker "
             "is the exact cursor returned by logs_since; when present, "

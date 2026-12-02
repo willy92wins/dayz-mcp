@@ -348,6 +348,9 @@ COERCIBLE_ALLOWLIST.update(
             "defect: 1 and 'true' skip the covered-column probe; the isinstance(bool) "
             "check runs after pydantic already made a bool. Inventoried until StrictBool"
         ),
+        ("profile_file", "content"): (
+            "free file content kept a bare str so FastMCP does not pre-parse it"
+        ),
         ("scene_raycast", "method"): _ENUM_LIKE_STR,
         ("scene_raycast", "ignore"): _ENUM_LIKE_STR,
         ("scene_raycast", "intersect"): _ENUM_LIKE_STR,
