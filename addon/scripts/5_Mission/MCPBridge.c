@@ -7834,6 +7834,67 @@ class MCPBridge : Managed
 		return validation;
 	}
 
+	// A mod list counts as sent only when it is present and holds at least one
+	// element. DayZ 1.30 can deliver an absent array as empty, so an empty list
+	// is the same as no request. One list without the other is refused. Both
+	// lists are copied only after the class and field caps and each spec check.
+	protected bool CopyTelemetryModRequest(MCPArgs args, MCPTelemetryValidation validation)
+	{
+		int classCount = 0;
+		int fieldCount = 0;
+		if (args.mod_classes)
+		{
+			classCount = args.mod_classes.Count();
+		}
+
+		if (args.mod_fields)
+		{
+			fieldCount = args.mod_fields.Count();
+		}
+
+		if (classCount == 0 && fieldCount == 0)
+		{
+			return true;
+		}
+
+		if ((classCount > 0 && fieldCount == 0) || (classCount == 0 && fieldCount > 0))
+		{
+			return false;
+		}
+
+		if (classCount > TELEMETRY_MOD_MAX_CLASSES)
+		{
+			return false;
+		}
+
+		if (fieldCount > TELEMETRY_MOD_MAX_FIELDS)
+		{
+			return false;
+		}
+
+		int specIndex = 0;
+		MCPModFieldSpec modSpec;
+		while (specIndex < args.mod_fields.Count())
+		{
+			modSpec = args.mod_fields.Get(specIndex);
+			if (modSpec.name == "" || modSpec.type == "")
+			{
+				return false;
+			}
+
+			if ((modSpec.var == "" && modSpec.getter == "") || (modSpec.var != "" && modSpec.getter != ""))
+			{
+				return false;
+			}
+
+			specIndex = specIndex + 1;
+		}
+
+		validation.mod_classes = args.mod_classes;
+		validation.mod_fields = args.mod_fields;
+		return true;
+	}
+
 	protected MCPTelemetryValidation ValidateTelemetryArgs(MCPArgs args)
 	{
 		MCPTelemetryValidation validation = new MCPTelemetryValidation();
@@ -7867,47 +7928,10 @@ class MCPBridge : Managed
 			validation.type = args.type;
 			validation.pos = Vector(x, y, z);
 			validation.radius = args.radius;
-			validation.mod_classes = args.mod_classes;
-			validation.mod_fields = args.mod_fields;
-			if ((args.mod_classes && !args.mod_fields) || (!args.mod_classes && args.mod_fields))
+			if (!CopyTelemetryModRequest(args, validation))
 			{
 				validation.error = "bad_args";
 				return validation;
-			}
-
-			if (args.mod_fields)
-			{
-				if (args.mod_classes.Count() == 0 || args.mod_classes.Count() > TELEMETRY_MOD_MAX_CLASSES)
-				{
-					validation.error = "bad_args";
-					return validation;
-				}
-
-				if (args.mod_fields.Count() == 0 || args.mod_fields.Count() > TELEMETRY_MOD_MAX_FIELDS)
-				{
-					validation.error = "bad_args";
-					return validation;
-				}
-
-				int specIndex = 0;
-				MCPModFieldSpec modSpec;
-				while (specIndex < args.mod_fields.Count())
-				{
-					modSpec = args.mod_fields.Get(specIndex);
-					if (modSpec.name == "" || modSpec.type == "")
-					{
-						validation.error = "bad_args";
-						return validation;
-					}
-
-					if ((modSpec.var == "" && modSpec.getter == "") || (modSpec.var != "" && modSpec.getter != ""))
-					{
-						validation.error = "bad_args";
-						return validation;
-					}
-
-					specIndex = specIndex + 1;
-				}
 			}
 
 			validation.ok = true;

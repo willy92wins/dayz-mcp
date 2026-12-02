@@ -172,7 +172,7 @@ class MCPModFieldSpec
 // read wrote phase 0 and a partial world_weather_set zeroed the other levels).
 // So a value that must be left alone when absent travels with a bool <field>_set,
 // true beside the value. An absent flag reads false and the value is not read.
-// An absent ref (mod_classes, mod_fields) arrives as null, not as an empty array.
+// An absent array may arrive as an empty array. The bridge treats an empty mod list as not sent.
 class MCPArgs
 {
 	string type;
@@ -434,7 +434,7 @@ class MCPArgs
 	// players_los_cone: half-cone yaw angle in degrees, strictly above 0 and
 	// at most LOS_CONE_HALF_YAW_MAX_DEG. An absent key reads 0, which the bridge refuses.
 	float half_yaw_deg;
-	// telemetry_read object_at, only when a mod adapter asked. Absent is null.
+	// telemetry_read object_at, only when a mod adapter asked. An absent array may arrive empty; the bridge treats an empty mod list as not sent.
 	ref array<string> mod_classes;
 	ref array<ref MCPModFieldSpec> mod_fields;
 
