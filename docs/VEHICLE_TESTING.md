@@ -248,8 +248,10 @@ id pair are dropped from every other verb's result (`OWNED_SCALAR_FIELDS` in
 `tools/dayz_mcp/result_prune.py`; fb-20260823-130809-a412): `vehicle_telemetry`
 carries all of them but `vehicle_fixture_ready`; `vehicle_get_in_client` all but
 `engine_on_server`, `speedo_max` and `gear`; `vehicle_enter` `seated` and `seat`;
-`vehicle_prepare_fixture` `vehicle_fixture_ready`; `engine_set` and
-`vehicle_control` only `engine_on_server`. Those two replies confirm the
+`vehicle_prepare_fixture` `vehicle_fixture_ready`; `vehicle_control` only
+`engine_on_server`; `engine_set` `engine_on_server` and `engine_on_client`
+(the server's read and the client's local replica, with `state_confirmed`
+and `server_readback` from that read). Those two replies confirm the
 command reached the vehicle and are not telemetry, so read a car's gear,
 speed, position and ownership with `vehicle_telemetry`, which fills them
 only for a `CarScript`; a motorbike's speed is read on the server with
