@@ -215,7 +215,7 @@ class ProtocolTtlTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_584e_all_tool_results_carry_owned_ttl(self) -> None:
         dictionary = await _protocol(self.app, "bridge_status")
-        alias = await _protocol(self.app, "lease_acquire", {"purpose": "drive"})
+        alias = await _protocol(self.app, "session_acquire_wait", {"purpose": "drive"})
         with patch.object(
             server.mcp_capture,
             "capture_dual",

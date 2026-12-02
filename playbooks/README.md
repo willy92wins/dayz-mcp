@@ -91,7 +91,7 @@ when a file's `expect_*` fields do not match the verdict.
 
 Lifecycle and lease tools (`dayz_test_run`, `dayz_test_stop`,
 `dayz_test_close`, `exec_enforce`, `session_release`,
-`session_acquire`, `session_acquire_wait`, `lease_acquire`,
+`session_acquire`, `session_acquire_wait`,
 `session_wait`, `session_cancel`, `session_heartbeat`,
 `playbook_run`, `playbook_reload`) are denied by the MCP adapter
 (`tools/dayz_mcp/playbook_tool.py`), not by this runner. CLI `--live`
@@ -133,7 +133,7 @@ Weak-agent friction is this order, not the tool menu. Mutating and
 lifecycle verbs stay **outside** the playbook (they are denied or they
 are not observational predicates). The known path is:
 
-1. **Lease** — `session_acquire_wait` (or `lease_acquire`). Gate:
+1. **Lease** — `session_acquire_wait`. Gate:
    `playbook_run(name="box_is_mine", params={"run_id":...})` and/or S1 of
    `lease_spawn_prepare_trace` (`self.state == active`).
 2. **Spawn** — `playbook_run(name="place_safely", params={"x":..,"z":..})`

@@ -68,7 +68,6 @@ READ_ONLY = {
     "gameplay_state",
     "vehicle_telemetry",
     "logs_since",
-    "player_find",
     "surface_query",
     "object_inspect",
     "object_doors",

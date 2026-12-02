@@ -173,11 +173,12 @@ class PublicSurfaceWindowsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.runtime.lifecycle_status = AsyncMock(return_value={"runs": []})
 
-    async def test_public_list_tools_exposes_key_press_and_player_respawn(self) -> None:
+    async def test_public_list_tools_exposes_input_trigger_and_player_respawn(self) -> None:
         names = {tool.name for tool in await self.app.list_tools()}
-        self.assertIn("key_press", names)
+        self.assertIn("input_trigger", names)
+        self.assertNotIn("key_press", names)
         self.assertIn("player_respawn", names)
-        press = next(tool for tool in await self.app.list_tools() if tool.name == "key_press")
+        press = next(tool for tool in await self.app.list_tools() if tool.name == "input_trigger")
         self.assertIn("dik", press.inputSchema.get("properties", {}))
 
     async def test_lookback_max_is_named_in_the_rejection(self) -> None:

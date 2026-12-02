@@ -476,7 +476,6 @@ class LoopbackTest(unittest.TestCase):
             "engine_set",
             "vehicle_control",
             "vehicle_telemetry",
-            "vehicle_release",
         ]
 
         for name in tool_names:

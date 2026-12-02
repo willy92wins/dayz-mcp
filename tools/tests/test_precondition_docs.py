@@ -37,8 +37,8 @@ _TRACE_SEATED_CLAUSE = "mode=start requires the local player seated"
 _TRACE_NOT_SEATED_CLAUSE = "otherwise the bridge returns not_seated"
 _TRACE_EXISTS_CLAUSE = "already exists returns trace_exists"
 _TRACE_CLEAR_CLAUSE = "mode=clear before reuse"
-_TRACE_STOP_BEFORE_RELEASE = "Call mode=stop before vehicle_release"
-_RELEASE_STOP_FIRST = "Call vehicle_trace mode=stop before vehicle_release"
+_TRACE_STOP_BEFORE_RELEASE = "Call mode=stop before vehicle_control(release=True)"
+_RELEASE_STOP_FIRST = "Call vehicle_trace mode=stop before release=True"
 _SPAWN_NO_ATTACH_CLAUSE = "Does not attach wheels, battery, or spark plug"
 _SPAWN_PREPARE_CLAUSE = "follow with vehicle_prepare_fixture"
 _SPAWN_FLAGS_MASK_CLAUSE = (
@@ -133,7 +133,7 @@ class PreconditionDocsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('s_LastError = "trace_exists"', start)
 
     def test_vehicle_release_names_stop_then_release_and_abort_dumps(self) -> None:
-        description = _tool_description(self.app, "vehicle_release")
+        description = _tool_description(self.app, "vehicle_control")
         self.assertTrue(description.startswith(LEASE_TOOL_LINE), description)
         self.assertIn(_RELEASE_STOP_FIRST, description)
         abort = _method_body(

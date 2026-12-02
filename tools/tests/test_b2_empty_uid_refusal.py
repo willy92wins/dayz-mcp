@@ -32,8 +32,6 @@ TOOL_CASES = {
     "player_kill": ({}, {"uid": UID}, "player_kill"),
     "player_set_stance": ({"stance": "erect"}, {"stance": "erect", "uid": UID}, "player_set_stance"),
     "inventory_give": ({"classname": "Apple"}, {"classname": "Apple", "uid": UID}, "inventory_give"),
-    "hands_take": ({"object_id": 1}, {"object_id": 1, "uid": UID}, "hands_take"),
-    "hands_attach": ({"object_id": 1, "slot": "Body"}, {"object_id": 1, "slot": "Body", "uid": UID}, "hands_attach"),
     "inventory_move": ({"item_object_id": 1, "op": "to_hands"}, {"item_object_id": 1, "op": "to_hands", "uid": UID}, "inventory_move"),
     "loadout_apply": ({"loadout": {}}, {"loadout": {}, "uid": UID}, "loadout_apply"),
     "vehicle_enter": ({"pos": [1.0, 2.0, 3.0]}, {"pos": [1.0, 2.0, 3.0], "uid": UID}, "vehicle_enter"),

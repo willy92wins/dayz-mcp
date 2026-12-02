@@ -163,7 +163,8 @@ class TestProfileRegressionTest(unittest.TestCase):
         )
 
     def test_default_ok_next_step_unchanged(self) -> None:
-        self.assertEqual(agent_loop.ok_next_step("lease_acquire"), "bridge_status")
+        self.assertIsNone(agent_loop.ok_next_step("lease_acquire"))
+        self.assertEqual(agent_loop.ok_next_step("session_acquire_wait"), "bridge_status")
         self.assertEqual(
             agent_loop.ok_next_step("session_release"), "session_acquire_wait"
         )

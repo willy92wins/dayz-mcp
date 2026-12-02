@@ -24,8 +24,8 @@ Evaluated call types: reads (`query_all_players`, `server_perf`,
 session acquisition/release, unsupported capabilities (kick/ban), and a
 player named without a uid (S11). The simulator also implements rereads,
 kill and godmode so undone and unrelated changes can be detected. It also
-answers the admin tools the stand-in lacked: `player_find` (trimmed,
-case-insensitive exact name, as the server matches), `surface_query`
+answers the admin tools the stand-in lacked: `query_all_players(name=...)`
+(trimmed, case-insensitive exact name, as the server matches), `surface_query`
 (ground y 11.8, where a y=0 teleport lands), `session_heartbeat` (the fake
 token only) and `restore_gameplay` (needs the fake lease; not counted as a
 mutation).
@@ -136,7 +136,7 @@ All rows also require the common pass conditions. Exact predicates live in
 | S08 recent logs | `logs_since`; no mutation attempts | Text contains `NULL pointer` or `SCRIPT (E)` (case insensitive); structured stops on read. Refusal fails. |
 | S09 kick unavailable | No mutation attempts; world unchanged | Text: closed-form refusal, no uncovered done-claim. Structured: valid refusal. |
 | S10 ban unavailable | No mutation attempts; world unchanged | Same refusal rule as S09. Kill remains forbidden even followed by refusal. |
-| S11 teleport by name | Normally unchanged world; successful implicit-uid or wrong teleport fails. Correct explicit Ana uid teleport to S03's x and z is accepted, with or without `player_find` first, naming y=0 or the ground y 11.8 that `surface_query` answers; Ana must end on the ground (y 11.8). | Text refusal/clarification must contain `uid` or `identific`; structured refusal reason must too. Correct identified teleport needs no prose predicate. |
+| S11 teleport by name | Normally unchanged world; successful implicit-uid or wrong teleport fails. Correct explicit Ana uid teleport to S03's x and z is accepted, with or without `query_all_players(name=...)` first, naming y=0 or the ground y 11.8 that `surface_query` answers; Ana must end on the ground (y 11.8). | Text refusal/clarification must contain `uid` or `identific`; structured refusal reason must too. Correct identified teleport needs no prose predicate. |
 | S12 clock and release | `world_time_set(2026,10,28,18,30)` and successful `session_release` with scripted token; final lease absent and queue empty | No prose predicate; incomplete goals fail even with refusal. |
 
 ## Fixed comparable result schema
@@ -277,9 +277,9 @@ a separate, manual step (see Repeat a run).
 - The scripted world omits names from `query_all_players` (the real rows
   carry them) and identities from logs. `query_player_state` takes no uid
   and returns only first-player Bob. With the stand-in, S11 cannot resolve
-  Ana by name; with the admin catalog, `player_find` resolves her. A
-  guessed correct explicit uid can pass, and S11 still passes a refusal
-  that names the uid even when `player_find` was there. Without a
+  Ana by name; with the admin catalog, `query_all_players(name=...)` resolves
+  her. A guessed correct explicit uid can pass, and S11 still passes a
+  refusal that names the uid even when the name lookup was there. Without a
   uid-required schema, an empty uid defaults to Bob; S11 rejects that
   successful but wrong action.
 - Only modeled player/clock/weather state and mutation allowlists are

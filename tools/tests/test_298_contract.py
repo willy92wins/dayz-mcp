@@ -33,7 +33,6 @@ class VehicleDeleteContractTest(unittest.IsolatedAsyncioTestCase):
         for verb, args, peer in (
             ("object_delete", {"object_id": 7}, "server"),
             ("scene_clear", {"scene_id": "vehicles"}, "server"),
-            ("vehicle_release", {}, "client"),
         ):
             with self.subTest(verb=verb):
                 self.assertEqual(peer_for_command(verb), peer)
@@ -46,6 +45,8 @@ class VehicleDeleteContractTest(unittest.IsolatedAsyncioTestCase):
                     validate_command_args(verb, {**args, "eject": False}),
                     (False, "bad_args"),
                 )
+        self.assertEqual(peer_for_command("vehicle_release"), "client")
+        self.assertEqual(validate_command_args("vehicle_release", {}), (True, None))
 
     def test_delete_descriptions_explain_all_crew_fail_closed_and_delay(self) -> None:
         for verb in ("object_delete", "scene_clear"):
@@ -60,10 +61,10 @@ class VehicleDeleteContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("deletes nothing", self.tools["scene_clear"].description)
 
     def test_release_description_does_not_promise_a_dismount(self) -> None:
-        description = self.tools["vehicle_release"].description
+        description = self.tools["vehicle_control"].description
         self.assertIn("does not eject", description)
         self.assertIn("object_delete", description)
-        self.assertIn("Call vehicle_trace mode=stop before vehicle_release", description)
+        self.assertIn("release=True", description)
 
     async def test_object_delete_success_and_unknown_keep_the_existing_reply(self) -> None:
         for deleted in (0, 1):

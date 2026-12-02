@@ -23,8 +23,8 @@ object, while that seat is occupied.
 
 Exit through the client exit flow (for example, `action_use`
 `ActionGetOutTransport` when its conditions permit it), confirm `seated=false`
-with `vehicle_telemetry`, then retry the deletion. `vehicle_release` does not
-exit the seat. If the exit is refused, stop the cleanup; do not use a raw
+with `vehicle_telemetry`, then retry the deletion. `vehicle_control(release=True)`
+does not exit the seat. If the exit is refused, stop the cleanup; do not use a raw
 server delete or `scene_clear` to bypass this guard. For server-authoritative
 seating use `vehicle_enter`; it does not itself perform a client exit.
 
@@ -107,8 +107,8 @@ An invalid exit command or an exit that has not completed after 5 s returns
 survivors in `errors`/`error_ids`; the MCP tool reports the error token, so use
 `scene_entities` to inspect surviving entries. Some occupants may already have left. The `scene_shared`
 check runs before any dismount request. Synchronous inventory cleanup also
-refuses deletion while an exit is pending. `vehicle_release` still only clears
-trace/control and does not eject the driver or passengers.
+refuses deletion while an exit is pending. `vehicle_control(release=True)` still
+only clears trace/control and does not eject the driver or passengers.
 
 **Requires a new PBO. Compilation and in-game validation are pending.** The
 offline checks do not verify server/client exit replication or continued
@@ -220,7 +220,7 @@ seat-verification channel is needed to support live deletion safely.
    connected player (`query_all_players`), as `tools/g0_site_gate.py` does.
 2. `world_spawn` the vehicle at the site (`flags: 0`; y=0 grounds it).
 3. `vehicle_prepare_fixture` (`mode: object_at`) at the real spawn position.
-4. `restore_gameplay` + `vehicle_release` (clean slate), then
+4. `restore_gameplay` + `vehicle_control(release=True)` (clean slate), then
    `vehicle_get_in_client` and assert: `seated`, `seat == "driver"`,
    `vehicle_fixture_ready`, `is_owner` true, `is_authority_owner` false,
    `net_strategy == 2`, non-empty `owner_identity`, integer net id pair.
@@ -233,7 +233,7 @@ seat-verification channel is needed to support live deletion safely.
 9. Attempt `action_use ActionGetOutTransport`; the historical stand returned
    `condition_failed` (see "The exit reality"). Confirm the client exit via
    `vehicle_telemetry` (`seated=false`) before `object_delete` of the fixture.
-   `vehicle_release` only aborts the trace and clears drive-control state
+   `vehicle_control(release=True)` only aborts the trace and clears drive-control state
    (`MCPClientBridge.c:3505-3511`); it is not a get-out. Stop the ladder on a
    refused exit, `vehicle_seat_unverified`, `vehicle_client_seated` or
    `vehicle_eject_failed`, retaining the fixture id
@@ -320,8 +320,8 @@ server replica is.
    (fb-20260824-133301-ecf5) is the standing counter-example to assuming
    the server side follows the client-owned car.
 7. Tear down as the client ladder does: confirm the client exit before
-   `object_delete` of the registered fixture id. `vehicle_release` only
-   clears trace/control (`MCPClientBridge.c:3505-3511`); server-visible
+   `object_delete` of the registered fixture id. `vehicle_control(release=True)`
+   only clears trace/control (`MCPClientBridge.c:3505-3511`); server-visible
    occupants still go through the bridge's eject guard. Verify via telemetry
    (`seated=false`) and continued
    client polling, then `restore_gameplay` and the session release. Stop the

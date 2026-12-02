@@ -53,7 +53,7 @@ class TraceAbortAutodumpContractTest(unittest.TestCase):
     def test_tool_descriptions_require_stop_then_release(self) -> None:
         text = SERVER_PY.read_text(encoding="utf-8")
         self.assertIn("Call mode=stop before ", text)
-        self.assertIn("vehicle_release; release Abort autodumps", text)
+        self.assertIn("vehicle_control(release=True); release Abort autodumps", text)
         self.assertIn("Call vehicle_trace mode=stop before ", text)
 
 

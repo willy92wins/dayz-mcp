@@ -96,8 +96,9 @@ class InventoryAttachItemIdToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("destination owner", delete)
         inspect = await self._description("object_inspect")
         self.assertIn("inventory_attach.item_object_id", inspect)
-        hands = await self._description("hands_take")
-        self.assertIn("inventory_attach.item_object_id", hands)
+        move = await self._description("inventory_move")
+        self.assertIn("item_object_id", move)
+        self.assertIn("target_object_id", move)
         weapon = await self._description("weapon_state")
         self.assertIn("inventory_attach", weapon)
 

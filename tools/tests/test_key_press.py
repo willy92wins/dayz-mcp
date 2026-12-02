@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import AsyncMock, patch
 
 from dayz_mcp import loopback, server
 from dayz_mcp.session_coordination import command_requires_lease
@@ -58,33 +57,16 @@ class KeyPressIngressContractTest(unittest.TestCase):
                 )
 
 
-class KeyPressFastMCPContractTest(unittest.IsolatedAsyncioTestCase):
-    async def test_public_tool_forwards_exact_dik_to_client(self) -> None:
-        app, runtime = server.build_app(
+class KeyPressToolRemovedTest(unittest.IsolatedAsyncioTestCase):
+    # CT-A removed the key_press tool; the bridge command stays protocol and
+    # input_trigger(kind="key", entry="mission") is the public path.
+    async def test_key_press_is_a_bridge_command_and_not_a_tool(self) -> None:
+        app, _runtime = server.build_app(
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
         )
         tools = {tool.name for tool in await app.list_tools()}
-        self.assertIn(COMMAND, tools)
-
-        with patch.object(
-            runtime,
-            "call_bridge",
-            new=AsyncMock(return_value={"ok": 1, "delivered": True, "dik": 1}),
-        ) as call:
-            await app.call_tool(COMMAND, {"dik": 1, "timeout_s": 1.0})
-
-        call.assert_awaited_once_with(COMMAND, {"dik": 1}, "client", 1.0)
-
-    async def test_public_tool_rejects_bool_and_negative_dik_before_bridge(self) -> None:
-        app, runtime = server.build_app(
-            server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
-        )
-        with patch.object(runtime, "call_bridge", new=AsyncMock()) as call:
-            for dik in (True, -1):
-                with self.subTest(dik=dik):
-                    with self.assertRaises(server.ToolError):
-                        await app.call_tool(COMMAND, {"dik": dik, "timeout_s": 1.0})
-        call.assert_not_awaited()
+        self.assertNotIn(COMMAND, tools)
+        self.assertIn("input_trigger", tools)
 
 
 class KeyPressEnforceSourceContractTest(unittest.TestCase):

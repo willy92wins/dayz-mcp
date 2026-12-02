@@ -7811,7 +7811,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     catalog = skills_catalog.load_or_empty()
     base_instructions = (
         "Expose DayZDiag through typed MCP tools. Flow: "
-        "session_acquire_wait (or lease_acquire) -> check "
+        "session_acquire_wait -> check "
         "bridge_status.ready -> mutating verbs -> wait_for to wait -> "
         "session_release. Use dayz_test_run / dayz_test_stop for lifecycle; "
         "call dayz_test_run without a lease, then session_acquire_wait "
@@ -7985,12 +7985,6 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "session_acquire_wait",
             allowed=_effective_next_tools(config, runtime=runtime),
         )
-
-    app.add_tool(
-        session_acquire_wait,
-        name="lease_acquire",
-        description="alias of session_acquire_wait",
-    )
 
     @app.tool(
         description="LOW-LEVEL: prefer session_acquire_wait. Cancel this client's exact queued FIFO ticket."
@@ -9215,33 +9209,28 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "player_teleport position) and in_vehicle stays 0. Read the car with "
             "vehicle_telemetry. Each player's godmode is true while it is immune "
             "to damage (GetAllowDamage() false on the server). "
+            "With name set to a non-empty string, look up one connected player "
+            "instead: the name and each row name are trimmed, then compared "
+            "exactly and case-insensitively (no substring). One match returns "
+            "{ok, name, uid, candidates}; no match is player_not_found; more "
+            "than one is ambiguous_player_name listing every candidate; a "
+            "blank (whitespace-only) name is bad_args before any bridge call, "
+            "while the default empty name still reads every player. The same "
+            "call reads all players, so a non-success answer (such as "
+            "game_not_ready when no game is running) is returned unchanged, "
+            "not read as player_not_found. "
             f"{GODMODE_DEFAULT_LINE}"
         )
     )
-    async def query_all_players(timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S) -> dict[str, Any]:
-        async with runtime.tool_lock:
-            return await runtime.call_bridge("query_all_players", {}, "server", _timeout(timeout_s))
-
-    @app.tool(
-        description=(
-            "Find a connected player by name and return its {name, uid}. "
-            "Read-only, no lease: it only calls query_all_players and "
-            "filters its rows, and mutates nothing. Match rule: the name "
-            "and each row name are trimmed, then compared exactly and "
-            "case-insensitively; no substring match. One match returns "
-            "{ok, name, uid, candidates}; no match is player_not_found; "
-            "more than one is ambiguous_player_name listing every "
-            "candidate, and no candidate is ever picked for you. An "
-            "empty or blank name is bad_args. An older PBO leaves name "
-            "out of query_all_players rows, so every search then reads "
-            "player_not_found. A non-success query_all_players answer "
-            "(such as game_not_ready when no game is running) is returned "
-            "unchanged, not read as player_not_found."
-        )
-    )
-    async def player_find(
-        name: StrictStr, timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S
+    async def query_all_players(
+        timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
+        name: StrictStr = "",
     ) -> dict[str, Any]:
+        if name == "":
+            async with runtime.tool_lock:
+                return await runtime.call_bridge(
+                    "query_all_players", {}, "server", _timeout(timeout_s)
+                )
         # Validate before the bridge call: a blank name must not query.
         _player_find_candidates([], name)
         async with runtime.tool_lock:
@@ -11274,7 +11263,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "into a player's inventory via CreateInInventory, or into the "
             "hands via CreateInHands. dest is 'hands' or 'inventory'. "
             "Success returns object_id, the created item's same-run registry "
-            "id, for both dests. hands_take and object_delete take that id. "
+            "id, for both dests. inventory_move and object_delete take that id. "
             "weapon_without_fsm is true when the created item is a weapon "
             "with no state machine, such as a bow. When such a weapon is "
             "created, vanilla logs [wpnfsm] ... without FSM errors from the "
@@ -11332,86 +11321,15 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     @app.tool(
         description=(
             f"{LEASE_TOOL_LINE} "
-            "Put a reachable item into a player's hands via "
-            "PredictiveTakeEntityToHands: on the ground, in the player's own "
-            "inventory, or in an attachment slot of a world entity (a "
-            "BatteryCharger's battery) that can release it. object_id is a same-run registry id "
-            "from world_spawn.object_id, inventory_attach.item_object_id or "
-            "inventory_give.object_id. The take is predictive and "
-            "asynchronous: accepted=true with confirmed=false means the server "
-            "accepted the request, not that the item is in hands yet. Confirm "
-            "with weapon_state. uid is required and never falls back to the first human. "
-            "A confirmation is weapon_state.object_id equal to the requested "
-            "object_id; the same type and visible state do not distinguish "
-            "two items. No OS input and no client focus."
-        )
-    )
-    async def hands_take(
-        object_id: StrictInt,
-        uid: str = "",
-        timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-    ) -> dict[str, Any]:
-        if not isinstance(object_id, int) or isinstance(object_id, bool):
-            raise ToolError(_bad_args("object_id", object_id, "be a positive int"))
-        if object_id <= 0:
-            raise ToolError(_bad_args("object_id", object_id, "be a positive int"))
-        if not isinstance(uid, str) or not uid.strip():
-            raise ToolError(_bad_args("uid", uid, "be a non-empty string"))
-        args: dict[str, Any] = {"object_id": object_id}
-        if uid != "":
-            args["uid"] = uid
-        async with runtime.tool_lock:
-            return await runtime.call_bridge("hands_take", args, "server", _timeout(timeout_s))
-
-    @app.tool(
-        description=(
-            f"{LEASE_TOOL_LINE} "
-            "Put the item in a player's hands into one attachment slot of a "
-            "world entity via PredictiveTakeEntityToTargetAttachmentEx. The "
-            "same object moves, so its registry id and its state (a "
-            "battery's energy) carry over; inventory_attach does not do that, "
-            "it creates a new item. object_id is the destination's same-run "
-            "registry id (world_spawn, object_resolve or inventory_attach); "
-            "slot is the slot name (LargeBattery). The destination must be "
-            "within reach, not worn or carried by any player, have that slot "
-            "free and accept the item. Errors: hands_empty, slot_not_found, "
-            "slot_occupied, not_reachable, hands_blocked, cannot_attach. The "
-            "move is predictive and asynchronous: accepted=true with "
-            "confirmed=false means the server accepted the request. "
-            "inventory_attach.item_object_id is the held item's registry id, "
-            "0 when it was never registered. Confirm with weapon_state (hands "
-            "empty) and telemetry_read on the destination (the item in "
-            "attachment_items). uid is required and never falls back to the first human. "
-            "No OS input and no client focus."
-        )
-    )
-    async def hands_attach(
-        object_id: StrictInt,
-        slot: str,
-        uid: str = "",
-        timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-    ) -> dict[str, Any]:
-        if not isinstance(object_id, int) or isinstance(object_id, bool):
-            raise ToolError(_bad_args("object_id", object_id, "be a positive int"))
-        if object_id <= 0:
-            raise ToolError(_bad_args("object_id", object_id, "be a positive int"))
-        if not isinstance(slot, str) or slot == "":
-            raise ToolError(_bad_args("slot", slot, "be a non-empty string"))
-        if not isinstance(uid, str) or not uid.strip():
-            raise ToolError(_bad_args("uid", uid, "be a non-empty string"))
-        args: dict[str, Any] = {"object_id": object_id, "slot": slot}
-        if uid != "":
-            args["uid"] = uid
-        async with runtime.tool_lock:
-            return await runtime.call_bridge("hands_attach", args, "server", _timeout(timeout_s))
-
-    @app.tool(
-        description=(
-            f"{LEASE_TOOL_LINE} "
             "Move a registered item the way a player would, or on the server "
             "without a player command. item_object_id is a same-run registry "
             "id. op is to_cargo, to_attachment, to_hands, to_inventory, "
-            "combine, split_half or split_to_hands. target_object_id is the "
+            "combine, split_half or split_to_hands. item_object_id=0 only with "
+            "op=to_attachment and authority=client moves what the player has "
+            "in the hands into the target's slot: the same object travels, so "
+            "its registry id and state carry over, and the errors are "
+            "hands_empty, slot_not_found, slot_occupied, not_reachable, "
+            "hands_blocked, cannot_attach. target_object_id is the "
             "destination container or the combine receiver; slot is the "
             "attachment name for to_attachment. authority=client (default) "
             "runs the owner's predictive call (PredictiveTakeEntityToTargetCargo, "
@@ -11467,8 +11385,31 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     ) -> dict[str, Any]:
         if not isinstance(item_object_id, int) or isinstance(item_object_id, bool):
             raise ToolError(_bad_args("item_object_id", item_object_id, "be a positive int"))
-        if item_object_id <= 0:
+        if item_object_id < 0:
             raise ToolError(_bad_args("item_object_id", item_object_id, "be a positive int"))
+        if item_object_id == 0:
+            # 0 names the item already in the player's hands, and only the
+            # hands-to-attachment move can mean that. Checked before the other
+            # arguments so the errors match the removed hands_attach tool.
+            if op != "to_attachment" or authority != "client":
+                raise ToolError(_bad_args("item_object_id", item_object_id, "be a positive int"))
+            if not isinstance(target_object_id, int) or isinstance(target_object_id, bool):
+                raise ToolError(_bad_args("object_id", target_object_id, "be a positive int"))
+            if target_object_id <= 0:
+                raise ToolError(_bad_args("object_id", target_object_id, "be a positive int"))
+            if not isinstance(slot, str) or slot == "":
+                raise ToolError(_bad_args("slot", slot, "be a non-empty string"))
+            if not isinstance(uid, str) or not uid.strip():
+                raise ToolError(_bad_args("uid", uid, "be a non-empty string"))
+            hands_args: dict[str, Any] = {
+                "object_id": target_object_id,
+                "slot": slot,
+                "uid": uid,
+            }
+            async with runtime.tool_lock:
+                return await runtime.call_bridge(
+                    "hands_attach", hands_args, "server", _timeout(timeout_s)
+                )
         if op not in {
             "to_cargo",
             "to_attachment",
@@ -11526,8 +11467,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "is set when a non-weapon is held. object_id is the same-run registry "
             "id of the object actually held (world_spawn or inventory_attach), "
             "or 0 when that object was not registered. uid empty (default) targets the first "
-            "human. Confirm a hands_take by comparing object_id with the "
-            "requested id."
+            "human. Confirm an inventory_move to_hands by comparing object_id "
+            "with the requested id."
         )
     )
     async def weapon_state(
@@ -12489,7 +12430,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         "the camera, and a successful apply echoes all five as top-level "
         "focus_applied {distance, blur, length, length_near, depth_offset}; "
         "omitted, focus_applied is null. Any DOF the bridge set is turned off "
-        "on camera release (including restore_gameplay, camera_path_release, "
+        "on camera release (including restore_gameplay, a path release, "
         "a path's natural end and shutdown), on every camera_set (before a "
         "new focus, if any, is applied; a failed apply leaves it off), and on "
         "camera_path_play. focus_applied is an echo of the values sent, not a "
@@ -12497,8 +12438,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         "on the client's post-processing video option, which is not measured. "
         "A call with focus is refused as "
         "bridge_capability_missing, with nothing sent, while the client bridge "
-        "bound to the run does not announce camera_set_focus, as one older than "
-        "this release does not; with no client bound, the loopback's binding "
+        "bound to the run does not announce the focus command, as one older "
+        "than this release does not; with no client bound, the loopback's binding "
         "fence refuses it first (legacy_unbound in the plain case). "
         "cam_mode look_at is accepted as an alias of lookat and is sent as lookat. "
         "Settle is wall-time only (no Camera.IsInterpolationComplete / GetCurrentFOV): "
@@ -12709,49 +12650,6 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         return result
 
     @app.tool(description=(
-        f"{LEASE_TOOL_LINE} Set the client camera and vanilla's depth of field "
-        "(CGame.OverrideDOF). Same modes, pose, FOV, settle and result as "
-        "camera_set, with required focus_distance and focus_blur and optional "
-        "focus_length (default 450), focus_length_near (default 100) and "
-        "focus_depth_offset (default 10), from vanilla's Close up preset. "
-        "Measured in game: focus_length sets how much what lies beyond "
-        "focus_distance blurs and focus_length_near how much what lies nearer "
-        "blurs (2000 also blurs a subject at focus_distance); "
-        "focus_depth_offset 0 draws no blur. Distance is metres above 0; blur and "
-        "the three optional values are 0 or above; all five must stay valid as "
-        "32-bit floats and be at most 1e9. Uses camera_set_focus on the "
-        "bridge. Any DOF the bridge set is turned off on camera release, on "
-        "every camera_set and on camera_path_play. focus_applied {distance, "
-        "blur, length, length_near, depth_offset} is an echo of the values "
-        "sent, not a read-back. Visibility of blur may depend on the client's "
-        "post-processing video option, which is not measured. Use "
-        "restore_gameplay to release the camera."
-    ))
-    async def camera_set_focus(
-        cam_mode: StrictStr,
-        focus_distance: StrictFloat,
-        focus_blur: StrictFloat,
-        cam_pos: list[StrictFloat] | None = None,
-        cam_orientation: list[StrictFloat] | None = None,
-        look_at: list[StrictFloat] | None = None,
-        cam_matrix: list[StrictFloat] | None = None,
-        fov: StrictFloat = 0.0,
-        settle_ticks: StrictInt = 3,
-        timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-        focus_length: StrictFloat | None = None,
-        focus_length_near: StrictFloat | None = None,
-        focus_depth_offset: StrictFloat | None = None,
-    ) -> dict[str, Any]:
-        return await camera_set(
-            cam_mode=cam_mode, cam_pos=cam_pos, cam_orientation=cam_orientation,
-            look_at=look_at, cam_matrix=cam_matrix, fov=fov,
-            settle_ticks=settle_ticks, timeout_s=timeout_s,
-            focus_distance=focus_distance, focus_blur=focus_blur,
-            focus_length=focus_length, focus_length_near=focus_length_near,
-            focus_depth_offset=focus_depth_offset,
-        )
-
-    @app.tool(description=(
         "Read the client camera through camera_get. Observable trichotomy "
         "(decision 6): camera.view='player' + ok + viewport_moved=0 is the "
         "liberated player camera (DayZPlayer.GetCurrentCameraTransform); "
@@ -12813,7 +12711,12 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "frame; fov interpolates linearly. mode=state reads the current or "
             "last path and mode=stop ends a playing path where its camera "
             "stands and leaves that scripted camera mounted (it does not "
-            "restore gameplay); neither takes keys. Every mode answers camera_path {state, "
+            "restore gameplay). mode=release releases the playing path named by "
+            "command_id (the camera_path.command_id a play returned): it takes "
+            "only a positive command_id, and matched=true means it stopped that "
+            "play and released its camera and gameplay, while false changes "
+            "nothing (already finished or another play is current). state, "
+            "stop and release take no keys. Every mode answers camera_path {state, "
             "t_s, duration_s, path_id}: state is idle (no play yet), playing, "
             "finished or aborted, and t_s is the path time, at most duration_s. "
             "A path that runs to its end releases the camera back to the "
@@ -12824,7 +12727,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "the path's camera inactive and vanilla's developer free camera "
             "turned on; another camera turned on from outside the bridge ends it "
             "only if the engine then reports the path's camera inactive. When the lease that played "
-            "it ends, the daemon sends no camera_path_release: the client's lease close stops the "
+            "it ends, the daemon sends no camera path release: the client's lease close stops the "
             "path before it restores gameplay and the camera. A reachable client whose fresh census "
             "lacks the close gets none and owes nothing (close_not_supported), so its path plays "
             "on; any other client the close does not reach leaves it owed (lease_end.unconfirmed). "
@@ -12838,8 +12741,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "player job is running), client_not_in_game, camera_create_failed "
             "(the staticcamera could not be made; nothing changed), "
             "bridge_capability_missing (the client bridge bound to the run does "
-            "not announce both camera_path_play and camera_path_release, as one "
-            "older than this release does not; nothing is sent). With no client "
+            "not announce both the play and its release, as one older than this "
+            "release does not; nothing is sent). With no client "
             "bound, the loopback's binding fence refuses the call first "
             "(legacy_unbound in the plain case)."
         )
@@ -12849,8 +12752,31 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         keys: list[dict[str, Any]] | None = None,
         easing: StrictStr = "smooth",
         path_id: StrictStr = "",
+        command_id: StrictInt = 0,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
+        if mode == "release":
+            if (
+                isinstance(command_id, bool)
+                or not isinstance(command_id, int)
+                or command_id <= 0
+            ):
+                raise ToolError("bad_args: command_id must be a positive integer")
+            if keys is not None or easing != "smooth" or path_id != "":
+                raise ToolError(
+                    "bad_args: mode=release takes only a positive command_id"
+                )
+            async with runtime.tool_lock:
+                return await runtime.call_bridge(
+                    "camera_path_release",
+                    {"command_id": command_id},
+                    "client",
+                    _timeout(timeout_s),
+                )
+        if command_id != 0:
+            raise ToolError(
+                "bad_args: command_id travels with mode=release only"
+            )
         try:
             args = camera_path_contract.normalize_request(mode, keys, easing, path_id)
         except ValueError as exc:
@@ -12858,26 +12784,6 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         async with runtime.tool_lock:
             return await runtime.call_bridge(
                 "camera_path_play", args, "client", _timeout(timeout_s)
-            )
-
-    @app.tool(description=(
-        f"{LEASE_TOOL_LINE} Release the playing camera path identified by "
-        "command_id (camera_path.command_id returned by camera_path_play). "
-        "A positive integer is required. matched=true means it stopped that "
-        "play and released its camera and gameplay; false changes nothing "
-        "(already finished or another play is current). The daemon sends it internally "
-        "only to abandon a delivered play; at lease end the client's lease close stops the path."
-    ))
-    async def camera_path_release(
-        command_id: StrictInt,
-        timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-    ) -> dict[str, Any]:
-        args = {"command_id": command_id}
-        if isinstance(command_id, bool) or not isinstance(command_id, int) or command_id <= 0:
-            raise ToolError("bad_args: command_id must be a positive integer")
-        async with runtime.tool_lock:
-            return await runtime.call_bridge(
-                "camera_path_release", args, "client", _timeout(timeout_s)
             )
 
     @app.tool(description=(
@@ -13230,8 +13136,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         "null, so none of its fields are present. "
         "binding_count, locked, conflict_count and keys are "
         "meaningful only when exists is true. The call does not change the "
-        "selected alternative. Pressing the input is out of scope; use key_press "
-        "for an OnKeyPress handler. The client must already be in game "
+        "selected alternative. Pressing the input is out of scope; use "
+        'input_trigger(kind="key", entry="mission") for an OnKeyPress handler. '
+        "The client must already be in game "
         "(client_not_in_game). input_api_unavailable means GetUApi returned null. "
         "input_bind_unreadable means a negative count or more than 16 keys on "
         "the selected alternative."
@@ -13254,36 +13161,14 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             )
 
     @app.tool(description=(
-        f"{LEASE_TOOL_LINE} Deliver one non-negative DIK code to "
-        "Mission.OnKeyPress on the client (ESC is dik=1). This is a mission "
-        "callback, not OS input, key-up, hold, or respawn. key_press reaches "
-        "the mission handler only; for game-level key handlers "
-        "(DayZGame.OnKeyPress/OnKeyRelease) use "
-        'input_trigger(kind="key", dik=1, entry="game", phase="click") '
-        "instead. A delivered callback is not confirmation that the intended "
-        "UI effect happened (an open menu, for example); verify the result "
-        "with ui_tree."
-    ))
-    async def key_press(
-        dik: StrictInt,
-        timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-    ) -> dict[str, Any]:
-        if not isinstance(dik, int) or isinstance(dik, bool) or dik < 0:
-            raise ToolError(_bad_args("dik", dik, "be a non-negative int"))
-        async with runtime.tool_lock:
-            return await runtime.call_bridge(
-                "key_press", {"dik": dik}, "client", _timeout(timeout_s)
-            )
-
-    @app.tool(description=(
         f"{LEASE_TOOL_LINE} Deliver a DIK key code to the client's script key "
         "handlers, or report why a named UAInput cannot be driven. No OS input "
         "and no focus. kind=key sends dik (0..255, ESC is 1) through "
         "entry=game (default), DayZGame.OnKeyPress/OnKeyRelease, the CGame key "
         "callbacks, which set the Ctrl and Alt flags, feed the keyboard handler "
         "a menu registered, then call the mission; or through "
-        "entry=mission, Mission.OnKeyPress/OnKeyRelease only, what key_press "
-        "calls. phase=click (default) presses, releases on the next client "
+        "entry=mission, Mission.OnKeyPress/OnKeyRelease only, the mission "
+        "handlers. phase=click (default) presses, releases on the next client "
         "tick and answers after the release. phase=hold presses, releases "
         f"after hold_s (required, 0 < hold_s <= {INPUT_TRIGGER_HOLD_MAX_S:g}) "
         "and answers after the release; the tool waits at least hold_s + "
@@ -13765,7 +13650,16 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "For a car, vehicle_telemetry reports gear, speed, position and "
             "ownership; it fills those fields only for a CarScript, so read a "
             "motorbike's speed on the server with players_kinematics (the "
-            "rider's vel)."
+            "rider's vel). release=True releases sustained control (stop "
+            "driving): throttle, steer, brake, handbrake and hold_ttl_s must "
+            "all be 0.0, and any other value is bad_release_args. "
+            "Call vehicle_trace mode=stop before release=True: an active trace is "
+            "autodumped then cleared on Abort, so the stop result is what you "
+            "read. Release clears trace/control, does not eject the driver or passengers and does not "
+            "delete the vehicle; use object_delete of the registered fixture "
+            "id for teardown after confirming the client exit, and "
+            "vehicle_client_seated refuses deletion of a client-owned seat. "
+            "Server-visible occupants are ejected before deletion."
         )
     )
     async def vehicle_control(
@@ -13774,8 +13668,19 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         brake: StrictFloat = 0.0,
         handbrake: StrictFloat = 0.0,
         hold_ttl_s: StrictFloat = 0.0,
+        release: StrictBool = False,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
+        if release:
+            if any(
+                float(value) != 0.0
+                for value in (throttle, steer, brake, handbrake, hold_ttl_s)
+            ):
+                raise ToolError("bad_release_args")
+            async with runtime.tool_lock:
+                return await runtime.call_bridge(
+                    "vehicle_release", {}, "client", _timeout(timeout_s)
+                )
         t = float(throttle)
         s = float(steer)
         b = float(brake)
@@ -13830,8 +13735,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "already exists returns trace_exists; call mode=clear before reuse. "
             "mode=dump writes JSONL to $profile:dayz_mcp_trace_<trace_id>.jsonl "
             "and stop autodumps the same file. Call mode=stop before "
-            "vehicle_release; release Abort autodumps remaining samples then "
-            "clears the trace."
+            "vehicle_control(release=True); release Abort autodumps remaining "
+            "samples then clears the trace."
         )
     )
     async def vehicle_trace(
@@ -13865,23 +13770,6 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             return normalize_bridge_result(raw_result)
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
-
-    @app.tool(
-        description=(
-            f"{LEASE_TOOL_LINE} Release sustained vehicle control "
-            "(stop driving). Call vehicle_trace mode=stop before "
-            "vehicle_release: an active trace is autodumped then cleared on "
-            "Abort, so the stop result is what you read. This only clears "
-            "trace/control: it does not eject the driver or passengers and "
-            "does not delete the vehicle. Use object_delete of the registered "
-            "fixture id for teardown after confirming the client exit; "
-            "vehicle_client_seated refuses deletion of a client-owned seat. "
-            "Server-visible occupants are ejected before deletion."
-        )
-    )
-    async def vehicle_release(timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S) -> dict[str, Any]:
-        async with runtime.tool_lock:
-            return await runtime.call_bridge("vehicle_release", {}, "client", _timeout(timeout_s))
 
     @app.tool(
         description=(
@@ -15356,7 +15244,6 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     _patch_public_argument_alias(app, "scene_raycast", "from_pos", "from")
     _patch_public_argument_alias(app, "nav_path_query", "from_pos", "from")
     _patch_optional_focus_bool_bad_args(app, "camera_set")
-    _patch_optional_focus_bool_bad_args(app, "camera_set_focus")
     _patch_strict_bool_bad_args(app, "dev_free_camera_set", "active")
     tool_pack_mod.apply_tool_pack(app._tool_manager, config.tool_pack)
     _all_tools = app._tool_manager.list_tools
