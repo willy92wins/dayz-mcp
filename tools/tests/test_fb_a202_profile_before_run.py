@@ -215,6 +215,21 @@ class BeforeTheRunTest(_ProfileCase):
         await self.refused("no_active_run", "read", CONFIG)
         self.assertEqual(self.loads, [], "no policy is needed to say so")
 
+    async def test_a_status_that_lists_no_runs_is_not_a_lease_without_one(self) -> None:
+        # Only a list of runs says the lease has none. Without it the next
+        # run's profile could be the one a server is using now.
+        for status in ({}, {"error": "x"}, {"runs": None}, {"runs": "x"}, {"runs": {}}, None, []):
+            with self.subTest(status=status):
+
+                async def lifecycle_status(status: object = status) -> object:
+                    return status
+
+                self.runtime.lifecycle_status = lifecycle_status  # type: ignore[method-assign]
+                await self.refused(
+                    "(no_active_run|profile_unresolved)", "write", CONFIG, BODY, project="NexoTrain"
+                )
+                await self.refused("no_active_run", "write", CONFIG, BODY)
+
     async def test_the_live_profile_is_refused(self) -> None:
         for live in (True, None):
             with self.subTest(live=live):
