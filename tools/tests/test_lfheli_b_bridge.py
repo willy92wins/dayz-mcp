@@ -53,6 +53,7 @@ READ = "protected MCPModValue ReadModField(Object found, MCPModFieldSpec spec)"
 MATCHES = "protected bool ModClassMatches(Object found, string className)"
 OBJECT_AT = "protected bool DispatchTelemetryObjectAt(MCPTelemetryValidation validation, MCPTelemetry telemetry, MCPResult result)"
 VALIDATE = "protected MCPTelemetryValidation ValidateTelemetryArgs(MCPArgs args)"
+MOD_REQUEST = "protected bool CopyTelemetryModRequest(MCPArgs args, MCPTelemetryValidation validation)"
 
 
 def _squash(text: str) -> str:
@@ -198,7 +199,9 @@ class BridgeTextTest(unittest.TestCase):
         self.assertGreater(mod, populate)
 
     def test_the_bridge_copies_and_caps_the_mod_request(self) -> None:
-        body = self.body(VALIDATE)
+        # LB-P1: the copy and the caps live in CopyTelemetryModRequest, which
+        # ValidateTelemetryArgs calls (tests/test_lfheli_b_mod_request.py).
+        body = self.body(MOD_REQUEST)
         for needle in (
             "args.mod_classes",
             "args.mod_fields",
