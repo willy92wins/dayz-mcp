@@ -6,6 +6,7 @@ import concurrent.futures
 import inspect
 import json
 import math
+import ntpath
 import os
 import re
 import stat
@@ -5555,15 +5556,51 @@ def _profile_file_io(root: Path, mode: str, parts: tuple[str, ...], relative: st
     }
 
 
+def _planned_profiles_dir(project: str) -> str:
+    """Server profile folder a project's next run will have, from sealed policy."""
+
+    policies = dayz_test_tool._load_sealed_policies()
+    if policies is None:
+        raise ToolError("profile_unresolved")
+    matches = [item for item in policies if item.mod == project]
+    if len(matches) != 1:
+        raise ToolError("bad_project: project is not in the sealed policy")
+    policy = matches[0]
+    try:
+        roots = dayz_test_tool._start_role_roots()
+        leaf = dayz_test_tool._planned_profile_leaf()
+    except dayz_test_tool.DayzTestToolError as error:
+        raise ToolError("profile_unresolved") from error
+    if not roots:
+        raise ToolError("profile_unresolved")
+    root = roots.get("server")
+    if not isinstance(root, str) or not root:
+        raise ToolError("profile_unresolved")
+    candidates = dayz_test_tool._artifact_candidates(policy, leaf)
+    if candidates is None:
+        raise ToolError("profile_unresolved")
+    folder = ntpath.join(policy.dev_root, root, leaf)
+    folder_norm = ntpath.normcase(ntpath.normpath(folder))
+    if not any(
+        ntpath.normcase(ntpath.normpath(candidate)) == folder_norm
+        for candidate in candidates
+    ):
+        raise ToolError("profile_unresolved")
+    if not log_tail.is_allowed_profiles_dir(folder):
+        raise ToolError("profile_unresolved")
+    return folder
+
+
 async def execute_profile_file(
     runtime: Any,
     *,
     mode: str,
     path: str,
     content: Any = None,
+    project: Any = None,
     config: Any = None,
 ) -> dict[str, Any]:
-    """List, read or write one file under the owned run's server profile.
+    """List, read or write one file under a run's or a project's server profile.
 
     Python only: the bridge is never called. Policy runs before any profile
     IO, and a path outside an adapter glob is refused without revealing
@@ -5602,13 +5639,46 @@ async def execute_profile_file(
         raise ToolError(LIVE_PROFILE_REFUSED)
     _token, lease_id = _held_lease(runtime)
     session = _caller_session_id(runtime)
-    run = _one_owned_run(await _lifecycle_runs(runtime), session, lease_id)
+    try:
+        run = _one_owned_run(await _lifecycle_runs(runtime), session, lease_id)
+    except ToolError as error:
+        if project is None or str(error) != "no_active_run":
+            raise
+        run = None
 
-    def _resolve(stop: Any) -> Path:
-        del stop
-        return _profile_root(Path(_profiles_dir_for_role(run, "server")))
+    if run is None:
+        def _resolve_planned(stop: Any) -> Path | None:
+            del stop
+            folder = _planned_profiles_dir(project)
+            if not os.path.exists(folder):
+                if mode == "read":
+                    raise ToolError("file_not_found: profile file is missing")
+                if mode == "list":
+                    return None
+                # The daemon makes the leaf at launch; a write does the same
+                # with one level only, like InstanceBindings.prepare.
+                try:
+                    os.mkdir(folder)
+                except FileExistsError:
+                    pass
+                except OSError as error:
+                    raise ToolError("profile_unresolved") from error
+            return _profile_root(Path(folder))
 
-    root = await asyncio.to_thread(_resolve, None)
+        root = await asyncio.to_thread(_resolve_planned, None)
+        if root is None:
+            return {"ok": True, "mode": "list", "path": relative, "files": []}
+    else:
+        if project is not None and not (
+            isinstance(project, str) and run.get("mod") == "@" + project
+        ):
+            raise ToolError("bad_args: project does not match the run's project")
+
+        def _resolve(stop: Any) -> Path:
+            del stop
+            return _profile_root(Path(_profiles_dir_for_role(run, "server")))
+
+        root = await asyncio.to_thread(_resolve, None)
 
     def _operate(stop: Any) -> dict[str, Any]:
         del stop
@@ -9252,7 +9322,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     @app.tool(
         description=(
             "List, read or write one file under the SERVER profile of the "
-            "single run the caller's lease owns. Python only: this never calls "
+            "single run the caller's lease owns, or, with project and no run "
+            "of the lease, under the server profile that project's next run "
+            "will have. project is the project name of dayz_test_run. That "
+            "profile is kept between runs of the project, so what is written "
+            "before a run is still there for the next ones until someone "
+            "overwrites it; this tool does not delete. The lease is needed. "
+            "Python only: this never calls "
             "the bridge. mode is list, read or write. path is relative to that "
             "profile. read and list use the read globs of a mod adapter's "
             "profile_paths; write uses the write globs. deny always wins, and "
@@ -9267,7 +9343,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "bad_args, path_not_allowed, file_too_large, file_not_found, "
             "file_not_utf8, profile_io_error (an ordinary OS failure, such as "
             "a file the game holds open), lease_required, no_active_run, "
-            "profile_unresolved, live_profile_refused, platform_unsupported."
+            "bad_project, profile_unresolved, live_profile_refused, "
+            "platform_unsupported."
         )
     )
     async def profile_file(
@@ -9275,9 +9352,15 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         path: StrictStr,
         # Bare str so FastMCP pre_parse_json leaves JSON-looking text as text.
         content: str = None,
+        project: str = None,
     ) -> dict[str, Any]:
         return await execute_profile_file(
-            runtime, mode=mode, path=path, content=content, config=config
+            runtime,
+            mode=mode,
+            path=path,
+            content=content,
+            config=config,
+            project=project,
         )
 
     @app.tool(
