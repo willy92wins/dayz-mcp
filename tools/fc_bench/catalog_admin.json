@@ -122,6 +122,12 @@
           },
           "run_id": {
             "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "pattern": {
+            "type": "string"
           }
         }
       }
