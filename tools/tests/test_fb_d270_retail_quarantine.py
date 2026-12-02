@@ -711,6 +711,9 @@ class _ToolCase(unittest.IsolatedAsyncioTestCase):
         self.closes_after: int | None = None
         self.claims: list[bool] = []
         self.launches = 0
+        self.builds: list[object] = []
+        # What the launches answer, in order; the last one repeats.
+        self.answers = ["launched"]
 
         async def session_status(**_kwargs: object) -> dict[str, object]:
             await asyncio.sleep(0)
@@ -790,8 +793,31 @@ class RunToolTest(_ToolCase):
             kwargs.setdefault("poll_interval_s", 0.05)
             return await _REAL_EXECUTE_WAIT_FOR_BOX(client, wait_s, **kwargs)
 
-        async def launched(_client, **_kwargs: object) -> dict[str, object]:
+        async def launched(_client, **kwargs: object) -> dict[str, object]:
             self.launches += 1
+            self.builds.append(kwargs.get("build"))
+            answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+            if answer != "launched":
+                # The retail opened after the grant: during the build, or
+                # between the claim and the start.
+                if answer == "retail_present":
+                    self.daemon.probe = _RETAIL
+                return {
+                    "status": "failed",
+                    "project": "ExampleMod",
+                    "mode": "server",
+                    "run_id": None,
+                    "phase": "executing",
+                    "elapsed_s": 240.0,
+                    "artifacts_paths": [],
+                    "error_code": "retail_quarantine",
+                    "cleanup_degraded": False,
+                    "reason": None,
+                    "build_completed": kwargs.get("build") is True,
+                    "retail_reason": answer,
+                    "retail_processes": _RETAIL_PROCESSES if answer == "retail_present" else [],
+                    "remediation": "the fixed text",
+                }
             return {
                 "status": "succeeded",
                 "project": "ExampleMod",
@@ -863,6 +889,57 @@ class RunToolTest(_ToolCase):
         self.assertNotIn("retail_reason", payload)
         self.assertNotIn("retail_processes", payload)
         self.assertEqual(self.launches, 0)
+
+    @slow_test
+    async def test_queue_waits_again_for_a_retail_that_opened_after_the_grant(self) -> None:
+        # As for another occupant that takes the box during the build (3997):
+        # back to the FIFO within the same budget, and no second build.
+        self.answers = ["retail_present", "launched"]
+        self.closes_after = 3
+
+        payload = await self._run(on_busy="queue", wait_for_box_s=10.0, build=True)
+
+        self.assertEqual(payload["status"], "succeeded")
+        self.assertIs(payload["box_requeued"], True)
+        self.assertEqual((self.launches, self.builds), (2, [True, False]))
+        self.assertEqual(self.claims, [False, False])
+        self.assertNotIn("retail_reason", payload)
+        self._assert_fifo_left()
+        self.daemon.assert_untouched(self)
+
+    @slow_test
+    async def test_a_retail_that_opened_after_the_grant_and_stays_runs_the_wait_out(self) -> None:
+        self.answers = ["retail_present"]
+
+        payload = await self._run(on_busy="queue", wait_for_box_s=0.6)
+
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["error_code"], "active_run_exists")
+        self.assertEqual(payload["retail_reason"], "retail_present")
+        self.assertEqual(payload["retail_processes"], _RETAIL_PROCESSES)
+        self.assertIs(payload["box_requeued"], True)
+        self.assertEqual((self.launches, self.claims), (1, [False]))
+        self._assert_fifo_left()
+
+    async def test_a_named_refusal_that_waiting_cannot_end_is_answered_at_once(self) -> None:
+        # Without queue, or with a probe that saw no retail: the box reads
+        # free, so there is nothing to wait for.
+        for reason, arguments in (
+            ("retail_present", {}),
+            ("probe_unknown", {"on_busy": "queue", "wait_for_box_s": 5.0}),
+            ("no_probe", {"on_busy": "queue", "wait_for_box_s": 5.0}),
+        ):
+            with self.subTest(reason=reason, **arguments):
+                self.daemon.probe = _FREE
+                self.launches = 0
+                self.answers = [reason]
+                payload = await self._run(**arguments)
+                self.assertEqual(payload["error_code"], "retail_quarantine")
+                self.assertEqual(payload["retail_reason"], reason)
+                self.assertEqual(payload["remediation"], "the fixed text")
+                self.assertEqual(self.launches, 1)
+                self.assertNotIn("box_requeued", payload)
+                self._assert_fifo_left()
 
     async def test_queue_without_a_retail_claims_and_launches_as_before(self) -> None:
         payload = await self._run(on_busy="queue", wait_for_box_s=5.0)
