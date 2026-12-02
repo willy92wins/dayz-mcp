@@ -320,6 +320,8 @@ COERCIBLE_ALLOWLIST.update(
             "keeps this key coercible so a numeric branch cannot hide"
         ),
         ("logs_since", "run_id"): _OPTIONAL_ID,
+        ("logs_since", "role"): _ENUM_LIKE_STR,
+        ("logs_since", "pattern"): "free text substring",
         ("notify_players", "title"): "free text title",
         ("notify_players", "detail"): "free text body",
         ("notify_players", "icon"): "free text icon",

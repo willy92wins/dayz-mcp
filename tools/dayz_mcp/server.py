@@ -9306,13 +9306,24 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "lines and keep that marker, or use wait_for(log_matches), whose "
             "window is measured from EOF. The mod probe writes to "
             "script_<date>.log, not to the .RPT: a positive control searched "
-            "only in the RPT reads as zero."
+            "only in the RPT reads as zero. Pass role as server, client or "
+            "offline to read only that side's profiles (offline is the "
+            "client side). Pass pattern as a literal, case-sensitive "
+            "substring to return only lines containing it; max_lines then "
+            "counts only matching lines."
         )
     )
     async def logs_since(
         marker: str | dict[str, Any] | None = None,
         max_lines: StrictInt = 200,
         run_id: str | None = None,
+        # Not `StrictStr | None`: FastMCP pre-parses a JSON-looking string
+        # whose annotation is not plain `str`, so "null" would become None
+        # and "{}" a dict before the bad_args checks below run. `str = None`
+        # keeps the annotation exactly `str`; Pydantic does not validate the
+        # default, so omission still arrives as None.
+        role: str = None,
+        pattern: str = None,
     ) -> dict[str, Any]:
         """Drain RPT, script and .ADM logs since a previous marker.
 
@@ -9321,6 +9332,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         the encoded JSON string, or the decoded dict
         ``{path: [offset, size, identity]}``. The response ``marker`` stays
         the encoded JSON string so existing consumers keep parsing it.
+
+        ``role`` keeps only one side's profile folders, as in
+        ``wait_for(log_matches, role=...)``. ``pattern`` is a literal,
+        case-sensitive substring, never a regex.
         """
         if (
             not isinstance(max_lines, int)
@@ -9330,8 +9345,26 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             raise ToolError(
                 _bad_args("max_lines", max_lines, "be an int from 1 to 2000")
             )
+        if role is not None and role not in _PROFILE_ROLE_PARENT:
+            raise ToolError('bad_args: role must be "server", "client" or "offline"')
+        if pattern is not None and (
+            not isinstance(pattern, str) or pattern == "" or len(pattern) > 200
+        ):
+            raise ToolError(
+                _bad_args(
+                    "pattern", pattern, "be a non-empty string of at most 200 characters"
+                )
+            )
         client = _client_runtime()
-        marker_key = run_id if run_id is not None else "__all__"
+        base_marker_key = run_id if run_id is not None else "__all__"
+        if role is None and pattern is None:
+            marker_key = base_marker_key
+        else:
+            # A filtered read keeps its own session cursor, so it never
+            # consumes lines of an unfiltered one, nor the reverse.
+            marker_key = json.dumps(
+                [base_marker_key, role, pattern], separators=(",", ":")
+            )
         source = (
             log_marker_state.get(marker_key, "")
             if marker is None
@@ -9346,15 +9379,56 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         runs = [item for item in (status.get("runs") or []) if isinstance(item, dict)]
         if run_id is not None:
             runs = [item for item in runs if item.get("run_id") == run_id]
-        candidates = [
-            item.get("profiles") for item in runs if item.get("profiles")
-        ]
-        if not candidates:
-            raise ToolError("no_active_run")
-        profiles = _profile_dirs_from_runs(runs)
-        if not profiles:
-            raise ToolError("bad_profiles")
-        start_epoch = _run_start_epoch(runs)
+        if role is not None:
+            # Each active run keeps its own launch window: a global window
+            # over every run would drop an older run's logs when a newer run
+            # lacks this side, and a retired run is not an active side.
+            profile_windows: list[tuple[str, float | None]] = []
+            for run in runs:
+                processes = run.get("processes")
+                launched: set[str] = set()
+                if isinstance(processes, list):
+                    for proc in processes:
+                        role_name = (
+                            proc.get("role")
+                            if isinstance(proc, dict)
+                            else getattr(proc, "role", None)
+                        )
+                        if isinstance(role_name, str) and role_name:
+                            launched.add(role_name)
+                if role == "server":
+                    eligible = "server" in launched
+                else:
+                    eligible = bool(launched & {"client", "offline"})
+                if not eligible:
+                    continue
+                try:
+                    run_profiles = _filter_profiles_for_role(
+                        _profile_dirs_from_runs([run]), role
+                    )
+                except ToolError as error:
+                    if str(error) != "profile_unresolved":
+                        raise
+                    continue
+                run_start = _run_start_epoch([run])
+                profile_windows.extend(
+                    (profiles_dir, run_start) for profiles_dir in run_profiles
+                )
+            if not profile_windows:
+                raise ToolError("profile_unresolved")
+        else:
+            candidates = [
+                item.get("profiles") for item in runs if item.get("profiles")
+            ]
+            if not candidates:
+                raise ToolError("no_active_run")
+            profiles = _profile_dirs_from_runs(runs)
+            if not profiles:
+                raise ToolError("bad_profiles")
+            start_epoch = _run_start_epoch(runs)
+            profile_windows = [
+                (profiles_dir, start_epoch) for profiles_dir in profiles
+            ]
 
         files: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
@@ -9362,13 +9436,16 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         updated = dict(markers)
         # Only logs from this launch: DayZ writes the RPT and the script log
         # CONCURRENTLY, and a profiles dir also holds months of older files.
-        for profiles_dir in profiles:
+        for profiles_dir, start_epoch in profile_windows:
             for log_path in _current_launch_logs(profiles_dir, start_epoch):
                 if remaining <= 0:
                     break
                 try:
                     result = log_tail.read_since(
-                        log_path, markers.get(log_path), max_lines=remaining
+                        log_path,
+                        markers.get(log_path),
+                        max_lines=remaining,
+                        pattern=pattern,
                     )
                 except log_tail.LogTailError as exc:
                     errors.append({"path": log_path, "error": str(exc)})
@@ -9377,7 +9454,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 # withholds lines for the next call instead of skipping them.
                 updated[log_path] = result["marker"]
                 remaining -= len(result["lines"])
-                if not result["lines"] and not result["rotated"]:
+                # A truncated filtered file is listed even with no match:
+                # dropping it would make a byte cap look like nothing new.
+                if (
+                    not result["lines"]
+                    and not result["rotated"]
+                    and not (pattern is not None and result["truncated"])
+                ):
                     continue
                 files.append(
                     {

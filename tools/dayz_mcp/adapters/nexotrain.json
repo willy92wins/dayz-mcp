@@ -1,0 +1,17 @@
+{
+  "classes": [],
+  "types": [],
+  "family": "ground",
+  "fields": {},
+  "controls": {},
+  "profile_paths": {
+    "read": [
+      "NexoTrain/*/*.jsonl"
+    ],
+    "write": [],
+    "deny": []
+  },
+  "log_tags": [
+    "[NT]"
+  ]
+}

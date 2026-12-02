@@ -295,6 +295,7 @@ def read_since(
     *,
     max_bytes: int = MAX_TAIL_BYTES,
     max_lines: int | None = None,
+    pattern: str | None = None,
 ) -> dict[str, object]:
     """Read what was appended since `marker`.
 
@@ -307,6 +308,11 @@ def read_since(
     `max_lines` caps what is RETURNED, and the returned marker advances only to
     the end of the lines actually handed over -- capping output while reporting a
     marker past the withheld lines would drop them silently on the next call.
+
+    `pattern` is a literal, case-sensitive substring, never a regex: only lines
+    containing it are returned and `max_lines` counts only those. The marker
+    then advances to the end of the last line examined, matching or not, and
+    never past a matching line the cap withheld, so a later call still sees it.
 
     Line terminator is LF; CRLF works because it ends in LF. A file using lone CR
     would not be split, which DayZ on Windows does not produce.
@@ -331,6 +337,10 @@ def read_since(
                 # Keep the NEWEST bytes: on a burst the tail diagnoses the run.
                 start = size - max_bytes
                 truncated = True
+            starts_inside_line = False
+            if pattern is not None and start > 0:
+                handle.seek(start - 1)
+                starts_inside_line = handle.read(1) != b"\n"
             handle.seek(start)
             payload = handle.read(max_bytes)
             new_identity = _identity_for_window(
@@ -352,18 +362,49 @@ def read_since(
     # consumer cannot detect.
     last_newline = payload.rfind(b"\n")
     complete = b"" if last_newline == -1 else payload[: last_newline + 1]
-    if max_lines is not None:
-        cut = 0
-        for _ in range(max_lines):
-            nxt = complete.find(b"\n", cut)
-            if nxt == -1:
+    if pattern is None:
+        if max_lines is not None:
+            cut = 0
+            for _ in range(max_lines):
+                nxt = complete.find(b"\n", cut)
+                if nxt == -1:
+                    break
+                cut = nxt + 1
+            if cut < len(complete):
+                truncated = True
+            complete = complete[:cut]
+        consumed = start + len(complete)
+        lines = complete.decode("utf-8", errors="replace").splitlines()
+    else:
+        lines = []
+        examined = 0
+        position = 0
+        if starts_inside_line:
+            # The window cut this line: its fragment is not a line, so it is
+            # never matched, but the marker still advances over it.
+            first_newline = complete.find(b"\n")
+            if first_newline != -1:
+                position = first_newline + 1
+                examined = position
+        while position < len(complete):
+            newline = complete.find(b"\n", position)
+            if newline == -1:
                 break
-            cut = nxt + 1
-        if cut < len(complete):
-            truncated = True
-        complete = complete[:cut]
-    consumed = start + len(complete)
-    lines = complete.decode("utf-8", errors="replace").splitlines()
+            text = complete[position:newline].decode("utf-8", errors="replace")
+            if text.endswith("\r"):
+                text = text[:-1]
+            if (
+                pattern in text
+                and max_lines is not None
+                and len(lines) >= max_lines
+            ):
+                truncated = True
+                break
+            examined = newline + 1
+            if pattern in text:
+                lines.append(text)
+            position = newline + 1
+        consumed = start + examined
     return {
         "path": str(file_path),
         "lines": lines,
