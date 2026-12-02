@@ -7075,6 +7075,26 @@ def _run_protected_stop(run_id: str, notice: dict[str, Any]) -> dict[str, Any]:
     return failed
 
 
+def _retail_box_fields(box: object) -> dict[str, Any]:
+    """The two retail fields a wait that ran out adds, from the box it saw."""
+    if not isinstance(box, dict) or box.get("reason") != "retail_quarantine":
+        return {}
+    processes = box.get("retail_processes")
+    rows: list[dict[str, Any]] = []
+    if isinstance(processes, list):
+        for item in processes:
+            if not isinstance(item, dict):
+                continue
+            pid = item.get("pid")
+            name = item.get("name")
+            if not isinstance(pid, int) or isinstance(pid, bool):
+                continue
+            if not isinstance(name, str):
+                continue
+            rows.append({"pid": pid, "name": name})
+    return {"retail_reason": "retail_present", "retail_processes": rows}
+
+
 def _failed_active_run_result(
     *,
     project: str,
@@ -8608,19 +8628,17 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 ticket = waited.get("ticket")
                 box_ticket = ticket if isinstance(ticket, str) else None
                 if not waited.get("ok"):
-                    return annotated(
-                        wait_failed(
-                            waited,
-                            _failed_active_run_result(
-                                project=project,
-                                mode=mode,
-                                box=waited.get("box"),
-                                started=started,
-                                caller_session=caller_session,
-                                port=port,
-                            ),
-                        )
+                    failed = _failed_active_run_result(
+                        project=project,
+                        mode=mode,
+                        box=waited.get("box"),
+                        started=started,
+                        caller_session=caller_session,
+                        port=port,
                     )
+                    if waited.get("error") is None:
+                        failed.update(_retail_box_fields(waited.get("box")))
+                    return annotated(wait_failed(waited, failed))
                 if box_ticket:
                     claim_task = asyncio.create_task(
                         _heartbeat_box_claim(client, box_ticket)
@@ -8889,6 +8907,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     failed = wait_failed(
                         waited, refused_answer(result, seen, admitted_box)
                     )
+                    if waited.get("error") is None:
+                        failed.update(_retail_box_fields(seen))
                     failed["box_requeued"] = True
                     return annotated(failed)
                 if box_ticket:

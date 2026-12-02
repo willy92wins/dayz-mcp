@@ -2540,6 +2540,59 @@ _WORKER_INTERNAL_FAILURE_REMEDIATION = (
     "classify, and it reports no exception class. Retry once; if it fails "
     "the same way, report it with pipeline_feedback (tool, args, error)."
 )
+_RETAIL_QUARANTINE = "retail_quarantine"
+_RETAIL_REASONS = frozenset(
+    {"retail_present", "probe_unknown", "probe_error", "probe_malformed", "no_probe"}
+)
+_RETAIL_QUARANTINE_REMEDIATION = (
+    "a retail DayZ is running on this machine, or the probe that looks for one "
+    "could not see; the MCP never closes it; close it, or wait for it with "
+    'on_busy="queue"'
+)
+
+
+def _retail_processes(value: object) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    if not isinstance(value, list):
+        return rows
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        pid = item.get("pid")
+        name = item.get("name")
+        if not isinstance(pid, int) or isinstance(pid, bool):
+            continue
+        if not isinstance(name, str):
+            continue
+        rows.append({"pid": pid, "name": name})
+    return rows
+
+
+def _retail_refusal_for_call(
+    status: object, session_id: str, started_at: float
+) -> tuple[str, list[dict[str, object]]] | None:
+    """The quarantine refusal of this call's session, newer than this call."""
+    if not session_id or not isinstance(status, dict):
+        return None
+    refusal = status.get("retail_refusal")
+    if not isinstance(refusal, dict):
+        return None
+    if refusal.get("session_id") != session_id:
+        return None
+    reason = refusal.get("reason")
+    if not isinstance(reason, str) or reason not in _RETAIL_REASONS:
+        return None
+    age = refusal.get("age_s")
+    if (
+        isinstance(age, bool)
+        or not isinstance(age, (int, float))
+        or not math.isfinite(float(age))
+        or age < 0
+    ):
+        return None
+    if age > time.monotonic() - started_at:
+        return None
+    return str(reason), _retail_processes(refusal.get("processes"))
 
 
 def _server_start_hung(status: object, run_id: str | None) -> bool:
@@ -2609,6 +2662,7 @@ async def _execute_request(
     server_boot_floor_s: float | None = None
     focus_reached = False
     focus_set = False
+    retail_refusal: tuple[str, list[dict[str, object]]] | None = None
 
     async def report(stage: str, message: str | None = None) -> None:
         if progress_cb is not None:
@@ -2691,8 +2745,17 @@ async def _execute_request(
         except Exception:
             failed_status = None
         if isinstance(failed_status, dict):
+            session_id = str(
+                getattr(getattr(runtime, "identity", None), "session_id", "") or ""
+            )
+            refusal = _retail_refusal_for_call(
+                failed_status, session_id, started_at
+            )
             reason = failed_status.get("last_start_error")
-            if type(reason) is str and reason:
+            if refusal is not None:
+                retail_refusal = refusal
+                terminal = replace(terminal, error_code=_RETAIL_QUARANTINE)
+            elif type(reason) is str and reason and reason != _RETAIL_QUARANTINE:
                 terminal = replace(terminal, error_code=reason)
     if not terminal.ok and terminal.error_code == "readiness_timeout":
         try:
@@ -2929,6 +2992,10 @@ async def _execute_request(
         server_boot=server_boot_report,
         client_exit=client_exit,
     )
+    if retail_refusal is not None and terminal.error_code == _RETAIL_QUARANTINE:
+        result["retail_reason"] = retail_refusal[0]
+        result["retail_processes"] = retail_refusal[1]
+        result["remediation"] = _RETAIL_QUARANTINE_REMEDIATION
     if public_mode == "stop":
         result.pop("client_exit", None)
     if focus_reached:
