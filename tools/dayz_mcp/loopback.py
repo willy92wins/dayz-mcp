@@ -767,6 +767,20 @@ def _box_payload(state: "ServerState", session_id: str = "") -> dict:
     if reservation is not None:
         occupancy["reservation"] = reservation
         occupancy["occupied"] = True
+    # A retail DayZ is not a managed run, but it holds the box as one does.
+    # The unreadable queue keeps its own reason: its callers check it by name.
+    from dayz_mcp.process_lifecycle import retail_probe_verdict
+
+    retail_reason, retail_processes = retail_probe_verdict(
+        getattr(state, "retail_probe", None)
+    )
+    if (
+        retail_reason == "retail_present"
+        and occupancy.get("reason") != "box_queue_unreadable"
+    ):
+        occupancy["occupied"] = True
+        occupancy["reason"] = "retail_quarantine"
+        occupancy["retail_processes"] = retail_processes
     if "occupied" not in occupancy:
         occupancy["occupied"] = True
     if "runs" not in occupancy:
@@ -9354,27 +9368,12 @@ class ServerState:
 
     def _retail_quarantine_reason(self) -> str | None:
         probe = self.retail_probe
-        if probe is None:
-            if self.coordination is not None:
-                return "no_probe"
+        if probe is None and self.coordination is None:
             return None
-        try:
-            result = probe()
-        except Exception:
-            return "probe_error"
-        if not isinstance(result, dict):
-            return "probe_malformed"
-        known = result.get("known")
-        if known is False:
-            return "probe_unknown"
-        if known is not True:
-            return "probe_malformed"
-        processes = result.get("processes")
-        if not isinstance(processes, list):
-            return "probe_malformed"
-        if processes:
-            return "retail_present"
-        return None
+        from dayz_mcp.process_lifecycle import retail_probe_verdict
+
+        reason, _processes = retail_probe_verdict(probe)
+        return reason
 
     def set_poll_delay(self, delay_ms: int) -> tuple[int, dict]:
         if delay_ms < 0 or delay_ms > 5000:
@@ -10740,6 +10739,16 @@ class Handler(BaseHTTPRequestHandler):
             wait_flag = body.get("box_wait") is True
             done_flag = body.get("box_wait_done") is True
             claim_flag = body.get("box_wait_claim") is True
+            if claim_flag:
+                from dayz_mcp.process_lifecycle import retail_probe_verdict
+
+                reason, _processes = retail_probe_verdict(
+                    getattr(self.state, "retail_probe", None)
+                )
+                if reason == "retail_present":
+                    # The retail opened after the free read: keep the ticket
+                    # in the queue and answer as the same touch without a claim.
+                    claim_flag = False
             ticket = body.get("box_ticket")
             start_ticket = body.get("box_start_ticket")
             if isinstance(start_ticket, str) and start_ticket:
