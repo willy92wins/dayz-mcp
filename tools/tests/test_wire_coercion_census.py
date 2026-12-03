@@ -345,6 +345,10 @@ COERCIBLE_ALLOWLIST.update(
         ("profile_file", "content"): (
             "free file content kept a bare str so FastMCP does not pre-parse it"
         ),
+        ("profile_file", "project"): (
+            "project name kept a bare str so FastMCP does not pre-parse it; matched "
+            "exactly against the sealed policy"
+        ),
         ("scene_raycast", "method"): _ENUM_LIKE_STR,
         ("scene_raycast", "ignore"): _ENUM_LIKE_STR,
         ("scene_raycast", "intersect"): _ENUM_LIKE_STR,

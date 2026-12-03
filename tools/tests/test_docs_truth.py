@@ -814,7 +814,8 @@ class NamespaceSourceMismatchDocsTest(unittest.TestCase):
             dayz_test_worker.WORKER_ERROR_CODES,
         )
         server = _doc("tools/dayz_mcp/server.py")
-        description = server[server.index("async def dayz_test_run") - 2500 : server.index("async def dayz_test_run")]
+        end = server.index("async def dayz_test_run")
+        description = server[server.rindex("@app.tool(", 0, end) : end]
         self.assertIn("build_namespace_source_mismatch", description)
         self.assertIn("ignoring ASCII case", description)
         self.assertIn("pack_only=true", description)

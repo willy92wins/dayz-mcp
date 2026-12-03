@@ -1416,8 +1416,12 @@ def _parse_policy(value: object) -> tuple[SealedRequestProjectPolicy, ...]:
             "mod_roots",
         }
         if type(project) is not dict or not _policy_keys <= set(project) <= _policy_keys | {
-            "attestation"
+            "attestation",
+            "allow_retail_server",
         }:
+            _invalid()
+        allow_retail_server = project.get("allow_retail_server", False)
+        if "allow_retail_server" in project and allow_retail_server is not True:
             _invalid()
         attestation = None
         if "attestation" in project:
@@ -1447,6 +1451,7 @@ def _parse_policy(value: object) -> tuple[SealedRequestProjectPolicy, ...]:
             mission_roots=tuple(item.path for item in mission_roots),
             mod_roots=tuple(item.path for item in mod_roots),
             attestation=attestation,
+            allow_retail_server=allow_retail_server,
         )
         sealed = SealedRequestProjectPolicy(
             policy=public,

@@ -46,11 +46,13 @@ READY_REASONS = frozenset({
     "instance_peer_collision",
     "legacy_unbound",
     "creation_time_unreadable",
+    "bridge_disabled",
 })
 # Public tools named when ready is false. Never lifecycle_status.
 # OK payloads do not get next_step here.
 _READY_NEXT_TOOLS: dict[str, str] = {
     "no_run": "dayz_test_run",
+    "bridge_disabled": "dayz_test_stop",
     "binding_not_ready": "bridge_status",
     "server_poll_stale": "bridge_status",
     "client_not_polling": "bridge_status",
@@ -151,6 +153,8 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
     not server_poll_stale: leftover last_poll_age_s from a dead pre-launch
     peer must not look like a failed live server (fb-20260917-100411-5edf).
     """
+    if status.get("no_bridge") is True:
+        return {"ready": False, "reason": "bridge_disabled"}
     server = status.get("server_peer") if isinstance(status.get("server_peer"), dict) else {}
     client = status.get("client_peer") if isinstance(status.get("client_peer"), dict) else {}
     s_age = server.get("last_poll_age_s")
@@ -210,6 +214,8 @@ def _server_read_ready(status: dict[str, Any]) -> dict[str, Any]:
     runs. The client's poll age only names no_run, as there, when neither peer
     has polled.
     """
+    if status.get("no_bridge") is True:
+        return {"ready": False, "reason": "bridge_disabled"}
     server = status.get("server_peer") if isinstance(status.get("server_peer"), dict) else {}
     client = status.get("client_peer") if isinstance(status.get("client_peer"), dict) else {}
     s_age = server.get("last_poll_age_s")

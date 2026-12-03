@@ -62,6 +62,7 @@ _REMOTE_ERROR_CODES = frozenset({
     "binding_changed",
     "broker_infrastructure_missing",
     "bridge_capability_missing",
+    "bridge_disabled",
     "bad_content_length",
     "bad_id",
     "bad_json",

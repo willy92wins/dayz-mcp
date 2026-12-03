@@ -179,7 +179,13 @@ def _semantic_policies() -> tuple[dayz_test_request.RequestProjectPolicy, ...]:
         allowed = {
             "default_base_mods", "default_source", "dev_root", "mission_roots", "mod", "mod_roots"
         }
-        if not isinstance(project, dict) or not allowed <= set(project) <= allowed | {"attestation"}:
+        if not isinstance(project, dict) or not allowed <= set(project) <= allowed | {
+            "attestation",
+            "allow_retail_server",
+        }:
+            raise RuntimeError("request_policy_invalid")
+        allow_retail_server = project.get("allow_retail_server", False)
+        if "allow_retail_server" in project and allow_retail_server is not True:
             raise RuntimeError("request_policy_invalid")
         attestation = None
         if "attestation" in project:
@@ -196,6 +202,7 @@ def _semantic_policies() -> tuple[dayz_test_request.RequestProjectPolicy, ...]:
                 mission_roots=tuple(item["path"] for item in project["mission_roots"]),
                 mod_roots=tuple(item["path"] for item in project["mod_roots"]),
                 attestation=attestation,
+                allow_retail_server=allow_retail_server,
             )
         )
     return tuple(policies)

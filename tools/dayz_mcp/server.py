@@ -6,6 +6,7 @@ import concurrent.futures
 import inspect
 import json
 import math
+import ntpath
 import os
 import re
 import stat
@@ -1834,6 +1835,22 @@ class Runtime:
 
 class _CallBudgetExpired(Exception):
     """``ClientRuntime._call`` had no time left to start this HTTP hop."""
+
+
+def _status_confirms_lease(status: object, lease_id: object) -> bool:
+    """Whether a /session/status reply names this lease as the active one.
+
+    The daemon ends a lease without telling the client, so its answer is the
+    only proof the call may go on. Anything else, an unreadable reply
+    included, is not confirmation.
+    """
+
+    own = status.get("self") if isinstance(status, dict) else None
+    if not isinstance(own, dict) or own.get("state") != "active":
+        return False
+    if not isinstance(lease_id, str) or not lease_id:
+        return False
+    return own.get("lease_id") == lease_id
 
 
 def _status_disowns_lease(status: object, lease_id: object) -> bool:
@@ -4998,13 +5015,18 @@ def _caller_session_id(runtime: Any) -> str:
     return session
 
 
-async def _lifecycle_runs(runtime: Any) -> list[dict[str, Any]]:
+async def _lifecycle_status(runtime: Any) -> Any:
     status_fn = getattr(runtime, "lifecycle_status", None)
     if status_fn is None:
         raise ToolError("no_active_run")
     status = status_fn()
     if inspect.isawaitable(status):
         status = await status
+    return status
+
+
+async def _lifecycle_runs(runtime: Any) -> list[dict[str, Any]]:
+    status = await _lifecycle_status(runtime)
     if not isinstance(status, dict):
         raise ToolError("no_active_run")
     runs = status.get("runs") or []
@@ -5194,6 +5216,21 @@ def _profile_reparse(info: os.stat_result) -> bool:
     if stat.S_ISLNK(info.st_mode):
         return True
     return bool(getattr(info, "st_file_attributes", 0) & _REPARSE_ATTRIBUTE)
+
+
+def _plain_profile_dir(path: Path) -> bool | None:
+    """True for a plain directory, False for another entry, None if absent.
+
+    lstat is used so a junction whose target is gone still counts as present.
+    """
+
+    try:
+        info = _profile_lstat(path)
+    except ToolError:
+        return False
+    if info is None:
+        return None
+    return not _profile_reparse(info) and stat.S_ISDIR(info.st_mode)
 
 
 def _profile_directory(root: Path, path: Path) -> Path:
@@ -5593,15 +5630,64 @@ def _profile_file_io(root: Path, mode: str, parts: tuple[str, ...], relative: st
     }
 
 
+def _planned_profiles_dir(project: str) -> str:
+    """Server profile folder a project's next run will have, from sealed policy."""
+
+    policies = dayz_test_tool._load_sealed_policies()
+    if policies is None:
+        raise ToolError("profile_unresolved")
+    matches = [item for item in policies if item.mod == project]
+    if len(matches) != 1:
+        raise ToolError("bad_project: project is not in the sealed policy")
+    policy = matches[0]
+    try:
+        roots = dayz_test_tool._start_role_roots()
+        leaf = dayz_test_tool._planned_profile_leaf()
+    except dayz_test_tool.DayzTestToolError as error:
+        raise ToolError("profile_unresolved") from error
+    if not roots:
+        raise ToolError("profile_unresolved")
+    root = roots.get("server")
+    if not isinstance(root, str) or not root:
+        raise ToolError("profile_unresolved")
+    candidates = dayz_test_tool._artifact_candidates(policy, leaf)
+    if candidates is None:
+        raise ToolError("profile_unresolved")
+    folder = ntpath.join(policy.dev_root, root, leaf)
+    folder_norm = ntpath.normcase(ntpath.normpath(folder))
+    if not any(
+        ntpath.normcase(ntpath.normpath(candidate)) == folder_norm
+        for candidate in candidates
+    ):
+        raise ToolError("profile_unresolved")
+    if not log_tail.is_allowed_profiles_dir(folder):
+        raise ToolError("profile_unresolved")
+    dev_root = Path(policy.dev_root)
+    # A junction above the dev root redirects it, so check each folder
+    # below the drive down to the dev root, as dayz_test_run does.
+    current = Path(dev_root.anchor)
+    for part in dev_root.parts[1:]:
+        current /= part
+        if _plain_profile_dir(current) is not True:
+            raise ToolError("profile_unresolved")
+    if _plain_profile_dir(dev_root / root) is not True:
+        raise ToolError("profile_unresolved")
+    # A missing profile is the next run's to make; a present one must be real.
+    if _plain_profile_dir(Path(folder)) is False:
+        raise ToolError("profile_unresolved")
+    return folder
+
+
 async def execute_profile_file(
     runtime: Any,
     *,
     mode: str,
     path: str,
     content: Any = None,
+    project: Any = None,
     config: Any = None,
 ) -> dict[str, Any]:
-    """List, read or write one file under the owned run's server profile.
+    """List, read or write one file under a run's or a project's server profile.
 
     Python only: the bridge is never called. Policy runs before any profile
     IO, and a path outside an adapter glob is refused without revealing
@@ -5640,13 +5726,67 @@ async def execute_profile_file(
         raise ToolError(LIVE_PROFILE_REFUSED)
     _token, lease_id = _held_lease(runtime)
     session = _caller_session_id(runtime)
-    run = _one_owned_run(await _lifecycle_runs(runtime), session, lease_id)
+    if project is None:
+        run = _one_owned_run(await _lifecycle_runs(runtime), session, lease_id)
+    else:
+        status = await _lifecycle_status(runtime)
+        runs = status.get("runs") if isinstance(status, dict) else None
+        if not isinstance(runs, list):
+            # Only a list of runs can show the lease has none of its own.
+            raise ToolError("no_active_run")
+        rows = [item for item in runs if isinstance(item, dict)]
+        try:
+            run = _one_owned_run(rows, session, lease_id)
+        except ToolError as error:
+            if str(error) != "no_active_run":
+                raise
+            run = None
+        if run is None:
+            # A run this code cannot use is not proof there is none: another
+            # session may own it, a person may be playing, or its stop may not
+            # be over. Only EXITED leaves the next profile free.
+            if any(item.get("state") != "EXITED" for item in rows):
+                raise ToolError(
+                    "active_run_exists: stop that run or wait for it to end"
+                )
+            # The daemon ends a lease without telling the client. Before any
+            # path is resolved, its status must still name this lease active.
+            if not _status_confirms_lease(await runtime.session_status(), lease_id):
+                raise ToolError("lease_required")
 
-    def _resolve(stop: Any) -> Path:
-        del stop
-        return _profile_root(Path(_profiles_dir_for_role(run, "server")))
+    if run is None:
+        def _resolve_planned(stop: Any) -> Path | None:
+            del stop
+            folder = _planned_profiles_dir(project)
+            if not os.path.exists(folder):
+                if mode == "read":
+                    raise ToolError("file_not_found: profile file is missing")
+                if mode == "list":
+                    return None
+                # The daemon makes the leaf at launch; a write does the same
+                # with one level only, like InstanceBindings.prepare.
+                try:
+                    os.mkdir(folder)
+                except FileExistsError:
+                    pass
+                except OSError as error:
+                    raise ToolError("profile_unresolved") from error
+            return _profile_root(Path(folder))
 
-    root = await asyncio.to_thread(_resolve, None)
+        root = await asyncio.to_thread(_resolve_planned, None)
+        if root is None:
+            return {"ok": True, "mode": "list", "path": relative, "files": []}
+    else:
+        if project is not None and not (
+            isinstance(project, str) and run.get("mod") == "@" + project
+        ):
+            raise ToolError("bad_args: project does not match the run's project")
+
+        def _resolve(stop: Any) -> Path:
+            del stop
+            return _profile_root(Path(_profiles_dir_for_role(run, "server")))
+
+        root = await asyncio.to_thread(_resolve, None)
 
     def _operate(stop: Any) -> dict[str, Any]:
         del stop
@@ -7113,6 +7253,26 @@ def _run_protected_stop(run_id: str, notice: dict[str, Any]) -> dict[str, Any]:
     return failed
 
 
+def _retail_box_fields(box: object) -> dict[str, Any]:
+    """The two retail fields a wait that ran out adds, from the box it saw."""
+    if not isinstance(box, dict) or box.get("reason") != "retail_quarantine":
+        return {}
+    processes = box.get("retail_processes")
+    rows: list[dict[str, Any]] = []
+    if isinstance(processes, list):
+        for item in processes:
+            if not isinstance(item, dict):
+                continue
+            pid = item.get("pid")
+            name = item.get("name")
+            if not isinstance(pid, int) or isinstance(pid, bool):
+                continue
+            if not isinstance(name, str):
+                continue
+            rows.append({"pid": pid, "name": name})
+    return {"retail_reason": "retail_present", "retail_processes": rows}
+
+
 def _failed_active_run_result(
     *,
     project: str,
@@ -8389,6 +8549,29 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "pin the parser and worker) and renewing the registry with "
             "launcher_registry_update. This tree does not install or "
             "replace a live launcher. "
+            "storage_policy=\"keep\" leaves a storage_1 written by another "
+            "mod set in place instead of setting it aside; the next launch "
+            "without it sets that storage aside, whatever mods it loads; the "
+            "answer names storage_policy, and a kept storage is published "
+            "with storage_rotated false and storage_reset_notice "
+            "storage_kept_by_policy when the run recorded it. no_bridge=true "
+            "starts the server without @DayZ_MCP: no bridge folder is "
+            "appended to extra_mods, and the answer reports no_bridge true "
+            "with extra_mods_defaulted []. No bridge tool works during that "
+            "run: they answer bridge_disabled, and no client can join it. "
+            "server_executable=\"retail\" "
+            "starts DayZServer_x64.exe when the project's host policy allows "
+            "it (retail_server_not_allowed otherwise), and the answer reports "
+            "server_executable retail. Because neither of the last two has a "
+            "bridge that announces the server, the call answers succeeded "
+            "only when its script log reached the Mission module, its RPT has "
+            "no termination countdown, and its server process is still alive "
+            "after the wait. server_exited_during_boot means that process was "
+            "gone before it finished loading; server_boot_timeout means it "
+            "stayed alive but did not finish loading or announced its end. In "
+            "both, the run this call started is closed, server_boot_stop says "
+            "whether that close worked, and a failed close names "
+            "dayz_test_stop. "
             f"{GODMODE_DEFAULT_LINE}"
         )
     )
@@ -8420,6 +8603,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         project_mod_override: StrictBool = False,
         connect_host: StrictStr | None = None,
         mod_dir: StrictStr | None = None,
+        storage_policy: StrictStr = "rotate",
+        no_bridge: StrictBool = False,
+        server_executable: StrictStr = "diag",
         client_start_budget_s: StrictFloat | StrictInt | None = None,
         on_busy: StrictStr = "fail",
         focus: StrictStr = "keep",
@@ -8452,6 +8638,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             )
         if focus not in launch_focus.FOCUS_MODES:
             raise ToolError("bad_dayz_test_request:invalid_focus")
+        if storage_policy not in {"rotate", "keep"}:
+            raise ToolError("bad_dayz_test_request:storage_policy_invalid")
+        if server_executable not in {"diag", "retail"}:
+            raise ToolError("bad_dayz_test_request:server_executable_invalid")
         client = _client_runtime()
         # The runtime's monotonic clock (ClientRuntime(time_fn=...)), the one
         # its own call deadlines use; it holds the box wait budget below.
@@ -8460,6 +8650,51 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         box_ticket: str | None = None
         claim_task: asyncio.Task[None] | None = None
         caller_session = str(getattr(client.identity, "session_id", "") or "") or None
+        # An opt-in that the project, the mode or the daemon does not admit is
+        # refused before the box queue, a takeover or a launch. At rest this
+        # reads nothing.
+        try:
+            with _typed_dayz_test_value_errors():
+                await dayz_test_tool.validate_opt_in_request(
+                    client,
+                    project=project,
+                    mode=mode,
+                    mission=mission,
+                    build=build,
+                    clean=clean,
+                    pack_only=pack_only,
+                    preflight=preflight,
+                    run_id=run_id,
+                    extra_mods=extra_mods,
+                    base_mods=base_mods,
+                    server_mods=server_mods,
+                    server_only_mods=server_only_mods,
+                    no_base_mods=no_base_mods,
+                    no_file_patching=no_file_patching,
+                    auto_remediate_steam=auto_remediate_steam,
+                    navmesh_data_server=navmesh_data_server,
+                    server_adminlog=server_adminlog,
+                    port=port,
+                    width=width,
+                    height=height,
+                    player_name=player_name,
+                    server_wait_s=server_wait_s,
+                    project_mod_override=project_mod_override,
+                    connect_host=connect_host,
+                    mod_dir=mod_dir,
+                    storage_policy=storage_policy,
+                    no_bridge=no_bridge,
+                    server_executable=server_executable,
+                )
+        except dayz_test_tool.DayzTestToolError as error:
+            raise ToolError(error.code) from None
+        except ToolError:
+            raise
+        except Exception as exc:
+            # The same boundary a launch failure gets below: the message can
+            # hold host paths, so only the typed name crosses the wire.
+            _log_opaque_failure(client, "dayz_test_run", exc)
+            raise ToolError(_opaque_dayz_test_failure(exc)) from exc
 
         async def report(stage: str, message: str | None) -> None:
             await report_dayz_progress(ctx, stage, message)
@@ -8534,6 +8769,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         connect_host=connect_host,
                         mod_dir=mod_dir,
                         box_ticket=box_ticket,
+                        storage_policy=storage_policy,
+                        no_bridge=no_bridge,
+                        server_executable=server_executable,
                     )
             except dayz_test_tool.DayzTestToolError as error:
                 return error, None
@@ -8668,19 +8906,17 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 ticket = waited.get("ticket")
                 box_ticket = ticket if isinstance(ticket, str) else None
                 if not waited.get("ok"):
-                    return annotated(
-                        wait_failed(
-                            waited,
-                            _failed_active_run_result(
-                                project=project,
-                                mode=mode,
-                                box=waited.get("box"),
-                                started=started,
-                                caller_session=caller_session,
-                                port=port,
-                            ),
-                        )
+                    failed = _failed_active_run_result(
+                        project=project,
+                        mode=mode,
+                        box=waited.get("box"),
+                        started=started,
+                        caller_session=caller_session,
+                        port=port,
                     )
+                    if waited.get("error") is None:
+                        failed.update(_retail_box_fields(waited.get("box")))
+                    return annotated(wait_failed(waited, failed))
                 if box_ticket:
                     claim_task = asyncio.create_task(
                         _heartbeat_box_claim(client, box_ticket)
@@ -8690,6 +8926,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             result: dict[str, Any] | None = None
             evicted_run_id: str | None = None
             requeued = False
+            built_once = False
             async with client.tool_lock:
                 box: dict[str, Any] = {}
                 try:
@@ -8873,6 +9110,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                             and result.get("build_completed") is True
                         ),
                     }
+                built_once = (
+                    isinstance(result, dict)
+                    and result.get("build_completed") is True
+                )
             # The box this launch was admitted over, read under the same lock.
             admitted_box: object = box
             # The box read after a refusal, while this call still holds any
@@ -8883,8 +9124,27 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             while (
                 execute_error is None
                 and isinstance(result, dict)
-                and result.get("error_code") == "active_run_exists"
+                and result.get("error_code")
+                in {"active_run_exists", "retail_quarantine"}
             ):
+                # A retail DayZ that opened after the grant refuses the
+                # start. A call that waited in the FIFO re-enters after each
+                # such refusal; another retail reason has nothing to wait
+                # for and answers as it is.
+                if (
+                    result.get("error_code") == "retail_quarantine"
+                    and result.get("cleanup_degraded") is True
+                ):
+                    # The quarantine may have left this call's run alive: the
+                    # answer is the only place that names it, so requeue nothing.
+                    break
+                retail_now = result.get("error_code") == "retail_quarantine"
+                if retail_now and (
+                    result.get("retail_reason") != "retail_present"
+                    or on_busy != "queue"
+                    or box_wait_deadline is None
+                ):
+                    break
                 box_now = await peek_box()
                 # The DayZ Studio (M1) reservation refused this launch: a call
                 # that waited in the FIFO keeps waiting for the file to go,
@@ -8895,7 +9155,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     on_busy == "queue"
                     and box_wait_deadline is not None
                     and (
-                        reserved_now
+                        retail_now
+                        or reserved_now
                         or (
                             not taken_requeued
                             and box_was_taken(admitted_box, box_now)
@@ -8910,21 +9171,23 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 # left of the wait budget, and launches with build, clean
                 # and pack_only off. The retry runs no takeover: a run
                 # that took the box meanwhile won it. A refusal over the M1
-                # reservation re-enters each time, within the same budget.
+                # reservation re-enters each time, within the same budget, as
+                # does a retail DayZ that opened after the grant.
                 await release_box()
-                await report(
-                    "queued",
-                    "box reserved before launch"
-                    if reserved_now
-                    else "box taken before launch",
-                )
+                if retail_now:
+                    message = "retail DayZ before launch"
+                elif reserved_now:
+                    message = "box reserved before launch"
+                else:
+                    message = "box taken before launch"
+                await report("queued", message)
                 # Measured after the release and the notice, either of
                 # which can take time; nothing left means no second join.
                 remaining_s = box_wait_deadline - clock()
                 if remaining_s <= 0.0:
                     break
                 requeued = True
-                if not reserved_now:
+                if not reserved_now and not retail_now:
                     taken_requeued = True
                 waited = await execute_wait_for_box(
                     client,
@@ -8949,6 +9212,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     failed = wait_failed(
                         waited, refused_answer(result, seen, admitted_box)
                     )
+                    if waited.get("error") is None:
+                        failed.update(_retail_box_fields(seen))
                     failed["box_requeued"] = True
                     return annotated(failed)
                 if box_ticket:
@@ -8958,13 +9223,21 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 admitted_box = waited.get("box")
                 box_now = None
                 async with client.tool_lock:
-                    retry_after_build = result.get("build_completed") is True
+                    # Once an attempt of this call has built, a later one
+                    # never builds or cleans again, whatever requeued it: its
+                    # own answer would say it built nothing and the next one
+                    # would build over that result.
                     retry_body = (
                         dict(BOX_TAKEN_NO_REBUILD)
-                        if retry_after_build
+                        if built_once
                         else {"build": build, "clean": clean, "pack_only": pack_only}
                     )
                     execute_error, result = await execute(retry_body)
+                    if (
+                        isinstance(result, dict)
+                        and result.get("build_completed") is True
+                    ):
+                        built_once = True
             if execute_error is not None:
                 if execute_error.code == "active_run_exists":
                     failed = _failed_active_run_result(
@@ -9312,7 +9585,16 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     @app.tool(
         description=(
             "List, read or write one file under the SERVER profile of the "
-            "single run the caller's lease owns. Python only: this never calls "
+            "single run the caller's lease owns, or, with project and no run "
+            "of the lease, under the server profile that project's next run "
+            "will have. project is the project name of dayz_test_run. That "
+            "profile is kept between runs of the project, so what is written "
+            "before a run is still there for the next ones until someone "
+            "overwrites it; this tool does not delete. The lease is needed. "
+            "With project and no run of the lease, the daemon must confirm "
+            "that lease is active, and any run that is not over (not exactly "
+            "EXITED) is refused: stop that run or wait for it to end. "
+            "Python only: this never calls "
             "the bridge. mode is list, read or write. path is relative to that "
             "profile. read and list use the read globs of a mod adapter's "
             "profile_paths; write uses the write globs. deny always wins, and "
@@ -9327,7 +9609,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "bad_args, path_not_allowed, file_too_large, file_not_found, "
             "file_not_utf8, profile_io_error (an ordinary OS failure, such as "
             "a file the game holds open), lease_required, no_active_run, "
-            "profile_unresolved, live_profile_refused, platform_unsupported."
+            "active_run_exists, bad_project, profile_unresolved, "
+            "live_profile_refused, platform_unsupported."
         )
     )
     async def profile_file(
@@ -9335,9 +9618,15 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         path: StrictStr,
         # Bare str so FastMCP pre_parse_json leaves JSON-looking text as text.
         content: str = None,
+        project: str = None,
     ) -> dict[str, Any]:
         return await execute_profile_file(
-            runtime, mode=mode, path=path, content=content, config=config
+            runtime,
+            mode=mode,
+            path=path,
+            content=content,
+            config=config,
+            project=project,
         )
 
     @app.tool(
@@ -13769,7 +14058,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             registered_tools=await _bridge_tool_names(),
             intended_tools=intended_tool_names,
         )
-        return await _with_tool_registry(payload)
+        result = await _with_tool_registry(payload)
+        if isinstance(payload, dict) and payload.get("no_bridge") is True:
+            result["error_code"] = "bridge_disabled"
+        return result
 
     @app.tool(
         description=(
@@ -15173,7 +15465,12 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 announced = False
                 try:
                     status = await runtime.bridge_status_payload()
-                    announced = _client_peer_announces_command(status, parsed.announce)
+                    if isinstance(status, dict) and status.get("no_bridge") is True:
+                        # No bridge answers the announcement; send the command and
+                        # let the daemon name lease_required or bridge_disabled.
+                        announced = True
+                    else:
+                        announced = _client_peer_announces_command(status, parsed.announce)
                 except Exception:
                     announced = False
                 if not announced:
@@ -15216,7 +15513,12 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         try:
             async with asyncio.timeout(remaining()):
                 status = await runtime.bridge_status_payload()
-            announced = _client_peer_announces_command(status, "action_hold")
+            if isinstance(status, dict) and status.get("no_bridge") is True:
+                # No bridge answers the announcement; send the command and let
+                # the daemon name lease_required or bridge_disabled.
+                announced = True
+            else:
+                announced = _client_peer_announces_command(status, "action_hold")
         except TimeoutError as exc:
             raise ToolError("hold_result_unknown") from exc
         except Exception:
