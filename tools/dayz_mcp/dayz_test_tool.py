@@ -1564,7 +1564,7 @@ async def _collect_server_boot(
                 live_server, _live_client = _liveness_from_status(
                     live_status, run_id
                 )
-                if live_server is False:
+                if live_server is False or _run_is_over(live_status, run_id):
                     break
             remaining = deadline - _server_boot_clock()
             if remaining <= 0.0:
@@ -1661,6 +1661,26 @@ def _liveness_from_status(
         elif role == "client":
             client_alive = alive
     return server_alive, client_alive
+
+
+def _run_is_over(status: object, run_id: str | None) -> bool:
+    """A readable status without a live row means the run is over.
+
+    The daemon's reaper empties the processes of a run whose processes are
+    gone and later drops the row, so an EXITED row and a missing row say the
+    same thing. A status that cannot be read says nothing.
+    """
+    if not isinstance(status, dict) or not run_id:
+        return False
+    runs = status.get("runs")
+    if not isinstance(runs, list) or any(
+        not isinstance(item, dict) for item in runs
+    ):
+        return False
+    for item in runs:
+        if item.get("run_id") == run_id:
+            return item.get("state") == "EXITED"
+    return True
 
 
 @dataclass(frozen=True)
@@ -3027,6 +3047,8 @@ async def _execute_request(
             server_alive, client_alive = _liveness_from_status(
                 closed_status, terminal.run_id
             )
+            if _run_is_over(closed_status, terminal.run_id):
+                server_alive = False
             # The projection read before the close still says the client is
             # up. Mode all republishes it from this post-close status. The
             # bridge snapshot is the one already read (M19: no second read).
@@ -3057,6 +3079,9 @@ async def _execute_request(
         boot_alive, _boot_client = _liveness_from_status(
             boot_status, terminal.run_id
         )
+        if _run_is_over(boot_status, terminal.run_id):
+            # A retired run is a server that is gone, like a dead process.
+            boot_alive = False
         server_alive = boot_alive
         boot_complete = (
             isinstance(server_boot_report, dict)
@@ -3072,14 +3097,23 @@ async def _execute_request(
         elif boot_alive is not True or not boot_complete or boot_countdown:
             boot_failure = "server_boot_timeout"
         if boot_failure is not None:
-            boot_stop = await _stop_compile_error_run(runtime, terminal.run_id)
+            if _run_is_over(boot_status, terminal.run_id):
+                # Nothing is left to close: the reaper already retired it.
+                boot_stop = {"stopped": True, "error": None}
+            else:
+                boot_stop = await _stop_compile_error_run(runtime, terminal.run_id)
             try:
                 closed_status = await runtime.lifecycle_status()
             except Exception:
                 closed_status = None
-            server_alive, _closed_client = _liveness_from_status(
-                closed_status, terminal.run_id
-            )
+            if _run_is_over(closed_status, terminal.run_id):
+                # The run was retired while it was being closed.
+                boot_stop = {"stopped": True, "error": None}
+                server_alive = False
+            else:
+                server_alive, _closed_client = _liveness_from_status(
+                    closed_status, terminal.run_id
+                )
             terminal = replace(
                 terminal,
                 ok=False,

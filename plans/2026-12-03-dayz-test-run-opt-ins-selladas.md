@@ -310,6 +310,7 @@ Mandan sobre lo que dice el plan arriba.
 11. **La espera del arranque es `server_wait_s` entera.** El texto la limita a 120 s. Ese tope no responde a ningún límite real y cerraría un servidor que todavía carga un juego de mods grande. Un proceso que ya no está corta la espera en la lectura siguiente. Sin los opt-ins, la espera informativa sigue en 60 s.
 12. **`bridge_status` conserva su `next_step`.** Todo `ready: false` nombra `bridge_status` como siguiente paso, por una decisión anterior (fichas 1765 y baf9 del 2026-09-17), así que el `dayz_test_stop` del texto no va ahí. El motivo y `error_code` dicen `bridge_disabled`.
 13. **La rotación completada y pendiente se cuenta igual con `keep`.** El texto la saltaba. Solo se mira cuando `storage_1` no existe, y decir que el mundo se movió en un arranque anterior es lo que pide la enmienda 5.
+14. **Una run que el daemon ya ha retirado es un servidor que ya no está.** Su segador pasa cada 30 s, deja la fila en `EXITED` sin procesos y más tarde la quita. La puerta de arranque la trata como un proceso muerto: corta la espera, contesta `server_exited_during_boot` y no pide un stop que el daemon rechazaría. La respuesta solo manda a `dayz_test_stop` cuando queda algo por cerrar.
 
 ---
 
