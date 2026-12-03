@@ -644,6 +644,23 @@ def _binding_run_id(binding: object | None) -> str | None:
     return None
 
 
+def _start_request_argv(request: object) -> object:
+    if not isinstance(request, dict):
+        return None
+    nested = request.get("spawn_request")
+    body = nested if isinstance(nested, dict) else request
+    return body.get("argv")
+
+
+def _start_request_names_retail_server(request: object) -> bool:
+    """True when this start names DayZServer_x64.exe, wherever it points."""
+    argv = _start_request_argv(request)
+    if not isinstance(argv, list) or not argv or not isinstance(argv[0], str):
+        return False
+    name = os.path.basename(argv[0].rstrip("/\\"))
+    return name.casefold() == "dayzserver_x64.exe"
+
+
 def _default_log_sink(message: str) -> None:
     print(message, flush=True)
 
@@ -5344,6 +5361,26 @@ class ServerState:
                 if isinstance(run_id, str) and run_id:
                     self._fenced_runs.discard(run_id)
 
+    def _active_no_bridge_run_id(self) -> str | None:
+        """A run of this daemon that loads no bridge, unless it is over."""
+        lifecycle = self.lifecycle
+        manifest = getattr(lifecycle, "manifest", None)
+        lister = getattr(manifest, "list_runs", None)
+        if not callable(lister):
+            return None
+        try:
+            runs = lister()
+        except Exception:
+            return None
+        for run in runs:
+            if getattr(run, "state", None) == "EXITED":
+                continue
+            if getattr(run, "no_bridge", False) is True:
+                run_id = getattr(run, "run_id", None)
+                if isinstance(run_id, str) and run_id:
+                    return run_id
+        return None
+
     def _durable_run_state(self, run_id: str | None) -> str | None:
         if not isinstance(run_id, str) or not run_id:
             return None
@@ -5449,6 +5486,11 @@ class ServerState:
     ) -> tuple[int, dict]:
         if code == "run_state_unavailable":
             return 503, {"error": "run_state_unavailable"}
+        if code == "bridge_disabled":
+            return 409, {
+                "error": "bridge_disabled",
+                "run_id": self._active_no_bridge_run_id(),
+            }
         retirement_reason = None
         if code == "binding_retired" and peer is not None:
             with self._lock:
@@ -5472,6 +5514,8 @@ class ServerState:
         internal: bool = False,
         owner_session: str | None = None,
     ) -> tuple[str | None, list[dict] | None, str | None]:
+        if self._active_no_bridge_run_id() is not None:
+            return "bridge_disabled", None, None
         mutation = command_requires_lease(cmd)
         candidates = self._active_bindings_for_peer(peer)
         bound = [binding for binding in candidates if binding.state == BINDING_BOUND]
@@ -9389,6 +9433,7 @@ class ServerState:
         if now is None:
             now = self._now()
         self.reap_expired_commands(now)
+        no_bridge = self._active_no_bridge_run_id() is not None
         with self._lock:
             last_poll_at = dict(self._last_poll_at)
             versions = dict(self._poll_versions)
@@ -9439,6 +9484,8 @@ class ServerState:
             "fence": fence,
             "daemon_generation": self.daemon_generation,
         }
+        if no_bridge:
+            payload["no_bridge"] = True
         pending = self._profile_pending_messages()
         if pending:
             payload["profile_restore_errors"] = pending
@@ -10875,10 +10922,12 @@ class Handler(BaseHTTPRequestHandler):
             request = body.get("request")
             phase = None
             sealed = None
-            if isinstance(request, dict) and (
+            envelope = isinstance(request, dict) and (
                 "start_envelope_version" in request or "start_phase" in request
-            ):
+            )
+            if envelope:
                 phase, _spawn, _error = box_reserve.split_envelope(request)
+            if envelope or _start_request_names_retail_server(request):
                 accreditor = getattr(self.state, "peer_accreditor", None)
                 sealed = box_reserve.require_sealed_peer(
                     accreditor, getattr(self, "connection", None)
@@ -10913,9 +10962,11 @@ class Handler(BaseHTTPRequestHandler):
             caller_token = box_reserve.publish_sealed_caller(
                 sealed if isinstance(sealed, box_reserve.SealedCaller) else None
             )
+            peer_token = box_reserve.publish_sealed_peer(sealed)
             try:
                 result = lifecycle.start_run(client, token, request)
             finally:
+                box_reserve.reset_sealed_peer(peer_token)
                 box_reserve.reset_sealed_caller(caller_token)
             if isinstance(result, dict) and launch_ticket is not None:
                 self.state.client_dumps.launch_started(
