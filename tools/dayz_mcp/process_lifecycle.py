@@ -4342,7 +4342,6 @@ class ProcessLifecycle:
         refusal = {
             "reason": reason,
             "processes": [dict(row) for row in processes],
-            "at": self._mono(),
             "lease_id": lease_id,
         }
         with self._retail_refusal_lock:
@@ -11490,10 +11489,6 @@ class ProcessLifecycle:
                 else [],
                 "session_id": client.session_id,
                 "lease_id": refusal.get("lease_id"),
-                "age_s": max(
-                    0.0,
-                    self._mono() - float(refusal.get("at") or 0.0),
-                ),
             }
         observations = self.manifest.storage_observations()
         if observations:

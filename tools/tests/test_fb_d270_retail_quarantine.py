@@ -673,16 +673,16 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("retail_refusal", self.daemon.lifecycle("status", IDENTITY_B)[1])
 
     async def test_a_late_status_answer_does_not_make_an_earlier_refusal_this_one(self) -> None:
-        # The age is the daemon's when it answered, and either end can be slow.
-        # A refusal just before this call is another launch's, under its lease.
+        # Either end of the status can be slow. A refusal just before this call
+        # is another launch's, under its lease.
         for knows_its_lease in (True, False):
             for before_s, after_s in ((0.0, 0.5), (0.5, 0.0), (0.0, 0.0)):
                 with self.subTest(lease=knows_its_lease, before_s=before_s, after_s=after_s):
                     self.setUp()
-                    self.call.knows_its_lease = knows_its_lease
                     self.daemon.probe = _RETAIL
                     self.assertEqual((await self.call.run())["error_code"], "retail_quarantine")
                     self.daemon.probe = _FREE
+                    self.call.knows_its_lease = knows_its_lease
                     self.call.status_delay_s, self.call.status_latency_s = before_s, after_s
 
                     self._assert_not_retail(await self.call.run(self.call.other_cause))
@@ -1274,13 +1274,20 @@ class RunToolTest(_ToolCase):
         # End to end: the tool, the real execute_dayz_test_run, the sealed
         # worker and the daemon.
         self.daemon.probe = _RETAIL
-        coordinator = self.daemon.fixture.coordinator
         caller = self.runtime.identity
 
+        def control_request(path: str, body: dict[str, object], _timeout_s: float) -> dict[str, object]:
+            status, answer = _reply(self.daemon.state, *path.strip("/").split("/", 1), body)
+            self.assertIn(status, (200, 202), answer)
+            return answer
+
+        self.runtime._control._request_once = control_request  # type: ignore[method-assign]
+
         async def launch(raw_request: bytes, **kwargs: object) -> int:
-            # The transaction takes the lease for the worker and releases it.
-            status, acquired = coordinator.acquire(caller, "worker")
-            self.assertEqual(status, 200, acquired)
+            # The transaction takes the lease for the worker, through the
+            # client's own control, and releases it.
+            acquired = await self.runtime.session_acquire_wait("dayz-test")
+            self.assertEqual(acquired["status"], "active", acquired)
             self.daemon.token = acquired["lease_token"]
             real = self.daemon.lifecycle
             self.daemon.lifecycle = (  # type: ignore[method-assign]
@@ -1290,7 +1297,7 @@ class RunToolTest(_ToolCase):
                 return await self.call.launch(raw_request, **kwargs)
             finally:
                 self.daemon.lifecycle = real  # type: ignore[method-assign]
-                coordinator.release(caller, acquired["lease_token"])
+                await self.runtime.session_release(acquired["lease_token"])
 
         active = self.call.patches(launch)
         for item in active:

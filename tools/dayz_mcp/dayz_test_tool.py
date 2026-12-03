@@ -2569,42 +2569,24 @@ def _retail_processes(value: object) -> list[dict[str, object]]:
 
 
 def _retail_refusal_for_call(
-    status: object,
-    session_id: str,
-    started_at: float,
-    asked_at: float,
-    lease_id: str | None = None,
+    status: object, session_id: str, lease_id: str | None
 ) -> tuple[str, list[dict[str, object]]] | None:
-    """The quarantine refusal of this call.
+    """The quarantine refusal of this call: the one under the lease of its launch.
 
-    With a lease id the lease decides and the age is not looked at; without
-    one the refusal must be newer than this call's start when asked.
+    A launch whose lease is not known has none. Time cannot tell it from an
+    earlier one of the session.
     """
-    if not session_id or not isinstance(status, dict):
+    if not session_id or not lease_id or not isinstance(status, dict):
         return None
     refusal = status.get("retail_refusal")
     if not isinstance(refusal, dict):
         return None
-    if refusal.get("session_id") != session_id:
+    if refusal.get("session_id") != session_id or refusal.get("lease_id") != lease_id:
         return None
     reason = refusal.get("reason")
     if not isinstance(reason, str) or reason not in _RETAIL_REASONS:
         return None
-    if isinstance(lease_id, str) and lease_id:
-        if refusal.get("lease_id") != lease_id:
-            return None
-        return str(reason), _retail_processes(refusal.get("processes"))
-    age = refusal.get("age_s")
-    if (
-        isinstance(age, bool)
-        or not isinstance(age, (int, float))
-        or not math.isfinite(float(age))
-        or age < 0
-    ):
-        return None
-    if age > asked_at - started_at:
-        return None
-    return str(reason), _retail_processes(refusal.get("processes"))
+    return reason, _retail_processes(refusal.get("processes"))
 
 
 def _server_start_hung(status: object, run_id: str | None) -> bool:
@@ -2757,7 +2739,6 @@ async def _execute_request(
     # reads the snapshot the daemon now holds for this run_id.
     await _bind_client_dumps(runtime, client_dump_token, terminal.run_id)
     if not terminal.ok and terminal.error_code == "worker_failed":
-        asked_at = time.monotonic()
         try:
             failed_status = await runtime.lifecycle_status()
         except Exception:
@@ -2766,9 +2747,7 @@ async def _execute_request(
             session_id = str(
                 getattr(getattr(runtime, "identity", None), "session_id", "") or ""
             )
-            refusal = _retail_refusal_for_call(
-                failed_status, session_id, started_at, asked_at, held_lease_id
-            )
+            refusal = _retail_refusal_for_call(failed_status, session_id, held_lease_id)
             reason = failed_status.get("last_start_error")
             if refusal is not None:
                 retail_refusal = refusal
