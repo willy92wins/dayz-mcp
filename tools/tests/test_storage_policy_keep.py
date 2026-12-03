@@ -337,15 +337,28 @@ class DaemonTest(unittest.TestCase):
                 daemon.assert_nothing_started()
 
     def test_only_a_launch_that_creates_its_run_has_a_storage_to_keep(self) -> None:
-        daemon = self.daemon
-        self.assertEqual(daemon.start(daemon.request())[0], 200)
-        joining = daemon.request(
-            run_id=RUN, role="client", new_run_id=None, launch_operation_id=None, storage_seal=None,
-            argv=daemon.argv(server_flag=False), storage_policy="keep",
-        )
-        _code, refused = daemon.start(joining)
-        self.assertEqual(refused.get("error"), "invalid_start_request", refused)
-        self.assertEqual(len(daemon.launcher.calls), 1)
+        joins: dict[str, object] = {
+            "run_id": RUN, "new_run_id": None, "launch_operation_id": None, "storage_seal": None,
+        }
+        client: dict[str, object] = {"role": "client", "storage_seal": None}
+        for label, there, changes in (
+            ("a client that joins", True, {**joins, **client}),
+            ("a server that joins", True, joins),
+            ("a client alone", False, client),
+        ):
+            for policy in (None, "keep"):
+                with self.subTest(label, policy=policy):
+                    daemon = self.use_daemon()
+                    if there:
+                        self.assertEqual(daemon.start(daemon.request())[0], 200)
+                    argv = daemon.argv(server_flag=changes.get("role") != "client")
+                    started = len(daemon.launcher.calls)
+                    _code, answer = daemon.start(daemon.request(argv=argv, storage_policy=policy, **changes))
+                    if policy is None:
+                        self.assertNotEqual(answer.get("error"), "invalid_start_request", answer)
+                    else:
+                        self.assertEqual(answer.get("error"), "invalid_start_request", answer)
+                        self.assertEqual(len(daemon.launcher.calls), started)
 
     def test_rotate_by_name_is_the_default(self) -> None:
         daemon = self.daemon
@@ -383,11 +396,30 @@ class StoredRowTest(unittest.TestCase):
 
     def test_an_observation_that_says_something_else_is_dropped(self) -> None:
         document = json.loads(self.daemon.paths.runs_path.read_text(encoding="utf-8"))
-        for notice, kept in ((KEPT, 1), ("something_else", 0), (1, 0)):
-            with self.subTest(notice=notice):
-                document["storage_observations"][0]["storage_keep_notice"] = notice
+        # Its row is gone, as after a pruning: only the observation says it.
+        document["runs"] = []
+        observation = document["storage_observations"][0]
+        moved = {
+            "storage_rotated": True,
+            "storage_backup": "storage_1.modset-1",
+            "storage_reset_notice": storage.RESET_NOTICE,
+        }
+        for changes, read in (
+            ({}, [KEPT]),
+            ({"storage_keep_notice": "something_else"}, []),
+            ({"storage_keep_notice": 1}, []),
+            (moved, []),
+        ):
+            with self.subTest(changes=changes):
+                document["storage_observations"] = [{**observation, **changes}]
                 self.daemon.paths.runs_path.write_text(json.dumps(document), encoding="utf-8")
-                self.assertEqual(len(RunManifestStore(self.daemon.paths).storage_observations()), kept)
+                observed = RunManifestStore(self.daemon.paths).storage_observations()
+                self.assertEqual([item["storage_keep_notice"] for item in observed], read)
+        # The same moved storage without the notice is an observation of before.
+        observation = {key: value for key, value in observation.items() if key != "storage_keep_notice"}
+        document["storage_observations"] = [{**observation, **moved}]
+        self.daemon.paths.runs_path.write_text(json.dumps(document), encoding="utf-8")
+        self.assertEqual(len(RunManifestStore(self.daemon.paths).storage_observations()), 1)
 
 
 if __name__ == "__main__":
