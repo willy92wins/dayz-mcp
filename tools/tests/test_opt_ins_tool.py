@@ -269,6 +269,8 @@ class BootGateTest(_Launch):
                         env, MODULES, server_wait_s=600, status=None if wait else over, **asked
                     )
                     self.assert_closed(env, result, "server_exited_during_boot", kills=0)
+                    # The launcher was opened for the launch only.
+                    self.assertEqual(env.opened, 1)
                     self.assertLess(env.clock.elapsed, 30.0)
                     self.assertIs(result["server_boot"]["complete"], False)
 
@@ -352,12 +354,19 @@ class BootGateTest(_Launch):
         refused = {
             "cleanup_degraded": True, "error_code": "run_stop_failed", "exit_code": 2, "ok": False, "run_id": RUN_ID,
         }
-        env = self.env()
-        result = await self.launch(env, MODULES, stop_terminal=refused, no_bridge=True)
-        self.assertEqual((result["status"], result["error_code"], result["run_id"]), ("failed", "server_boot_timeout", RUN_ID))
-        self.assertEqual(result["server_boot_stop"], {"stopped": False, "error": "run_stop_failed"})
-        self.assertIs(result["server_alive"], True)
-        self.assertIn("dayz_test_stop", result["remediation"])
+        for goes in (False, True):
+            with self.subTest(goes=goes):
+                env = self.env()
+                if goes:
+                    # The server goes while the stop is being asked.
+                    env.on_open = lambda opened, env=env: env.alive.clear() if opened == 2 else None
+                result = await self.launch(env, MODULES, stop_terminal=refused, no_bridge=True)
+                self.assertEqual(
+                    (result["status"], result["error_code"], result["run_id"]), ("failed", "server_boot_timeout", RUN_ID)
+                )
+                self.assertEqual(result["server_boot_stop"], {"stopped": False, "error": "run_stop_failed"})
+                self.assertIs(result["server_alive"], not goes)
+                self.assertIn("dayz_test_stop", result["remediation"])
 
     async def test_scripts_that_do_not_compile_keep_their_own_name(self) -> None:
         # Some servers stay there with the error, others go.
