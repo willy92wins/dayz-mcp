@@ -4871,6 +4871,50 @@ def _structured_not_ready_message(result: object) -> str | None:
     return f"game_not_ready:reason={reason}"
 
 
+def _engine_readback_error_code(error: BaseException) -> str:
+    """The leading token of a bridge error, with the fixture ambiguity folded."""
+    text = str(error)
+    if text.startswith("ambiguous_fixture"):
+        return "ambiguous"
+    match = re.match(r"[A-Za-z0-9_]+", text)
+    return match.group(0) if match else "read_failed"
+
+
+def _engine_readback_envelope_code(result: object) -> str | None:
+    """A refused envelope's code, or None for a normal answer."""
+    if not isinstance(result, dict):
+        return "bad_result"
+    if result.get("ok") not in (False, 0):
+        return None
+    code = result.get("code")
+    if isinstance(code, str) and code:
+        return code
+    error = result.get("error")
+    match = re.match(r"[A-Za-z0-9_]+", error) if isinstance(error, str) else None
+    return match.group(0) if match else "not_ok"
+
+
+def _engine_readback_position(value: object) -> list[float] | None:
+    """A usable pos_real: three finite numbers, never booleans or strings."""
+    if not isinstance(value, list) or len(value) != 3:
+        return None
+    for item in value:
+        if isinstance(item, bool) or type(item) not in (int, float):
+            return None
+        if not math.isfinite(item):
+            return None
+    return list(value)
+
+
+def _engine_readback_engine(value: object) -> int | bool | None:
+    """The engine value strict enough to be a reading: a bool or an int 0/1."""
+    if isinstance(value, bool):
+        return value
+    if type(value) is int and value in (0, 1):
+        return value
+    return None
+
+
 _TOOL_LOCK_BUSY = "tool_lock_busy"
 
 
@@ -13733,9 +13777,20 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "owned vehicle's engine. This requires client-side ownership "
             "established with vehicle_enter(authority=\"client\"). For a motorbike, "
             "ownership comes from the vanilla get-in (action_use "
-            "ActionGetInTransport). command_sent reports bridge acceptance; "
-            "state_confirmed reports matching engine readback when available, "
-            "otherwise null (accepted, not confirmed). The local player must "
+            "ActionGetInTransport). command_sent reports bridge acceptance. "
+            "After an accepted command the tool reads the vehicle the client "
+            "drives with vehicle_telemetry and the engine on the server with "
+            "telemetry_read mode=object_at, polling for up to 3 s: "
+            "state_confirmed and engine_on_server come from that server read, "
+            "and engine_on_client is the client's local replica. "
+            "server_readback says what the server read found: found, "
+            "not_found, ambiguous, no_position (the client gave no usable type "
+            "and pos_real, as for a motorbike), not_ready, or the error code; "
+            "state_confirmed is null when the engine could not be read "
+            "(accepted, not confirmed). When a vehicle's engine needs the "
+            "server seat it takes vehicle_enter besides the client seat, "
+            "because otherwise the server does not start the engine and "
+            "state_confirmed is false. The local player must "
             "drive a car or a motorbike this client owns: otherwise the "
             "bridge returns not_seated (not seated in a vehicle), not_a_car "
             "(seated in a vehicle that is neither a car nor a motorbike, such "
@@ -13743,7 +13798,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "motorbike, the driver is crew position 0) or not_owner (in the "
             "driver seat, but this client does not own the vehicle). The reply "
             "confirms the command reached the vehicle and is not telemetry: "
-            "engine_on_server is the only vehicle field it carries. "
+            "engine_on_server and engine_on_client are the only vehicle fields "
+            "it carries. "
             "For a car, vehicle_telemetry reports gear, speed, position and "
             "ownership; it fills those fields only for a CarScript, so read a "
             "motorbike's speed on the server with players_kinematics (the "
@@ -13755,23 +13811,125 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             raise ToolError(
                 f"bad_mode: mode {mode!r} must be one of 'start' or 'stop'"
             )
+        timeout_value = _timeout(timeout_s)
+        deadline = time.monotonic() + timeout_value
         async with runtime.tool_lock:
             result = await runtime.call_bridge(
-                "engine_set", {"mode": mode}, "client", _timeout(timeout_s)
+                "engine_set", {"mode": mode}, "client", timeout_value
             )
-
-        actual = result.get("engine_on_server")
-        if isinstance(actual, bool):
-            engine_on = actual
-        elif type(actual) is int and actual in (0, 1):
-            engine_on = bool(actual)
-        else:
-            engine_on = None
 
         response = dict(result)
         response["command_sent"] = True
+        response["engine_on_client"] = result.get("engine_on_server")
+        response["engine_on_server"] = None
+        response["state_confirmed"] = None
+        response["server_readback"] = "no_time"
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return response
+        async with _tool_lock_until(runtime, deadline) as held:
+            if not held:
+                response["server_readback"] = _TOOL_LOCK_BUSY
+                return response
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return response
+            try:
+                driven = await runtime.call_bridge(
+                    "vehicle_telemetry", {}, "client", remaining
+                )
+            except ToolError as exc:
+                response["server_readback"] = _engine_readback_error_code(exc)
+                return response
+        refused = _engine_readback_envelope_code(driven)
+        if refused is not None:
+            response["server_readback"] = refused
+            return response
+        driven_type = driven.get("type")
+        if (
+            not isinstance(driven_type, str)
+            or driven_type == ""
+            or driven.get("found") in (0, False)
+        ):
+            response["server_readback"] = "no_position"
+            return response
+        position = _engine_readback_position(driven.get("pos_real"))
+        if position is None:
+            response["server_readback"] = "no_position"
+            return response
+
+        # The engine read needs no adapter fields: build telemetry_read's
+        # object_at request without _publish_mod_fields.
+        read_args = {
+            "mode": "object_at",
+            "type": driven_type,
+            "pos": position,
+            "radius": 3.0,
+        }
+        # The server replica can lag the accepted command: poll it briefly.
+        wanted = mode == "start"
+        poll_deadline = min(deadline, time.monotonic() + 3.0)
+        engine_on_server: int | bool | None = None
+        answered_once = False
+        while True:
+            remaining = min(deadline, poll_deadline) - time.monotonic()
+            if remaining <= 0.0:
+                break
+            async with _tool_lock_until(runtime, deadline) as held:
+                if not held:
+                    # A read already answered: keep it instead of the lock error.
+                    if answered_once:
+                        break
+                    response["server_readback"] = _TOOL_LOCK_BUSY
+                    return response
+                remaining = min(deadline, poll_deadline) - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                try:
+                    answered = await runtime.call_bridge(
+                        "telemetry_read", read_args, "server", remaining
+                    )
+                except ToolError as exc:
+                    # A later read failing does not unread the answered one.
+                    if answered_once:
+                        break
+                    response["server_readback"] = _engine_readback_error_code(exc)
+                    response["engine_on_server"] = None
+                    return response
+            refused = _engine_readback_envelope_code(answered)
+            if refused is not None:
+                if answered_once:
+                    break
+                response["server_readback"] = refused
+                response["engine_on_server"] = None
+                return response
+            answered_once = True
+            telemetry = answered.get("telemetry")
+            if not isinstance(telemetry, dict):
+                response["server_readback"] = "bad_telemetry"
+                engine_on_server = None
+            elif telemetry.get("found") in (0, False):
+                response["server_readback"] = "not_found"
+                engine_on_server = None
+            else:
+                reading = _engine_readback_engine(telemetry.get("engine_on_server"))
+                if reading is None:
+                    response["server_readback"] = "bad_engine"
+                    engine_on_server = None
+                else:
+                    response["server_readback"] = "found"
+                    engine_on_server = reading
+                    if bool(reading) == wanted:
+                        break
+            remaining = min(deadline, poll_deadline) - time.monotonic()
+            if remaining <= 0.0:
+                break
+            await asyncio.sleep(min(0.25, remaining))
+
+        response["engine_on_server"] = engine_on_server
         response["state_confirmed"] = (
-            None if engine_on is None else engine_on == (mode == "start")
+            None if engine_on_server is None else bool(engine_on_server) == wanted
         )
         return response
 
