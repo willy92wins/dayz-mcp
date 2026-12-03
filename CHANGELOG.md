@@ -66,6 +66,7 @@ The public surface drops from 123 to 101 tools. No aliases or shims; the homonym
 
 ### Fixed
 
+- The `tools/_session_coordination` gates no longer depend on the LIVE daemon: an `IsolatedDaemon` manager gives them a private key, port, instance and profile; the daemon argv follows `build_daemon_argv`, a second daemon is expected to exit with `DAEMON_STARTUP_CONTENDED`, `_lifecycle_call` uses the current `--daemon-policy`/`--request-stdin` CLI (with UUIDs and `launch_request_sha256`), and the real and distributed H8 gates gain `--without-game` plus the distributed `LOCAL` orchestration.
 - `dayz_test_run` answers `server_alive: false` after it closes a server whose scripts did not compile. It was `null`, because the daemon empties the row of a run that is over.
 - A launch the retail quarantine refuses now answers `retail_quarantine` with `retail_reason` and `retail_processes` instead of `worker_failed`, a session's earlier refusal never renames another failure, `session_status` reads the box occupied while a retail DayZ is open, and `on_busy="queue"` waits for it to close.
 - `profile_file` write content that looks like JSON reaches the handler as written.
