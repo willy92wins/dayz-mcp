@@ -7,6 +7,7 @@ not import the Windows-only server stack.
 
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -71,12 +72,24 @@ class OccupantClientSeatedSourceContractTest(unittest.TestCase):
         )
         self.assertIn("veh.SetTransform(mat)", body)
 
-    def test_descriptions_name_refusal_and_one_car_limit(self) -> None:
-        text = SERVER_PY.read_text(encoding="utf-8")
-        self.assertIn("occupant_client_seated", text)
-        self.assertIn("One car per run", text)
-        self.assertIn("no get-out", text)
-        self.assertIn("does not survive the run", text)
+    def test_the_three_texts_name_the_refusal_and_the_way_out(self) -> None:
+        # Adjacent string literals are one text, as Python reads them.
+        text = re.sub(r'"\s*\n\s*f?"', "", SERVER_PY.read_text(encoding="utf-8"))
+        refusal = text.index('"error": "occupant_client_seated"')
+        texts = {
+            "vehicle_enter": text[text.index("Seat the player uid names in the driver seat"): text.index("async def vehicle_enter(")],
+            "player_teleport": text[text.index("Teleport a connected player to pos"): text.index("async def player_teleport(")],
+            "the hint": text[refusal: text.index("}", refusal)],
+        }
+        for name, part in texts.items():
+            with self.subTest(name):
+                self.assertIn("ActionGetOutTransport", part)
+                self.assertIn("seated 0 in vehicle_telemetry", part)
+                self.assertIn("does not survive the run", part)
+                self.assertNotIn("no get-out", part)
+                self.assertNotIn("One car per run", part)
+        self.assertIn("occupant_client_seated", texts["vehicle_enter"])
+        self.assertIn("occupant_client_seated", texts["player_teleport"])
         self.assertIn("from dayz_mcp.occupant_seat import occupant_client_seated", text)
 
 
