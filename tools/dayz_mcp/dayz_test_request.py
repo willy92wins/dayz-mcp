@@ -49,6 +49,16 @@ _REQUEST_KEYS_V1 = frozenset(
 _REQUEST_KEYS = _REQUEST_KEYS_V1
 _REQUEST_KEYS_V2 = _REQUEST_KEYS_V1 | {"project_mod_override"}
 _REQUEST_KEYS_V3 = _REQUEST_KEYS_V2 | {"server_only_mods", "connect_host", "mod_dir"}
+_REQUEST_KEYS_V4 = _REQUEST_KEYS_V3 | {
+    "storage_policy",
+    "no_bridge",
+    "server_executable",
+}
+OPT_INS_AT_REST: dict[str, object] = {
+    "storage_policy": "rotate",
+    "no_bridge": False,
+    "server_executable": "diag",
+}
 _BRIDGE_BASENAMES = frozenset({"dayz_mcp", "@dayz_mcp"})
 _MISSION_ALIASES = frozenset({"chernarus", "livonia", "sakhal", "lfheli"})
 _INVALID_RUN_ID = "invalid_run_id"
@@ -110,6 +120,22 @@ _CANONICAL_KEYSETS = frozenset(
         base_variant | {"mod_dir"},
     )
 )
+# A version 4 document names only the opt-ins it uses, so every combination of
+# the three keys is canonical. A canonical version 4 parses again to itself.
+_CANONICAL_KEYSETS = frozenset(
+    variant | opt_in
+    for variant in _CANONICAL_KEYSETS
+    for opt_in in (
+        frozenset(),
+        frozenset({"storage_policy"}),
+        frozenset({"no_bridge"}),
+        frozenset({"server_executable"}),
+        frozenset({"storage_policy", "no_bridge"}),
+        frozenset({"storage_policy", "server_executable"}),
+        frozenset({"no_bridge", "server_executable"}),
+        frozenset({"storage_policy", "no_bridge", "server_executable"}),
+    )
+)
 
 
 REQUEST_REJECTION_REASONS = frozenset(
@@ -157,6 +183,14 @@ REQUEST_REJECTION_REASONS = frozenset(
         "mod_dir_in_default_source",
         "mod_dir_in_workshop",
         "mod_dir_is_original_project",
+        "storage_policy_invalid",
+        "storage_policy_requires_new_run",
+        "no_bridge_requires_server",
+        "no_bridge_conflicts_with_bridge_mod",
+        "server_executable_invalid",
+        "retail_server_requires_server_mode",
+        "retail_server_not_allowed",
+        "navmesh_data_server_requires_diag",
     }
 )
 
@@ -429,6 +463,19 @@ def _valid_mod_list(value: object, roots: tuple[str, ...]) -> bool:
     )
 
 
+def _is_bridge_mod_entry(value: str) -> bool:
+    """True when any `;`-separated part names the bridge folder.
+
+    Compared by last folder name, without case and with or without the `@`;
+    spaces around a part do not count.
+    """
+    for part in value.split(";"):
+        name = ntpath.basename(ntpath.normpath(part.strip())).casefold()
+        if name in _BRIDGE_BASENAMES:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class RequestProjectPolicy:
     mod: str
@@ -438,6 +485,7 @@ class RequestProjectPolicy:
     mission_roots: tuple[str, ...]
     mod_roots: tuple[str, ...]
     attestation: dayz_test_attestation.ProjectAttestation | None = None
+    allow_retail_server: bool = False
 
 
 @dataclass(frozen=True)
@@ -491,6 +539,8 @@ def _validate_policies(policies: object) -> tuple[RequestProjectPolicy, ...]:
             type(policy.attestation) is not dayz_test_attestation.ProjectAttestation
         ):
             _invalid_policy()
+        if type(policy.allow_retail_server) is not bool:
+            _invalid_policy()
 
         identity = (policy.mod.casefold(), ntpath.normcase(policy.dev_root))
         if identity in identities:
@@ -529,8 +579,10 @@ def parse_dayz_test_request(
         allowed_keys = _REQUEST_KEYS_V2
     elif type(version) is int and version == 3:
         allowed_keys = _REQUEST_KEYS_V3
+    elif type(version) is int and version == 4:
+        allowed_keys = _REQUEST_KEYS_V4
     else:
-        if not set(value).issubset(_REQUEST_KEYS_V3):
+        if not set(value).issubset(_REQUEST_KEYS_V4):
             _invalid("unknown_key")
         _invalid("version_unsupported")
     if not set(value).issubset(allowed_keys):
@@ -573,8 +625,22 @@ def parse_dayz_test_request(
     auto_remediate_steam = value.get("auto_remediate_steam", False)
     navmesh_data_server = value.get("navmesh_data_server", False)
     server_adminlog = value.get("server_adminlog", False)
-    if version in (2, 3):
-        project_mod_override = value.get("project_mod_override", False if version == 3 else None)
+    storage_policy = value.get("storage_policy", "rotate")
+    if type(storage_policy) is not str or storage_policy not in {"rotate", "keep"}:
+        _invalid("storage_policy_invalid")
+    no_bridge = value.get("no_bridge", False)
+    if type(no_bridge) is not bool:
+        _invalid("flag_not_boolean")
+    server_executable = value.get("server_executable", "diag")
+    if (
+        type(server_executable) is not str
+        or server_executable not in {"diag", "retail"}
+    ):
+        _invalid("server_executable_invalid")
+    if version in (2, 3, 4):
+        project_mod_override = value.get(
+            "project_mod_override", False if version in (3, 4) else None
+        )
         if type(project_mod_override) is not bool:
             _invalid("flag_not_boolean")
     else:
@@ -681,6 +747,38 @@ def parse_dayz_test_request(
     if no_base_mods and "base_mods" in value and bool(base_mods):
         _invalid("no_base_mods_conflict")
 
+    if storage_policy == "keep" and (
+        kill or run_id is not None or mode == "client"
+    ):
+        _invalid("storage_policy_requires_new_run")
+    if no_bridge and mode != "server":
+        _invalid("no_bridge_requires_server")
+    if server_executable == "retail" and mode != "server":
+        _invalid("retail_server_requires_server_mode")
+    if server_executable == "retail" and not policy.allow_retail_server:
+        _invalid("retail_server_not_allowed")
+    if server_executable == "retail" and navmesh_data_server:
+        _invalid("navmesh_data_server_requires_diag")
+    if no_bridge:
+        # Everything this request loads: the effective base mods, the explicit
+        # lists, mod_dir, and the project folder unless it is replaced.
+        loaded: list[object] = []
+        if not no_base_mods:
+            loaded.extend(base_mods)
+        loaded.extend(extra_mods)
+        loaded.extend(server_mods)
+        loaded.extend(server_only_mods)
+        if mod_dir is not None:
+            loaded.append(mod_dir)
+        elif not project_mod_override:
+            loaded.append("@" + policy.mod)
+        if any(
+            _is_bridge_mod_entry(item)
+            for item in loaded
+            if isinstance(item, str)
+        ):
+            _invalid("no_bridge_conflicts_with_bridge_mod")
+
     # clean only modifies an explicitly requested build; it never starts one.
     effective_build = build
     if navmesh_data_server and (mode != "server" or kill or pack_only):
@@ -751,6 +849,20 @@ def parse_dayz_test_request(
         if not _bounded_int(replace_witness, 1, 4_102_444_800_000):
             _invalid("replace_witness_invalid")
 
+    names_opt_in = (
+        storage_policy != "rotate"
+        or no_bridge
+        or server_executable != "diag"
+    )
+    base_version = (
+        3
+        if (
+            server_only_mods
+            or ("connect_host" in value and connect_host_raw not in (None, ""))
+            or mod_dir is not None
+        )
+        else (2 if project_mod_override else 1)
+    )
     payload: dict[str, object] = {
         "auto_remediate_steam": auto_remediate_steam,
         "base_mods": [] if no_base_mods else list(base_mods),
@@ -777,7 +889,7 @@ def parse_dayz_test_request(
         "server_mods": list(server_mods),
         "server_wait_s": server_wait_s,
         "source": policy.default_source if source is None else source,
-        "version": 3 if (server_only_mods or ("connect_host" in value and connect_host_raw not in (None, "")) or mod_dir is not None) else (2 if project_mod_override else 1),
+        "version": 4 if names_opt_in else base_version,
         "width": width,
     }
     if not project_mod_override:
@@ -793,6 +905,12 @@ def parse_dayz_test_request(
         payload["connect_host"] = connect_host
     if mod_dir is not None:
         payload["mod_dir"] = mod_dir
+    if storage_policy != "rotate":
+        payload["storage_policy"] = storage_policy
+    if no_bridge:
+        payload["no_bridge"] = True
+    if server_executable != "diag":
+        payload["server_executable"] = server_executable
     if "build_lock_wait_s" in value:
         assert isinstance(build_lock_wait_s, (int, float))
         payload["build_lock_wait_s"] = (

@@ -82,7 +82,7 @@ RUN_STATES = frozenset(
 _ACTIVE_STATES = RUN_STATES - {"EXITED"}
 # Opt-ins this daemon speaks. A caller reads them before asking; an older
 # daemon copies the unknown key and ignores it.
-LIFECYCLE_CAPABILITIES = ["no_bridge", "retail_server"]
+LIFECYCLE_CAPABILITIES = ["no_bridge", "retail_server", "storage_policy_keep"]
 # §2.12: the game processes that are peers. A crash_reporter is a child the
 # lifecycle tracks for ports, never a bridge peer, so it owes no close.
 _RESTART_DEBT_ROLES = frozenset({"server", "client", "offline"})
@@ -337,6 +337,11 @@ def _storage_observations_from_payload(value: object) -> list[dict[str, object]]
             "storage_backup": backup,
             "storage_reset_notice": notice,
         }
+        if "storage_keep_notice" in item:
+            keep_notice = item.get("storage_keep_notice")
+            if keep_notice != dayz_test_storage.KEEP_NOTICE or rotated is not False:
+                continue
+            entry["storage_keep_notice"] = keep_notice
         if "launch_operation_id" in item:
             operation_id = item.get("launch_operation_id")
             if not _valid_uuid4(operation_id):
@@ -1925,6 +1930,10 @@ class RunRecord:
     starting_phase: str | None = None
     # True: this server run loads no bridge, so it has no bridge instance.
     no_bridge: bool = False
+    # Set when the launch kept storage_1 on purpose. Only beside an unrotated
+    # storage: an older daemon still reads storage_rotated false and ignores
+    # this key, so a whole runs.json stays readable after a rollback.
+    storage_keep_notice: str | None = None
 
     @classmethod
     def from_payload(cls, value: object) -> "RunRecord":
@@ -1953,6 +1962,7 @@ class RunRecord:
             notice,
             value.get("starting_phase"),
             value.get("no_bridge", False),
+            value.get("storage_keep_notice"),
         )
         run.validate()
         return run
@@ -1962,6 +1972,8 @@ class RunRecord:
         payload = dataclasses.asdict(self)
         if not self.no_bridge:
             payload.pop("no_bridge", None)
+        if self.storage_keep_notice is None:
+            payload.pop("storage_keep_notice", None)
         return payload
 
     def validate(self) -> None:
@@ -2017,6 +2029,13 @@ class RunRecord:
         _validate_storage_rotation(
             self.storage_rotated, self.storage_backup, self.storage_reset_notice
         )
+        if self.storage_keep_notice is not None and (
+            self.storage_keep_notice != dayz_test_storage.KEEP_NOTICE
+            or self.storage_rotated is not False
+            or self.storage_backup is not None
+            or self.storage_reset_notice is not None
+        ):
+            raise ValueError("invalid_run_record")
         if self.starting_phase is not None and self.starting_phase not in {
             "reserved",
             "spawning",
@@ -2392,6 +2411,8 @@ class RunManifestStore:
             "storage_backup": run.storage_backup,
             "storage_reset_notice": run.storage_reset_notice,
         }
+        if run.storage_keep_notice is not None:
+            entry["storage_keep_notice"] = run.storage_keep_notice
         if run.launch_operation_id is not None:
             entry["launch_operation_id"] = run.launch_operation_id
         self._storage_observations = [
@@ -4646,6 +4667,7 @@ class ProcessLifecycle:
                 txid=hashlib.sha256(
                     (run_id + ":" + seal).encode("utf-8")
                 ).hexdigest()[:32],
+                policy=parsed.get("storage_policy", "rotate"),
             )
         except (dayz_test_storage.StorageError, OSError):
             return "storage_rotate_failed"
@@ -4694,9 +4716,11 @@ class ProcessLifecycle:
                 self._note_audit_row_dropped()
             return "storage_recovery_required"
         self._record_storage_rotation(provisional, result)
+        if result.decision == dayz_test_storage.DECISION_KEEP:
+            self._audit_storage_kept(run_id, result)
         # A replay of a completed journal is the same reset, not a second one.
         # The run record carries it; another audit row would claim a new move.
-        if result.storage_rotated and result.reason != "pending_completed_rotation":
+        elif result.storage_rotated and result.reason != "pending_completed_rotation":
             self._audit_storage_rotation(run_id, result)
         return None
 
@@ -4722,10 +4746,39 @@ class ProcessLifecycle:
             provisional.storage_rotated = True
             provisional.storage_backup = backup
             provisional.storage_reset_notice = notice
+            provisional.storage_keep_notice = None
+            return
+        if result.decision == dayz_test_storage.DECISION_KEEP:
+            if result.storage_reset_notice != dayz_test_storage.KEEP_NOTICE:
+                return
+            provisional.storage_rotated = False
+            provisional.storage_backup = None
+            provisional.storage_reset_notice = None
+            provisional.storage_keep_notice = dayz_test_storage.KEEP_NOTICE
             return
         provisional.storage_rotated = False
         provisional.storage_backup = None
         provisional.storage_reset_notice = None
+        provisional.storage_keep_notice = None
+
+    def _audit_storage_kept(self, run_id: str, result: object) -> None:
+        """A storage left in place on purpose is still an event worth a row."""
+        reason = getattr(result, "reason", None)
+        if not isinstance(reason, str) or not reason.strip():
+            reason = "storage_kept"
+        try:
+            written = self._audit(
+                "lifecycle_storage_kept",
+                None,
+                reason,
+                dayz_test_storage.DECISION_KEEP,
+                run_id=run_id,
+            )
+        except Exception:
+            self._note_audit_row_dropped()
+            return
+        if not written:
+            self._note_audit_row_dropped()
 
     def _audit_storage_rotation(self, run_id: str, result: object) -> None:
         """A rotation resets the world and the characters: it leaves a row.
@@ -4858,6 +4911,14 @@ class ProcessLifecycle:
             role != "server"
             or request.get("run_id") is not None
             or _loads_bridge_mod(argv)
+        ):
+            return None, "invalid_start_request"
+        storage_policy = request.get("storage_policy", "rotate")
+        if type(storage_policy) is not str or storage_policy not in {"rotate", "keep"}:
+            return None, "invalid_start_request"
+        if storage_policy == "keep" and (
+            role not in {"server", "offline"}
+            or request.get("run_id") is not None
         ):
             return None, "invalid_start_request"
         result = dict(request)

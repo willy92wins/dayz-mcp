@@ -27,7 +27,7 @@ from dayz_mcp.dayz_test_request import (
     _valid_mod_entry,
     _valid_string_list,
 )
-from dayz_mcp.dayz_test_worker import valid_extra_args
+from dayz_mcp.dayz_test_worker import valid_extra_args, valid_retail_server_executable
 from dayz_mcp.dayz_tools_paths import external_file_paths, require_dayz_layout
 
 
@@ -495,6 +495,7 @@ _WORKER_PROJECT_KEYS = frozenset(
     }
 )
 _EXTRA_ARGS_KEYS = frozenset({"client_extra_args", "server_extra_args"})
+_RETAIL_KEYS = frozenset({"allow_retail_server", "retail_server_executable"})
 
 
 def resolve_launcher_policy_path(cli_path: Path | str | None = None) -> Path:
@@ -547,8 +548,18 @@ def validate_launcher_policy_source(value: object) -> None:
     seen: set[tuple[str, str]] = set()
     for project in projects:
         if type(project) is not dict or not _PROJECT_INTENT_KEYS <= set(project) <= (
-            _PROJECT_INTENT_KEYS | {"attestation"} | _EXTRA_ARGS_KEYS
+            _PROJECT_INTENT_KEYS | {"attestation"} | _EXTRA_ARGS_KEYS | _RETAIL_KEYS
         ):
+            raise ValueError("policy_source_schema")
+        allow_retail_server = project.get("allow_retail_server")
+        if "allow_retail_server" in project and type(allow_retail_server) is not bool:
+            raise ValueError("policy_source_schema")
+        if "retail_server_executable" in project:
+            if allow_retail_server is not True or not valid_retail_server_executable(
+                project["retail_server_executable"]
+            ):
+                raise ValueError("policy_source_schema")
+        elif allow_retail_server is True:
             raise ValueError("policy_source_schema")
         if "attestation" in project:
             try:
@@ -633,6 +644,11 @@ def seal_request_policy(source: dict[str, object]) -> dict[str, object]:
                 ],
                 "mod": project["mod"],
                 **(
+                    {"allow_retail_server": True}
+                    if project.get("allow_retail_server") is True
+                    else {}
+                ),
+                **(
                     {"attestation": project["attestation"]}
                     if "attestation" in project
                     else {}
@@ -660,6 +676,11 @@ def derive_worker_runtime(source: dict[str, object]) -> dict[str, object]:
                 "mission_aliases": dict(project["mission_aliases"]),
                 "mod": project["mod"],
                 "mods_root": project["mods_root"],
+                **(
+                    {"retail_server_executable": project["retail_server_executable"]}
+                    if project.get("allow_retail_server") is True
+                    else {}
+                ),
             }
         )
         for key in sorted(_EXTRA_ARGS_KEYS):
@@ -681,11 +702,15 @@ def validate_worker_runtime_document(value: object) -> None:
         raise ValueError("worker_runtime_schema")
     seen: set[tuple[str, str]] = set()
     for project in projects:
-        if type(project) is not dict or not _WORKER_PROJECT_KEYS <= set(project) <= _WORKER_PROJECT_KEYS | _EXTRA_ARGS_KEYS:
+        if type(project) is not dict or not _WORKER_PROJECT_KEYS <= set(project) <= _WORKER_PROJECT_KEYS | _EXTRA_ARGS_KEYS | {"retail_server_executable"}:
             raise ValueError("worker_runtime_schema")
         for key in _EXTRA_ARGS_KEYS & set(project):
             if type(project[key]) is not list or not project[key] or not valid_extra_args(project[key]):
                 raise ValueError("worker_runtime_schema")
+        if "retail_server_executable" in project and not valid_retail_server_executable(
+            project["retail_server_executable"]
+        ):
+            raise ValueError("worker_runtime_schema")
         if type(project["mod"]) is not str or not project["mod"]:
             raise ValueError("worker_runtime_schema")
         aliases = project["mission_aliases"]
@@ -769,10 +794,15 @@ def validate_request_policy_document(value: object) -> None:
     if type(projects) is not list or not 1 <= len(projects) <= 128:
         raise ValueError("request_policy_projects")
     seen: set[tuple[str, str]] = set()
+    required = {
+        "default_base_mods", "default_source", "dev_root", "mission_roots", "mod", "mod_roots"
+    }
     for project in projects:
-        if type(project) is not dict or set(project) != {
-            "default_base_mods", "default_source", "dev_root", "mission_roots", "mod", "mod_roots"
+        if type(project) is not dict or not required <= set(project) <= required | {
+            "allow_retail_server"
         }:
+            raise ValueError("request_policy_project")
+        if "allow_retail_server" in project and project["allow_retail_server"] is not True:
             raise ValueError("request_policy_project")
         if type(project["mod"]) is not str or not project["mod"]:
             raise ValueError("request_policy_mod")

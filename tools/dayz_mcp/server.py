@@ -8533,6 +8533,29 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "pin the parser and worker) and renewing the registry with "
             "launcher_registry_update. This tree does not install or "
             "replace a live launcher. "
+            "storage_policy=\"keep\" leaves a storage_1 written by another "
+            "mod set in place instead of setting it aside; the next launch "
+            "without it sets that storage aside, whatever mods it loads; the "
+            "answer names storage_policy, and a kept storage is published "
+            "with storage_rotated false and storage_reset_notice "
+            "storage_kept_by_policy when the run recorded it. no_bridge=true "
+            "starts the server without @DayZ_MCP: no bridge folder is "
+            "appended to extra_mods, and the answer reports no_bridge true "
+            "with extra_mods_defaulted []. No bridge tool works during that "
+            "run: they answer bridge_disabled, and no client can join it. "
+            "server_executable=\"retail\" "
+            "starts DayZServer_x64.exe when the project's host policy allows "
+            "it (retail_server_not_allowed otherwise), and the answer reports "
+            "server_executable retail. Because neither of the last two has a "
+            "bridge that announces the server, the call answers succeeded "
+            "only when its script log reached the Mission module, its RPT has "
+            "no termination countdown, and its server process is still alive "
+            "after the wait. server_exited_during_boot means that process was "
+            "gone before it finished loading; server_boot_timeout means it "
+            "stayed alive but did not finish loading or announced its end. In "
+            "both, the run this call started is closed, server_boot_stop says "
+            "whether that close worked, and a failed close names "
+            "dayz_test_stop. "
             f"{GODMODE_DEFAULT_LINE}"
         )
     )
@@ -8564,6 +8587,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         project_mod_override: StrictBool = False,
         connect_host: StrictStr | None = None,
         mod_dir: StrictStr | None = None,
+        storage_policy: StrictStr = "rotate",
+        no_bridge: StrictBool = False,
+        server_executable: StrictStr = "diag",
         client_start_budget_s: StrictFloat | StrictInt | None = None,
         on_busy: StrictStr = "fail",
         focus: StrictStr = "keep",
@@ -8596,6 +8622,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             )
         if focus not in launch_focus.FOCUS_MODES:
             raise ToolError("bad_dayz_test_request:invalid_focus")
+        if storage_policy not in {"rotate", "keep"}:
+            raise ToolError("bad_dayz_test_request:storage_policy_invalid")
+        if server_executable not in {"diag", "retail"}:
+            raise ToolError("bad_dayz_test_request:server_executable_invalid")
         client = _client_runtime()
         # The runtime's monotonic clock (ClientRuntime(time_fn=...)), the one
         # its own call deadlines use; it holds the box wait budget below.
@@ -8604,6 +8634,43 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         box_ticket: str | None = None
         claim_task: asyncio.Task[None] | None = None
         caller_session = str(getattr(client.identity, "session_id", "") or "") or None
+        # An opt-in that the project, the mode or the daemon does not admit is
+        # refused before the box queue, a takeover or a launch. At rest this
+        # reads nothing.
+        try:
+            await dayz_test_tool.validate_opt_in_request(
+                client,
+                project=project,
+                mode=mode,
+                mission=mission,
+                build=build,
+                clean=clean,
+                pack_only=pack_only,
+                preflight=preflight,
+                run_id=run_id,
+                extra_mods=extra_mods,
+                base_mods=base_mods,
+                server_mods=server_mods,
+                server_only_mods=server_only_mods,
+                no_base_mods=no_base_mods,
+                no_file_patching=no_file_patching,
+                auto_remediate_steam=auto_remediate_steam,
+                navmesh_data_server=navmesh_data_server,
+                server_adminlog=server_adminlog,
+                port=port,
+                width=width,
+                height=height,
+                player_name=player_name,
+                server_wait_s=server_wait_s,
+                project_mod_override=project_mod_override,
+                connect_host=connect_host,
+                mod_dir=mod_dir,
+                storage_policy=storage_policy,
+                no_bridge=no_bridge,
+                server_executable=server_executable,
+            )
+        except dayz_test_tool.DayzTestToolError as error:
+            raise ToolError(error.code) from None
 
         async def report(stage: str, message: str | None) -> None:
             await report_dayz_progress(ctx, stage, message)
@@ -8678,6 +8745,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         connect_host=connect_host,
                         mod_dir=mod_dir,
                         box_ticket=box_ticket,
+                        storage_policy=storage_policy,
+                        no_bridge=no_bridge,
+                        server_executable=server_executable,
                     )
             except dayz_test_tool.DayzTestToolError as error:
                 return error, None
@@ -13810,7 +13880,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             registered_tools=await _bridge_tool_names(),
             intended_tools=intended_tool_names,
         )
-        return await _with_tool_registry(payload)
+        result = await _with_tool_registry(payload)
+        if isinstance(payload, dict) and payload.get("no_bridge") is True:
+            result["error_code"] = "bridge_disabled"
+        return result
 
     @app.tool(
         description=(
@@ -15186,7 +15259,12 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             announced = False
             try:
                 status = await runtime.bridge_status_payload()
-                announced = _client_peer_announces_command(status, parsed.announce)
+                if isinstance(status, dict) and status.get("no_bridge") is True:
+                    # No bridge answers the announcement; send the command and
+                    # let the daemon name lease_required or bridge_disabled.
+                    announced = True
+                else:
+                    announced = _client_peer_announces_command(status, parsed.announce)
             except Exception:
                 announced = False
             if not announced:
@@ -15271,7 +15349,12 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         try:
             async with asyncio.timeout(remaining()):
                 status = await runtime.bridge_status_payload()
-            announced = _client_peer_announces_command(status, "action_hold")
+            if isinstance(status, dict) and status.get("no_bridge") is True:
+                # No bridge answers the announcement; send the command and let
+                # the daemon name lease_required or bridge_disabled.
+                announced = True
+            else:
+                announced = _client_peer_announces_command(status, "action_hold")
         except TimeoutError as exc:
             raise ToolError("hold_result_unknown") from exc
         except Exception:
