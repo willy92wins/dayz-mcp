@@ -193,14 +193,31 @@ class _Daemon:
         case.assertEqual(status, 200)
         self.token = acquired["lease_token"]
 
-    def start_a_run(self, case: unittest.TestCase) -> None:
-        """A launch of the same session that succeeds, and is stopped."""
+    def start_a_run(
+        self,
+        case: unittest.TestCase,
+        client: ClientIdentity = IDENTITY,
+        token: object = None,
+    ) -> None:
+        """A launch of that session that succeeds."""
         launched = record(self.fixture.launcher.handle.pid)
         self.fixture.guard.snapshots[launched.pid] = identity(launched)
         code, body = self.lifecycle(
-            "start", lease_token=self.token, request=self.fixture.request()
+            "start",
+            client,
+            lease_token=token or self.token,
+            request=self.fixture.request(),
         )
         case.assertEqual((code, body.get("state")), (200, "RUNNING"))
+
+    def start_another_sessions_run(self, case: unittest.TestCase) -> None:
+        """IDENTITY_B takes the lease and, with no retail any more, starts a run."""
+        coordinator = self.fixture.coordinator
+        case.assertEqual(coordinator.release(IDENTITY, self.token)[0], 200)
+        status, acquired = coordinator.acquire(IDENTITY_B, "other")
+        case.assertEqual(status, 200)
+        self.probe = _FREE
+        self.start_a_run(case, IDENTITY_B, acquired["lease_token"])
 
     def assert_untouched(self, case: unittest.TestCase) -> None:
         case.assertEqual(self.kills.calls, [])
@@ -604,6 +621,22 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "retail_quarantine")
         self.assertEqual(result["retail_reason"], "retail_present")
         self.assertEqual(result["retail_processes"], _RETAIL_PROCESSES)
+
+    async def test_another_sessions_good_start_does_not_clear_this_refusal(self) -> None:
+        self.daemon.probe = _RETAIL
+        self.call.after_worker = lambda: self.daemon.start_another_sessions_run(self)
+
+        result = await self.call.run()
+
+        self.assertEqual(result["error_code"], "retail_quarantine")
+        self.assertEqual(result["retail_processes"], _RETAIL_PROCESSES)
+
+    async def test_the_status_shows_a_session_its_own_refusal_only(self) -> None:
+        self.daemon.probe = _RETAIL
+        await self.call.run()
+        own = self.daemon.lifecycle("status")[1]["retail_refusal"]
+        self.assertEqual(own["session_id"], IDENTITY.session_id)
+        self.assertNotIn("retail_refusal", self.daemon.lifecycle("status", IDENTITY_B)[1])
 
     async def test_a_late_status_answer_does_not_make_an_earlier_refusal_this_one(self) -> None:
         # The age is the daemon's when it answered. Compared with the time the
@@ -1157,6 +1190,26 @@ class RunToolTest(_ToolCase):
                 self.assertEqual(payload["remediation"], "the fixed text")
                 self.assertEqual(self.launches, 1)
                 self.assertNotIn("box_requeued", payload)
+                self._assert_fifo_left()
+
+    async def test_a_probe_that_shows_no_retail_never_keeps_a_turn_back(self) -> None:
+        # A machine whose probe is broken or missing would wait for ever.
+        def broken() -> dict[str, object]:
+            raise OSError("toolhelp failed")
+
+        for label, probe in (
+            ("unknown", lambda: {"known": False, "processes": []}),
+            ("error", broken),
+            ("malformed", lambda: {"known": True, "processes": "x"}),
+            ("no probe", None),
+        ):
+            with self.subTest(label):
+                self.setUp()
+                self.daemon.state.retail_probe = probe
+                payload = await self._run(on_busy="queue", wait_for_box_s=5.0)
+                self.assertEqual(payload["status"], "succeeded")
+                self.assertEqual([granted for granted, _ticket in self.granted], [True])
+                self.assertEqual(self.launches, 1)
                 self._assert_fifo_left()
 
     async def test_queue_without_a_retail_claims_and_launches_as_before(self) -> None:
