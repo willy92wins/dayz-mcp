@@ -6264,6 +6264,15 @@ class ServerState:
         if peer not in VALID_PEERS or peer != command_peer:
             return 400, {"error": "bad_peer"}
 
+        # A run without the bridge refuses every command before any other gate,
+        # so an older run's peer or version cannot answer for it instead.
+        if self._active_no_bridge_run_id() is not None:
+            with self._lock:
+                self._fence_reject_counts["bridge_disabled"] = (
+                    self._fence_reject_counts.get("bridge_disabled", 0) + 1
+                )
+            return self._fence_reject_response("bridge_disabled", peer=peer)
+
         # Version gate at the enqueue ingress (daemon authority, d): reject before
         # queueing when the target peer is on a blocked version. Active only when a
         # validator is wired (MCP/daemon path); the bare harness shim passes none,

@@ -93,6 +93,7 @@ def restart_debt_pairs(runs: Iterable[RunRecord]) -> list[tuple[str, str]]:
         (run.run_id, record.role)
         for run in runs
         if run.state in _ACTIVE_STATES
+        and not run.no_bridge
         for record in run.processes
         if record.role in _RESTART_DEBT_ROLES
     ]
@@ -6060,6 +6061,12 @@ class ProcessLifecycle:
                 if existing is None:
                     return self._start_rejection(client, authority, "run_not_found")
                 if existing.state != "RUNNING":
+                    return self._start_rejection(
+                        client, authority, "run_not_extensible"
+                    )
+                # A run without the bridge takes no process: a peer in it would
+                # never poll, and a client joining it could not be reached.
+                if existing.no_bridge:
                     return self._start_rejection(
                         client, authority, "run_not_extensible"
                     )
