@@ -309,6 +309,20 @@ class BootGateTest(_Launch):
                     self.assertNotIn("server_boot_stop", result)
 
 
+class JoinTest(_Launch):
+    async def test_a_client_does_not_join_a_run_without_the_bridge(self) -> None:
+        # It would never poll, and no tool could drive it. The daemon refuses it too.
+        env = BootEnv(self, mod="ExampleMod")
+        result = await self.launch(
+            env, status={"runs": [env.run_row(alive=True, no_bridge=True)]}, mode="client", run_id=RUN_ID
+        )
+        self.assertEqual(
+            (result["status"], result["error_code"], result.get("run_not_extensible_cause")),
+            ("failed", "run_not_extensible", "no_bridge"),
+        )
+        self.assertEqual(env.requests, [])
+
+
 class PreflightTest(unittest.IsolatedAsyncioTestCase):
     async def test_it_checks_the_request_with_them_and_launches_nothing(self) -> None:
         composed: list[dict[str, object]] = []
