@@ -13729,12 +13729,16 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         wanted = mode == "start"
         poll_deadline = min(deadline, time.monotonic() + 3.0)
         engine_on_server: int | bool | None = None
+        answered_once = False
         while True:
             remaining = min(deadline, poll_deadline) - time.monotonic()
             if remaining <= 0.0:
                 break
             async with _tool_lock_until(runtime, deadline) as held:
                 if not held:
+                    # A read already answered: keep it instead of the lock error.
+                    if answered_once:
+                        break
                     response["server_readback"] = _TOOL_LOCK_BUSY
                     return response
                 remaining = min(deadline, poll_deadline) - time.monotonic()
@@ -13745,14 +13749,20 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         "telemetry_read", read_args, "server", remaining
                     )
                 except ToolError as exc:
+                    # A later read failing does not unread the answered one.
+                    if answered_once:
+                        break
                     response["server_readback"] = _engine_readback_error_code(exc)
                     response["engine_on_server"] = None
                     return response
             refused = _engine_readback_envelope_code(answered)
             if refused is not None:
+                if answered_once:
+                    break
                 response["server_readback"] = refused
                 response["engine_on_server"] = None
                 return response
+            answered_once = True
             telemetry = answered.get("telemetry")
             if not isinstance(telemetry, dict):
                 response["server_readback"] = "bad_telemetry"
