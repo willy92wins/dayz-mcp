@@ -174,6 +174,15 @@ class _Daemon:
             self.state, "lifecycle", action, {"identity": client.to_payload(), **body}
         )
 
+    def launch_lease(self, case: unittest.TestCase) -> str:
+        """Every launch takes a lease of its own and gives it back when it ends."""
+        coordinator = self.fixture.coordinator
+        coordinator.release(IDENTITY, self.token)
+        status, acquired = coordinator.acquire(IDENTITY, "dayz-test")
+        case.assertEqual(status, 200, acquired)
+        self.token = acquired["lease_token"]
+        return acquired["lease_id"]
+
     def refuse_another_sessions_start(self, case: unittest.TestCase) -> None:
         """IDENTITY_B takes the lease and its start is refused by the quarantine."""
         coordinator = self.fixture.coordinator
@@ -279,8 +288,12 @@ class _Call:
         self.policy = dataclasses.replace(base, default_source=str(source))
         # Called with the terminal in hand, before dayz_test_run reads it.
         self.after_worker = lambda: None
-        # How long a status answer takes to arrive, once the daemon wrote it.
+        # How long a status answer takes to arrive, once the daemon wrote it,
+        # and how long the daemon takes to write it.
         self.status_latency_s = 0.0
+        self.status_delay_s = 0.0
+        # Whether the runtime tells the lease of its launch, as ClientRuntime does.
+        self.knows_its_lease = True
 
     def _runtime_policy(self) -> dayz_test_worker.WorkerRuntimePolicy:
         missions = self.policy.dev_root + r"\_server\mpmissions"
@@ -401,8 +414,16 @@ class _Call:
         runtime = _Runtime()
         runtime.identity = IDENTITY
 
+        lease_id = self.daemon.launch_lease(self.case)
+        if self.knows_its_lease:
+            runtime._control = types.SimpleNamespace(
+                active_lease_id=lease_id, active_lease_token=self.daemon.token
+            )
+
         async def lifecycle_status() -> dict[str, object]:
             runtime.lifecycle_calls += 1
+            if self.status_delay_s:
+                await asyncio.sleep(self.status_delay_s)
             answer = self.daemon.lifecycle("status")[1]
             if self.status_latency_s:
                 await asyncio.sleep(self.status_latency_s)
@@ -636,26 +657,41 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
         await self.call.run()
         own = self.daemon.lifecycle("status")[1]["retail_refusal"]
         self.assertEqual(own["session_id"], IDENTITY.session_id)
+        self.assertEqual(own["lease_id"], self.daemon.fixture.coordinator.status(IDENTITY)["self"]["lease_id"])
         self.assertNotIn("retail_refusal", self.daemon.lifecycle("status", IDENTITY_B)[1])
 
     async def test_a_late_status_answer_does_not_make_an_earlier_refusal_this_one(self) -> None:
-        # The age is the daemon's when it answered. Compared with the time the
-        # answer arrived, a refusal just before this call looks like its own.
-        self.daemon.probe = _RETAIL
-        self.assertEqual((await self.call.run())["error_code"], "retail_quarantine")
-        self.daemon.probe = _FREE
-        self.call.status_latency_s = 0.5
+        # The age is the daemon's when it answered, and either end can be slow.
+        # A refusal just before this call is another launch's, under its lease.
+        for knows_its_lease in (True, False):
+            for before_s, after_s in ((0.0, 0.5), (0.5, 0.0), (0.0, 0.0)):
+                with self.subTest(lease=knows_its_lease, before_s=before_s, after_s=after_s):
+                    self.setUp()
+                    self.call.knows_its_lease = knows_its_lease
+                    self.daemon.probe = _RETAIL
+                    self.assertEqual((await self.call.run())["error_code"], "retail_quarantine")
+                    self.daemon.probe = _FREE
+                    self.call.status_delay_s, self.call.status_latency_s = before_s, after_s
 
-        self._assert_not_retail(await self.call.run(self.call.other_cause))
+                    self._assert_not_retail(await self.call.run(self.call.other_cause))
 
     async def test_a_late_status_answer_still_names_this_calls_refusal(self) -> None:
+        for before_s, after_s in ((0.0, 0.5), (0.5, 0.0), (0.4, 0.4)):
+            with self.subTest(before_s=before_s, after_s=after_s):
+                self.setUp()
+                self.daemon.probe = _RETAIL
+                self.call.status_delay_s, self.call.status_latency_s = before_s, after_s
+
+                result = await self.call.run()
+
+                self.assertEqual(result["error_code"], "retail_quarantine")
+                self.assertEqual(result["retail_processes"], _RETAIL_PROCESSES)
+
+    async def test_a_runtime_that_cannot_tell_its_lease_still_names_a_refusal(self) -> None:
+        self.call.knows_its_lease = False
         self.daemon.probe = _RETAIL
-        self.call.status_latency_s = 0.5
 
-        result = await self.call.run()
-
-        self.assertEqual(result["error_code"], "retail_quarantine")
-        self.assertEqual(result["retail_processes"], _RETAIL_PROCESSES)
+        self.assertEqual((await self.call.run())["error_code"], "retail_quarantine")
 
     async def test_a_server_the_quarantine_kept_alive_is_named(self) -> None:
         # mode=all: the retail opens between the server and the client. The
@@ -751,6 +787,7 @@ class RecordedRefusalTest(unittest.TestCase):
                 self.assertEqual(daemon.fixture.launcher.calls, [])
                 refusal = daemon.lifecycle("status")[1]["retail_refusal"]
                 self.assertLess(refusal.pop("age_s"), 60.0)
+                self.assertEqual(refusal.pop("lease_id"), daemon.fixture.lease_id)
                 self.assertEqual(
                     refusal,
                     {
