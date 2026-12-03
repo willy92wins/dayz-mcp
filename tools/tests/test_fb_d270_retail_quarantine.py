@@ -622,6 +622,47 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("retail_processes", result)
 
 
+class RecordedRefusalTest(unittest.TestCase):
+    """What one /lifecycle/start refused by the quarantine leaves in the status."""
+
+    def test_each_look_of_a_start_records_its_refusal(self) -> None:
+        # The worker sends a second start after the first one fails, and that
+        # one is refused at the first look: through dayz_test_run a later look
+        # that recorded nothing would not be seen.
+        recorded = 0
+        for free_looks in range(9):
+            with self.subTest(free_looks=free_looks):
+                daemon = _Daemon(self)
+                launched = record(daemon.fixture.launcher.handle.pid)
+                daemon.fixture.guard.snapshots[launched.pid] = identity(launched)
+                looks = []
+
+                def probe() -> dict[str, object]:
+                    looks.append(1)
+                    return _FREE if len(looks) <= free_looks else _RETAIL
+
+                daemon.fixture.lifecycle.retail_probe = probe
+                code, body = daemon.lifecycle(
+                    "start", lease_token=daemon.token, request=daemon.fixture.request()
+                )
+                if code == 200:
+                    continue
+                recorded += 1
+                self.assertEqual((code, body.get("error")), (409, "retail_quarantine"))
+                self.assertEqual(daemon.fixture.launcher.calls, [])
+                refusal = daemon.lifecycle("status")[1]["retail_refusal"]
+                self.assertLess(refusal.pop("age_s"), 60.0)
+                self.assertEqual(
+                    refusal,
+                    {
+                        "reason": "retail_present",
+                        "processes": _RETAIL_PROCESSES,
+                        "session_id": IDENTITY.session_id,
+                    },
+                )
+        self.assertGreaterEqual(recorded, 4)
+
+
 class BoxStatusTest(unittest.TestCase):
     """box in /session/status, with and without a retail DayZ."""
 
