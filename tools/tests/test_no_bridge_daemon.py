@@ -136,6 +136,15 @@ class StartTest(unittest.TestCase):
                     self.assertNotEqual(code, 200)
                     daemon.assert_nothing_started()
 
+    def test_the_flags_of_the_mods_are_read_in_any_case(self) -> None:
+        for flag, written in (("-mod=", "-MOD="), ("-serverMod=", "-servermod=")):
+            with self.subTest(written=written):
+                argv = self.daemon.argv(mods="@DayZ_MCP" if flag == "-mod=" else MODS, server_mods="@DayZ_MCP")
+                argv = [item.replace(flag, written) for item in argv if flag == "-serverMod=" or "-serverMod=" not in item]
+                _code, refused = self.daemon.start(self.daemon.request(argv=argv, no_bridge=True))
+                self.assertEqual(refused.get("error"), "invalid_start_request", refused)
+                self.daemon.assert_nothing_started()
+
     def test_a_mod_whose_name_only_looks_like_it_is_another_mod(self) -> None:
         argv = self.daemon.argv(mods=r"P:\Mods\@DayZ_MCP_Tools;P:\Mods\@NotDayZ_MCP", server_mods=r"P:\@DayZ_MCP_dev\@Admin")
         code, started = self.daemon.start(self.daemon.request(argv=argv, no_bridge=True))

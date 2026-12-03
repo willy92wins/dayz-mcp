@@ -74,6 +74,18 @@ class AdmissionTest(_Case):
                         daemon.start_both_ways(build, self.body()), 403, "sealed_launcher_required"
                     )
 
+    def test_a_name_that_the_route_does_not_read_is_no_way_round_it(self) -> None:
+        # Windows opens a file by its name with a dot or a space at the end.
+        for written in ("DayZServer_x64.exe.", "DayZServer_x64.exe "):
+            with self.subTest(written=written):
+                daemon = self.use(OptInDaemon(self))
+                daemon.peer = False
+                self.assertTrue(os.path.samefile(str(daemon.retail_server.parent) + "\\" + written, daemon.retail_server))
+                code, refused = daemon.start(self.body(daemon.retail_server.with_name(written)))
+                self.assertIn(refused.get("error"), {"sealed_launcher_required", "executable_not_allowed"}, refused)
+                self.assertNotEqual(code, 200)
+                daemon.assert_nothing_started()
+
     def test_the_diag_asks_for_nothing_new(self) -> None:
         daemon = self.daemon
         daemon.peer = False
