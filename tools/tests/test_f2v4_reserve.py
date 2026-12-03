@@ -64,6 +64,10 @@ class ReserveTests(unittest.TestCase):
         exe = self.game / "DayZDiag_x64.exe"
         exe.write_bytes(b"")
         self.exe = exe
+        # The commit of a reservation creates its run, so it looks at the
+        # mission's storage: a start without a mission or a seal is refused.
+        self.mission = self.root / "mission"
+        self.mission.mkdir()
         paths = RuntimePaths(
             self.root / "runtime",
             self.root / "runtime" / "audit",
@@ -116,7 +120,8 @@ class ReserveTests(unittest.TestCase):
             "label": "gate",
             "mod": "@SameMod",
             "profiles": "profiles",
-            "mission": "test",
+            "mission": str(self.mission),
+            "storage_seal": "a" * 64,
             "new_run_id": RUN,
             "launch_operation_id": OP,
         }
