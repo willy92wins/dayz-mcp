@@ -7259,6 +7259,26 @@ def _run_protected_stop(run_id: str, notice: dict[str, Any]) -> dict[str, Any]:
     return failed
 
 
+def _retail_box_fields(box: object) -> dict[str, Any]:
+    """The two retail fields a wait that ran out adds, from the box it saw."""
+    if not isinstance(box, dict) or box.get("reason") != "retail_quarantine":
+        return {}
+    processes = box.get("retail_processes")
+    rows: list[dict[str, Any]] = []
+    if isinstance(processes, list):
+        for item in processes:
+            if not isinstance(item, dict):
+                continue
+            pid = item.get("pid")
+            name = item.get("name")
+            if not isinstance(pid, int) or isinstance(pid, bool):
+                continue
+            if not isinstance(name, str):
+                continue
+            rows.append({"pid": pid, "name": name})
+    return {"retail_reason": "retail_present", "retail_processes": rows}
+
+
 def _failed_active_run_result(
     *,
     project: str,
@@ -8792,19 +8812,17 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 ticket = waited.get("ticket")
                 box_ticket = ticket if isinstance(ticket, str) else None
                 if not waited.get("ok"):
-                    return annotated(
-                        wait_failed(
-                            waited,
-                            _failed_active_run_result(
-                                project=project,
-                                mode=mode,
-                                box=waited.get("box"),
-                                started=started,
-                                caller_session=caller_session,
-                                port=port,
-                            ),
-                        )
+                    failed = _failed_active_run_result(
+                        project=project,
+                        mode=mode,
+                        box=waited.get("box"),
+                        started=started,
+                        caller_session=caller_session,
+                        port=port,
                     )
+                    if waited.get("error") is None:
+                        failed.update(_retail_box_fields(waited.get("box")))
+                    return annotated(wait_failed(waited, failed))
                 if box_ticket:
                     claim_task = asyncio.create_task(
                         _heartbeat_box_claim(client, box_ticket)
@@ -8814,6 +8832,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             result: dict[str, Any] | None = None
             evicted_run_id: str | None = None
             requeued = False
+            built_once = False
             async with client.tool_lock:
                 box: dict[str, Any] = {}
                 try:
@@ -8997,6 +9016,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                             and result.get("build_completed") is True
                         ),
                     }
+                built_once = (
+                    isinstance(result, dict)
+                    and result.get("build_completed") is True
+                )
             # The box this launch was admitted over, read under the same lock.
             admitted_box: object = box
             # The box read after a refusal, while this call still holds any
@@ -9007,8 +9030,27 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             while (
                 execute_error is None
                 and isinstance(result, dict)
-                and result.get("error_code") == "active_run_exists"
+                and result.get("error_code")
+                in {"active_run_exists", "retail_quarantine"}
             ):
+                # A retail DayZ that opened after the grant refuses the
+                # start. A call that waited in the FIFO re-enters after each
+                # such refusal; another retail reason has nothing to wait
+                # for and answers as it is.
+                if (
+                    result.get("error_code") == "retail_quarantine"
+                    and result.get("cleanup_degraded") is True
+                ):
+                    # The quarantine may have left this call's run alive: the
+                    # answer is the only place that names it, so requeue nothing.
+                    break
+                retail_now = result.get("error_code") == "retail_quarantine"
+                if retail_now and (
+                    result.get("retail_reason") != "retail_present"
+                    or on_busy != "queue"
+                    or box_wait_deadline is None
+                ):
+                    break
                 box_now = await peek_box()
                 # The DayZ Studio (M1) reservation refused this launch: a call
                 # that waited in the FIFO keeps waiting for the file to go,
@@ -9019,7 +9061,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     on_busy == "queue"
                     and box_wait_deadline is not None
                     and (
-                        reserved_now
+                        retail_now
+                        or reserved_now
                         or (
                             not taken_requeued
                             and box_was_taken(admitted_box, box_now)
@@ -9034,21 +9077,23 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 # left of the wait budget, and launches with build, clean
                 # and pack_only off. The retry runs no takeover: a run
                 # that took the box meanwhile won it. A refusal over the M1
-                # reservation re-enters each time, within the same budget.
+                # reservation re-enters each time, within the same budget, as
+                # does a retail DayZ that opened after the grant.
                 await release_box()
-                await report(
-                    "queued",
-                    "box reserved before launch"
-                    if reserved_now
-                    else "box taken before launch",
-                )
+                if retail_now:
+                    message = "retail DayZ before launch"
+                elif reserved_now:
+                    message = "box reserved before launch"
+                else:
+                    message = "box taken before launch"
+                await report("queued", message)
                 # Measured after the release and the notice, either of
                 # which can take time; nothing left means no second join.
                 remaining_s = box_wait_deadline - clock()
                 if remaining_s <= 0.0:
                     break
                 requeued = True
-                if not reserved_now:
+                if not reserved_now and not retail_now:
                     taken_requeued = True
                 waited = await execute_wait_for_box(
                     client,
@@ -9073,6 +9118,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     failed = wait_failed(
                         waited, refused_answer(result, seen, admitted_box)
                     )
+                    if waited.get("error") is None:
+                        failed.update(_retail_box_fields(seen))
                     failed["box_requeued"] = True
                     return annotated(failed)
                 if box_ticket:
@@ -9082,13 +9129,21 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 admitted_box = waited.get("box")
                 box_now = None
                 async with client.tool_lock:
-                    retry_after_build = result.get("build_completed") is True
+                    # Once an attempt of this call has built, a later one
+                    # never builds or cleans again, whatever requeued it: its
+                    # own answer would say it built nothing and the next one
+                    # would build over that result.
                     retry_body = (
                         dict(BOX_TAKEN_NO_REBUILD)
-                        if retry_after_build
+                        if built_once
                         else {"build": build, "clean": clean, "pack_only": pack_only}
                     )
                     execute_error, result = await execute(retry_body)
+                    if (
+                        isinstance(result, dict)
+                        and result.get("build_completed") is True
+                    ):
+                        built_once = True
             if execute_error is not None:
                 if execute_error.code == "active_run_exists":
                     failed = _failed_active_run_result(

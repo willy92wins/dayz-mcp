@@ -827,6 +827,44 @@ def _run_age_s(run: RunRecord, now: float) -> float:
     return max(0.0, now - min(stamps))
 
 
+def retail_probe_verdict(
+    probe: Callable[[], object] | None,
+) -> tuple[str | None, list[dict[str, object]]]:
+    """Judge one retail probe answer: the refusal reason and its pid/name rows.
+
+    The same answer decides both, so a caller that records a refusal does not
+    read the probe a second time. A missing probe is a refusal, never a free box.
+    """
+    if probe is None:
+        return "no_probe", []
+    try:
+        result = probe()
+    except Exception:
+        return "probe_error", []
+    if not isinstance(result, dict):
+        return "probe_malformed", []
+    known = result.get("known")
+    if known is False:
+        return "probe_unknown", []
+    if known is not True:
+        return "probe_malformed", []
+    processes = result.get("processes")
+    if not isinstance(processes, list):
+        return "probe_malformed", []
+    rows: list[dict[str, object]] = []
+    for item in processes:
+        if not isinstance(item, dict):
+            continue
+        pid = item.get("pid")
+        name = item.get("name")
+        if not isinstance(pid, int) or isinstance(pid, bool):
+            continue
+        if not isinstance(name, str):
+            continue
+        rows.append({"pid": pid, "name": name})
+    return ("retail_present" if processes else None), rows
+
+
 def empty_box(*, occupied: bool) -> dict[str, object]:
     return {
         "occupied": occupied,
@@ -1158,6 +1196,7 @@ def _use_projection(
 _GENERATION_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _STEAM_PREP_TOKEN = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _STEAM_PREPARATION_BOUND = 32
+_RETAIL_REFUSAL_BOUND = 32
 # inbox 5c8e: the launch-focus mode a session chose for its next launch.
 _LAUNCH_FOCUS_BOUND = 64
 _LAUNCH_FOCUS_TTL_S = 900.0
@@ -2635,6 +2674,10 @@ class ProcessLifecycle:
         self._starting_cancel_kill_s = _STARTING_CANCEL_KILL_WAIT_S
         self._command_id = -1
         self._last_start_error: str | None = None
+        # One retail refusal per session, newest last, with the probe answer
+        # that refused it, so another session's refusal does not take it away.
+        self._retail_refusal_by_session: dict[str, dict[str, object]] = {}
+        self._retail_refusal_lock = threading.Lock()
         # The storage refusal behind the public code, when one was decided.
         self._last_storage_recovery_reason: str | None = None
         # Wire-safe Steam preparation of the last successful client launch.
@@ -4280,19 +4323,37 @@ class ProcessLifecycle:
         if self._legacy_identity_error() is not None:
             raise RuntimeError("legacy_identity_transition_failed")
 
+    def _retail_verdict(self) -> tuple[str | None, list[dict[str, object]]]:
+        return retail_probe_verdict(self.retail_probe)
+
     def _quarantined(self) -> bool:
-        if self.retail_probe is None:
-            return True
-        try:
-            result = self.retail_probe()
-        except Exception:
-            return True
-        return (
-            not isinstance(result, dict)
-            or result.get("known") is not True
-            or not isinstance(result.get("processes"), list)
-            or bool(result.get("processes"))
-        )
+        reason, _processes = self._retail_verdict()
+        return reason is not None
+
+    def _record_retail_refusal(
+        self,
+        client: ClientIdentity,
+        reason: str,
+        processes: list[dict[str, object]],
+        lease_id: str,
+    ) -> None:
+        # The lease names the refused start, so a late status answer can
+        # still be matched to it without relying on timing.
+        refusal = {
+            "reason": reason,
+            "processes": [dict(row) for row in processes],
+            "lease_id": lease_id,
+        }
+        with self._retail_refusal_lock:
+            self._retail_refusal_by_session.pop(client.session_id, None)
+            self._retail_refusal_by_session[client.session_id] = refusal
+            while len(self._retail_refusal_by_session) > _RETAIL_REFUSAL_BOUND:
+                oldest = next(iter(self._retail_refusal_by_session))
+                del self._retail_refusal_by_session[oldest]
+
+    def _clear_retail_refusal(self, session_id: str) -> None:
+        with self._retail_refusal_lock:
+            self._retail_refusal_by_session.pop(session_id, None)
 
     def _authorize(self, client: ClientIdentity, token: str | None, command: str):
         decision = self.coordinator.authorize(client, token, command, 15.0)
@@ -5856,8 +5917,16 @@ class ProcessLifecycle:
                     )
             if not self._reservation_active(authority, command):
                 return self._error("lease_invalid", 409)
-            if self._quarantined():
-                return self._reject_reserved(authority, command, "retail_quarantine")
+            refusal_reason, refusal_processes = self._retail_verdict()
+            if refusal_reason is not None:
+                rejected = self._reject_reserved(
+                    authority, command, "retail_quarantine"
+                )
+                if rejected.get("error") == "retail_quarantine":
+                    self._record_retail_refusal(
+                        client, refusal_reason, refusal_processes, authority[1]
+                    )
+                return rejected
             parsed, request_error = self._parse_start_request(request)
             if request_error is not None or parsed is None:
                 return self._start_rejection(
@@ -6025,8 +6094,16 @@ class ProcessLifecycle:
                     "active_run_exists",
                     audit_reason=foreign_port_reason,
                 )
-            if self._quarantined():
-                return self._reject_reserved(authority, command, "retail_quarantine")
+            refusal_reason, refusal_processes = self._retail_verdict()
+            if refusal_reason is not None:
+                rejected = self._reject_reserved(
+                    authority, command, "retail_quarantine"
+                )
+                if rejected.get("error") == "retail_quarantine":
+                    self._record_retail_refusal(
+                        client, refusal_reason, refusal_processes, authority[1]
+                    )
+                return rejected
             if _START_PHASE.get() == "reserve":
                 return self._persist_reserved_row(
                     client, authority, parsed, new_run_id
@@ -6072,8 +6149,16 @@ class ProcessLifecycle:
                     authority[0], authority[1], authority[2], "audit_failed"
                 )
                 return self._error("audit_failed", 503)
-            if self._quarantined():
-                return self._reject_reserved(authority, command, "retail_quarantine")
+            refusal_reason, refusal_processes = self._retail_verdict()
+            if refusal_reason is not None:
+                rejected = self._reject_reserved(
+                    authority, command, "retail_quarantine"
+                )
+                if rejected.get("error") == "retail_quarantine":
+                    self._record_retail_refusal(
+                        client, refusal_reason, refusal_processes, authority[1]
+                    )
+                return rejected
 
             command_id = self._commit_reserved(authority, command)
             if command_id is None:
@@ -6165,7 +6250,11 @@ class ProcessLifecycle:
                         attempt_started_at=attempt_started_at,
                         cancel=cancel,
                     )
-                if self._quarantined():
+                refusal_reason, refusal_processes = self._retail_verdict()
+                if refusal_reason is not None:
+                    self._record_retail_refusal(
+                        client, refusal_reason, refusal_processes, authority[1]
+                    )
                     return self._settle_failed_launch(
                         client=client,
                         previous=previous,
@@ -6645,6 +6734,7 @@ class ProcessLifecycle:
                         0.0, self._starting_deadlines[run_id] - self._mono()
                     )
                 self._last_start_error = None
+                self._clear_retail_refusal(client.session_id)
                 if steam is not None:
                     self._store_steam_preparation(client.session_id, run_id, steam)
                 return self._terminal_outcome(
@@ -11392,6 +11482,23 @@ class ProcessLifecycle:
         }
         if self._last_start_error is not None:
             payload["last_start_error"] = self._last_start_error
+        with self._retail_refusal_lock:
+            stored_refusal = self._retail_refusal_by_session.get(client.session_id)
+            refusal = dict(stored_refusal) if stored_refusal is not None else None
+        if refusal is not None:
+            processes = refusal.get("processes")
+            payload["retail_refusal"] = {
+                "reason": refusal.get("reason"),
+                "processes": [
+                    dict(row)
+                    for row in processes
+                    if isinstance(row, dict)
+                ]
+                if isinstance(processes, list)
+                else [],
+                "session_id": client.session_id,
+                "lease_id": refusal.get("lease_id"),
+            }
         observations = self.manifest.storage_observations()
         if observations:
             payload["storage_observations"] = observations
