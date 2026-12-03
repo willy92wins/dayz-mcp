@@ -1843,6 +1843,22 @@ class _CallBudgetExpired(Exception):
     """``ClientRuntime._call`` had no time left to start this HTTP hop."""
 
 
+def _status_confirms_lease(status: object, lease_id: object) -> bool:
+    """Whether a /session/status reply names this lease as the active one.
+
+    The daemon ends a lease without telling the client, so its answer is the
+    only proof the call may go on. Anything else, an unreadable reply
+    included, is not confirmation.
+    """
+
+    own = status.get("self") if isinstance(status, dict) else None
+    if not isinstance(own, dict) or own.get("state") != "active":
+        return False
+    if not isinstance(lease_id, str) or not lease_id:
+        return False
+    return own.get("lease_id") == lease_id
+
+
 def _status_disowns_lease(status: object, lease_id: object) -> bool:
     """Whether a /session/status reply shows this identity no longer holds a lease.
 
@@ -5164,6 +5180,21 @@ def _profile_reparse(info: os.stat_result) -> bool:
     return bool(getattr(info, "st_file_attributes", 0) & _REPARSE_ATTRIBUTE)
 
 
+def _plain_profile_dir(path: Path) -> bool | None:
+    """True for a plain directory, False for another entry, None if absent.
+
+    lstat is used so a junction whose target is gone still counts as present.
+    """
+
+    try:
+        info = _profile_lstat(path)
+    except ToolError:
+        return False
+    if info is None:
+        return None
+    return not _profile_reparse(info) and stat.S_ISDIR(info.st_mode)
+
+
 def _profile_directory(root: Path, path: Path) -> Path:
     info = _profile_lstat(path)
     if info is None or _profile_reparse(info) or not stat.S_ISDIR(info.st_mode):
@@ -5593,6 +5624,14 @@ def _planned_profiles_dir(project: str) -> str:
         raise ToolError("profile_unresolved")
     if not log_tail.is_allowed_profiles_dir(folder):
         raise ToolError("profile_unresolved")
+    dev_root = Path(policy.dev_root)
+    if _plain_profile_dir(dev_root) is not True:
+        raise ToolError("profile_unresolved")
+    if _plain_profile_dir(dev_root / root) is not True:
+        raise ToolError("profile_unresolved")
+    # A missing profile is the next run's to make; a present one must be real.
+    if _plain_profile_dir(Path(folder)) is False:
+        raise ToolError("profile_unresolved")
     return folder
 
 
@@ -5652,14 +5691,25 @@ async def execute_profile_file(
         if not isinstance(runs, list):
             # Only a list of runs can show the lease has none of its own.
             raise ToolError("no_active_run")
+        rows = [item for item in runs if isinstance(item, dict)]
         try:
-            run = _one_owned_run(
-                [item for item in runs if isinstance(item, dict)], session, lease_id
-            )
+            run = _one_owned_run(rows, session, lease_id)
         except ToolError as error:
             if str(error) != "no_active_run":
                 raise
             run = None
+        if run is None:
+            # A run this code cannot use is not proof there is none: another
+            # session may own it, a person may be playing, or its stop may not
+            # be over. Only EXITED leaves the next profile free.
+            if any(item.get("state") != "EXITED" for item in rows):
+                raise ToolError(
+                    "active_run_exists: stop that run or wait for it to end"
+                )
+            # The daemon ends a lease without telling the client. Before any
+            # path is resolved, its status must still name this lease active.
+            if not _status_confirms_lease(await runtime.session_status(), lease_id):
+                raise ToolError("lease_required")
 
     if run is None:
         def _resolve_planned(stop: Any) -> Path | None:
@@ -9343,6 +9393,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "profile is kept between runs of the project, so what is written "
             "before a run is still there for the next ones until someone "
             "overwrites it; this tool does not delete. The lease is needed. "
+            "With project and no run of the lease, the daemon must confirm "
+            "that lease is active, and any run that is not over (not exactly "
+            "EXITED) is refused: stop that run or wait for it to end. "
             "Python only: this never calls "
             "the bridge. mode is list, read or write. path is relative to that "
             "profile. read and list use the read globs of a mod adapter's "
@@ -9358,8 +9411,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "bad_args, path_not_allowed, file_too_large, file_not_found, "
             "file_not_utf8, profile_io_error (an ordinary OS failure, such as "
             "a file the game holds open), lease_required, no_active_run, "
-            "bad_project, profile_unresolved, live_profile_refused, "
-            "platform_unsupported."
+            "active_run_exists, bad_project, profile_unresolved, "
+            "live_profile_refused, platform_unsupported."
         )
     )
     async def profile_file(
