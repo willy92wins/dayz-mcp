@@ -514,6 +514,9 @@ def _cleanup_registered_runs(
     context: dict[str, Any],
     gate_dir: Path,
 ) -> dict[str, Any]:
+    if WITHOUT_GAME:
+        # This mode starts no run, so none is its own to adopt or stop.
+        return {"registered": 0, "owner_discovered": 0, "actions": []}
     registered = _registered_runs(gate_dir, context)
     identity = json.loads(context["identity_json"])
     session_id = identity["session_id"]
@@ -711,6 +714,27 @@ def _powershell_json(script: str) -> dict[str, Any]:
 def _kill_own_proxy(
     identity: dict[str, Any], gate_started: datetime
 ) -> dict[str, Any]:
+    import _winapi
+
+    # Windows does not reuse a pid while a handle to its process is open, so the
+    # process that passes the checks is the one that is terminated.
+    process_terminate, query_limited = 0x0001, 0x1000
+    handle = _winapi.OpenProcess(
+        process_terminate | query_limited | _winapi.SYNCHRONIZE,
+        False,
+        int(identity["pid"]),
+    )
+    try:
+        return _kill_checked_proxy(handle, identity, gate_started)
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def _kill_checked_proxy(
+    handle: int, identity: dict[str, Any], gate_started: datetime
+) -> dict[str, Any]:
+    import _winapi
+
     pid = int(identity["pid"])
     wrapper = int(identity["proxy_wrapper_pid"])
     expected = _parse_time(identity["started_at_utc"])
@@ -734,25 +758,20 @@ def _kill_own_proxy(
         "proxy_identity_time_mismatch",
     )
     start_delta = (process_started - expected).total_seconds()
-    killed = _powershell_json(
-        "$killed=(Get-Date).ToUniversalTime().ToString('o');"
-        + "Stop-Process -Id "
-        + str(pid)
-        + " -Force -ErrorAction Stop;"
-        + "Start-Sleep -Milliseconds 200;"
-        + "[pscustomobject]@{pid="
-        + str(pid)
-        + ";wrapper_pid="
-        + str(wrapper)
-        + ";precheck_match=$true;start_delta_s="
-        + str(start_delta)
-        + ";killed_at_utc=$killed;"
-        + "process_absent=(-not(Get-Process -Id "
-        + str(pid)
-        + " -ErrorAction SilentlyContinue))}|ConvertTo-Json -Compress"
+    killed_at = _utc_now()
+    _winapi.TerminateProcess(handle, 1)
+    absent = (
+        _winapi.WaitForSingleObject(handle, 10_000) == _winapi.WAIT_OBJECT_0
     )
-    _require(killed.get("process_absent") is True, "proxy_still_alive")
-    return killed
+    _require(absent, "proxy_still_alive")
+    return {
+        "pid": pid,
+        "wrapper_pid": wrapper,
+        "precheck_match": True,
+        "start_delta_s": start_delta,
+        "killed_at_utc": killed_at,
+        "process_absent": True,
+    }
 
 
 def _new_proxy(role: str, gate_dir: Path) -> tuple[StdioProxy, Path, datetime]:

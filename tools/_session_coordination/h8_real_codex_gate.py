@@ -297,6 +297,29 @@ def _lifecycle_args(command: str, run_id: str | None = None) -> list[str]:
     return args
 
 
+def _lifecycle_program() -> str:
+    """The lifecycle CLI takes its daemon from the registration, not from argv.
+
+    The child refuses to send anything when that registration is not the daemon
+    this gate was given.
+    """
+    if PORT is None or KEYFILE is None:
+        raise GateFailure("daemon_endpoint_not_configured")
+    return (
+        "import os, sys\n"
+        "from dayz_mcp.server_cli import bind_instance_context\n"
+        f"bind_instance_context({INSTANCE!r}, None)\n"
+        "from dayz_mcp import lifecycle_cli\n"
+        "from dayz_mcp.daemon_policy import load_normal_daemon_policy\n"
+        "policy = load_normal_daemon_policy()\n"
+        f"if policy.port != {int(PORT)!r} or not "
+        f"os.path.samefile(policy.keyfile, {str(Path(KEYFILE).resolve())!r}):\n"
+        "    print('{\"error\":\"lifecycle_endpoint_mismatch\"}')\n"
+        "    raise SystemExit(2)\n"
+        "raise SystemExit(lifecycle_cli.main(sys.argv[1:]))\n"
+    )
+
+
 def _lifecycle_call(
     context: dict,
     command: str,
@@ -314,13 +337,7 @@ def _lifecycle_call(
             payload, ensure_ascii=False, separators=(",", ":")
         )
     args = _lifecycle_args(command, run_id)
-    code = (
-        "import sys;"
-        "from dayz_mcp.server_cli import bind_instance_context;"
-        f"bind_instance_context({INSTANCE!r}, None);"
-        "from dayz_mcp import lifecycle_cli;"
-        "raise SystemExit(lifecycle_cli.main(sys.argv[1:]))"
-    )
+    code = _lifecycle_program()
     argv = [str(VENV_PYTHON), "-c", code, *args]
     kwargs: dict[str, Any] = {}
     if stdin_text is not None:
@@ -354,6 +371,7 @@ def _start_fixture(
     temp_dir: Path,
     tag: str,
 ) -> tuple[str, dict]:
+    _require(FIXTURE_LAUNCHER.is_file(), "fixture_launcher_missing")
     argv = [
         "powershell",
         "-NoProfile",
@@ -521,9 +539,16 @@ def _close_proxy(proxy: StdioProxy) -> dict:
     }
 
 
+def _doctor_args() -> list[str]:
+    args = ["--daemon-policy", "normal", "--json", "--require-clean"]
+    if INSTANCE:
+        args += ["--instance", INSTANCE]
+    return args
+
+
 def _doctor() -> dict:
     completed = subprocess.run(
-        [str(VENV_PYTHON), "-m", "dayz_mcp.doctor", "--json", "--require-clean"],
+        [str(VENV_PYTHON), "-m", "dayz_mcp.doctor", *_doctor_args()],
         cwd=str(TOOLS),
         capture_output=True,
         text=True,
@@ -758,6 +783,7 @@ def _cleanup_failed_gate(
     contexts: dict[str, dict],
     identities: dict[str, dict],
     temp_dir: Path,
+    run_ids: list[str],
 ) -> dict:
     roles = ("C1", "C2", "C3", "C4")
     stopped: list[str] = []
@@ -814,6 +840,8 @@ def _cleanup_failed_gate(
                     context = contexts[role]
                     state = run.get("state")
                     if state == "RUNNING_IDLE":
+                        if run_id not in run_ids:
+                            continue
                         adopt_code, adopt = _lifecycle_call(
                             context, "adopt", run_id=run_id, temp_dir=temp_dir
                         )
@@ -1300,7 +1328,7 @@ def _run() -> dict:
             )
         except Exception as exc:
             cleanup = _cleanup_failed_gate(
-                proxies, acquired, contexts, identities, temp_dir
+                proxies, acquired, contexts, identities, temp_dir, run_ids
             )
             raise GateFailure(
                 f"{exc};failure_cleanup="
@@ -1566,6 +1594,16 @@ def _run_without_game() -> dict:
                     expected_audit_events().issubset(event_names),
                     "expected_audit_events_missing:"
                     + json.dumps(sorted(expected_audit_events() - event_names)),
+                )
+                _require(
+                    any(
+                        event.get("event") == "session_expired"
+                        and isinstance(event.get("client"), dict)
+                        and event["client"].get("session")
+                        == identities["C4"]["session_prefix"]
+                        for event in events
+                    ),
+                    "C4_expiry_audit_missing",
                 )
                 _require(
                     "lifecycle_start_outcome" not in event_names,

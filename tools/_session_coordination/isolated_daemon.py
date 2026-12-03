@@ -103,11 +103,15 @@ class IsolatedDaemon:
     def __enter__(self) -> "IsolatedDaemon":
         if self._entered:
             raise RuntimeError("isolated_daemon_already_entered")
+        try:
+            self._write_registration()
+        except BaseException:
+            self.cleanup()
+            raise
         for name in ("USERPROFILE", "LOCALAPPDATA"):
             self._saved_env[name] = os.environ.get(name)
         os.environ["USERPROFILE"] = str(self.home)
         os.environ["LOCALAPPDATA"] = str(self.localappdata)
-        self._write_registration()
         self._entered = True
         return self
 
@@ -229,16 +233,18 @@ class IsolatedDaemon:
     def cleanup(self) -> None:
         if self._cleaned:
             return
-        self.stop()
-        for name, value in self._saved_env.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-        self._saved_env.clear()
-        self._entered = False
-        self._cleaned = True
-        shutil.rmtree(self._root, ignore_errors=True)
+        try:
+            self.stop()
+        finally:
+            for name, value in self._saved_env.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+            self._saved_env.clear()
+            self._entered = False
+            self._cleaned = True
+            shutil.rmtree(self._root, ignore_errors=True)
 
     def _write_registration(self) -> None:
         args = [

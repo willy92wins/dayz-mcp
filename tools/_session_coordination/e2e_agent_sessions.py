@@ -316,7 +316,7 @@ DAEMON_EVENT_FIELDS = {
 }
 
 
-def _forbidden_field_present(value: object) -> bool:
+def _forbidden_field_present(value: object, *, document: bool = True) -> bool:
     forbidden = {
         "key",
         "api_key",
@@ -330,16 +330,23 @@ def _forbidden_field_present(value: object) -> bool:
         "client_identity_json",
     }
     if isinstance(value, dict):
-        allowed = DAEMON_EVENT_FIELDS.get(str(value.get("event")), frozenset())
+        allowed = (
+            DAEMON_EVENT_FIELDS.get(str(value.get("event")), frozenset())
+            if document
+            else frozenset()
+        )
         if any(
             str(key).casefold() in forbidden
             and str(key).casefold() not in allowed
             for key in value
         ):
             return True
-        return any(_forbidden_field_present(item) for item in value.values())
+        return any(
+            _forbidden_field_present(item, document=False)
+            for item in value.values()
+        )
     if isinstance(value, list):
-        return any(_forbidden_field_present(item) for item in value)
+        return any(_forbidden_field_present(item, document=False) for item in value)
     return False
 
 
@@ -488,6 +495,7 @@ async def _run() -> dict[str, object]:
             }
             evidence["not_covered"] = [
                 "bound_bridge_read_delivery",
+                "overlap_of_parallel_reads",
                 "bound_bridge_mutation_delivery",
             ]
 

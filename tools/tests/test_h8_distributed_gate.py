@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,7 +26,7 @@ if str(TOOLS_DIR) not in sys.path:
 
 import h8_distributed_codex_gate as gate
 import h8_real_codex_gate as real_gate
-from dayz_mcp import lifecycle_cli
+from dayz_mcp import doctor, lifecycle_cli
 from dayz_mcp.daemon_contract import build_daemon_argv
 from _session_coordination import e2e_agent_sessions as e2e_gate
 from _session_coordination.isolated_daemon import IsolatedDaemon
@@ -535,6 +536,136 @@ class GateCliAndIsolationTests(unittest.TestCase):
                 {"event": "daemon_stopping", "pid": 1, "ppid": 2}
             )
         )
+
+        self.assertTrue(
+            e2e_gate._forbidden_field_present(
+                {"event": "session_granted", "payload": {"event": "daemon_started", "pid": 1}}
+            )
+        )
+
+    def test_doctor_args_are_accepted_by_the_real_doctor(self) -> None:
+        for instance in (None, "iso-doctor"):
+            with patch.object(real_gate, "INSTANCE", instance):
+                args = real_gate._doctor_args()
+            with (
+                patch.object(doctor.daemon_policy, "load_daemon_policy", return_value=object()) as load,
+                patch.object(doctor, "execute", return_value=({"ok": True, "findings": []}, 0)),
+                patch("dayz_mcp.server_cli.bind_instance_context") as bind,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(doctor.main(args), 0)
+            load.assert_called_once_with("normal")
+            self.assertEqual(bind.call_args.args[0], instance)
+
+    def test_lifecycle_child_refuses_another_daemon(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            mine, other = Path(temp) / "mine", Path(temp) / "other"
+            mine.write_text("a", encoding="utf-8")
+            other.write_text("b", encoding="utf-8")
+            with (
+                patch.object(real_gate, "PORT", 50001),
+                patch.object(real_gate, "KEYFILE", mine),
+                patch.object(real_gate, "INSTANCE", None),
+            ):
+                program = real_gate._lifecycle_program()
+            for port, keyfile, sent in ((50001, mine, 1), (50002, mine, 0), (50001, other, 0)):
+                out = io.StringIO()
+                with (
+                    self.subTest(port=port, keyfile=keyfile.name),
+                    patch("dayz_mcp.server_cli.bind_instance_context"),
+                    patch(
+                        "dayz_mcp.daemon_policy.load_normal_daemon_policy",
+                        return_value=SimpleNamespace(port=port, keyfile=str(keyfile)),
+                    ),
+                    patch.object(lifecycle_cli, "main", return_value=0) as main,
+                    contextlib.redirect_stdout(out),
+                    self.assertRaises(SystemExit) as caught,
+                ):
+                    exec(program, {})
+                self.assertEqual(main.call_count, sent)
+                self.assertEqual(caught.exception.code, 0 if sent else 2)
+                self.assertEqual("lifecycle_endpoint_mismatch" in out.getvalue(), not sent)
+
+    def test_failed_real_gate_only_adopts_its_own_run(self) -> None:
+        runs = {
+            "runs": [
+                {"run_id": run_id, "mod": "@MilitaryBunker", "state": "RUNNING_IDLE"}
+                for run_id in ("run-own", "run-foreign")
+            ]
+        }
+        calls: list[tuple[str, str | None]] = []
+
+        def lifecycle(_context, command, *, run_id=None, temp_dir):
+            calls.append((command, run_id))
+            return 0, {"status": runs, "adopt": {"state": "RUNNING"}, "stop": {"state": "EXITED"}}[command]
+
+        with (
+            patch.object(real_gate, "_lifecycle_call", lifecycle),
+            patch.object(real_gate, "_release_http", return_value=(200, {"released": True})),
+            patch.object(real_gate, "_clean_status", return_value=True),
+            patch.object(real_gate, "_process_counts", return_value={}),
+            patch.object(real_gate, "_udp_owners", return_value=[]),
+        ):
+            result = real_gate._cleanup_failed_gate(
+                [], {}, {"C1": {}}, {}, Path("."), ["run-own"]
+            )
+        self.assertEqual(result["stopped_run_ids"], ["run-own"])
+        self.assertNotIn("run-foreign", [run_id for _command, run_id in calls])
+
+    def test_cleanup_without_game_touches_no_run(self) -> None:
+        with (
+            patch.object(gate, "WITHOUT_GAME", True),
+            patch.object(gate, "_lifecycle_call") as lifecycle,
+        ):
+            result = gate._cleanup_registered_runs({}, Path("missing"))
+        lifecycle.assert_not_called()
+        self.assertEqual(result["actions"], [])
+
+    def test_isolated_profile_is_restored_when_a_step_fails(self) -> None:
+        before = {name: os.environ.get(name) for name in ("USERPROFILE", "LOCALAPPDATA")}
+        for step in ("stop", "_write_registration"):
+            with self.subTest(step=step):
+                iso = IsolatedDaemon()
+                with patch.object(iso, step, side_effect=OSError(step)):
+                    with self.assertRaises(OSError):
+                        with iso:
+                            pass
+                self.assertEqual(
+                    {name: os.environ.get(name) for name in before}, before
+                )
+                self.assertFalse(iso.work_dir.exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "process handles are Windows only")
+    def test_kill_refuses_a_process_that_is_not_the_proxy(self) -> None:
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        try:
+            now = datetime.now(timezone.utc)
+            identity = {
+                "pid": child.pid,
+                "proxy_wrapper_pid": os.getpid() + 1,
+                "started_at_utc": now.isoformat(),
+            }
+            probe = {"parent_pid": os.getpid(), "start_at_utc": now.isoformat()}
+            with patch.object(gate, "_powershell_json", return_value=probe):
+                with self.assertRaises(gate.GateFailure):
+                    gate._kill_own_proxy(identity, now)
+                self.assertIsNone(child.poll())
+                with self.assertRaises(gate.GateFailure):
+                    gate._kill_own_proxy(
+                        {**identity, "proxy_wrapper_pid": os.getpid()},
+                        now + timedelta(seconds=10),
+                    )
+                self.assertIsNone(child.poll())
+                killed = gate._kill_own_proxy(
+                    {**identity, "proxy_wrapper_pid": os.getpid()}, now
+                )
+            self.assertTrue(killed["process_absent"])
+            self.assertEqual(child.wait(10), 1)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(10)
+            child.stdin.close()
 
     def test_without_game_paths_never_send_start(self) -> None:
         source = source_of(gate._run_queued)
