@@ -33,6 +33,7 @@ _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
+import mcp_capture
 import psutil
 
 from dayz_mcp import (
@@ -44,6 +45,7 @@ from dayz_mcp import (
     native_broker_protocol,
     native_launcher_transaction,
     server,
+    steam_preflight,
 )
 from dayz_mcp.server import ServerConfig
 from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
@@ -391,7 +393,17 @@ class _Call:
             warnings=(),
             hint=native_launcher_transaction.VPP_PREFLIGHT_HINT,
         )
+        # A mode that starts a client reads this PC's desktop and Steam first.
+        desktop = mcp_capture.PrerunDesktopResult(
+            error_code=None, desktop="unlocked", mean_brightness=80.0, nonblack_ratio=0.9, waited_s=0.01, remediation=""
+        )
+        steam = steam_preflight.SteamSessionResult(
+            error_code=None, steam_registered_pid=1, steam_live_pids=(1,), remediation=steam_preflight.REMEDIATION
+        )
         return [
+            patch.object(dayz_test_tool, "evaluate_prerun_desktop", return_value=desktop),
+            patch.object(dayz_test_tool, "evaluate_display_idle", return_value=None),
+            patch.object(dayz_test_tool, "evaluate_steam_session", return_value=steam),
             patch.object(dayz_test_tool, "preflight_vpp_request", return_value=vpp),
             patch.object(
                 dayz_test_tool, "open_approved_launcher", side_effect=lambda *_a, **_k: _Opened()
