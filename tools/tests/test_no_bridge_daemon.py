@@ -373,7 +373,7 @@ class StatusTest(unittest.TestCase):
     def test_the_daemon_announces_what_it_can_do(self) -> None:
         daemon = self.daemon
         for status in (daemon.route("status")[1], daemon.lifecycle.public_status()):
-            self.assertEqual(status["lifecycle_capabilities"], ["no_bridge", "retail_server"])
+            self.assertEqual(status["lifecycle_capabilities"], ["no_bridge", "retail_server", "storage_policy_keep"])
 
 
 class LifecycleTest(unittest.TestCase):

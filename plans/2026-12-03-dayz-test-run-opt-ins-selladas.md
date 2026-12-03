@@ -307,6 +307,9 @@ Mandan sobre lo que dice el plan arriba.
 8. **Subida.** La de LIVE sigue la receta de la de e8161dca: copia, árbol, lanzador por WMI, registro con `replace-dayz-test-v1` y comprobación del registro antes y después. No se cierra ninguna sesión ajena ni se mata ningún proceso: el daemon de 8765 se apaga solo por inactividad o por su ruta, y vuelve con el mismo argv. Va cuando `session_status` no muestre runs de otras sesiones, porque un cliente abierto antes del resellado no puede lanzar nada en cuanto un proyecto lleva `allow_retail_server`.
 9. **La frase del §6.4** nombra `NexoTrain` como único proyecto con `allow_retail_server`. Se redacta cuando la PR 2 esté en `main`.
 10. **Daño que queda de `no_bridge`.** Si el daemon muere entre lanzar el servidor y anotarlo, ese servidor queda como proceso ajeno hasta cerrarlo a mano.
+11. **La espera del arranque es `server_wait_s` entera.** El texto la limita a 120 s. Ese tope no responde a ningún límite real y cerraría un servidor que todavía carga un juego de mods grande. Un proceso que ya no está corta la espera en la lectura siguiente. Sin los opt-ins, la espera informativa sigue en 60 s.
+12. **`bridge_status` conserva su `next_step`.** Todo `ready: false` nombra `bridge_status` como siguiente paso, por una decisión anterior (fichas 1765 y baf9 del 2026-09-17), así que el `dayz_test_stop` del texto no va ahí. El motivo y `error_code` dicen `bridge_disabled`.
+13. **La rotación completada y pendiente se cuenta igual con `keep`.** El texto la saltaba. Solo se mira cuando `storage_1` no existe, y decir que el mundo se movió en un arranque anterior es lo que pide la enmienda 5.
 
 ---
 

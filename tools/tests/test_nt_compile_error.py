@@ -61,7 +61,6 @@ import asyncio
 import json
 import os
 import re
-import struct
 import subprocess
 import sys
 import tempfile
@@ -73,23 +72,11 @@ _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
-import mcp_capture
-from dayz_mcp import dayz_test_request, dayz_test_tool, native_launcher_transaction
-from dayz_mcp import server_boot, steam_preflight
-from dayz_mcp.control_client import ControlClientError
-from tests.dayz_test_tool_helpers import (
-    RUN_ID,
-    _Bundle,
-    _Opened,
-    _Runtime,
-    _sealed,
-    _terminal,
-)
+from dayz_mcp import dayz_test_tool, server_boot
+from tests.dayz_test_tool_helpers import RUN_ID
+from tests.server_boot_helpers import LAUNCHED, LIVE_PID, BootEnv, StopRuntime
 
 FAKE_USER = "UsuarioFicticio"
-LIVE_PID = 4242
-DEAD_PID = 4243
-STAMP = "2026-12-02_04-00-00"
 FIVE_CODES = (
     "readiness_timeout",
     "server_start_hung",
@@ -268,15 +255,6 @@ class CompileErrorLinesTest(unittest.TestCase):
 # ------------------------------------------------------------ dayz_test_run
 
 
-def _boot_pbo_bytes(entries: list[str]) -> bytes:
-    buf = bytearray(b"\x00" + struct.pack("<5I", 0x56657273, 0, 0, 0, 0))
-    buf.extend(b"prefix\x00scripts\x00\x00")
-    for item in entries:
-        buf.extend(item.encode("utf-8") + b"\x00" + struct.pack("<5I", 0, 16, 0, 0, 16))
-    buf.extend(b"\x00" + struct.pack("<5I", 0, 0, 0, 0, 0))
-    return bytes(buf)
-
-
 def _backdate(path: Path, unix_ts: float) -> None:
     """Set the access, write and creation times (the probe compares st_ctime)."""
     os.utime(path, (unix_ts, unix_ts))
@@ -303,71 +281,6 @@ def _backdate(path: Path, unix_ts: float) -> None:
             raise ctypes.WinError(ctypes.get_last_error())
 
 
-class _FakeBootClock:
-    def __init__(self) -> None:
-        self.elapsed = 0.0
-        self.sleeps: list[float] = []
-        self.on_sleep = None
-
-    def now(self) -> float:
-        return self.elapsed
-
-    async def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        self.elapsed += seconds
-        if self.on_sleep is not None:
-            self.on_sleep(len(self.sleeps))
-
-
-class _TempBundle(_Bundle):
-    def __init__(self, sealed_policies: tuple[object, ...], *, game_directory: str) -> None:
-        super().__init__(sealed_policies)
-        self._game_directory = game_directory
-
-    def validated_worker_runtime(self, mod: str, dev_root: str):
-        policy = self.sealed_policies[0].policy
-        if policy.mod != mod or policy.dev_root != dev_root:
-            raise ValueError("runtime_policy_invalid")
-        from dayz_mcp.dayz_test_worker import WorkerRuntimePolicy, runtime_policy_acceptable
-
-        built = WorkerRuntimePolicy(
-            dev_root=dev_root,
-            mod=mod,
-            diag_executable=self._game_directory + r"\DayZDiag_x64.exe",
-            game_directory=self._game_directory,
-            mission_aliases=(
-                ("chernarus", dev_root + r"\_server\mpmissions\dayzOffline.chernarusplus"),
-                ("livonia", dev_root + r"\_server\mpmissions\dayzOffline.enoch"),
-                ("sakhal", dev_root + r"\_server\mpmissions\dayzOffline.sakhal"),
-            ),
-            mods_root=policy.mod_roots[0],
-            build_temp_root=dev_root + r"\_build",
-            build_source_basename=None,
-        )
-        if not runtime_policy_acceptable(built):
-            raise ValueError("runtime_policy_invalid")
-        return built
-
-
-class _StopRuntime(_Runtime):
-    """The shared fake runtime plus the daemon's answer to a lease-less stop."""
-
-    def __init__(self, lifecycle: dict[str, object] | None = None) -> None:
-        super().__init__(lifecycle)
-        self.lifecycle_stop_calls: list[tuple[str, object]] = []
-
-    async def lifecycle_stop(self, run_id: str) -> dict[str, object]:
-        token = self.active_lease_token
-        self.lifecycle_stop_calls.append((run_id, token))
-        if not (isinstance(token, str) and token):
-            raise ControlClientError(
-                "lease_required", request_stage="post_request", http_bytes_sent=1
-            )
-        raise ControlClientError(
-            "lease_invalid", request_stage="post_request", http_bytes_sent=1
-        )
-
-
 def _strings(value: object) -> list[str]:
     if isinstance(value, str):
         return [value]
@@ -388,164 +301,6 @@ def _normalize(value: object, root: str) -> object:
     return value
 
 
-class _Env:
-    """A temporary dev root, game folder and mods folder, with the patches the
-    server_boot tests of test_dayz_test_tool use (steam, desktop, vpp, clock)."""
-
-    def __init__(self, case: unittest.TestCase) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        case.addCleanup(self._tmp.cleanup)
-        self.root = Path(self._tmp.name)
-        self.dev_root = self.root / "Suite"
-        self.game_dir = self.root / "DayZ"
-        self.mods_dir = self.root / "Mods"
-        (self.game_dir / "dta").mkdir(parents=True)
-        (self.game_dir / "DayZDiag_x64.exe").write_bytes(b"MZ")
-        mission = self.dev_root / "_server" / "mpmissions" / "dayzOffline.chernarusplus"
-        mission.mkdir(parents=True)
-        (mission / "init.c").write_text("// init\n", encoding="utf-8")
-        (self.game_dir / "dta" / "scripts.pbo").write_bytes(
-            _boot_pbo_bytes(
-                [r"2_GameLib\g.c", r"3_Game\a.c", r"3_Game\b.c", r"4_World\w1.c",
-                 r"4_World\w2.c", r"4_World\w3.c", r"5_Mission\m1.c"]
-            )
-        )
-        (self.mods_dir / "@DayZ_MCP" / "addons").mkdir(parents=True)
-        (self.mods_dir / "@DayZ_MCP" / "addons" / "dayz_mcp.pbo").write_bytes(
-            _boot_pbo_bytes([r"DayZ_MCP\scripts\5_Mission\mm1.c"])
-        )
-        self.server_profiles = self.dev_root / "_server" / "profiles"
-        self.server_profiles.mkdir(parents=True)
-        self.policy = dayz_test_request.RequestProjectPolicy(
-            mod="DayZ_MCP",
-            dev_root=str(self.dev_root),
-            default_source=str(self.root / "DayZ_MCP_src"),
-            default_base_mods=(),
-            mission_roots=(str(self.dev_root / "_server" / "mpmissions"),),
-            mod_roots=(str(self.mods_dir),),
-        )
-        self.clock = _FakeBootClock()
-        self.requests: list[dict[str, object]] = []
-        patches = [
-            patch.object(
-                dayz_test_tool,
-                "evaluate_steam_session",
-                return_value=steam_preflight.SteamSessionResult(
-                    error_code=None,
-                    steam_registered_pid=1,
-                    steam_live_pids=(1,),
-                    remediation=steam_preflight.REMEDIATION,
-                ),
-            ),
-            patch.object(
-                dayz_test_tool,
-                "evaluate_prerun_desktop",
-                return_value=mcp_capture.PrerunDesktopResult(
-                    error_code=None,
-                    desktop="unlocked",
-                    mean_brightness=80.0,
-                    nonblack_ratio=0.9,
-                    waited_s=0.01,
-                    remediation="",
-                ),
-            ),
-            patch.object(
-                dayz_test_tool,
-                "preflight_vpp_request",
-                return_value=native_launcher_transaction.VppPreflightResult(
-                    error_code=None,
-                    missing=(),
-                    warnings=(),
-                    hint=native_launcher_transaction.VPP_PREFLIGHT_HINT,
-                ),
-            ),
-            patch.object(dayz_test_tool, "_server_boot_clock", side_effect=self.clock.now),
-            patch.object(dayz_test_tool, "_server_boot_sleep", side_effect=self.clock.sleep),
-            patch.object(dayz_test_tool, "_pid_alive", side_effect=lambda pid: pid == LIVE_PID),
-        ]
-        for item in patches:
-            item.start()
-            case.addCleanup(item.stop)
-
-    @property
-    def rpt(self) -> Path:
-        return self.server_profiles / f"DayZDiag_x64_{STAMP}.RPT"
-
-    @property
-    def script_log(self) -> Path:
-        return self.server_profiles / f"script_{STAMP}.log"
-
-    def write_logs(self, rpt_text: str, script_text: str | None) -> None:
-        self.rpt.write_text(rpt_text, encoding="utf-8")
-        if script_text is not None:
-            self.script_log.write_text(script_text, encoding="utf-8")
-
-    def run_row(self, *, alive: bool) -> dict[str, object]:
-        return {
-            "run_id": RUN_ID,
-            "state": "RUNNING_IDLE" if alive else "EXITED",
-            "mod": "@DayZ_MCP",
-            "profiles": str(self.server_profiles),
-            "processes": [{"role": "server", "pid": LIVE_PID if alive else DEAD_PID}],
-        }
-
-    async def run(
-        self,
-        runtime: _Runtime,
-        terminal: dict[str, object],
-        *,
-        on_executing=None,
-        stop_terminal: dict[str, object] | None = None,
-        **kwargs: object,
-    ) -> dict[str, object]:
-        launches = 0
-
-        async def launch(raw_request: bytes, **launch_kwargs: object) -> int:
-            nonlocal launches
-            parsed = dayz_test_request.parse_dayz_test_request(
-                raw_request, policies=(self.policy,)
-            )
-            payload = dict(parsed.payload)
-            self.requests.append(payload)
-            if payload.get("kill") is True:
-                answer = stop_terminal or {
-                    "cleanup_degraded": False,
-                    "error_code": None,
-                    "exit_code": 0,
-                    "ok": True,
-                    "run_id": payload.get("run_id"),
-                }
-                if answer.get("ok") is True and isinstance(runtime.lifecycle, dict):
-                    runtime.lifecycle = {"runs": [self.run_row(alive=False)]}
-                await launch_kwargs["execution_started_cb"]()
-                launch_kwargs["output_sink"]("stdout", _terminal(answer))
-                return int(answer["exit_code"])
-            launches += 1
-            await launch_kwargs["execution_started_cb"]()
-            if on_executing is not None:
-                on_executing()
-            launch_kwargs["output_sink"]("stdout", _terminal(terminal))
-            return int(terminal["exit_code"])
-
-        with patch.object(
-            dayz_test_tool, "open_approved_launcher", return_value=_Opened()
-        ), patch.object(
-            dayz_test_tool.secure_launcher,
-            "load_verified_bundle",
-            return_value=_TempBundle(_sealed(self.policy), game_directory=str(self.game_dir)),
-        ), patch.object(
-            dayz_test_tool.secure_launcher,
-            "execute_secure_launcher_request",
-            side_effect=launch,
-        ):
-            return await dayz_test_tool.execute_dayz_test_run(
-                runtime, project=self.policy.mod, **kwargs
-            )
-
-    def kills(self) -> list[dict[str, object]]:
-        return [item for item in self.requests if item.get("kill") is True]
-
-
 def _failed(code: str, run_id: str | None = None) -> dict[str, object]:
     return {
         "cleanup_degraded": False,
@@ -554,9 +309,6 @@ def _failed(code: str, run_id: str | None = None) -> dict[str, object]:
         "ok": False,
         "run_id": run_id,
     }
-
-
-_OK = {"cleanup_degraded": False, "error_code": None, "exit_code": 0, "ok": True, "run_id": RUN_ID}
 
 
 def _hung_status() -> dict[str, object]:
@@ -581,8 +333,8 @@ def _terminal_for(code: str) -> dict[str, object]:
 
 
 async def scenario_failed(case: unittest.TestCase, code: str, rpt: str, script: str | None):
-    env = _Env(case)
-    runtime = _StopRuntime(_status_for(code))
+    env = BootEnv(case)
+    runtime = StopRuntime(_status_for(code))
     result = await env.run(
         runtime,
         _terminal_for(code),
@@ -600,8 +352,8 @@ async def scenario_ok(
     append_text: str = "",
     stop_terminal: dict[str, object] | None = None,
 ):
-    env = _Env(case)
-    runtime = _StopRuntime({"runs": [env.run_row(alive=True)]})
+    env = BootEnv(case)
+    runtime = StopRuntime({"runs": [env.run_row(alive=True)]})
 
     def grow(count: int) -> None:
         if append_at_sleep is not None and count == append_at_sleep:
@@ -611,7 +363,7 @@ async def scenario_ok(
     env.clock.on_sleep = grow
     result = await env.run(
         runtime,
-        dict(_OK),
+        dict(LAUNCHED),
         on_executing=lambda: env.write_logs(RPT_HEADER, script_first),
         stop_terminal=stop_terminal,
         mode="server",
@@ -644,8 +396,8 @@ class _ToolCase(unittest.IsolatedAsyncioTestCase):
     def assert_closed_or_left(
         self,
         result: dict[str, object],
-        env: "_Env",
-        runtime: "_StopRuntime",
+        env: "BootEnv",
+        runtime: "StopRuntime",
         *,
         close_fails: bool = False,
     ) -> str:
@@ -732,14 +484,14 @@ class FailedCallTest(_ToolCase):
     async def test_a_marker_in_an_rpt_from_before_the_launch_does_not_count(self) -> None:
         for code in FIVE_CODES:
             with self.subTest(code=code):
-                env = _Env(self)
+                env = BootEnv(self)
                 env.write_logs(
                     RPT_HEADER + DETAIL_LINE + MARKER_LINE,
                     MODULE_LINES + DETAIL_LINE + MARKER_LINE,
                 )
                 for path in (env.rpt, env.script_log):
                     _backdate(path, 1_600_000_000.0)
-                runtime = _StopRuntime(_status_for(code))
+                runtime = StopRuntime(_status_for(code))
                 result = await env.run(runtime, _terminal_for(code), mode="server")
                 self.assertEqual(result["error_code"], code)
                 self.assert_no_compile_error(result)
@@ -747,9 +499,9 @@ class FailedCallTest(_ToolCase):
     async def test_other_failure_codes_never_become_compile_error(self) -> None:
         for code in ("client_dead_after_ack", "steam_not_running", "run_stop_failed", "mod_dir_invalid"):
             with self.subTest(code=code):
-                env = _Env(self)
+                env = BootEnv(self)
                 env.write_logs(RPT_HEADER + MARKER_LINE, MODULE_LINES + MARKER_LINE)
-                runtime = _StopRuntime({"runs": []})
+                runtime = StopRuntime({"runs": []})
                 try:
                     result = await env.run(runtime, _failed(code), mode="server")
                 except dayz_test_tool.DayzTestToolError as error:
@@ -759,12 +511,12 @@ class FailedCallTest(_ToolCase):
                 self.assertNotIn("compile_error_lines", result)
 
     async def test_mod_list_invalid_with_a_marker_stays_mod_list_invalid(self) -> None:
-        env = _Env(self)
+        env = BootEnv(self)
         env.write_logs(RPT_HEADER + MARKER_LINE, MODULE_LINES + MARKER_LINE)
         with self.assertRaises(dayz_test_tool.DayzTestToolError) as caught:
             await env.run(
-                _StopRuntime(),
-                dict(_OK),
+                StopRuntime(),
+                dict(LAUNCHED),
                 mode="server",
                 extra_mods=["@DayZ_MCP"],
                 server_only_mods=["@Audit", "@audit"],
@@ -796,8 +548,8 @@ class SucceededCallTest(_ToolCase):
         self.assert_compile_error_lines(result)
 
     async def test_an_rpt_marker_mid_poll_also_closes(self) -> None:
-        env = _Env(self)
-        runtime = _StopRuntime({"runs": [env.run_row(alive=True)]})
+        env = BootEnv(self)
+        runtime = StopRuntime({"runs": [env.run_row(alive=True)]})
 
         def grow(count: int) -> None:
             if count == 2:
@@ -807,7 +559,7 @@ class SucceededCallTest(_ToolCase):
         env.clock.on_sleep = grow
         result = await env.run(
             runtime,
-            dict(_OK),
+            dict(LAUNCHED),
             on_executing=lambda: env.write_logs(RPT_HEADER, MODULE_LINES),
             mode="server",
         )
@@ -999,7 +751,7 @@ class MarkerOfThisLaunchOnlyTest(_ToolCase):
     into compile_error, nor close it.
     """
 
-    def _older_rpt_with_marker(self, env: "_Env") -> None:
+    def _older_rpt_with_marker(self, env: "BootEnv") -> None:
         import time
 
         now = time.time()
@@ -1014,18 +766,18 @@ class MarkerOfThisLaunchOnlyTest(_ToolCase):
         _set_times(env.script_log, created=now, written=now + 1.0)
 
     async def test_an_older_rpt_inside_the_slack_does_not_close_a_good_launch(self) -> None:
-        env = _Env(self)
-        runtime = _StopRuntime({"runs": [env.run_row(alive=True)]})
+        env = BootEnv(self)
+        runtime = StopRuntime({"runs": [env.run_row(alive=True)]})
         result = await env.run(
-            runtime, dict(_OK), on_executing=lambda: self._older_rpt_with_marker(env), mode="server"
+            runtime, dict(LAUNCHED), on_executing=lambda: self._older_rpt_with_marker(env), mode="server"
         )
         self.assert_no_compile_error(result)
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(env.kills(), [])
 
     async def test_an_older_rpt_inside_the_slack_does_not_rename_a_failure(self) -> None:
-        env = _Env(self)
-        runtime = _StopRuntime(_status_for("readiness_timeout"))
+        env = BootEnv(self)
+        runtime = StopRuntime(_status_for("readiness_timeout"))
         result = await env.run(
             runtime,
             _terminal_for("readiness_timeout"),
@@ -1038,7 +790,7 @@ class MarkerOfThisLaunchOnlyTest(_ToolCase):
     async def test_a_script_log_of_the_same_stamp_created_before_the_launch(self) -> None:
         import time
 
-        env = _Env(self)
+        env = BootEnv(self)
 
         def write() -> None:
             now = time.time()
@@ -1046,8 +798,8 @@ class MarkerOfThisLaunchOnlyTest(_ToolCase):
             _set_times(env.script_log, created=now - 1.0, written=now + 1.0)
             _set_times(env.rpt, created=now, written=now + 0.5)
 
-        runtime = _StopRuntime({"runs": [env.run_row(alive=True)]})
-        result = await env.run(runtime, dict(_OK), on_executing=write, mode="server")
+        runtime = StopRuntime({"runs": [env.run_row(alive=True)]})
+        result = await env.run(runtime, dict(LAUNCHED), on_executing=write, mode="server")
         self.assert_no_compile_error(result)
         self.assertEqual(env.kills(), [])
 
@@ -1055,7 +807,7 @@ class MarkerOfThisLaunchOnlyTest(_ToolCase):
         """Positive control for the three cases above."""
         import time
 
-        env = _Env(self)
+        env = BootEnv(self)
 
         def write() -> None:
             now = time.time()
@@ -1063,8 +815,8 @@ class MarkerOfThisLaunchOnlyTest(_ToolCase):
             _set_times(env.script_log, created=now, written=now + 1.0)
             _set_times(env.rpt, created=now, written=now + 0.5)
 
-        runtime = _StopRuntime({"runs": [env.run_row(alive=True)]})
-        result = await env.run(runtime, dict(_OK), on_executing=write, mode="server")
+        runtime = StopRuntime({"runs": [env.run_row(alive=True)]})
+        result = await env.run(runtime, dict(LAUNCHED), on_executing=write, mode="server")
         self.assert_closed_or_left(result, env, runtime)
 
 
@@ -1116,19 +868,19 @@ class SanitizeReviewTest(unittest.TestCase):
 
 class ModeAllCloseTest(_ToolCase):
     async def test_after_a_close_the_client_is_not_reported_alive(self) -> None:
-        env = _Env(self)
+        env = BootEnv(self)
         row = env.run_row(alive=True)
         row["processes"] = [
             {"role": "server", "pid": LIVE_PID},
             {"role": "client", "pid": CLIENT_PID},
         ]
-        runtime = _StopRuntime({"runs": [row]})
+        runtime = StopRuntime({"runs": [row]})
         with patch.object(
             dayz_test_tool, "_pid_alive", side_effect=lambda pid: pid in {LIVE_PID, CLIENT_PID}
         ):
             result = await env.run(
                 runtime,
-                dict(_OK),
+                dict(LAUNCHED),
                 on_executing=lambda: env.write_logs(RPT_HEADER, MODULE_LINES + MARKER_LINE),
                 mode="all",
             )
@@ -1160,8 +912,8 @@ class _FrozenWallClock:
 class FloorToleranceTest(_ToolCase):
     """The allowance under the launch floor covers the coarse file clock (~16 ms), no more."""
 
-    async def _run_with_files(self, created_offset: float, *, failed: bool) -> tuple["_Env", "_StopRuntime", dict]:
-        env = _Env(self)
+    async def _run_with_files(self, created_offset: float, *, failed: bool) -> tuple["BootEnv", "StopRuntime", dict]:
+        env = BootEnv(self)
         floor = _real_time.time()
 
         def write() -> None:
@@ -1169,10 +921,10 @@ class FloorToleranceTest(_ToolCase):
             for path in (env.rpt, env.script_log):
                 _set_times(path, created=floor + created_offset, written=floor + 1.0)
 
-        runtime = _StopRuntime(
+        runtime = StopRuntime(
             _status_for("readiness_timeout") if failed else {"runs": [env.run_row(alive=True)]}
         )
-        terminal = _terminal_for("readiness_timeout") if failed else dict(_OK)
+        terminal = _terminal_for("readiness_timeout") if failed else dict(LAUNCHED)
         with patch.object(dayz_test_tool, "time", _FrozenWallClock(floor)):
             result = await env.run(runtime, terminal, on_executing=write, mode="server")
         return env, runtime, result
