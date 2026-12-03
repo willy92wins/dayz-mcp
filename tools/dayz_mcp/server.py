@@ -8648,6 +8648,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             result: dict[str, Any] | None = None
             evicted_run_id: str | None = None
             requeued = False
+            built_once = False
             async with client.tool_lock:
                 box: dict[str, Any] = {}
                 try:
@@ -8831,6 +8832,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                             and result.get("build_completed") is True
                         ),
                     }
+                built_once = (
+                    isinstance(result, dict)
+                    and result.get("build_completed") is True
+                )
             # The box this launch was admitted over, read under the same lock.
             admitted_box: object = box
             # The box read after a refusal, while this call still holds any
@@ -8848,6 +8853,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 # start. A call that waited in the FIFO re-enters after each
                 # such refusal; another retail reason has nothing to wait
                 # for and answers as it is.
+                if (
+                    result.get("error_code") == "retail_quarantine"
+                    and result.get("cleanup_degraded") is True
+                ):
+                    # The quarantine may have left this call's run alive: the
+                    # answer is the only place that names it, so requeue nothing.
+                    break
                 retail_now = result.get("error_code") == "retail_quarantine"
                 if retail_now and (
                     result.get("retail_reason") != "retail_present"
@@ -8933,13 +8945,21 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 admitted_box = waited.get("box")
                 box_now = None
                 async with client.tool_lock:
-                    retry_after_build = result.get("build_completed") is True
+                    # Once an attempt of this call has built, a later one
+                    # never builds or cleans again, whatever requeued it: its
+                    # own answer would say it built nothing and the next one
+                    # would build over that result.
                     retry_body = (
                         dict(BOX_TAKEN_NO_REBUILD)
-                        if retry_after_build
+                        if built_once
                         else {"build": build, "clean": clean, "pack_only": pack_only}
                     )
                     execute_error, result = await execute(retry_body)
+                    if (
+                        isinstance(result, dict)
+                        and result.get("build_completed") is True
+                    ):
+                        built_once = True
             if execute_error is not None:
                 if execute_error.code == "active_run_exists":
                     failed = _failed_active_run_result(

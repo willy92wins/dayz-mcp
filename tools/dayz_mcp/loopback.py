@@ -10739,6 +10739,16 @@ class Handler(BaseHTTPRequestHandler):
             wait_flag = body.get("box_wait") is True
             done_flag = body.get("box_wait_done") is True
             claim_flag = body.get("box_wait_claim") is True
+            if claim_flag:
+                from dayz_mcp.process_lifecycle import retail_probe_verdict
+
+                reason, _processes = retail_probe_verdict(
+                    getattr(self.state, "retail_probe", None)
+                )
+                if reason == "retail_present":
+                    # The retail opened after the free read: keep the ticket
+                    # in the queue and answer as the same touch without a claim.
+                    claim_flag = False
             ticket = body.get("box_ticket")
             start_ticket = body.get("box_start_ticket")
             if isinstance(start_ticket, str) and start_ticket:

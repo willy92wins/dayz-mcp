@@ -2569,9 +2569,12 @@ def _retail_processes(value: object) -> list[dict[str, object]]:
 
 
 def _retail_refusal_for_call(
-    status: object, session_id: str, started_at: float
+    status: object,
+    session_id: str,
+    started_at: float,
+    asked_at: float,
 ) -> tuple[str, list[dict[str, object]]] | None:
-    """The quarantine refusal of this call's session, newer than this call."""
+    """The quarantine refusal of this call, newer than its start when asked."""
     if not session_id or not isinstance(status, dict):
         return None
     refusal = status.get("retail_refusal")
@@ -2590,7 +2593,7 @@ def _retail_refusal_for_call(
         or age < 0
     ):
         return None
-    if age > time.monotonic() - started_at:
+    if age > asked_at - started_at:
         return None
     return str(reason), _retail_processes(refusal.get("processes"))
 
@@ -2740,6 +2743,7 @@ async def _execute_request(
     # reads the snapshot the daemon now holds for this run_id.
     await _bind_client_dumps(runtime, client_dump_token, terminal.run_id)
     if not terminal.ok and terminal.error_code == "worker_failed":
+        asked_at = time.monotonic()
         try:
             failed_status = await runtime.lifecycle_status()
         except Exception:
@@ -2749,7 +2753,7 @@ async def _execute_request(
                 getattr(getattr(runtime, "identity", None), "session_id", "") or ""
             )
             refusal = _retail_refusal_for_call(
-                failed_status, session_id, started_at
+                failed_status, session_id, started_at, asked_at
             )
             reason = failed_status.get("last_start_error")
             if refusal is not None:

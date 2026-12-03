@@ -1196,6 +1196,7 @@ def _use_projection(
 _GENERATION_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _STEAM_PREP_TOKEN = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _STEAM_PREPARATION_BOUND = 32
+_RETAIL_REFUSAL_BOUND = 32
 # inbox 5c8e: the launch-focus mode a session chose for its next launch.
 _LAUNCH_FOCUS_BOUND = 64
 _LAUNCH_FOCUS_TTL_S = 900.0
@@ -2673,9 +2674,10 @@ class ProcessLifecycle:
         self._starting_cancel_kill_s = _STARTING_CANCEL_KILL_WAIT_S
         self._command_id = -1
         self._last_start_error: str | None = None
-        # Whose start the retail quarantine refused, with the probe answer that
-        # refused it, so a later worker failure is not renamed to this one.
-        self._last_retail_refusal: dict[str, object] | None = None
+        # One retail refusal per session, newest last, with the probe answer
+        # that refused it, so another session's refusal does not take it away.
+        self._retail_refusal_by_session: dict[str, dict[str, object]] = {}
+        self._retail_refusal_lock = threading.Lock()
         # The storage refusal behind the public code, when one was decided.
         self._last_storage_recovery_reason: str | None = None
         # Wire-safe Steam preparation of the last successful client launch.
@@ -4334,12 +4336,21 @@ class ProcessLifecycle:
         reason: str,
         processes: list[dict[str, object]],
     ) -> None:
-        self._last_retail_refusal = {
+        refusal = {
             "reason": reason,
             "processes": [dict(row) for row in processes],
-            "session_id": client.session_id,
             "at": self._mono(),
         }
+        with self._retail_refusal_lock:
+            self._retail_refusal_by_session.pop(client.session_id, None)
+            self._retail_refusal_by_session[client.session_id] = refusal
+            while len(self._retail_refusal_by_session) > _RETAIL_REFUSAL_BOUND:
+                oldest = next(iter(self._retail_refusal_by_session))
+                del self._retail_refusal_by_session[oldest]
+
+    def _clear_retail_refusal(self, session_id: str) -> None:
+        with self._retail_refusal_lock:
+            self._retail_refusal_by_session.pop(session_id, None)
 
     def _authorize(self, client: ClientIdentity, token: str | None, command: str):
         decision = self.coordinator.authorize(client, token, command, 15.0)
@@ -6711,7 +6722,7 @@ class ProcessLifecycle:
                         0.0, self._starting_deadlines[run_id] - self._mono()
                     )
                 self._last_start_error = None
-                self._last_retail_refusal = None
+                self._clear_retail_refusal(client.session_id)
                 if steam is not None:
                     self._store_steam_preparation(client.session_id, run_id, steam)
                 return self._terminal_outcome(
@@ -11459,8 +11470,10 @@ class ProcessLifecycle:
         }
         if self._last_start_error is not None:
             payload["last_start_error"] = self._last_start_error
-        if self._last_retail_refusal is not None:
-            refusal = self._last_retail_refusal
+        with self._retail_refusal_lock:
+            stored_refusal = self._retail_refusal_by_session.get(client.session_id)
+            refusal = dict(stored_refusal) if stored_refusal is not None else None
+        if refusal is not None:
             processes = refusal.get("processes")
             payload["retail_refusal"] = {
                 "reason": refusal.get("reason"),
@@ -11471,7 +11484,7 @@ class ProcessLifecycle:
                 ]
                 if isinstance(processes, list)
                 else [],
-                "session_id": refusal.get("session_id"),
+                "session_id": client.session_id,
                 "age_s": max(
                     0.0,
                     self._mono() - float(refusal.get("at") or 0.0),
