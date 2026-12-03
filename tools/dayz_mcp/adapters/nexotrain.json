@@ -6,9 +6,17 @@
   "controls": {},
   "profile_paths": {
     "read": [
-      "NexoTrain/*/*.jsonl"
+      "NexoTrain/*/*.jsonl",
+      "NexoTrain/config.json",
+      "NexoTrain/*/run.json",
+      "NexoTrain/f4/*.json",
+      "NexoTrain/state.*.json"
     ],
-    "write": [],
+    "write": [
+      "NexoTrain/config.json",
+      "NexoTrain/*/run.json",
+      "NexoTrain/f4/*.json"
+    ],
     "deny": []
   },
   "log_tags": [

@@ -16,8 +16,8 @@ Contract fixed here:
   is "read" or "write", globs match one path segment per segment ("*" never
   crosses "/"), matching ignores case and deny always wins.
 - dayz_mcp.server: execute_profile_file(runtime, *, mode, path, content=None,
-  config=None) and PROFILE_FILE_MAX_BYTES (== log_tail.MAX_TAIL_BYTES), plus the
-  public profile_file tool (closed schema: mode, path, content).
+  project=None, config=None) and PROFILE_FILE_MAX_BYTES (== log_tail.MAX_TAIL_BYTES),
+  plus the public profile_file tool (closed schema: mode, path, content, project).
 """
 
 from __future__ import annotations
@@ -527,7 +527,7 @@ class ProfileFileTest(unittest.IsolatedAsyncioTestCase):
         tool = app._tool_manager.get_tool("profile_file")
         self.assertIsNotNone(tool)
         properties = tool.parameters["properties"]
-        self.assertEqual(set(properties), {"mode", "path", "content"})
+        self.assertEqual(set(properties), {"mode", "path", "content", "project"})
         self.assertEqual(sorted(properties["mode"]["enum"]), ["list", "read", "write"])
         self.assertIs(tool.parameters.get("additionalProperties"), False)
         self.assertIn("adapter", tool.description)

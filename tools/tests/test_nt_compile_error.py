@@ -892,7 +892,17 @@ NEXOTRAIN = {
     "family": "ground",
     "fields": {},
     "controls": {},
-    "profile_paths": {"read": ["NexoTrain/*/*.jsonl"], "write": [], "deny": []},
+    "profile_paths": {
+        "read": [
+            "NexoTrain/*/*.jsonl",
+            "NexoTrain/config.json",
+            "NexoTrain/*/run.json",
+            "NexoTrain/f4/*.json",
+            "NexoTrain/state.*.json",
+        ],
+        "write": ["NexoTrain/config.json", "NexoTrain/*/run.json", "NexoTrain/f4/*.json"],
+        "deny": [],
+    },
     "log_tags": ["[NT]"],
 }
 ADAPTER_FILE = _TOOLS_DIR / "dayz_mcp" / "adapters" / "nexotrain.json"
