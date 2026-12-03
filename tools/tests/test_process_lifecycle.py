@@ -46,6 +46,7 @@ from tests.process_lifecycle_helpers import (
     IDENTITY_B,
     legacy_process,
     process,
+    run_sha256,
     snapshot,
 )
 from tests._tiers import slow_test
@@ -1459,9 +1460,7 @@ class ProcessLifecycleTest(unittest.TestCase):
         )
         self.store.add(run)
         self.guard.snapshots[record.pid] = snapshot(record)
-        run_hash = hashlib.sha256(
-            json.dumps(dataclasses.asdict(run), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
+        run_hash = run_sha256(run)
 
         result = self.lifecycle.repair_recovery_fault(
             {
@@ -1493,14 +1492,7 @@ class ProcessLifecycleTest(unittest.TestCase):
         )
         self.store.add(run)
         self.guard.snapshots[record.pid] = snapshot(record)
-        run_hash = hashlib.sha256(
-            json.dumps(
-                dataclasses.asdict(run),
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        run_hash = run_sha256(run)
         before = self.lifecycle.box_occupancy()
         self.assertTrue(before["occupied"])
         result = self.lifecycle.repair_recovery_fault(
@@ -2614,14 +2606,7 @@ class ProcessLifecycleTest(unittest.TestCase):
         )
         self.store.add(run)
         self.guard.snapshots[record.pid] = snapshot(record)
-        run_hash = hashlib.sha256(
-            json.dumps(
-                dataclasses.asdict(run),
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        run_hash = run_sha256(run)
         state = self._bind_run(run.run_id)
         seen, wrapped = self._enqueue_after_durable(state, frozenset({"EXITED"}))
         with patch.object(RunManifestStore, "replace", wrapped):
@@ -3305,30 +3290,11 @@ class ProcessLifecycleTest(unittest.TestCase):
         self.store.add(run)
         self.guard.snapshots[record.pid] = snapshot(record)
         self.guard.terminate_results = [{"terminated": False}]
-        durable_hash = hashlib.sha256(
-            json.dumps(
-                dataclasses.asdict(self.store.get(run.run_id)),
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        durable_hash = run_sha256(self.store.get(run.run_id))
         armed: list[tuple[str, str]] = []
 
         def _arm(armed_run: RunRecord, reason: str) -> None:
-            armed.append(
-                (
-                    hashlib.sha256(
-                        json.dumps(
-                            dataclasses.asdict(armed_run),
-                            ensure_ascii=False,
-                            sort_keys=True,
-                            separators=(",", ":"),
-                        ).encode("utf-8")
-                    ).hexdigest(),
-                    reason,
-                )
-            )
+            armed.append((run_sha256(armed_run), reason))
 
         self.lifecycle.recovery_fault_arm = _arm
         original_replace = self.store.replace
@@ -3732,14 +3698,7 @@ class ProcessLifecycleTest(unittest.TestCase):
         assert run is not None
         run.state = "UNRECONCILED"
         self.store.replace(run)
-        run_hash = hashlib.sha256(
-            json.dumps(
-                dataclasses.asdict(run),
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        run_hash = run_sha256(run)
         real, wrapped = self._replace_failing_exited()
         self.lifecycle.manifest.replace = wrapped  # type: ignore[method-assign]
         try:
@@ -4524,14 +4483,7 @@ class RetiredRunDiagnosticsAndGenerationTest(unittest.TestCase):
         )
         self.store.add(run)
         self.guard.snapshots[record.pid] = snapshot(record)
-        run_hash = hashlib.sha256(
-            json.dumps(
-                dataclasses.asdict(run),
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        run_hash = run_sha256(run)
         result = self.lifecycle.repair_recovery_fault(
             {
                 "scope": "run",
@@ -4756,14 +4708,7 @@ class RetiredRunRingCommitAndSnapshotTest(RetiredRunDiagnosticsAndGenerationTest
         )
         self.store.add(run)
         self.guard.snapshots[record.pid] = snapshot(record)
-        run_hash = hashlib.sha256(
-            json.dumps(
-                dataclasses.asdict(run),
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        run_hash = run_sha256(run)
         real, wrapped, calls = self._wrap_replace_fail()
         self.lifecycle.manifest.replace = wrapped
         try:
@@ -4992,14 +4937,7 @@ class RetiredRunRingCommitAndSnapshotTest(RetiredRunDiagnosticsAndGenerationTest
             "scope": "run",
             "run_id": run.run_id,
             "launch_operation_id": run.launch_operation_id,
-            "run_record_sha256": hashlib.sha256(
-                json.dumps(
-                    dataclasses.asdict(run),
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            ).hexdigest(),
+            "run_record_sha256": run_sha256(run),
         }
         first = self.lifecycle.repair_recovery_fault(fault)
         self.assertTrue(first.get("terminal_safe"), first)
@@ -5009,14 +4947,7 @@ class RetiredRunRingCommitAndSnapshotTest(RetiredRunDiagnosticsAndGenerationTest
             "scope": "run",
             "run_id": current.run_id,
             "launch_operation_id": current.launch_operation_id,
-            "run_record_sha256": hashlib.sha256(
-                json.dumps(
-                    dataclasses.asdict(current),
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            ).hexdigest(),
+            "run_record_sha256": run_sha256(current),
         }
         second = self.lifecycle.repair_recovery_fault(second_fault)
         self.assertIsNot(second.get("terminal_safe"), True)

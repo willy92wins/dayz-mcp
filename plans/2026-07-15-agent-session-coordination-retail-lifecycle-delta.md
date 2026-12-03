@@ -30,7 +30,7 @@ Es la dirección completa futura: asignación atómica con `PROC_THREAD_ATTRIBUT
 
 Se adopta **A** para la fase actual.
 
-1. `[EXACT]` La allowlist inicial de `lifecycle/start` contiene solo la ruta canónica resuelta de `DayZDiag_x64.exe` bajo `DAYZ_GAME_PATH`; `DayZServer_x64.exe` queda deshabilitado hasta superar su probe real.
+1. `[EXACT]` La allowlist inicial de `lifecycle/start` contiene solo la ruta canónica resuelta de `DayZDiag_x64.exe` bajo `DAYZ_GAME_PATH`; `DayZServer_x64.exe` queda deshabilitado hasta superar su probe real. (Rev. 2026-12-03: el probe está superado, `tools/_session_coordination/retail-server-identity-evidence-2026-12-03.json`. Se admite solo como servidor, para el lanzador sellado y en los proyectos que la política habilite: `plans/2026-12-03-dayz-test-run-opt-ins-selladas.md`.)
 2. `[EXACT]` Solo las rutas retail canónicas instaladas bajo `DAYZ_GAME_PATH` devuelven `retail_manual_lifecycle_required`; cualquier copia/otra ruta no allowlisted devuelve `executable_not_allowed`. Ambos rechazos se auditan fail-closed antes de crear proceso o run.
 3. `[EXACT]` El guard solo termina registros con PID, creation time, executable fingerprint y command-line fingerprint completos y coincidentes.
 4. `[EXACT]` Un snapshot read-only por nombre puede imponer cuarentena conservadora, pero nunca concede ownership ni habilita una acción. Error del snapshot equivale a cuarentena activa.

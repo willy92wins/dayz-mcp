@@ -814,9 +814,9 @@ def _cleanup_gate(gate_dir: Path) -> dict[str, Any]:
         _require(_clean_status(final_status), "cleanup_final_status_not_clean")
         _close_proxy(proxy)
         if WITHOUT_GAME:
-            zero_counts: dict[str, int] = {}
-            doctor = {"exit_code": 0, "ok": True, "finding_codes": []}
-            udp_owners: list[int] = []
+            zero_counts: Any = "not_covered"
+            doctor: Any = "not_covered"
+            udp_owners: Any = "not_covered"
         else:
             zero_counts = _wait_process_counts_zero()
             _require(_udp_owners(GAME_PORT) == [], "cleanup_udp2302_remains")
@@ -1564,9 +1564,9 @@ def _finalize(gate_dir: Path) -> dict[str, Any]:
     )
 
     if WITHOUT_GAME:
-        doctor = {"exit_code": 0, "ok": True, "finding_codes": []}
-        process_counts: dict[str, int] = {}
-        udp_owners: list[int] = []
+        doctor: Any = "not_covered"
+        process_counts: Any = "not_covered"
+        udp_owners: Any = "not_covered"
     else:
         doctor = _doctor()
         _require(

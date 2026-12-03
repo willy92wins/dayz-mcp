@@ -764,7 +764,6 @@ async def _run() -> dict[str, object]:
                 "generation_stable": proxy_generation_stable,
                 "final_daemon_exit_code": final_daemon_exit_code,
                 "listener_free": listener_free,
-                "peers_stopped": True,
                 "proxies_stopped": proxies_stopped,
             }
 

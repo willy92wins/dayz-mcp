@@ -49,16 +49,21 @@ class V13DescriptionsTest(unittest.IsolatedAsyncioTestCase):
         return self.tools[name].description or ""
 
     def test_drive_replies_say_they_are_not_telemetry(self) -> None:
-        for name, subject in (("vehicle_control", "control"), ("engine_set", "command")):
+        for name, subject, carried in (
+            ("vehicle_control", "control", "engine_on_server is the only vehicle field it carries"),
+            (
+                "engine_set",
+                "command",
+                "engine_on_server and engine_on_client are the only vehicle fields it carries",
+            ),
+        ):
             with self.subTest(tool=name):
                 description = self._description(name)
                 self.assertIn(
                     f"The reply confirms the {subject} reached the vehicle and is not telemetry",
                     description,
                 )
-                self.assertIn(
-                    "engine_on_server is the only vehicle field it carries", description
-                )
+                self.assertIn(carried, description)
                 self.assertIn(
                     "For a car, vehicle_telemetry reports gear, speed, position and ownership; it fills "
                     "those fields only for a CarScript, so read a motorbike's speed on the server with "

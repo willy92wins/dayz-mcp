@@ -80,6 +80,9 @@ RUN_STATES = frozenset(
     {"STARTING", "RUNNING", "RUNNING_IDLE", "STOPPING", "EXITED", "UNRECONCILED"}
 )
 _ACTIVE_STATES = RUN_STATES - {"EXITED"}
+# Opt-ins this daemon speaks. A caller reads them before asking; an older
+# daemon copies the unknown key and ignores it.
+LIFECYCLE_CAPABILITIES = ["no_bridge", "retail_server", "storage_policy_keep"]
 # §2.12: the game processes that are peers. A crash_reporter is a child the
 # lifecycle tracks for ports, never a bridge peer, so it owes no close.
 _RESTART_DEBT_ROLES = frozenset({"server", "client", "offline"})
@@ -90,6 +93,7 @@ def restart_debt_pairs(runs: Iterable[RunRecord]) -> list[tuple[str, str]]:
         (run.run_id, record.role)
         for run in runs
         if run.state in _ACTIVE_STATES
+        and getattr(run, "no_bridge", False) is not True
         for record in run.processes
         if record.role in _RESTART_DEBT_ROLES
     ]
@@ -333,6 +337,11 @@ def _storage_observations_from_payload(value: object) -> list[dict[str, object]]
             "storage_backup": backup,
             "storage_reset_notice": notice,
         }
+        if "storage_keep_notice" in item:
+            keep_notice = item.get("storage_keep_notice")
+            if keep_notice != dayz_test_storage.KEEP_NOTICE or rotated is not False:
+                continue
+            entry["storage_keep_notice"] = keep_notice
         if "launch_operation_id" in item:
             operation_id = item.get("launch_operation_id")
             if not _valid_uuid4(operation_id):
@@ -416,6 +425,23 @@ def _summarize_mod_tokens(raw: list[str]) -> list[str]:
         if len(names) >= _BOX_MOD_CAP:
             break
     return names
+
+
+def _loads_bridge_mod(argv: object) -> bool:
+    """True when a -mod= or -serverMod= part names the bridge mod."""
+    if not isinstance(argv, list):
+        return False
+    for argument in argv:
+        if not isinstance(argument, str):
+            continue
+        field, separator, value = argument.partition("=")
+        if not separator or field.casefold() not in {"-mod", "-servermod"}:
+            continue
+        for part in value.split(";"):
+            names = _summarize_mod_tokens([part])
+            if names and names[0].removeprefix("@").casefold() == "dayz_mcp":
+                return True
+    return False
 
 
 def parse_dayz_launch_argv(argv: object) -> dict[str, object]:
@@ -827,6 +853,44 @@ def _run_age_s(run: RunRecord, now: float) -> float:
     return max(0.0, now - min(stamps))
 
 
+def retail_probe_verdict(
+    probe: Callable[[], object] | None,
+) -> tuple[str | None, list[dict[str, object]]]:
+    """Judge one retail probe answer: the refusal reason and its pid/name rows.
+
+    The same answer decides both, so a caller that records a refusal does not
+    read the probe a second time. A missing probe is a refusal, never a free box.
+    """
+    if probe is None:
+        return "no_probe", []
+    try:
+        result = probe()
+    except Exception:
+        return "probe_error", []
+    if not isinstance(result, dict):
+        return "probe_malformed", []
+    known = result.get("known")
+    if known is False:
+        return "probe_unknown", []
+    if known is not True:
+        return "probe_malformed", []
+    processes = result.get("processes")
+    if not isinstance(processes, list):
+        return "probe_malformed", []
+    rows: list[dict[str, object]] = []
+    for item in processes:
+        if not isinstance(item, dict):
+            continue
+        pid = item.get("pid")
+        name = item.get("name")
+        if not isinstance(pid, int) or isinstance(pid, bool):
+            continue
+        if not isinstance(name, str):
+            continue
+        rows.append({"pid": pid, "name": name})
+    return ("retail_present" if processes else None), rows
+
+
 def empty_box(*, occupied: bool) -> dict[str, object]:
     return {
         "occupied": occupied,
@@ -1158,6 +1222,7 @@ def _use_projection(
 _GENERATION_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _STEAM_PREP_TOKEN = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _STEAM_PREPARATION_BOUND = 32
+_RETAIL_REFUSAL_BOUND = 32
 # inbox 5c8e: the launch-focus mode a session chose for its next launch.
 _LAUNCH_FOCUS_BOUND = 64
 _LAUNCH_FOCUS_TTL_S = 900.0
@@ -1863,6 +1928,12 @@ class RunRecord:
     # None on every state except STARTING. "reserved" is the only row that
     # proves no process was spawned. "spawning" may already have reached Popen.
     starting_phase: str | None = None
+    # True: this server run loads no bridge, so it has no bridge instance.
+    no_bridge: bool = False
+    # Set when the launch kept storage_1 on purpose. Only beside an unrotated
+    # storage: an older daemon still reads storage_rotated false and ignores
+    # this key, so a whole runs.json stays readable after a rollback.
+    storage_keep_notice: str | None = None
 
     @classmethod
     def from_payload(cls, value: object) -> "RunRecord":
@@ -1890,14 +1961,27 @@ class RunRecord:
             backup,
             notice,
             value.get("starting_phase"),
+            value.get("no_bridge", False),
+            value.get("storage_keep_notice"),
         )
         run.validate()
         return run
+
+    def to_payload(self) -> dict[str, object]:
+        """The stored row. A key at its default value is left out, as before."""
+        payload = dataclasses.asdict(self)
+        if not self.no_bridge:
+            payload.pop("no_bridge", None)
+        if self.storage_keep_notice is None:
+            payload.pop("storage_keep_notice", None)
+        return payload
 
     def validate(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id:
             raise ValueError("invalid_run_record")
         if self.state not in RUN_STATES:
+            raise ValueError("invalid_run_record")
+        if type(self.no_bridge) is not bool:
             raise ValueError("invalid_run_record")
         if (self.owner_session_id is None) != (self.owner_lease_id is None):
             raise ValueError("invalid_run_record")
@@ -1945,6 +2029,13 @@ class RunRecord:
         _validate_storage_rotation(
             self.storage_rotated, self.storage_backup, self.storage_reset_notice
         )
+        if self.storage_keep_notice is not None and (
+            self.storage_keep_notice != dayz_test_storage.KEEP_NOTICE
+            or self.storage_rotated is not False
+            or self.storage_backup is not None
+            or self.storage_reset_notice is not None
+        ):
+            raise ValueError("invalid_run_record")
         if self.starting_phase is not None and self.starting_phase not in {
             "reserved",
             "spawning",
@@ -2258,7 +2349,7 @@ class RunManifestStore:
         self._require_writable()
         payload = {
             "version": 1,
-            "runs": [dataclasses.asdict(self._runs[key]) for key in sorted(self._runs)],
+            "runs": [self._runs[key].to_payload() for key in sorted(self._runs)],
         }
         if self._storage_observations:
             payload["storage_observations"] = list(self._storage_observations)
@@ -2320,6 +2411,8 @@ class RunManifestStore:
             "storage_backup": run.storage_backup,
             "storage_reset_notice": run.storage_reset_notice,
         }
+        if run.storage_keep_notice is not None:
+            entry["storage_keep_notice"] = run.storage_keep_notice
         if run.launch_operation_id is not None:
             entry["launch_operation_id"] = run.launch_operation_id
         self._storage_observations = [
@@ -2635,6 +2728,10 @@ class ProcessLifecycle:
         self._starting_cancel_kill_s = _STARTING_CANCEL_KILL_WAIT_S
         self._command_id = -1
         self._last_start_error: str | None = None
+        # One retail refusal per session, newest last, with the probe answer
+        # that refused it, so another session's refusal does not take it away.
+        self._retail_refusal_by_session: dict[str, dict[str, object]] = {}
+        self._retail_refusal_lock = threading.Lock()
         # The storage refusal behind the public code, when one was decided.
         self._last_storage_recovery_reason: str | None = None
         # Wire-safe Steam preparation of the last successful client launch.
@@ -3136,7 +3233,7 @@ class ProcessLifecycle:
             self._note_audit_row_dropped()
 
     def _projected_run(self, run: RunRecord) -> dict[str, object]:
-        row = dataclasses.asdict(run)
+        row = run.to_payload()
         row.update(_generation_projection(run, self._current_generation()))
         row["client_diagnostics"] = self._client_role_diagnostics(run)
         return row
@@ -4280,19 +4377,37 @@ class ProcessLifecycle:
         if self._legacy_identity_error() is not None:
             raise RuntimeError("legacy_identity_transition_failed")
 
+    def _retail_verdict(self) -> tuple[str | None, list[dict[str, object]]]:
+        return retail_probe_verdict(self.retail_probe)
+
     def _quarantined(self) -> bool:
-        if self.retail_probe is None:
-            return True
-        try:
-            result = self.retail_probe()
-        except Exception:
-            return True
-        return (
-            not isinstance(result, dict)
-            or result.get("known") is not True
-            or not isinstance(result.get("processes"), list)
-            or bool(result.get("processes"))
-        )
+        reason, _processes = self._retail_verdict()
+        return reason is not None
+
+    def _record_retail_refusal(
+        self,
+        client: ClientIdentity,
+        reason: str,
+        processes: list[dict[str, object]],
+        lease_id: str,
+    ) -> None:
+        # The lease names the refused start, so a late status answer can
+        # still be matched to it without relying on timing.
+        refusal = {
+            "reason": reason,
+            "processes": [dict(row) for row in processes],
+            "lease_id": lease_id,
+        }
+        with self._retail_refusal_lock:
+            self._retail_refusal_by_session.pop(client.session_id, None)
+            self._retail_refusal_by_session[client.session_id] = refusal
+            while len(self._retail_refusal_by_session) > _RETAIL_REFUSAL_BOUND:
+                oldest = next(iter(self._retail_refusal_by_session))
+                del self._retail_refusal_by_session[oldest]
+
+    def _clear_retail_refusal(self, session_id: str) -> None:
+        with self._retail_refusal_lock:
+            self._retail_refusal_by_session.pop(session_id, None)
 
     def _authorize(self, client: ClientIdentity, token: str | None, command: str):
         decision = self.coordinator.authorize(client, token, command, 15.0)
@@ -4388,6 +4503,45 @@ class ProcessLifecycle:
             return None
         return (self.game_path.parent / server_app / "DayZServer").resolve()
 
+    def _retail_server_executable(self) -> Path | None:
+        """The retail dedicated server beside game_path, on Windows only.
+
+        Derived from the bound game path, never from a request: the DayZ client
+        app pairs with the DayZServer app beside it. A missing binary admits
+        nothing.
+        """
+        if os.name != "nt":
+            return None
+        server_app = self._LINUX_SERVER_APPS.get(self.game_path.name)
+        if server_app is None:
+            return None
+        executable = self.game_path.parent / server_app / "DayZServer_x64.exe"
+        try:
+            if not executable.is_file():
+                return None
+        except OSError:
+            return None
+        return executable.resolve()
+
+    def _is_server_launch_argv(self, argv: object) -> bool:
+        """A launch is a server if it names -server or the retail server image."""
+        if not isinstance(argv, list) or not argv:
+            return False
+        if "-server" in [str(argument).casefold() for argument in argv[1:]]:
+            return True
+        executable = argv[0]
+        if not isinstance(executable, str) or not executable:
+            return False
+        retail = self._retail_server_executable()
+        if retail is None:
+            return False
+        try:
+            return os.path.normcase(str(Path(executable).resolve())) == os.path.normcase(
+                str(retail)
+            )
+        except (OSError, RuntimeError):
+            return False
+
     def _canonical_error(self, executable: Path) -> str | None:
         canonical = executable.resolve()
         diag = (self.game_path / "DayZDiag_x64.exe").resolve()
@@ -4400,6 +4554,9 @@ class ProcessLifecycle:
             return None
         linux_server = self._linux_server_executable()
         if linux_server is not None and normalized == str(linux_server):
+            return None
+        retail_server = self._retail_server_executable()
+        if retail_server is not None and normalized == os.path.normcase(str(retail_server)):
             return None
         if normalized in retail:
             return "retail_manual_lifecycle_required"
@@ -4448,16 +4605,24 @@ class ProcessLifecycle:
         return row if isinstance(row, dict) else None
 
     @staticmethod
-    def _rotation_applies(existing: object, launch_role: str) -> bool:
+    def _rotation_applies(
+        existing: object, launch_role: str, reserved_commit: bool = False
+    ) -> bool:
         """Only a launch that CREATES its run hands the engine a fresh storage.
 
-        A client, or an offline that extends an existing run, attaches to a tree
-        the engine already chose; rotating under it would pull the world from a
-        live session. Mirrors dayz_test_worker._start_core, which puts the seal
-        in the request for exactly these two roles and only when it creates the
-        run -- so launch_request_sha256 covers it.
+        A launch creates its run when no row exists yet, or when it is the
+        commit of the reserved row its own reserve wrote: that row is only the
+        booking, and no process has run under it. A client, or an offline that
+        extends an existing run, attaches to a tree the engine already chose;
+        rotating under it would pull the world from a live session. Mirrors
+        dayz_test_worker._start_core, which puts the seal in the request for
+        exactly these two roles and only when it creates the run -- so
+        launch_request_sha256 covers it.
         """
-        return existing is None and launch_role in {"server", "offline"}
+        return (existing is None or reserved_commit) and launch_role in {
+            "server",
+            "offline",
+        }
 
     def _rotate_storage_for_launch(
         self,
@@ -4502,6 +4667,7 @@ class ProcessLifecycle:
                 txid=hashlib.sha256(
                     (run_id + ":" + seal).encode("utf-8")
                 ).hexdigest()[:32],
+                policy=parsed.get("storage_policy", "rotate"),
             )
         except (dayz_test_storage.StorageError, OSError):
             return "storage_rotate_failed"
@@ -4550,9 +4716,11 @@ class ProcessLifecycle:
                 self._note_audit_row_dropped()
             return "storage_recovery_required"
         self._record_storage_rotation(provisional, result)
+        if result.decision == dayz_test_storage.DECISION_KEEP:
+            self._audit_storage_kept(run_id, result)
         # A replay of a completed journal is the same reset, not a second one.
         # The run record carries it; another audit row would claim a new move.
-        if result.storage_rotated and result.reason != "pending_completed_rotation":
+        elif result.storage_rotated and result.reason != "pending_completed_rotation":
             self._audit_storage_rotation(run_id, result)
         return None
 
@@ -4578,10 +4746,39 @@ class ProcessLifecycle:
             provisional.storage_rotated = True
             provisional.storage_backup = backup
             provisional.storage_reset_notice = notice
+            provisional.storage_keep_notice = None
+            return
+        if result.decision == dayz_test_storage.DECISION_KEEP:
+            if result.storage_reset_notice != dayz_test_storage.KEEP_NOTICE:
+                return
+            provisional.storage_rotated = False
+            provisional.storage_backup = None
+            provisional.storage_reset_notice = None
+            provisional.storage_keep_notice = dayz_test_storage.KEEP_NOTICE
             return
         provisional.storage_rotated = False
         provisional.storage_backup = None
         provisional.storage_reset_notice = None
+        provisional.storage_keep_notice = None
+
+    def _audit_storage_kept(self, run_id: str, result: object) -> None:
+        """A storage left in place on purpose is still an event worth a row."""
+        reason = getattr(result, "reason", None)
+        if not isinstance(reason, str) or not reason.strip():
+            reason = "storage_kept"
+        try:
+            written = self._audit(
+                "lifecycle_storage_kept",
+                None,
+                reason,
+                dayz_test_storage.DECISION_KEEP,
+                run_id=run_id,
+            )
+        except Exception:
+            self._note_audit_row_dropped()
+            return
+        if not written:
+            self._note_audit_row_dropped()
 
     def _audit_storage_rotation(self, run_id: str, result: object) -> None:
         """A rotation resets the world and the characters: it leaves a row.
@@ -4707,6 +4904,23 @@ class ProcessLifecycle:
             or type(request.get("auto_remediate_steam", False)) is not bool
         ):
             return None, "invalid_start_request"
+        no_bridge = request.get("no_bridge", False)
+        if type(no_bridge) is not bool:
+            return None, "invalid_start_request"
+        if no_bridge and (
+            role != "server"
+            or request.get("run_id") is not None
+            or _loads_bridge_mod(argv)
+        ):
+            return None, "invalid_start_request"
+        storage_policy = request.get("storage_policy", "rotate")
+        if type(storage_policy) is not str or storage_policy not in {"rotate", "keep"}:
+            return None, "invalid_start_request"
+        if storage_policy == "keep" and (
+            role not in {"server", "offline"}
+            or request.get("run_id") is not None
+        ):
+            return None, "invalid_start_request"
         result = dict(request)
         for field in ("label", "mod", "profiles", "mission"):
             value = result.get(field, "")
@@ -4750,6 +4964,7 @@ class ProcessLifecycle:
         reason: str,
         *,
         audit_reason: str | None = None,
+        status: int = 409,
     ) -> dict[str, object]:
         if not self._audit(
             "lifecycle_start_rejected",
@@ -4764,7 +4979,7 @@ class ProcessLifecycle:
                 reason,
             )
             return self._error("audit_failed", 503)
-        return self._reject_reserved(authority, "lifecycle_start", reason)
+        return self._reject_reserved(authority, "lifecycle_start", reason, status)
 
     @staticmethod
     def _add_degradation(result: dict[str, object], value: str) -> None:
@@ -5714,7 +5929,7 @@ class ProcessLifecycle:
                 if not self._identity_matches(record, self.guard.snapshot(record.pid)):
                     return False
                 argv = self.argv_of(record.pid)
-                if not isinstance(argv, list) or "-server" not in [str(arg).casefold() for arg in argv[1:]]:
+                if not self._is_server_launch_argv(argv):
                     return False
             except Exception:
                 return False
@@ -5769,6 +5984,7 @@ class ProcessLifecycle:
             False,
             self._reserve_generation(),
             starting_phase="reserved",
+            no_bridge=parsed.get("no_bridge") is True,
         )
         self._register_launch_cancel(new_run_id)
         prior = self.manifest.get(new_run_id)
@@ -5848,8 +6064,16 @@ class ProcessLifecycle:
                     )
             if not self._reservation_active(authority, command):
                 return self._error("lease_invalid", 409)
-            if self._quarantined():
-                return self._reject_reserved(authority, command, "retail_quarantine")
+            refusal_reason, refusal_processes = self._retail_verdict()
+            if refusal_reason is not None:
+                rejected = self._reject_reserved(
+                    authority, command, "retail_quarantine"
+                )
+                if rejected.get("error") == "retail_quarantine":
+                    self._record_retail_refusal(
+                        client, refusal_reason, refusal_processes, authority[1]
+                    )
+                return rejected
             parsed, request_error = self._parse_start_request(request)
             if request_error is not None or parsed is None:
                 return self._start_rejection(
@@ -5868,6 +6092,18 @@ class ProcessLifecycle:
             canonical_error = self._canonical_error(executable)
             if canonical_error is not None:
                 return self._start_rejection(client, authority, canonical_error)
+            retail_server = self._retail_server_executable()
+            if retail_server is not None and os.path.normcase(
+                str(executable.resolve())
+            ) == os.path.normcase(str(retail_server)):
+                if parsed.get("role") != "server" or parsed.get("run_id") is not None:
+                    return self._start_rejection(
+                        client, authority, "executable_not_allowed"
+                    )
+                if not box_reserve.sealed_peer_verified():
+                    return self._start_rejection(
+                        client, authority, "sealed_launcher_required", status=403
+                    )
             canonical_argv = list(parsed["argv"])
             canonical_argv[0] = str(executable.resolve())
             parsed["argv"] = canonical_argv
@@ -5878,6 +6114,7 @@ class ProcessLifecycle:
             launch_request_sha256 = parsed.get("launch_request_sha256")
             active = [run for run in self.manifest.list_runs() if run.state in _ACTIVE_STATES]
             existing: RunRecord | None = None
+            reserved_commit = False
             if supplied_run_id is not None:
                 if not isinstance(supplied_run_id, str) or not supplied_run_id:
                     return self._start_rejection(client, authority, "invalid_run_id")
@@ -5885,6 +6122,12 @@ class ProcessLifecycle:
                 if existing is None:
                     return self._start_rejection(client, authority, "run_not_found")
                 if existing.state != "RUNNING":
+                    return self._start_rejection(
+                        client, authority, "run_not_extensible"
+                    )
+                # A run without the bridge takes no process: a peer in it would
+                # never poll, and a client joining it could not be reached.
+                if existing.no_bridge:
                     return self._start_rejection(
                         client, authority, "run_not_extensible"
                     )
@@ -6016,15 +6259,23 @@ class ProcessLifecycle:
                     "active_run_exists",
                     audit_reason=foreign_port_reason,
                 )
-            if self._quarantined():
-                return self._reject_reserved(authority, command, "retail_quarantine")
+            refusal_reason, refusal_processes = self._retail_verdict()
+            if refusal_reason is not None:
+                rejected = self._reject_reserved(
+                    authority, command, "retail_quarantine"
+                )
+                if rejected.get("error") == "retail_quarantine":
+                    self._record_retail_refusal(
+                        client, refusal_reason, refusal_processes, authority[1]
+                    )
+                return rejected
             if _START_PHASE.get() == "reserve":
                 return self._persist_reserved_row(
                     client, authority, parsed, new_run_id
                 )
             # The process arguments decide whether Steam is needed. A forged
             # role label must not bypass the client gate on the direct route.
-            if "-server" not in [arg.casefold() for arg in parsed["argv"][1:]]:
+            if not self._is_server_launch_argv(parsed["argv"]):
                 if steam is None:
                     if not self.steam_gate.claim():
                         code = "steam_cleanup_degraded" if self.steam_gate.degraded else "steam_prepare_busy"
@@ -6063,8 +6314,16 @@ class ProcessLifecycle:
                     authority[0], authority[1], authority[2], "audit_failed"
                 )
                 return self._error("audit_failed", 503)
-            if self._quarantined():
-                return self._reject_reserved(authority, command, "retail_quarantine")
+            refusal_reason, refusal_processes = self._retail_verdict()
+            if refusal_reason is not None:
+                rejected = self._reject_reserved(
+                    authority, command, "retail_quarantine"
+                )
+                if rejected.get("error") == "retail_quarantine":
+                    self._record_retail_refusal(
+                        client, refusal_reason, refusal_processes, authority[1]
+                    )
+                return rejected
 
             command_id = self._commit_reserved(authority, command)
             if command_id is None:
@@ -6108,6 +6367,8 @@ class ProcessLifecycle:
                 )
             )
             provisional.state = "STARTING"
+            if existing is None:
+                provisional.no_bridge = parsed.get("no_bridge") is True
             if (
                 _START_PHASE.get() == "commit"
                 and existing is not None
@@ -6156,7 +6417,11 @@ class ProcessLifecycle:
                         attempt_started_at=attempt_started_at,
                         cancel=cancel,
                     )
-                if self._quarantined():
+                refusal_reason, refusal_processes = self._retail_verdict()
+                if refusal_reason is not None:
+                    self._record_retail_refusal(
+                        client, refusal_reason, refusal_processes, authority[1]
+                    )
                     return self._settle_failed_launch(
                         client=client,
                         previous=previous,
@@ -6243,9 +6508,12 @@ class ProcessLifecycle:
                             hint = _REPLACE_WITNESS_HINTS[replace_error]
                             settled["hint"] = hint() if callable(hint) else hint
                         return settled
-                minted, prepare_error = self._prepare_instance(
-                    run_id, launch_role, str(parsed["profiles"]), existing is not None
-                )
+                if provisional.no_bridge:
+                    minted, prepare_error = None, None
+                else:
+                    minted, prepare_error = self._prepare_instance(
+                        run_id, launch_role, str(parsed["profiles"]), existing is not None
+                    )
                 if prepare_error is not None:
                     return self._settle_failed_launch(
                         client=client,
@@ -6332,7 +6600,7 @@ class ProcessLifecycle:
                 # spawn and after EVERY admission: a refusal above this line has
                 # rotated nothing, and this is the only point at which the run
                 # is certain to be created.
-                if self._rotation_applies(existing, launch_role):
+                if self._rotation_applies(existing, launch_role, reserved_commit):
                     storage_error = self._rotate_storage_for_launch(
                         parsed, run_id, provisional
                     )
@@ -6379,9 +6647,7 @@ class ProcessLifecycle:
                 # fb-20260818-232129-1233: "-server" in the argv decides, as
                 # for the Steam gate above. A hung verdict older than this
                 # launch attempt can never be read as this launch's.
-                server_launch = "-server" in [
-                    arg.casefold() for arg in parsed["argv"][1:]
-                ]
+                server_launch = self._is_server_launch_argv(parsed["argv"])
                 if server_launch:
                     self._clear_server_start_verdict()
                 # fb-20260904-200821-dae1 part 2 (A1-F7): the trace of this
@@ -6636,6 +6902,7 @@ class ProcessLifecycle:
                         0.0, self._starting_deadlines[run_id] - self._mono()
                     )
                 self._last_start_error = None
+                self._clear_retail_refusal(client.session_id)
                 if steam is not None:
                     self._store_steam_preparation(client.session_id, run_id, steam)
                 return self._terminal_outcome(
@@ -10970,7 +11237,7 @@ class ProcessLifecycle:
                 return {"terminal_safe": False, "error": "identity_ambiguous"}
             observed_hash = hashlib.sha256(
                 json.dumps(
-                    dataclasses.asdict(run),
+                    run.to_payload(),
                     ensure_ascii=False,
                     sort_keys=True,
                     separators=(",", ":"),
@@ -11190,22 +11457,25 @@ class ProcessLifecycle:
         return True, ""
 
     def _of_another_install(self, pid: int) -> bool:
-        """True only when pid's image is read and is not game_path's diag exe.
+        """True only when pid's image is read and is not one of this install's.
 
-        start_run launches only game_path's DayZDiag_x64.exe (_canonical_error),
+        start_run launches only game_path's DayZDiag_x64.exe and, through the
+        sealed launcher, the retail DayZServer_x64.exe beside it (_canonical_error),
         so a DayZ whose image is another file runs from another install, such
         as the other instance's daemon (fb-20261103-194855-5394). An image that
         cannot be read or compared is not shown to be another install's.
         """
         if self.image_path_of is None:
             return False
+        owned = [self.game_path / "DayZDiag_x64.exe"]
+        retail_server = self._retail_server_executable()
+        if retail_server is not None:
+            owned.append(retail_server)
         try:
             image = self.image_path_of(pid)
-            return (
-                isinstance(image, str)
-                and bool(image)
-                and not os.path.samefile(image, self.game_path / "DayZDiag_x64.exe")
-            )
+            if not isinstance(image, str) or not image:
+                return False
+            return not any(os.path.samefile(image, candidate) for candidate in owned)
         except Exception:
             return False
 
@@ -11380,9 +11650,27 @@ class ProcessLifecycle:
             "retail_quarantine": self._quarantined(),
             "client": client.public_payload(),
             "retired_run_diagnostics": diagnostics,
+            "lifecycle_capabilities": list(LIFECYCLE_CAPABILITIES),
         }
         if self._last_start_error is not None:
             payload["last_start_error"] = self._last_start_error
+        with self._retail_refusal_lock:
+            stored_refusal = self._retail_refusal_by_session.get(client.session_id)
+            refusal = dict(stored_refusal) if stored_refusal is not None else None
+        if refusal is not None:
+            processes = refusal.get("processes")
+            payload["retail_refusal"] = {
+                "reason": refusal.get("reason"),
+                "processes": [
+                    dict(row)
+                    for row in processes
+                    if isinstance(row, dict)
+                ]
+                if isinstance(processes, list)
+                else [],
+                "session_id": client.session_id,
+                "lease_id": refusal.get("lease_id"),
+            }
         observations = self.manifest.storage_observations()
         if observations:
             payload["storage_observations"] = observations
@@ -11407,6 +11695,7 @@ class ProcessLifecycle:
             "retail_quarantine": self._quarantined(),
             "retired_run_diagnostics": diagnostics,
             "audit_rows_dropped": self._audit_rows_dropped,
+            "lifecycle_capabilities": list(LIFECYCLE_CAPABILITIES),
         }
         observations = self.manifest.storage_observations()
         if observations:

@@ -1,0 +1,164 @@
+{
+ "schema_version": 1,
+ "what": "DayZServer_x64.exe, the retail dedicated server of the Steam app DayZServer, against the process guard of the daemon (D-16 section 3.1), and the same server started with -filePatching",
+ "measured_on": "2026-12-03",
+ "executable": {
+  "name": "DayZServer_x64.exe",
+  "version": "1.30.164.423 (product 1.30.164423.89)",
+  "bytes": 24929336,
+  "sha256": "805f4f6361832a37f51d0a1a76ae19ebeaba67a6e8fcebc64846ac54b7c92b2a"
+ },
+ "conditions": "Windows, server only, no mods, no client, no Steam account, BattlEye = 0, two servers at the same time",
+ "identity": {
+  "scheme": "psutil-argv-v2",
+  "complete": {
+   "registered": true,
+   "foreign": true
+  },
+  "fields": {
+   "registered": {
+    "pid": true,
+    "creation_time_utc": true,
+    "executable_sha256": true,
+    "command_line_sha256": true
+   },
+   "foreign": {
+    "pid": true,
+    "creation_time_utc": true,
+    "executable_sha256": true,
+    "command_line_sha256": true
+   }
+  },
+  "first_complete_s": {
+   "registered": 0.39,
+   "foreign": 0.01
+  },
+  "distinct_identities_seen": {
+   "registered": 1,
+   "foreign": 1
+  }
+ },
+ "missing_field_rejections": {
+  "pid": {
+   "error": "invalid_expected_identity",
+   "exit_code": 3,
+   "terminated": false,
+   "identity_complete": false
+  },
+  "creation_time_utc": {
+   "error": "invalid_expected_identity",
+   "exit_code": 3,
+   "terminated": false,
+   "identity_complete": false
+  },
+  "executable_sha256": {
+   "error": "invalid_expected_identity",
+   "exit_code": 3,
+   "terminated": false,
+   "identity_complete": false
+  },
+  "command_line_sha256": {
+   "error": "invalid_expected_identity",
+   "exit_code": 3,
+   "terminated": false,
+   "identity_complete": false
+  }
+ },
+ "forged_identity_rejections": {
+  "pid": {
+   "error": "process_identity_mismatch",
+   "exit_code": 4,
+   "terminated": false,
+   "identity_complete": true
+  },
+  "creation_time_utc": {
+   "error": "process_identity_mismatch",
+   "exit_code": 4,
+   "terminated": false,
+   "identity_complete": true
+  },
+  "executable_sha256": {
+   "error": "process_identity_mismatch",
+   "exit_code": 4,
+   "terminated": false,
+   "identity_complete": true
+  },
+  "command_line_sha256": {
+   "error": "process_identity_mismatch",
+   "exit_code": 4,
+   "terminated": false,
+   "identity_complete": true
+  }
+ },
+ "both_alive_after_rejections": true,
+ "registered_termination": {
+  "error": null,
+  "exit_code": 0,
+  "terminated": true,
+  "identity_complete": true
+ },
+ "foreign_alive_after_it": true,
+ "terminated_identity_recheck": {
+  "error": "process_not_found",
+  "exit_code": 4,
+  "terminated": false,
+  "identity_complete": false
+ },
+ "child_processes": {
+  "registered": 0,
+  "foreign": 0
+ },
+ "start": {
+  "udp_port_bound_s": {
+   "registered": 11.42,
+   "foreign": 12.05
+  },
+  "script_modules_loaded_s": {
+   "registered": {
+    "GameLib": 6,
+    "Game": 6,
+    "World": 8,
+    "Mission": 20
+   },
+   "foreign": {
+    "GameLib": 6,
+    "Game": 7,
+    "World": 9,
+    "Mission": 22
+   }
+  },
+  "script_errors": {
+   "registered": 0,
+   "foreign": 0
+  },
+  "note": "the port is bound before the mission is ready: the Mission scripts finish about 8 to 10 s later"
+ },
+ "battleye": "with BattlEye = 0 the server still loads BEServer_x64.dll, with no process of its own",
+ "storage": "-storage sends the persistence to the folder it names",
+ "file_patching": {
+  "patched": {
+   "flag": true,
+   "udp_port_bound_s": 12.5,
+   "script_modules_loaded_s": {
+    "GameLib": 6.9,
+    "Game": 7.4,
+    "World": 9.4,
+    "Mission": 22.5
+   },
+   "alive_20_s_after_mission": true,
+   "script_errors": 0
+  },
+  "plain": {
+   "flag": false,
+   "udp_port_bound_s": 15.1,
+   "script_modules_loaded_s": {
+    "GameLib": 7.0,
+    "Game": 8.1,
+    "World": 11.6,
+    "Mission": 27.7
+   },
+   "alive_20_s_after_mission": true,
+   "script_errors": 0
+  }
+ }
+}

@@ -223,6 +223,8 @@ def build_status(
         "require_version": require_version,
         "daemon_generation": snapshot.get("daemon_generation"),
     }
+    if snapshot.get("no_bridge") is True:
+        payload["no_bridge"] = True
     fence = snapshot.get("fence")
     if isinstance(fence, dict):
         payload["fence"] = fence
