@@ -1168,6 +1168,8 @@ def _probe_server_boot_rpt(
     profiles_dir: Path,
     dev_root: str,
     floor_s: float,
+    *,
+    boot_gate: bool = False,
 ) -> tuple[bool, Path | None]:
     """Return ``(retryable, rpt)`` for ``profiles_dir`` against ``floor_s``."""
     files = _list_rpt_files(profiles_dir)
@@ -1186,8 +1188,13 @@ def _probe_server_boot_rpt(
             stat = item.stat()
         except OSError:
             continue
-        if stat.st_ctime >= cutoff:
-            qualifying.append((stat.st_mtime, item))
+        if boot_gate:
+            # Only a log this launch created can tell the gate the server is up.
+            if not _created_at_or_after_floor(_creation_s(stat), floor_s):
+                continue
+        elif stat.st_ctime < cutoff:
+            continue
+        qualifying.append((stat.st_mtime, item))
     if not qualifying:
         return True, None
     return True, max(qualifying, key=lambda pair: pair[0])[1]
@@ -1464,6 +1471,7 @@ async def _collect_server_boot(
                     profiles_dir,
                     policy.dev_root,
                     floor_s,
+                    boot_gate=boot_gate,
                 )
                 if not retryable:
                     return None

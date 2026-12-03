@@ -8638,39 +8638,47 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         # refused before the box queue, a takeover or a launch. At rest this
         # reads nothing.
         try:
-            await dayz_test_tool.validate_opt_in_request(
-                client,
-                project=project,
-                mode=mode,
-                mission=mission,
-                build=build,
-                clean=clean,
-                pack_only=pack_only,
-                preflight=preflight,
-                run_id=run_id,
-                extra_mods=extra_mods,
-                base_mods=base_mods,
-                server_mods=server_mods,
-                server_only_mods=server_only_mods,
-                no_base_mods=no_base_mods,
-                no_file_patching=no_file_patching,
-                auto_remediate_steam=auto_remediate_steam,
-                navmesh_data_server=navmesh_data_server,
-                server_adminlog=server_adminlog,
-                port=port,
-                width=width,
-                height=height,
-                player_name=player_name,
-                server_wait_s=server_wait_s,
-                project_mod_override=project_mod_override,
-                connect_host=connect_host,
-                mod_dir=mod_dir,
-                storage_policy=storage_policy,
-                no_bridge=no_bridge,
-                server_executable=server_executable,
-            )
+            with _typed_dayz_test_value_errors():
+                await dayz_test_tool.validate_opt_in_request(
+                    client,
+                    project=project,
+                    mode=mode,
+                    mission=mission,
+                    build=build,
+                    clean=clean,
+                    pack_only=pack_only,
+                    preflight=preflight,
+                    run_id=run_id,
+                    extra_mods=extra_mods,
+                    base_mods=base_mods,
+                    server_mods=server_mods,
+                    server_only_mods=server_only_mods,
+                    no_base_mods=no_base_mods,
+                    no_file_patching=no_file_patching,
+                    auto_remediate_steam=auto_remediate_steam,
+                    navmesh_data_server=navmesh_data_server,
+                    server_adminlog=server_adminlog,
+                    port=port,
+                    width=width,
+                    height=height,
+                    player_name=player_name,
+                    server_wait_s=server_wait_s,
+                    project_mod_override=project_mod_override,
+                    connect_host=connect_host,
+                    mod_dir=mod_dir,
+                    storage_policy=storage_policy,
+                    no_bridge=no_bridge,
+                    server_executable=server_executable,
+                )
         except dayz_test_tool.DayzTestToolError as error:
             raise ToolError(error.code) from None
+        except ToolError:
+            raise
+        except Exception as exc:
+            # The same boundary a launch failure gets below: the message can
+            # hold host paths, so only the typed name crosses the wire.
+            _log_opaque_failure(client, "dayz_test_run", exc)
+            raise ToolError(_opaque_dayz_test_failure(exc)) from exc
 
         async def report(stage: str, message: str | None) -> None:
             await report_dayz_progress(ctx, stage, message)
