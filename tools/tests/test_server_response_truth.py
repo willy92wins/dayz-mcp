@@ -586,7 +586,7 @@ class ToolDescriptionTruthTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("query_all_players (in_vehicle)", description)
         self.assertNotIn("confirms the command was accepted", description)
         self.assertIn("client-side ownership", description)
-        self.assertIn("vehicle_get_in_client", description)
+        self.assertIn('vehicle_enter(authority="client")', description)
 
     @slow_test
     async def test_capture_screenshot_warns_about_focus_and_two_clients(self) -> None:
@@ -622,17 +622,17 @@ class ToolDescriptionTruthTest(unittest.IsolatedAsyncioTestCase):
     async def test_engine_set_documents_ownership_and_confirmation_fields(self) -> None:
         description = self.tools["engine_set"].description or ""
         self.assertIn("client-side ownership", description)
-        self.assertIn("vehicle_get_in_client", description)
+        self.assertIn('vehicle_enter(authority="client")', description)
         self.assertIn("command_sent", description)
         self.assertIn("state_confirmed", description)
         self.assertIn("accepted, not confirmed", description)
 
-    async def test_vehicle_get_in_client_is_not_server_crew(self) -> None:
-        description = self.tools["vehicle_get_in_client"].description or ""
+    async def test_vehicle_enter_client_authority_is_not_server_crew(self) -> None:
+        description = self.tools["vehicle_enter"].description or ""
         self.assertIn("does not place the player in the server crew", description)
         self.assertIn("ActionSwitchLights", description)
         self.assertIn("ActionCondition on the client", description)
-        self.assertIn("server step, which reads vehicle_enter's server seat", description)
+        self.assertIn("server step, which reads authority='server' seating", description)
 
     async def test_world_time_set_description_matches_divmod_overflow(self) -> None:
         description = self.tools["world_time_set"].description or ""

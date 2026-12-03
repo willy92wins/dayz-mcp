@@ -11,6 +11,7 @@ from tests._tiers import slow_test
 
 
 COMMAND = "inventory_attach"
+TOOL = "inventory_give"
 BRIDGE_PATH = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
 MESSAGES_PATH = addon_root() / "scripts" / "5_Mission" / "MCPMessages.c"
 
@@ -229,15 +230,18 @@ class InventoryAttachAppToolTest(unittest.IsolatedAsyncioTestCase):
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
         )
 
-    async def test_registered_schema_declares_destination_enum(self) -> None:
+    async def test_registered_schema_accepts_all_four_destinations(self) -> None:
         app, _runtime = self._app()
         tools = {tool.name: tool for tool in await app.list_tools()}
-        self.assertIn(COMMAND, tools)
-        schema = tools[COMMAND].inputSchema or {}
+        self.assertIn(TOOL, tools)
+        schema = tools[TOOL].inputSchema or {}
         props = schema.get("properties", {})
-        self.assertEqual(props["dest"].get("enum"), ["attachment", "cargo"])
+        # dest is a plain string validated in the handler, so all four values
+        # are named in one bad_args message instead of a frontier enum error.
+        self.assertNotIn("enum", props["dest"])
+        self.assertEqual(props["dest"].get("default"), "hands")
         self.assertIn("classname", schema.get("required", []))
-        self.assertIn("dest", schema.get("required", []))
+        self.assertNotIn("dest", schema.get("required", []))
 
     async def test_forwards_attachment_by_object_id(self) -> None:
         app, runtime = self._app()
@@ -262,7 +266,7 @@ class InventoryAttachAppToolTest(unittest.IsolatedAsyncioTestCase):
                 }
             ),
         ) as call:
-            await app.call_tool(COMMAND, {**expected, "timeout_s": 1.0})
+            await app.call_tool(TOOL, {**expected, "timeout_s": 1.0})
         call.assert_awaited_once_with(COMMAND, expected, "server", 1.0)
 
     async def test_forwards_cargo_by_type_and_omits_slot(self) -> None:
@@ -283,7 +287,7 @@ class InventoryAttachAppToolTest(unittest.IsolatedAsyncioTestCase):
                 }
             ),
         ) as call:
-            await app.call_tool(COMMAND, {**expected, "timeout_s": 1.0})
+            await app.call_tool(TOOL, {**expected, "timeout_s": 1.0})
         call.assert_awaited_once_with(COMMAND, expected, "server", 1.0)
 
     @slow_test
@@ -298,13 +302,15 @@ class InventoryAttachAppToolTest(unittest.IsolatedAsyncioTestCase):
             },
             {"object_id": 0, "classname": "Apple", "dest": "cargo"},
             {"object_id": True, "classname": "Apple", "dest": "cargo"},
+            {"classname": "Apple", "dest": "ground"},
+            {"classname": "Apple", "dest": "cargo", "uid": "123"},
         )
         for args in cases:
             with self.subTest(args=args):
                 app, runtime = self._app()
                 with patch.object(runtime, "call_bridge", new=AsyncMock()) as call:
                     with self.assertRaises(Exception):
-                        await app.call_tool(COMMAND, args)
+                        await app.call_tool(TOOL, args)
                 call.assert_not_awaited()
 
 

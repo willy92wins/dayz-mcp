@@ -693,7 +693,7 @@ async def _run() -> dict[str, object]:
             proxy_started = True
             proxy.initialize()
             proxy_owner = proxy.call_tool(
-                "session_acquire", {"purpose": "owner-exit-expiry"}
+                "session_ticket", {"op": "open", "purpose": "owner-exit-expiry"}
             )
             transient_secrets.append(str(proxy_owner["lease_token"]))
             waiter = _client(port, secret, "claude", "expiry-waiter")

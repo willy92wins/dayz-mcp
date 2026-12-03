@@ -1147,8 +1147,8 @@ def prepare_site(daemon: Daemon, cell: dict[str, object]) -> None:
     )
     get_in = _logical_tool_call(
         daemon,
-        "vehicle_get_in_client",
-        {"pos": pos_real, "timeout_s": 30.0},
+        "vehicle_enter",
+        {"pos": pos_real, "authority": "client", "timeout_s": 30.0},
         "client",
     )
     cell["G"] = get_in
@@ -1706,7 +1706,7 @@ def _prepare_plan(site_pos: list[float]) -> list[str]:
         ),
         _call_text("restore_gameplay", {"timeout_s": 30.0}),
         _call_text("vehicle_control", {"release": True, "timeout_s": 30.0}),
-        _call_text("vehicle_get_in_client", {"pos": "S.pos_real", "timeout_s": 30.0}),
+        _call_text("vehicle_enter", {"pos": "S.pos_real", "authority": "client", "timeout_s": 30.0}),
         _call_text("engine_set", {"mode": "start", "timeout_s": 30.0}),
         _call_text("vehicle_telemetry", {"timeout_s": 30.0}),
     ]

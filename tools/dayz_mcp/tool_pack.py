@@ -23,7 +23,6 @@ LOCAL8B_TOOL_NAMES = frozenset(
         "pipeline_resolve",
         "dayz_knowledge_status",
         "dayz_knowledge_find",
-        "dayz_knowledge_show",
         "dayz_knowledge_prepare",
         "dayz_test_run",
         "dayz_test_stop",

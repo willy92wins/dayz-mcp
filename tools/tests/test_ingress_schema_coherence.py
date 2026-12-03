@@ -187,7 +187,7 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
     # f427: both values.
     ("hud_set", {"visible": False}, "hud_set"),
     ("hud_set", {"visible": True, "timeout_s": 2.0}, "hud_set"),
-    ("vehicle_get_in_client", {"pos": _POS}, "vehicle_get_in_client"),
+    ("vehicle_enter", {"pos": _POS, "authority": "client"}, "vehicle_get_in_client"),
     ("engine_set", {"mode": "start"}, "engine_set"),
     ("engine_set", {"mode": "stop"}, "engine_set"),
     ("vehicle_control", {}, "vehicle_control"),
@@ -216,9 +216,9 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
         "world_spawn",
     ),
     ("world_spawn", {"type": "CivilianSedan", "pos": _POS, "scene_id": ""}, "world_spawn"),
-    ("world_spawn_batch", {"items": [{"type": "Barrel_Green", "pos": _POS}]}, "world_spawn_batch"),
+    ("world_spawn", {"items": [{"type": "Barrel_Green", "pos": _POS}]}, "world_spawn_batch"),
     (
-        "world_spawn_batch",
+        "world_spawn",
         {
             "items": [
                 {"type": "Barrel_Green", "pos": [1, None, 3], "flags": 1060, "rotation": 2},
@@ -231,12 +231,12 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
         "world_spawn_batch",
     ),
     (
-        "world_spawn_batch",
+        "world_spawn",
         {"items": [{"type": "Barrel_Green", "pos": _POS}] * 200, "per_tick": 50},
         "world_spawn_batch",
     ),
     (
-        "world_spawn_batch",
+        "world_spawn",
         {
             "items": [
                 {"type": "Barrel_Green", "pos": _POS, "rotation": -2147483648},
@@ -247,7 +247,7 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
         "world_spawn_batch",
     ),
     ("scene_entities", {"scene_id": "a"}, "scene_entities"),
-    ("scene_clear", {"scene_id": "Z" * 64}, "scene_clear"),
+    ("object_delete", {"scene_id": "Z" * 64}, "scene_clear"),
     (
         "camera_set",
         {
@@ -315,12 +315,12 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
         "object_anim",
     ),
     (
-        "infected_drive",
+        "npc_drive",
         {"type": "ZmbM_CitizenASkinny_Base", "pos": _POS, "heading": -360.0, "speed": 5.0},
         "infected_drive",
     ),
     (
-        "infected_drive",
+        "npc_drive",
         {"type": "ZmbM_CitizenASkinny_Base", "pos": _POS, "mode": "release"},
         "infected_drive",
     ),
@@ -433,13 +433,13 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
     ("player_respawn", {"survivor_type": "SurvivorM_Manua"}, "player_respawn_survivor"),
     ("chat_read", {}, "chat_read"),
     ("chat_read", {"marker": 10, "max_lines": 50}, "chat_read"),
-    ("ui_pause", {}, "ui_pause"),
-    ("ui_pause", {"timeout_s": 5.0}, "ui_pause"),
+    ("ui_menu_set", {"menu": "pause"}, "ui_pause"),
+    ("ui_menu_set", {"menu": "pause", "timeout_s": 5.0}, "ui_pause"),
     ("ui_menu_set", {"menu": "map", "open": True}, "ui_menu_set"),
     ("ui_menu_set", {"menu": "map", "open": False, "timeout_s": 5.0}, "ui_menu_set"),
-    ("ui_map_set", {"scale": 1.5}, "ui_map_set"),
-    ("ui_map_set", {"center": [100.0, 200.0]}, "ui_map_set"),
-    ("ui_map_set", {"scale": 0.5, "center": [100.0, 200.0], "timeout_s": 5.0}, "ui_map_set"),
+    ("ui_menu_set", {"menu": "map", "scale": 1.5}, "ui_map_set"),
+    ("ui_menu_set", {"menu": "map", "center": [100.0, 200.0]}, "ui_map_set"),
+    ("ui_menu_set", {"menu": "map", "scale": 0.5, "center": [100.0, 200.0], "timeout_s": 5.0}, "ui_map_set"),
 )
 
 # A bridge answer per verb, enough for each tool to reach its bridge call and
@@ -451,9 +451,9 @@ _BRIDGE_ANSWERS: dict[str, dict[str, Any]] = {
     "vehicle_telemetry": {"ok": 1, "seated": 0},
 }
 # Tools that read bridge status before their call: a probeable client lets
-# scene_clear pass the #302/#312 client seat check and reach its bridge call.
+# object_delete pass the #302/#312 client seat check and reach its bridge call.
 _STATUS_FOR: dict[str, dict[str, Any]] = {
-    "scene_clear": {"client_peer": {"last_poll_age_s": 0.1}},
+    "object_delete": {"client_peer": {"last_poll_age_s": 0.1}},
 }
 
 

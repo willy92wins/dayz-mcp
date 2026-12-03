@@ -817,7 +817,9 @@ class ClientModeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("lease_required", str(denied.exception))
 
         acquired = _content_json(
-            await app.call_tool("session_acquire", {"purpose": "spawn fixture"})
+            await app.call_tool(
+                "session_ticket", {"op": "open", "purpose": "spawn fixture"}
+            )
         )
         self._adopt_run(srv, runtime, acquired["lease_token"])
         heartbeat = _content_json(

@@ -82,6 +82,7 @@ from dayz_mcp.core import (
 from dayz_mcp.effective_schema_core import project_server_config_identity
 from dayz_mcp.tool_registry_fingerprint import capture_registry_snapshot
 from dayz_mcp.action_hold import (
+    HOLD_CALL_TIMEOUT_DEFAULT_S,
     hold_command_args,
     normalize_hold_observation,
     parse_action_selector,
@@ -144,7 +145,7 @@ from dayz_mcp.loopback import (
     SPAWN_BATCH_ITEMS_MAX,
     SPAWN_BATCH_PER_TICK_MAX,
     SURVIVOR_DRIVE_HEADING_ABS_MAX_DEG,
-    UI_MENU_NAMES,
+    UI_MENU_NAMES as BRIDGE_UI_MENU_NAMES,
     VANILLA_SURVIVOR_TYPES,
     LoopbackServer,
     _FENCE_OMITTED,
@@ -695,7 +696,9 @@ InputTriggerKind = Literal["key", "input"]
 InputTriggerEntry = Literal["game", "mission"]
 InputTriggerPhase = Literal["click", "hold", "press", "release"]
 PlayerViewMode = Literal["first", "third"]
-UiMenuName = Literal["map"]
+UiMenuName = Literal["map", "pause"]
+# The tool table adds pause to the bridge ui_menu_set command's map-only table.
+UI_MENU_NAMES = BRIDGE_UI_MENU_NAMES | frozenset({"pause"})
 
 _CLOSED_SCHEMA_TOOLS: tuple[str, ...] = (
     "pipeline_resolve",
@@ -722,24 +725,14 @@ _CLOSED_SCHEMA_TOOLS: tuple[str, ...] = (
     "profile_file",
     "players_los_cone",
     "loot_los_cone",
-    "bot_start",
-    "bot_stop",
-    # A mistyped scene_id key must not create a batch outside its scene, where
-    # scene_clear never reaches it: an unknown key is refused, not dropped.
-    "world_spawn_batch",
-    # A mistyped key (heading_deg=, timeout=) must not walk a survivor or
-    # play an emote on defaults: an unknown key is refused, not dropped.
-    "survivor_drive",
+    "bot",
+    # A mistyped key must not play an emote on defaults: refused, not dropped.
     "actor_emote",
     "chat_read",
     # A mistyped key must not spawn a group on defaults: refused, not dropped.
     "ai_group_spawn",
     # A mistyped order key must not order a group on defaults.
     "ai_group_order",
-    # A mistyped key (centre= for center=) must not move the map on the
-    # scale alone: an unknown key is refused, not dropped.
-    "ui_menu_set",
-    "ui_map_set",
 )
 
 
@@ -888,12 +881,13 @@ VISIBILITY_RADIUS_MAX_M = 100.0
 # addon/scripts/5_Mission/MCPBridge.c, which refuses a spawn past it with
 # scene_full, so the scene_entities reply of a full scene stays far below the
 # daemon's 1 MiB result cap. Entries are never dropped: a deleted object still
-# counts, and scene_clear frees no room.
+# counts, and object_delete with scene_id frees no room.
 SCENE_ENTRIES_MAX = 2048
 # The cap sentence of the tools that add to a scene or clear one (165a, 5a21).
 SCENE_CAP_LINE = (
     f"A scene holds at most {SCENE_ENTRIES_MAX} entries and never drops one: an "
-    "object deleted since still counts, so scene_clear frees no room."
+    "object deleted since still counts, so object_delete with scene_id frees "
+    "no room."
 )
 SCENE_ID_REQUIREMENT = (
     f"be 1 to {SCENE_ID_MAX_CHARS} characters from A-Z a-z 0-9 _ -"
@@ -8091,10 +8085,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             _registered_tool_names.update(tool.name for tool in await app.list_tools())
         return frozenset(_registered_tool_names)
 
-    @app.tool(
-        description="LOW-LEVEL: prefer session_acquire_wait. Acquire or join the FIFO lease."
-    )
-    async def session_acquire(purpose: str) -> dict[str, Any]:
+    async def _session_ticket_open(purpose: str) -> dict[str, Any]:
         if not isinstance(purpose, str) or not purpose.strip():
             raise ToolError("bad_purpose")
         client = _client_runtime()
@@ -8108,23 +8099,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     ),
                     steam_view,
                 ),
-                "session_acquire",
+                "session_ticket_open",
                 allowed=_effective_next_tools(config, runtime=runtime),
             )
 
-    @app.tool(
-        description=(
-            "LOW-LEVEL: prefer session_acquire_wait. Wait up to 30s for this "
-            "client's FIFO ticket. A second wait on a ticket that already has "
-            "one returns at once, still status queued, with session_wait_quota "
-            "duplicate and retry_after_s (seconds left on that wait). "
-            "session_wait_quota full means other tickets hold the whole cap, "
-            "and retry_after_s is 0. Neither holds an HTTP worker. Wait up to "
-            "retry_after_s before calling again; about once a second is enough, "
-            "and do not retry immediately."
-        )
-    )
-    async def session_wait(ticket: str, timeout_s: StrictFloat = 30.0) -> dict[str, Any]:
+    async def _session_ticket_wait(ticket: str, timeout_s: float) -> dict[str, Any]:
         if not isinstance(ticket, str) or not ticket:
             raise ToolError("bad_ticket")
         client = _client_runtime()
@@ -8133,13 +8112,64 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 await client.session_wait(
                     ticket, _require_range(timeout_s, 0.0, 30.0, "bad_wait_timeout")
                 ),
-                "session_wait",
+                "session_ticket_wait",
+                allowed=_effective_next_tools(config, runtime=runtime),
+            )
+
+    async def _session_ticket_cancel(ticket: str) -> dict[str, Any]:
+        if not isinstance(ticket, str) or not ticket:
+            raise ToolError("bad_ticket")
+        client = _client_runtime()
+        async with client.tool_lock:
+            return _profile_ok_next_step(
+                await client.session_cancel(ticket),
+                "session_ticket_cancel",
                 allowed=_effective_next_tools(config, runtime=runtime),
             )
 
     @app.tool(
         description=(
-            "Preferred: use this, not session_acquire. Wait in the FIFO until "
+            "LOW-LEVEL: prefer session_acquire_wait. op=open: acquire or join "
+            "the FIFO lease. op=wait: wait up to 30s for this client's FIFO "
+            "ticket. A second wait on a ticket that already has one returns at "
+            "once, still status queued, with session_wait_quota duplicate and "
+            "retry_after_s (seconds left on that wait). session_wait_quota full "
+            "means other tickets hold the whole cap, and retry_after_s is 0. "
+            "Neither holds an HTTP worker. Wait up to retry_after_s before "
+            "calling again; about once a second is enough, and do not retry "
+            "immediately. op=cancel: cancel this client's exact queued FIFO "
+            "ticket."
+        )
+    )
+    async def session_ticket(
+        op: str,
+        purpose: str = "",
+        ticket: str = "",
+        timeout_s: StrictFloat = 30.0,
+    ) -> dict[str, Any]:
+        if op == "open":
+            if ticket != "":
+                raise ToolError(
+                    "bad_args: ticket only applies to op=wait or op=cancel"
+                )
+            if timeout_s != 30.0:
+                raise ToolError("bad_args: timeout_s only applies to op=wait")
+            return await _session_ticket_open(purpose)
+        if op == "wait":
+            if purpose != "":
+                raise ToolError("bad_args: purpose only applies to op=open")
+            return await _session_ticket_wait(ticket, timeout_s)
+        if op == "cancel":
+            if purpose != "":
+                raise ToolError("bad_args: purpose only applies to op=open")
+            if timeout_s != 30.0:
+                raise ToolError("bad_args: timeout_s only applies to op=wait")
+            return await _session_ticket_cancel(ticket)
+        raise ToolError(_bad_args("op", op, "be one of open, wait or cancel"))
+
+    @app.tool(
+        description=(
+            "Preferred: use this, not session_ticket(op=open). Wait in the FIFO until "
             "this request acquires the lease or its maximum wait expires; "
             "never returns a queued result. "
             f"{_lease_renewal_contract(config.session_ttl_s)}"
@@ -8189,20 +8219,6 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "session_acquire_wait",
             allowed=_effective_next_tools(config, runtime=runtime),
         )
-
-    @app.tool(
-        description="LOW-LEVEL: prefer session_acquire_wait. Cancel this client's exact queued FIFO ticket."
-    )
-    async def session_cancel(ticket: str) -> dict[str, Any]:
-        if not isinstance(ticket, str) or not ticket:
-            raise ToolError("bad_ticket")
-        client = _client_runtime()
-        async with client.tool_lock:
-            return _profile_ok_next_step(
-                await client.session_cancel(ticket),
-                "session_cancel",
-                allowed=_effective_next_tools(config, runtime=runtime),
-            )
 
     @app.tool(
         description=(
@@ -9455,14 +9471,14 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         async with client.tool_lock:
             return await client.lifecycle_foreground(run_id, hold_s)
 
-    # fb-20260823-130833-95d8: after vehicle_get_in_client and a 54.7 m client
-    # drive, query_all_players still gave the player_teleport position and
-    # in_vehicle=0. The client-owned car moves on the client; the server-side
-    # body is not in the server crew (vehicle_get_in_client) and stays put.
+    # fb-20260823-130833-95d8: after vehicle_enter(authority="client") and a
+    # 54.7 m client drive, query_all_players still gave the player_teleport
+    # position and in_vehicle=0. The client-owned car moves on the client; the
+    # server-side body is not in the server crew and stays put.
     @app.tool(
         description=(
             "Read the authoritative server-side player state. "
-            "vehicle_get_in_client seats only the client: the server-side body "
+            "vehicle_enter(authority=\"client\") seats only the client: the server-side body "
             "does not travel with the client-owned car, so after client driving "
             "pos stays where the server last put the player (for example the "
             "player_teleport position). Read the car with vehicle_telemetry. "
@@ -9520,7 +9536,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     @app.tool(
         description=(
             "Read the authoritative state of every connected player. "
-            "vehicle_get_in_client seats only the client: the server-side body "
+            "vehicle_enter(authority=\"client\") seats only the client: the server-side body "
             "does not travel with the client-owned car, so after client driving "
             "a player's pos stays where the server last put it (for example the "
             "player_teleport position) and in_vehicle stays 0. Read the car with "
@@ -9800,16 +9816,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             response["errors"] = errors
         return response
 
-    @app.tool(
-        description=(
-            "Arm a loopback HTTP capture sink on 127.0.0.1 and return base_url "
-            "for RestApi. No lease; refused in live profile."
-        )
-    )
-    async def http_capture_start(
-        ttl_s: StrictInt = 900,
-        responses: list[dict[str, Any]] | None = None,
-        store_text_bodies: StrictBool = False,
+    async def _http_capture_start(
+        ttl_s: int,
+        responses: list[dict[str, Any]] | None,
+        store_text_bodies: bool,
     ) -> dict[str, Any]:
         async with runtime.tool_lock:
             return await runtime.http_capture_start(
@@ -9818,16 +9828,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 store_text_bodies=store_text_bodies,
             )
 
-    @app.tool(
-        description=(
-            "Read redacted HTTP requests captured by capture_id since "
-            "since_seq (up to 32 entries or 256 KiB of bodies). No lease."
-        )
-    )
-    async def http_capture_read(
-        capture_id: StrictStr,
-        since_seq: StrictInt = 0,
-        max_entries: StrictInt = 32,
+    async def _http_capture_read(
+        capture_id: str,
+        since_seq: int,
+        max_entries: int,
     ) -> dict[str, Any]:
         async with runtime.tool_lock:
             return await runtime.http_capture_read(
@@ -9836,23 +9840,76 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 max_entries=max_entries,
             )
 
-    @app.tool(
-        description=(
-            "Disarm an HTTP capture sink and close the listener if none remain "
-            "armed; entries stay readable for 600 s. No lease."
-        )
-    )
-    async def http_capture_stop(
-        capture_id: StrictStr,
-    ) -> dict[str, Any]:
+    async def _http_capture_stop(capture_id: str) -> dict[str, Any]:
         async with runtime.tool_lock:
             return await runtime.http_capture_stop(capture_id=capture_id)
 
     @app.tool(
         description=(
-            f"{LEASE_TOOL_LINE} Spawn a DayZ object through the existing "
-            "world_spawn bridge command. type is a classname of CfgVehicles, "
-            "CfgWeapons or CfgMagazines, for example "
+            "Arm and read a loopback HTTP capture sink. op=start: arm on "
+            "127.0.0.1 and return base_url for RestApi (ttl_s, responses, "
+            "store_text_bodies). op=read: redacted requests captured by "
+            "capture_id since since_seq (max_entries is 1 to 32, default 32; a "
+            "page also stops at 256 KiB of bodies). op=stop: disarm capture_id and close the "
+            "listener if none remain armed; entries stay readable for 600 s. "
+            "No lease; op=start is refused in live profile."
+        )
+    )
+    async def http_capture(
+        op: str,
+        ttl_s: StrictInt = 900,
+        responses: list[dict[str, Any]] | None = None,
+        store_text_bodies: StrictBool = False,
+        capture_id: StrictStr = "",
+        since_seq: StrictInt = 0,
+        max_entries: StrictInt = 32,
+    ) -> dict[str, Any]:
+        if op == "start":
+            if capture_id != "":
+                raise ToolError(
+                    _bad_args(
+                        "capture_id",
+                        capture_id,
+                        "be empty; capture_id only applies to op=read or op=stop",
+                    )
+                )
+            if since_seq != 0:
+                raise ToolError("bad_args: since_seq only applies to op=read")
+            if max_entries != 32:
+                raise ToolError("bad_args: max_entries only applies to op=read")
+            return await _http_capture_start(ttl_s, responses, store_text_bodies)
+        if op == "read":
+            if ttl_s != 900:
+                raise ToolError("bad_args: ttl_s only applies to op=start")
+            if responses is not None:
+                raise ToolError("bad_args: responses only applies to op=start")
+            if store_text_bodies is not False:
+                raise ToolError(
+                    "bad_args: store_text_bodies only applies to op=start"
+                )
+            return await _http_capture_read(capture_id, since_seq, max_entries)
+        if op == "stop":
+            if ttl_s != 900:
+                raise ToolError("bad_args: ttl_s only applies to op=start")
+            if responses is not None:
+                raise ToolError("bad_args: responses only applies to op=start")
+            if store_text_bodies is not False:
+                raise ToolError(
+                    "bad_args: store_text_bodies only applies to op=start"
+                )
+            if since_seq != 0:
+                raise ToolError("bad_args: since_seq only applies to op=read")
+            if max_entries != 32:
+                raise ToolError("bad_args: max_entries only applies to op=read")
+            return await _http_capture_stop(capture_id)
+        raise ToolError(_bad_args("op", op, "be one of start, read or stop"))
+
+    @app.tool(
+        description=(
+            f"{LEASE_TOOL_LINE} Spawn a DayZ object, or 1 to "
+            f"{SPAWN_BATCH_ITEMS_MAX} objects with items, in one call. Without "
+            "items, type is a classname of CfgVehicles, CfgWeapons or "
+            "CfgMagazines, for example "
             'type="CivilianSedan" or type="Mag_AK74_30Rnd"; a value that is '
             'none of them, such as "vehicle", returns unknown_type naming '
             "the type received. "
@@ -9877,22 +9934,95 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "fails with vehicle_eject_failed; object_id=<id> in the MCP error "
             "identifies the retained object for object_delete, and a named "
             "scene keeps its registration. "
+            "With items, each item is an object with type, pos and optional "
+            "flags and rotation, as above (rotation an RF_* int from "
+            "-2147483648 to 2147483647), except that pos [x, y, z] takes y "
+            "null to put the item on the first surface the game finds at "
+            "(x, z) (the game places it with ECE_PLACE_ON_SURFACE, which "
+            "carries ECE_TRACE, \"trace under entity when being placed\" from "
+            "the point of creation, so a rock, a wall or another object "
+            "counts), which can be higher than the terrain height at (x, z) "
+            "(clear ground: within 1 cm; on a rock wall: 0.22 to 0.99 m "
+            "above), and that ypr [yaw, pitch, roll] in degrees may replace "
+            "rotation (not both): the object is turned to it once created. "
+            "flags takes the same allowlist; an item whose class is a "
+            "DayZInfected gets ECE_INITAI added to its flags. A single spawn "
+            "leaves that flag to the caller, and an infected spawned without "
+            "it was reported at health 0 minutes later (cause unverified). "
+            "Every item is checked before anything is sent: a malformed item "
+            "is bad_args naming its index, and so is a list outside 1 to "
+            f"{SPAWN_BATCH_ITEMS_MAX} items. The items then go to the bridge "
+            f"in groups of per_tick (1 to {SPAWN_BATCH_PER_TICK_MAX}, default "
+            "10), one command per group, each sent once the one before it has "
+            "answered. The bridge creates a whole group in the server tick "
+            "that dispatches it, which can be a later tick than the one that "
+            "receives it, so per_tick bounds the work of one tick: it is "
+            "meant to keep a large scene from stalling the server, which is "
+            "not measured yet. A group takes at least one bridge poll, 5 a "
+            "second in the bridge config the installer and the daemon write, "
+            "and every group shares the one timeout_s: raise it for many "
+            "groups (200 items at per_tick 1 take 200 polls, 40 s or more). "
+            "The reply's world_spawn_batch has status (ok when every item was "
+            "created, partial otherwise), created (the objects the bridge "
+            "confirmed), failed (every other item) and items: one row per "
+            "item in input order, either index, ok true and object_id, or "
+            "index, ok false, error and the item's type. A row's error is "
+            "unknown_type, bad_pos or spawn_failed from the bridge, its "
+            "group's error when that command failed, or not_sent for a group "
+            "never sent. If the first group fails, the call fails with its "
+            "error. If a later one fails or timeout_s runs out, the call "
+            "stops there and answers partial; the groups before it stay. A "
+            "group refused whole (bad_args, scene_full) created nothing. "
+            "After a timeout or a cancel, a group the game has already "
+            "received still runs, so its objects may exist, and "
+            "scene_entities lists them under a scene_id. A cancelled call "
+            "sends no further group. object_ids work with object_delete like "
+            "a single spawn's. "
             f"scene_id ({SCENE_ID_MAX_CHARS} characters at most, from A-Z a-z "
-            "0-9 _ -) registers the new object under that scene: "
-            "scene_entities lists it and scene_clear deletes it. Empty "
-            f"(default) is no scene. {SCENE_CAP_LINE} A spawn past it returns "
-            f"scene_full and creates nothing. {SCENE_REGISTRY_LINE}"
+            "0-9 _ -) registers every new object (a single spawn, or each "
+            "item of the batch) under that scene: scene_entities lists them "
+            "and object_delete with scene_id deletes them. Empty (default) is "
+            f"no scene. {SCENE_CAP_LINE} A spawn or group past it returns "
+            "scene_full and creates nothing. No lifetime_s with items. "
+            f"{SCENE_REGISTRY_LINE}"
         )
     )
     async def world_spawn(
-        type: str,
-        pos: list[StrictFloat],
+        type: str = "",
+        pos: list[StrictFloat] | None = None,
         flags: StrictInt = 0,
         rotation: StrictInt = 0,
         lifetime_s: StrictFloat | None = None,
+        items: list[Any] | None = None,
+        per_tick: StrictInt = 10,
         scene_id: StrictStr = "",
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
+        if items is not None:
+            for field, value, expected in (
+                ("type", type, ""),
+                ("pos", pos, None),
+                ("flags", flags, 0),
+                ("rotation", rotation, 0),
+                ("lifetime_s", lifetime_s, None),
+            ):
+                if value is not expected and value != expected:
+                    raise ToolError(
+                        _bad_args(
+                            field,
+                            value,
+                            "be omitted when items is given",
+                        )
+                    )
+            return await _world_spawn_batch(items, per_tick, scene_id, timeout_s)
+        if per_tick != 10:
+            raise ToolError(
+                _bad_args("per_tick", per_tick, "be omitted unless items is given")
+            )
+        if type == "":
+            raise ToolError(_bad_args("type", type, "be a non-empty string"))
+        if pos is None:
+            raise ToolError(_bad_args("pos", pos, "be [x, y, z] finite numbers"))
         parsed_flags = int(flags)
         if not is_allowed_spawn_flags(parsed_flags):
             raise ToolError("bad_flags")
@@ -9936,59 +10066,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     raise
                 raise ToolError(_unknown_spawn_type(type)) from None
 
-    @app.tool(
-        description=(
-            f"{LEASE_TOOL_LINE} Spawn 1 to {SPAWN_BATCH_ITEMS_MAX} objects in one "
-            "call. Each item is an object with type, pos and optional flags and "
-            "rotation, as in world_spawn (rotation an RF_* int from -2147483648 "
-            "to 2147483647), except that pos [x, y, z] takes y null to put the "
-            "item on the first surface the game finds at (x, z) (the game "
-            "places it with ECE_PLACE_ON_SURFACE, which carries ECE_TRACE, "
-            "\"trace under entity when being placed\" from the point of "
-            "creation, so a rock, a wall or another object counts), which "
-            "can be higher than the terrain height surface_query reads at "
-            "(x, z) (clear ground: within 1 cm; on a rock wall: 0.22 to "
-            "0.99 m above), and that ypr "
-            "[yaw, pitch, roll] in degrees may replace rotation (not both): the "
-            "object is turned to it once created. flags takes world_spawn's "
-            "allowlist; an item whose class is a DayZInfected gets ECE_INITAI "
-            "added to its flags. world_spawn leaves that flag to the caller, and "
-            "an infected spawned without it was reported at health 0 minutes "
-            "later (cause unverified). "
-            "Every item is checked before anything is sent: a malformed item is "
-            "bad_args naming its index, and so is a list outside 1 to "
-            f"{SPAWN_BATCH_ITEMS_MAX} items. The items then go to the bridge in "
-            f"groups of per_tick (1 to {SPAWN_BATCH_PER_TICK_MAX}, default 10), "
-            "one command per group, each sent once the one before it has "
-            "answered. The bridge creates a whole group in the server tick that "
-            "dispatches it, which can be a later tick than the one that receives "
-            "it, so per_tick bounds the work of one tick: it is meant "
-            "to keep a large scene from stalling the server, which is not "
-            "measured yet. A group takes at least one bridge poll, 5 a second "
-            "in the bridge config the installer and the daemon write, and every "
-            "group shares the one timeout_s: raise it for many groups (200 "
-            "items at per_tick 1 take 200 polls, 40 s or more). "
-            "The reply's world_spawn_batch has status (ok when every item was "
-            "created, partial otherwise), created (the objects the bridge "
-            "confirmed), failed (every other item) and items: one row per item "
-            "in input order, either index, ok true and object_id, or index, ok "
-            "false, error and the item's type. A row's error is unknown_type, "
-            "bad_pos or spawn_failed from the bridge, its group's error when "
-            "that command failed, or not_sent for a group never sent. If the "
-            "first group fails, the call fails with its error. If a later one "
-            "fails or timeout_s runs out, the call stops there and answers "
-            "partial; the groups before it stay. A group refused whole "
-            "(bad_args, scene_full) created nothing. After a timeout or a "
-            "cancel, a group the game has already received still runs, so its "
-            "objects may exist, and scene_entities lists them under a scene_id. "
-            "A cancelled call sends no further group. object_ids work with "
-            "object_delete like world_spawn's. scene_id (as in world_spawn) "
-            f"registers every created object under that scene. {SCENE_CAP_LINE} "
-            "A group that would take the scene past it is refused whole with "
-            f"scene_full. No lifetime_s. {SCENE_REGISTRY_LINE}"
-        )
-    )
-    async def world_spawn_batch(
+    async def _world_spawn_batch(
         items: list[Any],
         per_tick: StrictInt = 10,
         scene_id: StrictStr = "",
@@ -10050,13 +10128,14 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
 
     @app.tool(
         description=(
-            "List the objects world_spawn and world_spawn_batch registered under "
-            "scene_id, in the order they were registered. No lease. scene_id is "
+            "List the objects world_spawn (single or with items) registered "
+            "under scene_id, in the order they were registered. No lease. "
+            "scene_id is "
             f"1 to {SCENE_ID_MAX_CHARS} characters from A-Z a-z 0-9 _ -; "
             "anything else is bad_args. Each row of scene_entities has object_id, "
             "type, deleted and pos: pos is read now while the object exists, and "
-            "a row whose object is gone (object_delete, scene_clear, or the engine "
-            "removed it) stays in the list with deleted true and no pos. A scene "
+            "a row whose object is gone (object_delete, or the engine removed "
+            "it) stays in the list with deleted true and no pos. A scene "
             f"nothing was registered under answers scene_entities []. {SCENE_REGISTRY_LINE}"
         )
     )
@@ -10078,7 +10157,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         """#302: the refusal a delete gets while a client-owned seat may exist.
 
         None means client telemetry shows no client-owned seat and the delete
-        may go to the server. Shared by object_delete and scene_clear (#312);
+        may go to the server. Shared by object_delete's object and scene paths (#312);
         the caller holds runtime.tool_lock. target is the id the tool was
         given ({"object_id": ...} or {"scene_id": ...}).
         """
@@ -10158,8 +10237,19 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
 
     @app.tool(
         description=(
-            f"{LEASE_TOOL_LINE} Delete every object registered under scene_id "
-            "(by world_spawn or world_spawn_batch) that still exists, the way "
+            f"{LEASE_TOOL_LINE} Delete an object by object_id, or every object "
+            "registered under scene_id, in one call. Exactly one of object_id "
+            "and scene_id is required. object_id is session-scoped and "
+            "does not survive the run — keep that id in this session; there is "
+            "no pos+type delete. Spawn with ECE_NOPERSISTENCY_WORLD so the object "
+            "is not saved into a later run. object_id is the one world_spawn, "
+            "object_resolve or inventory_give (dest='hands' or 'inventory') "
+            "returned, or inventory_attach.item_object_id in the reply of an "
+            "inventory_give with dest='attachment' or 'cargo'. The top-level object_id of that last "
+            "reply is the destination owner: deleting it deletes the owner, and "
+            "only inventory_attach.item_object_id removes the worn or cargo item. "
+            "With scene_id, delete every object registered under it by "
+            "world_spawn (single or with items) that still exists, the way "
             "object_delete deletes one: each through its own entry, never by "
             "type or position. It deletes live world objects only and never "
             "touches the server's storage. A delete reaches past its object: "
@@ -10203,67 +10293,49 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "unknown scene is ok with every count 0. The scene's entries stay: "
             "scene_entities lists them with deleted true, and they keep "
             f"counting toward the {SCENE_ENTRIES_MAX} a scene holds. "
-            f"{SCENE_REGISTRY_LINE}"
+            "With object_id, an unknown or already-gone id is ok with "
+            "deleted=0 (success, nothing removed) — check the deleted field "
+            "to know whether anything was actually removed. In the live "
+            "profile (even with admin), or when the serving daemon's profile "
+            "cannot be verified, vehicle_seat_unverified (deleted=0) refuses "
+            "every object_id without querying client telemetry or sending the "
+            "delete. Live forbids the client seat read; server in_vehicle=false "
+            "and absent/stale client polls cannot prove that a client-owned "
+            "seat is empty. Outside live, deleting a seated transport "
+            "needs care: vehicle_client_seated (deleted=0) refuses the delete before "
+            "sending it to the server when client vehicle_telemetry detects a "
+            "client-owned seat (vehicle_enter(authority=\"client\")); telemetry has no server "
+            "registry object_id, so this conservatively blocks every object_id "
+            "while that seat is occupied. Exit through the client exit flow and "
+            "confirm seated=false before retrying, or use vehicle_enter for "
+            "server-authoritative seating. Outside live, unreadable status, an "
+            "absent/stale or unprobeable client, or telemetry without a "
+            "readable boolean seated flag returns vehicle_seat_unverified with "
+            "deleted=0 and sends no delete; a telemetry call error propagates "
+            "without deleting. An invalid exit command or occupants still "
+            "present after 5 s returns vehicle_eject_failed (raw bridge "
+            "deleted=0); the object and its registry id remain for a retry, "
+            "and some occupants may already have left when a failure is "
+            f"reported. {SCENE_REGISTRY_LINE}"
         )
     )
-    async def scene_clear(
-        scene_id: StrictStr,
+    async def object_delete(
+        object_id: StrictInt = 0,
+        scene_id: StrictStr | None = None,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
-        if not is_scene_id(scene_id):
-            raise ToolError(_bad_args("scene_id", scene_id, SCENE_ID_REQUIREMENT))
-        async with runtime.tool_lock:
-            refusal = await _client_seat_refusal({"scene_id": scene_id}, timeout_s)
-            if refusal is not None:
-                return refusal
-            result = await runtime.call_bridge(
-                "scene_clear", {"scene_id": scene_id}, "server", _timeout(timeout_s)
+        if object_id != 0 and scene_id:
+            raise ToolError(
+                _bad_args("scene_id", scene_id, "be omitted when object_id is given")
             )
-        return _scene_clear_reply(result)
-
-    @app.tool(
-        description=(
-            "Requires a lease (session_acquire_wait). Delete an object "
-            "previously returned by world_spawn.object_id, "
-            "inventory_attach.item_object_id, inventory_give.object_id or "
-            "object_resolve.object_id. object_id is "
-            "session-scoped and does not survive the run — keep that id "
-            "in this session; there is no pos+type delete. "
-            "inventory_attach's top-level object_id is the destination owner; "
-            "deleting it deletes that owner. The worn or cargo item is "
-            "inventory_attach.item_object_id, and only that id removes the item. "
-            "Spawn with "
-            "ECE_NOPERSISTENCY_WORLD so the object is not saved into a later "
-            "run. In the live profile (even with admin), or when the serving "
-            "daemon's profile cannot be verified, vehicle_seat_unverified "
-            "(deleted=0) refuses every object_id without querying client telemetry "
-            "or sending the delete. Live forbids the client seat read; server "
-            "in_vehicle=false and absent/stale client polls cannot prove that "
-            "a client-owned seat is empty. Outside live, deleting a seated "
-            "transport needs care: vehicle_client_seated "
-            "(deleted=0) refuses the delete before sending it to the server when "
-            "client vehicle_telemetry detects a client-owned seat "
-            "(vehicle_get_in_client). Telemetry has no server registry object_id, "
-            "so this conservatively blocks every object_id while that seat is occupied. "
-            "Exit through the client exit flow and confirm seated=false before "
-            "retrying, or use vehicle_enter for server-authoritative seating. "
-            "Outside live, unreadable status, an absent/stale or unprobeable client, "
-            "or telemetry without a readable boolean seated flag returns "
-            "vehicle_seat_unverified with deleted=0 and sends no delete; "
-            "a telemetry call error propagates without deleting. "
-            "For server-visible occupants the bridge requests a dismount from "
-            "all crew positions in the deletion hierarchy, "
-            "waits for the occupants to leave, and rechecks on a later server tick "
-            "before deleting. An invalid exit command or occupants still present "
-            "after 5 s returns vehicle_eject_failed (raw bridge deleted=0); the object "
-            "and its registry id remain for a retry. Some occupants may already "
-            "have left when a failure is reported. Returns ok with "
-            "deleted=0 (success, nothing removed) when the id is unknown or "
-            "already gone — check the `deleted` field to know whether anything "
-            "was actually removed."
-        )
-    )
-    async def object_delete(object_id: StrictInt, timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S) -> dict[str, Any]:
+        if object_id == 0 and scene_id is None:
+            raise ToolError(
+                _bad_args(
+                    "object_id", object_id, "be a positive int, unless scene_id is given"
+                )
+            )
+        if object_id == 0:
+            return await _scene_clear(scene_id, timeout_s)
         if not isinstance(object_id, int) or isinstance(object_id, bool):
             raise ToolError(
                 _bad_args("object_id", object_id, "be a positive int")
@@ -10280,6 +10352,21 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 return refusal
             return await runtime.call_bridge("object_delete", args, "server", _timeout(timeout_s))
 
+    async def _scene_clear(
+        scene_id: StrictStr,
+        timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
+    ) -> dict[str, Any]:
+        if not is_scene_id(scene_id):
+            raise ToolError(_bad_args("scene_id", scene_id, SCENE_ID_REQUIREMENT))
+        async with runtime.tool_lock:
+            refusal = await _client_seat_refusal({"scene_id": scene_id}, timeout_s)
+            if refusal is not None:
+                return refusal
+            result = await runtime.call_bridge(
+                "scene_clear", {"scene_id": scene_id}, "server", _timeout(timeout_s)
+            )
+        return _scene_clear_reply(result)
+
     @app.tool(
         description=(
             f"{LEASE_TOOL_LINE} Register one existing world object of exact "
@@ -10292,8 +10379,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "The search does not walk attachments: an item attached to another "
             "entity (a mounted headlight bulb) is not among the objects it "
             "matches, so with no loose object of that class in range it answers "
-            "object_not_found. inventory_attach answers the id of the item it "
-            "attaches as item_object_id; world_spawn registers what it spawns."
+            "object_not_found. inventory_give with dest='attachment' or 'cargo' "
+            "answers the created item's id as item_object_id; world_spawn "
+            "registers what it spawns."
         )
     )
     async def object_resolve(
@@ -10423,14 +10511,47 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "If the server already reads someone in the driver seat, "
             "vehicle_enter answers seat_occupied and seats nobody. "
             "engine_set and vehicle_control require client-side ownership; "
-            "establish it with vehicle_get_in_client."
+            "establish it with vehicle_enter(authority=\"client\"). "
+            "authority='client' seats the connected client in a "
+            "nearby vehicle (client-side ownership get-in) and requires uid to be "
+            "empty: a non-empty uid is bad_args before the bridge. Seats the "
+            "client in the vehicle nearest to pos within the search radius. "
+            "This is client ownership for engine_set, vehicle_control, and "
+            "vehicle_trace; it does not place the player in the server crew. "
+            "action_use checks an action's ActionCondition on the client, where "
+            "ActionSwitchLights reads this client seat and the vehicle's power; "
+            "the lights toggle in the action's server step, which reads "
+            "authority='server' seating, so a lights test takes both seats. "
+            "One car per run: there is no get-out tool after the client seat; "
+            "player_teleport of the occupant returns occupant_client_seated. "
+            "authority='server' runs no client get-in: after a get-out with "
+            "action_use ActionGetOutTransport, authority='server' in a second "
+            "car seats only the server's player there. Confirm the client exit "
+            "before object_delete of the in-session world_spawn object_id — "
+            "that id does not survive the run. Deleting a seated transport "
+            "needs care: vehicle_client_seated refuses deletion while the "
+            "client owns the seat; the server eject only sees server crew. Use "
+            "authority='server' for server-authoritative seating."
         )
     )
     async def vehicle_enter(
         pos: list[StrictFloat],
         uid: StrictStr = "",
+        authority: StrictStr = "server",
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
+        if authority not in ("server", "client"):
+            raise ToolError(
+                _bad_args("authority", authority, "be one of 'server' or 'client'")
+            )
+        if authority == "client":
+            if uid != "":
+                raise ToolError("bad_args: uid only applies to authority='server'")
+            args = {"pos": _require_vec3(pos, "pos")}
+            async with runtime.tool_lock:
+                return await runtime.call_bridge(
+                    "vehicle_get_in_client", args, "client", _timeout(timeout_s)
+                )
         args = {"pos": _require_vec3(pos, "pos")}
         if not isinstance(uid, str) or not uid.strip():
             raise ToolError(_bad_args("uid", uid, "be a non-empty string"))
@@ -10727,9 +10848,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "bury the player); skip_clearance_check=true bypasses the probe "
             "for intentional covered/indoor teleports. Refuses "
             "occupant_client_seated when the player is a client-owned seated "
-            "occupant (vehicle_get_in_client): teleporting that transport "
+            "occupant (vehicle_enter(authority=\"client\")): teleporting that transport "
             "desyncs client and server. One car per run — there is no get-out "
-            "tool after vehicle_get_in_client. Confirm the client exit before "
+            "tool after vehicle_enter(authority=\"client\"). Confirm the client exit before "
             "object_delete of the in-session world_spawn object_id; otherwise "
             "it refuses with vehicle_client_seated (that id does not survive the "
             "run; deleting a seated transport needs care). The Python "
@@ -10783,7 +10904,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         "hint": (
                             "player_teleport of a client-owned seated occupant "
                             "desyncs client and server. One car per run: there is "
-                            "no get-out tool after vehicle_get_in_client. Confirm "
+                            "no get-out tool after vehicle_enter(authority=\"client\"). Confirm "
                             "the client exit before object_delete of the in-session "
                             "fixture; otherwise it refuses with vehicle_client_seated "
                             "(object_id does not survive the run)."
@@ -10969,43 +11090,60 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
 
     @app.tool(
         description=(
-            f"{LEASE_TOOL_LINE} Start one debug-bot action on a survivor dummy "
-            "this bridge spawned with world_spawn. object_id is that registry "
+            f"{LEASE_TOOL_LINE} Debug-bot actions on a survivor dummy this "
+            "bridge spawned with world_spawn. op='start' starts one action; "
+            "op='stop' stops it if one is running. object_id is that registry "
             "id. The dummy must be a living PlayerBase with no connected "
-            "identity. action is one of the 1.30 debug transitions "
-            "(PLAYER_BOT_RANDOMIZE_STANCE, PLAYER_BOT_RANDOMIZE_MOVEMENT, "
-            "PLAYER_BOT_SPAM_USER_ACTIONS, PLAYER_BOT_TEST_SPAWN_OPEN, "
-            "PLAYER_BOT_TEST_SPAWN_OPEN_DESTROY, "
+            "identity. For op='start', action is one of the 1.30 debug "
+            "transitions (PLAYER_BOT_RANDOMIZE_STANCE, "
+            "PLAYER_BOT_RANDOMIZE_MOVEMENT, PLAYER_BOT_SPAM_USER_ACTIONS, "
+            "PLAYER_BOT_TEST_SPAWN_OPEN, PLAYER_BOT_TEST_SPAWN_OPEN_DESTROY, "
             "PLAYER_BOT_TEST_SPAWN_OPEN_EAT). The four vanilla inventory "
             "actions (PLAYER_BOT_TEST_ATTACH_AND_DROP_CYCLE, "
             "PLAYER_BOT_TEST_ITEM_MOVE_BACK_AND_FORTH, "
             "PLAYER_BOT_TEST_SWAP_G2H, PLAYER_BOT_TEST_SWAP_INTERNAL) are "
             "omitted and refused with bad_args because they raise vanilla "
             "script exceptions on a server dummy. "
-            "ttl_s is how long the server keeps "
-            "it running, from just above 0 to 30 seconds, default 5. A second "
-            "start while one is active is bot_busy. A survivor that "
-            "survivor_drive walks is drive_busy and nothing changes: release "
-            "the drive first with survivor_drive(mode='release'). On 1.29, "
+            "ttl_s is how long the server keeps the action running, from just "
+            "above 0 to 30 seconds, default 5. A second start while one is "
+            "active is bot_busy. A survivor that "
+            "npc_drive(object_id=...) walks is drive_busy and nothing changes: "
+            "release the drive first with "
+            "npc_drive(object_id=..., mode='release'). On 1.29, "
             "and on a 1.30 build without the bot macros, the answer is "
-            "bot_unavailable and nothing is initialized. The answer is bot: "
-            "object_id, action, started, ttl_s. started means the bot FSM "
+            "bot_unavailable and nothing is initialized. The start answer is "
+            "bot: object_id, action, started, ttl_s. started means the bot FSM "
             "accepted the transition, not that the action's effect happened. "
             "Measured on 2026-11-11 on a SurvivorM_Mirek on the server: the "
-            "six actions start and bot_stop stops them, and "
+            "six actions start and op='stop' stops them, and "
             "PLAYER_BOT_RANDOMIZE_MOVEMENT only moves forward (inbox 6b52). "
-            "Errors: bad_args, bot_unavailable, drive_busy, object_not_found, "
-            "not_dummy_player, player_dead, bot_busy, bot_action_rejected."
+            "For op='stop', an initialized idle dummy answers success with "
+            "stopped false; on 1.29 the answer is bot_unavailable and nothing "
+            "is initialized. The stop answer is bot: object_id, stopped, "
+            "released_by. Errors: bad_args, bot_unavailable, drive_busy, "
+            "object_not_found, not_dummy_player, player_dead, bot_busy, "
+            "bot_action_rejected. action and ttl_s only apply to op='start'."
         )
     )
-    async def bot_start(
+    async def bot(
+        op: StrictStr,
         object_id: StrictInt,
-        action: str,
+        action: str = "",
         ttl_s: StrictFloat = 5.0,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
+        if op not in ("start", "stop"):
+            raise ToolError(_bad_args("op", op, "be one of 'start' or 'stop'"))
         if isinstance(object_id, bool) or not isinstance(object_id, int) or object_id <= 0:
             raise ToolError(_bad_args("object_id", object_id, "be a positive int"))
+        if op == "stop":
+            if action != "":
+                raise ToolError("bad_args: action only applies to op='start'")
+            if ttl_s != 5.0:
+                raise ToolError("bad_args: ttl_s only applies to op='start'")
+            args = {"object_id": object_id}
+            async with runtime.tool_lock:
+                return await runtime.call_bridge("bot_stop", args, "server", _timeout(timeout_s))
         if not isinstance(action, str) or action not in BOT_START_ACTIONS:
             if isinstance(action, str) and action in BOT_START_INVENTORY_ACTIONS:
                 raise ToolError(
@@ -11030,32 +11168,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         async with runtime.tool_lock:
             return await runtime.call_bridge("bot_start", args, "server", _timeout(timeout_s))
 
-    @app.tool(
-        description=(
-            f"{LEASE_TOOL_LINE} Stop the debug-bot action on a world_spawn "
-            "dummy, if one is running. An initialized idle dummy answers "
-            "success with stopped false. On 1.29 the answer is bot_unavailable "
-            "and nothing is initialized. The answer is bot: object_id, stopped, "
-            "released_by. Errors: bad_args, bot_unavailable, object_not_found, "
-            "not_dummy_player, player_dead."
-        )
-    )
-    async def bot_stop(
-        object_id: StrictInt,
-        timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-    ) -> dict[str, Any]:
-        if isinstance(object_id, bool) or not isinstance(object_id, int) or object_id <= 0:
-            raise ToolError(_bad_args("object_id", object_id, "be a positive int"))
-        args = {"object_id": object_id}
-        async with runtime.tool_lock:
-            return await runtime.call_bridge("bot_stop", args, "server", _timeout(timeout_s))
-
     # Read or write entity animation phase.
     @app.tool(
         description=(
             f"{LEASE_TOOL_LINE} "
             "Read or set an entity animation phase. Target by object_id (as "
-            "returned by world_spawn or by inventory_attach.item_object_id; "
+            "returned by world_spawn, or by inventory_give with dest='attachment' "
+            "or 'cargo' as item_object_id; "
             "position-independent, reaches a "
             "client-authoritative fixture whose server replica sits at spawn) "
             "or by classname near pos. phase is a unitless value; the write "
@@ -11099,7 +11218,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         description=(
             f"{LEASE_TOOL_LINE} set one object's health on the server and "
             "read it back in the same tick. Target by object_id (world_spawn, "
-            "object_resolve, inventory_give.object_id, inventory_attach.item_object_id) "
+            "object_resolve, inventory_give.object_id, or inventory_give with "
+            "dest='attachment' or 'cargo' as item_object_id) "
             "or by exact classname within 25 m of pos. With slot, the target is "
             "the item attached to that object in that inventory slot "
             "(telemetry_read object_at lists the slot names in declared_slots). "
@@ -11153,11 +11273,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "object_anim uses. mode=read changes nothing. source is the car's "
             "door animation source, the name object_anim takes (CivilianSedan: "
             "DoorsDriver, DoorsCoDriver, DoorsCargo1, DoorsCargo2, DoorsHood, "
-            "DoorsTrunk). Target by object_id (world_spawn or "
-            "inventory_attach.item_object_id) or by classname "
-            "near pos. The door part must be attached: door_missing names the "
-            "empty slot of a crew door (vehicle_prepare_fixture or "
-            "inventory_attach fills it), and door_not_found means no attached "
+            "DoorsTrunk). Target by object_id (world_spawn, or inventory_give "
+            "with dest='attachment' or 'cargo' as item_object_id) or by "
+            "classname near pos. The door part must be attached: door_missing "
+            "names the empty slot of a crew door (vehicle_prepare_fixture or "
+            "inventory_give fills it), and door_not_found means no attached "
             "door part maps to source. The reply gives phase "
             "(GetAnimationPhase) and state (GetCarDoorsState: open above 0.5, "
             "closed, or missing) read before the call, the door part's type, "
@@ -11190,82 +11310,21 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         async with runtime.tool_lock:
             return await runtime.call_bridge("vehicle_door", args, "server", _timeout(timeout_s))
 
-    # Probe verb: drive an infected server-side via its AI input controller.
+    # Probe verb: drive an infected (type+pos) or a world_spawn survivor
+    # (object_id) server-side; re-applied on every server bridge tick.
     @app.tool(
         description=(
-            f"{LEASE_TOOL_LINE} "
-            "Impose heading/speed on an infected by classname near pos, through its "
-            "AI input controller. heading is DEGREES (0=north), speed 0-5 "
-            "(0 idle, 1 walk, 2 run, 3 sprint). Pass mode='release' to hand control "
-            "back to the vanilla AI. The bridge re-applies the drive on every server "
-            "tick until mode='release', the infected's death or deletion, or the end "
-            "of the lease that sent it; to release it, pos is the infected's current "
-            "position (the infected is looked up by type within 25 m of pos). "
-            "Measured on 2026-11-11 (DayZDiag 1.30.164289, ZmbM_CitizenASkinny_Blue, "
-            "player 100 m away), before the bridge re-applied it: one call moved the "
-            "infected for 1.6 to 8.5 s, then it stopped on its own; re-sent every "
-            "second, speed 0.5, 1, 1.5, 2, 2.5, 3 and 4 gave 0.24, 0.45, 0.52, "
-            "2.0, 4.9, 5.5 and 5.9 m/s, within 0.5 degrees of heading: 1 and 1.5 "
-            "are the same walk, 2 alternates walking and running, and 2.5 and up "
-            "run. With the player 1 m away it barely moved (0.56 m/s) (inbox 7c86)."
-        )
-    )
-    async def infected_drive(
-        type: str,
-        pos: list[StrictFloat],
-        heading: StrictFloat | None = None,
-        speed: StrictFloat | None = None,
-        mode: str | None = None,
-        timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-    ) -> dict[str, Any]:
-        if not isinstance(type, str) or type == "":
-            raise ToolError(_bad_args("type", type, "be a non-empty string"))
-        args: dict[str, Any] = {"type": type, "pos": _require_vec3(pos, "pos")}
-        if mode is not None:
-            if mode != "release":
-                raise ToolError(_bad_args("mode", mode, "be 'release' or omitted"))
-            if heading is not None:
-                raise ToolError(
-                    _bad_args("heading", heading, "be omitted when mode is 'release'")
-                )
-            if speed is not None:
-                raise ToolError(
-                    _bad_args("speed", speed, "be omitted when mode is 'release'")
-                )
-            args["mode"] = mode
-        else:
-            if heading is None:
-                raise ToolError(
-                    _bad_args("heading", heading, "be provided when mode is omitted")
-                )
-            if speed is None:
-                raise ToolError(
-                    _bad_args("speed", speed, "be provided when mode is omitted")
-                )
-            # Each value travels with its presence flag (fb-20260930-065425-8779).
-            args["heading"] = _finite_float(
-                heading, _bad_args("heading", heading, "be a finite number of degrees")
-            )
-            args["heading_set"] = True
-            args["speed"] = _finite_float(
-                speed, _bad_args("speed", speed, "be a finite number")
-            )
-            args["speed_set"] = True
-        async with runtime.tool_lock:
-            return await runtime.call_bridge("infected_drive", args, "server", _timeout(timeout_s))
-
-    # Probe verb (inbox c801): walk a world_spawn survivor through its server
-    # input overrides, re-applied on every server bridge tick.
-    @app.tool(
-        description=(
-            f"{LEASE_TOOL_LINE} Walk a survivor this bridge spawned (object_id "
-            "from world_spawn: a PlayerBase with no connected player) on the "
-            "server, through its HumanInputController alone: "
-            "OverrideMovementSpeed and OverrideMovementAngle ENABLED, the angle "
-            "recomputed on every server bridge tick from the survivor's own "
-            "heading, so it keeps walking toward heading. heading is compass "
-            "DEGREES (0 north = +Z, 90 east = +X), finite, within -"
-            f"{SURVIVOR_DRIVE_HEADING_ABS_MAX_DEG:g} to "
+            f"{LEASE_TOOL_LINE} Drive a server-side NPC. Select exactly one "
+            "target: object_id drives a survivor this bridge spawned "
+            "(world_spawn: a PlayerBase with no connected player); type+pos "
+            "drives an infected by classname near pos. object_id together with "
+            "type or pos is bad_args, and so is neither selector. "
+            "Survivor (object_id): it walks through its HumanInputController "
+            "alone: OverrideMovementSpeed and OverrideMovementAngle ENABLED, "
+            "the angle recomputed on every server bridge tick from the "
+            "survivor's own heading, so it keeps walking toward heading. "
+            "heading is compass DEGREES (0 north = +Z, 90 east = +X), finite, "
+            f"within -{SURVIVOR_DRIVE_HEADING_ABS_MAX_DEG:g} to "
             f"{SURVIVOR_DRIVE_HEADING_ABS_MAX_DEG:g}; speed is walk, jog or "
             "sprint (OverrideMovementSpeed 1, 2, 3, as player_move; not m/s). "
             "The survivor turns its body toward heading with OverrideAimChangeX "
@@ -11279,42 +11338,114 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "walking and 2.98 sprinting, since it cannot sprint backwards "
             "(inbox 851c). Fifty driven at once took the server from 2433 to "
             "1899 average fps. "
-            "A drive needs both; a new drive on a driven survivor replaces its "
-            "heading and speed. mode='release', with neither heading nor speed, "
-            "sets the overrides DISABLED and ends the drive; on a survivor that is not driven it "
-            "changes nothing. The end of the lease that sent the drive ends it too: the server's "
-            "lease close stops every drive. A reachable server whose fresh census lacks the close "
-            "gets none and owes nothing (close_not_supported), so its drives keep going; any other "
-            "server the close does not reach leaves it owed (lease_end.unconfirmed). A call that "
-            "times out or is cancelled after the server received it still runs, and its release "
-            "(survivor_drive_release, which stops the drive only while that call's drive is the one "
-            "set) is queued only if its result is not stored yet and the queue admits the release: "
-            "once the result is stored, nothing is queued and the drive keeps going until a "
-            "mode='release' or the end of the lease. Nothing else ends a drive but the survivor's "
-            "death, its object_delete and the bridge shutting down: until one "
-            "of those the survivor keeps walking. A probe like "
-            "infected_drive: if the survivor does not move, that is the "
-            "finding. The answer is pos_real, the survivor's position read "
-            "back on the call. Refused before anything changes: bad_args, "
-            "object_id_unknown, object_id_stale, bad_target (not a survivor), "
-            "refused_player_controlled (a connected player), player_dead, "
-            "bot_busy (a bot_start action runs on it), no_input_controller. "
-            "While driven, the survivor refuses bot_start the same way "
-            "(drive_busy) until mode='release'. A PBO without the verb: "
-            "bridge_capability_missing or arg_contract_mismatch, and nothing "
-            "is sent."
+            "A survivor drive needs both; a new drive on a driven survivor "
+            "replaces its heading and speed. "
+            "Infected (type+pos): imposes heading/speed through its AI input "
+            "controller. heading is DEGREES (0=north), speed 0-5 (0 idle, 1 "
+            "walk, 2 run, 3 sprint). "
+            "Measured on 2026-11-11 (DayZDiag 1.30.164289, "
+            "ZmbM_CitizenASkinny_Blue, player 100 m away), before the bridge "
+            "re-applied it: one call moved the infected for 1.6 to 8.5 s, then "
+            "it stopped on its own; re-sent every second, speed 0.5, 1, 1.5, "
+            "2, 2.5, 3 and 4 gave 0.24, 0.45, 0.52, 2.0, 4.9, 5.5 and 5.9 m/s, "
+            "within 0.5 degrees of heading: 1 and 1.5 are the same walk, 2 "
+            "alternates walking and running, and 2.5 and up run. With the "
+            "player 1 m away it barely moved (0.56 m/s) (inbox 7c86). "
+            "Both: mode='release', with neither heading nor speed, hands "
+            "control back to the vanilla AI (type+pos) or sets the overrides "
+            "DISABLED and ends the drive (object_id); on a survivor that is not "
+            "driven it changes nothing. To release an infected, pos is the "
+            "infected's current position (the infected is looked up by type "
+            "within 25 m of pos). The bridge re-applies the drive on every "
+            "server tick until mode='release', the NPC's death or deletion, or "
+            "the end of the lease that sent it. The end of the lease that sent "
+            "the survivor drive ends it too: the server's lease close stops "
+            "every drive. A reachable server whose fresh census lacks the close "
+            "gets none and owes nothing (close_not_supported), so its drives "
+            "keep going; any other server the close does not reach leaves it "
+            "owed (lease_end.unconfirmed). A survivor call that times out or is "
+            "cancelled after the server received it still runs, and its "
+            "internal release (which stops the drive only while that call's "
+            "drive is the one set) is queued only if its result is not stored "
+            "yet and the queue admits the release: once the result is stored, "
+            "nothing is queued and the drive keeps going until a "
+            "mode='release' or the end of the lease. Nothing else ends a "
+            "survivor drive but the survivor's death, its object_delete and the "
+            "bridge shutting down: until one of those the survivor keeps "
+            "walking. A probe like the type+pos variant: if the survivor does "
+            "not move, that is the finding. The survivor answer is pos_real, "
+            "the survivor's position read back on the call. Refused before "
+            "anything changes: bad_args, object_id_unknown, object_id_stale, "
+            "bad_target (not a survivor), refused_player_controlled (a "
+            "connected player), player_dead, bot_busy (a bot op='start' action "
+            "runs on it), no_input_controller. While driven, the survivor "
+            "refuses bot op='start' the same way (drive_busy) until "
+            "mode='release'. A PBO without the verb: bridge_capability_missing "
+            "or arg_contract_mismatch, and nothing is sent."
         )
     )
-    async def survivor_drive(
-        object_id: StrictInt,
+    async def npc_drive(
+        object_id: StrictInt = 0,
+        type: StrictStr = "",
+        pos: list[StrictFloat] | None = None,
         heading: StrictFloat | None = None,
-        speed: StrictStr | None = None,
+        speed: StrictFloat | StrictStr | None = None,
         mode: StrictStr | None = None,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
-        if isinstance(object_id, bool) or not isinstance(object_id, int) or object_id <= 0:
+        if isinstance(object_id, bool) or not isinstance(object_id, int) or object_id < 0:
             raise ToolError(_bad_args("object_id", object_id, "be a positive int"))
-        args: dict[str, Any] = {"object_id": object_id}
+        if object_id > 0:
+            if type != "" or pos is not None:
+                raise ToolError("bad_args: pass object_id or type+pos, not both")
+            args: dict[str, Any] = {"object_id": object_id}
+            if mode is not None:
+                if mode != "release":
+                    raise ToolError(_bad_args("mode", mode, "be 'release' or omitted"))
+                if heading is not None:
+                    raise ToolError(
+                        _bad_args("heading", heading, "be omitted when mode is 'release'")
+                    )
+                if speed is not None:
+                    raise ToolError(
+                        _bad_args("speed", speed, "be omitted when mode is 'release'")
+                    )
+                args["mode"] = mode
+            else:
+                if heading is None:
+                    raise ToolError(
+                        _bad_args("heading", heading, "be provided when mode is omitted")
+                    )
+                if speed is None:
+                    raise ToolError(
+                        _bad_args("speed", speed, "be provided when mode is omitted")
+                    )
+                heading_error = _bad_args(
+                    "heading",
+                    heading,
+                    "be a finite number of compass degrees within "
+                    f"[-{SURVIVOR_DRIVE_HEADING_ABS_MAX_DEG:g}, "
+                    f"{SURVIVOR_DRIVE_HEADING_ABS_MAX_DEG:g}]",
+                )
+                heading_value = _finite_float(heading, heading_error)
+                if abs(heading_value) > SURVIVOR_DRIVE_HEADING_ABS_MAX_DEG:
+                    raise ToolError(heading_error)
+                if speed not in player_move_contract.SPEEDS:
+                    raise ToolError(
+                        _bad_args("speed", speed, "be one of 'walk', 'jog' or 'sprint'")
+                    )
+                # Each value travels with its presence flag (fb-20260930-065425-8779).
+                args["heading"] = heading_value
+                args["heading_set"] = True
+                args["speed"] = player_move_contract.SPEEDS[speed]
+                args["speed_set"] = True
+            async with runtime.tool_lock:
+                return await runtime.call_bridge("survivor_drive", args, "server", _timeout(timeout_s))
+        if type == "" and pos is None:
+            raise ToolError("bad_args: npc_drive needs object_id or type+pos")
+        if not isinstance(type, str) or type == "":
+            raise ToolError(_bad_args("type", type, "be a non-empty string"))
+        args = {"type": type, "pos": _require_vec3(pos, "pos")}
         if mode is not None:
             if mode != "release":
                 raise ToolError(_bad_args("mode", mode, "be 'release' or omitted"))
@@ -11336,27 +11467,21 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 raise ToolError(
                     _bad_args("speed", speed, "be provided when mode is omitted")
                 )
-            heading_error = _bad_args(
-                "heading",
-                heading,
-                "be a finite number of compass degrees within "
-                f"[-{SURVIVOR_DRIVE_HEADING_ABS_MAX_DEG:g}, "
-                f"{SURVIVOR_DRIVE_HEADING_ABS_MAX_DEG:g}]",
-            )
-            heading_value = _finite_float(heading, heading_error)
-            if abs(heading_value) > SURVIVOR_DRIVE_HEADING_ABS_MAX_DEG:
-                raise ToolError(heading_error)
-            if speed not in player_move_contract.SPEEDS:
+            if isinstance(speed, str):
                 raise ToolError(
-                    _bad_args("speed", speed, "be one of 'walk', 'jog' or 'sprint'")
+                    _bad_args("speed", speed, "be a finite number")
                 )
             # Each value travels with its presence flag (fb-20260930-065425-8779).
-            args["heading"] = heading_value
+            args["heading"] = _finite_float(
+                heading, _bad_args("heading", heading, "be a finite number of degrees")
+            )
             args["heading_set"] = True
-            args["speed"] = player_move_contract.SPEEDS[speed]
+            args["speed"] = _finite_float(
+                speed, _bad_args("speed", speed, "be a finite number")
+            )
             args["speed_set"] = True
         async with runtime.tool_lock:
-            return await runtime.call_bridge("survivor_drive", args, "server", _timeout(timeout_s))
+            return await runtime.call_bridge("infected_drive", args, "server", _timeout(timeout_s))
 
     @app.tool(
         description=(
@@ -11594,9 +11719,24 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         description=(
             "Requires a lease (session_acquire_wait). Spawn classname "
             "into a player's inventory via CreateInInventory, or into the "
-            "hands via CreateInHands. dest is 'hands' or 'inventory'. "
-            "Success returns object_id, the created item's same-run registry "
-            "id, for both dests. inventory_move and object_delete take that id. "
+            "hands via CreateInHands, with dest='hands' or 'inventory'. "
+            "With dest='attachment' or 'cargo' it instead creates classname in "
+            "a world EntityAI selected by object_id or by unique type+pos: "
+            "'attachment' requires a non-empty slot and uses CreateAttachmentEx; "
+            "'cargo' requires slot to be omitted. That path returns the "
+            "destination receipt plus an immediate inventory snapshot "
+            "(object_inspect(want=['inventory']) can re-read it), the top-level "
+            "object_id stays the destination owner, and the reply's "
+            "inventory_attach.item_object_id is the "
+            "created item's same-run registry id. object_delete of that child "
+            "id removes the worn or cargo item and leaves the owner; both ids "
+            "die with the run. A PBO that omits item_object_id still created "
+            "the item: the receipt is returned with item_object_id_unavailable "
+            "true. Do not delete object_id to remove the item, and do not retry "
+            "the call. "
+            "For dest='hands' or 'inventory', success returns object_id, the "
+            "created item's same-run registry id. inventory_move and "
+            "object_delete take that id. "
             "weapon_without_fsm is true when the created item is a weapon "
             "with no state machine, such as a bow. When such a weapon is "
             "created, vanilla logs [wpnfsm] ... without FSM errors from the "
@@ -11607,28 +11747,74 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "object_inspect reads the count. ammo on a classname that is not "
             "a magazine (CfgMagazines), above that magazine's capacity (its "
             "config count) or below 0 returns bad_args and creates nothing. "
-            "uid is required and never falls back to the first human; uid "
-            "selects by PlayerIdentity.GetPlainId(). A PBO that answers "
-            "success without a positive object_id still created the item: "
-            "the receipt is returned with object_id_unavailable true. Do not "
-            "retry that call; a second give creates another item."
+            "For the hands/inventory dests, uid is required and never falls "
+            "back to the first human; uid selects by PlayerIdentity.GetPlainId(). "
+            "A PBO that answers success without a positive object_id still "
+            "created the item: the receipt is returned with "
+            "object_id_unavailable true. Do not retry that call; a second give "
+            "creates another item."
         )
     )
     async def inventory_give(
         classname: str,
         dest: str = "hands",
-        ammo: StrictInt | None = None,
         uid: str = "",
+        ammo: StrictInt | None = None,
+        object_id: StrictInt = 0,
+        type: StrictStr = "",
+        pos: list[StrictFloat] | None = None,
+        slot: StrictStr = "",
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
         if not isinstance(classname, str) or classname == "":
             raise ToolError(
                 _bad_args("classname", classname, "be a non-empty string")
             )
-        if dest not in {"hands", "inventory"}:
+        if not isinstance(dest, str) or dest not in {
+            "hands",
+            "inventory",
+            "attachment",
+            "cargo",
+        }:
             raise ToolError(
-                _bad_args("dest", dest, "be one of 'hands' or 'inventory'")
+                _bad_args(
+                    "dest",
+                    dest,
+                    "be one of 'hands', 'inventory', 'attachment' or 'cargo'",
+                )
             )
+        if dest in {"attachment", "cargo"}:
+            if uid != "":
+                raise ToolError(
+                    _bad_args(
+                        "uid", uid, "be omitted when dest is 'attachment' or 'cargo'"
+                    )
+                )
+            if ammo is not None:
+                raise ToolError(
+                    _bad_args(
+                        "ammo",
+                        ammo,
+                        "be omitted when dest is 'attachment' or 'cargo'",
+                    )
+                )
+            return await _inventory_attach(
+                classname, dest, type, pos, object_id, slot, timeout_s
+            )
+        for field, value, expected in (
+            ("object_id", object_id, 0),
+            ("type", type, ""),
+            ("pos", pos, None),
+            ("slot", slot, ""),
+        ):
+            if value is not expected and value != expected:
+                raise ToolError(
+                    _bad_args(
+                        field,
+                        value,
+                        "be omitted unless dest is 'attachment' or 'cargo'",
+                    )
+                )
         if not isinstance(uid, str) or not uid.strip():
             raise ToolError(_bad_args("uid", uid, "be a non-empty string"))
         args: dict[str, Any] = {"classname": classname, "dest": dest}
@@ -11798,7 +11984,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "a replicated variable. Empty hands or a non-weapon is a completed "
             "read: ok=true, found=false, error=no_weapon_in_hands, and type "
             "is set when a non-weapon is held. object_id is the same-run registry "
-            "id of the object actually held (world_spawn or inventory_attach), "
+            "id of the object actually held (world_spawn, or inventory_give "
+            "with dest='attachment' or 'cargo'), "
             "or 0 when that object was not registered. uid empty (default) targets the first "
             "human. Confirm an inventory_move to_hands by comparing object_id "
             "with the requested id."
@@ -12002,26 +12189,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         )
         return reported
 
-    @app.tool(
-        description=(
-            f"{LEASE_TOOL_LINE} "
-            "Create classname in a world EntityAI selected by object_id or by "
-            "unique type+pos. dest='attachment' requires a non-empty slot and "
-            "uses CreateAttachmentEx; dest='cargo' requires slot to be omitted. "
-            "Success returns the destination receipt plus an immediate inventory "
-            "snapshot; object_inspect(want=['inventory']) can re-read it. "
-            "The top-level object_id stays the destination owner. "
-            "inventory_attach.item_object_id is the created item's same-run "
-            "registry id (this command's id). object_delete of that child id "
-            "removes the worn or cargo item and leaves the owner. Both ids "
-            "die with the run. A PBO that omits item_object_id still created "
-            "the item: the receipt is returned with "
-            "item_object_id_unavailable true. object_id is the owner and "
-            "must not be deleted to remove the item, and the call must not "
-            "be retried."
-        )
-    )
-    async def inventory_attach(
+    async def _inventory_attach(
         classname: StrictStr,
         dest: InventoryAttachDest,
         type: StrictStr = "",
@@ -12208,7 +12376,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         description=(
             "Inspect an object: memory points (exists+pos) and optional "
             "bounding_center and quantity. Target by object_id (from "
-            "world_spawn or from inventory_attach.item_object_id; that id is "
+            "world_spawn or from inventory_give with dest='attachment' or "
+            "'cargo' as item_object_id; that id is "
             "the created item, not the destination owner, and lasts this run "
             "only) or by classname near pos. Absent memory points return "
             "exists:false with ok:true. want 'quantity' reads an item's "
@@ -12254,8 +12423,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     # the door was closed; the lateral ray hit component 2 only while it was open.
     @app.tool(
         description=(
-            "Read Building door state. Target by object_id (from world_spawn or "
-            "inventory_attach.item_object_id) "
+            "Read Building door state. Target by object_id (from world_spawn, "
+            "or inventory_give with dest='attachment' or 'cargo' as "
+            "item_object_id) "
             "or by classname near pos, the same lookup object_inspect uses. "
             "Returns door_count and, per door index, open, opening, "
             "opening_ajar, opened, ajar, closing, closed and locked. These are "
@@ -13895,37 +14065,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
 
     @app.tool(
         description=(
-            "Requires a lease (session_acquire_wait). Seat the connected "
-            "client in a nearby vehicle (client-side ownership get-in). "
-            "Seats the client in the vehicle nearest to pos within the search radius. "
-            "This is client ownership for engine_set, vehicle_control, and "
-            "vehicle_trace; it does not place the player in the server crew. "
-            "action_use checks an action's ActionCondition on the client, where "
-            "ActionSwitchLights reads this client seat and the vehicle's power; "
-            "the lights toggle in the action's server step, which reads "
-            "vehicle_enter's server seat, so a lights test takes both seats. "
-            "One car per run: there is no get-out tool after this seat; "
-            "player_teleport of the occupant returns occupant_client_seated. "
-            "vehicle_enter runs no client get-in: after a get-out with "
-            "action_use ActionGetOutTransport, vehicle_enter in a second car "
-            "seats only the server's player there. Confirm the client exit before "
-            "object_delete of the in-session world_spawn object_id — that id "
-            "does not survive the run. Deleting a seated transport needs care: "
-            "vehicle_client_seated refuses deletion while the client owns the "
-            "seat; the server eject only sees server crew. Use vehicle_enter "
-            "for server-authoritative seating."
-        )
-    )
-    async def vehicle_get_in_client(pos: list[StrictFloat], timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S) -> dict[str, Any]:
-        args = {"pos": _require_vec3(pos, "pos")}
-        async with runtime.tool_lock:
-            return await runtime.call_bridge("vehicle_get_in_client", args, "client", _timeout(timeout_s))
-
-    @app.tool(
-        description=(
             "Requires a lease (session_acquire_wait). Start or stop the "
             "owned vehicle's engine. This requires client-side ownership "
-            "established with vehicle_get_in_client. For a motorbike, "
+            "established with vehicle_enter(authority=\"client\"). For a motorbike, "
             "ownership comes from the vanilla get-in (action_use "
             "ActionGetInTransport). command_sent reports bridge acceptance. "
             "After an accepted command the tool reads the vehicle the client "
@@ -14954,13 +15096,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 "ui_focus", args, "client", _timeout(timeout_s)
             )
 
-    @app.tool(description=(
-        f"{LEASE_TOOL_LINE} Open the client pause menu like Esc "
-        "(MissionGameplay.Pause()) and return ui_pause {menu_id_before, "
-        "menu_id_after}; pause_not_opened when MENU_INGAME is not on top "
-        "afterwards. Close it with ui_click on continuebtn."
-    ))
-    async def ui_pause(
+    async def _ui_pause(
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
         async with runtime.tool_lock:
@@ -14969,21 +15105,24 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             )
 
     @app.tool(description=(
-        f"{LEASE_TOOL_LINE} Open or close a client scripted menu by name; "
-        "menu is 'map', the only entry in the closed menu table. Only "
-        "MENU_MAP is covered; a mod map opened with another menu id, such "
-        "as Expansion's, is not seen by this tool. Opening "
-        "imitates the 2D-map branch of vanilla UAMapToggle: "
-        "HandleMapToggleByKeyboardShortcut calls EnterScriptedMenu(MENU_MAP, "
-        "null) and adds the 'map' input excludes and the MAP input "
-        "restriction (missiongameplay.c:606-615, :1459-1473; uimanager.c:4), "
-        "and closing calls MapMenu.CloseMapMenu on the FindMenu(MENU_MAP) "
-        "instance, the call vanilla makes when the player closes the map "
-        "(mapmenu.c:332-367), so the override of a class a mod creates "
-        "for MENU_MAP runs. It opens "
-        "the 2D map without vanilla's two gates, map ownership and the 3D "
-        "map, and it is idempotent: a call that asks for the state the map "
-        "is already in changes nothing. The answer is ui_menu {menu, "
+        f"{LEASE_TOOL_LINE} Open or close a client menu by name, or set the "
+        "open 2D map's scale and centre. menu='pause' opens the client pause "
+        "menu like Esc (MissionGameplay.Pause()) and returns ui_pause "
+        "{menu_id_before, menu_id_after}; pause_not_opened when MENU_INGAME "
+        "is not on top afterwards. Close it with ui_click on continuebtn. "
+        "menu='map' opens or closes the 2D map. Only MENU_MAP is covered; a "
+        "mod map opened with another menu id, such as Expansion's, is not "
+        "seen by this tool. Opening imitates the 2D-map branch of vanilla "
+        "UAMapToggle: HandleMapToggleByKeyboardShortcut calls "
+        "EnterScriptedMenu(MENU_MAP, null) and adds the 'map' input excludes "
+        "and the MAP input restriction (missiongameplay.c:606-615, "
+        ":1459-1473; uimanager.c:4), and closing calls "
+        "MapMenu.CloseMapMenu on the FindMenu(MENU_MAP) instance, the call "
+        "vanilla makes when the player closes the map (mapmenu.c:332-367), "
+        "so the override of a class a mod creates for MENU_MAP runs. It "
+        "opens the 2D map without vanilla's two gates, map ownership and the "
+        "3D map, and it is idempotent: a call that asks for the state the "
+        "map is already in changes nothing. The answer is ui_menu {menu, "
         "open_before, open_after, class_name, menu_id_before, "
         "menu_id_after}; class_name is the opened menu's ClassName() (a "
         "class a mod creates for MENU_MAP reports its own) and '' when the "
@@ -14992,110 +15131,127 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         "every client tick until the map is gone, for up to 5 s (a lease "
         "close answers it at once), and only then answers "
         "ui_menu_not_closed; an open is read right after EnterScriptedMenu "
-        "and, if needed, once more on the next tick, as before. When the lease ends, the lease close closes a map this tool "
-        "opened (a map opened by the player or a mod stays open), and "
-        "restore_gameplay does not close it. Errors: bad_args in the "
-        "daemon, without sending anything (a menu outside the table, or an open that is not a "
-        "bool); client_not_in_game, no_mission, ui_menu_busy (opening while "
-        "another menu is on top), ui_menu_not_opened, ui_menu_not_closed "
-        "(ui_menu_busy, ui_menu_not_opened and ui_menu_not_closed carry "
-        "observed= with open_before, open_after, class_name (when the map "
-        "is open), menu_id_before and menu_id_after as the client read "
-        "them) "
-        "and bridge_capability_missing (the client bridge bound to the run "
-        "does not announce ui_menu_set, as an older PBO does not; nothing "
-        "is sent)."
+        "and, if needed, once more on the next tick, as before. When the "
+        "lease ends, the lease close closes a map this tool opened (a map "
+        "opened by the player or a mod stays open), and restore_gameplay "
+        "does not close it. With menu='map' and open=true, scale and/or "
+        "center also set the open 2D map. scale is a number above 0 and center "
+        "is [x, z] in world metres; each is optional. Both are checked before "
+        "anything is sent; then the map is opened (an open map stays as it "
+        "is) and a second command sets them, within the one timeout_s. If the "
+        "second one fails, its error is returned and the map is not closed "
+        "again. "
+        "Setting them imitates MapMenu.Init, which calls SetScale and "
+        "SetMapPos on its MapWidget (mapmenu.c:97-98), here found by class "
+        "in the layout of the open MENU_MAP menu so a class a mod creates "
+        "for MENU_MAP keeps working, and reads GetScale and GetMapPos back. "
+        "The answer then carries ui_menu and also ui_map {scale_before, "
+        "scale_after, center_before, center_after, class_name}. The engine limits the centre when the "
+        "map is zoomed out: in game, asked [4000, 10000], scale 1.0 kept "
+        "[7680, 9600], 0.6 kept [6144, 10000], and 0.3 and 0.1 kept the "
+        "asked centre, so such a call answers ui_map_not_set with the "
+        "centre the map kept. scale and center "
+        "cannot be used with menu='pause', and open=false cannot be used "
+        "with menu='pause' (close it with ui_click on continuebtn). Errors: "
+        "bad_args in the daemon, without sending anything (a menu outside "
+        "the table, an open that is not a bool, scale or center with "
+        "menu='pause', scale or center with open=false, a scale that is not a "
+        "finite number above 0, or a center that is not two finite "
+        "numbers); client_not_in_game, no_mission, ui_menu_busy (opening "
+        "while another menu is on top), ui_menu_not_opened, "
+        "ui_menu_not_closed (ui_menu_busy, ui_menu_not_opened and "
+        "ui_menu_not_closed carry observed= with open_before, open_after, "
+        "class_name (when the map is open), menu_id_before and "
+        "menu_id_after as the client read them), ui_map_not_open (MENU_MAP "
+        "is not open), ui_map_widget_missing (no MapWidget in the open "
+        "menu's layout; ui_map_widget_missing carries observed=class_name=), "
+        "ui_map_not_set (what was read back does not match what was asked: "
+        "the scale within a relative tolerance of 1e-3, the centre within "
+        "1 m; ui_map_not_set carries observed= with scale_before, "
+        "scale_after, center_before, center_after and class_name as read "
+        "back) and bridge_capability_missing (the client bridge bound to "
+        "the run does not announce the bridge command this call needs, as an "
+        "older PBO does not; that command is not sent)."
     ))
     async def ui_menu_set(
         menu: UiMenuName,
-        open: StrictBool,
-        timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-    ) -> dict[str, Any]:
-        if not isinstance(menu, str) or menu not in UI_MENU_NAMES:
-            raise ToolError(_bad_args("menu", menu, "be 'map'"))
-        if not isinstance(open, bool):
-            raise ToolError(_bad_args("open", open, "be a bool"))
-        async with runtime.tool_lock:
-            return await runtime.call_bridge(
-                "ui_menu_set",
-                {"menu": menu, "open": open},
-                "client",
-                _timeout(timeout_s),
-            )
-
-    @app.tool(description=(
-        f"{LEASE_TOOL_LINE} Set the scale and centre of the open 2D map. "
-        "Only MENU_MAP is covered; a mod map opened with another menu id, "
-        "such as Expansion's, is not seen by this tool. scale is a number "
-        "above 0 and center is [x, z] in world metres; "
-        "each is optional and at least one is required. It imitates "
-        "MapMenu.Init, which calls SetScale and SetMapPos on its MapWidget "
-        "(mapmenu.c:97-98), here found by class in the layout of the open "
-        "MENU_MAP menu so a class a mod creates for MENU_MAP keeps working, and "
-        "reads GetScale and GetMapPos back. The answer is ui_map "
-        "{scale_before, scale_after, center_before, center_after, "
-        "class_name}. The engine limits the centre when the map is "
-        "zoomed out: in game, asked [4000, 10000], scale 1.0 kept "
-        "[7680, 9600], 0.6 kept [6144, 10000], and 0.3 and 0.1 kept the "
-        "asked centre, so such a call answers ui_map_not_set with the "
-        "centre the map kept. When the lease ends, the lease close closes a map "
-        "ui_menu_set opened (a map opened by the player or a mod stays "
-        "open), and restore_gameplay does not close it. Errors: bad_args in the "
-        "daemon, without sending anything (neither scale nor center, a "
-        "scale that is not a finite number above 0, or a center that is "
-        "not two finite numbers); client_not_in_game, no_mission, "
-        "ui_map_not_open (MENU_MAP is not open), ui_map_widget_missing (no "
-        "MapWidget in the open menu's layout; ui_map_widget_missing "
-        "carries observed=class_name=), ui_map_not_set (what was "
-        "read back does not match what was asked: the scale within a "
-        "relative tolerance of 1e-3, the centre within 1 m; "
-        "ui_map_not_set carries observed= with scale_before, "
-        "scale_after, center_before, center_after and class_name as "
-        "read back) and "
-        "bridge_capability_missing (the client bridge bound to the run "
-        "does not announce ui_map_set, as an older PBO does not; nothing "
-        "is sent)."
-    ))
-    async def ui_map_set(
+        open: StrictBool = True,
         scale: StrictFloat | None = None,
         center: list[StrictFloat] | None = None,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
+        if not isinstance(menu, str) or menu not in UI_MENU_NAMES:
+            raise ToolError(_bad_args("menu", menu, "be 'map' or 'pause'"))
+        if not isinstance(open, bool):
+            raise ToolError(_bad_args("open", open, "be a bool"))
+        if menu == "pause":
+            if scale is not None:
+                raise ToolError(
+                    _bad_args("scale", scale, "be omitted when menu is 'pause'")
+                )
+            if center is not None:
+                raise ToolError(
+                    _bad_args("center", center, "be omitted when menu is 'pause'")
+                )
+            if open is False:
+                raise ToolError(
+                    _bad_args(
+                        "open",
+                        open,
+                        "be true when menu is 'pause'; close it with ui_click "
+                        "on continuebtn",
+                    )
+                )
+            return await _ui_pause(timeout_s)
+        if open is False:
+            if scale is not None:
+                raise ToolError(
+                    _bad_args("scale", scale, "be omitted when open is false")
+                )
+            if center is not None:
+                raise ToolError(
+                    _bad_args("center", center, "be omitted when open is false")
+                )
+            async with runtime.tool_lock:
+                return await runtime.call_bridge(
+                    "ui_menu_set",
+                    {"menu": menu, "open": open},
+                    "client",
+                    _timeout(timeout_s),
+                )
         if scale is None and center is None:
-            raise ToolError(
-                _bad_args("scale", scale, "give scale, center, or both")
-            )
-        args: dict[str, Any] = {}
-        if scale is not None:
-            if (
-                isinstance(scale, bool)
-                or not isinstance(scale, (int, float))
-                or not math.isfinite(float(scale))
-                or float(scale) <= 0.0
-            ):
-                raise ToolError(
-                    _bad_args("scale", scale, "be a finite number above 0")
+            async with runtime.tool_lock:
+                return await runtime.call_bridge(
+                    "ui_menu_set",
+                    {"menu": menu, "open": open},
+                    "client",
+                    _timeout(timeout_s),
                 )
-            args["scale"] = float(scale)
-        if center is not None:
-            if (
-                not isinstance(center, (list, tuple))
-                or len(center) != 2
-                or any(
-                    isinstance(component, bool)
-                    or not isinstance(component, (int, float))
-                    or not math.isfinite(float(component))
-                    for component in center
-                )
-            ):
-                raise ToolError(
-                    _bad_args("center", center, "be [x, z] finite numbers")
-                )
-            args["center"] = [float(center[0]), float(center[1])]
+        map_args = _ui_map_wire_args(scale, center)
+        timeout = _timeout(timeout_s)
         async with runtime.tool_lock:
-            return await runtime.call_bridge(
-                "ui_map_set", args, "client", _timeout(timeout_s)
+            # The budget starts once the lock is held, as it does for one command.
+            deadline = time.monotonic() + timeout
+            opened = await runtime.call_bridge(
+                "ui_menu_set",
+                {"menu": menu, "open": True},
+                "client",
+                timeout,
             )
+            if not isinstance(opened, dict) or opened.get("ok") not in (True, 1):
+                return opened
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise ToolError(
+                    "timeout before scale and center were sent; the map is open"
+                )
+            second = await runtime.call_bridge(
+                "ui_map_set", map_args, "client", remaining
+            )
+            opened["ui_map"] = (
+                second.get("ui_map") if isinstance(second, dict) else None
+            )
+            return opened
 
     @app.tool(description=(
         f"{LEASE_TOOL_LINE} Turn DayZDiag's developer free camera on "
@@ -15174,7 +15330,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         "visible/localized prompt text; classname = the target's GetType(). "
         "target selects the ActionTarget: world (default) is the nearest world "
         "object, hands is the item in the player's hands, self is a null target; "
-        "the result echoes that same mode. hands and self need an addon that "
+        "with hold=False the result echoes that same mode. hands and self need an addon that "
         "announces action_use_target and otherwise return target_not_supported "
         "without calling the bridge; they suit actions whose target condition "
         "does not read the cursor position (for example ActionDrink). A hands or "
@@ -15237,10 +15393,47 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         "search_radius=, scanned= (how many objects the search returned, the "
         "player not counted) and nearest= (up to 8 of them as type@distance, "
         "nearest to search_center first, in metres), plus nearest_truncated=1 "
-        "when it returned more. The "
+        "when it returned more. Unless hold=True, the "
         "tool does not sustain continuous-action input or wait for progress "
         "completion. Verify the intended effect separately; client callback "
-        "reachability by code is not an in-engine test of your mod."
+        "reachability by code is not an in-engine test of your mod. "
+        "hold=True holds one continuous user action on the local player until "
+        "it finishes, is cancelled, or hold_timeout_s elapses. For it, the "
+        "rules above on started, placing, the echo of target, door_index and "
+        "component_index, and the target_not_supported, door_not_supported and "
+        "component_not_supported answers do not apply: whatever the selector, "
+        "only the hold command has to be announced, and the reply is the "
+        "observation described here. Selectors match "
+        "the default action_use call (target, door_index, component_index, "
+        "cursor_pos) and only ActionContinuousBase is accepted; anything else "
+        "returns not_continuous and starts nothing. A deploy refused for its "
+        "hologram answers no_hologram or hologram_colliding, as action_use "
+        "does, and starts nothing too. A world target the client's search does "
+        "not find answers target_not_found with the same observed= as "
+        "action_use. An addon that does not announce the hold command returns "
+        "hold_not_supported and nothing is sent. The reply is one observation "
+        "of THIS execution: end_state finished, cancel, timeout, rejected or "
+        "unknown; reason; action_state of this execution or null; duration_s "
+        "from the local start through drain; completed_cycles of client "
+        "progress events (cycles_scope client_progress), including zero; "
+        "already_placed only when the client data is PlaceObjectActionData, "
+        "false kept; flag_restored and cleanup_complete. ok true means the "
+        "observation is valid. Only end_state finished is a local UA_FINISHED. "
+        "Placement and other effects need their own read. On 1.29 drink and "
+        "eat actions whose component is a CAContinuousQuantityRepeat, such as "
+        "ActionDrink and ActionEatFruit, count a cycle only when the item runs "
+        "out, so completed_cycles stays 0 while they consume; read the item "
+        "with object_inspect(want=['quantity']) and the player's water and "
+        "energy with query_player_state. A transport failure is "
+        "hold_result_unknown, not end_state timeout, and is not retried. After "
+        "the client is retired, an unreconciled hold stays fenced for that run "
+        "(hold_unreconciled); a cancel acknowledgement does not clear it, and "
+        "a new run does. hold_timeout_s is finite, greater than 0 and at most "
+        "120 (default 30) and starts before the local start, acceptance "
+        "included. With hold=True, timeout_s is the Python budget, finite, at "
+        "least hold_timeout_s + 15 and at most 300 (default 45). With "
+        "hold=False, hold_timeout_s must stay at its default 30 and timeout_s "
+        "defaults to 15."
     ))
     async def action_use(
         action: str,
@@ -15251,90 +15444,53 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         door_index: StrictInt | None = None,
         component_index: StrictInt | None = None,
         cursor_pos: list[StrictFloat] | None = None,
-        timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-    ) -> dict[str, Any]:
-        parsed = parse_action_selector(
-            action,
-            classname,
-            pos,
-            radius,
-            target,
-            door_index,
-            component_index,
-            cursor_pos,
-        )
-        if parsed.announce is not None:
-            announced = False
-            try:
-                status = await runtime.bridge_status_payload()
-                if isinstance(status, dict) and status.get("no_bridge") is True:
-                    # No bridge answers the announcement; send the command and
-                    # let the daemon name lease_required or bridge_disabled.
-                    announced = True
-                else:
-                    announced = _client_peer_announces_command(status, parsed.announce)
-            except Exception:
-                announced = False
-            if not announced:
-                raise ToolError(parsed.unsupported or "target_not_supported")
-        async with runtime.tool_lock:
-            result = await runtime.call_bridge(
-                parsed.command, parsed.args, "client", _timeout(timeout_s)
-            )
-        if parsed.echo_key is not None:
-            echoed = result.get(parsed.echo_key) if isinstance(result, dict) else None
-            if echoed != parsed.echo_value:
-                raise ToolError(parsed.unsupported or "target_not_supported")
-        return result
-
-    @app.tool(
-        description=(
-            f"{LEASE_TOOL_LINE} Hold one continuous user action on the local "
-            "player until it finishes, is cancelled, or hold_timeout_s elapses. "
-            "Selectors match action_use (target, door_index, component_index, "
-            "cursor_pos) and only ActionContinuousBase is accepted; anything "
-            "else returns not_continuous and starts nothing. A deploy refused "
-            "for its hologram answers no_hologram or hologram_colliding, as "
-            "action_use does, and starts nothing too. A world target the "
-            "client's search does not find answers target_not_found with the "
-            "same observed= as action_use. An addon that "
-            "does not announce action_hold returns hold_not_supported and "
-            "nothing is sent. The reply is one observation of THIS execution: "
-            "end_state finished, cancel, timeout, rejected or unknown; reason; "
-            "action_state of this execution or null; duration_s from the local "
-            "start through drain; completed_cycles of client progress events "
-            "(cycles_scope client_progress), including zero; already_placed "
-            "only when the client data is PlaceObjectActionData, false kept; "
-            "flag_restored and cleanup_complete. ok true means the observation "
-            "is valid. Only end_state finished is a local UA_FINISHED. "
-            "Placement and other effects need their own read. On 1.29 drink "
-            "and eat actions whose component is a CAContinuousQuantityRepeat, "
-            "such as ActionDrink and ActionEatFruit, count a cycle only when "
-            "the item runs out, so completed_cycles stays 0 while they consume; "
-            "read the item with object_inspect(want=['quantity']) and the "
-            "player's water and energy with query_player_state. A transport "
-            "failure is hold_result_unknown, not end_state timeout, and is not "
-            "retried. After the client is retired, an unreconciled hold stays "
-            "fenced for that run (hold_unreconciled); a cancel acknowledgement "
-            "does not clear it, and a new run does. hold_timeout_s is finite, greater than 0 and at most 120 "
-            "(default 30) and starts before the local start, acceptance "
-            "included. timeout_s is the Python budget, finite, at least "
-            "hold_timeout_s + 15 and at most 300 (default 45)."
-        )
-    )
-    async def action_hold(
-        action: str,
-        classname: str = "",
-        pos: list[StrictFloat] | None = None,
-        radius: StrictFloat = 5.0,
-        target: StrictStr = "world",
-        door_index: StrictInt | None = None,
-        component_index: StrictInt | None = None,
-        cursor_pos: list[StrictFloat] | None = None,
+        hold: StrictBool = False,
         hold_timeout_s: StrictFloat = 30.0,
-        timeout_s: StrictFloat = 45.0,
+        timeout_s: StrictFloat | None = None,
     ) -> dict[str, Any]:
-        hold_value, timeout_value = validate_hold_budget(hold_timeout_s, timeout_s)
+        if not hold:
+            if hold_timeout_s != 30.0:
+                raise ToolError("bad_args: hold_timeout_s only applies to hold=True")
+            parsed = parse_action_selector(
+                action,
+                classname,
+                pos,
+                radius,
+                target,
+                door_index,
+                component_index,
+                cursor_pos,
+            )
+            if parsed.announce is not None:
+                announced = False
+                try:
+                    status = await runtime.bridge_status_payload()
+                    if isinstance(status, dict) and status.get("no_bridge") is True:
+                        # No bridge answers the announcement; send the command and
+                        # let the daemon name lease_required or bridge_disabled.
+                        announced = True
+                    else:
+                        announced = _client_peer_announces_command(status, parsed.announce)
+                except Exception:
+                    announced = False
+                if not announced:
+                    raise ToolError(parsed.unsupported or "target_not_supported")
+            async with runtime.tool_lock:
+                result = await runtime.call_bridge(
+                    parsed.command,
+                    parsed.args,
+                    "client",
+                    _timeout(DEFAULT_TOOL_TIMEOUT_S if timeout_s is None else timeout_s),
+                )
+            if parsed.echo_key is not None:
+                echoed = result.get(parsed.echo_key) if isinstance(result, dict) else None
+                if echoed != parsed.echo_value:
+                    raise ToolError(parsed.unsupported or "target_not_supported")
+            return result
+        timeout_value = (
+            HOLD_CALL_TIMEOUT_DEFAULT_S if timeout_s is None else timeout_s
+        )
+        hold_value, timeout_value = validate_hold_budget(hold_timeout_s, timeout_value)
         deadline = time.monotonic() + timeout_value
 
         def remaining() -> float:
@@ -15699,7 +15855,12 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     _patch_mode_enum_from_authority(app, "dayz_test_run")
     _describe_run_parameters(app, "dayz_test_run")
     for _closed_tool in _CLOSED_SCHEMA_TOOLS:
-        _patch_closed_tool_schema(app, _closed_tool)
+        _patch_closed_tool_schema(
+            app, _closed_tool, _bot_arguments if _closed_tool == "bot" else None
+        )
+    for _merged_tool, _arguments in _VARIANT_ARGUMENTS.items():
+        # One variant drops unknown keys, so the published schema allows them.
+        _patch_closed_tool_schema(app, _merged_tool, _arguments, publish_closed=False)
     _patch_ui_menu_map_bad_args(app)
     _patch_public_argument_alias(app, "scene_raycast", "from_pos", "from")
     _patch_public_argument_alias(app, "nav_path_query", "from_pos", "from")
@@ -15762,66 +15923,124 @@ _OPTIONAL_FOCUS_REQUIREMENT = (
 )
 
 
+def _bot_arguments(arguments: dict[str, Any]) -> frozenset[str]:
+    shared = frozenset({"op", "object_id", "timeout_s"})
+    return shared if arguments.get("op") == "stop" else shared | {"action", "ttl_s"}
+
+
+def _npc_drive_arguments(arguments: dict[str, Any]) -> frozenset[str] | None:
+    # A mistyped key (heading_deg=, timeout=) must not walk a survivor on defaults.
+    if arguments.get("object_id", 0) == 0:
+        return None
+    return frozenset({"object_id", "heading", "speed", "mode", "timeout_s"})
+
+
+def _ui_menu_set_arguments(arguments: dict[str, Any]) -> frozenset[str] | None:
+    # A mistyped key (centre= for center=) must not move the map on the scale alone.
+    if arguments.get("menu") == "pause":
+        return None
+    return frozenset({"menu", "open", "scale", "center", "timeout_s"})
+
+
+def _world_spawn_arguments(arguments: dict[str, Any]) -> frozenset[str] | None:
+    # A mistyped scene_id key must not create a batch outside its scene.
+    if arguments.get("items") is None:
+        return None
+    return frozenset({"items", "per_tick", "scene_id", "timeout_s"})
+
+
+# Merged tools with one variant that refuses unknown keys and one that drops them:
+# the arguments of the variant called, or None when it drops them.
+_VARIANT_ARGUMENTS = {
+    "npc_drive": _npc_drive_arguments,
+    "ui_menu_set": _ui_menu_set_arguments,
+    "world_spawn": _world_spawn_arguments,
+}
+
+
+def _ui_map_wire_args(
+    scale: object, center: object
+) -> dict[str, Any]:
+    """The ui_map_set wire args, or bad_args from the scale/center rules."""
+    if scale is None and center is None:
+        raise ToolError(_bad_args("scale", scale, "give scale, center, or both"))
+    args: dict[str, Any] = {}
+    if scale is not None:
+        if (
+            isinstance(scale, bool)
+            or not isinstance(scale, (int, float))
+            or not math.isfinite(float(scale))
+            or float(scale) <= 0.0
+        ):
+            raise ToolError(_bad_args("scale", scale, "be a finite number above 0"))
+        args["scale"] = float(scale)
+    if center is not None:
+        if (
+            not isinstance(center, (list, tuple))
+            or len(center) != 2
+            or any(
+                isinstance(component, bool)
+                or not isinstance(component, (int, float))
+                or not math.isfinite(float(component))
+                for component in center
+            )
+        ):
+            raise ToolError(_bad_args("center", center, "be [x, z] finite numbers"))
+        args["center"] = [float(center[0]), float(center[1])]
+    return args
+
+
 def _patch_ui_menu_map_bad_args(app: FastMCP) -> None:
     # d4b4: the Literal/StrictBool/StrictFloat schemas refuse a bad menu,
     # open, scale or center component with a bare validation error. The
     # brief's daemon error for them is bad_args, so name it here, before
     # Pydantic validation, for the values that are present. Missing keys,
     # ranges and finiteness stay with the schema and the handler.
-    for tool_name in ("ui_menu_set", "ui_map_set"):
-        tool = app._tool_manager.get_tool(tool_name)  # type: ignore[attr-defined]
-        if tool is None:
-            raise RuntimeError(f"missing tool {tool_name}")
-        original = tool.fn_metadata.call_fn_with_arg_validation
+    tool = app._tool_manager.get_tool("ui_menu_set")  # type: ignore[attr-defined]
+    if tool is None:
+        raise RuntimeError("missing tool ui_menu_set")
+    original = tool.fn_metadata.call_fn_with_arg_validation
 
-        async def patched(
-            fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly,
-            _original=original, _tool_name=tool_name,
-        ):
-            if isinstance(arguments_to_validate, dict):
-                if _tool_name == "ui_menu_set":
-                    if "menu" in arguments_to_validate:
-                        menu = arguments_to_validate["menu"]
-                        if not isinstance(menu, str) or menu not in UI_MENU_NAMES:
-                            raise ToolError(_bad_args("menu", menu, "be 'map'"))
-                    if "open" in arguments_to_validate:
-                        open_value = arguments_to_validate["open"]
-                        if not isinstance(open_value, bool):
-                            raise ToolError(
-                                _bad_args("open", open_value, "be a bool")
-                            )
-                else:
-                    if "scale" in arguments_to_validate:
-                        scale = arguments_to_validate["scale"]
-                        if scale is not None and (
-                            isinstance(scale, bool)
-                            or not isinstance(scale, (int, float))
-                        ):
-                            raise ToolError(
-                                _bad_args(
-                                    "scale", scale, "be a finite number above 0"
-                                )
-                            )
-                    if "center" in arguments_to_validate:
-                        center = arguments_to_validate["center"]
-                        if center is not None and (
-                            not isinstance(center, (list, tuple))
-                            or any(
-                                isinstance(component, bool)
-                                or not isinstance(component, (int, float))
-                                for component in center
-                            )
-                        ):
-                            raise ToolError(
-                                _bad_args(
-                                    "center", center, "be [x, z] finite numbers"
-                                )
-                            )
-            return await _original(
-                fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly
-            )
+    async def patched(
+        fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly,
+        _original=original,
+    ):
+        if isinstance(arguments_to_validate, dict):
+            if "menu" in arguments_to_validate:
+                menu = arguments_to_validate["menu"]
+                if not isinstance(menu, str) or menu not in UI_MENU_NAMES:
+                    raise ToolError(_bad_args("menu", menu, "be 'map' or 'pause'"))
+            if "open" in arguments_to_validate:
+                open_value = arguments_to_validate["open"]
+                if not isinstance(open_value, bool):
+                    raise ToolError(_bad_args("open", open_value, "be a bool"))
+            if "scale" in arguments_to_validate:
+                scale = arguments_to_validate["scale"]
+                if scale is not None and (
+                    isinstance(scale, bool)
+                    or not isinstance(scale, (int, float))
+                ):
+                    raise ToolError(
+                        _bad_args("scale", scale, "be a finite number above 0")
+                    )
+            if "center" in arguments_to_validate:
+                center = arguments_to_validate["center"]
+                if center is not None and (
+                    not isinstance(center, (list, tuple))
+                    or any(
+                        isinstance(component, bool)
+                        or not isinstance(component, (int, float))
+                        for component in center
+                    )
+                ):
+                    raise ToolError(
+                        _bad_args("center", center, "be [x, z] finite numbers")
+                    )
+        return await _original(
+            fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly
+        )
 
-        object.__setattr__(tool.fn_metadata, "call_fn_with_arg_validation", patched)
+    object.__setattr__(tool.fn_metadata, "call_fn_with_arg_validation", patched)
 
 
 def _patch_optional_focus_bool_bad_args(app: FastMCP, tool_name: str) -> None:

@@ -184,16 +184,16 @@ class FbDeb907a1SourceContractTest(unittest.TestCase):
         self.assertIn("return", finder)
         self.assertGreater(finder.rfind("return"), while_at.start())
 
-    def test_fb_deb9_07a1_vehicle_get_in_client_description_names_nearest_to_pos(
+    def test_fb_deb9_07a1_vehicle_enter_client_authority_names_nearest_to_pos(
         self,
     ) -> None:
         source = SERVER_PY.read_text(encoding="utf-8")
-        func = re.search(r"async def vehicle_get_in_client\s*\(", source)
+        func = re.search(r"async def vehicle_enter\s*\(", source)
         self.assertIsNotNone(func)
         deco = source.rfind("@app.tool", 0, func.start())
         self.assertGreaterEqual(deco, 0)
         description = source[deco : func.start()]
-        self.assertIn("Seat the connected", description)
+        self.assertIn("seats the connected", description)
         self.assertIn("nearby vehicle", description)
         self.assertIn("nearest to pos", description)
         self.assertIn("search radius", description)

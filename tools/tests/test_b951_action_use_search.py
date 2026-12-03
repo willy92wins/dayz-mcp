@@ -333,11 +333,11 @@ class SearchReportDescriptionTest(unittest.TestCase):
             with self.subTest(part=part):
                 self.assertIn(part, description)
 
-    def test_action_hold_names_the_code(self) -> None:
+    def test_action_use_hold_names_the_code(self) -> None:
         self.assertIn(
             "A world target the client's search does not find answers target_not_found "
             "with the same observed= as action_use",
-            self._description("action_hold"),
+            self._description("action_use"),
         )
 
 

@@ -38,27 +38,25 @@ class VehicleDeleteContractTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(peer_for_command(verb), peer)
                 self.assertEqual(validate_command_args(verb, args), (True, None))
                 self.assertEqual(
-                    set(self.tools[verb].parameters["properties"]),
-                    set(args) | {"timeout_s"},
-                )
-                self.assertEqual(
                     validate_command_args(verb, {**args, "eject": False}),
                     (False, "bad_args"),
                 )
+        self.assertEqual(
+            set(self.tools["object_delete"].parameters["properties"]),
+            {"object_id", "scene_id", "timeout_s"},
+        )
         self.assertEqual(peer_for_command("vehicle_release"), "client")
         self.assertEqual(validate_command_args("vehicle_release", {}), (True, None))
 
     def test_delete_descriptions_explain_all_crew_fail_closed_and_delay(self) -> None:
-        for verb in ("object_delete", "scene_clear"):
-            with self.subTest(verb=verb):
-                description = self.tools[verb].description
-                self.assertIn("all crew positions", description)
-                self.assertIn("vehicle_eject_failed", description)
-                self.assertIn("later server tick", description)
-                self.assertIn("5 s", description)
-        self.assertIn("registry id", self.tools["object_delete"].description)
-        self.assertIn("scene_shared", self.tools["scene_clear"].description)
-        self.assertIn("deletes nothing", self.tools["scene_clear"].description)
+        description = self.tools["object_delete"].description
+        self.assertIn("all crew positions", description)
+        self.assertIn("vehicle_eject_failed", description)
+        self.assertIn("later server tick", description)
+        self.assertIn("5 s", description)
+        self.assertIn("registry id", description)
+        self.assertIn("scene_shared", description)
+        self.assertIn("deletes nothing", description)
 
     def test_release_description_does_not_promise_a_dismount(self) -> None:
         description = self.tools["vehicle_control"].description
@@ -191,7 +189,9 @@ class VehicleDeleteContractTest(unittest.IsolatedAsyncioTestCase):
             patch.object(self.runtime, "call_bridge", new=call),
         ):
             actual = _content_json(
-                await self.app.call_tool("scene_clear", {"scene_id": "vehicles", "timeout_s": 8.0})
+                await self.app.call_tool(
+                    "object_delete", {"scene_id": "vehicles", "timeout_s": 8.0}
+                )
             )
         self.assertEqual([(item.args, item.kwargs) for item in call.await_args_list], [
             (("vehicle_telemetry", {}, "client", 8.0), {}),

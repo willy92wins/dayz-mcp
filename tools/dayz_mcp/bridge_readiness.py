@@ -641,15 +641,15 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
         "ai_group_release": None,  # internal: the broker's abandoned-spawn cleanup
         "ai_group_spawn": "ai_group_spawn",
         "ai_group_state": "ai_group_state",
-        "bot_start": "bot_start",
-        "bot_stop": "bot_stop",
+        "bot_start": "bot",
+        "bot_stop": "bot",
         "entities_query": "entities_query",
         "exec_enforce": None,  # not a public tool by decision
         "lease_close": None,  # internal: broker lease close, not a public tool
         "hands_attach": None,  # sent by inventory_move with item_object_id=0
         "hands_take": None,  # no tool sends it since the hands_take tool was removed
-        "infected_drive": "infected_drive",
-        "inventory_attach": "inventory_attach",
+        "infected_drive": "npc_drive",
+        "inventory_attach": None,  # sent by inventory_give dest=attachment or cargo
         "inventory_give": "inventory_give",
         "inventory_move": "inventory_move",
         "loadout_apply": "loadout_apply",
@@ -675,12 +675,12 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
         "query_all_players": "query_all_players",
         "query_get_in_condition": "query_get_in_condition",
         "query_player_state": "query_player_state",
-        "scene_clear": "scene_clear",
+        "scene_clear": None,  # sent by object_delete with scene_id
         "scene_entities": "scene_entities",
         "scene_raycast": "scene_raycast",
         "server_perf": "server_perf",
         "surface_query": "surface_query",
-        "survivor_drive": "survivor_drive",
+        "survivor_drive": "npc_drive",
         "survivor_drive_release": None,  # internal: the broker's drive cleanup
         "telemetry_read": "telemetry_read",
         "vehicle_door": "vehicle_door",
@@ -689,14 +689,14 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
         "weapon_state": "weapon_state",
         "action_cursor_ids": None,
         "world_spawn": "world_spawn",
-        "world_spawn_batch": "world_spawn_batch",
+        "world_spawn_batch": None,  # sent by world_spawn with items
         "world_time_get": "world_time_get",
         "world_time_set": "world_time_set",
         "world_weather_set": "world_weather_set",
     },
     "client": {
         "action_cursor": "action_cursor",
-        "action_hold": "action_hold",
+        "action_hold": None,  # sent by action_use hold=true
         "action_hold_cancel": "",
         "action_use": "action_use",
         "action_use_component": "action_use",
@@ -734,14 +734,14 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
         "ui_click": "ui_click",
         "ui_dialog": "ui_dialog",
         "ui_focus": "ui_focus",
-        "ui_map_set": "ui_map_set",
+        "ui_map_set": None,  # sent by ui_menu_set with scale or center
         "ui_menu_set": "ui_menu_set",
-        "ui_pause": "ui_pause",
+        "ui_pause": None,  # sent by ui_menu_set menu=pause
         "ui_reload_layout": "ui_reload_layout",
         "ui_set_text": "ui_set_text",
         "ui_tree": "ui_tree",
         "vehicle_control": "vehicle_control",
-        "vehicle_get_in_client": "vehicle_get_in_client",
+        "vehicle_get_in_client": "vehicle_enter",
         "vehicle_release": None,  # sent by vehicle_control release=true
         "vehicle_telemetry": "vehicle_telemetry",
         "vehicle_trace": "vehicle_trace",
@@ -753,13 +753,22 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
 }
 
 
-# peer -> surviving tool -> bridge command it also needs announced.
-_TOOL_NEEDS_COMMAND: dict[str, dict[str, str]] = {
-    "server": {"inventory_move": "hands_attach"},
+# peer -> tool -> bridge commands it sends that it also needs announced.
+_TOOL_NEEDS_COMMAND: dict[str, dict[str, tuple[str, ...]]] = {
+    "server": {
+        "bot": ("bot_start", "bot_stop"),
+        "inventory_give": ("inventory_attach",),
+        "inventory_move": ("hands_attach",),
+        "npc_drive": ("infected_drive", "survivor_drive"),
+        "object_delete": ("scene_clear",),
+        "world_spawn": ("world_spawn_batch",),
+    },
     "client": {
-        "camera_path_play": "camera_path_release",
-        "camera_set": "camera_set_focus",
-        "vehicle_control": "vehicle_release",
+        "action_use": ("action_hold",),
+        "camera_path_play": ("camera_path_release",),
+        "camera_set": ("camera_set_focus",),
+        "ui_menu_set": ("ui_map_set", "ui_pause"),
+        "vehicle_control": ("vehicle_release",),
     },
 }
 
@@ -818,8 +827,8 @@ def _compare_bridge_capabilities(
     # The other rows are commands that used to front their own tool and are
     # now sent by a surviving one: a bridge that does not announce the command
     # still shows up as that tool not announced.
-    for tool, command in _TOOL_NEEDS_COMMAND.get(peer, {}).items():
-        if command not in announced_set:
+    for tool, commands in _TOOL_NEEDS_COMMAND.get(peer, {}).items():
+        if not announced_set.issuperset(commands):
             announced_tools.discard(tool)
     optional_tools = {
         mapping[item]

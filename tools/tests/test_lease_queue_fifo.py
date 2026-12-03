@@ -1282,8 +1282,8 @@ class Bug046DpfContractTests(unittest.TestCase):
         self.assertEqual(
             rows["H4"],
             {
-                "criterion": "Cola FIFO estricta salvo ventana de gracia post-TTL de 90 s en la que solo la identidad titular a t=TTL puede acquire/wait-claim si a t=TTL tenía un RUNNING propio (snapshot antes de release_owner); el token sigue inválido a 120 s; extraños solo promocionan con session_wait vivo después de la gracia; como máximo 1 reacquire preferente consecutivo cuando la cola no está vacía; `acquire` idempotente. El TTL de 120 s no se extiende por lecturas del owner: hace falta `session_heartbeat` o una mutación. Un daemon anterior todavía renueva esas lecturas; el comportamiento nuevo exige este daemon.",
-                "verification": "A→B→C, ticket duplicado no duplica posición, reloj inyectable 119/120/121 s; release/expiry sin `session_wait` vivo no conceden leases; gracia 90 s con probe de RUNNING; B no 200 durante la ventana. Lectura de owner a t=119 y mutación en el vencimiento original → `lease_expired` salvo heartbeat explícito.",
+                "criterion": "Cola FIFO estricta salvo ventana de gracia post-TTL de 90 s en la que solo la identidad titular a t=TTL puede acquire/wait-claim si a t=TTL tenía un RUNNING propio (snapshot antes de release_owner); el token sigue inválido a 120 s; extraños solo promocionan con session_ticket(op=\"wait\") vivo después de la gracia; como máximo 1 reacquire preferente consecutivo cuando la cola no está vacía; `acquire` idempotente. El TTL de 120 s no se extiende por lecturas del owner: hace falta `session_heartbeat` o una mutación. Un daemon anterior todavía renueva esas lecturas; el comportamiento nuevo exige este daemon.",
+                "verification": "A→B→C, ticket duplicado no duplica posición, reloj inyectable 119/120/121 s; release/expiry sin `session_ticket(op=\"wait\")` vivo no conceden leases; gracia 90 s con probe de RUNNING; B no 200 durante la ventana. Lectura de owner a t=119 y mutación en el vencimiento original → `lease_expired` salvo heartbeat explícito.",
                 "state": "✓ offline",
             },
         )
@@ -1291,7 +1291,7 @@ class Bug046DpfContractTests(unittest.TestCase):
             rows["H9"],
             {
                 "criterion": "Adquisición en espera request-bound y liveness de cola",
-                "verification": "`session_acquire_wait` request-bound nunca devuelve `queued`; timeout/cancel no deja ticket/lease oculto; sólo `session_wait` vivo promueve cabeza; release/expiry no hacen grant ciego; launcher nativo/neutral respecto al consumidor, registrado (path+SHA, sin identidad/token), no autoriza PowerShell ni `.ps1`; gate local `fifo_grants_without_live_wait=0`; gate real 2 Claude+2 Codex abierto hasta proveniencia externa",
+                "verification": "`session_acquire_wait` request-bound nunca devuelve `queued`; timeout/cancel no deja ticket/lease oculto; sólo `session_ticket(op=\"wait\")` vivo promueve cabeza; release/expiry no hacen grant ciego; launcher nativo/neutral respecto al consumidor, registrado (path+SHA, sin identidad/token), no autoriza PowerShell ni `.ps1`; gate local `fifo_grants_without_live_wait=0`; gate real 2 Claude+2 Codex abierto hasta proveniencia externa",
                 "state": "✓ offline + gate real 2 Claude + 2 Codex (2026-09-30: `fifo_grants_without_live_wait=0` en 17 grants; cancelación y timeout sin ticket ni lease ocultos)",
             },
         )

@@ -1,6 +1,6 @@
 """Install the fast-tier desktop-gate guard, a Steam view, a Steam manifest observation and a bridge PBO reader that read nothing, before any test module imports.
 
-session_acquire, session_acquire_wait and session_status observe this app's
+session_ticket, session_acquire_wait and session_status observe this app's
 view of Steam (server.observe_app_steam_view), which on Windows reads WMI and
 the process list. Every test gets a view that agrees instead; a test of the
 observation patches its own. The same tools read Steam's appmanifest for DayZ

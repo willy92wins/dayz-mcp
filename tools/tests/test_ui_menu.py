@@ -1301,11 +1301,11 @@ class UiMenuEnforceTest(unittest.TestCase):
         self.assertNotIn(MENU_COMMAND, _source(SERVER_BRIDGE_PATH))
         self.assertNotIn(MAP_COMMAND, _source(SERVER_BRIDGE_PATH))
         fixture = json.loads(CENSUS_FIXTURE.read_text(encoding="utf-8"))
-        for command in (MENU_COMMAND, MAP_COMMAND):
+        for command, tool in ((MENU_COMMAND, MENU_COMMAND), (MAP_COMMAND, None)):
             self.assertNotIn(command, fixture["peers"]["server"])
-            self.assertEqual(fixture["peers"]["client"].get(command), command)
+            self.assertEqual(fixture["peers"]["client"][command], tool)
             self.assertNotIn(command, _BRIDGE_COMMAND_TOOLS["server"])
-            self.assertEqual(_BRIDGE_COMMAND_TOOLS["client"].get(command), command)
+            self.assertEqual(_BRIDGE_COMMAND_TOOLS["client"][command], tool)
             self.assertNotIn(command, server.SERVER_ARG_CONTRACT)
 
 
@@ -1452,15 +1452,6 @@ class UiMenuToolTest(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIn(phrase, description)
         self.assertNotIn("ExpansionMapMenu", description)
-        schema = menu_tool.inputSchema
-        self.assertEqual(set(schema["properties"]), {"menu", "open", "timeout_s"})
-        self.assertEqual(set(schema.get("required") or []), {"menu", "open"})
-        self.assertIs(schema.get("additionalProperties"), False)
-        self.assertIn(MENU_COMMAND, server._CLOSED_SCHEMA_TOOLS)
-
-        map_tool = await self._fn(MAP_COMMAND)
-        map_description = map_tool.description or ""
-        self.assertTrue(map_description.startswith(LEASE_TOOL_LINE), map_description)
         for phrase in (
             "SetScale and SetMapPos",
             "MapWidget",
@@ -1477,18 +1468,25 @@ class UiMenuToolTest(unittest.IsolatedAsyncioTestCase):
             "answers ui_map_not_set with the centre the map kept",
             "bridge_capability_missing",
             "Only MENU_MAP is covered",
-            "the lease close closes a map ui_menu_set opened",
+            "If the second one fails, its error is returned and the map is not closed again.",
             "a class a mod creates for MENU_MAP keeps working",
             "a mod map opened with another menu id, such as Expansion's, "
             "is not seen by this tool",
+            "Close it with ui_click on continuebtn",
+            "like Esc",
         ):
-            self.assertIn(phrase, map_description)
-        self.assertNotIn("ExpansionMapMenu", map_description)
-        map_schema = map_tool.inputSchema
-        self.assertEqual(set(map_schema["properties"]), {"scale", "center", "timeout_s"})
-        self.assertEqual(map_schema.get("required") or [], [])
-        self.assertIs(map_schema.get("additionalProperties"), False)
-        self.assertIn(MAP_COMMAND, server._CLOSED_SCHEMA_TOOLS)
+            self.assertIn(phrase, description)
+        self.assertNotIn("ExpansionMapMenu", description)
+        schema = menu_tool.inputSchema
+        self.assertEqual(
+            set(schema["properties"]),
+            {"menu", "open", "scale", "center", "timeout_s"},
+        )
+        self.assertEqual(set(schema.get("required") or []), {"menu"})
+        # menu=pause drops unknown keys, so only the handler refuses them for the map.
+        self.assertNotIn("additionalProperties", schema)
+        self.assertIn(MENU_COMMAND, server._VARIANT_ARGUMENTS)
+        self.assertNotIn(MAP_COMMAND, server._CLOSED_SCHEMA_TOOLS)
 
     async def test_ui_menu_set_forwards_open_and_close(self) -> None:
         for open_value in (True, False):
@@ -1507,7 +1505,7 @@ class UiMenuToolTest(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(_tool_json(raw), reply)
 
-    async def test_ui_map_set_forwards_scale_centre_and_both(self) -> None:
+    async def test_ui_menu_set_forwards_map_scale_centre_and_both(self) -> None:
         for arguments, wire in (
             ({"scale": 1.5}, {"scale": 1.5}),
             ({"center": [100.0, 200.0]}, {"center": [100.0, 200.0]}),
@@ -1517,13 +1515,29 @@ class UiMenuToolTest(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             with self.subTest(arguments=arguments):
-                call = AsyncMock(return_value={"ok": 1, "ui_map": {}})
+                call = AsyncMock(side_effect=[
+                    {"ok": 1, "ui_menu": {"menu": "map", "open_after": 1}},
+                    {"ok": 1, "ui_map": {}},
+                ])
                 with patch.object(self.runtime, "call_bridge", new=call):
-                    await self.app.call_tool(MAP_COMMAND, arguments)
+                    await self.app.call_tool(
+                        MENU_COMMAND,
+                        {"menu": "map", "open": True, **arguments},
+                    )
                 expected_timeout = arguments.get("timeout_s", DEFAULT_TOOL_TIMEOUT_S)
-                call.assert_awaited_once_with(
-                    MAP_COMMAND, wire, "client", expected_timeout
+                self.assertEqual(call.await_count, 2)
+                first = call.await_args_list[0]
+                second = call.await_args_list[1]
+                self.assertEqual(
+                    first.args,
+                    (MENU_COMMAND, {"menu": "map", "open": True}, "client",
+                     expected_timeout),
                 )
+                self.assertEqual(second.args[0], MAP_COMMAND)
+                self.assertEqual(second.args[1], wire)
+                self.assertEqual(second.args[2], "client")
+                self.assertGreater(second.args[3], 0.0)
+                self.assertLessEqual(second.args[3], expected_timeout)
 
     async def test_ui_menu_set_bad_args_never_reach_the_bridge(self) -> None:
         # Through the public entry (app.call_tool), not tool.fn: the
@@ -1539,6 +1553,9 @@ class UiMenuToolTest(unittest.IsolatedAsyncioTestCase):
             {"menu": "map", "open": "true"},
             {"menu": "map", "open": None},
             {"menu": "map", "open": True, "extra": 1},
+            {"menu": "pause", "open": False},
+            {"menu": "pause", "scale": 1.0},
+            {"menu": "pause", "center": [1.0, 2.0]},
         )
         with patch.object(self.runtime, "call_bridge", new=call):
             for arguments in bad_calls:
@@ -1548,29 +1565,30 @@ class UiMenuToolTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("bad_args", str(raised.exception))
         call.assert_not_awaited()
 
-    async def test_ui_map_set_bad_args_never_reach_the_bridge(self) -> None:
+    async def test_ui_menu_set_map_parameter_errors_never_reach_the_bridge(self) -> None:
         call = AsyncMock(return_value={"ok": 1})
         bad_calls = (
-            {},
-            {"scale": 0},
-            {"scale": -1},
-            {"scale": math.nan},
-            {"scale": math.inf},
-            {"scale": "1"},
-            {"scale": True},
-            {"center": [100.0]},
-            {"center": [1.0, 2.0, 3.0]},
-            {"center": [1.0, math.inf]},
-            {"center": [math.nan, 2.0]},
-            {"center": [True, 200.0]},
-            {"center": ["100", 200.0]},
-            {"scale": 0.5, "centre": [100.0, 200.0]},
+            {"menu": "map", "open": True, "scale": 0},
+            {"menu": "map", "open": True, "scale": -1},
+            {"menu": "map", "open": True, "scale": math.nan},
+            {"menu": "map", "open": True, "scale": math.inf},
+            {"menu": "map", "open": True, "scale": "1"},
+            {"menu": "map", "open": True, "scale": True},
+            {"menu": "map", "open": True, "center": [100.0]},
+            {"menu": "map", "open": True, "center": [1.0, 2.0, 3.0]},
+            {"menu": "map", "open": True, "center": [1.0, math.inf]},
+            {"menu": "map", "open": True, "center": [math.nan, 2.0]},
+            {"menu": "map", "open": True, "center": [True, 200.0]},
+            {"menu": "map", "open": True, "center": ["100", 200.0]},
+            {"menu": "map", "open": True, "scale": 0.5, "centre": [100.0, 200.0]},
+            {"menu": "map", "open": False, "scale": 0.5},
+            {"menu": "map", "open": False, "center": [1.0, 2.0]},
         )
         with patch.object(self.runtime, "call_bridge", new=call):
             for arguments in bad_calls:
                 with self.subTest(arguments=arguments):
                     with self.assertRaises(ToolError) as raised:
-                        await self.app.call_tool(MAP_COMMAND, arguments)
+                        await self.app.call_tool(MENU_COMMAND, arguments)
                     self.assertIn("bad_args", str(raised.exception))
         call.assert_not_awaited()
 
@@ -3599,20 +3617,27 @@ class UiMenuMapErrorDetailTest(unittest.TestCase):
             )
 
 
-def _fake_state(result: dict[str, Any]) -> SimpleNamespace:
+def _fake_state(result: dict[str, Any] | list[dict[str, Any]]) -> SimpleNamespace:
     # Copied from test_ui_error_diagnostics.py (_fake_state): test
-    # modules must not import each other (test_suite_structure).
+    # modules must not import each other (test_suite_structure). A list
+    # answers the calls of one tool in order (open the map, then set it).
+    pending = [dict(item) for item in result] if isinstance(result, list) else [dict(result)]
+
+    def take_result(command_id: int, remove: bool = False) -> dict[str, Any] | None:
+        return pending.pop(0) if pending else None
+
     return SimpleNamespace(
         status_snapshot=loopback.ServerState("k").status_snapshot,
         daemon_generation="test-generation",
         enqueue_command=lambda *args, **kwargs: (200, {"id": 41}),
-        take_result=lambda command_id, remove=False: dict(result),
+        take_result=take_result,
         abandon_command=lambda *args, **kwargs: None,
     )
 
 
 async def _wire_error_text(
-    tool: str, arguments: dict[str, Any], result: dict[str, Any]
+    tool: str, arguments: dict[str, Any],
+    result: dict[str, Any] | list[dict[str, Any]],
 ) -> str:
     """Copied from test_ui_error_diagnostics.py (_wire_error_text)."""
     app, runtime = build_app(ServerConfig(key="k", port=0, log_sink=lambda _m: None))
@@ -3642,12 +3667,12 @@ class UiMenuMapErrorWireTest(unittest.IsolatedAsyncioTestCase):
             "menu_id_before=22 menu_id_after=22",
         )
         text = await _wire_error_text(
-            MAP_COMMAND,
-            {"scale": 1.0, "center": [4000.0, 10000.0]},
-            _MAP_NOT_SET_RESULT,
+            MENU_COMMAND,
+            {"menu": "map", "open": True, "scale": 1.0, "center": [4000.0, 10000.0]},
+            [{"ok": 1, "ui_menu": {"menu": "map", "open_after": 1}}, _MAP_NOT_SET_RESULT],
         )
         self.assertEqual(
-            text, f"Error executing tool ui_map_set: {_MAP_NOT_SET_TEXT}"
+            text, f"Error executing tool ui_menu_set: {_MAP_NOT_SET_TEXT}"
         )
         # Negative control: with the new branch bypassed the same calls
         # give the bare code.
@@ -3662,12 +3687,14 @@ class UiMenuMapErrorWireTest(unittest.IsolatedAsyncioTestCase):
                 text, "Error executing tool ui_menu_set: ui_menu_not_closed"
             )
             text = await _wire_error_text(
-                MAP_COMMAND,
-                {"scale": 1.0, "center": [4000.0, 10000.0]},
-                _MAP_NOT_SET_RESULT,
+                MENU_COMMAND,
+                {"menu": "map", "open": True, "scale": 1.0,
+                 "center": [4000.0, 10000.0]},
+                [{"ok": 1, "ui_menu": {"menu": "map", "open_after": 1}},
+                 _MAP_NOT_SET_RESULT],
             )
             self.assertEqual(
-                text, "Error executing tool ui_map_set: ui_map_not_set"
+                text, "Error executing tool ui_menu_set: ui_map_not_set"
             )
 
 

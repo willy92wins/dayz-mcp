@@ -173,13 +173,12 @@ review.
   the capture token or a request secret to ``sys.stderr`` or to the daemon
   ``log_sink``; the stdlib ``BaseHTTPRequestHandler.log_message`` must be
   silenced. The token is never in the daemon log either.
-- MCP tools: ``http_capture_start``, ``http_capture_read`` and
-  ``http_capture_stop`` are registered by ``server.build_app`` like
-  ``logs_since``, are in ``tool_catalog._INITIAL_CATALOG_NAMES`` (no lease),
-  and in client mode go to the daemon through ``ControlClient`` methods named
+- MCP tool: ``http_capture`` is registered by ``server.build_app`` like
+  ``logs_since``, is in ``tool_catalog._INITIAL_CATALOG_NAMES`` (no lease),
+  and in client mode goes to the daemon through ``ControlClient`` methods named
   ``http_capture_start``, ``http_capture_read`` and ``http_capture_stop``
   (like ``client_dumps_*``) that post to ``/http-capture`` with
-  ``op`` ``start``, ``read`` or ``stop``. Only the names are pinned.
+  ``op`` ``start``, ``read`` or ``stop``. Only the public tool name is pinned.
 - N5 waits, bounded, until the sink can hold ``MAX_IN_FLIGHT`` requests at
   once again (so every slow handler has finished) before its final reads.
 
@@ -302,7 +301,8 @@ MAX_PAGE_BODY_BYTES = 256 * 1024
 RETENTION_AFTER_STOP_S = 600
 RULE_STATUSES = (200, 201, 202, 400, 401, 403, 404, 409, 422, 429, 500, 502, 503)
 UNKNOWN_CAPTURE = "unknown_capture"
-CAPTURE_TOOLS = ("http_capture_start", "http_capture_read", "http_capture_stop")
+CAPTURE_TOOL = "http_capture"
+CAPTURE_METHODS = ("http_capture_start", "http_capture_read", "http_capture_stop")
 CT_OCTET = "Content-Type: application/octet-stream"
 UUID36 = "00000000-0000-4000-8000-0000000000f0"
 WALL_START = 1_800_000_000.0
@@ -2542,7 +2542,7 @@ class HttpCaptureToolsTest(unittest.TestCase):
     own because the names are missing. Nothing new is imported at module level.
     """
 
-    def test_p15_server_registers_the_three_capture_tools_like_logs_since(self) -> None:
+    def test_p15_server_registers_the_capture_tool_like_logs_since(self) -> None:
         os.environ.setdefault(
             "LOCALAPPDATA", str(Path(tempfile.gettempdir()) / "dayz-mcp-localapp")
         )
@@ -2550,23 +2550,21 @@ class HttpCaptureToolsTest(unittest.TestCase):
         app, _runtime = server.build_app(server.ServerConfig(log_sink=lambda _message: None))
         names = {tool.name for tool in asyncio.run(app.list_tools())}
         self.assertIn("logs_since", names)
-        for name in CAPTURE_TOOLS:
-            with self.subTest(tool=name):
-                self.assertIn(name, names, f"{name} is not a registered MCP tool")
+        self.assertIn(CAPTURE_TOOL, names, f"{CAPTURE_TOOL} is not a registered MCP tool")
+        for name in CAPTURE_METHODS:
+            self.assertNotIn(name, names, f"{name} is no longer a registered MCP tool")
 
-    def test_p16_capture_tools_are_in_the_initial_catalog_without_a_lease(self) -> None:
+    def test_p16_capture_tool_is_in_the_initial_catalog_without_a_lease(self) -> None:
         catalog = importlib.import_module("dayz_mcp.tool_catalog")
         initial = catalog._INITIAL_CATALOG_NAMES
         self.assertIn("logs_since", initial)
-        for name in CAPTURE_TOOLS:
-            with self.subTest(tool=name):
-                self.assertIn(name, initial, f"{name} is not in the pre-lease catalog")
+        self.assertIn(CAPTURE_TOOL, initial, f"{CAPTURE_TOOL} is not in the pre-lease catalog")
 
     def test_p17_control_client_forwards_each_tool_to_http_capture(self) -> None:
         control = importlib.import_module("dayz_mcp.control_client")
         policy_mod = importlib.import_module("dayz_mcp.daemon_policy")
         client_cls = control.ControlClient
-        missing = [name for name in CAPTURE_TOOLS if not callable(getattr(client_cls, name, None))]
+        missing = [name for name in CAPTURE_METHODS if not callable(getattr(client_cls, name, None))]
         if missing:
             self.fail(f"ControlClient lacks {missing}; f078 forwards them like client_dumps_*")
         identity = control.ControlIdentity(
@@ -2605,6 +2603,36 @@ class HttpCaptureToolsTest(unittest.TestCase):
                     self.assertEqual(args[0], path)
                     self.assertIsInstance(payload, dict)
                     self.assertEqual(payload.get("op"), op)
+
+    def test_p18_other_variant_parameters_are_bad_args_before_the_sink(self) -> None:
+        server = importlib.import_module("dayz_mcp.server")
+        app, _runtime = server.build_app(
+            server.ServerConfig(log_sink=lambda _message: None)
+        )
+        cases = (
+            ("start", {"capture_id": "c1"}, "capture_id"),
+            ("start", {"since_seq": 1}, "since_seq"),
+            ("start", {"max_entries": 1}, "max_entries"),
+            ("read", {"capture_id": "c1", "ttl_s": 10}, "ttl_s"),
+            ("read", {"capture_id": "c1", "responses": []}, "responses"),
+            (
+                "read",
+                {"capture_id": "c1", "store_text_bodies": True},
+                "store_text_bodies",
+            ),
+            ("stop", {"capture_id": "c1", "ttl_s": 10}, "ttl_s"),
+            ("stop", {"capture_id": "c1", "since_seq": 1}, "since_seq"),
+            ("stop", {"capture_id": "c1", "max_entries": 1}, "max_entries"),
+        )
+        for op, arguments, field in cases:
+            with self.subTest(op=op, field=field):
+                with self.assertRaises(Exception) as raised:
+                    asyncio.run(
+                        app.call_tool("http_capture", {"op": op, **arguments})
+                    )
+                message = str(raised.exception)
+                self.assertIn(field, message)
+                self.assertIn("only applies to", message)
 
 
 if __name__ == "__main__":

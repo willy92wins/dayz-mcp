@@ -13,7 +13,7 @@ from dayz_mcp import server
 from tests._addon_paths import addon_root
 
 
-COMMAND = "inventory_attach"
+COMMAND = "inventory_give"
 BRIDGE_PATH = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
 MESSAGES_PATH = addon_root() / "scripts" / "5_Mission" / "MCPMessages.c"
 
@@ -92,15 +92,15 @@ class InventoryAttachItemIdToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("destination owner", attach)
         self.assertIn("same-run", attach)
         delete = await self._description("object_delete")
-        self.assertIn("inventory_attach.item_object_id", delete)
+        self.assertIn("inventory_give with dest='attachment' or 'cargo'", delete)
         self.assertIn("destination owner", delete)
         inspect = await self._description("object_inspect")
-        self.assertIn("inventory_attach.item_object_id", inspect)
+        self.assertIn("inventory_give with dest='attachment' or 'cargo'", inspect)
         move = await self._description("inventory_move")
         self.assertIn("item_object_id", move)
         self.assertIn("target_object_id", move)
         weapon = await self._description("weapon_state")
-        self.assertIn("inventory_attach", weapon)
+        self.assertIn("inventory_give", weapon)
 
     async def test_success_returns_distinct_child_id(self) -> None:
         app, runtime = self._app()

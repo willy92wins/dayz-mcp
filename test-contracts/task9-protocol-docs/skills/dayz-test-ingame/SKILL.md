@@ -59,8 +59,8 @@ El launcher oficial es Diag-only y aplica esta matriz:
 | Retail manual externo | Sesión abierta por el usuario fuera del launcher | Sin lifecycle de agente; activa cuarentena. |
 
 1. Ejecuta `session_status`; con cuarentena retail solo se permiten lecturas.
-2. Para launch, stop o cualquier mutación: `session_acquire` → `session_wait` (máximo 30 s por
-   llamada) → uso. Renueva con `session_heartbeat` solo durante trabajo exclusivo activo.
+2. Para launch, stop o cualquier mutación: `session_ticket(op="open", purpose=...)` → si quedó en cola,
+   `session_ticket(op="wait", ticket=...)` (máximo 30 s por llamada) → uso. Renueva con `session_heartbeat` solo durante trabajo exclusivo activo.
 3. El caller entrega lifecycle mediante `DAYZ_MCP_CLIENT_ID_JSON` y
    `DAYZ_MCP_LEASE_TOKEN`, solo en su entorno; nunca copies sus valores a argv, logs o handoff.
 4. Conserva el `run_id` devuelto. El mismo mod no concede ownership: stop/adopt requieren el

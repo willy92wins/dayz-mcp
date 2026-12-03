@@ -27,14 +27,11 @@ _INITIAL_CORE_NAMES = frozenset(
         "bridge_status",
         "dayz_knowledge_find",
         "dayz_knowledge_prepare",
-        "dayz_knowledge_show",
         "dayz_knowledge_status",
         "dayz_test_close",
         "dayz_test_run",
         "dayz_test_stop",
-        "http_capture_read",
-        "http_capture_start",
-        "http_capture_stop",
+        "http_capture",
         "pipeline_feedback",
         "pipeline_inbox",
         "pipeline_resolve",
@@ -341,6 +338,15 @@ def _flatten_admin_input_schema(schema: Any) -> dict[str, Any]:
     return flat_schema
 
 
+# The admin catalog lists only the one-object form of these two tools: the
+# parameters of the other form are not listed (items is a list of objects, which
+# a flat schema would show as strings) and the one-object ones stay required.
+_ADMIN_ONE_OBJECT_FORM: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
+    "world_spawn": (frozenset({"items", "per_tick"}), ("type", "pos")),
+    "object_delete": (frozenset({"scene_id"}), ("object_id",)),
+}
+
+
 def _admin_catalog(tools: list[Any]) -> list[Any]:
     """The listed admin catalog: one sentence and a flat schema per tool.
 
@@ -359,6 +365,11 @@ def _admin_catalog(tools: list[Any]) -> list[Any]:
         if not isinstance(schema, dict):
             schema = getattr(tool, "parameters", None)
         flat_schema = _flatten_admin_input_schema(schema)
+        if name in _ADMIN_ONE_OBJECT_FORM:
+            unlisted, required = _ADMIN_ONE_OBJECT_FORM[name]
+            for parameter in unlisted:
+                flat_schema["properties"].pop(parameter, None)
+            flat_schema["required"] = list(required)
         if name == "wait_for":
             # entity is a nested object, so it is not listed; the
             # condition that needs it is not listed either.

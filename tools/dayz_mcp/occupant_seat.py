@@ -1,6 +1,6 @@
 """Client-owned seated occupant predicate for player_teleport.
 
-vehicle_get_in_client transfers ownership to the client. A server
+vehicle_enter(authority="client") transfers ownership to the client. A server
 SetTransform of that transport desyncs the owning client
 (fb-20260915-014733-81f3). Authority-owned seating still moves the
 transport; an unreadable telemetry payload is not treated as seated.
@@ -18,7 +18,7 @@ def _wire_bool(value: object) -> bool | None:
 
 
 def occupant_client_seated(telemetry: object) -> bool:
-    """True when the client owns a seated occupant (vehicle_get_in_client)."""
+    """True when the client owns a seated occupant (vehicle_enter authority=client)."""
     if not isinstance(telemetry, dict):
         return False
     if _wire_bool(telemetry.get("seated")) is not True:

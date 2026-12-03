@@ -288,10 +288,10 @@ class DeployRefusalDescriptionTest(unittest.TestCase):
             with self.subTest(part=part):
                 self.assertIn(part, description)
 
-    def test_action_hold_names_the_codes(self) -> None:
+    def test_action_use_hold_names_the_codes(self) -> None:
         self.assertIn(
             "A deploy refused for its hologram answers no_hologram or hologram_colliding",
-            self._description("action_hold"),
+            self._description("action_use"),
         )
 
 
