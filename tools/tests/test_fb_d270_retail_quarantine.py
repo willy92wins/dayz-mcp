@@ -262,6 +262,8 @@ class _Call:
         self.policy = dataclasses.replace(base, default_source=str(source))
         # Called with the terminal in hand, before dayz_test_run reads it.
         self.after_worker = lambda: None
+        # How long a status answer takes to arrive, once the daemon wrote it.
+        self.status_latency_s = 0.0
 
     def _runtime_policy(self) -> dayz_test_worker.WorkerRuntimePolicy:
         missions = self.policy.dev_root + r"\_server\mpmissions"
@@ -376,13 +378,18 @@ class _Call:
             ),
         ]
 
-    async def run(self, launch=None, **arguments: object) -> dict[str, object]:
+    async def run(
+        self, launch=None, mode: str = "server", **arguments: object
+    ) -> dict[str, object]:
         runtime = _Runtime()
         runtime.identity = IDENTITY
 
         async def lifecycle_status() -> dict[str, object]:
             runtime.lifecycle_calls += 1
-            return self.daemon.lifecycle("status")[1]
+            answer = self.daemon.lifecycle("status")[1]
+            if self.status_latency_s:
+                await asyncio.sleep(self.status_latency_s)
+            return answer
 
         runtime.lifecycle_status = lifecycle_status  # type: ignore[method-assign]
         active = self.patches(launch or self.launch)
@@ -392,7 +399,7 @@ class _Call:
             return await dayz_test_tool.execute_dayz_test_run(
                 runtime,
                 project=self.policy.mod,
-                mode="server",
+                mode=mode,
                 extra_mods=["@DayZ_MCP"],
                 **arguments,
             )
@@ -585,6 +592,65 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
         self.call.after_worker = lambda: self.daemon.refuse_another_sessions_start(self)
 
         self._assert_not_retail(await self.call.run(self.call.other_cause))
+
+    async def test_another_sessions_refusal_does_not_take_this_one_away(self) -> None:
+        # The lease is free again when the worker ends, so another session can
+        # be refused before this call reads what happened to its own start.
+        self.daemon.probe = _RETAIL
+        self.call.after_worker = lambda: self.daemon.refuse_another_sessions_start(self)
+
+        result = await self.call.run()
+
+        self.assertEqual(result["error_code"], "retail_quarantine")
+        self.assertEqual(result["retail_reason"], "retail_present")
+        self.assertEqual(result["retail_processes"], _RETAIL_PROCESSES)
+
+    async def test_a_late_status_answer_does_not_make_an_earlier_refusal_this_one(self) -> None:
+        # The age is the daemon's when it answered. Compared with the time the
+        # answer arrived, a refusal just before this call looks like its own.
+        self.daemon.probe = _RETAIL
+        self.assertEqual((await self.call.run())["error_code"], "retail_quarantine")
+        self.daemon.probe = _FREE
+        self.call.status_latency_s = 0.5
+
+        self._assert_not_retail(await self.call.run(self.call.other_cause))
+
+    async def test_a_late_status_answer_still_names_this_calls_refusal(self) -> None:
+        self.daemon.probe = _RETAIL
+        self.call.status_latency_s = 0.5
+
+        result = await self.call.run()
+
+        self.assertEqual(result["error_code"], "retail_quarantine")
+        self.assertEqual(result["retail_processes"], _RETAIL_PROCESSES)
+
+    async def test_a_server_the_quarantine_kept_alive_is_named(self) -> None:
+        # mode=all: the retail opens between the server and the client. The
+        # client is refused, and so is the stop of the server it compensates
+        # with: the answer is the only place that has its run_id.
+        fixture = self.daemon.fixture
+        launched = record(fixture.launcher.handle.pid, "server")
+        fixture.guard.snapshots[launched.pid] = identity(launched)
+        # The mission of this policy does not exist: there is no storage.
+        fixture.lifecycle._rotate_storage_for_launch = lambda *_a, **_k: None
+        spawn = fixture.lifecycle.launcher
+
+        def launcher(*arguments: object) -> object:
+            handle = spawn(*arguments)
+            self.daemon.probe = _RETAIL
+            return handle
+
+        fixture.lifecycle.launcher = launcher
+
+        result = await self.call.run(mode="all")
+
+        self.assertEqual(result["error_code"], "retail_quarantine")
+        self.assertEqual(result["run_id"], RUN_ID)
+        self.assertIs(result["cleanup_degraded"], True)
+        self.assertEqual(
+            [(row["run_id"], row["state"]) for row in self.daemon.lifecycle("status")[1]["runs"]],
+            [(RUN_ID, "RUNNING")],
+        )
 
     async def test_a_good_start_clears_the_refusal(self) -> None:
         self.daemon.probe = _RETAIL
@@ -798,8 +864,13 @@ class _ToolCase(unittest.IsolatedAsyncioTestCase):
         self.polls = 0
         self.closes_after: int | None = None
         self.claims: list[bool] = []
+        # What the daemon answered to each claim, and with which ticket.
+        self.granted: list[tuple[object, object]] = []
+        # How many claims find a retail that opened after the free read.
+        self.opens_before_claims = 0
         self.launches = 0
         self.builds: list[object] = []
+        self.cleans: list[object] = []
         # What the launches answer, in order; the last one repeats.
         self.answers = ["launched"]
 
@@ -818,8 +889,13 @@ class _ToolCase(unittest.IsolatedAsyncioTestCase):
                 body["box_wait_done"] = True
             if kwargs.get("claim"):
                 body["box_wait_claim"] = True
+                if self.opens_before_claims > 0:
+                    self.opens_before_claims -= 1
+                    self.daemon.probe = _RETAIL
                 self.claims.append(self.daemon.probe is _RETAIL)
             answer = self._status(body)
+            if kwargs.get("claim"):
+                self.granted.append((answer.get("box_claimed"), kwargs.get("ticket")))
             if kwargs.get("wait") and not (kwargs.get("claim") or kwargs.get("done")):
                 self.polls += 1
                 if self.closes_after is not None and self.polls >= self.closes_after:
@@ -884,26 +960,30 @@ class RunToolTest(_ToolCase):
         async def launched(_client, **kwargs: object) -> dict[str, object]:
             self.launches += 1
             self.builds.append(kwargs.get("build"))
+            self.cleans.append(kwargs.get("clean"))
             answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
             if answer != "launched":
                 # The retail opened after the grant: during the build, or
-                # between the claim and the start.
-                if answer == "retail_present":
+                # between the claim and the start. "server_left" is the answer
+                # of test_a_server_the_quarantine_kept_alive_is_named.
+                left = answer == "server_left"
+                reason = "retail_present" if left else answer
+                if reason == "retail_present":
                     self.daemon.probe = _RETAIL
                 return {
                     "status": "failed",
                     "project": "ExampleMod",
                     "mode": "server",
-                    "run_id": None,
+                    "run_id": RUN_ID if left else None,
                     "phase": "executing",
                     "elapsed_s": 240.0,
                     "artifacts_paths": [],
                     "error_code": "retail_quarantine",
-                    "cleanup_degraded": False,
+                    "cleanup_degraded": left,
                     "reason": None,
                     "build_completed": kwargs.get("build") is True,
-                    "retail_reason": answer,
-                    "retail_processes": _RETAIL_PROCESSES if answer == "retail_present" else [],
+                    "retail_reason": reason,
+                    "retail_processes": _RETAIL_PROCESSES if reason == "retail_present" else [],
                     "remediation": "the fixed text",
                 }
             return {
@@ -994,6 +1074,56 @@ class RunToolTest(_ToolCase):
         self.assertNotIn("retail_reason", payload)
         self._assert_fifo_left()
         self.daemon.assert_untouched(self)
+
+    @slow_test
+    async def test_however_often_the_retail_comes_back_one_build_is_enough(self) -> None:
+        # The retry launches without build, so its own answer says it built
+        # nothing. The call did, and clean would throw that build away.
+        self.answers = ["retail_present", "retail_present", "retail_present", "launched"]
+        self.closes_after = 2
+
+        payload = await self._run(
+            on_busy="queue", wait_for_box_s=10.0, build=True, clean=True
+        )
+
+        self.assertEqual(payload["status"], "succeeded")
+        self.assertEqual(self.builds, [True, False, False, False])
+        self.assertEqual(self.cleans, [True, False, False, False])
+        self._assert_fifo_left()
+
+    @slow_test
+    async def test_a_retail_that_opens_before_the_claim_lands_keeps_the_turn_waiting(self) -> None:
+        # The last read was free and the retail opened before the daemon got
+        # the claim. It grants none, and the ticket keeps its place.
+        self.opens_before_claims = 1
+        self.closes_after = 3
+
+        payload = await self._run(on_busy="queue", wait_for_box_s=10.0)
+
+        self.assertEqual(payload["status"], "succeeded")
+        self.assertEqual([granted for granted, _ticket in self.granted], [False, True])
+        self.assertEqual(len({ticket for _granted, ticket in self.granted}), 1)
+        self.assertEqual(self.launches, 1)
+        self.assertNotIn("box_requeued", payload)
+        self._assert_fifo_left()
+        self.daemon.assert_untouched(self)
+
+    @slow_test
+    async def test_an_attempt_that_may_have_left_a_run_is_answered_with_its_id(self) -> None:
+        # Back in the FIFO the call would wait for its own server, and end
+        # without the run_id that stops it.
+        self.answers = ["server_left", "launched"]
+        self.closes_after = 2
+
+        payload = await self._run(on_busy="queue", wait_for_box_s=10.0)
+
+        self.assertEqual(payload["error_code"], "retail_quarantine")
+        self.assertEqual(payload["run_id"], RUN_ID)
+        self.assertIs(payload["cleanup_degraded"], True)
+        self.assertEqual(payload["retail_processes"], _RETAIL_PROCESSES)
+        self.assertEqual(self.launches, 1)
+        self.assertNotIn("box_requeued", payload)
+        self._assert_fifo_left()
 
     @slow_test
     async def test_a_retail_that_opened_after_the_grant_and_stays_runs_the_wait_out(self) -> None:
