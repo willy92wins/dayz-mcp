@@ -4335,11 +4335,15 @@ class ProcessLifecycle:
         client: ClientIdentity,
         reason: str,
         processes: list[dict[str, object]],
+        lease_id: str,
     ) -> None:
+        # The lease names the refused start, so a late status answer can
+        # still be matched to it without relying on timing.
         refusal = {
             "reason": reason,
             "processes": [dict(row) for row in processes],
             "at": self._mono(),
+            "lease_id": lease_id,
         }
         with self._retail_refusal_lock:
             self._retail_refusal_by_session.pop(client.session_id, None)
@@ -5913,7 +5917,7 @@ class ProcessLifecycle:
                 )
                 if rejected.get("error") == "retail_quarantine":
                     self._record_retail_refusal(
-                        client, refusal_reason, refusal_processes
+                        client, refusal_reason, refusal_processes, authority[1]
                     )
                 return rejected
             parsed, request_error = self._parse_start_request(request)
@@ -6089,7 +6093,7 @@ class ProcessLifecycle:
                 )
                 if rejected.get("error") == "retail_quarantine":
                     self._record_retail_refusal(
-                        client, refusal_reason, refusal_processes
+                        client, refusal_reason, refusal_processes, authority[1]
                     )
                 return rejected
             if _START_PHASE.get() == "reserve":
@@ -6144,7 +6148,7 @@ class ProcessLifecycle:
                 )
                 if rejected.get("error") == "retail_quarantine":
                     self._record_retail_refusal(
-                        client, refusal_reason, refusal_processes
+                        client, refusal_reason, refusal_processes, authority[1]
                     )
                 return rejected
 
@@ -6241,7 +6245,7 @@ class ProcessLifecycle:
                 refusal_reason, refusal_processes = self._retail_verdict()
                 if refusal_reason is not None:
                     self._record_retail_refusal(
-                        client, refusal_reason, refusal_processes
+                        client, refusal_reason, refusal_processes, authority[1]
                     )
                     return self._settle_failed_launch(
                         client=client,
@@ -11485,6 +11489,7 @@ class ProcessLifecycle:
                 if isinstance(processes, list)
                 else [],
                 "session_id": client.session_id,
+                "lease_id": refusal.get("lease_id"),
                 "age_s": max(
                     0.0,
                     self._mono() - float(refusal.get("at") or 0.0),

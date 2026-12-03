@@ -2573,8 +2573,13 @@ def _retail_refusal_for_call(
     session_id: str,
     started_at: float,
     asked_at: float,
+    lease_id: str | None = None,
 ) -> tuple[str, list[dict[str, object]]] | None:
-    """The quarantine refusal of this call, newer than its start when asked."""
+    """The quarantine refusal of this call.
+
+    With a lease id the lease decides and the age is not looked at; without
+    one the refusal must be newer than this call's start when asked.
+    """
     if not session_id or not isinstance(status, dict):
         return None
     refusal = status.get("retail_refusal")
@@ -2585,6 +2590,10 @@ def _retail_refusal_for_call(
     reason = refusal.get("reason")
     if not isinstance(reason, str) or reason not in _RETAIL_REASONS:
         return None
+    if isinstance(lease_id, str) and lease_id:
+        if refusal.get("lease_id") != lease_id:
+            return None
+        return str(reason), _retail_processes(refusal.get("processes"))
     age = refusal.get("age_s")
     if (
         isinstance(age, bool)
@@ -2666,6 +2675,7 @@ async def _execute_request(
     focus_reached = False
     focus_set = False
     retail_refusal: tuple[str, list[dict[str, object]]] | None = None
+    held_lease_id: str | None = None
 
     async def report(stage: str, message: str | None = None) -> None:
         if progress_cb is not None:
@@ -2700,7 +2710,11 @@ async def _execute_request(
         # inbox 5c8e: the launch leaves the queue here, before the worker's
         # /lifecycle/start reaches the daemon. The mode travels on its own
         # route, so the sealed request keeps no focus key.
-        nonlocal focus_reached, focus_set
+        nonlocal focus_reached, focus_set, held_lease_id
+        # The launch holds its lease here; it names a refusal of this start.
+        control = getattr(runtime, "_control", None)
+        lease_id = getattr(control, "active_lease_id", None)
+        held_lease_id = lease_id if isinstance(lease_id, str) and lease_id else None
         focus_reached = True
         focus_set = await _set_launch_focus(runtime, focus)
         await report_executing()
@@ -2753,7 +2767,7 @@ async def _execute_request(
                 getattr(getattr(runtime, "identity", None), "session_id", "") or ""
             )
             refusal = _retail_refusal_for_call(
-                failed_status, session_id, started_at, asked_at
+                failed_status, session_id, started_at, asked_at, held_lease_id
             )
             reason = failed_status.get("last_start_error")
             if refusal is not None:
