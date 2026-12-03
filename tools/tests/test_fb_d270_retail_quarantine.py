@@ -484,6 +484,41 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.daemon.fixture.launcher.calls, [])
         self.daemon.assert_untouched(self)
 
+        # That refusal is also the daemon's last_start_error. It names the call
+        # it refused, not the next failure.
+        store.add = added  # type: ignore[method-assign]
+        self.daemon.probe = _FREE
+        await asyncio.sleep(0.05)
+        self._assert_not_retail(await self.call.run(self.call.other_cause))
+
+    async def test_whichever_check_of_the_start_sees_the_retail_names_it(self) -> None:
+        # The daemon looks several times before it spawns. The retail shows up
+        # after the first k looks; a look that refused and recorded nothing
+        # would leave worker_failed.
+        named = 0
+        for free_looks in range(9):
+            with self.subTest(free_looks=free_looks):
+                daemon = _Daemon(self)
+                looks = []
+
+                def probe() -> dict[str, object]:
+                    looks.append(1)
+                    return _FREE if len(looks) <= free_looks else _RETAIL
+
+                daemon.fixture.lifecycle.retail_probe = probe
+                result = await _Call(self, daemon).run()
+                if result["error_code"] == "storage_recovery_required":
+                    # Every look of the start was free: the mission of this
+                    # policy does not exist, which is what stops it.
+                    continue
+                named += 1
+                self.assertEqual(result["error_code"], "retail_quarantine")
+                self.assertEqual(result["retail_reason"], "retail_present")
+                self.assertEqual(result["retail_processes"], _RETAIL_PROCESSES)
+                self.assertEqual(daemon.fixture.launcher.calls, [])
+                daemon.assert_untouched(self)
+        self.assertGreaterEqual(named, 4)
+
     async def test_the_list_is_the_one_that_refused_the_start(self) -> None:
         self.daemon.probe = _RETAIL
 
@@ -681,6 +716,18 @@ class BoxStatusTest(unittest.TestCase):
                     box.pop(key)
                 self.assertEqual(box, rest)
                 self.daemon.assert_untouched(self)
+
+    def test_an_unreadable_queue_keeps_its_own_reason(self) -> None:
+        # dayz_test_run stops on that reason by name: the wait, the launch and
+        # the takeover. A retail open at the same time must not hide it.
+        (self.daemon.fixture.root / "shared-root").mkdir(exist_ok=True)
+        (self.daemon.fixture.root / "shared-root" / "box-queue.json").write_bytes(b"\xff\xfe\x00")
+        plain = self._box()
+        self.assertEqual((plain["occupied"], plain["reason"]), (True, "box_queue_unreadable"))
+
+        self.daemon.probe = _RETAIL
+        box = self._box()
+        self.assertEqual((box["occupied"], box["reason"]), (True, "box_queue_unreadable"))
 
     def test_the_box_reads_free_again_when_the_retail_closes(self) -> None:
         self.daemon.probe = _RETAIL
