@@ -12,7 +12,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests._source_snapshot import source_of
 
@@ -574,15 +574,25 @@ class GateCliAndIsolationTests(unittest.TestCase):
                     self.subTest(port=port, keyfile=keyfile.name),
                     patch("dayz_mcp.server_cli.bind_instance_context"),
                     patch(
-                        "dayz_mcp.daemon_policy.load_normal_daemon_policy",
+                        "dayz_mcp.daemon_policy.load_daemon_policy",
                         return_value=SimpleNamespace(port=port, keyfile=str(keyfile)),
+                    ) as load,
+                    patch.object(
+                        lifecycle_cli, "_request", return_value=(200, {"runs": []})
+                    ) as request,
+                    patch.dict(
+                        os.environ,
+                        {"DAYZ_MCP_CLIENT_ID_JSON": "{}", "DAYZ_MCP_LEASE_TOKEN": "t"},
                     ),
-                    patch.object(lifecycle_cli, "main", return_value=0) as main,
+                    patch.object(sys, "argv", ["-c", *real_gate._lifecycle_args("status")]),
                     contextlib.redirect_stdout(out),
                     self.assertRaises(SystemExit) as caught,
                 ):
                     exec(program, {})
-                self.assertEqual(main.call_count, sent)
+                self.assertEqual(request.call_count, sent)
+                self.assertEqual(load.call_count, 1)
+                if sent:
+                    self.assertIs(request.call_args.args[0], load.return_value)
                 self.assertEqual(caught.exception.code, 0 if sent else 2)
                 self.assertEqual("lifecycle_endpoint_mismatch" in out.getvalue(), not sent)
 
@@ -634,6 +644,20 @@ class GateCliAndIsolationTests(unittest.TestCase):
                     {name: os.environ.get(name) for name in before}, before
                 )
                 self.assertFalse(iso.work_dir.exists())
+
+    def test_isolated_cleanup_retries_a_daemon_that_did_not_stop(self) -> None:
+        iso = IsolatedDaemon()
+        process = Mock()
+        process.poll.return_value = None
+        process.terminate.side_effect = OSError("terminate")
+        iso._process = process
+        with self.assertRaises(OSError):
+            iso.cleanup()
+        self.assertTrue(iso.work_dir.exists())
+        process.terminate.side_effect = lambda: setattr(process.poll, "return_value", 0)
+        iso.cleanup()
+        self.assertEqual(process.terminate.call_count, 2)
+        self.assertFalse(iso.work_dir.exists())
 
     @unittest.skipUnless(sys.platform == "win32", "process handles are Windows only")
     def test_kill_refuses_a_process_that_is_not_the_proxy(self) -> None:

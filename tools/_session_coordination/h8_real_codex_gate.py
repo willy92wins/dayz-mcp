@@ -300,8 +300,8 @@ def _lifecycle_args(command: str, run_id: str | None = None) -> list[str]:
 def _lifecycle_program() -> str:
     """The lifecycle CLI takes its daemon from the registration, not from argv.
 
-    The child refuses to send anything when that registration is not the daemon
-    this gate was given.
+    The child checks the very policy the CLI loads for its request, and refuses
+    to send anything when it is not the daemon this gate was given.
     """
     if PORT is None or KEYFILE is None:
         raise GateFailure("daemon_endpoint_not_configured")
@@ -309,13 +309,16 @@ def _lifecycle_program() -> str:
         "import os, sys\n"
         "from dayz_mcp.server_cli import bind_instance_context\n"
         f"bind_instance_context({INSTANCE!r}, None)\n"
-        "from dayz_mcp import lifecycle_cli\n"
-        "from dayz_mcp.daemon_policy import load_normal_daemon_policy\n"
-        "policy = load_normal_daemon_policy()\n"
-        f"if policy.port != {int(PORT)!r} or not "
+        "from dayz_mcp import daemon_policy, lifecycle_cli\n"
+        "load = daemon_policy.load_daemon_policy\n"
+        "def load_checked(kind):\n"
+        "    policy = load(kind)\n"
+        f"    if policy.port != {int(PORT)!r} or not "
         f"os.path.samefile(policy.keyfile, {str(Path(KEYFILE).resolve())!r}):\n"
-        "    print('{\"error\":\"lifecycle_endpoint_mismatch\"}')\n"
-        "    raise SystemExit(2)\n"
+        "        print('{\"error\":\"lifecycle_endpoint_mismatch\"}')\n"
+        "        raise SystemExit(2)\n"
+        "    return policy\n"
+        "daemon_policy.load_daemon_policy = load_checked\n"
         "raise SystemExit(lifecycle_cli.main(sys.argv[1:]))\n"
     )
 

@@ -243,8 +243,10 @@ class IsolatedDaemon:
                     os.environ[name] = value
             self._saved_env.clear()
             self._entered = False
-            self._cleaned = True
-            shutil.rmtree(self._root, ignore_errors=True)
+            # A daemon that did not stop keeps its folder, and a later call retries.
+            if self._process is None or self._process.poll() is not None:
+                self._cleaned = True
+                shutil.rmtree(self._root, ignore_errors=True)
 
     def _write_registration(self) -> None:
         args = [
