@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import psutil
+
 from e2e_agent_sessions import StdioProxy, _listener_pids
 from dayz_mcp.server_cli import state_root_name
 
@@ -205,27 +207,13 @@ def _identity_from(acquire: dict, expected_pid: int, gate_started: datetime) -> 
     runtime_pid = identity.get("pid")
     _require(isinstance(runtime_pid, int) and runtime_pid > 0, "identity_pid_invalid")
     if runtime_pid != expected_pid:
-        completed = subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_Process -Filter "
-                f"'ProcessId = {runtime_pid}' -ErrorAction Stop).ParentProcessId",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-            check=False,
-        )
-        _require(completed.returncode == 0, "identity_parent_scan_failed")
-        parent_text = completed.stdout.strip()
-        _require(
-            parent_text.isdigit() and int(parent_text) == expected_pid,
-            "identity_pid_not_proxy_child",
-        )
+        # psutil and not CIM: a stalled WMI service holds that query past any
+        # reasonable timeout.
+        try:
+            parent_pid = psutil.Process(runtime_pid).ppid()
+        except psutil.Error as exc:
+            raise GateFailure("identity_parent_scan_failed") from exc
+        _require(parent_pid == expected_pid, "identity_pid_not_proxy_child")
     started_text = identity.get("started_at_utc")
     _require(isinstance(started_text, str), "identity_started_missing")
     started = datetime.fromisoformat(started_text.replace("Z", "+00:00"))

@@ -623,6 +623,29 @@ class GateCliAndIsolationTests(unittest.TestCase):
         self.assertEqual(result["stopped_run_ids"], ["run-own"])
         self.assertNotIn("run-foreign", [run_id for _command, run_id in calls])
 
+    def test_identity_must_belong_to_a_child_of_the_proxy(self) -> None:
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        try:
+            launched = datetime.now(timezone.utc)
+            acquired = {
+                "client_identity_json": json.dumps(
+                    {
+                        "platform": "codex",
+                        "pid": child.pid,
+                        "started_at_utc": launched.isoformat(),
+                        "session_id": "session-of-the-child",
+                    }
+                )
+            }
+            identity = real_gate._identity_from(acquired, os.getpid(), launched)
+            self.assertEqual(identity["pid"], child.pid)
+            with self.assertRaisesRegex(real_gate.GateFailure, "identity_pid_not_proxy_child"):
+                real_gate._identity_from(acquired, os.getpid() + 1, launched)
+        finally:
+            child.kill()
+            child.wait(10)
+            child.stdin.close()
+
     def test_cleanup_without_game_touches_no_run(self) -> None:
         with (
             patch.object(gate, "WITHOUT_GAME", True),
@@ -697,28 +720,22 @@ class GateCliAndIsolationTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "process handles are Windows only")
     def test_kill_refuses_a_process_that_is_not_the_proxy(self) -> None:
+        launched = datetime.now(timezone.utc)
         child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
         try:
-            now = datetime.now(timezone.utc)
             identity = {
                 "pid": child.pid,
-                "proxy_wrapper_pid": os.getpid() + 1,
-                "started_at_utc": now.isoformat(),
+                "proxy_wrapper_pid": os.getpid(),
+                "started_at_utc": datetime.now(timezone.utc).isoformat(),
             }
-            probe = {"parent_pid": os.getpid(), "start_at_utc": now.isoformat()}
-            with patch.object(gate, "_powershell_json", return_value=probe):
+            for wrong, started in (
+                ({**identity, "proxy_wrapper_pid": os.getpid() + 1}, launched),
+                (identity, launched + timedelta(seconds=10)),
+            ):
                 with self.assertRaises(gate.GateFailure):
-                    gate._kill_own_proxy(identity, now)
+                    gate._kill_own_proxy(wrong, started)
                 self.assertIsNone(child.poll())
-                with self.assertRaises(gate.GateFailure):
-                    gate._kill_own_proxy(
-                        {**identity, "proxy_wrapper_pid": os.getpid()},
-                        now + timedelta(seconds=10),
-                    )
-                self.assertIsNone(child.poll())
-                killed = gate._kill_own_proxy(
-                    {**identity, "proxy_wrapper_pid": os.getpid()}, now
-                )
+            killed = gate._kill_own_proxy(identity, launched)
             self.assertTrue(killed["process_absent"])
             self.assertEqual(child.wait(10), 1)
         finally:

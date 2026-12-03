@@ -22,6 +22,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import psutil
+
 import h8_real_codex_gate as h8_real
 from e2e_agent_sessions import StdioProxy, _listener_pids
 from h8_real_codex_gate import (
@@ -695,22 +697,6 @@ def _proxy_start_in_window(
     return gate_started - margin <= process_started <= identity_started + margin
 
 
-def _powershell_json(script: str) -> dict[str, Any]:
-    completed = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=20,
-        check=False,
-    )
-    _require(completed.returncode == 0, "proxy_probe_failed")
-    value = json.loads(completed.stdout.strip())
-    _require(isinstance(value, dict), "proxy_probe_bad_json")
-    return value
-
-
 def _kill_own_proxy(
     identity: dict[str, Any], gate_started: datetime
 ) -> dict[str, Any]:
@@ -738,21 +724,13 @@ def _kill_checked_proxy(
     pid = int(identity["pid"])
     wrapper = int(identity["proxy_wrapper_pid"])
     expected = _parse_time(identity["started_at_utc"])
-    probe = _powershell_json(
-        "$p=Get-Process -Id "
-        + str(pid)
-        + " -ErrorAction Stop;"
-        + "$c=Get-CimInstance Win32_Process -Filter 'ProcessId="
-        + str(pid)
-        + "' -ErrorAction Stop;"
-        + "[pscustomobject]@{pid="
-        + str(pid)
-        + ";parent_pid=$c.ParentProcessId;"
-        + "start_at_utc=$p.StartTime.ToUniversalTime().ToString('o')}"
-        + "|ConvertTo-Json -Compress"
-    )
-    _require(int(probe.get("parent_pid", -1)) == wrapper, "proxy_identity_mismatch")
-    process_started = _parse_time(str(probe.get("start_at_utc")))
+    try:
+        process = psutil.Process(pid)
+        parent_pid = process.ppid()
+        process_started = datetime.fromtimestamp(process.create_time(), timezone.utc)
+    except psutil.Error as exc:
+        raise GateFailure("proxy_probe_failed") from exc
+    _require(parent_pid == wrapper, "proxy_identity_mismatch")
     _require(
         _proxy_start_in_window(process_started, gate_started, expected),
         "proxy_identity_time_mismatch",
