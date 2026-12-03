@@ -472,7 +472,7 @@ class BeforeTheRunTest(_ProfileCase):
 
 
 class RedirectedFolderTest(_ProfileCase):
-    """A junction at the dev root, at _server or at the profile itself.
+    """A junction above the dev root, at it, at _server or at the profile itself.
 
     dayz_test_run refuses a project laid out like that, so the folder behind it
     is nobody's next profile.
@@ -488,12 +488,16 @@ class RedirectedFolderTest(_ProfileCase):
 
         outside = self.root / f"outside-{name}"
         dev_root = self.root / f"{name}_dev"
+        if where == "above the dev root":
+            dev_root = self.root / f"{name}_projects" / "group" / f"{name}_dev"
         link = {
+            "above the dev root": dev_root.parent.parent,
             "dev root": dev_root,
             "_server": dev_root / "_server",
             "profiles": dev_root / "_server" / "profiles",
         }[where]
         below = {
+            "above the dev root": Path("group", f"{name}_dev", "_server", "profiles"),
             "dev root": Path("_server", "profiles"),
             "_server": Path("profiles"),
             "profiles": Path(),
@@ -518,12 +522,21 @@ class RedirectedFolderTest(_ProfileCase):
         return outside
 
     async def test_nothing_is_read_written_or_made_behind_it(self) -> None:
-        for index, where in enumerate(("dev root", "_server", "profiles")):
+        for index, where in enumerate(("above the dev root", "dev root", "_server", "profiles")):
             for leaf in (True, False):
                 self.lay_out(f"case{index}{int(leaf)}", where, leaf=leaf)
                 for mode, path, content in EVERY_MODE:
                     with self.subTest(where=where, leaf=leaf, mode=mode):
                         await self.refused("profile_unresolved", mode, path, content, project="NexoTrain")
+
+    async def test_a_dev_root_deep_below_plain_folders_is_a_profile(self) -> None:
+        dev_root = self.root / "projects" / "group" / "Deep_dev"
+        (dev_root / "_server").mkdir(parents=True)
+        self.policies = (_policy(mod="NexoTrain", dev_root=str(dev_root)),)
+        await self.call("write", CONFIG, BODY, project="NexoTrain")
+        self.assertEqual(
+            (dev_root / "_server" / "profiles" / "NexoTrain" / "config.json").read_bytes(), BODY.encode("utf-8")
+        )
 
     async def test_the_leaf_of_a_named_instance_is_looked_at_too(self) -> None:
         import _winapi
