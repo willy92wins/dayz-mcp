@@ -4448,16 +4448,24 @@ class ProcessLifecycle:
         return row if isinstance(row, dict) else None
 
     @staticmethod
-    def _rotation_applies(existing: object, launch_role: str) -> bool:
+    def _rotation_applies(
+        existing: object, launch_role: str, reserved_commit: bool = False
+    ) -> bool:
         """Only a launch that CREATES its run hands the engine a fresh storage.
 
-        A client, or an offline that extends an existing run, attaches to a tree
-        the engine already chose; rotating under it would pull the world from a
-        live session. Mirrors dayz_test_worker._start_core, which puts the seal
-        in the request for exactly these two roles and only when it creates the
-        run -- so launch_request_sha256 covers it.
+        A launch creates its run when no row exists yet, or when it is the
+        commit of the reserved row its own reserve wrote: that row is only the
+        booking, and no process has run under it. A client, or an offline that
+        extends an existing run, attaches to a tree the engine already chose;
+        rotating under it would pull the world from a live session. Mirrors
+        dayz_test_worker._start_core, which puts the seal in the request for
+        exactly these two roles and only when it creates the run -- so
+        launch_request_sha256 covers it.
         """
-        return existing is None and launch_role in {"server", "offline"}
+        return (existing is None or reserved_commit) and launch_role in {
+            "server",
+            "offline",
+        }
 
     def _rotate_storage_for_launch(
         self,
@@ -5878,6 +5886,7 @@ class ProcessLifecycle:
             launch_request_sha256 = parsed.get("launch_request_sha256")
             active = [run for run in self.manifest.list_runs() if run.state in _ACTIVE_STATES]
             existing: RunRecord | None = None
+            reserved_commit = False
             if supplied_run_id is not None:
                 if not isinstance(supplied_run_id, str) or not supplied_run_id:
                     return self._start_rejection(client, authority, "invalid_run_id")
@@ -6332,7 +6341,7 @@ class ProcessLifecycle:
                 # spawn and after EVERY admission: a refusal above this line has
                 # rotated nothing, and this is the only point at which the run
                 # is certain to be created.
-                if self._rotation_applies(existing, launch_role):
+                if self._rotation_applies(existing, launch_role, reserved_commit):
                     storage_error = self._rotate_storage_for_launch(
                         parsed, run_id, provisional
                     )
