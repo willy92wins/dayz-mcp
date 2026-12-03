@@ -699,11 +699,14 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["error_code"], "retail_quarantine")
                 self.assertEqual(result["retail_processes"], _RETAIL_PROCESSES)
 
-    async def test_a_runtime_that_cannot_tell_its_lease_still_names_a_refusal(self) -> None:
+    async def test_a_launch_whose_lease_is_not_known_has_no_refusal(self) -> None:
+        # Only the lease says which launch was refused. On Windows with Python
+        # 3.11 the clock moves in steps of 15.6 ms: an earlier refusal and this
+        # call can have the same time.
         self.call.knows_its_lease = False
         self.daemon.probe = _RETAIL
 
-        self.assertEqual((await self.call.run())["error_code"], "retail_quarantine")
+        self._assert_not_retail(await self.call.run())
 
     async def test_a_server_the_quarantine_kept_alive_is_named(self) -> None:
         # mode=all: the retail opens between the server and the client. The
@@ -798,11 +801,10 @@ class RecordedRefusalTest(unittest.TestCase):
                 self.assertEqual((code, body.get("error")), (409, "retail_quarantine"))
                 self.assertEqual(daemon.fixture.launcher.calls, [])
                 refusal = daemon.lifecycle("status")[1]["retail_refusal"]
-                self.assertLess(refusal.pop("age_s"), 60.0)
-                self.assertEqual(refusal.pop("lease_id"), daemon.fixture.lease_id)
                 self.assertEqual(
                     refusal,
                     {
+                        "lease_id": daemon.fixture.lease_id,
                         "reason": "retail_present",
                         "processes": _RETAIL_PROCESSES,
                         "session_id": IDENTITY.session_id,
