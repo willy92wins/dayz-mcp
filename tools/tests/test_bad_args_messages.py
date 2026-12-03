@@ -71,7 +71,7 @@ class BadArgsMessagesTest(unittest.IsolatedAsyncioTestCase):
                 "non-empty string",
             ),
             (
-                "infected_drive",
+                "npc_drive",
                 {"type": "ZmbM_CitizenASkinny_Blue", "pos": [0, 0, 0]},
                 "heading",
                 "provided when mode is omitted",
@@ -80,7 +80,7 @@ class BadArgsMessagesTest(unittest.IsolatedAsyncioTestCase):
                 "inventory_give",
                 {"classname": "Apple", "dest": "backpack"},
                 "dest",
-                "one of 'hands' or 'inventory'",
+                "one of 'hands', 'inventory', 'attachment' or 'cargo'",
             ),
             (
                 "object_inspect",

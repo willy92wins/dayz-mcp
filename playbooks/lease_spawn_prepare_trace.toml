@@ -4,7 +4,7 @@ status = "DRAFT"
 # DRAFT: no measured thresholds. Encodes the known path lease → spawn → prepare → trace
 # as ordered observable gates. Complements box_is_mine (lease family) and place_safely
 # (site family); does not replace them. Does NOT acquire/release a lease, spawn, prepare
-# a fixture, start an engine, or start a trace (session_acquire* / dayz_test_run /
+# a fixture, start an engine, or start a trace (session_ticket / session_acquire_wait / dayz_test_run /
 # playbook_run are denied inside playbooks; world_spawn / vehicle_prepare_fixture /
 # engine_set / vehicle_trace stay outside as mutating verbs). A STOP names the stage
 # the caller skipped. A PASS does not start a trace.

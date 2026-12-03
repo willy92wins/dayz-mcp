@@ -24,7 +24,6 @@ LOCAL8B_NAMES = frozenset(
         "pipeline_resolve",
         "dayz_knowledge_status",
         "dayz_knowledge_find",
-        "dayz_knowledge_show",
         "dayz_knowledge_prepare",
         "dayz_test_run",
         "dayz_test_stop",
@@ -179,7 +178,7 @@ class ToolPackCliTest(unittest.IsolatedAsyncioTestCase):
         names = {tool.name for tool in await app.list_tools()}
 
         self.assertEqual(names, LOCAL8B_NAMES)
-        self.assertEqual(len(names), 16)
+        self.assertEqual(len(names), 15)
 
     async def test_parsed_default_build_keeps_object_inspect(self) -> None:
         with patch.dict(os.environ, {}, clear=True):

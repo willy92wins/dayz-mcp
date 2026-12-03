@@ -218,6 +218,16 @@ class AdminToolPackTest(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIn(name, before)
 
+    async def test_merged_tools_list_only_their_one_object_form(self) -> None:
+        app, _runtime = build_app(
+            ServerConfig(tool_pack="admin", log_sink=lambda _message: None)
+        )
+        listed = {tool.name: tool.inputSchema for tool in await app.list_tools()}
+        self.assertEqual(listed["world_spawn"]["required"], ["type", "pos"])
+        self.assertEqual({"items", "per_tick"} & set(listed["world_spawn"]["properties"]), set())
+        self.assertEqual(listed["object_delete"]["required"], ["object_id"])
+        self.assertNotIn("scene_id", listed["object_delete"]["properties"])
+
     async def test_admin_catalog_has_one_sentence_descriptions(self) -> None:
         app, _runtime = build_app(
             ServerConfig(tool_pack="admin", log_sink=lambda _message: None)

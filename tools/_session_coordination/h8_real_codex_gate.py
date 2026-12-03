@@ -807,8 +807,8 @@ def _cleanup_failed_gate(
                 try:
                     waited = _tool_result(
                         proxies[index],
-                        "session_wait",
-                        {"ticket": ticket, "timeout_s": 0.0},
+                        "session_ticket",
+                        {"op": "wait", "ticket": ticket, "timeout_s": 0.0},
                     )
                 except Exception:
                     continue
@@ -955,7 +955,9 @@ def _run() -> dict:
             )
 
             acquired["C1"] = _tool_result(
-                proxies[0], "session_acquire", {"purpose": "H8 fixture and FIFO"}
+                proxies[0],
+                "session_ticket",
+                {"op": "open", "purpose": "H8 fixture and FIFO"},
             )
             identities["C1"] = _identity_from(
                 acquired["C1"], proxies[0].process.pid, gate_started
@@ -980,8 +982,8 @@ def _run() -> dict:
             for index, role in enumerate(("C2", "C3", "C4"), start=1):
                 acquired[role] = _tool_result(
                     proxies[index],
-                    "session_acquire",
-                    {"purpose": f"H8 FIFO {role}"},
+                    "session_ticket",
+                    {"op": "open", "purpose": f"H8 FIFO {role}"},
                 )
                 identities[role] = _identity_from(
                     acquired[role], proxies[index].process.pid, gate_started
@@ -1010,8 +1012,12 @@ def _run() -> dict:
 
             active2 = _tool_result(
                 proxies[1],
-                "session_wait",
-                {"ticket": acquired["C2"]["ticket"], "timeout_s": 5.0},
+                "session_ticket",
+                {
+                    "op": "wait",
+                    "ticket": acquired["C2"]["ticket"],
+                    "timeout_s": 5.0,
+                },
             )
             _require(active2.get("status") == "active", "C2_not_granted")
             contexts["C2"] = _lease_context(active2, identities["C2"])
@@ -1026,8 +1032,12 @@ def _run() -> dict:
 
             active3 = _tool_result(
                 proxies[2],
-                "session_wait",
-                {"ticket": acquired["C3"]["ticket"], "timeout_s": 5.0},
+                "session_ticket",
+                {
+                    "op": "wait",
+                    "ticket": acquired["C3"]["ticket"],
+                    "timeout_s": 5.0,
+                },
             )
             _require(active3.get("status") == "active", "C3_not_granted")
             contexts["C3"] = _lease_context(active3, identities["C3"])
@@ -1064,8 +1074,9 @@ def _run() -> dict:
                 slice_started = time.monotonic()
                 waited = _tool_result(
                     proxies[3],
-                    "session_wait",
+                    "session_ticket",
                     {
+                        "op": "wait",
                         "ticket": acquired["C4"]["ticket"],
                         "timeout_s": WAIT_SLICE_S,
                     },
@@ -1441,7 +1452,7 @@ def _run_without_game() -> dict:
                 _require(len(_listener_pids(PORT)) == 1, "listener_not_one")
 
                 acquired["C1"] = _tool_result(
-                    proxies[0], "session_acquire", {"purpose": "H8 without game FIFO"}
+                    proxies[0], "session_ticket", {"op": "open", "purpose": "H8 without game FIFO"}
                 )
                 _require(acquired["C1"].get("status") == "active", "C1_not_active")
                 identities["C1"] = _identity_from(
@@ -1464,8 +1475,8 @@ def _run_without_game() -> dict:
                 for index, role in enumerate(("C2", "C3", "C4"), start=1):
                     acquired[role] = _tool_result(
                         proxies[index],
-                        "session_acquire",
-                        {"purpose": f"H8 without game FIFO {role}"},
+                        "session_ticket",
+                        {"op": "open", "purpose": f"H8 without game FIFO {role}"},
                     )
                     identities[role] = _identity_from(
                         acquired[role], proxies[index].process.pid, gate_started
@@ -1500,8 +1511,8 @@ def _run_without_game() -> dict:
                 for index, role in enumerate(("C2", "C3", "C4"), start=1):
                     active = _tool_result(
                         proxies[index],
-                        "session_wait",
-                        {"ticket": acquired[role]["ticket"], "timeout_s": 5.0},
+                        "session_ticket",
+                        {"op": "wait", "ticket": acquired[role]["ticket"], "timeout_s": 5.0},
                     )
                     _require(active.get("status") == "active", f"{role}_not_granted")
                     contexts[role] = _lease_context(active, identities[role])
@@ -1537,16 +1548,17 @@ def _run_without_game() -> dict:
 
                 waiter = _tool_result(
                     proxies[1],
-                    "session_acquire",
-                    {"purpose": "H8 without game expiry waiter"},
+                    "session_ticket",
+                    {"op": "open", "purpose": "H8 without game expiry waiter"},
                 )
                 _require(waiter.get("status") == "queued", "expiry_waiter_not_queued")
                 granted_waiter: dict | None = None
                 while time.monotonic() - owner_exit_started < EXPIRY_HARD_LIMIT_S:
                     waited = _tool_result(
                         proxies[1],
-                        "session_wait",
+                        "session_ticket",
                         {
+                            "op": "wait",
                             "ticket": waiter["ticket"],
                             "timeout_s": WAIT_SLICE_S,
                         },

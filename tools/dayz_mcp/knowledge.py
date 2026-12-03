@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.fastmcp.utilities.func_metadata import _convert_to_content
+from pydantic import StrictBool
 
 from . import knowledge_pack
 from .agent_loop import with_next_step
@@ -678,21 +680,32 @@ def register_knowledge_tools(
         description=(
             "Search the local DayZ Knowledge Pack index by case-insensitive substring. "
             "Returns up to 20 entries with source_file and evidence citations. "
+            "With exact=True, query is one exact API or symbol name and the result "
+            "is that entry's signature, module, source_file, evidence, gotchas, "
+            "and verified version. "
             f"{KNOWLEDGE_QUERY_WHEN_PACK_MISSING}"
         )
     )
-    def dayz_knowledge_find(query: str) -> list[dict[str, Any]]:
-        return find(read_installed_index(), query)
+    def dayz_knowledge_find(
+        query: str, exact: StrictBool = False
+    ) -> dict[str, Any]:
+        entries = read_installed_index()
+        if exact:
+            return show(entries, query)
+        return find(entries, query)  # type: ignore[return-value]
 
-    @app.tool(
-        description=(
-            "Look up one exact API or symbol name in the local DayZ Knowledge Pack index. "
-            "Returns its signature, module, source_file, evidence, gotchas, and verified version. "
-            f"{KNOWLEDGE_QUERY_WHEN_PACK_MISSING}"
-        )
-    )
-    def dayz_knowledge_show(name: str) -> dict[str, Any]:
-        return show(read_installed_index(), name)
+    # exact=True answers one entry and exact=False a list, so FastMCP cannot
+    # derive both from one annotation. A list goes out as FastMCP sends one:
+    # a text block per entry and structuredContent {"result": [...]}.
+    tool = app._tool_manager.get_tool("dayz_knowledge_find")
+    convert_one = tool.fn_metadata.convert_result
+
+    def convert(result: Any) -> Any:
+        if isinstance(result, list):
+            return _convert_to_content(result), {"result": result}
+        return convert_one(result)
+
+    object.__setattr__(tool.fn_metadata, "convert_result", convert)
 
     @app.tool(
         description=(

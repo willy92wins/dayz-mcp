@@ -221,7 +221,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
         app, _runtime = self.build_started()
 
         with self.assertRaises(Exception) as err:
-            await app.call_tool("session_acquire", {"purpose": "x"})
+            await app.call_tool("session_ticket", {"op": "open", "purpose": "x"})
 
         _assert_tool_error(self, err.exception)
         self.assertIn("session_tools_require_client_mode", str(err.exception))
@@ -241,11 +241,11 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
             AssertionError("unexpected HTTP")
         )
         cases = (
-            ("session_acquire", {"purpose": " "}, "bad_purpose"),
-            ("session_wait", {"ticket": ""}, "bad_ticket"),
+            ("session_ticket", {"op": "open", "purpose": " "}, "bad_purpose"),
+            ("session_ticket", {"op": "wait", "ticket": ""}, "bad_ticket"),
             (
-                "session_wait",
-                {"ticket": "ticket", "timeout_s": 30.1},
+                "session_ticket",
+                {"op": "wait", "ticket": "ticket", "timeout_s": 30.1},
                 "bad_wait_timeout",
             ),
             (
@@ -264,6 +264,25 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
                 _assert_tool_error(self, err.exception)
                 self.assertIn(expected, str(err.exception))
 
+    async def test_session_ticket_rejects_other_variant_parameters(self) -> None:
+        app, _runtime = self.build_started()
+        cases = (
+            ("open", {"purpose": "x", "ticket": "t"}, "ticket"),
+            ("open", {"purpose": "x", "timeout_s": 1.0}, "timeout_s"),
+            ("wait", {"ticket": "t", "purpose": "x"}, "purpose"),
+            ("cancel", {"ticket": "t", "purpose": "x"}, "purpose"),
+            ("cancel", {"ticket": "t", "timeout_s": 1.0}, "timeout_s"),
+        )
+        for op, arguments, field in cases:
+            with self.subTest(op=op, field=field):
+                with self.assertRaises(Exception) as err:
+                    await app.call_tool(
+                        "session_ticket", {"op": op, **arguments}
+                    )
+                message = str(err.exception)
+                self.assertIn(field, message)
+                self.assertIn("only applies to", message)
+
     def test_exact_session_tool_surface_has_no_force_or_mutation_token_args(self) -> None:
         app, _runtime = build_app(
             ServerConfig(key=self.key, port=0, log_sink=lambda _message: None)
@@ -272,10 +291,13 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(
             {
-                "session_acquire", "session_wait", "session_heartbeat",
+                "session_ticket", "session_heartbeat",
                 "session_release", "session_status", "session_acquire_wait",
             }.issubset(tools)
         )
+        self.assertNotIn("session_acquire", tools)
+        self.assertNotIn("session_wait", tools)
+        self.assertNotIn("session_cancel", tools)
         self.assertNotIn("force_release", tools)
         self.assertIn("dayz_test_run", tools)
         self.assertIn("dayz_test_stop", tools)
@@ -566,7 +588,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Exception) as missing:
             await app.call_tool("world_spawn", {"pos": [1, 2, 3], "timeout_s": 1.0})
         _assert_tool_error(self, missing.exception)
-        self.assertIn("Field required", str(missing.exception))
+        self.assertIn("bad_args: type", str(missing.exception))
 
         with self.assertRaises(Exception) as bad_matrix:
             await app.call_tool("camera_set", {"cam_mode": "matrix", "cam_matrix": [1, 2, 3], "timeout_s": 1.0})

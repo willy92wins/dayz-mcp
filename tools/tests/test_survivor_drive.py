@@ -38,6 +38,7 @@ from tests.lease_helpers import SequentialIds
 
 
 COMMAND = "survivor_drive"
+TOOL = "npc_drive"
 BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
 DRIVE = addon_root() / "scripts" / "5_Mission" / "MCP_SurvivorDrive.c"
 MOVE = addon_root() / "scripts" / "4_World" / "MCP_PlayerMove.c"
@@ -208,32 +209,33 @@ class SurvivorDriveToolTest(unittest.IsolatedAsyncioTestCase):
         self.app, self.runtime = server.build_app(
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
         )
-        self.tool = self.app._tool_manager.get_tool(COMMAND)
+        self.tool = self.app._tool_manager.get_tool(TOOL)
 
     async def _forwarded(self, arguments: dict) -> tuple:
         with patch.object(
             self.runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1, "pos_real": [1.0, 2.0, 3.0]})
         ) as call:
-            await self.app.call_tool(COMMAND, arguments)
+            await self.app.call_tool(TOOL, arguments)
         call.assert_awaited_once()
         return call.await_args.args
 
     async def _refused(self, arguments: dict) -> str:
         with patch.object(self.runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})) as call:
             with self.assertRaises(Exception) as caught:
-                await self.app.call_tool(COMMAND, arguments)
+                await self.app.call_tool(TOOL, arguments)
         call.assert_not_awaited()
         return _tool_error_text(caught.exception)
 
-    def test_closed_schema_with_object_id_required(self) -> None:
+    def test_closed_schema_lists_the_drive_selectors(self) -> None:
         self.assertIsNotNone(self.tool)
         parameters = self.tool.parameters
         self.assertEqual(
-            set(parameters["properties"]), {"object_id", "heading", "speed", "mode", "timeout_s"}
+            set(parameters["properties"]),
+            {"object_id", "type", "pos", "heading", "speed", "mode", "timeout_s"},
         )
-        self.assertEqual(parameters.get("required"), ["object_id"])
-        self.assertIs(parameters.get("additionalProperties"), False)
-        self.assertIn(COMMAND, server._CLOSED_SCHEMA_TOOLS)
+        # The infected variant drops unknown keys, so only the handler refuses them here.
+        self.assertNotIn("additionalProperties", parameters)
+        self.assertIn(TOOL, server._VARIANT_ARGUMENTS)
 
     def test_lease_verb_and_not_read_only(self) -> None:
         self.assertTrue(command_requires_lease(COMMAND))
@@ -255,30 +257,30 @@ class SurvivorDriveToolTest(unittest.IsolatedAsyncioTestCase):
 
     def test_both_descriptions_say_a_driven_survivor_refuses_bot_start(self) -> None:
         self.assertIn(
-            "While driven, the survivor refuses bot_start the same way (drive_busy) until mode='release'.",
+            "While driven, the survivor refuses bot op='start' the same way (drive_busy) until mode='release'.",
             self.tool.description,
         )
-        bot_start = self.app._tool_manager.get_tool("bot_start")
-        self.assertIsNotNone(bot_start)
+        bot = self.app._tool_manager.get_tool("bot")
+        self.assertIsNotNone(bot)
         for part in (
-            "A survivor that survivor_drive walks is drive_busy and nothing changes: release "
-            "the drive first with survivor_drive(mode='release').",
+            "A survivor that npc_drive(object_id=...) walks is drive_busy and nothing changes: release "
+            "the drive first with npc_drive(object_id=..., mode='release').",
             "Errors: bad_args, bot_unavailable, drive_busy, object_not_found,",
         ):
-            self.assertIn(part, bot_start.description)
+            self.assertIn(part, bot.description)
 
     def test_the_drive_release_is_no_tool_and_the_description_says_the_lease_end_stops_a_drive(self) -> None:
         self.assertIsNone(self.app._tool_manager.get_tool(DRIVE_RELEASE))
         for part in (
-            "The end of the lease that sent the drive ends it too: the server's lease close stops every "
-            "drive. A reachable server whose fresh census lacks the close gets none and owes nothing "
+            "The end of the lease that sent the survivor drive ends it too: the server's lease close stops "
+            "every drive. A reachable server whose fresh census lacks the close gets none and owes nothing "
             "(close_not_supported), so its drives keep going; any other server the close does not reach "
             "leaves it owed (lease_end.unconfirmed).",
-            "A call that times out or is cancelled after the server received it still runs, and its "
-            "release (survivor_drive_release, which stops the drive only while that call's drive is the "
-            "one set) is queued only if its result is not stored yet and the queue admits the release: "
-            "once the result is stored, nothing is queued and the drive keeps going until a "
-            "mode='release' or the end of the lease.",
+            "A survivor call that times out or is cancelled after the server received it still runs, and "
+            "its internal release (which stops the drive only while that call's drive is the one set) is "
+            "queued only if its result is not stored yet and the queue admits the release: once the result "
+            "is stored, nothing is queued and the drive keeps going until a mode='release' or the end of "
+            "the lease.",
         ):
             self.assertIn(part, self.tool.description)
         self.assertNotIn("still runs, and its release is queued.", self.tool.description)
@@ -350,21 +352,21 @@ class SurvivorDriveToolTest(unittest.IsolatedAsyncioTestCase):
             ({"object_id": 7, "heading": -math.inf, "speed": "walk"}, HEADING_RULE),
             ({"object_id": 7, "heading": 360.5, "speed": "walk"}, HEADING_RULE),
             ({"object_id": 7, "heading": -361, "speed": "walk"}, HEADING_RULE),
-            ({"object_id": 0, "mode": "release"}, "bad_args: object_id 0 must be a positive int"),
+            ({"object_id": 0, "mode": "release"}, "bad_args: npc_drive needs object_id or type+pos"),
             ({"object_id": -3, "heading": 90.0, "speed": "walk"}, "bad_args: object_id -3 must be a positive int"),
             ({"object_id": 7, "mode": "stop"}, "bad_args: mode 'stop' must be 'release' or omitted"),
             ({"object_id": 7, "mode": ""}, "bad_args: mode '' must be 'release' or omitted"),
-            ({"object_id": 7, "mode": "release", "pos": [0.0, 0.0, 0.0]}, "unexpected arguments: pos"),
+            ({"object_id": 7, "mode": "release", "pos": [0.0, 0.0, 0.0]}, "pass object_id or type+pos, not both"),
             (
                 {"object_id": 7, "heading": 90.0, "speed": "walk", "type": "SurvivorM_Mirek"},
-                "unexpected arguments: type",
+                "pass object_id or type+pos, not both",
             ),
             ({"object_id": 7, "heading": 90.0, "speed": 1}, "speed"),
             ({"object_id": 7, "heading": "90", "speed": "walk"}, "heading"),
             ({"object_id": 7, "heading": True, "speed": "walk"}, "heading"),
             ({"object_id": True, "mode": "release"}, "object_id"),
             ({"object_id": "7", "mode": "release"}, "object_id"),
-            ({"heading": 90.0, "speed": "walk"}, "object_id"),
+            ({"heading": 90.0, "speed": "walk"}, "needs object_id or type+pos"),
         ):
             with self.subTest(arguments=arguments):
                 self.assertIn(part, await self._refused(arguments))
@@ -375,7 +377,7 @@ class SurvivorDriveToolTest(unittest.IsolatedAsyncioTestCase):
             "call_bridge",
             new=AsyncMock(return_value={"ok": 1, "pos_real": [1.0, 2.0, 3.0]}),
         ):
-            result = await self.app.call_tool(COMMAND, {"object_id": 7, "mode": "release"})
+            result = await self.app.call_tool(TOOL, {"object_id": 7, "mode": "release"})
         self.assertIn("'pos_real': [1.0, 2.0, 3.0]", str(result))
 
 
@@ -395,7 +397,7 @@ class SurvivorDriveAdmissionTest(unittest.TestCase):
         self.assertNotIn(COMMAND, loopback.CLIENT_COMMANDS)
         self.assertIn(COMMAND, loopback._CAPABILITY_ADMISSION_COMMANDS)
         self.assertNotIn(COMMAND, loopback._CLIENT_ANNOUNCED_COMMANDS)
-        self.assertEqual(server._BRIDGE_COMMAND_TOOLS["server"][COMMAND], COMMAND)
+        self.assertEqual(server._BRIDGE_COMMAND_TOOLS["server"][COMMAND], TOOL)
         self.assertNotIn(COMMAND, server._BRIDGE_COMMAND_TOOLS["client"])
 
     def test_the_arg_contract_is_the_ingress_schema(self) -> None:

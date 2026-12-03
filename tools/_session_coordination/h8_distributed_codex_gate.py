@@ -666,8 +666,8 @@ def _wait_for_active(
         started_utc = _utc_now()
         result = _tool_result(
             proxy,
-            "session_wait",
-            {"ticket": ticket, "timeout_s": 30.0},
+            "session_ticket",
+            {"op": "wait", "ticket": ticket, "timeout_s": 30.0},
             timeout=45.0,
         )
         slices.append(
@@ -801,8 +801,8 @@ def _cleanup_gate(gate_dir: Path) -> dict[str, Any]:
     try:
         acquired = _tool_result(
             proxy,
-            "session_acquire",
-            {"purpose": "H8 distributed failure cleanup"},
+            "session_ticket",
+            {"op": "open", "purpose": "H8 distributed failure cleanup"},
         )
         identity = _identity_from(acquired, proxy.process.pid, gate_started)
         if acquired.get("status") == "queued":
@@ -926,7 +926,11 @@ def _run_a(gate_dir: Path, task_path: str) -> dict[str, Any]:
             isinstance(generation, str) and bool(generation),
             "A_initial_generation_missing",
         )
-        acquired = _tool_result(proxy, "session_acquire", {"purpose": "H8 distributed owner A"})
+        acquired = _tool_result(
+            proxy,
+            "session_ticket",
+            {"op": "open", "purpose": "H8 distributed owner A"},
+        )
         _require(acquired.get("status") == "active", "A_not_active")
         identity = _identity_from(acquired, proxy.process.pid, gate_started)
         context = _lease_context(acquired, identity)
@@ -1086,8 +1090,8 @@ def _run_queued(role: str, gate_dir: Path, task_path: str) -> dict[str, Any]:
         acquired_at = _utc_now()
         acquired = _tool_result(
             proxy,
-            "session_acquire",
-            {"purpose": f"H8 distributed FIFO {role}"},
+            "session_ticket",
+            {"op": "open", "purpose": f"H8 distributed FIFO {role}"},
         )
         identity = _identity_from(acquired, proxy.process.pid, gate_started)
         _require(acquired.get("status") == "queued", f"{role}_not_queued")

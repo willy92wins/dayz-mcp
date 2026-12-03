@@ -9,7 +9,7 @@ every name back, so dayz_mcp.server.<name> is the same object.
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Callable
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -406,24 +406,41 @@ def _closed_unexpected_arguments_message(
     return message
 
 
-def _patch_closed_tool_schema(app: FastMCP, tool_name: str) -> None:
+def _patch_closed_tool_schema(
+    app: FastMCP,
+    tool_name: str,
+    variant_arguments: Callable[[dict[str, Any]], frozenset[str] | None] | None = None,
+    *,
+    publish_closed: bool = True,
+) -> None:
+    """Refuse unknown keys instead of dropping them.
+
+    A merged tool passes variant_arguments: the arguments its variant takes, which
+    the refusal names, or None when that variant drops unknown keys.
+    """
     tool = app._tool_manager.get_tool(tool_name)  # type: ignore[attr-defined]
     if tool is None:
         raise RuntimeError(f"missing tool {tool_name}")
-    tool.parameters["additionalProperties"] = False
-    # A zero-argument tool publishes `required: []` explicitly: a consumer that generates
-    # calls from the schema must see a closed, empty contract, not an absent key.
-    tool.parameters.setdefault("required", [])
+    if publish_closed:
+        tool.parameters["additionalProperties"] = False
+        # A zero-argument tool publishes `required: []` explicitly: a consumer that generates
+        # calls from the schema must see a closed, empty contract, not an absent key.
+        tool.parameters.setdefault("required", [])
     allowed = set(tool.parameters.get("properties", {}))
     required = tuple(tool.parameters.get("required") or [])
     original = tool.fn_metadata.call_fn_with_arg_validation
 
     async def patched(fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly):
+        accepted = (
+            allowed
+            if variant_arguments is None
+            else variant_arguments(arguments_to_validate)
+        )
         unknown = set(arguments_to_validate) - allowed
-        if unknown:
+        if unknown and accepted is not None:
             raise ToolError(
                 _closed_unexpected_arguments_message(
-                    unknown, allowed, required, arguments_to_validate
+                    unknown, set(accepted), required, arguments_to_validate
                 )
             )
         return await original(fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly)

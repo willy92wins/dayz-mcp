@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Removed (breaking)
 
-The public surface drops from 123 to 115 tools. No aliases or shims; the homonymous bridge commands are unchanged protocol.
+The public surface drops from 123 to 101 tools. No aliases or shims; the homonymous bridge commands are unchanged protocol.
 
 - `lease_acquire`: use `session_acquire_wait`.
 - `camera_set_focus`: use `camera_set` with its five focus fields (it still sends the `camera_set_focus` bridge command).
@@ -18,6 +18,26 @@ The public surface drops from 123 to 115 tools. No aliases or shims; the homonym
 - `hands_attach`: use `inventory_move(item_object_id=0, op="to_attachment", authority="client", target_object_id=T, slot=S, uid=U)`.
 - `camera_path_release`: use `camera_path_play(mode="release", command_id=N)`.
 - `vehicle_release`: use `vehicle_control(release=True)`.
+- `http_capture_start`: use `http_capture(op="start", ...)`.
+- `http_capture_read`: use `http_capture(op="read", ...)`.
+- `http_capture_stop`: use `http_capture(op="stop", ...)`.
+- `session_acquire`: use `session_ticket(op="open", ...)`.
+- `session_wait`: use `session_ticket(op="wait", ...)`.
+- `session_cancel`: use `session_ticket(op="cancel", ...)`.
+- `vehicle_get_in_client`: use `vehicle_enter(pos, authority="client")`.
+- `world_spawn_batch`: use `world_spawn(items=[...], per_tick=..., scene_id=...)`.
+- `inventory_attach`: use `inventory_give(classname, dest="attachment", slot=..., ...)` or `inventory_give(classname, dest="cargo", ...)`, with `object_id` or `type` and `pos`.
+- `infected_drive`: use `npc_drive(type=..., pos=..., ...)`.
+- `survivor_drive`: use `npc_drive(object_id=..., ...)`.
+- `bot_start`: use `bot(op="start", object_id=..., ...)`.
+- `bot_stop`: use `bot(op="stop", object_id=..., ...)`.
+- `action_hold`: use `action_use(..., hold=True, hold_timeout_s=...)`.
+- `ui_map_set`: use `ui_menu_set(menu="map", scale=..., center=...)`.
+- `ui_pause`: use `ui_menu_set(menu="pause")`.
+- `scene_clear`: use `object_delete(scene_id=...)`.
+- `dayz_knowledge_show`: use `dayz_knowledge_find(query=<exact name>, exact=True)`.
+
+`action_use` `timeout_s` is now optional and defaults to 15 s, or 45 s with `hold=True`.
 
 ### Added
 
@@ -34,7 +54,7 @@ The public surface drops from 123 to 115 tools. No aliases or shims; the homonym
 
 - `profile_file` gains optional `project`: with the lease and no run it works on the server profile that project's next run will have, kept between runs, so inputs written before a run remain for the next ones (this tool does not delete); with a run, only that run's project is accepted.
 - `dayz_test_run` reports `compile_error` when this launch's RPT or script log contains a server compile marker (`Can't compile` a GameLib, Game, World or Mission script module, or the mission init script). A failed readiness or worker terminal with that marker keeps the run the worker already closed. A call whose port opened stops the server_boot poll on the marker and closes that run through the `dayz_test_stop` route; the answer carries `compile_error_lines` and `compile_error_stop`.
-- `vehicle_enter`'s `timeout` now says what it leaves: the server get-in is not cancelled, `query_all_players` (`in_vehicle`) reads it, and the tool seats the server's player only while `vehicle_get_in_client` seats the client. The bridge logs `seat dispatch id= type= crew= dist_m=` when it starts the get-in (the distance is read before the player moves) and `seat timeout id= command= transport_match= getting_in= seat=` when the job is posted as a timeout; no protocol field, bridge version or result changes. G1b run 1792c310 (2026-11-28, DayZDiag 1.30.164289): a boat's `vehicle_enter` with the player 45 m away timed out, the server then read the player in the boat and the client stayed on foot, where a car's with the player 12 m away seated in 1.75 s; which of distance and transport type causes the timeout is open until the next in-game run reads the two log lines. Known limits of the `seat timeout` line, left for a follow-up because fixing them changes the PBO: it is also printed when a lease close ends a seat job (`DispatchLeaseClose` posts it through `PostJobTimeout`), so it is not proof the deadline passed; `transport_match=1` also when the player has no transport and the job's vehicle ref is null; `getting_in` and `seat` are read without the preconditions `IsSeatReady` checks first, so they are only meaningful when `transport_match=1` with a live vehicle. **Requires a new PBO for the log lines.**
+- `vehicle_enter`'s `timeout` now says what it leaves: the server get-in is not cancelled, `query_all_players` (`in_vehicle`) reads it, and it seats the server's player only, while `vehicle_enter(authority="client")` seats the client. The bridge logs `seat dispatch id= type= crew= dist_m=` when it starts the get-in (the distance is read before the player moves) and `seat timeout id= command= transport_match= getting_in= seat=` when the job is posted as a timeout; no protocol field, bridge version or result changes. G1b run 1792c310 (2026-11-28, DayZDiag 1.30.164289): a boat's `vehicle_enter` with the player 45 m away timed out, the server then read the player in the boat and the client stayed on foot, where a car's with the player 12 m away seated in 1.75 s; which of distance and transport type causes the timeout is open until the next in-game run reads the two log lines. Known limits of the `seat timeout` line, left for a follow-up because fixing them changes the PBO: it is also printed when a lease close ends a seat job (`DispatchLeaseClose` posts it through `PostJobTimeout`), so it is not proof the deadline passed; `transport_match=1` also when the player has no transport and the job's vehicle ref is null; `getting_in` and `seat` are read without the preconditions `IsSeatReady` checks first, so they are only meaningful when `transport_match=1` with a live vehicle. **Requires a new PBO for the log lines.**
 - `docs/VEHICLE_TESTING.md` has a Boats section for run 1792c310. The 890 VM exceptions per run at `actioninput.c:895` with the player at a boat's wheel are vanilla's on 1.30.164289: `BoatScript.SetActions` registers no `ActionSwitchLights`, so `ToggleVehicleLightsActionInput.UpdatePossibleActions` reads `possibleActions.Count()` on a null array once per frame for any player seated in a boat, however the seat was made (the addon defines no `GetActions` and no override of that input). The #467 description's "No `SCRIPT (E)` line" came from a run on 1.30.164423.89 and does not reproduce on 1.30.164289; the code and the behaviour of #467 are unchanged.
 - The `Leaked 'MCPClientPollCallback' script instance (1x)!` and `Leaked 'MCPClientResultCallback' script instance (1x)!` lines at a full game exit (the client of G1b run 1792c310, and the Alt+F4 exit of run f8ba8a53) are consistent with the one cached poll callback and the one pooled result callback of the session being retained natively by RestApi until module cleanup; that retention is an inference, not a measurement. What the logs show: the count does not follow the traffic (17 result POSTs and about one poll GET per second in the client of 1792c310, 105 results in f8ba8a53, still 1x each), and the server, which has no static holder, prints the same 1x/1x (`MCPPollCallback`, `MCPResultCallback`, 38 results, at the Mission module cleanup before `~DayZGame()`). What is inferred: native retention, not a request left in flight; the #444 entry's "a request that never completes keeps its one callback, which the 4_World holder can still hold at a full game exit" is the other reading and the logs do not exclude it for the client. `Shutdown()` now logs `shutdown rest holder in_flight=<n>` (the `MCPClientRestHolder` count after its terminal POSTs; log only). `Count()` measures what the script holder still holds, not what native RestApi keeps: 0 with the 1x/1x still printed rules out a callback left in the holder and points to native retention, without measuring it. No other addon change; expect 1x/1x at a full exit and treat more as a regression. **The log line needs a new PBO.**
 

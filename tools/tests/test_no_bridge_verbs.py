@@ -31,7 +31,7 @@ CLIENT_VERBS = {
         "action_use",
         {"action": "ActionOpenDoors", "classname": "Land_House", "component_index": 1, "cursor_pos": [1.0, 2.0, 3.0]},
     ),
-    "action_hold": ("action_hold", {"action": "ActionDrink", "target": "hands"}),
+    "action_use with hold": ("action_use", {"action": "ActionDrink", "target": "hands", "hold": True}),
 }
 VERBS = {
     **CLIENT_VERBS,
@@ -83,7 +83,7 @@ class VerbsTest(unittest.IsolatedAsyncioTestCase):
         for label, (name, arguments) in VERBS.items():
             with self.subTest(label):
                 self.assertIn("lease_required", await self.refusal(name, arguments))
-        await self.call("session_acquire", {"purpose": "verbs"})
+        await self.call("session_ticket", {"op": "open", "purpose": "verbs"})
         for label, (name, arguments) in VERBS.items():
             with self.subTest(label):
                 text = await self.refusal(name, arguments)
@@ -112,7 +112,7 @@ class VerbsTest(unittest.IsolatedAsyncioTestCase):
     @slow_test
     async def test_waiting_for_players_ends_at_the_first_probe(self) -> None:
         self.serve(no_bridge=True)
-        await self.call("session_acquire", {"purpose": "wait"})
+        await self.call("session_ticket", {"op": "open", "purpose": "wait"})
         text = await self.refusal("wait_for", {"condition": "players_at_least", "value": 1, "timeout_s": 60.0})
         self.assertIn("game_not_ready:reason=bridge_disabled", text)
 

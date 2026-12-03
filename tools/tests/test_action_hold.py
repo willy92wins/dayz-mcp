@@ -37,6 +37,7 @@ from tests.lease_helpers import SequentialIds
 
 
 COMMAND = "action_hold"
+TOOL = "action_use"
 BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPClientBridge.c"
 HOLD_C = addon_root() / "scripts" / "4_World" / "MCP_ActionHold.c"
 MESSAGES = addon_root() / "scripts" / "5_Mission" / "MCPMessages.c"
@@ -66,7 +67,7 @@ def _method_body(source: str, signature: str) -> str:
 
 def _tool_error_text(exc: BaseException) -> str:
     message = str(exc)
-    wrapper = f"Error executing tool {COMMAND}: "
+    wrapper = f"Error executing tool {TOOL}: "
     if message.startswith(wrapper):
         return message[len(wrapper) :]
     return message
@@ -222,7 +223,10 @@ class HoldDispatchTest(unittest.IsolatedAsyncioTestCase):
             for arguments, selector, flag in cases:
                 with self.subTest(selector=selector):
                     before = len(seen)
-                    await app.call_tool(COMMAND, {**arguments, "hold_timeout_s": 1.0, "timeout_s": 16.0})
+                    await app.call_tool(
+                        TOOL,
+                        {**arguments, "hold": True, "hold_timeout_s": 1.0, "timeout_s": 16.0},
+                    )
                     self.assertEqual(len(seen), before + 1)
                     sent = seen[-1]
                     self.assertEqual(sent["selector"], selector)
@@ -253,6 +257,18 @@ class HoldDispatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("selector", call.await_args.args[1])
         self.assertNotIn("hold_timeout_s", call.await_args.args[1])
 
+    async def test_hold_timeout_s_is_refused_without_hold(self) -> None:
+        app, runtime = build_app(ServerConfig(key="test-key", port=0, log_sink=lambda _m: None))
+        call = AsyncMock(return_value={"ok": 1})
+        with patch.object(runtime, "call_bridge", new=call):
+            with self.assertRaises(ToolError) as raised:
+                await app.call_tool(
+                    "action_use", {"action": "ActionOpenDoors", "hold_timeout_s": 5.0}
+                )
+        call.assert_not_awaited()
+        self.assertIn("hold_timeout_s only applies to hold=True", str(raised.exception))
+        self.assertIsNone(app._tool_manager.get_tool("action_hold"))
+
 
 class HoldCapabilityTest(unittest.IsolatedAsyncioTestCase):
     async def _refused(self, status: dict) -> str:
@@ -264,8 +280,13 @@ class HoldCapabilityTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(ToolError) as raised:
                 await app.call_tool(
-                    COMMAND,
-                    {"action": "ActionDeployObject", "hold_timeout_s": 1.0, "timeout_s": 16.0},
+                    TOOL,
+                    {
+                        "action": "ActionDeployObject",
+                        "hold": True,
+                        "hold_timeout_s": 1.0,
+                        "timeout_s": 16.0,
+                    },
                 )
         enqueue.assert_not_awaited()
         return _tool_error_text(raised.exception)
@@ -292,8 +313,13 @@ class HoldCapabilityTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(ToolError) as raised:
                 await app.call_tool(
-                    COMMAND,
-                    {"action": "ActionDeployObject", "hold_timeout_s": 1.0, "timeout_s": 16.0},
+                    TOOL,
+                    {
+                        "action": "ActionDeployObject",
+                        "hold": True,
+                        "hold_timeout_s": 1.0,
+                        "timeout_s": 16.0,
+                    },
                 )
         enqueue.assert_not_awaited()
         self.assertIn("hold_not_supported", _tool_error_text(raised.exception))
@@ -311,8 +337,13 @@ class HoldCapabilityTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(ToolError) as raised:
                 await app.call_tool(
-                    COMMAND,
-                    {"action": "ActionDeployObject", "hold_timeout_s": 1.0, "timeout_s": 16.0},
+                    TOOL,
+                    {
+                        "action": "ActionDeployObject",
+                        "hold": True,
+                        "hold_timeout_s": 1.0,
+                        "timeout_s": 16.0,
+                    },
                 )
         self.assertIn("hold_result_incompatible", _tool_error_text(raised.exception))
         with self.assertRaises(ToolError):
@@ -333,8 +364,13 @@ class HoldCapabilityTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(ToolError) as raised:
                 await app.call_tool(
-                    COMMAND,
-                    {"action": "ActionDeployObject", "hold_timeout_s": 1.0, "timeout_s": 16.0},
+                    TOOL,
+                    {
+                        "action": "ActionDeployObject",
+                        "hold": True,
+                        "hold_timeout_s": 1.0,
+                        "timeout_s": 16.0,
+                    },
                 )
         text = _tool_error_text(raised.exception)
         self.assertIn("hold_result_unknown", text)

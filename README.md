@@ -1,7 +1,7 @@
 # DayZ-MCP
 
 **An MCP server that puts an agent's hands on a running DayZ: build a mod, launch the
-game, put the world into a state, act, and read back what the engine did — 115 typed
+game, put the world into a state, act, and read back what the engine did — 101 typed
 tools, server-authoritative, no keyboard, no OCR.**
 
 Two things fall out of that, and both are new for this game:
@@ -29,11 +29,11 @@ frame, raycast a placement, record a 20 Hz drive trace as a regression fixture
 | Step | Tool(s) | What it does |
 |---|---|---|
 | **Build + launch** | `dayz_test_run(project, mode, build=True, …)` | Packs the mod with AddonBuilder, starts a diag server and/or client with it loaded, waits for readiness. Managed run, returns a `run_id`. |
-| **Set up the scene** | `world_spawn`, `world_spawn_batch`, `player_teleport`, `player_heal`, `player_godmode`, `object_set_health`, `vehicle_enter`, `inventory_attach`, `inventory_give`, `inventory_move`, `loadout_apply`, `world_time_set`, `world_weather_set`, `engine_set` | Put the world into the state the test needs — deterministically, from script. Heal a player at once, seated or not, or switch its godmode. Set one object's Health and read it back. Spawn up to 200 objects in one call, sent in groups of `per_tick` that the bridge each creates in one server tick, every one registered under a scene when given a `scene_id`. |
-| **Act** | `vehicle_control`, `object_anim`, `vehicle_door`, `camera_set`, `camera_path_play`, `dev_free_camera_set`, `hud_set`, `player_view_set`, `notify_players`, `weapon_raise`, `weapon_aim`, `weapon_fire`, `weapon_sights`, `input_trigger`, `player_move`, `actor_emote`, `survivor_drive` | Drive, animate, open or close a car door, frame the shot (focus included), move the camera along a keyed path, turn DayZDiag's free camera on or off, hide the HUD, set the local player's first or third person view, raise, aim and fire the local weapon, click, hold or press a key through the script key handlers, walk the on-foot player in a direction or to a point, play an emote on it, and walk a spawned survivor on the server. |
-| **Iterate the UI** | `ui_reload_layout`, `ui_tree`, `ui_dialog`, `ui_pause`, `ui_menu_set`, `ui_map_set`, `capture_screenshot` | Reload a `.layout` written into the client's profile directory and read back the rectangles the engine computed for it. The file is re-read on every call, so a panel can be edited and re-measured in seconds instead of one repack-and-boot per change. `ui_dialog` is the client modal (acknowledge/confirm/form) for the local player; `ui_pause` opens the client pause menu like Esc; `ui_menu_set` opens or closes the 2D map and `ui_map_set` sets its scale and centre. |
+| **Set up the scene** | `world_spawn`, `player_teleport`, `player_heal`, `player_godmode`, `object_set_health`, `vehicle_enter`, `inventory_give`, `inventory_move`, `loadout_apply`, `world_time_set`, `world_weather_set`, `engine_set` | Put the world into the state the test needs — deterministically, from script. Heal a player at once, seated or not, or switch its godmode. Set one object's Health and read it back. Spawn up to 200 objects in one call with `world_spawn(items=...)`, sent in groups of `per_tick` that the bridge each creates in one server tick, every one registered under a scene when given a `scene_id`. |
+| **Act** | `vehicle_control`, `object_anim`, `vehicle_door`, `camera_set`, `camera_path_play`, `dev_free_camera_set`, `hud_set`, `player_view_set`, `notify_players`, `weapon_raise`, `weapon_aim`, `weapon_fire`, `weapon_sights`, `input_trigger`, `player_move`, `actor_emote`, `npc_drive` | Drive, animate, open or close a car door, frame the shot (focus included), move the camera along a keyed path, turn DayZDiag's free camera on or off, hide the HUD, set the local player's first or third person view, raise, aim and fire the local weapon, click, hold or press a key through the script key handlers, walk the on-foot player in a direction or to a point, play an emote on it, and walk a spawned NPC (survivor or infected) on the server. |
+| **Iterate the UI** | `ui_reload_layout`, `ui_tree`, `ui_dialog`, `ui_menu_set`, `capture_screenshot` | Reload a `.layout` written into the client's profile directory and read back the rectangles the engine computed for it. The file is re-read on every call, so a panel can be edited and re-measured in seconds instead of one repack-and-boot per change. `ui_dialog` is the client modal (acknowledge/confirm/form) for the local player; `ui_menu_set(menu="pause")` opens the client pause menu like Esc, and `ui_menu_set(menu="map", scale=..., center=...)` opens the 2D map and sets its scale and centre. |
 | **Observe** | `wait_for`, `logs_since`, `chat_read`, `query_player_state`, `weapon_state`, `object_inspect`, `object_doors`, `loadout_get`, `input_describe`, `world_time_get`, `scene_entities`, `vehicle_telemetry`, `vehicle_trace`, `player_trace`, `anim_timeline`, `scene_raycast`, `surface_query`, `server_perf`, `nav_path_query`, `players_visibility`, `capture_screenshot` | Structured state from the server, log tails and client chat lines since a cursor, 20 Hz vehicle and on-foot player traces, client action/animation-phase timelines, raycasts, frames. Building door flags, registered input bindings, the in-game clock, what a scene holds, the server frame rate with its entity counts, a navmesh path and which players could see a point are reads. Data an agent can assert on, not pixels to squint at. |
-| **Reset + repeat** | `scene_clear`, `restore_gameplay`, `dayz_test_stop`, `session_acquire_wait`, `session_release`, `session_status` | Delete the objects a scene spawned, as `object_delete` deletes one (or nothing, when one shares a hierarchy with another scene's), return the world to normal, stop the managed run, hand the game to the next session. |
+| **Reset + repeat** | `object_delete`, `restore_gameplay`, `dayz_test_stop`, `session_acquire_wait`, `session_release`, `session_status` | Delete the objects a scene spawned with `object_delete(scene_id=...)` (or nothing, when one shares a hierarchy with another scene's), return the world to normal, stop the managed run, hand the game to the next session. |
 
 An agent that can call these can iterate on a mod the way it iterates on code: change,
 build, run, measure, fix — the way this repo itself was developed and gated.
@@ -86,7 +86,7 @@ needed to verify the loaded mods in each process.
 | Need | Tool(s) |
 |---|---|
 | Who is online, where, in what state | `query_all_players`, `query_player_state`, `object_inspect` |
-| Move, equip, stage | `player_teleport`, `player_heal`, `player_godmode`, `inventory_give`, `inventory_attach`, `world_spawn`, `object_delete`, `object_anim`, `vehicle_prepare_fixture` |
+| Move, equip, stage | `player_teleport`, `player_heal`, `player_godmode`, `inventory_give`, `world_spawn`, `object_delete`, `object_anim`, `vehicle_prepare_fixture` |
 | Set the stage | `world_time_set`, `world_weather_set`, `engine_set` |
 | Talk to players | `notify_players` |
 | Watch | `logs_since` (tail from a cursor), `wait_for` (block on a condition or a log substring), `telemetry_read`, `vehicle_telemetry`, `world_time_get` (the in-game clock) |
@@ -105,19 +105,18 @@ read back in `MissionServer`. No synthesised keystrokes, no OCR. The one excepti
 visual capture — `MakeScreenshot` writes nothing unless the client starts with `-autotest` (T165276),
 and dayz-mcp does not start it that way yet, so frames come from an external window grab of the rendered client, which only reads pixels.
 
-**115 tools (+ `exec_enforce` when an allowlist is configured)** across world, player,
+**101 tools (+ `exec_enforce` when an allowlist is configured)** across world, player,
 vehicle, camera, telemetry, lifecycle, knowledge and session coordination:
-`action_cursor`, `action_hold`, `action_use`, `actor_emote`, `ai_group_order`, `ai_group_spawn`, `ai_group_state`, `anim_timeline`, `bridge_status`, `camera_get`, `camera_path_play`, `camera_set`, `capture_screenshot`, `chat_read`, `gameplay_state`,
-`dayz_knowledge_find`, `dayz_knowledge_prepare`, `dayz_knowledge_show`, `dayz_knowledge_status`, `dayz_test_close`, `dayz_test_foreground`, `dayz_test_run`, `dayz_test_stop`, `dev_free_camera_set`, `engine_set`, `entities_query`, `http_capture_read`, `http_capture_start`, `http_capture_stop`, `hud_set`, `infected_drive`, `input_describe`, `input_trigger`, `inventory_attach`, `inventory_give`, `inventory_move`,
-`list_projects`, `loadout_apply`, `loadout_get`, `logs_since`, `loot_los_cone`, `nav_path_query`, `notify_players`, `object_anim`,
+`action_cursor`, `action_use`, `actor_emote`, `ai_group_order`, `ai_group_spawn`, `ai_group_state`, `anim_timeline`, `bot`, `bridge_status`, `camera_get`, `camera_path_play`, `camera_set`, `capture_screenshot`, `chat_read`, `dayz_knowledge_find`, `dayz_knowledge_prepare`, `dayz_knowledge_status`, `dayz_test_close`, `dayz_test_foreground`, `dayz_test_run`, `dayz_test_stop`, `dev_free_camera_set`, `engine_set`,
+`entities_query`, `gameplay_state`, `http_capture`, `hud_set`, `input_describe`, `input_trigger`, `inventory_give`, `inventory_move`,
+`list_projects`, `loadout_apply`, `loadout_get`, `logs_since`, `loot_los_cone`, `nav_path_query`, `notify_players`, `npc_drive`, `object_anim`,
 `object_delete`, `object_doors`, `object_inspect`, `object_resolve`, `object_set_health`, `pipeline_feedback`, `pipeline_inbox`,
-`pipeline_resolve`, `playbook_reload`, `playbook_run`, `player_godmode`, `player_heal`, `player_kill`, `player_look_at`, `player_move`, `player_respawn`, `player_set_stance`, `player_teleport`, `player_trace`, `player_view_set`, `players_kinematics`, `players_los_cone`, `players_visibility`, `bot_start`, `bot_stop`, `profile_file`, `query_all_players`, `query_get_in_condition`,
-`query_player_state`, `restore_gameplay`, `scene_clear`, `scene_entities`, `scene_raycast`, `server_perf`, `session_acquire`,
-`session_acquire_wait`, `session_cancel`, `session_heartbeat`, `session_release`,
-`session_status`, `session_wait`, `surface_query`, `survivor_drive`, `telemetry_read`, `ui_click`, `ui_dialog`, `ui_focus`, `ui_map_set`, `ui_menu_set`, `ui_pause`, `ui_reload_layout`,
-`ui_set_text`, `ui_tree`, `vehicle_control`, `vehicle_door`, `vehicle_enter`, `vehicle_get_in_client`,
+`pipeline_resolve`, `playbook_reload`, `playbook_run`, `player_godmode`, `player_heal`, `player_kill`, `player_look_at`, `player_move`, `player_respawn`, `player_set_stance`, `player_teleport`, `player_trace`, `player_view_set`, `players_kinematics`, `players_los_cone`, `players_visibility`, `profile_file`, `query_all_players`, `query_get_in_condition`,
+`query_player_state`, `restore_gameplay`, `scene_entities`, `scene_raycast`, `server_perf`, `session_acquire_wait`,
+`session_heartbeat`, `session_release`, `session_status`, `session_ticket`, `surface_query`, `telemetry_read`, `ui_click`, `ui_dialog`, `ui_focus`, `ui_menu_set`, `ui_reload_layout`,
+`ui_set_text`, `ui_tree`, `vehicle_control`, `vehicle_door`, `vehicle_enter`,
 `vehicle_prepare_fixture`, `vehicle_telemetry`, `vehicle_trace`,
-`wait_for`, `weapon_aim`, `weapon_fire`, `weapon_raise`, `weapon_sights`, `weapon_state`, `world_spawn`, `world_spawn_batch`, `world_time_get`, `world_time_set`, `world_weather_set`.
+`wait_for`, `weapon_aim`, `weapon_fire`, `weapon_raise`, `weapon_sights`, `weapon_state`, `world_spawn`, `world_time_get`, `world_time_set`, `world_weather_set`.
 Several agent sessions can share one running game through a single daemon that owns
 the port and hands out leases. The full surface, the transport and the security
 model are in [`dayz-mcp-architecture.md`](dayz-mcp-architecture.md);
@@ -151,7 +150,7 @@ HUD widget's Show flag, HUD_HIDE/QUICKBAR_HIDE and the bridge's simulation flag
 without a lease or state changes. Use it after `restore_gameplay` alongside
 `camera_get`. PBO rebuild and in-game retest remain required.
 
-**Infected heading.** `infected_drive` at 90°: authoritative heading **92.1°** (error 2.1°). Run `1a1cb6e1-7230-43c4-9164-41ab3b0be936` (`tools/tests/test_task9_spawn_phase_markers.py:101-105`). Same run: 76.6 m away from a player at 0.95 m; 270° measured **270.1°**, 41.7 m in 46 s, 0.02 m lateral; `mode="release"` returns vanilla AI (171.7°, 0.25 m/s).
+**Infected heading.** `npc_drive(type=...)` on an infected at 90°: authoritative heading **92.1°** (error 2.1°). Run `1a1cb6e1-7230-43c4-9164-41ab3b0be936` (`tools/tests/test_task9_spawn_phase_markers.py:101-105`). Same run: 76.6 m away from a player at 0.95 m; 270° measured **270.1°**, 41.7 m in 46 s, 0.02 m lateral; `mode="release"` returns vanilla AI (171.7°, 0.25 m/s).
 
 **B3.** Fixture ready, throttle 1.0, PHYSICS: `engine_on_server=1`, `speedo≈0`, `pos_delta≈0` (`product-spec.md:56`). `ActionStartEngine` returns on `INSTANCETYPE_SERVER` when PHYSICS (`actionstartengine.c:51-58`). Cars are not driven from `MissionServer` (`product-spec.md:325`). Cars move from the owning client (`vehicle_control`).
 
@@ -173,7 +172,7 @@ DayZ-MCP is a local control and observation surface, not a hosted knowledge serv
 
 **`SetTimeMultiplier(0)` freezes the entire simulation**, animations included (`world.c:14`; `dayz-mcp-architecture.md:185-187`). Condition lighting and weather after seating and animations have finished, not before a pending get-in.
 
-**`infected_drive` `speed` is not metres per second.** `speed=3` measured **0.91 m/s** (`tools/tests/test_task9_spawn_phase_markers.py:105`). The scale is uncalibrated.
+**`npc_drive` `speed` is not metres per second.** `speed=3` measured **0.91 m/s** (`tools/tests/test_task9_spawn_phase_markers.py:105`). The scale is uncalibrated.
 
 **PHYSICS cars do not move from the server.** See the B3 probe above. `vehicle_control` is the client-owner path.
 
@@ -190,8 +189,8 @@ DayZ-MCP is a local control and observation surface, not a hosted knowledge serv
 **Measured in game on 2026-11-11** (DayZDiag 1.30.164289, v1.5; runs `9b4390c2`, `44497a99` and `d47db64b`):
 
 - Navmesh: a probe mod drove `AIWorld.FindPath`, `RaycastNavMesh`, `SampleNavmeshPosition` and `PGFilter.SetCost` (`aiworld.c`), with `AIWorld` from `GetGame().GetWorld().GetAIWorld()` and `new PGFilter()`; a filter without `SetFlags` includes 65535 and excludes 32768. At run time the `PGPolyFlags` members are bit values (WALK=1, DISABLED=2, DOOR=4, INSIDE=8, SWIM=16, SWIM_SEA=32). `RaycastNavMesh` is false on a clear line and true with the hit point and the edge normal. `SampleNavmeshPosition`'s radius bounds only the horizontal move: with an all-flags filter, a sea point snapped 58 m down to the seabed. `SetCost` on BUILDING and OBJECTS changed a 618 m path, on ROADWAY it changed nothing, and TERRAIN at 100 made `FindPath` return true with a path that stops short. `nav_path_query` has three known defects (inbox d5d6): its masks shift those bits again (include 137, exclude 32770), it answers ok with a path that stops short of the destination, and each call leaks one `PGFilter`.
-- Survivor locomotion: `survivor_drive` on a `SurvivorM_Mirek` moves on the requested heading, at 1.53 m/s walking and 6.75 m/s sprinting forward and 4.08 m/s jogging sideways, but the body keeps the heading it spawned with, so a drive behind it walks backwards at 1.26 m/s and cannot sprint (2.98 m/s) (inbox 851c). Fifty driven survivors at once took the server from 2433 to 1899 average fps (minimum 1273), and all fifty moved. Driven point by point along a `nav_path_query` path, a survivor stays within 0.3 to 1.2 m of it on flat ground but sticks at steps and stairs. The vanilla bot FSM (`bot_start`) starts and stops all ten actions; on the server, four inventory actions raise vanilla Virtual Machine Exceptions, two of them about 30 a second, and `PLAYER_BOT_RANDOMIZE_MOVEMENT` only moves forward (inbox 6b52).
-- `infected_drive`: one call moves the infected for 1.6 to 8.5 s, then it stops (inbox 7c86). Re-sent every second, `speed` 0.5, 1, 1.5, 2, 2.5, 3 and 4 gave 0.24, 0.45, 0.52, 2.0, 4.9, 5.5 and 5.9 m/s, within 0.5° of the heading; with the player 1 m away it barely moves.
+- Survivor locomotion: `npc_drive(object_id=...)` on a `SurvivorM_Mirek` moves on the requested heading, at 1.53 m/s walking and 6.75 m/s sprinting forward and 4.08 m/s jogging sideways, but the body keeps the heading it spawned with, so a drive behind it walks backwards at 1.26 m/s and cannot sprint (2.98 m/s) (inbox 851c). Fifty driven survivors at once took the server from 2433 to 1899 average fps (minimum 1273), and all fifty moved. Driven point by point along a `nav_path_query` path, a survivor stays within 0.3 to 1.2 m of it on flat ground but sticks at steps and stairs. The vanilla bot FSM (`bot(op="start")`) starts and stops all ten actions; on the server, four inventory actions raise vanilla Virtual Machine Exceptions, two of them about 30 a second, and `PLAYER_BOT_RANDOMIZE_MOVEMENT` only moves forward (inbox 6b52).
+- `npc_drive(type=...)` on an infected: one call moves the infected for 1.6 to 8.5 s, then it stops (inbox 7c86). Re-sent every second, `speed` 0.5, 1, 1.5, 2, 2.5, 3 and 4 gave 0.24, 0.45, 0.52, 2.0, 4.9, 5.5 and 5.9 m/s, within 0.5° of the heading; with the player 1 m away it barely moves.
 
 **Measured in game on 2026-11-20** (DayZDiag 1.30.164289, main `43215db`; run `9f2f4872`):
 
@@ -199,7 +198,7 @@ DayZ-MCP is a local control and observation surface, not a hosted knowledge serv
 
 **Not tested:**
 
-- `OverrideAimChangeY` on a spawned survivor: there `survivor_drive` drives only `OverrideAimChangeX`, which was checked in game on 2026-11-12 (run `9dc7726a`); on the player both are driven by `player_look_at` and `weapon_aim`.
+- `OverrideAimChangeY` on a spawned survivor: there `npc_drive(object_id=...)` drives only `OverrideAimChangeX`, which was checked in game on 2026-11-12 (run `9dc7726a`); on the player both are driven by `player_look_at` and `weapon_aim`.
 - A manual gearbox below idle, which none of the four vanilla cars tried reached: a CivilianSedan's rpm never fell below its idle of 900, and on 2026-11-20 (run `9f2f4872`) the rpm of a Hatchback_02, a Sedan_02 and an OffroadHatchback, three cars with a manual gearbox, went from 0 straight to their idle (1250, 900 and 800) and never fell below it, through five throttle taps and a restart.
 
 ## What you need
@@ -358,7 +357,7 @@ there, that copy keeps naming that Steam after it exits. A DayZ you start later
 from the app's shells reads it and stops at "Unable to locate a running instance
 of Steam", while `dayz_test_run` still launches as long as its daemon runs
 outside the app (dayz-mcp starts it through WMI). `session_status`,
-`session_acquire_wait` and `session_acquire` name it with the warning
+`session_acquire_wait` and `session_ticket(op="open")` name it with the warning
 `steam_app_view_stale`.
 
 - Start that DayZ from outside the app: from Steam, from Explorer, or through

@@ -154,9 +154,12 @@ _ADVICE = {
     "remediation": sup.REMEDIATION_STEAM_UPDATE_PENDING,
 }
 _TOOLS = {
-    "session_status": {},
-    "session_acquire": {"purpose": "fixture"},
-    "session_acquire_wait": {"purpose": "fixture"},
+    "session_status": ({}, "session_status"),
+    "session_ticket": (
+        {"op": "open", "purpose": "fixture"},
+        "session_acquire",
+    ),
+    "session_acquire_wait": ({"purpose": "fixture"}, "session_acquire_wait"),
 }
 
 
@@ -173,16 +176,17 @@ class SessionToolsCarryTheAdvisoryTest(unittest.IsolatedAsyncioTestCase):
         self.runtime = _fixture_client_runtime(config)
         with patch.object(server, "ClientRuntime", return_value=self.runtime):
             self.app, _built = build_app(config)
-        for tool in _TOOLS:
+        for _arguments, method in _TOOLS.values():
             answer = AsyncMock(
                 side_effect=lambda *_a, **_k: {"status": "active", "warnings": ["already_here"]}
             )
-            patcher = patch.object(self.runtime, tool, new=answer)
+            patcher = patch.object(self.runtime, method, new=answer)
             patcher.start()
             self.addCleanup(patcher.stop)
 
     async def call(self, tool: str) -> dict:
-        return _content_json(await self.app.call_tool(tool, _TOOLS[tool]))
+        arguments, _method = _TOOLS[tool]
+        return _content_json(await self.app.call_tool(tool, arguments))
 
     def test_the_suite_reads_no_manifest(self) -> None:
         self.assertIs(server.observe_steam_update_pending, tests.no_steam_update_pending)
