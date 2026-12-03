@@ -27,7 +27,6 @@ from tests.dayz_test_tool_helpers import (
 )
 
 LIVE_PID = 4242
-DEAD_PID = 4243
 STAMP = "2026-12-02_04-00-00"
 LAUNCHED = {"cleanup_degraded": False, "error_code": None, "exit_code": 0, "ok": True, "run_id": RUN_ID}
 
@@ -164,6 +163,10 @@ class BootEnv:
         )
         self.clock = FakeBootClock()
         self.requests: list[dict[str, object]] = []
+        # Called with how many times the launcher has been opened: the launch is
+        # the first, and the stop of its run the second.
+        self.opened = 0
+        self.on_open = None
         patches = [
             patch.object(
                 dayz_test_tool,
@@ -219,14 +222,21 @@ class BootEnv:
             self.script_log.write_text(script_text, encoding="utf-8")
 
     def run_row(self, *, alive: bool, **more: object) -> dict[str, object]:
+        """The row of the run. One that is over has no processes: the daemon empties it."""
         return {
             "run_id": RUN_ID,
             "state": "RUNNING_IDLE" if alive else "EXITED",
             "mod": "@" + self.policy.mod,
             "profiles": str(self.server_profiles),
-            "processes": [{"role": "server", "pid": LIVE_PID if alive else DEAD_PID}],
+            "processes": [{"role": "server", "pid": LIVE_PID}] if alive else [],
             **more,
         }
+
+    def _open(self, *_arguments: object, **_options: object) -> _Opened:
+        self.opened += 1
+        if self.on_open is not None:
+            self.on_open(self.opened)
+        return _Opened()
 
     async def run(
         self,
@@ -267,7 +277,7 @@ class BootEnv:
             return int(terminal["exit_code"])
 
         with patch.object(
-            dayz_test_tool, "open_approved_launcher", return_value=_Opened()
+            dayz_test_tool, "open_approved_launcher", side_effect=self._open
         ), patch.object(
             dayz_test_tool.secure_launcher,
             "load_verified_bundle",

@@ -14,8 +14,9 @@ from __future__ import annotations
 import dataclasses
 import json
 import unittest
+from collections.abc import Callable
 from itertools import product
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from dayz_mcp import dayz_test_request, dayz_test_tool, native_launcher_transaction, server
 from tests.client_helpers import _fixture_client_runtime
@@ -130,14 +131,22 @@ class _Launch(unittest.IsolatedAsyncioTestCase):
         row: dict[str, object] | None = None,
         status: dict[str, object] | None = None,
         stop_terminal: dict[str, object] | None = None,
+        when_launched: Callable[[], None] | None = None,
         **arguments: object,
     ) -> dict[str, object]:
         env.clock.speed = 20.0
         self.runtime = StopRuntime(status or {"runs": [env.run_row(alive=True, **(row or {}))]})
+
+        def launched() -> None:
+            if script is not None:
+                env.write_logs(rpt, script)
+            if when_launched is not None:
+                when_launched()
+
         return await env.run(
             self.runtime,
             dict(LAUNCHED),
-            on_executing=lambda: env.write_logs(rpt, script) if script is not None else None,
+            on_executing=launched,
             stop_terminal=stop_terminal,
             **{"mode": "server", "server_wait_s": 60, **arguments},
         )
@@ -191,14 +200,16 @@ class BootGateTest(_Launch):
     def env(self) -> BootEnv:
         return BootEnv(self, mod="ExampleMod", retail=True)
 
-    def assert_closed(self, env: BootEnv, result: dict[str, object], code: str) -> None:
+    def assert_closed(self, env: BootEnv, result: dict[str, object], code: str, *, kills: int = 1) -> None:
         self.assertEqual((result["status"], result["error_code"], result["run_id"]), ("failed", code, RUN_ID))
-        # One sealed stop of that run, as dayz_test_stop makes it.
-        self.assertEqual([kill["run_id"] for kill in env.kills()], [RUN_ID])
+        # One sealed stop of that run, as dayz_test_stop makes it, or none if it was already over.
+        self.assertEqual([kill["run_id"] for kill in env.kills()], [RUN_ID] * kills)
         self.assertEqual(self.runtime.lifecycle_stop_calls, [])
         self.assertEqual(result["server_boot_stop"], {"stopped": True, "error": None})
         self.assertIs(result["server_alive"], False)
         self.assertTrue(isinstance(result["remediation"], str) and result["remediation"])
+        # Nothing is left to close by hand.
+        self.assertNotIn("dayz_test_stop", result["remediation"])
         self.assertNotIn("compile_error_stop", result)
 
     async def test_its_scripts_loaded_and_its_process_there(self) -> None:
@@ -239,6 +250,62 @@ class BootGateTest(_Launch):
                     self.assert_closed(env, result, "server_exited_during_boot")
                     # How far it got is in the answer, though it was gone at the first look.
                     self.assertIs(result["server_boot"]["complete"], script.endswith(MISSION))
+
+    async def test_a_run_that_the_daemon_has_retired_is_a_server_that_is_gone(self) -> None:
+        # Its reaper empties the row of a run whose processes are gone, and later drops it.
+        for label, asked in self.KINDS.items():
+            for listed, wait in product((True, False), (False, True)):
+                with self.subTest(label, listed=listed, wait=wait):
+                    env = self.env()
+                    over: dict[str, object] = {"runs": [env.run_row(alive=False)] if listed else []}
+
+                    def retire(count: int) -> None:
+                        if count == 2:
+                            self.runtime.lifecycle = over
+
+                    if wait:
+                        env.clock.on_sleep = retire
+                    result = await self.launch(
+                        env, MODULES, server_wait_s=600, status=None if wait else over, **asked
+                    )
+                    self.assert_closed(env, result, "server_exited_during_boot", kills=0)
+                    self.assertLess(env.clock.elapsed, 30.0)
+                    self.assertIs(result["server_boot"]["complete"], False)
+
+    async def test_a_run_retired_while_it_is_being_closed_is_closed(self) -> None:
+        # The reaper passes after the last look, and the stop finds a run that is over.
+        for listed in (True, False):
+            with self.subTest(listed=listed):
+                env = self.env()
+                env.alive.clear()
+
+                def retire(opened: int) -> None:
+                    if opened == 2:
+                        self.runtime.lifecycle = {"runs": [env.run_row(alive=False)] if listed else []}
+
+                env.on_open = retire
+                result = await self.launch(env, MODULES, no_bridge=True)
+                self.assert_closed(env, result, "server_exited_during_boot", kills=0)
+
+    async def test_a_server_that_nobody_can_see_is_not_up(self) -> None:
+        # Its scripts loaded, and then the daemon does not say what is there.
+        for label, asked in self.KINDS.items():
+            for silent in ({"side_effect": RuntimeError("down")}, {"return_value": {"error": "unavailable"}}):
+                with self.subTest(label, silent=list(silent)):
+                    env = self.env()
+
+                    def fall_silent() -> None:
+                        self.runtime.lifecycle_status = AsyncMock(**silent)
+
+                    result = await self.launch(env, when_launched=fall_silent, **asked)
+                    self.assertEqual(
+                        (result["status"], result["error_code"], result["run_id"]),
+                        ("failed", "server_boot_timeout", RUN_ID),
+                    )
+                    self.assertIs(result["server_boot_stop"]["stopped"], False)
+                    self.assertRegex(result["server_boot_stop"]["error"], r"^[a-z][a-z0-9_]*$")
+                    self.assertIsNone(result["server_alive"])
+                    self.assertIn("dayz_test_stop", result["remediation"])
 
     async def test_the_process_is_read_again_after_the_scripts_load(self) -> None:
         env = self.env()
@@ -392,8 +459,9 @@ class PublicToolTest(unittest.IsolatedAsyncioTestCase):
         self.session_status = AsyncMock(side_effect=lambda: {"box": self.box, "self": {"state": "none"}})
         self.lifecycle_status = AsyncMock(side_effect=self._lifecycle)
         self.policy = _policy()
+        self.open_launcher = Mock(side_effect=lambda *_a, **_k: _Opened())
         for item in (
-            patch.object(dayz_test_tool, "open_approved_launcher", side_effect=lambda *_a, **_k: _Opened()),
+            patch.object(dayz_test_tool, "open_approved_launcher", new=self.open_launcher),
             patch.object(
                 dayz_test_tool.secure_launcher,
                 "load_verified_bundle",
@@ -454,6 +522,7 @@ class PublicToolTest(unittest.IsolatedAsyncioTestCase):
             await self.call(**asked)
         self.assertEqual(self.execute.await_count, 2)
         self.lifecycle_status.assert_not_awaited()
+        self.open_launcher.assert_not_called()
 
     async def test_another_type_is_not_the_tools_schema(self) -> None:
         for asked in ({"storage_policy": 11}, {"no_bridge": "true"}, {"no_bridge": 1}, {"server_executable": 123}):
@@ -472,6 +541,7 @@ class PublicToolTest(unittest.IsolatedAsyncioTestCase):
                 text = await self.refusal(**{name: value}, takeover=True)
                 self.assertIn("bad_dayz_test_request:" + reason, text)
                 self.session_status.assert_not_awaited()
+                self.open_launcher.assert_not_called()
 
     async def test_a_request_that_the_project_or_the_mode_does_not_admit_touches_no_run(self) -> None:
         for reason, asked in (
