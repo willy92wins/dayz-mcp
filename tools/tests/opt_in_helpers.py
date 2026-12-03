@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from dayz_mcp import loopback
+from dayz_mcp import core, loopback
 from dayz_mcp.process_lifecycle import ProcessLifecycle, RunManifestStore
 from dayz_mcp.runtime_state import RuntimePaths
 from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
@@ -40,7 +40,12 @@ class OptInDaemon:
     """``game`` and ``server`` are the folders of the two Steam apps, side by side."""
 
     def __init__(
-        self, case: unittest.TestCase, *, game: str = "DayZ", server: str | None = "DayZServer"
+        self,
+        case: unittest.TestCase,
+        *,
+        game: str = "DayZ",
+        server: str | None = "DayZServer",
+        require_version: bool = False,
     ) -> None:
         self.case = case
         temporary = tempfile.TemporaryDirectory()
@@ -76,7 +81,19 @@ class OptInDaemon:
         # launcher, anything else for the rest.
         self.peer: object = True
         self.peer_checks = 0
-        self.state = loopback.ServerState("k", coordination=self.coordinator, config_port=8765)
+        self.exec_audited: list[tuple[object, ...]] = []
+        # Wired as daemon.build_server_state does: the version gate is always there.
+        self.state = loopback.ServerState(
+            "k",
+            enable_exec_enforce=True,
+            version_validator=lambda version: core.version_state_for(
+                version, require_version=require_version, expected_game_version=None
+            )[0],
+            exec_allowlist=frozenset({"Print(1)"}),
+            exec_audit=lambda *row: self.exec_audited.append(row),
+            coordination=self.coordinator,
+            config_port=8765,
+        )
         self.state.peer_accreditor = self._accredit
         self.state.retail_probe = lambda: {"known": True, "processes": list(self.retail)}
         self.lifecycle = self.make_lifecycle(self.store)

@@ -21,7 +21,7 @@ from unittest.mock import patch
 from dayz_mcp import bridge_errors, bridge_readiness, core, daemon as daemon_module, loopback
 from dayz_mcp.process_lifecycle import RUN_STATES, RunManifestStore, RunRecord
 
-from tests.opt_in_helpers import IDENTITY, MODS, RUN, OptInDaemon
+from tests.opt_in_helpers import IDENTITY, MODS, OPERATION, RUN, OptInDaemon
 
 # The keys of a run in runs.json before this change. A run with the bridge keeps
 # exactly these: an older daemon, the status and the recovery hash read them.
@@ -173,6 +173,37 @@ class StartTest(unittest.TestCase):
                 self.assertEqual(refused.get("error"), "invalid_start_request", refused)
                 self.assertEqual((len(daemon.launcher.calls), daemon.stored()), (1, before))
 
+    def test_no_process_joins_a_run_without_it(self) -> None:
+        # A client in it would never poll, and a run with a live client that no
+        # bridge names is kept from everyone once its launcher is gone.
+        daemon = self.daemon
+        self.assertEqual(daemon.start(daemon.request(no_bridge=True))[0], 200)
+        before = daemon.stored()
+        daemon.arm("client", 9002)
+        for role in ("client", "server", "offline"):
+            for flag in ({}, {"no_bridge": False}):
+                for mods in (MODS, MODS + r";P:\Mods\@DayZ_MCP"):
+                    with self.subTest(role=role, flag=flag, mods=mods):
+                        joining = daemon.request(
+                            role=role, run_id=RUN, new_run_id=None, launch_operation_id=None, storage_seal=None,
+                            argv=daemon.argv(mods=mods, server_flag=role == "server"), **flag,
+                        )
+                        code, refused = daemon.start(joining)
+                        self.assertEqual((code, refused.get("error")), (409, "run_not_extensible"), refused)
+                        self.assertEqual((len(daemon.launcher.calls), daemon.stored()), (1, before))
+        self.assertFalse((daemon.profiles / "dayz_mcp.json").exists())
+
+    def test_a_client_still_joins_a_run_with_it(self) -> None:
+        daemon = self.daemon
+        self.assertEqual(daemon.start(daemon.request())[0], 200)
+        daemon.arm("client", 9002)
+        joining = daemon.request(
+            role="client", run_id=RUN, new_run_id=None, launch_operation_id=None, storage_seal=None,
+            argv=daemon.argv(server_flag=False),
+        )
+        code, joined = daemon.start(joining)
+        self.assertEqual((code, joined.get("state")), (200, "RUNNING"), joined)
+
     def test_a_flag_that_is_not_a_bool_is_refused(self) -> None:
         daemon = self.daemon
         for value in (1, 0, "true", "", [], {}):
@@ -204,6 +235,34 @@ class CommandTest(unittest.TestCase):
 
     def test_every_command_is_refused_at_once_and_nothing_is_queued(self) -> None:
         self.assert_refused(self.run_without_bridge())
+
+    def test_nothing_that_a_peer_said_before_answers_first(self) -> None:
+        # The gate of the bridge's version looks at the last poll of each peer,
+        # which outlives its run, and at whether one is asked for at all.
+        for require_version in (False, True):
+            for version in (None, "12~1.28.0", "13~1.28.0", "not a version"):
+                with self.subTest(require_version=require_version, version=version):
+                    self.daemon = OptInDaemon(self, require_version=require_version)
+                    self.daemon.arm()
+                    if version is not None:
+                        for peer in ("server", "client"):
+                            self.daemon.state._poll_versions[peer] = version
+                    self.assert_refused(self.run_without_bridge())
+
+    def test_nor_do_the_commands_with_a_gate_of_their_own(self) -> None:
+        daemon = self.run_without_bridge()
+        destination = {"generation": "g", "peers": {"server": {"run_id": RUN, "binding_token": "t"}}}
+        for fence in ({}, {"expected_fence": destination}):
+            for cmd, args in (("exec_enforce", {"expr": "Print(1)"}), ("world_spawn", COMMANDS["world_spawn"])):
+                with self.subTest(cmd=cmd, fence=bool(fence)):
+                    code, answer = daemon.state.enqueue_command(
+                        cmd, args, identity_payload=IDENTITY.to_payload(), lease_token=daemon.token, **fence
+                    )
+                    self.assertEqual(
+                        (code, answer.get("error"), answer.get("run_id")), (409, "bridge_disabled", RUN), answer
+                    )
+        # Nothing was written down as sent.
+        self.assertEqual(daemon.exec_audited, [])
 
     def test_so_it_is_while_the_build_runs(self) -> None:
         code, reserved = self.daemon.start(self.daemon.envelope("reserve", self.daemon.request(no_bridge=True)))
@@ -350,6 +409,24 @@ class LifecycleTest(unittest.TestCase):
         self.assertIs(RunRecord.from_payload({**daemon.stored(), "of_a_later_version": {"x": 1}}).no_bridge, True)
         legacy = {key: value for key, value in daemon.stored().items() if key in STORED_KEYS}
         self.assertIs(RunRecord.from_payload(legacy).no_bridge, False)
+
+    def test_a_daemon_that_restarts_owes_it_no_goodbye(self) -> None:
+        # A restart owes each live peer the end of its lease. There is no peer here.
+        for no_bridge in (False, True):
+            with self.subTest(no_bridge=no_bridge):
+                daemon = OptInDaemon(self)
+                daemon.arm()
+                self.assertEqual(daemon.start(daemon.request(no_bridge=no_bridge or None))[0], 200)
+                self.assertEqual(daemon.route("ack", lease_token=daemon.token, run_id=RUN, launch_operation_id=OPERATION)[0], 200)
+                after = loopback.ServerState("k")
+                with (
+                    patch.dict(os.environ, {"LOCALAPPDATA": str(daemon.root)}),
+                    patch.object(daemon_module, "NativeProcessGuard", return_value=daemon.guard),
+                ):
+                    daemon_module._activate_server_coordination(after, "the-next-generation", game_path=daemon.game)
+                self.assertEqual(after.lifecycle.manifest.get(RUN).state, "RUNNING_IDLE")
+                owed = [(row.run_id, row.peer) for row in after.coordination._lease_end_rows.values()]
+                self.assertEqual(owed, [] if no_bridge else [(RUN, "server")])
 
     def test_a_row_that_says_something_else_is_not_read(self) -> None:
         for value in (1, "true", []):
