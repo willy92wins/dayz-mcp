@@ -4961,13 +4961,18 @@ def _caller_session_id(runtime: Any) -> str:
     return session
 
 
-async def _lifecycle_runs(runtime: Any) -> list[dict[str, Any]]:
+async def _lifecycle_status(runtime: Any) -> Any:
     status_fn = getattr(runtime, "lifecycle_status", None)
     if status_fn is None:
         raise ToolError("no_active_run")
     status = status_fn()
     if inspect.isawaitable(status):
         status = await status
+    return status
+
+
+async def _lifecycle_runs(runtime: Any) -> list[dict[str, Any]]:
+    status = await _lifecycle_status(runtime)
     if not isinstance(status, dict):
         raise ToolError("no_active_run")
     runs = status.get("runs") or []
@@ -5639,12 +5644,22 @@ async def execute_profile_file(
         raise ToolError(LIVE_PROFILE_REFUSED)
     _token, lease_id = _held_lease(runtime)
     session = _caller_session_id(runtime)
-    try:
+    if project is None:
         run = _one_owned_run(await _lifecycle_runs(runtime), session, lease_id)
-    except ToolError as error:
-        if project is None or str(error) != "no_active_run":
-            raise
-        run = None
+    else:
+        status = await _lifecycle_status(runtime)
+        runs = status.get("runs") if isinstance(status, dict) else None
+        if not isinstance(runs, list):
+            # Only a list of runs can show the lease has none of its own.
+            raise ToolError("no_active_run")
+        try:
+            run = _one_owned_run(
+                [item for item in runs if isinstance(item, dict)], session, lease_id
+            )
+        except ToolError as error:
+            if str(error) != "no_active_run":
+                raise
+            run = None
 
     if run is None:
         def _resolve_planned(stop: Any) -> Path | None:
