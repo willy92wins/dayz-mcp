@@ -33,6 +33,10 @@ HERE = Path(__file__).resolve().parent
 RESULT_PATH = HERE / "e2e_result.json"
 OWNER_TTL_S = 120.0
 WAIT_SLICE_S = 30.0
+# No fake peer polls the daemon, so its idle limit has to outlast one wait slice
+# and the start of a stdio proxy. The watchdog polls every quarter of it.
+DAEMON_IDLE_TIMEOUT_S = WAIT_SLICE_S + 10.0
+DAEMON_IDLE_EXIT_LIMIT_S = DAEMON_IDLE_TIMEOUT_S * 1.25 + 20.0
 OWNER_EXIT_HARD_TIMEOUT_S = 150.0
 GATE_NAMES = (
     "P1_one_daemon",
@@ -43,26 +47,6 @@ GATE_NAMES = (
     "P6_restart_invalidates",
     "P7_no_secrets_and_clean_status",
 )
-
-
-def _free_port() -> int:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-    finally:
-        sock.close()
-
-
-def _wait_listener(port: int, timeout: float = 15.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return True
-        except OSError:
-            time.sleep(0.1)
-    return False
 
 
 def _listener_pids(port: int) -> set[int]:
@@ -87,10 +71,6 @@ def _listener_pids(port: int) -> set[int]:
             except ValueError:
                 continue
     return pids
-
-
-def _listener_count(port: int) -> int:
-    return len(_listener_pids(port))
 
 
 def _wait_port_free(port: int, timeout: float = 20.0) -> bool:
@@ -311,7 +291,7 @@ def _client(
             port=port,
             keyfile=str(keyfile),
             instance_token=instance,
-            idle_timeout_s=2.0,
+            idle_timeout_s=DAEMON_IDLE_TIMEOUT_S,
             client_platform=platform,
             task_label=label,
             auto_spawn_daemon=False,
@@ -328,6 +308,14 @@ def _error_code(exc: BaseException) -> str:
     return "unexpected_error"
 
 
+# The daemon records its own process in these audit rows on purpose
+# (build_daemon_started_event, build_daemon_stopping_event).
+DAEMON_EVENT_FIELDS = {
+    "daemon_started": frozenset({"pid", "ppid"}),
+    "daemon_stopping": frozenset({"pid"}),
+}
+
+
 def _forbidden_field_present(value: object) -> bool:
     forbidden = {
         "key",
@@ -342,7 +330,7 @@ def _forbidden_field_present(value: object) -> bool:
         "client_identity_json",
     }
     if isinstance(value, dict):
-        allowed = {"pid", "ppid"} if value.get("event") == "daemon_started" else set()
+        allowed = DAEMON_EVENT_FIELDS.get(str(value.get("event")), frozenset())
         if any(
             str(key).casefold() in forbidden
             and str(key).casefold() not in allowed
@@ -445,7 +433,7 @@ async def _run() -> dict[str, object]:
     final_daemon_exit_code: int | None = None
     listener_free = False
 
-    with IsolatedDaemon(require_version=False, idle_timeout_s=2.0) as iso:
+    with IsolatedDaemon(require_version=False, idle_timeout_s=DAEMON_IDLE_TIMEOUT_S) as iso:
         transient_secrets.extend([iso.key, str(iso.keyfile)])
         port = iso.port
         secret = iso.key
@@ -668,7 +656,7 @@ async def _run() -> dict[str, object]:
             if old_token:
                 transient_secrets.append(old_token)
 
-            first_exit_code = iso.wait_exit(20.0)
+            first_exit_code = iso.wait_exit(DAEMON_IDLE_EXIT_LIMIT_S)
             if first_exit_code is None:
                 raise RuntimeError("first_daemon_did_not_exit")
             iso.launch()
@@ -740,7 +728,7 @@ async def _run() -> dict[str, object]:
                 else:
                     proxy_exit_code = proxy.process.returncode
             proxies_stopped = not proxy_started or proxy_exit_code is not None
-            final_daemon_exit_code = iso.wait_exit(20.0)
+            final_daemon_exit_code = iso.wait_exit(DAEMON_IDLE_EXIT_LIMIT_S)
             if final_daemon_exit_code is None:
                 final_daemon_exit_code = (
                     iso.process.poll() if iso.process is not None else None

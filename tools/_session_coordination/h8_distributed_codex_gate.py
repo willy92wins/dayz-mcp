@@ -1628,7 +1628,7 @@ def _finalize(gate_dir: Path) -> dict[str, Any]:
         },
         "fifo": {
             "initial_positions": roles["A"]["queue_snapshot"]["positions"],
-            "mutation_order": mutation_order[:4],
+            "mutation_order": None if WITHOUT_GAME else mutation_order[:4],
             "grant_order": grant_order,
             "normal_releases": ["A", "B", "D"],
         },

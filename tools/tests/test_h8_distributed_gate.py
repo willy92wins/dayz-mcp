@@ -513,7 +513,7 @@ class GateCliAndIsolationTests(unittest.TestCase):
             )
         )
 
-    def test_forbidden_scan_allows_pid_ppid_only_on_daemon_started_top_level(self) -> None:
+    def test_forbidden_scan_allows_the_daemon_pid_only_on_its_own_rows(self) -> None:
         self.assertFalse(
             e2e_gate._forbidden_field_present(
                 {"event": "daemon_started", "pid": 1, "ppid": 2}
@@ -526,6 +526,14 @@ class GateCliAndIsolationTests(unittest.TestCase):
         )
         self.assertTrue(
             e2e_gate._forbidden_field_present({"event": "other", "pid": 1})
+        )
+        self.assertFalse(
+            e2e_gate._forbidden_field_present({"event": "daemon_stopping", "pid": 1})
+        )
+        self.assertTrue(
+            e2e_gate._forbidden_field_present(
+                {"event": "daemon_stopping", "pid": 1, "ppid": 2}
+            )
         )
 
     def test_without_game_paths_never_send_start(self) -> None:
