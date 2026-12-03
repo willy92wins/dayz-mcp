@@ -8841,8 +8841,20 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             while (
                 execute_error is None
                 and isinstance(result, dict)
-                and result.get("error_code") == "active_run_exists"
+                and result.get("error_code")
+                in {"active_run_exists", "retail_quarantine"}
             ):
+                # A retail DayZ that opened after the grant refuses the
+                # start. A call that waited in the FIFO re-enters after each
+                # such refusal; another retail reason has nothing to wait
+                # for and answers as it is.
+                retail_now = result.get("error_code") == "retail_quarantine"
+                if retail_now and (
+                    result.get("retail_reason") != "retail_present"
+                    or on_busy != "queue"
+                    or box_wait_deadline is None
+                ):
+                    break
                 box_now = await peek_box()
                 # The DayZ Studio (M1) reservation refused this launch: a call
                 # that waited in the FIFO keeps waiting for the file to go,
@@ -8853,7 +8865,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     on_busy == "queue"
                     and box_wait_deadline is not None
                     and (
-                        reserved_now
+                        retail_now
+                        or reserved_now
                         or (
                             not taken_requeued
                             and box_was_taken(admitted_box, box_now)
@@ -8868,21 +8881,23 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 # left of the wait budget, and launches with build, clean
                 # and pack_only off. The retry runs no takeover: a run
                 # that took the box meanwhile won it. A refusal over the M1
-                # reservation re-enters each time, within the same budget.
+                # reservation re-enters each time, within the same budget, as
+                # does a retail DayZ that opened after the grant.
                 await release_box()
-                await report(
-                    "queued",
-                    "box reserved before launch"
-                    if reserved_now
-                    else "box taken before launch",
-                )
+                if retail_now:
+                    message = "retail DayZ before launch"
+                elif reserved_now:
+                    message = "box reserved before launch"
+                else:
+                    message = "box taken before launch"
+                await report("queued", message)
                 # Measured after the release and the notice, either of
                 # which can take time; nothing left means no second join.
                 remaining_s = box_wait_deadline - clock()
                 if remaining_s <= 0.0:
                     break
                 requeued = True
-                if not reserved_now:
+                if not reserved_now and not retail_now:
                     taken_requeued = True
                 waited = await execute_wait_for_box(
                     client,
