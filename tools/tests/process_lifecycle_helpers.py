@@ -6,7 +6,12 @@ the same values already lived.
 """
 from __future__ import annotations
 
-from dayz_mcp.process_lifecycle import ProcessRecord
+import hashlib
+import json
+from tempfile import TemporaryDirectory
+
+from dayz_mcp.process_lifecycle import ProcessRecord, RunManifestStore, RunRecord
+from dayz_mcp.runtime_state import RuntimePaths
 from dayz_mcp.session_coordination import ClientIdentity
 
 from tests.lifecycle_helpers import HASH_A, HASH_B
@@ -99,3 +104,14 @@ def snapshot(record: ProcessRecord) -> dict[str, object]:
         "identity_scheme": record.identity_scheme,
         "identity_complete": True,
     }
+
+
+def run_sha256(run: RunRecord) -> str:
+    """The digest a recovery fault names: of the run as runs.json stores it."""
+    with TemporaryDirectory() as folder:
+        store = RunManifestStore(RuntimePaths.from_env({"LOCALAPPDATA": folder}))
+        store.add(run)
+        row = json.loads(store.paths.runs_path.read_text(encoding="utf-8"))["runs"][0]
+    return hashlib.sha256(
+        json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()

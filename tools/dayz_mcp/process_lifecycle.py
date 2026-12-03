@@ -80,6 +80,9 @@ RUN_STATES = frozenset(
     {"STARTING", "RUNNING", "RUNNING_IDLE", "STOPPING", "EXITED", "UNRECONCILED"}
 )
 _ACTIVE_STATES = RUN_STATES - {"EXITED"}
+# Opt-ins this daemon speaks. A caller reads them before asking; an older
+# daemon copies the unknown key and ignores it.
+LIFECYCLE_CAPABILITIES = ["no_bridge", "retail_server"]
 # §2.12: the game processes that are peers. A crash_reporter is a child the
 # lifecycle tracks for ports, never a bridge peer, so it owes no close.
 _RESTART_DEBT_ROLES = frozenset({"server", "client", "offline"})
@@ -90,6 +93,7 @@ def restart_debt_pairs(runs: Iterable[RunRecord]) -> list[tuple[str, str]]:
         (run.run_id, record.role)
         for run in runs
         if run.state in _ACTIVE_STATES
+        and getattr(run, "no_bridge", False) is not True
         for record in run.processes
         if record.role in _RESTART_DEBT_ROLES
     ]
@@ -416,6 +420,23 @@ def _summarize_mod_tokens(raw: list[str]) -> list[str]:
         if len(names) >= _BOX_MOD_CAP:
             break
     return names
+
+
+def _loads_bridge_mod(argv: object) -> bool:
+    """True when a -mod= or -serverMod= part names the bridge mod."""
+    if not isinstance(argv, list):
+        return False
+    for argument in argv:
+        if not isinstance(argument, str):
+            continue
+        field, separator, value = argument.partition("=")
+        if not separator or field.casefold() not in {"-mod", "-servermod"}:
+            continue
+        for part in value.split(";"):
+            names = _summarize_mod_tokens([part])
+            if names and names[0].removeprefix("@").casefold() == "dayz_mcp":
+                return True
+    return False
 
 
 def parse_dayz_launch_argv(argv: object) -> dict[str, object]:
@@ -1902,6 +1923,8 @@ class RunRecord:
     # None on every state except STARTING. "reserved" is the only row that
     # proves no process was spawned. "spawning" may already have reached Popen.
     starting_phase: str | None = None
+    # True: this server run loads no bridge, so it has no bridge instance.
+    no_bridge: bool = False
 
     @classmethod
     def from_payload(cls, value: object) -> "RunRecord":
@@ -1929,14 +1952,24 @@ class RunRecord:
             backup,
             notice,
             value.get("starting_phase"),
+            value.get("no_bridge", False),
         )
         run.validate()
         return run
+
+    def to_payload(self) -> dict[str, object]:
+        """The stored row. A key at its default value is left out, as before."""
+        payload = dataclasses.asdict(self)
+        if not self.no_bridge:
+            payload.pop("no_bridge", None)
+        return payload
 
     def validate(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id:
             raise ValueError("invalid_run_record")
         if self.state not in RUN_STATES:
+            raise ValueError("invalid_run_record")
+        if type(self.no_bridge) is not bool:
             raise ValueError("invalid_run_record")
         if (self.owner_session_id is None) != (self.owner_lease_id is None):
             raise ValueError("invalid_run_record")
@@ -2297,7 +2330,7 @@ class RunManifestStore:
         self._require_writable()
         payload = {
             "version": 1,
-            "runs": [dataclasses.asdict(self._runs[key]) for key in sorted(self._runs)],
+            "runs": [self._runs[key].to_payload() for key in sorted(self._runs)],
         }
         if self._storage_observations:
             payload["storage_observations"] = list(self._storage_observations)
@@ -3179,7 +3212,7 @@ class ProcessLifecycle:
             self._note_audit_row_dropped()
 
     def _projected_run(self, run: RunRecord) -> dict[str, object]:
-        row = dataclasses.asdict(run)
+        row = run.to_payload()
         row.update(_generation_projection(run, self._current_generation()))
         row["client_diagnostics"] = self._client_role_diagnostics(run)
         return row
@@ -4449,6 +4482,45 @@ class ProcessLifecycle:
             return None
         return (self.game_path.parent / server_app / "DayZServer").resolve()
 
+    def _retail_server_executable(self) -> Path | None:
+        """The retail dedicated server beside game_path, on Windows only.
+
+        Derived from the bound game path, never from a request: the DayZ client
+        app pairs with the DayZServer app beside it. A missing binary admits
+        nothing.
+        """
+        if os.name != "nt":
+            return None
+        server_app = self._LINUX_SERVER_APPS.get(self.game_path.name)
+        if server_app is None:
+            return None
+        executable = self.game_path.parent / server_app / "DayZServer_x64.exe"
+        try:
+            if not executable.is_file():
+                return None
+        except OSError:
+            return None
+        return executable.resolve()
+
+    def _is_server_launch_argv(self, argv: object) -> bool:
+        """A launch is a server if it names -server or the retail server image."""
+        if not isinstance(argv, list) or not argv:
+            return False
+        if "-server" in [str(argument).casefold() for argument in argv[1:]]:
+            return True
+        executable = argv[0]
+        if not isinstance(executable, str) or not executable:
+            return False
+        retail = self._retail_server_executable()
+        if retail is None:
+            return False
+        try:
+            return os.path.normcase(str(Path(executable).resolve())) == os.path.normcase(
+                str(retail)
+            )
+        except (OSError, RuntimeError):
+            return False
+
     def _canonical_error(self, executable: Path) -> str | None:
         canonical = executable.resolve()
         diag = (self.game_path / "DayZDiag_x64.exe").resolve()
@@ -4461,6 +4533,9 @@ class ProcessLifecycle:
             return None
         linux_server = self._linux_server_executable()
         if linux_server is not None and normalized == str(linux_server):
+            return None
+        retail_server = self._retail_server_executable()
+        if retail_server is not None and normalized == os.path.normcase(str(retail_server)):
             return None
         if normalized in retail:
             return "retail_manual_lifecycle_required"
@@ -4776,6 +4851,15 @@ class ProcessLifecycle:
             or type(request.get("auto_remediate_steam", False)) is not bool
         ):
             return None, "invalid_start_request"
+        no_bridge = request.get("no_bridge", False)
+        if type(no_bridge) is not bool:
+            return None, "invalid_start_request"
+        if no_bridge and (
+            role != "server"
+            or request.get("run_id") is not None
+            or _loads_bridge_mod(argv)
+        ):
+            return None, "invalid_start_request"
         result = dict(request)
         for field in ("label", "mod", "profiles", "mission"):
             value = result.get(field, "")
@@ -4819,6 +4903,7 @@ class ProcessLifecycle:
         reason: str,
         *,
         audit_reason: str | None = None,
+        status: int = 409,
     ) -> dict[str, object]:
         if not self._audit(
             "lifecycle_start_rejected",
@@ -4833,7 +4918,7 @@ class ProcessLifecycle:
                 reason,
             )
             return self._error("audit_failed", 503)
-        return self._reject_reserved(authority, "lifecycle_start", reason)
+        return self._reject_reserved(authority, "lifecycle_start", reason, status)
 
     @staticmethod
     def _add_degradation(result: dict[str, object], value: str) -> None:
@@ -5783,7 +5868,7 @@ class ProcessLifecycle:
                 if not self._identity_matches(record, self.guard.snapshot(record.pid)):
                     return False
                 argv = self.argv_of(record.pid)
-                if not isinstance(argv, list) or "-server" not in [str(arg).casefold() for arg in argv[1:]]:
+                if not self._is_server_launch_argv(argv):
                     return False
             except Exception:
                 return False
@@ -5838,6 +5923,7 @@ class ProcessLifecycle:
             False,
             self._reserve_generation(),
             starting_phase="reserved",
+            no_bridge=parsed.get("no_bridge") is True,
         )
         self._register_launch_cancel(new_run_id)
         prior = self.manifest.get(new_run_id)
@@ -5945,6 +6031,18 @@ class ProcessLifecycle:
             canonical_error = self._canonical_error(executable)
             if canonical_error is not None:
                 return self._start_rejection(client, authority, canonical_error)
+            retail_server = self._retail_server_executable()
+            if retail_server is not None and os.path.normcase(
+                str(executable.resolve())
+            ) == os.path.normcase(str(retail_server)):
+                if parsed.get("role") != "server" or parsed.get("run_id") is not None:
+                    return self._start_rejection(
+                        client, authority, "executable_not_allowed"
+                    )
+                if not box_reserve.sealed_peer_verified():
+                    return self._start_rejection(
+                        client, authority, "sealed_launcher_required", status=403
+                    )
             canonical_argv = list(parsed["argv"])
             canonical_argv[0] = str(executable.resolve())
             parsed["argv"] = canonical_argv
@@ -5963,6 +6061,12 @@ class ProcessLifecycle:
                 if existing is None:
                     return self._start_rejection(client, authority, "run_not_found")
                 if existing.state != "RUNNING":
+                    return self._start_rejection(
+                        client, authority, "run_not_extensible"
+                    )
+                # A run without the bridge takes no process: a peer in it would
+                # never poll, and a client joining it could not be reached.
+                if existing.no_bridge:
                     return self._start_rejection(
                         client, authority, "run_not_extensible"
                     )
@@ -6110,7 +6214,7 @@ class ProcessLifecycle:
                 )
             # The process arguments decide whether Steam is needed. A forged
             # role label must not bypass the client gate on the direct route.
-            if "-server" not in [arg.casefold() for arg in parsed["argv"][1:]]:
+            if not self._is_server_launch_argv(parsed["argv"]):
                 if steam is None:
                     if not self.steam_gate.claim():
                         code = "steam_cleanup_degraded" if self.steam_gate.degraded else "steam_prepare_busy"
@@ -6202,6 +6306,8 @@ class ProcessLifecycle:
                 )
             )
             provisional.state = "STARTING"
+            if existing is None:
+                provisional.no_bridge = parsed.get("no_bridge") is True
             if (
                 _START_PHASE.get() == "commit"
                 and existing is not None
@@ -6341,9 +6447,12 @@ class ProcessLifecycle:
                             hint = _REPLACE_WITNESS_HINTS[replace_error]
                             settled["hint"] = hint() if callable(hint) else hint
                         return settled
-                minted, prepare_error = self._prepare_instance(
-                    run_id, launch_role, str(parsed["profiles"]), existing is not None
-                )
+                if provisional.no_bridge:
+                    minted, prepare_error = None, None
+                else:
+                    minted, prepare_error = self._prepare_instance(
+                        run_id, launch_role, str(parsed["profiles"]), existing is not None
+                    )
                 if prepare_error is not None:
                     return self._settle_failed_launch(
                         client=client,
@@ -6477,9 +6586,7 @@ class ProcessLifecycle:
                 # fb-20260818-232129-1233: "-server" in the argv decides, as
                 # for the Steam gate above. A hung verdict older than this
                 # launch attempt can never be read as this launch's.
-                server_launch = "-server" in [
-                    arg.casefold() for arg in parsed["argv"][1:]
-                ]
+                server_launch = self._is_server_launch_argv(parsed["argv"])
                 if server_launch:
                     self._clear_server_start_verdict()
                 # fb-20260904-200821-dae1 part 2 (A1-F7): the trace of this
@@ -11069,7 +11176,7 @@ class ProcessLifecycle:
                 return {"terminal_safe": False, "error": "identity_ambiguous"}
             observed_hash = hashlib.sha256(
                 json.dumps(
-                    dataclasses.asdict(run),
+                    run.to_payload(),
                     ensure_ascii=False,
                     sort_keys=True,
                     separators=(",", ":"),
@@ -11289,22 +11396,25 @@ class ProcessLifecycle:
         return True, ""
 
     def _of_another_install(self, pid: int) -> bool:
-        """True only when pid's image is read and is not game_path's diag exe.
+        """True only when pid's image is read and is not one of this install's.
 
-        start_run launches only game_path's DayZDiag_x64.exe (_canonical_error),
+        start_run launches only game_path's DayZDiag_x64.exe and, through the
+        sealed launcher, the retail DayZServer_x64.exe beside it (_canonical_error),
         so a DayZ whose image is another file runs from another install, such
         as the other instance's daemon (fb-20261103-194855-5394). An image that
         cannot be read or compared is not shown to be another install's.
         """
         if self.image_path_of is None:
             return False
+        owned = [self.game_path / "DayZDiag_x64.exe"]
+        retail_server = self._retail_server_executable()
+        if retail_server is not None:
+            owned.append(retail_server)
         try:
             image = self.image_path_of(pid)
-            return (
-                isinstance(image, str)
-                and bool(image)
-                and not os.path.samefile(image, self.game_path / "DayZDiag_x64.exe")
-            )
+            if not isinstance(image, str) or not image:
+                return False
+            return not any(os.path.samefile(image, candidate) for candidate in owned)
         except Exception:
             return False
 
@@ -11479,6 +11589,7 @@ class ProcessLifecycle:
             "retail_quarantine": self._quarantined(),
             "client": client.public_payload(),
             "retired_run_diagnostics": diagnostics,
+            "lifecycle_capabilities": list(LIFECYCLE_CAPABILITIES),
         }
         if self._last_start_error is not None:
             payload["last_start_error"] = self._last_start_error
@@ -11523,6 +11634,7 @@ class ProcessLifecycle:
             "retail_quarantine": self._quarantined(),
             "retired_run_diagnostics": diagnostics,
             "audit_rows_dropped": self._audit_rows_dropped,
+            "lifecycle_capabilities": list(LIFECYCLE_CAPABILITIES),
         }
         observations = self.manifest.storage_observations()
         if observations:
