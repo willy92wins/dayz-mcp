@@ -126,8 +126,10 @@ class SealedBytesTest(_Requests):
                         )
 
     def test_a_later_version_is_not_known(self) -> None:
-        self.assert_refused("version_unsupported", version=5)
-        self.assert_refused("version_unsupported", version="4")
+        for version in (5, "4"):
+            for carried in ({}, OPT_INS):
+                with self.subTest(version=version, carried=sorted(carried)):
+                    self.assert_refused("version_unsupported", version=version, **carried)
 
 
 class ValueTest(_Requests):

@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import unittest
+from itertools import product
 from unittest.mock import AsyncMock, patch
 
 from dayz_mcp import dayz_test_request, dayz_test_tool, native_launcher_transaction, server
@@ -234,7 +235,10 @@ class BootGateTest(_Launch):
                 with self.subTest(label, mission=script.endswith(MISSION)):
                     env = self.env()
                     env.alive.clear()
-                    self.assert_closed(env, await self.launch(env, script, **asked), "server_exited_during_boot")
+                    result = await self.launch(env, script, **asked)
+                    self.assert_closed(env, result, "server_exited_during_boot")
+                    # How far it got is in the answer, though it was gone at the first look.
+                    self.assertIs(result["server_boot"]["complete"], script.endswith(MISSION))
 
     async def test_the_process_is_read_again_after_the_scripts_load(self) -> None:
         env = self.env()
@@ -289,9 +293,12 @@ class BootGateTest(_Launch):
         self.assertIn("dayz_test_stop", result["remediation"])
 
     async def test_scripts_that_do_not_compile_keep_their_own_name(self) -> None:
-        for label, asked in self.KINDS.items():
-            with self.subTest(label):
+        # Some servers stay there with the error, others go.
+        for (label, asked), gone in product(self.KINDS.items(), (False, True)):
+            with self.subTest(label, gone=gone):
                 env = self.env()
+                if gone:
+                    env.alive.clear()
                 result = await self.launch(env, MODULES + MARKER, **asked)
                 self.assertEqual(result["error_code"], "compile_error")
                 self.assertEqual(result["compile_error_stop"], {"stopped": True, "error": None})
