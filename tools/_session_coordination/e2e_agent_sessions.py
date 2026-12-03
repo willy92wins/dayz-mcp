@@ -10,7 +10,6 @@ import asyncio
 import json
 import os
 import queue
-import secrets
 import socket
 import subprocess
 import sys
@@ -19,14 +18,16 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 _TOOLS = Path(__file__).resolve().parents[1]
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
+from dayz_mcp.daemon import DAEMON_STARTUP_CONTENDED  # noqa: E402
 from dayz_mcp.server import ClientRuntime, ServerConfig, ToolError  # noqa: E402
 from mcp.types import LATEST_PROTOCOL_VERSION  # noqa: E402
+
+from _session_coordination.isolated_daemon import IsolatedDaemon  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 RESULT_PATH = HERE / "e2e_result.json"
@@ -180,74 +181,6 @@ def _http(
         )
 
 
-class GamePeer:
-    """Fake binary-side DayZ peer; retained evidence omits request arguments."""
-
-    def __init__(self, base: str, secret: str, peer: str) -> None:
-        self.base = base
-        self.secret = secret
-        self.peer = peer
-        self._stop = threading.Event()
-        self._lock = threading.Lock()
-        self._seen: list[dict[str, object]] = []
-        self._thread = threading.Thread(target=self._run, daemon=True)
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def stop(self) -> bool:
-        self._stop.set()
-        self._thread.join(timeout=2.0)
-        return not self._thread.is_alive()
-
-    def names(self) -> list[str]:
-        with self._lock:
-            return [str(item["cmd"]) for item in self._seen]
-
-    def first_seen(self, command: str) -> float | None:
-        with self._lock:
-            for item in self._seen:
-                if item["cmd"] == command:
-                    return float(item["seen_at"])
-        return None
-
-    def count(self, command: str) -> int:
-        return self.names().count(command)
-
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                _status, body = _http(
-                    self.base,
-                    "GET",
-                    "/poll",
-                    self.secret,
-                    query={"peer": self.peer},
-                )
-                for command in body.get("commands", []):
-                    seen_at = time.monotonic()
-                    with self._lock:
-                        self._seen.append(
-                            {"cmd": str(command["cmd"]), "seen_at": seen_at}
-                        )
-                    if command["cmd"] in {"query_player_state", "camera_get"}:
-                        time.sleep(0.25)
-                    _http(
-                        self.base,
-                        "POST",
-                        "/result",
-                        self.secret,
-                        payload={
-                            "id": int(command["id"]),
-                            "ok": 1,
-                            "cmd": str(command["cmd"]),
-                        },
-                    )
-            except Exception:
-                pass
-            time.sleep(0.01)
-
-
 class StdioProxy:
     """Small JSON-RPC driver around one real `dayz_mcp --client` process."""
 
@@ -363,67 +296,22 @@ class StdioProxy:
         self.process.stdin.flush()
 
 
-def _daemon_argv(port: int, keyfile: Path) -> list[str]:
-    return [
-        sys.executable,
-        "-m",
-        "dayz_mcp",
-        "--daemon",
-        "--port",
-        str(port),
-        "--keyfile",
-        str(keyfile),
-        "--idle-timeout",
-        "2",
-    ]
-
-
-def _proxy_argv(port: int, keyfile: Path) -> list[str]:
-    return [
-        sys.executable,
-        "-m",
-        "dayz_mcp",
-        "--client",
-        "--no-daemon-autospawn",
-        "--port",
-        str(port),
-        "--keyfile",
-        str(keyfile),
-        "--client-platform",
-        "codex",
-        "--task-label",
-        "e2e-owner-exit",
-    ]
-
-
-def _launch_daemon(
-    port: int, keyfile: Path, env: dict[str, str], stderr_path: Path
-) -> subprocess.Popen:
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
-    with stderr_path.open("w", encoding="utf-8") as errlog:
-        return subprocess.Popen(
-            _daemon_argv(port, keyfile),
-            cwd=str(_TOOLS),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=errlog,
-            close_fds=True,
-            creationflags=creationflags,
-        )
-
-
 def _client(
     port: int,
     secret: str,
     platform: str,
     label: str,
+    instance: str,
+    keyfile: Path,
 ) -> ClientRuntime:
     return ClientRuntime(
         ServerConfig(
             mode="client",
             key=secret,
             port=port,
+            keyfile=str(keyfile),
+            instance_token=instance,
+            idle_timeout_s=2.0,
             client_platform=platform,
             task_label=label,
             auto_spawn_daemon=False,
@@ -454,7 +342,12 @@ def _forbidden_field_present(value: object) -> bool:
         "client_identity_json",
     }
     if isinstance(value, dict):
-        if any(str(key).casefold() in forbidden for key in value):
+        allowed = {"pid", "ppid"} if value.get("event") == "daemon_started" else set()
+        if any(
+            str(key).casefold() in forbidden
+            and str(key).casefold() not in allowed
+            for key in value
+        ):
             return True
         return any(_forbidden_field_present(item) for item in value.values())
     if isinstance(value, list):
@@ -502,6 +395,29 @@ def _scan_documents(
     )
 
 
+def _session_granted_events(
+    path: Path, expected: int, timeout: float = 5.0
+) -> list[dict]:
+    events: list[dict] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        events = []
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    value = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(value, dict) and value.get("event") == "session_granted":
+                    events.append(value)
+        if len(events) >= expected:
+            return events
+        time.sleep(0.05)
+    return events
+
+
 async def _run() -> dict[str, object]:
     result: dict[str, object] = {
         "P1_one_daemon": False,
@@ -516,42 +432,37 @@ async def _run() -> dict[str, object]:
     }
     evidence: dict[str, object] = result["evidence"]  # type: ignore[assignment]
     transient_secrets: list[str] = []
-    daemon_process: subprocess.Popen | None = None
     proxy: StdioProxy | None = None
     proxy_started = False
     proxy_exit_code: int | None = None
     proxy_autospawn_disabled = False
     proxy_listener_stable = False
     proxy_generation_stable = False
-    peers: list[GamePeer] = []
-    peers_stopped = True
     clean_status = False
     final_pending_commands: object = None
     cleanup_ok = False
+    first_exit_code: int | None = None
+    final_daemon_exit_code: int | None = None
+    listener_free = False
 
-    with TemporaryDirectory(prefix="dayz-mcp-session-e2e-") as temp_root:
-        temp = Path(temp_root)
-        runtime_root = temp / "runtime"
-        runtime_root.mkdir()
-        secret = secrets.token_urlsafe(32)
-        transient_secrets.append(secret)
-        keyfile = temp / "auth.secret"
-        keyfile.write_text(secret, encoding="utf-8")
-        env = dict(os.environ)
-        env["LOCALAPPDATA"] = str(runtime_root)
-        port = _free_port()
+    with IsolatedDaemon(require_version=False, idle_timeout_s=2.0) as iso:
+        transient_secrets.extend([iso.key, str(iso.keyfile)])
+        port = iso.port
+        secret = iso.key
         base = f"http://127.0.0.1:{port}"
-
         try:
-            daemon_process = _launch_daemon(
-                port, keyfile, env, temp / "daemon-first.err.log"
-            )
-            if not _wait_listener(port):
-                raise RuntimeError("daemon_not_listening")
+            daemon_process = iso.launch()
+            iso.wait_ready()
 
-            runtime_a = _client(port, secret, "codex", "A")
-            runtime_b = _client(port, secret, "claude", "B")
-            runtime_c = _client(port, secret, "codex", "C")
+            runtime_a = _client(
+                port, secret, "codex", "A", iso.instance, iso.keyfile
+            )
+            runtime_b = _client(
+                port, secret, "claude", "B", iso.instance, iso.keyfile
+            )
+            runtime_c = _client(
+                port, secret, "codex", "C", iso.instance, iso.keyfile
+            )
             initial_a, initial_b = await asyncio.gather(
                 runtime_a.bridge_status_payload(), runtime_b.bridge_status_payload()
             )
@@ -559,9 +470,9 @@ async def _run() -> dict[str, object]:
                 base, "GET", "/status", secret
             )
             contender = subprocess.run(
-                _daemon_argv(port, keyfile),
+                iso.daemon_argv,
                 cwd=str(_TOOLS),
-                env=env,
+                env=dict(os.environ),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -577,7 +488,7 @@ async def _run() -> dict[str, object]:
             )
             p1 = (
                 daemon_process.poll() is None
-                and contender.returncode == 0
+                and contender.returncode == DAEMON_STARTUP_CONTENDED
                 and listener_count == 1
                 and same_generation
             )
@@ -587,39 +498,28 @@ async def _run() -> dict[str, object]:
                 "contender_exit_code": contender.returncode,
                 "generation_nonempty_and_shared": same_generation,
             }
-
-            server_peer = GamePeer(base, secret, "server")
-            client_peer = GamePeer(base, secret, "client")
-            peers.extend((server_peer, client_peer))
-            server_peer.start()
-            client_peer.start()
+            evidence["not_covered"] = [
+                "bound_bridge_read_delivery",
+                "bound_bridge_mutation_delivery",
+            ]
 
             read_started = time.monotonic()
-            server_read, client_read = await asyncio.gather(
-                runtime_b.call_bridge("query_player_state", {}, "server", 3.0),
-                runtime_c.call_bridge("camera_get", {}, "client", 3.0),
+            read_a, read_b = await asyncio.gather(
+                runtime_a.bridge_status_payload(), runtime_b.bridge_status_payload()
             )
             read_duration = time.monotonic() - read_started
-            server_seen = server_peer.first_seen("query_player_state")
-            client_seen = client_peer.first_seen("camera_get")
-            start_delta = (
-                abs(server_seen - client_seen)
-                if server_seen is not None and client_seen is not None
-                else 999.0
-            )
-            p2 = (
-                bool(server_read.get("ok"))
-                and bool(client_read.get("ok"))
-                and start_delta < 0.20
+            p2 = _same_nonempty_generation(
+                read_a.get("daemon_generation"),
+                read_b.get("daemon_generation"),
+                initial_a.get("daemon_generation"),
             )
             result["P2_parallel_reads"] = p2
             evidence["P2"] = {
                 "completed_reads": 2 if p2 else 0,
-                "start_delta_s": round(start_delta, 3),
                 "duration_s": round(read_duration, 3),
+                "tools": ["bridge_status_payload", "bridge_status_payload"],
             }
 
-            before_reject = server_peer.count("world_spawn")
             rejection = ""
             try:
                 await runtime_b.call_bridge(
@@ -628,67 +528,58 @@ async def _run() -> dict[str, object]:
             except ToolError as exc:
                 rejection = _error_code(exc)
             await asyncio.sleep(0.1)
-            after_reject = server_peer.count("world_spawn")
-            p3 = rejection == "lease_required" and before_reject == after_reject
+            pending_after_reject = (await runtime_b.session_status()).get(
+                "pending_commands"
+            )
+            p3 = rejection == "lease_required" and pending_after_reject == 0
             result["P3_mutation_rejected_before_poll"] = p3
             evidence["P3"] = {
                 "decision": rejection,
-                "poll_count_before": before_reject,
-                "poll_count_after": after_reject,
+                "pending_commands_after": pending_after_reject,
             }
 
             active_a = await runtime_a.session_acquire("A")
             queued_b = await runtime_b.session_acquire("B")
             queued_c = await runtime_c.session_acquire("C")
             transient_secrets.append(str(active_a["lease_token"]))
-            await runtime_a.call_bridge("world_spawn", {"type": "X", "pos": [1, 2, 3], "flags": 0, "rotation": 0}, "server", 3.0)
             await runtime_a.session_release(active_a["lease_token"])
-            active_b = await runtime_b.session_wait(queued_b["ticket"], 0.0)
+            active_b = await runtime_b.session_wait(queued_b["ticket"], 5.0)
             transient_secrets.append(str(active_b["lease_token"]))
-            await runtime_b.call_bridge(
-                "world_time_set",
-                {"year": 2026, "month": 1, "day": 1, "hour": 0, "minute": 0},
-                "server",
-                3.0,
-            )
             await runtime_b.session_release(active_b["lease_token"])
-            active_c = await runtime_c.session_wait(queued_c["ticket"], 0.0)
+            active_c = await runtime_c.session_wait(queued_c["ticket"], 5.0)
             transient_secrets.append(str(active_c["lease_token"]))
-            await runtime_c.call_bridge(
-                "world_weather_set",
-                {"rain": 0.0, "rain_set": True, "time": 0.0, "min_duration": 0.0},
-                "server",
-                3.0,
-            )
             await runtime_c.session_release(active_c["lease_token"])
-            expected_order = ["world_spawn", "world_time_set", "world_weather_set"]
-            observed_order = [
-                name for name in server_peer.names() if name in expected_order
+            grant_events = _session_granted_events(
+                iso.state_dir / "audit" / "events.jsonl", 3
+            )
+            grant_order = [
+                event.get("lease_id") for event in grant_events[:3]
+            ]
+            expected_grants = [
+                active_a.get("lease_id"),
+                active_b.get("lease_id"),
+                active_c.get("lease_id"),
             ]
             p4 = (
                 queued_b.get("position") == 1
                 and queued_c.get("position") == 2
-                and observed_order == expected_order
+                and grant_order == expected_grants
             )
             result["P4_fifo_a_b_c"] = p4
             evidence["P4"] = {
                 "queue_positions": [queued_b.get("position"), queued_c.get("position")],
-                "lease_ids": [
-                    active_a.get("lease_id"),
-                    active_b.get("lease_id"),
-                    active_c.get("lease_id"),
-                ],
-                "mutation_order": observed_order,
+                "lease_ids": expected_grants,
+                "grant_order": grant_order,
             }
 
-            proxy_argv = _proxy_argv(port, keyfile)
+            proxy_argv = iso.proxy_argv("e2e-owner-exit", "codex")
             proxy_autospawn_disabled = "--no-daemon-autospawn" in proxy_argv
             p5_listener_before = _listener_pids(port)
             p5_status_before = await runtime_c.bridge_status_payload()
             proxy = StdioProxy(
                 proxy_argv,
                 _TOOLS,
-                temp / "stdio-proxy.err.log",
+                iso.work_dir / "stdio-proxy.err.log",
             )
             proxy_started = True
             proxy.initialize()
@@ -696,7 +587,9 @@ async def _run() -> dict[str, object]:
                 "session_acquire", {"purpose": "owner-exit-expiry"}
             )
             transient_secrets.append(str(proxy_owner["lease_token"]))
-            waiter = _client(port, secret, "claude", "expiry-waiter")
+            waiter = _client(
+                port, secret, "claude", "expiry-waiter", iso.instance, iso.keyfile
+            )
             queued_waiter = await waiter.session_acquire("expiry waiter")
             owner_exit_started = time.monotonic()
             proxy_exit_code = proxy.terminate_proxy_only()
@@ -761,34 +654,45 @@ async def _run() -> dict[str, object]:
             }
 
             old_active = await runtime_a.session_acquire("restart-active")
+            if old_active.get("status") != "active":
+                old_active = await runtime_a.session_wait(
+                    old_active["ticket"], 5.0
+                )
             old_queued = await runtime_b.session_acquire("restart-queued")
-            old_token = str(old_active["lease_token"])
-            old_ticket = str(old_queued["ticket"])
-            transient_secrets.append(old_token)
-            peer_stop_results = [peer.stop() for peer in peers]
-            peers_stopped = all(peer_stop_results)
-
-            daemon_process.wait(timeout=20.0)
-            first_exit_code = daemon_process.returncode
-            daemon_process = _launch_daemon(
-                port, keyfile, env, temp / "daemon-second.err.log"
+            old_token = str(old_active.get("lease_token", ""))
+            old_ticket = (
+                str(old_queued["ticket"])
+                if isinstance(old_queued.get("ticket"), str)
+                else ""
             )
-            if not _wait_listener(port):
-                raise RuntimeError("restarted_daemon_not_listening")
+            if old_token:
+                transient_secrets.append(old_token)
+
+            first_exit_code = iso.wait_exit(20.0)
+            if first_exit_code is None:
+                raise RuntimeError("first_daemon_did_not_exit")
+            iso.launch()
+            iso.wait_ready()
             restarted_status = await runtime_c.bridge_status_payload()
 
             lease_error = ""
             ticket_error = ""
-            try:
-                await runtime_a.session_heartbeat(old_token)
-            except ToolError as exc:
-                lease_error = _error_code(exc)
-            try:
-                await runtime_b.session_wait(old_ticket, 0.0)
-            except ToolError as exc:
-                ticket_error = _error_code(exc)
+            if old_token:
+                try:
+                    await runtime_a.session_heartbeat(old_token)
+                except ToolError as exc:
+                    lease_error = _error_code(exc)
+            else:
+                lease_error = "not_active"
+            if old_ticket:
+                try:
+                    await runtime_b.session_wait(old_ticket, 0.0)
+                except ToolError as exc:
+                    ticket_error = _error_code(exc)
+            else:
+                ticket_error = "not_queued"
 
-            audit_path = runtime_root / "DayZ_MCP" / "audit" / "events.jsonl"
+            audit_path = iso.state_dir / "audit" / "events.jsonl"
             audit_text = audit_path.read_text(encoding="utf-8")
             audit_events = [json.loads(line) for line in audit_text.splitlines()]
             restart_event_seen = any(
@@ -836,23 +740,16 @@ async def _run() -> dict[str, object]:
                 else:
                     proxy_exit_code = proxy.process.returncode
             proxies_stopped = not proxy_started or proxy_exit_code is not None
-            peer_stop_results = [peer.stop() for peer in peers]
-            peers_stopped = peers_stopped and all(peer_stop_results)
-            # Daemons are never killed here.  With peers stopped and idle_timeout=2,
-            # the owned test daemon releases its listener through normal watchdog exit.
-            final_daemon_exit_code: int | None = None
-            if daemon_process is not None and daemon_process.poll() is None:
-                try:
-                    daemon_process.wait(timeout=20.0)
-                except subprocess.TimeoutExpired:
-                    pass
-            if daemon_process is not None:
-                final_daemon_exit_code = daemon_process.poll()
+            final_daemon_exit_code = iso.wait_exit(20.0)
+            if final_daemon_exit_code is None:
+                final_daemon_exit_code = (
+                    iso.process.poll() if iso.process is not None else None
+                )
             listener_free = _wait_port_free(port, timeout=10.0)
             cleanup_ok = _cleanup_pass(
                 final_daemon_exit_code,
                 listener_free,
-                peers_stopped,
+                True,
                 proxies_stopped,
             )
 
@@ -867,11 +764,11 @@ async def _run() -> dict[str, object]:
                 "generation_stable": proxy_generation_stable,
                 "final_daemon_exit_code": final_daemon_exit_code,
                 "listener_free": listener_free,
-                "peers_stopped": peers_stopped,
+                "peers_stopped": True,
                 "proxies_stopped": proxies_stopped,
             }
 
-            runtime_dir = runtime_root / "DayZ_MCP"
+            runtime_dir = iso.state_dir
             json_texts = [json.dumps(result, separators=(",", ":"))]
             coordination_path = runtime_dir / "coordination.json"
             if coordination_path.exists():

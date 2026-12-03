@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -15,8 +19,16 @@ from tests._source_snapshot import source_of
 COORDINATION_DIR = Path(__file__).resolve().parents[1] / "_session_coordination"
 if str(COORDINATION_DIR) not in sys.path:
     sys.path.insert(0, str(COORDINATION_DIR))
+TOOLS_DIR = COORDINATION_DIR.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
 
 import h8_distributed_codex_gate as gate
+import h8_real_codex_gate as real_gate
+from dayz_mcp import lifecycle_cli
+from dayz_mcp.daemon_contract import build_daemon_argv
+from _session_coordination import e2e_agent_sessions as e2e_gate
+from _session_coordination.isolated_daemon import IsolatedDaemon
 
 
 class H8DistributedGateTests(unittest.TestCase):
@@ -386,6 +398,145 @@ class H8DistributedGateTests(unittest.TestCase):
             "_has_forbidden_role_key(_all_audit_documents",
             source,
         )
+
+
+class GateCliAndIsolationTests(unittest.TestCase):
+    def test_real_parser_requires_port_and_keyfile_without_game_mode(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                real_gate._parser().parse_args([])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_distributed_parser_never_defaults_the_live_port(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                gate._parser().parse_args(["--role", "A", "--gate-dir", "."])
+        self.assertEqual(caught.exception.code, 2)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as local:
+                gate._parser().parse_args(["--role", "LOCAL"])
+        self.assertEqual(local.exception.code, 2)
+
+    def test_no_script_hardcodes_the_live_daemon_port(self) -> None:
+        for name in (
+            "e2e_agent_sessions.py",
+            "h8_real_codex_gate.py",
+            "h8_distributed_codex_gate.py",
+        ):
+            text = (COORDINATION_DIR / name).read_text(encoding="utf-8")
+            self.assertNotIn("8765", text, name)
+
+    def test_lifecycle_argv_is_accepted_by_the_real_cli(self) -> None:
+        for args in (
+            real_gate._lifecycle_args("status"),
+            real_gate._lifecycle_args("start"),
+            real_gate._lifecycle_args("stop", "run-1"),
+            real_gate._lifecycle_args("adopt", "run-1"),
+            real_gate._lifecycle_args("reap", "run-1"),
+        ):
+            parsed = lifecycle_cli._parser().parse_args(args)
+            self.assertIn(parsed.command, {"status", "start", "stop", "adopt", "reap"})
+
+    def test_start_payload_is_accepted_by_read_start_request(self) -> None:
+        payload = real_gate._launch_request_payload(
+            {
+                "argv": ["C:/DayZ/DayZDiag_x64.exe"],
+                "cwd": "C:/DayZ",
+                "role": "server",
+                "window_style": "normal",
+                "label": "fixture",
+            }
+        )
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        with patch.object(sys, "stdin", io.BytesIO(encoded)):
+            parsed = lifecycle_cli._read_start_request()
+        self.assertEqual(parsed["new_run_id"], payload["new_run_id"])
+        self.assertNotEqual(parsed["new_run_id"], parsed["launch_operation_id"])
+
+    def test_isolated_daemon_argv_matches_the_daemon_contract(self) -> None:
+        iso = IsolatedDaemon(require_version=False, idle_timeout_s=2.0)
+        try:
+            expected = build_daemon_argv(
+                SimpleNamespace(
+                    port=iso.port,
+                    keyfile=str(iso.keyfile),
+                    require_version=False,
+                    idle_timeout_s=2.0,
+                    instance_token=iso.instance,
+                ),
+                python=sys.executable,
+            )
+            self.assertEqual(iso.daemon_argv, expected)
+            self.assertEqual(iso.daemon_argv[-2:], ["--instance", iso.instance])
+        finally:
+            shutil.rmtree(iso.work_dir, ignore_errors=True)
+
+    def test_isolated_profile_is_restored_on_exit(self) -> None:
+        iso = IsolatedDaemon(require_version=True, idle_timeout_s=2.0)
+        before = {name: os.environ.get(name) for name in ("USERPROFILE", "LOCALAPPDATA")}
+        root = iso.work_dir
+        iso.__enter__()
+        try:
+            self.assertEqual(os.environ["USERPROFILE"], str(iso.home))
+            self.assertEqual(os.environ["LOCALAPPDATA"], str(iso.localappdata))
+            self.assertTrue((iso.home / ".claude.json").is_file())
+        finally:
+            iso.__exit__(None, None, None)
+        for name, value in before.items():
+            self.assertEqual(os.environ.get(name), value)
+        self.assertFalse(root.exists())
+
+    def test_proxy_start_window_boundaries(self) -> None:
+        gate_started = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        identity = gate_started + timedelta(seconds=5)
+        self.assertTrue(
+            gate._proxy_start_in_window(gate_started, gate_started, identity)
+        )
+        self.assertTrue(
+            gate._proxy_start_in_window(
+                gate_started - timedelta(seconds=2), gate_started, identity
+            )
+        )
+        self.assertFalse(
+            gate._proxy_start_in_window(
+                gate_started - timedelta(seconds=2.1), gate_started, identity
+            )
+        )
+        self.assertTrue(
+            gate._proxy_start_in_window(
+                identity + timedelta(seconds=2), gate_started, identity
+            )
+        )
+        self.assertFalse(
+            gate._proxy_start_in_window(
+                identity + timedelta(seconds=2.1), gate_started, identity
+            )
+        )
+
+    def test_forbidden_scan_allows_pid_ppid_only_on_daemon_started_top_level(self) -> None:
+        self.assertFalse(
+            e2e_gate._forbidden_field_present(
+                {"event": "daemon_started", "pid": 1, "ppid": 2}
+            )
+        )
+        self.assertTrue(
+            e2e_gate._forbidden_field_present(
+                {"event": "daemon_started", "client": {"pid": 1}}
+            )
+        )
+        self.assertTrue(
+            e2e_gate._forbidden_field_present({"event": "other", "pid": 1})
+        )
+
+    def test_without_game_paths_never_send_start(self) -> None:
+        source = source_of(gate._run_queued)
+        role_d = source[source.index('if role == "C"') :]
+        without_index = role_d.index("if WITHOUT_GAME:")
+        start_index = role_d.index('"start"')
+        else_index = role_d.index("else:", without_index)
+        self.assertLess(without_index, else_index)
+        self.assertLess(else_index, start_index)
+        self.assertNotIn('"start"', source_of(real_gate._run_without_game))
 
 
 if __name__ == "__main__":

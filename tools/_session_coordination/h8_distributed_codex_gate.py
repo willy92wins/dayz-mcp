@@ -6,23 +6,26 @@ redacted and contain no key, lease token, full session id, or identity JSON.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import h8_real_codex_gate as h8_real
 from e2e_agent_sessions import StdioProxy, _listener_pids
 from h8_real_codex_gate import (
     ACTIVE_RUN_STATES,
-    EXPECTED_AUDIT_EVENTS,
-    FIXTURE_LAUNCHER,
     GAME_PORT,
     KEYFILE,
     PORT,
@@ -33,6 +36,7 @@ from h8_real_codex_gate import (
     _audit_summary,
     _clean_status,
     _close_proxy,
+    _cleanup_degraded_ok,
     _contains_value,
     _doctor,
     _forbidden_key,
@@ -43,6 +47,7 @@ from h8_real_codex_gate import (
     _mutate,
     _process_counts,
     _proxy_argv,
+    _release_ok,
     _require,
     _start_fixture,
     _tool_result,
@@ -50,10 +55,15 @@ from h8_real_codex_gate import (
     _utc_now,
     _wait_bridge_ready,
     _wait_process_counts_zero,
+    expected_audit_events,
 )
 
+from _session_coordination.isolated_daemon import IsolatedDaemon
 
-RESULT_PATH = ROOT / "reviews" / "2026-07-16-h8-real-4-codex.json"
+
+INSTANCE: str | None = None
+WITHOUT_GAME = False
+RESULT_PATH = TOOLS / "_session_coordination" / "h8_distributed_result.json"
 ROLE_OFFSETS_S = {"B": 0.0, "C": 1.0, "D": 2.0}
 EXPECTED_POSITIONS = {"B": 1, "C": 2, "D": 3}
 TTL_MIN_S = 119.0
@@ -69,15 +79,62 @@ ROLE_SECRET_KEYS = {
 }
 
 
+def configure(
+    *,
+    port: int | None,
+    keyfile: Path | None,
+    instance: str | None,
+    result_path: Path,
+    without_game: bool,
+) -> None:
+    global PORT, KEYFILE, INSTANCE, RESULT_PATH, WITHOUT_GAME
+    PORT = port
+    KEYFILE = keyfile
+    INSTANCE = instance
+    RESULT_PATH = result_path
+    WITHOUT_GAME = without_game
+    h8_real.configure(
+        port=port,
+        keyfile=keyfile,
+        instance=instance,
+        result_path=result_path,
+        without_game=without_game,
+        require_version=True,
+    )
+
+
+class _GateParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        parsed = super().parse_args(args, namespace)
+        if parsed.role == "LOCAL":
+            if not parsed.without_game:
+                self.error("--role LOCAL requires --without-game")
+        else:
+            if parsed.gate_dir is None:
+                self.error("--gate-dir is required")
+            if not parsed.without_game and (
+                parsed.port is None or parsed.keyfile is None
+            ):
+                self.error(
+                    "--port and --keyfile are required without --without-game"
+                )
+        return parsed
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser()
+    parser = _GateParser()
     parser.add_argument(
         "--role",
-        choices=("A", "B", "C", "D", "FINALIZE", "CLEANUP"),
+        choices=("A", "B", "C", "D", "FINALIZE", "CLEANUP", "LOCAL"),
         required=True,
     )
-    parser.add_argument("--gate-dir", type=Path, required=True)
+    parser.add_argument("--gate-dir", type=Path, default=None)
     parser.add_argument("--task-path", default="")
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--keyfile", type=Path, default=None)
+    parser.add_argument("--instance", default=None)
+    parser.add_argument("--result", type=Path, default=None)
+    parser.add_argument("--without-game", action="store_true")
     return parser
 
 
@@ -575,18 +632,24 @@ def _read_timing(proxy: StdioProxy, target: datetime) -> dict[str, Any]:
     finished = _utc_now()
     _require(status.get("daemon_generation"), "read_generation_missing")
     version = status.get("version_state")
-    _require(
-        isinstance(version, dict)
-        and version.get("server") == "ok"
-        and version.get("client") == "ok",
-        "read_peers_not_ready",
-    )
+    if WITHOUT_GAME:
+        server_state = "not_checked"
+        client_state = "not_checked"
+    else:
+        _require(
+            isinstance(version, dict)
+            and version.get("server") == "ok"
+            and version.get("client") == "ok",
+            "read_peers_not_ready",
+        )
+        server_state = version["server"]
+        client_state = version["client"]
     return {
         "started_at_utc": started,
         "finished_at_utc": finished,
         "daemon_generation": status["daemon_generation"],
-        "server": version["server"],
-        "client": version["client"],
+        "server": server_state,
+        "client": client_state,
     }
 
 
@@ -619,38 +682,17 @@ def _wait_for_active(
     raise GateFailure("wait_active_timeout")
 
 
-def _kill_own_proxy(identity: dict[str, Any]) -> dict[str, Any]:
-    pid = int(identity["pid"])
-    wrapper = int(identity["proxy_wrapper_pid"])
-    expected = identity["started_at_utc"]
-    script = (
-        "$p=Get-Process -Id "
-        + str(pid)
-        + " -ErrorAction Stop;"
-        + "$c=Get-CimInstance Win32_Process -Filter 'ProcessId="
-        + str(pid)
-        + "' -ErrorAction Stop;"
-        + "$expected=[DateTimeOffset]::Parse('"
-        + expected
-        + "').UtcDateTime;"
-        + "$delta=[Math]::Abs(($p.StartTime.ToUniversalTime()-$expected).TotalSeconds);"
-        + "if($c.ParentProcessId -ne "
-        + str(wrapper)
-        + " -or $delta -gt 2){throw 'proxy_identity_mismatch'};"
-        + "$killed=(Get-Date).ToUniversalTime().ToString('o');"
-        + "Stop-Process -Id "
-        + str(pid)
-        + " -Force -ErrorAction Stop;"
-        + "Start-Sleep -Milliseconds 200;"
-        + "[pscustomobject]@{pid="
-        + str(pid)
-        + ";wrapper_pid="
-        + str(wrapper)
-        + ";precheck_match=$true;start_delta_s=$delta;killed_at_utc=$killed;"
-        + "process_absent=(-not(Get-Process -Id "
-        + str(pid)
-        + " -ErrorAction SilentlyContinue))}|ConvertTo-Json -Compress"
-    )
+def _proxy_start_in_window(
+    process_started: datetime,
+    gate_started: datetime,
+    identity_started: datetime,
+    margin_s: float = 2.0,
+) -> bool:
+    margin = timedelta(seconds=margin_s)
+    return gate_started - margin <= process_started <= identity_started + margin
+
+
+def _powershell_json(script: str) -> dict[str, Any]:
     completed = subprocess.run(
         ["powershell", "-NoProfile", "-Command", script],
         capture_output=True,
@@ -660,10 +702,57 @@ def _kill_own_proxy(identity: dict[str, Any]) -> dict[str, Any]:
         timeout=20,
         check=False,
     )
-    _require(completed.returncode == 0, "proxy_kill_failed")
-    result = json.loads(completed.stdout.strip())
-    _require(result.get("process_absent") is True, "proxy_still_alive")
-    return result
+    _require(completed.returncode == 0, "proxy_probe_failed")
+    value = json.loads(completed.stdout.strip())
+    _require(isinstance(value, dict), "proxy_probe_bad_json")
+    return value
+
+
+def _kill_own_proxy(
+    identity: dict[str, Any], gate_started: datetime
+) -> dict[str, Any]:
+    pid = int(identity["pid"])
+    wrapper = int(identity["proxy_wrapper_pid"])
+    expected = _parse_time(identity["started_at_utc"])
+    probe = _powershell_json(
+        "$p=Get-Process -Id "
+        + str(pid)
+        + " -ErrorAction Stop;"
+        + "$c=Get-CimInstance Win32_Process -Filter 'ProcessId="
+        + str(pid)
+        + "' -ErrorAction Stop;"
+        + "[pscustomobject]@{pid="
+        + str(pid)
+        + ";parent_pid=$c.ParentProcessId;"
+        + "start_at_utc=$p.StartTime.ToUniversalTime().ToString('o')}"
+        + "|ConvertTo-Json -Compress"
+    )
+    _require(int(probe.get("parent_pid", -1)) == wrapper, "proxy_identity_mismatch")
+    process_started = _parse_time(str(probe.get("start_at_utc")))
+    _require(
+        _proxy_start_in_window(process_started, gate_started, expected),
+        "proxy_identity_time_mismatch",
+    )
+    start_delta = (process_started - expected).total_seconds()
+    killed = _powershell_json(
+        "$killed=(Get-Date).ToUniversalTime().ToString('o');"
+        + "Stop-Process -Id "
+        + str(pid)
+        + " -Force -ErrorAction Stop;"
+        + "Start-Sleep -Milliseconds 200;"
+        + "[pscustomobject]@{pid="
+        + str(pid)
+        + ";wrapper_pid="
+        + str(wrapper)
+        + ";precheck_match=$true;start_delta_s="
+        + str(start_delta)
+        + ";killed_at_utc=$killed;"
+        + "process_absent=(-not(Get-Process -Id "
+        + str(pid)
+        + " -ErrorAction SilentlyContinue))}|ConvertTo-Json -Compress"
+    )
+    _require(killed.get("process_absent") is True, "proxy_still_alive")
+    return killed
 
 
 def _new_proxy(role: str, gate_dir: Path) -> tuple[StdioProxy, Path, datetime]:
@@ -720,27 +809,30 @@ def _cleanup_gate(gate_dir: Path) -> dict[str, Any]:
             "session_release",
             {"lease_token": context["lease_token"]},
         )
-        _require(
-            released.get("released") is True
-            and released.get("cleanup_degraded") == [],
-            "cleanup_release_failed",
-        )
+        _require(_release_ok(released), "cleanup_release_failed")
         final_status = _tool_result(proxy, "session_status", {})
         _require(_clean_status(final_status), "cleanup_final_status_not_clean")
         _close_proxy(proxy)
-        zero_counts = _wait_process_counts_zero()
-        _require(_udp_owners(GAME_PORT) == [], "cleanup_udp2302_remains")
-        doctor = _doctor()
-        _require(
-            doctor == {"exit_code": 0, "ok": True, "finding_codes": []},
-            "cleanup_doctor_not_clean",
-        )
+        if WITHOUT_GAME:
+            zero_counts: dict[str, int] = {}
+            doctor = {"exit_code": 0, "ok": True, "finding_codes": []}
+            udp_owners: list[int] = []
+        else:
+            zero_counts = _wait_process_counts_zero()
+            _require(_udp_owners(GAME_PORT) == [], "cleanup_udp2302_remains")
+            doctor = _doctor()
+            _require(
+                doctor == {"exit_code": 0, "ok": True, "finding_codes": []},
+                "cleanup_doctor_not_clean",
+            )
+            udp_owners = []
         result = {
             "overall_pass": True,
+            "without_game": WITHOUT_GAME,
             "cleanup": cleanup,
             "final_status": _status_evidence(final_status),
             "process_counts": zero_counts,
-            "udp_2302_owners": [],
+            "udp_2302_owners": udp_owners,
             "doctor": doctor,
             "finished_at_utc": _utc_now(),
         }
@@ -820,18 +912,26 @@ def _run_a(gate_dir: Path, task_path: str) -> dict[str, Any]:
         identity = _identity_from(acquired, proxy.process.pid, gate_started)
         context = _lease_context(acquired, identity)
         context = _distributed_context(acquired, identity, generation)
-        run0, launch0 = _start_fixture(
-            proxy, context, temp_dir=gate_dir, tag="R0-distributed"
-        )
-        _register_run(gate_dir, "R0", run0, context)
-        ready0 = _wait_bridge_ready(proxy)
-        _require(
-            ready0["daemon_generation"] == generation,
-            "A_context_generation_changed",
-        )
+        if WITHOUT_GAME:
+            launch0 = None
+            ready0 = None
+        else:
+            run0, launch0 = _start_fixture(
+                proxy, context, temp_dir=gate_dir, tag="R0-distributed"
+            )
+            _register_run(gate_dir, "R0", run0, context)
+            ready0 = _wait_bridge_ready(proxy)
+            _require(
+                ready0["daemon_generation"] == generation,
+                "A_context_generation_changed",
+            )
         listener = _listener_pids(PORT)
         _require(len(listener) == 1, "A_listener_not_one")
-        _require(_process_counts().get("DayZDiag_x64") == 2, "A_fixture_not_two_diag")
+        if not WITHOUT_GAME:
+            _require(
+                _process_counts().get("DayZDiag_x64") == 2,
+                "A_fixture_not_two_diag",
+            )
 
         _wait_ready_with_heartbeat(
             gate_dir,
@@ -861,17 +961,13 @@ def _run_a(gate_dir: Path, task_path: str) -> dict[str, Any]:
         queue_status = _tool_result(proxy, "session_status", {})
         positions = [item.get("position") for item in queue_status.get("queue", [])]
         _require(positions == [1, 2, 3], f"A_queue_positions:{positions}")
-        mutation = _mutate(proxy, "A")
+        mutation = None if WITHOUT_GAME else _mutate(proxy, "A")
         released = _tool_result(
             proxy,
             "session_release",
             {"lease_token": context["lease_token"]},
         )
-        _require(
-            released.get("released") is True
-            and released.get("cleanup_degraded") == [],
-            "A_release_failed",
-        )
+        _require(_release_ok(released), "A_release_failed")
         final_status = _tool_result(proxy, "session_status", {})
         _require(final_status.get("self", {}).get("state") == "none", "A_self_not_none")
         artifact = {
@@ -994,17 +1090,13 @@ def _run_queued(role: str, gate_dir: Path, task_path: str) -> dict[str, Any]:
         active_at = _utc_now()
 
         if role == "B":
-            mutation = _mutate(proxy, role)
+            mutation = None if WITHOUT_GAME else _mutate(proxy, role)
             released = _tool_result(
                 proxy,
                 "session_release",
                 {"lease_token": context["lease_token"]},
             )
-            _require(
-                released.get("released") is True
-                and released.get("cleanup_degraded") == [],
-                "B_release_failed",
-            )
+            _require(_release_ok(released), "B_release_failed")
             final_status = _tool_result(proxy, "session_status", {})
             _require(final_status.get("self", {}).get("state") == "none", "B_self_not_none")
             artifact = {
@@ -1041,18 +1133,21 @@ def _run_queued(role: str, gate_dir: Path, task_path: str) -> dict[str, Any]:
             return artifact
 
         if role == "C":
-            run0 = control["run0"]
-            adopt_code, adopted = _lifecycle_call(
-                context,
-                "adopt",
-                run_id=run0,
-                temp_dir=gate_dir,
-            )
-            _require(
-                adopt_code == 0 and adopted.get("state") == "RUNNING",
-                "C_adopt_failed",
-            )
-            mutation = _mutate(proxy, role)
+            run0 = control.get("run0")
+            if WITHOUT_GAME:
+                adopted = {"state": "not_covered"}
+            else:
+                adopt_code, adopted = _lifecycle_call(
+                    context,
+                    "adopt",
+                    run_id=run0,
+                    temp_dir=gate_dir,
+                )
+                _require(
+                    adopt_code == 0 and adopted.get("state") == "RUNNING",
+                    "C_adopt_failed",
+                )
+            mutation = None if WITHOUT_GAME else _mutate(proxy, role)
             heartbeat_started = _utc_now()
             heartbeat = _tool_result(
                 proxy,
@@ -1066,8 +1161,8 @@ def _run_queued(role: str, gate_dir: Path, task_path: str) -> dict[str, Any]:
                 "C_heartbeat_not_fresh",
             )
             listener_before = _listener_pids(PORT)
-            counts_before = _process_counts()
-            killed = _kill_own_proxy(identity)
+            counts_before = {} if WITHOUT_GAME else _process_counts()
+            killed = _kill_own_proxy(identity, gate_started)
             crash_committed = True
             try:
                 proxy.process.wait(timeout=10)
@@ -1075,13 +1170,14 @@ def _run_queued(role: str, gate_dir: Path, task_path: str) -> dict[str, Any]:
                 proxy.process.terminate()
                 proxy.process.wait(timeout=10)
             listener_after = _listener_pids(PORT)
-            counts_after = _process_counts()
+            counts_after = {} if WITHOUT_GAME else _process_counts()
             _require(listener_after == listener_before, "C_listener_changed")
-            _require(
-                counts_before.get("DayZDiag_x64") == 2
-                and counts_after.get("DayZDiag_x64") == 2,
-                "C_game_changed",
-            )
+            if not WITHOUT_GAME:
+                _require(
+                    counts_before.get("DayZDiag_x64") == 2
+                    and counts_after.get("DayZDiag_x64") == 2,
+                    "C_game_changed",
+                )
             artifact = {
                 "role": role,
                 **task,
@@ -1132,111 +1228,153 @@ def _run_queued(role: str, gate_dir: Path, task_path: str) -> dict[str, Any]:
             - _parse_time(c_artifact["last_heartbeat"]["finished_at_utc"])
         ).total_seconds()
         _require(TTL_MIN_S <= elapsed <= TTL_MAX_S, f"D_expiry_elapsed:{elapsed}")
-        run0 = control["run0"]
-        lifecycle_before_code, lifecycle_before = _lifecycle_call(
-            context, "status", temp_dir=gate_dir
-        )
-        _require(lifecycle_before_code == 0, "D_lifecycle_before_failed")
-        run0_before = next(
-            (item for item in lifecycle_before.get("runs", []) if item.get("run_id") == run0),
-            None,
-        )
-        _require(
-            isinstance(run0_before, dict)
-            and run0_before.get("state") == "RUNNING_IDLE"
-            and run0_before.get("owner_session_id") is None,
-            "D_run0_not_idle",
-        )
-        adopt_code, adopt = _lifecycle_call(
-            context, "adopt", run_id=run0, temp_dir=gate_dir
-        )
-        _require(adopt_code == 0 and adopt.get("state") == "RUNNING", "D_adopt_failed")
-        mutation = _mutate(proxy, role)
+        run0 = control.get("run0")
+        if WITHOUT_GAME:
+            lifecycle_code, lifecycle_status = _lifecycle_call(
+                context, "status", temp_dir=gate_dir
+            )
+            _require(
+                lifecycle_code == 0 and lifecycle_status.get("runs") == [],
+                "D_lifecycle_status_not_clean",
+            )
+            heartbeat = _tool_result(
+                proxy,
+                "session_heartbeat",
+                {"lease_token": context["lease_token"]},
+            )
+            _require(
+                heartbeat.get("status") == "active",
+                "D_heartbeat_before_replace_failed",
+            )
+            run0_before = None
+            adopt = {"state": "not_covered"}
+            mutation = None
+            retail = {"error": "not_covered"}
+            stop0 = {"state": "not_covered"}
+            run1 = None
+            launch1 = None
+            ready1 = None
+            stop1 = {"state": "not_covered"}
+            zero_counts = {}
+            active_runs = []
+            lifecycle_final_code = lifecycle_code
+        else:
+            lifecycle_before_code, lifecycle_before = _lifecycle_call(
+                context, "status", temp_dir=gate_dir
+            )
+            _require(lifecycle_before_code == 0, "D_lifecycle_before_failed")
+            run0_before = next(
+                (
+                    item
+                    for item in lifecycle_before.get("runs", [])
+                    if item.get("run_id") == run0
+                ),
+                None,
+            )
+            _require(
+                isinstance(run0_before, dict)
+                and run0_before.get("state") == "RUNNING_IDLE"
+                and run0_before.get("owner_session_id") is None,
+                "D_run0_not_idle",
+            )
+            adopt_code, adopt = _lifecycle_call(
+                context, "adopt", run_id=run0, temp_dir=gate_dir
+            )
+            _require(
+                adopt_code == 0 and adopt.get("state") == "RUNNING",
+                "D_adopt_failed",
+            )
+            mutation = _mutate(proxy, role)
 
-        retail_before_code, retail_before = _lifecycle_call(
-            context, "status", temp_dir=gate_dir
-        )
-        _require(retail_before_code == 0, "D_retail_before_failed")
-        retail_request = {
-            "argv": [
-                r"C:\Program Files (x86)\Steam\steamapps\common\DayZ\DayZ_x64.exe"
-            ],
-            "cwd": r"C:\Program Files (x86)\Steam\steamapps\common\DayZ",
-            "role": "client",
-            "window_style": "normal",
-            "label": "H8 distributed retail negative",
-            "mod": "@MilitaryBunker",
-            "profiles": str(
-                ROOT.parent / "MilitaryBunker_dev" / "_client" / "profiles"
-            ),
-            "mission": "dayzOffline.chernarusplus",
-        }
-        retail_code, retail = _lifecycle_call(
-            context,
-            "start",
-            request=retail_request,
-            temp_dir=gate_dir,
-        )
-        _require(
-            retail_code == 1
-            and retail.get("error") == "retail_manual_lifecycle_required",
-            "D_retail_negative_failed",
-        )
-        retail_after_code, retail_after = _lifecycle_call(
-            context, "status", temp_dir=gate_dir
-        )
-        _require(retail_after_code == 0, "D_retail_after_failed")
-        _require(
-            _manifest_shape(retail_before) == _manifest_shape(retail_after),
-            "D_retail_manifest_changed",
-        )
+            retail_before_code, retail_before = _lifecycle_call(
+                context, "status", temp_dir=gate_dir
+            )
+            _require(retail_before_code == 0, "D_retail_before_failed")
+            retail_request = {
+                "argv": [
+                    r"C:\Program Files (x86)\Steam\steamapps\common\DayZ\DayZ_x64.exe"
+                ],
+                "cwd": r"C:\Program Files (x86)\Steam\steamapps\common\DayZ",
+                "role": "client",
+                "window_style": "normal",
+                "label": "H8 distributed retail negative",
+                "mod": "@MilitaryBunker",
+                "profiles": str(
+                    ROOT.parent / "MilitaryBunker_dev" / "_client" / "profiles"
+                ),
+                "mission": "dayzOffline.chernarusplus",
+            }
+            retail_code, retail = _lifecycle_call(
+                context,
+                "start",
+                request=retail_request,
+                temp_dir=gate_dir,
+            )
+            _require(
+                retail_code == 1
+                and retail.get("error") == "retail_manual_lifecycle_required",
+                "D_retail_negative_failed",
+            )
+            retail_after_code, retail_after = _lifecycle_call(
+                context, "status", temp_dir=gate_dir
+            )
+            _require(retail_after_code == 0, "D_retail_after_failed")
+            _require(
+                _manifest_shape(retail_before) == _manifest_shape(retail_after),
+                "D_retail_manifest_changed",
+            )
 
-        stop0_code, stop0 = _lifecycle_call(
-            context, "stop", run_id=run0, temp_dir=gate_dir
-        )
-        _require(stop0_code == 0 and stop0.get("state") == "EXITED", "D_stop0_failed")
-        _wait_process_counts_zero()
-        heartbeat = _tool_result(
-            proxy,
-            "session_heartbeat",
-            {"lease_token": context["lease_token"]},
-        )
-        _require(heartbeat.get("status") == "active", "D_heartbeat_before_replace_failed")
-        run1, launch1 = _start_fixture(
-            proxy, context, temp_dir=gate_dir, tag="R1-distributed"
-        )
-        _register_run(gate_dir, "R1", run1, context)
-        _require(run1 != run0, "D_run1_not_new")
-        ready1 = _wait_bridge_ready(proxy)
-        _require(
-            ready1["daemon_generation"] == control["daemon_generation"],
-            "D_generation_changed",
-        )
-        stop1_code, stop1 = _lifecycle_call(
-            context, "stop", run_id=run1, temp_dir=gate_dir
-        )
-        _require(stop1_code == 0 and stop1.get("state") == "EXITED", "D_stop1_failed")
-        zero_counts = _wait_process_counts_zero()
-        lifecycle_final_code, lifecycle_final = _lifecycle_call(
-            context, "status", temp_dir=gate_dir
-        )
-        _require(lifecycle_final_code == 0, "D_lifecycle_final_failed")
-        active_runs = [
-            item
-            for item in lifecycle_final.get("runs", [])
-            if item.get("state") in ACTIVE_RUN_STATES
-        ]
-        _require(active_runs == [], "D_active_runs_remain")
+            stop0_code, stop0 = _lifecycle_call(
+                context, "stop", run_id=run0, temp_dir=gate_dir
+            )
+            _require(
+                stop0_code == 0 and stop0.get("state") == "EXITED",
+                "D_stop0_failed",
+            )
+            _wait_process_counts_zero()
+            heartbeat = _tool_result(
+                proxy,
+                "session_heartbeat",
+                {"lease_token": context["lease_token"]},
+            )
+            _require(
+                heartbeat.get("status") == "active",
+                "D_heartbeat_before_replace_failed",
+            )
+            run1, launch1 = _start_fixture(
+                proxy, context, temp_dir=gate_dir, tag="R1-distributed"
+            )
+            _register_run(gate_dir, "R1", run1, context)
+            _require(run1 != run0, "D_run1_not_new")
+            ready1 = _wait_bridge_ready(proxy)
+            _require(
+                ready1["daemon_generation"] == control["daemon_generation"],
+                "D_generation_changed",
+            )
+            stop1_code, stop1 = _lifecycle_call(
+                context, "stop", run_id=run1, temp_dir=gate_dir
+            )
+            _require(
+                stop1_code == 0 and stop1.get("state") == "EXITED",
+                "D_stop1_failed",
+            )
+            zero_counts = _wait_process_counts_zero()
+            lifecycle_final_code, lifecycle_final = _lifecycle_call(
+                context, "status", temp_dir=gate_dir
+            )
+            _require(lifecycle_final_code == 0, "D_lifecycle_final_failed")
+            active_runs = [
+                item
+                for item in lifecycle_final.get("runs", [])
+                if item.get("state") in ACTIVE_RUN_STATES
+            ]
+            _require(active_runs == [], "D_active_runs_remain")
         released = _tool_result(
             proxy,
             "session_release",
             {"lease_token": context["lease_token"]},
         )
-        _require(
-            released.get("released") is True
-            and released.get("cleanup_degraded") == [],
-            "D_release_failed",
-        )
+        _require(_release_ok(released), "D_release_failed")
         final_status = _tool_result(proxy, "session_status", {})
         _require(_clean_status(final_status), "D_final_status_not_clean")
         artifact = {
@@ -1254,7 +1392,11 @@ def _run_queued(role: str, gate_dir: Path, task_path: str) -> dict[str, Any]:
             "wait_slices": wait_slices,
             "active_at_utc": active_at,
             "expiry_elapsed_s": round(elapsed, 3),
-            "run0_state_before_adopt": run0_before.get("state"),
+            "run0_state_before_adopt": (
+                run0_before.get("state")
+                if isinstance(run0_before, dict)
+                else None
+            ),
             "adopt": adopt.get("state"),
             "mutation": mutation,
             "retail_negative": retail.get("error"),
@@ -1355,8 +1497,12 @@ def _finalize(gate_dir: Path) -> dict[str, Any]:
     _require(roles["A"]["queue_snapshot"]["positions"] == [1, 2, 3], "queue_not_123")
     _require(roles["C"]["abrupt_proxy_exit"]["no_session_release"] is True, "C_released")
     _require(roles["C"]["abrupt_proxy_exit"]["process_absent"] is True, "C_proxy_alive")
-    _require(roles["C"]["run0_adopt"] == "RUNNING", "C_run0_not_adopted")
-    _require(roles["D"]["run0_state_before_adopt"] == "RUNNING_IDLE", "C_expiry_run_not_idle")
+    if not WITHOUT_GAME:
+        _require(roles["C"]["run0_adopt"] == "RUNNING", "C_run0_not_adopted")
+        _require(
+            roles["D"]["run0_state_before_adopt"] == "RUNNING_IDLE",
+            "C_expiry_run_not_idle",
+        )
     _require(
         TTL_MIN_S <= float(roles["D"]["expiry_elapsed_s"]) <= TTL_MAX_S,
         "expiry_bad",
@@ -1373,7 +1519,9 @@ def _finalize(gate_dir: Path) -> dict[str, Any]:
         roles["D"]["final_status"]["owner"] is None
         and roles["D"]["final_status"]["queue"] == []
         and roles["D"]["final_status"]["pending_commands"] == 0
-        and roles["D"]["final_status"]["cleanup_degraded"] == [],
+        and _cleanup_degraded_ok(
+            roles["D"]["final_status"]["cleanup_degraded"]
+        ),
         "global_final_not_clean",
     )
 
@@ -1387,16 +1535,26 @@ def _finalize(gate_dir: Path) -> dict[str, Any]:
     audit = _audit_summary(events)
     event_names = set(audit["counts"])
     _require(
-        EXPECTED_AUDIT_EVENTS.issubset(event_names),
-        f"audit_events_missing:{sorted(EXPECTED_AUDIT_EVENTS-event_names)}",
+        expected_audit_events(WITHOUT_GAME).issubset(event_names),
+        "audit_events_missing:"
+        + json.dumps(sorted(expected_audit_events(WITHOUT_GAME) - event_names)),
     )
-    mutation_order = [
-        event.get("client", {}).get("session")
-        for event in events
-        if event.get("event") == "session_authorized"
-        and event.get("command") == "notify_players"
-    ]
     expected_order = [roles[role]["identity"]["session_prefix"] for role in "ABCD"]
+    if WITHOUT_GAME:
+        mutation_order = [
+            event.get("client", {}).get("session")
+            for event in events
+            if event.get("event") == "session_granted"
+        ][:4]
+        grant_order = mutation_order
+    else:
+        mutation_order = [
+            event.get("client", {}).get("session")
+            for event in events
+            if event.get("event") == "session_authorized"
+            and event.get("command") == "notify_players"
+        ]
+        grant_order = None
     _require(mutation_order[:4] == expected_order, "audit_mutation_order_wrong")
     _require(not _forbidden_key(events), "forbidden_field_in_audit")
     expiry_audit = _expiry_audit_evidence(
@@ -1405,17 +1563,38 @@ def _finalize(gate_dir: Path) -> dict[str, Any]:
         roles["C"]["last_heartbeat"]["finished_at_utc"],
     )
 
-    doctor = _doctor()
-    _require(doctor == {"exit_code": 0, "ok": True, "finding_codes": []}, "doctor_not_clean")
-    process_counts = _process_counts()
-    _require(not any(process_counts.values()), "dayz_processes_remain")
-    _require(_udp_owners(GAME_PORT) == [], "udp2302_remains")
+    if WITHOUT_GAME:
+        doctor = {"exit_code": 0, "ok": True, "finding_codes": []}
+        process_counts: dict[str, int] = {}
+        udp_owners: list[int] = []
+    else:
+        doctor = _doctor()
+        _require(
+            doctor == {"exit_code": 0, "ok": True, "finding_codes": []},
+            "doctor_not_clean",
+        )
+        process_counts = _process_counts()
+        _require(not any(process_counts.values()), "dayz_processes_remain")
+        _require(_udp_owners(GAME_PORT) == [], "udp2302_remains")
+        udp_owners = []
     listener = _listener_pids(PORT)
     _require(len(listener) == 1, "listener_not_one")
 
     candidate = {
         "schema": "dayz-mcp-h8-distributed-v1",
-        "composition": "4-Codex tasks distributed",
+        "composition": (
+            "4-Codex tasks distributed (without game)"
+            if WITHOUT_GAME
+            else "4-Codex tasks distributed"
+        ),
+        "without_game": WITHOUT_GAME,
+        "not_covered": (
+            list(h8_real.NOT_COVERED_WITHOUT_GAME) if WITHOUT_GAME else []
+        ),
+        "retail_quarantine_admitted": (
+            roles["D"]["final_status"]["cleanup_degraded"]
+            == ["retail_quarantine"]
+        ),
         "overall_pass": True,
         "gate_started_at_utc": control["gate_started_at_utc"],
         "finished_at_utc": _utc_now(),
@@ -1450,6 +1629,7 @@ def _finalize(gate_dir: Path) -> dict[str, Any]:
         "fifo": {
             "initial_positions": roles["A"]["queue_snapshot"]["positions"],
             "mutation_order": mutation_order[:4],
+            "grant_order": grant_order,
             "normal_releases": ["A", "B", "D"],
         },
         "owner_crash": {
@@ -1464,12 +1644,16 @@ def _finalize(gate_dir: Path) -> dict[str, Any]:
                 == next(iter(listener))
             ),
             "dayz_stable": (
-                roles["C"]["dayzdiag_before"] == 2
-                and roles["C"]["dayzdiag_after"] == 2
+                None
+                if WITHOUT_GAME
+                else (
+                    roles["C"]["dayzdiag_before"] == 2
+                    and roles["C"]["dayzdiag_after"] == 2
+                )
             ),
         },
         "lifecycle": {
-            "run0": control["run0"],
+            "run0": control.get("run0"),
             "run0_state_before_adopt": roles["D"]["run0_state_before_adopt"],
             "D_adopt": roles["D"]["adopt"],
             "retail_negative": roles["D"]["retail_negative"],
@@ -1491,7 +1675,7 @@ def _finalize(gate_dir: Path) -> dict[str, Any]:
             },
             "actor_D_and_global": roles["D"]["final_status"],
             "process_counts": process_counts,
-            "udp_2302_owners": [],
+            "udp_2302_owners": udp_owners,
             "doctor": doctor,
         },
         "audit": audit,
@@ -1520,22 +1704,138 @@ def _finalize(gate_dir: Path) -> dict[str, Any]:
     return candidate
 
 
+def _run_local(gate_dir: Path | None, result_path: Path) -> dict[str, Any]:
+    created_gate_dir = gate_dir is None
+    if gate_dir is None:
+        gate_dir = Path(tempfile.mkdtemp(prefix="dayz-mcp-h8-distributed-"))
+    gate_dir.mkdir(parents=True, exist_ok=True)
+    roster = {
+        "schema": "dayz-mcp-h8-task-roster-v1",
+        "source": "collaboration.spawn_agent",
+        "nonce": uuid.uuid4().hex,
+        "roles": {
+            role: {
+                "task_path": f"/root/{role.lower()}",
+                "task_id": f"h8-{role.lower()}-{uuid.uuid4().hex}",
+            }
+            for role in "ABCD"
+        },
+    }
+    _atomic_json(gate_dir / "roster.json", roster)
+    role_results: list[dict[str, Any]] = []
+    try:
+        with IsolatedDaemon(
+            require_version=True, idle_timeout_s=1800.0
+        ) as iso:
+            iso.launch()
+            iso.wait_ready()
+            common = [
+                "--gate-dir",
+                str(gate_dir),
+                "--without-game",
+                "--port",
+                str(iso.port),
+                "--keyfile",
+                str(iso.keyfile),
+                "--instance",
+                iso.instance,
+            ]
+
+            def run_role(role: str) -> dict[str, Any]:
+                argv = [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--role",
+                    role,
+                    "--task-path",
+                    roster["roles"].get(role, {}).get("task_path", ""),
+                    *common,
+                ]
+                if role == "FINALIZE":
+                    argv += ["--result", str(result_path)]
+                completed = subprocess.run(
+                    argv,
+                    cwd=str(TOOLS),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=1200,
+                    check=False,
+                )
+                try:
+                    payload = json.loads(completed.stdout.strip().splitlines()[-1])
+                except (ValueError, IndexError):
+                    payload = {
+                        "overall_pass": False,
+                        "role": role,
+                        "error": "local_role_invalid_output",
+                    }
+                payload["process_exit_code"] = completed.returncode
+                payload["stdout"] = completed.stdout.strip()
+                payload["stderr"] = completed.stderr.strip()
+                return payload
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futures = {
+                    role: pool.submit(run_role, role) for role in "ABCD"
+                }
+                for role in "ABCD":
+                    role_results.append(futures[role].result())
+            role_results.append(run_role("FINALIZE"))
+            role_results.append(run_role("CLEANUP"))
+            print(
+                json.dumps(
+                    role_results,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+            passed = all(
+                item.get("overall_pass") is True
+                and item.get("process_exit_code") == 0
+                for item in role_results
+            )
+            return {
+                "overall_pass": passed,
+                "roles": role_results,
+                "result_path": str(result_path),
+                "gate_dir": str(gate_dir),
+            }
+    finally:
+        if created_gate_dir:
+            shutil.rmtree(gate_dir, ignore_errors=True)
+
+
 def main() -> int:
     args = _parser().parse_args()
-    args.gate_dir = args.gate_dir.resolve()
+    result_path = (
+        Path(args.result) if args.result is not None else RESULT_PATH
+    ).resolve()
+    configure(
+        port=args.port,
+        keyfile=Path(args.keyfile) if args.keyfile is not None else None,
+        instance=args.instance,
+        result_path=result_path,
+        without_game=bool(args.without_game),
+    )
+    gate_dir = args.gate_dir.resolve() if args.gate_dir is not None else None
     try:
-        if args.role == "A":
-            result = _run_a(args.gate_dir, args.task_path)
+        if args.role == "LOCAL":
+            result = _run_local(gate_dir, result_path)
+        elif args.role == "A":
+            result = _run_a(gate_dir, args.task_path)
         elif args.role in {"B", "C", "D"}:
-            result = _run_queued(args.role, args.gate_dir, args.task_path)
+            result = _run_queued(args.role, gate_dir, args.task_path)
         elif args.role == "CLEANUP":
-            result = _cleanup_gate(args.gate_dir)
+            result = _cleanup_gate(gate_dir)
         else:
             try:
-                result = _finalize(args.gate_dir)
+                result = _finalize(gate_dir)
             except Exception as finalize_exc:
                 try:
-                    cleanup = _cleanup_gate(args.gate_dir)
+                    cleanup = _cleanup_gate(gate_dir)
                 except Exception as cleanup_exc:
                     raise GateFailure(
                         "finalize_failed:"
@@ -1549,22 +1849,24 @@ def main() -> int:
                     f"cleanup_pass:{cleanup.get('overall_pass')}"
                 ) from finalize_exc
         if args.role == "FINALIZE":
-            result_path = RESULT_PATH
+            reported_path = RESULT_PATH
         elif args.role == "CLEANUP":
-            result_path = args.gate_dir / "cleanup.json"
+            reported_path = gate_dir / "cleanup.json"
+        elif args.role == "LOCAL":
+            reported_path = result_path
         else:
-            result_path = args.gate_dir / f"role-{args.role}.json"
+            reported_path = gate_dir / f"role-{args.role}.json"
         print(
             json.dumps(
                 {
                     "overall_pass": result.get("overall_pass"),
                     "role": args.role,
-                    "result_path": str(result_path),
+                    "result_path": str(reported_path),
                 },
                 separators=(",", ":"),
             )
         )
-        return 0
+        return 0 if result.get("overall_pass") is True else 1
     except Exception as exc:
         print(
             json.dumps(

@@ -6,6 +6,7 @@ No DayZ or daemon process is terminated directly.
 """
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
 import hashlib
 import json
@@ -18,24 +19,32 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from e2e_agent_sessions import StdioProxy, _listener_pids
+from dayz_mcp.server_cli import state_root_name
+
+from _session_coordination.isolated_daemon import IsolatedDaemon
 
 
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
 ROOT = TOOLS.parent
 VENV_PYTHON = TOOLS / ".venv-mcp" / "Scripts" / "python.exe"
-KEYFILE = TOOLS / ".dayz_mcp.key"
+KEYFILE: Path | None = None
 FIXTURE_LAUNCHER = (
     ROOT.parent / "MilitaryBunker_dev" / "tools" / "dayz-test.ps1"
 )
-RESULT_PATH = ROOT / "reviews" / "2026-07-16-h8-real-4-codex.json"
-PORT = 8765
+RESULT_PATH = HERE / "h8_real_result.json"
+PORT: int | None = None
+INSTANCE: str | None = None
+REQUIRE_VERSION = True
+IDLE_TIMEOUT_S = 1800.0
+WITHOUT_GAME = False
 GAME_PORT = 2302
 OWNER_TTL_S = 120.0
 WAIT_SLICE_S = 30.0
@@ -69,6 +78,29 @@ EXPECTED_AUDIT_EVENTS = {
     "lifecycle_stop_outcome",
     "lifecycle_start_rejected",
 }
+NOT_COVERED_WITHOUT_GAME = [
+    "dayz_fixture",
+    "bound_bridge_read_delivery_and_mutations",
+    "notify_players_and_negative",
+    "run_adopt_start_stop",
+    "retail_manual_lifecycle_negative",
+    "dayz_process_counts",
+    "udp_2302_owners",
+    "doctor",
+]
+
+
+def expected_audit_events(without_game: bool | None = None) -> set[str]:
+    if without_game is None:
+        without_game = WITHOUT_GAME
+    if not without_game:
+        return EXPECTED_AUDIT_EVENTS
+    return {
+        event
+        for event in EXPECTED_AUDIT_EVENTS
+        if not event.startswith("lifecycle_")
+        and event not in {"session_authorized", "session_rejected"}
+    }
 
 
 class GateFailure(RuntimeError):
@@ -85,7 +117,9 @@ def _require(condition: object, message: str) -> None:
 
 
 def _proxy_argv(label: str) -> list[str]:
-    return [
+    if PORT is None or KEYFILE is None:
+        raise GateFailure("daemon_endpoint_not_configured")
+    argv = [
         str(VENV_PYTHON),
         "-m",
         "dayz_mcp",
@@ -95,14 +129,20 @@ def _proxy_argv(label: str) -> list[str]:
         str(PORT),
         "--keyfile",
         str(KEYFILE),
-        "--require-version",
+    ]
+    if REQUIRE_VERSION:
+        argv.append("--require-version")
+    argv += [
         "--idle-timeout",
-        "1800",
+        str(float(IDLE_TIMEOUT_S)),
         "--client-platform",
         "codex",
         "--task-label",
         label,
     ]
+    if INSTANCE:
+        argv += ["--instance", INSTANCE]
+    return argv
 
 
 def _tool_result(proxy: StdioProxy, name: str, arguments: dict, timeout: float = 25.0) -> dict:
@@ -223,6 +263,40 @@ def _lifecycle_env(context: dict) -> dict[str, str]:
     return env
 
 
+def _launch_request_payload(request: dict) -> dict:
+    payload = dict(request)
+    new_run_id = str(uuid.uuid4())
+    launch_operation_id = str(uuid.uuid4())
+    while launch_operation_id == new_run_id:
+        launch_operation_id = str(uuid.uuid4())
+    payload["new_run_id"] = new_run_id
+    payload["launch_operation_id"] = launch_operation_id
+    canonical = json.dumps(
+        {
+            key: value
+            for key, value in payload.items()
+            if key != "launch_request_sha256"
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    payload["launch_request_sha256"] = hashlib.sha256(canonical).hexdigest()
+    return payload
+
+
+def _lifecycle_args(command: str, run_id: str | None = None) -> list[str]:
+    args = ["--daemon-policy", "normal", command]
+    if command == "start":
+        args.append("--request-stdin")
+    elif command in {"stop", "adopt", "reap"}:
+        _require(
+            isinstance(run_id, str) and run_id, f"lifecycle_{command}_run_missing"
+        )
+        args.extend(["--run-id", run_id])
+    return args
+
+
 def _lifecycle_call(
     context: dict,
     command: str,
@@ -231,43 +305,40 @@ def _lifecycle_call(
     request: dict | None = None,
     temp_dir: Path,
 ) -> tuple[int, dict]:
-    argv = [
-        str(VENV_PYTHON),
-        "-m",
-        "dayz_mcp.lifecycle_cli",
-        "--keyfile",
-        str(KEYFILE),
-        "--port",
-        str(PORT),
-        command,
-    ]
-    request_path: Path | None = None
+    del temp_dir
+    stdin_text: str | None = None
     if command == "start":
         _require(isinstance(request, dict), "lifecycle_start_request_missing")
-        request_path = temp_dir / f"lifecycle-request-{time.monotonic_ns()}.json"
-        request_path.write_text(
-            json.dumps(request, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
+        payload = _launch_request_payload(request)
+        stdin_text = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":")
         )
-        argv.extend(["--request-file", str(request_path)])
-    elif command in {"stop", "adopt"}:
-        _require(isinstance(run_id, str) and run_id, f"lifecycle_{command}_run_missing")
-        argv.extend(["--run-id", run_id])
-    try:
-        completed = subprocess.run(
-            argv,
-            cwd=str(TOOLS),
-            env=_lifecycle_env(context),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=90,
-            check=False,
-        )
-    finally:
-        if request_path is not None:
-            request_path.unlink(missing_ok=True)
+    args = _lifecycle_args(command, run_id)
+    code = (
+        "import sys;"
+        "from dayz_mcp.server_cli import bind_instance_context;"
+        f"bind_instance_context({INSTANCE!r}, None);"
+        "from dayz_mcp import lifecycle_cli;"
+        "raise SystemExit(lifecycle_cli.main(sys.argv[1:]))"
+    )
+    argv = [str(VENV_PYTHON), "-c", code, *args]
+    kwargs: dict[str, Any] = {}
+    if stdin_text is not None:
+        kwargs["input"] = stdin_text
+    else:
+        kwargs["stdin"] = subprocess.DEVNULL
+    completed = subprocess.run(
+        argv,
+        cwd=str(TOOLS),
+        env=_lifecycle_env(context),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+        check=False,
+        **kwargs,
+    )
     try:
         payload = json.loads(completed.stdout.strip())
     except ValueError as exc:
@@ -545,7 +616,8 @@ def _wait_process_counts_zero(timeout_s: float = 90.0) -> dict[str, int]:
 
 
 def _audit_documents(started_at: datetime, generation: str, prefixes: set[str]) -> tuple[list[dict], dict]:
-    audit_dir = Path(os.environ["LOCALAPPDATA"]) / "DayZ_MCP" / "audit"
+    local_app_data = Path(os.environ["LOCALAPPDATA"])
+    audit_dir = local_app_data / state_root_name(INSTANCE) / "audit"
     documents: list[dict] = []
     raw_texts: list[str] = []
     for path in sorted(audit_dir.glob("events.jsonl*")):
@@ -633,13 +705,25 @@ def _manifest_shape(status: dict) -> list[dict]:
     )
 
 
+def _cleanup_degraded_ok(degraded: object) -> bool:
+    if degraded == []:
+        return True
+    return WITHOUT_GAME and degraded == ["retail_quarantine"]
+
+
 def _clean_status(status: dict) -> bool:
     return (
         status.get("owner") is None
         and status.get("queue") == []
         and status.get("self", {}).get("state") == "none"
         and status.get("pending_commands") == 0
-        and status.get("cleanup_degraded") == []
+        and _cleanup_degraded_ok(status.get("cleanup_degraded"))
+    )
+
+
+def _release_ok(payload: dict) -> bool:
+    return payload.get("released") is True and _cleanup_degraded_ok(
+        payload.get("cleanup_degraded")
     )
 
 
@@ -891,11 +975,7 @@ def _run() -> dict:
                 "session_release",
                 {"lease_token": contexts["C1"]["lease_token"]},
             )
-            _require(
-                release1.get("released") is True
-                and release1.get("cleanup_degraded") == [],
-                "C1_release_failed",
-            )
+            _require(_release_ok(release1), "C1_release_failed")
 
             active2 = _tool_result(
                 proxies[1],
@@ -911,11 +991,7 @@ def _run() -> dict:
                 "session_release",
                 {"lease_token": contexts["C2"]["lease_token"]},
             )
-            _require(
-                release2.get("released") is True
-                and release2.get("cleanup_degraded") == [],
-                "C2_release_failed",
-            )
+            _require(_release_ok(release2), "C2_release_failed")
 
             active3 = _tool_result(
                 proxies[2],
@@ -1094,11 +1170,7 @@ def _run() -> dict:
                 "session_release",
                 {"lease_token": contexts["C4"]["lease_token"]},
             )
-            _require(
-                release4.get("released") is True
-                and release4.get("cleanup_degraded") == [],
-                "C4_release_failed",
-            )
+            _require(_release_ok(release4), "C4_release_failed")
             final_statuses = {
                 role: _tool_result(proxies[index], "session_status", {})
                 for index, role in ((0, "C1"), (1, "C2"), (3, "C4"))
@@ -1113,7 +1185,7 @@ def _run() -> dict:
             audit_summary = _audit_summary(events)
             event_names = set(audit_summary["counts"])
             _require(
-                EXPECTED_AUDIT_EVENTS.issubset(event_names),
+                expected_audit_events().issubset(event_names),
                 f"audit_events_missing:{sorted(EXPECTED_AUDIT_EVENTS - event_names)}",
             )
             _require(
@@ -1241,14 +1313,344 @@ def _run() -> dict:
     return result
 
 
+def configure(
+    *,
+    port: int | None,
+    keyfile: Path | None,
+    instance: str | None,
+    result_path: Path,
+    without_game: bool,
+    require_version: bool | None = None,
+) -> None:
+    global PORT, KEYFILE, INSTANCE, RESULT_PATH, WITHOUT_GAME, REQUIRE_VERSION
+    PORT = port
+    KEYFILE = keyfile
+    INSTANCE = instance
+    RESULT_PATH = result_path
+    WITHOUT_GAME = without_game
+    REQUIRE_VERSION = (not without_game) if require_version is None else require_version
+
+
+class _GateParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        parsed = super().parse_args(args, namespace)
+        if not parsed.without_game and (
+            parsed.port is None or parsed.keyfile is None
+        ):
+            self.error("--port and --keyfile are required without --without-game")
+        return parsed
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = _GateParser(description="H8 real 4-session gate")
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--keyfile", type=Path, default=None)
+    parser.add_argument("--instance", default=None)
+    parser.add_argument("--result", type=Path, default=RESULT_PATH)
+    parser.add_argument("--without-game", action="store_true")
+    return parser
+
+
+def _run_without_game() -> dict:
+    global PORT, KEYFILE, INSTANCE, REQUIRE_VERSION, WITHOUT_GAME
+    REQUIRE_VERSION = False
+    WITHOUT_GAME = True
+    gate_started_text = _utc_now()
+    gate_started = datetime.fromisoformat(gate_started_text.replace("Z", "+00:00"))
+    result: dict[str, Any] = {
+        "schema": "dayz-mcp-h8-real-v1",
+        "composition": "4-Codex substitution (without game)",
+        "started_at_utc": gate_started_text,
+        "without_game": True,
+        "not_covered": list(NOT_COVERED_WITHOUT_GAME),
+        "overall_pass": False,
+    }
+    transient_secrets: list[str] = []
+    proxies: list[StdioProxy] = []
+    contexts: dict[str, dict] = {}
+    identities: dict[str, dict] = {}
+    acquired: dict[str, dict] = {}
+    closed_roles: set[str] = set()
+    retail_quarantine_seen = False
+
+    with IsolatedDaemon(require_version=False, idle_timeout_s=IDLE_TIMEOUT_S) as iso:
+        PORT = iso.port
+        KEYFILE = iso.keyfile
+        INSTANCE = iso.instance
+        transient_secrets.extend([iso.key, str(iso.keyfile)])
+        iso.launch()
+        iso.wait_ready()
+        with tempfile.TemporaryDirectory(prefix="dayz-mcp-h8-") as raw_temp:
+            temp_dir = Path(raw_temp)
+            try:
+                for role in ("C1", "C2", "C3", "C4"):
+                    proxy = StdioProxy(
+                        _proxy_argv(f"h8-{role}"),
+                        TOOLS,
+                        iso.work_dir / f"{role}.stderr.log",
+                    )
+                    proxy.initialize()
+                    proxies.append(proxy)
+
+                statuses_initial = [
+                    _tool_result(proxy, "session_status", {}) for proxy in proxies
+                ]
+                generations = {
+                    status.get("daemon_generation") for status in statuses_initial
+                }
+                _require(
+                    len(generations) == 1 and None not in generations,
+                    "initial_generation_mismatch",
+                )
+                generation = str(next(iter(generations)))
+                _require(
+                    all(_clean_status(status) for status in statuses_initial),
+                    "initial_session_not_clean",
+                )
+                _require(len(_listener_pids(PORT)) == 1, "listener_not_one")
+
+                acquired["C1"] = _tool_result(
+                    proxies[0], "session_acquire", {"purpose": "H8 without game FIFO"}
+                )
+                _require(acquired["C1"].get("status") == "active", "C1_not_active")
+                identities["C1"] = _identity_from(
+                    acquired["C1"], proxies[0].process.pid, gate_started
+                )
+                transient_secrets.extend(
+                    [identities["C1"]["session_id"], identities["C1"]["json"]]
+                )
+                contexts["C1"] = _lease_context(acquired["C1"], identities["C1"])
+                transient_secrets.append(contexts["C1"]["lease_token"])
+
+                lifecycle_code, lifecycle_status = _lifecycle_call(
+                    contexts["C1"], "status", temp_dir=temp_dir
+                )
+                _require(
+                    lifecycle_code == 0 and lifecycle_status.get("runs") == [],
+                    "lifecycle_status_not_clean",
+                )
+
+                for index, role in enumerate(("C2", "C3", "C4"), start=1):
+                    acquired[role] = _tool_result(
+                        proxies[index],
+                        "session_acquire",
+                        {"purpose": f"H8 without game FIFO {role}"},
+                    )
+                    identities[role] = _identity_from(
+                        acquired[role], proxies[index].process.pid, gate_started
+                    )
+                    transient_secrets.extend(
+                        [identities[role]["session_id"], identities[role]["json"]]
+                    )
+                    _require(
+                        acquired[role].get("status") == "queued",
+                        f"{role}_not_queued",
+                    )
+                _require(
+                    [
+                        acquired[role].get("position")
+                        for role in ("C2", "C3", "C4")
+                    ]
+                    == [1, 2, 3],
+                    "fifo_initial_positions_wrong",
+                )
+
+                release1 = _tool_result(
+                    proxies[0],
+                    "session_release",
+                    {"lease_token": contexts["C1"]["lease_token"]},
+                )
+                _require(_release_ok(release1), "C1_release_failed")
+                retail_quarantine_seen = retail_quarantine_seen or (
+                    release1.get("cleanup_degraded") == ["retail_quarantine"]
+                )
+
+                granted: list[dict] = []
+                for index, role in enumerate(("C2", "C3", "C4"), start=1):
+                    active = _tool_result(
+                        proxies[index],
+                        "session_wait",
+                        {"ticket": acquired[role]["ticket"], "timeout_s": 5.0},
+                    )
+                    _require(active.get("status") == "active", f"{role}_not_granted")
+                    contexts[role] = _lease_context(active, identities[role])
+                    transient_secrets.append(contexts[role]["lease_token"])
+                    granted.append(dict(active))
+                    if role != "C4":
+                        released = _tool_result(
+                            proxies[index],
+                            "session_release",
+                            {"lease_token": contexts[role]["lease_token"]},
+                        )
+                        _require(
+                            _release_ok(released),
+                            f"{role}_release_failed",
+                        )
+                        retail_quarantine_seen = retail_quarantine_seen or (
+                            released.get("cleanup_degraded")
+                            == ["retail_quarantine"]
+                        )
+
+                heartbeat4 = _tool_result(
+                    proxies[3],
+                    "session_heartbeat",
+                    {"lease_token": contexts["C4"]["lease_token"]},
+                )
+                _require(
+                    heartbeat4.get("status") == "active",
+                    "C4_heartbeat_failed",
+                )
+                owner_exit_started = time.monotonic()
+                proxy_exit_code = proxies[3].terminate_proxy_only()
+                closed_roles.add("C4")
+
+                waiter = _tool_result(
+                    proxies[1],
+                    "session_acquire",
+                    {"purpose": "H8 without game expiry waiter"},
+                )
+                _require(waiter.get("status") == "queued", "expiry_waiter_not_queued")
+                granted_waiter: dict | None = None
+                while time.monotonic() - owner_exit_started < EXPIRY_HARD_LIMIT_S:
+                    waited = _tool_result(
+                        proxies[1],
+                        "session_wait",
+                        {
+                            "ticket": waiter["ticket"],
+                            "timeout_s": WAIT_SLICE_S,
+                        },
+                        timeout=WAIT_SLICE_S + 15.0,
+                    )
+                    if waited.get("status") == "active":
+                        granted_waiter = waited
+                        break
+                expiry_elapsed = time.monotonic() - owner_exit_started
+                _require(granted_waiter is not None, "expiry_waiter_not_granted")
+                _require(
+                    OWNER_TTL_S - 2.0 <= expiry_elapsed <= EXPIRY_HARD_LIMIT_S,
+                    f"expiry_elapsed_out_of_range:{expiry_elapsed}",
+                )
+                contexts["waiter"] = _lease_context(
+                    granted_waiter, identities["C2"]
+                )
+                transient_secrets.append(contexts["waiter"]["lease_token"])
+                release_waiter = _tool_result(
+                    proxies[1],
+                    "session_release",
+                    {"lease_token": contexts["waiter"]["lease_token"]},
+                )
+                _require(_release_ok(release_waiter), "waiter_release_failed")
+                retail_quarantine_seen = retail_quarantine_seen or (
+                    release_waiter.get("cleanup_degraded") == ["retail_quarantine"]
+                )
+
+                final_statuses = {
+                    "C1": _tool_result(proxies[0], "session_status", {}),
+                    "C2": _tool_result(proxies[1], "session_status", {}),
+                    "C3": _tool_result(proxies[2], "session_status", {}),
+                }
+                _require(
+                    all(_clean_status(status) for status in final_statuses.values()),
+                    "final_session_status_not_clean",
+                )
+
+                prefixes = {
+                    identity["session_prefix"] for identity in identities.values()
+                }
+                events, audit_raw = _audit_documents(
+                    gate_started, generation, prefixes
+                )
+                audit_summary = _audit_summary(events)
+                event_names = set(audit_summary["counts"])
+                _require(
+                    expected_audit_events().issubset(event_names),
+                    "expected_audit_events_missing:"
+                    + json.dumps(sorted(expected_audit_events() - event_names)),
+                )
+                _require(
+                    "lifecycle_start_outcome" not in event_names,
+                    "lifecycle_event_present_without_game",
+                )
+                grant_events = [
+                    event
+                    for event in events
+                    if event.get("event") == "session_granted"
+                ]
+                expected_grant_ids = [
+                    acquired["C1"].get("lease_id"),
+                    granted[0].get("lease_id"),
+                    granted[1].get("lease_id"),
+                    granted[2].get("lease_id"),
+                ]
+                _require(
+                    [event.get("lease_id") for event in grant_events[:4]]
+                    == expected_grant_ids,
+                    "grant_order_wrong",
+                )
+                _require(
+                    not _contains_value(audit_raw["raw_texts"], transient_secrets),
+                    "audit_contains_secret",
+                )
+                _require(not _forbidden_key(events), "forbidden_field_found_in_audit")
+
+                result.update(
+                    {
+                        "finished_at_utc": _utc_now(),
+                        "retail_quarantine_admitted": retail_quarantine_seen,
+                        "sessions": {
+                            "grant_order": [
+                                identity["session_prefix"]
+                                for identity in identities.values()
+                            ],
+                            "fifo_positions": [
+                                acquired[role].get("position")
+                                for role in ("C2", "C3", "C4")
+                            ],
+                            "expiry": {
+                                "owner_exit_code": proxy_exit_code,
+                                "elapsed_s": round(expiry_elapsed, 3),
+                                "granted_lease_id": granted_waiter.get("lease_id"),
+                            },
+                            "final_clean": True,
+                        },
+                        "lifecycle_status": {
+                            "exit_code": lifecycle_code,
+                            "runs": len(lifecycle_status.get("runs", [])),
+                            "source": "dayz_mcp.lifecycle_cli",
+                        },
+                        "audit": audit_summary,
+                        "audit_secret_values_found": 0,
+                        "audit_forbidden_fields_found": 0,
+                        "overall_pass": True,
+                    }
+                )
+            finally:
+                for index, role in enumerate(("C1", "C2", "C3", "C4")):
+                    if index < len(proxies) and role not in closed_roles:
+                        _close_proxy(proxies[index])
+        if iso.process is not None and iso.process.poll() is None:
+            iso.stop()
+    return result
+
+
 def main() -> int:
+    args = _parser().parse_args()
+    result_path = Path(args.result).resolve()
+    configure(
+        port=args.port,
+        keyfile=Path(args.keyfile) if args.keyfile is not None else None,
+        instance=args.instance,
+        result_path=result_path,
+        without_game=bool(args.without_game),
+    )
     try:
-        result = _run()
+        result = _run_without_game() if WITHOUT_GAME else _run()
     except Exception as exc:
         result = {
             "schema": "dayz-mcp-h8-real-v1",
             "composition": "4-Codex substitution",
             "finished_at_utc": _utc_now(),
+            "without_game": WITHOUT_GAME,
             "overall_pass": False,
             "error": str(exc),
         }
