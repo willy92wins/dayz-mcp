@@ -10,11 +10,13 @@ import asyncio
 import json
 import os
 import queue
+import re
 import socket
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -33,10 +35,11 @@ HERE = Path(__file__).resolve().parent
 RESULT_PATH = HERE / "e2e_result.json"
 OWNER_TTL_S = 120.0
 WAIT_SLICE_S = 30.0
-# No fake peer polls the daemon, so its idle limit has to outlast one wait slice
-# and the start of a stdio proxy. The watchdog polls every quarter of it.
+# The idle limit has to outlast one wait slice. The watchdog polls every quarter
+# of it.
 DAEMON_IDLE_TIMEOUT_S = WAIT_SLICE_S + 10.0
 DAEMON_IDLE_EXIT_LIMIT_S = DAEMON_IDLE_TIMEOUT_S * 1.25 + 20.0
+KEEPALIVE_INTERVAL_S = 5.0
 OWNER_EXIT_HARD_TIMEOUT_S = 150.0
 GATE_NAMES = (
     "P1_one_daemon",
@@ -316,6 +319,43 @@ DAEMON_EVENT_FIELDS = {
 }
 
 
+def _harness_error(exc: BaseException) -> dict[str, object]:
+    """Where the run broke and its leading error code, never the message."""
+    code = re.match(r"[a-z][a-z0-9_]{2,63}(?=$|[:\s])", str(exc))
+    lines = [
+        frame.lineno
+        for frame in traceback.extract_tb(exc.__traceback__)
+        if Path(frame.filename).name == Path(__file__).name
+    ]
+    return {
+        "harness_error": type(exc).__name__,
+        "harness_code": code.group(0) if code else "",
+        "harness_line": lines[-1] if lines else None,
+    }
+
+
+class _KeepAlive:
+    """Keeps the daemon from idling out while the gate waits for a process."""
+
+    def __init__(self, base: str, secret: str) -> None:
+        self._base = base
+        self._secret = secret
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.wait(KEEPALIVE_INTERVAL_S):
+            try:
+                _http(self._base, "GET", "/status", self._secret)
+            except (OSError, ValueError):
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=10.0)
+
+
 def _forbidden_field_present(value: object, *, document: bool = True) -> bool:
     forbidden = {
         "key",
@@ -428,6 +468,7 @@ async def _run() -> dict[str, object]:
     evidence: dict[str, object] = result["evidence"]  # type: ignore[assignment]
     transient_secrets: list[str] = []
     proxy: StdioProxy | None = None
+    keepalive: _KeepAlive | None = None
     proxy_started = False
     proxy_exit_code: int | None = None
     proxy_autospawn_disabled = False
@@ -448,6 +489,7 @@ async def _run() -> dict[str, object]:
         try:
             daemon_process = iso.launch()
             iso.wait_ready()
+            keepalive = _KeepAlive(base, secret)
 
             runtime_a = _client(
                 port, secret, "codex", "A", iso.instance, iso.keyfile
@@ -664,6 +706,7 @@ async def _run() -> dict[str, object]:
             if old_token:
                 transient_secrets.append(old_token)
 
+            keepalive.stop()
             first_exit_code = iso.wait_exit(DAEMON_IDLE_EXIT_LIMIT_S)
             if first_exit_code is None:
                 raise RuntimeError("first_daemon_did_not_exit")
@@ -730,6 +773,8 @@ async def _run() -> dict[str, object]:
             )
             final_pending_commands = final_a.get("pending_commands")
         finally:
+            if keepalive is not None:
+                keepalive.stop()
             if proxy is not None:
                 if proxy.process.poll() is None:
                     proxy_exit_code = proxy.terminate_proxy_only()
@@ -810,7 +855,7 @@ def main() -> int:
             "P6_restart_invalidates": False,
             "P7_no_secrets_and_clean_status": False,
             "overall_pass": False,
-            "evidence": {"harness_error": type(exc).__name__},
+            "evidence": _harness_error(exc),
         }
     RESULT_PATH.write_text(
         json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"

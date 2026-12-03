@@ -87,7 +87,9 @@ class IsolatedDaemon:
         )
         self.home = self._root / "home"
         self.home.mkdir(parents=True, exist_ok=True)
-        self.localappdata = self._root / "localappdata"
+        # Windows resolves the known folders under USERPROFILE. Without this one a
+        # child PowerShell writes its module cache in the working directory.
+        self.localappdata = self.home / "AppData" / "Local"
         self.localappdata.mkdir(parents=True, exist_ok=True)
         self.keyfile = self._root / "auth.secret"
         self.keyfile.write_text(secrets.token_urlsafe(32), encoding="utf-8")

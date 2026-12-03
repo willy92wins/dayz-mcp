@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -644,6 +645,41 @@ class GateCliAndIsolationTests(unittest.TestCase):
                     {name: os.environ.get(name) for name in before}, before
                 )
                 self.assertFalse(iso.work_dir.exists())
+
+    def test_isolated_local_app_data_is_the_one_of_its_profile(self) -> None:
+        with IsolatedDaemon() as iso:
+            self.assertEqual(
+                Path(os.environ["LOCALAPPDATA"]),
+                Path(os.environ["USERPROFILE"]) / "AppData" / "Local",
+            )
+            self.assertTrue(iso.localappdata.is_dir())
+
+    def test_e2e_failure_names_its_code_and_never_its_message(self) -> None:
+        for message, code in (
+            ("daemon_unreachable: secret-value", "daemon_unreachable"),
+            ("Bearer secret-value", ""),
+        ):
+            try:
+                raise e2e_gate.ToolError(message)
+            except e2e_gate.ToolError as exc:
+                evidence = e2e_gate._harness_error(exc)
+            self.assertEqual(evidence["harness_error"], "ToolError")
+            self.assertEqual(evidence["harness_code"], code)
+            self.assertNotIn("secret-value", json.dumps(evidence))
+
+    def test_e2e_keepalive_asks_for_status_until_it_is_stopped(self) -> None:
+        asked = threading.Event()
+        with (
+            patch.object(e2e_gate, "KEEPALIVE_INTERVAL_S", 0.01),
+            patch.object(
+                e2e_gate, "_http", side_effect=lambda *_a, **_k: asked.set()
+            ) as http,
+        ):
+            keepalive = e2e_gate._KeepAlive("http://127.0.0.1:1", "k")
+            self.assertTrue(asked.wait(10.0))
+            keepalive.stop()
+            self.assertFalse(keepalive._thread.is_alive())
+        self.assertEqual(http.call_args.args[1:3], ("GET", "/status"))
 
     def test_isolated_cleanup_retries_a_daemon_that_did_not_stop(self) -> None:
         iso = IsolatedDaemon()
