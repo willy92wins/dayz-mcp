@@ -5625,8 +5625,13 @@ def _planned_profiles_dir(project: str) -> str:
     if not log_tail.is_allowed_profiles_dir(folder):
         raise ToolError("profile_unresolved")
     dev_root = Path(policy.dev_root)
-    if _plain_profile_dir(dev_root) is not True:
-        raise ToolError("profile_unresolved")
+    # A junction above the dev root redirects it, so check each folder
+    # below the drive down to the dev root, as dayz_test_run does.
+    current = Path(dev_root.anchor)
+    for part in dev_root.parts[1:]:
+        current /= part
+        if _plain_profile_dir(current) is not True:
+            raise ToolError("profile_unresolved")
     if _plain_profile_dir(dev_root / root) is not True:
         raise ToolError("profile_unresolved")
     # A missing profile is the next run's to make; a present one must be real.
