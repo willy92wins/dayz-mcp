@@ -11,7 +11,8 @@ run's does: the project's dev root, the server root of the launch modes and this
 instance's profile leaf. With a run of the lease nothing changes.
 
 No socket, daemon, Steam or DayZ process: the sealed policy is a fake whose dev
-root is a temporary folder.
+root is a temporary folder, and the lease of a call before its run is the one a
+real SessionCoordinator granted.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
@@ -31,14 +33,76 @@ if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
 from dayz_mcp import dayz_test_tool, launcher_registry, mod_adapters, server, server_cli
+from dayz_mcp.process_lifecycle import RUN_STATES
 from dayz_mcp.server import ServerConfig, ToolError, build_app
+from dayz_mcp.session_coordination import SessionCoordinator
 from tests.client_helpers import _fixture_client_runtime
 from tests.dayz_test_tool_helpers import _Bundle, _Opened, _policy, _sealed
 from tests.lfheli_a_helpers import LEASE, SESSION, _Runtime
+from tests.lifecycle_helpers import IDENTITY, IDENTITY_B, Audit, Sequence
 
 ADAPTER_FILE = _TOOLS_DIR / "dayz_mcp" / "adapters" / "nexotrain.json"
 CONFIG = "NexoTrain/config.json"
 BODY = '{"Suite": "clt", "Crates": 3}\n'
+LEASE_GONE = "lease_(required|expired|invalid)"
+EVERY_MODE = (("write", CONFIG, BODY), ("read", CONFIG, None), ("list", "NexoTrain", None))
+
+
+class _LeasedRuntime(_Runtime):
+    """A client whose lease a real SessionCoordinator granted.
+
+    The client keeps its own copy of the lease, and the daemon ends one without
+    telling it: only an answer of the daemon shows that it still holds. Both
+    reads below do to that copy what ClientRuntime's do.
+    """
+
+    def __init__(self) -> None:
+        super().__init__({})
+        self.runs = []
+        self.identity = IDENTITY
+        self.coordinator = SessionCoordinator(
+            token_fn=Sequence("token"), id_fn=Sequence("lease"), audit=Audit()
+        )
+        self._control = SimpleNamespace(**self.grant(IDENTITY))
+
+    def grant(self, client: object) -> dict[str, str]:
+        status, granted = self.coordinator.acquire(client, "prep")
+        assert status == 200, granted
+        return {"active_lease_token": granted["lease_token"], "active_lease_id": granted["lease_id"]}
+
+    def end_lease(self) -> None:
+        status, _ = self.coordinator.release(IDENTITY, self._control.active_lease_token)
+        assert status == 200
+
+    def _forget(self) -> None:
+        self._control.active_lease_token = None
+        self._control.active_lease_id = None
+
+    async def session_status(self) -> dict:
+        held = self._control.active_lease_id
+        status = self.coordinator.status(IDENTITY)
+        if server._status_disowns_lease(status, held):
+            self._forget()
+        return status
+
+    async def session_heartbeat(self, token: str) -> dict:
+        status, body = self.coordinator.heartbeat(IDENTITY, token)
+        if status != 200:
+            self._forget()
+            raise ToolError(str(body["error"]))
+        return body
+
+
+def _row(state: object, owner: str | None, lease: str | None, mod: str = "@NexoTrain") -> dict:
+    """A run as /lifecycle/status lists it."""
+    return {
+        "run_id": "run-x",
+        "state": state,
+        "mod": mod,
+        "owner_session_id": owner,
+        "owner_lease_id": lease,
+        "processes": [] if state == "EXITED" else [{"role": "server", "pid": 1}],
+    }
 
 
 @unittest.skipUnless(sys.platform == "win32", "profile_file is Windows only")
@@ -133,6 +197,17 @@ class _ProfileCase(unittest.IsolatedAsyncioTestCase):
 
 class BeforeTheRunTest(_ProfileCase):
     """The lease is held and it has no run."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.runtime = _LeasedRuntime()
+
+    def stage(self) -> Path:
+        """An input already in the profile, so that a read would find it."""
+        staged = self.profile / "NexoTrain" / "config.json"
+        staged.parent.mkdir(exist_ok=True)
+        staged.write_bytes(b"{}")
+        return staged
 
     async def test_write_lands_in_the_profile_the_next_run_will_have(self) -> None:
         result = await self.call("write", CONFIG, BODY, project="NexoTrain")
@@ -230,6 +305,98 @@ class BeforeTheRunTest(_ProfileCase):
                 )
                 await self.refused("no_active_run", "write", CONFIG, BODY)
 
+    async def test_a_lease_the_daemon_ended_is_no_lease(self) -> None:
+        # 120 s without a call end it, and so do an operator's release and a
+        # restart of the daemon. The client still remembers its token.
+        self.stage()
+        for holder in ("nobody", "another session", "a later lease of this session"):
+            for mode, path, content in EVERY_MODE:
+                with self.subTest(holder=holder, mode=mode):
+                    self.runtime = _LeasedRuntime()
+                    self.runtime.end_lease()
+                    if holder != "nobody":
+                        self.runtime.grant(IDENTITY_B if holder == "another session" else IDENTITY)
+                    self.assertTrue(self.runtime._control.active_lease_token)
+                    await self.refused(LEASE_GONE, mode, path, content, project="NexoTrain")
+
+    async def test_the_profile_of_another_sessions_run_is_not_touched(self) -> None:
+        # The lease ran out, another session took it and launched the project.
+        self.stage()
+        for mode, path, content in EVERY_MODE:
+            with self.subTest(mode=mode):
+                self.runtime = _LeasedRuntime()
+                self.runtime.end_lease()
+                other = self.runtime.grant(IDENTITY_B)
+                self.runtime.runs = [
+                    _row("RUNNING", IDENTITY_B.session_id, other["active_lease_id"])
+                ]
+                await self.refused(
+                    f"({LEASE_GONE}|active_run_exists)", mode, path, content, project="NexoTrain"
+                )
+
+    async def test_an_answer_that_does_not_show_the_lease_is_not_one_that_does(self) -> None:
+        self.stage()
+
+        async def unreachable(*_args: object) -> dict:
+            raise ToolError("remote_error")
+
+        async def answers(status: object) -> object:
+            return status
+
+        for status in (
+            {},
+            None,
+            [],
+            {"self": None},
+            {"self": {}},
+            {"self": {"state": "active"}},
+            {"self": {"state": "active", "lease_id": None}},
+            {"self": {"state": "other", "lease_id": "lease-1"}},
+            {"error": "x"},
+        ):
+            for mode, path, content in EVERY_MODE:
+                with self.subTest(status=status, mode=mode):
+                    self.runtime = _LeasedRuntime()
+                    self.runtime.session_status = lambda status=status: answers(status)  # type: ignore[method-assign]
+                    self.runtime.session_heartbeat = unreachable  # type: ignore[method-assign]
+                    await self.refused(
+                        f"({LEASE_GONE}|remote_error)", mode, path, content, project="NexoTrain"
+                    )
+        self.runtime = _LeasedRuntime()
+        self.runtime.session_status = unreachable  # type: ignore[method-assign]
+        self.runtime.session_heartbeat = unreachable  # type: ignore[method-assign]
+        await self.refused(f"({LEASE_GONE}|remote_error)", "write", CONFIG, BODY, project="NexoTrain")
+
+    async def test_a_run_that_is_not_over_is_never_the_next_one(self) -> None:
+        # The lease is good, and a run is there that it cannot use: a person
+        # plays on it, its stop is not over or failed, or its owner is gone.
+        self.stage()
+        own = (IDENTITY.session_id, self.runtime._control.active_lease_id)
+        rows = [
+            _row(state, *owner)
+            for state in (*sorted(RUN_STATES - {"EXITED"}), "A_STATE_OF_TOMORROW", None)
+            for owner in (
+                (None, None),
+                (IDENTITY_B.session_id, "lease-b"),
+                (IDENTITY.session_id, "lease-0"),
+            )
+        ]
+        rows += [_row(state, *own) for state in ("STOPPING", "UNRECONCILED", "A_STATE_OF_TOMORROW")]
+        for row in rows:
+            for other in (row, dict(row, mod="@OtherMod")):
+                self.runtime.runs = [_row("EXITED", None, None), other]
+                for mode, path, content in EVERY_MODE:
+                    with self.subTest(
+                        state=row["state"], owner=row["owner_session_id"], mod=other["mod"], mode=mode
+                    ):
+                        await self.refused("active_run_exists", mode, path, content, project="NexoTrain")
+
+    async def test_a_run_that_is_over_does_not_hold_the_next_one(self) -> None:
+        self.runtime.runs = [_row("EXITED", None, None), _row("EXITED", None, None, "@OtherMod")]
+        result = await self.call("write", CONFIG, BODY, project="NexoTrain")
+        self.assertIs(result["ok"], True)
+        self.assertEqual((await self.call("read", CONFIG, project="NexoTrain"))["content"], BODY)
+
     async def test_the_live_profile_is_refused(self) -> None:
         for live in (True, None):
             with self.subTest(live=live):
@@ -302,6 +469,77 @@ class BeforeTheRunTest(_ProfileCase):
         await self.refused("bad_args", "write", CONFIG, BODY, project="NexoTrain")
         await self.refused("bad_args", "read", CONFIG, project="NexoTrain")
         self.assertEqual((outside / "config.json").read_bytes(), b"secret")
+
+
+class RedirectedFolderTest(_ProfileCase):
+    """A junction at the dev root, at _server or at the profile itself.
+
+    dayz_test_run refuses a project laid out like that, so the folder behind it
+    is nobody's next profile.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.runtime = _LeasedRuntime()
+
+    def lay_out(self, name: str, where: str, *, leaf: bool) -> Path:
+        """A project whose ``where`` is a junction. The folder it leads to."""
+        import _winapi
+
+        outside = self.root / f"outside-{name}"
+        dev_root = self.root / f"{name}_dev"
+        link = {
+            "dev root": dev_root,
+            "_server": dev_root / "_server",
+            "profiles": dev_root / "_server" / "profiles",
+        }[where]
+        below = {
+            "dev root": Path("_server", "profiles"),
+            "_server": Path("profiles"),
+            "profiles": Path(),
+        }[where]
+        (outside / below).mkdir(parents=True)
+        (outside / below / "NexoTrain").mkdir()
+        (outside / below / "NexoTrain" / "config.json").write_bytes(b"secret")
+        if not leaf:
+            (outside / below / "NexoTrain" / "config.json").unlink()
+            (outside / below / "NexoTrain").rmdir()
+            (outside / below).rmdir()
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if where == "profiles" and not leaf:
+            # A junction needs its target only when it is made.
+            outside.mkdir()
+            _winapi.CreateJunction(str(outside), str(link))
+            outside.rmdir()
+        else:
+            _winapi.CreateJunction(str(outside), str(link))
+        self.junctions.append(link)
+        self.policies = (_policy(mod="NexoTrain", dev_root=str(dev_root)),)
+        return outside
+
+    async def test_nothing_is_read_written_or_made_behind_it(self) -> None:
+        for index, where in enumerate(("dev root", "_server", "profiles")):
+            for leaf in (True, False):
+                self.lay_out(f"case{index}{int(leaf)}", where, leaf=leaf)
+                for mode, path, content in EVERY_MODE:
+                    with self.subTest(where=where, leaf=leaf, mode=mode):
+                        await self.refused("profile_unresolved", mode, path, content, project="NexoTrain")
+
+    async def test_the_leaf_of_a_named_instance_is_looked_at_too(self) -> None:
+        import _winapi
+
+        token = "gamma"
+        outside = self.root / "outside-named"
+        (outside / "NexoTrain").mkdir(parents=True)
+        (outside / "NexoTrain" / "config.json").write_bytes(b"secret")
+        link = self.dev_root / "_server" / server_cli.profile_leaf_name(token)
+        _winapi.CreateJunction(str(outside), str(link))
+        self.junctions.append(link)
+        server_cli.bind_instance_context(token, replace=True)
+        self.addCleanup(server_cli.reset_instance_context_for_tests)
+        for mode, path, content in EVERY_MODE:
+            with self.subTest(mode=mode):
+                await self.refused("profile_unresolved", mode, path, content, project="NexoTrain")
 
 
 class WithARunTest(_ProfileCase):
@@ -409,7 +647,7 @@ class ProfileFileToolTest(unittest.IsolatedAsyncioTestCase):
 
     def test_the_description_says_what_project_does(self) -> None:
         description = " ".join((self.tools["profile_file"].description or "").split())
-        for text in ("project", "next run", "kept between runs", "does not delete", "bad_project", "lease"):
+        for text in ("project", "next run", "kept between runs", "does not delete", "bad_project", "lease", "active_run_exists"):
             with self.subTest(text):
                 self.assertIn(text, description)
 
