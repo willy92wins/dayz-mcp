@@ -314,7 +314,7 @@ class BootGateTest(_Launch):
     @unittest.skipUnless(os.name == "nt", "creation times are set through SetFileTime")
     async def test_only_the_logs_that_this_launch_wrote_count(self) -> None:
         # A server that was evicted, or that did not last, created its logs a
-        # second before this launch and wrote them until a moment ago.
+        # second before this launch and wrote them until just before it.
         earlier = (
             ("it announced its end", MODULES, RPT + COUNTDOWN),
             ("half its scripts", MODULES, RPT),
@@ -326,7 +326,7 @@ class BootGateTest(_Launch):
                 floor = time.time()
                 for name, text in (("DayZServer_x64_2026-12-02_03-59-59.RPT", rpt), ("script_2026-12-02_03-59-59.log", script)):
                     (env.server_profiles / name).write_text(text, encoding="utf-8")
-                    set_times(env.server_profiles / name, created=floor - 1.0, written=floor + 9.0)
+                    set_times(env.server_profiles / name, created=floor - 1.0, written=floor - 0.1)
 
                 def this_one_writes(count: int) -> None:
                     if comes_up and count == 1:
