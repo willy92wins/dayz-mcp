@@ -405,6 +405,7 @@ def _extra_mods_with_bridge_default(
     base_mods: list[str],
     server_only_mods: list[str] | None = None,
     project_counts_as_bridge: bool = True,
+    no_bridge: bool = False,
 ) -> tuple[list[str] | None, tuple[str, ...]]:
     """Append @DayZ_MCP on extra_mods when this launch would miss the bridge.
 
@@ -418,6 +419,9 @@ def _extra_mods_with_bridge_default(
     sealed parser would reject after the append (longer than 64, or a
     casefold duplicate) is left unchanged.
     """
+    if no_bridge:
+        # A no-bridge run neither appends the bridge nor asks for it.
+        return extra_mods, ()
     if kill or _names_bridge(project_mod):
         # The project folder is the bridge. A normal launch already counts it.
         # An override excludes that folder and must not copy it back into
@@ -496,10 +500,23 @@ def build_run_request(
     project_mod_override: bool = False,
     connect_host: str | None = None,
     mod_dir: str | None = None,
+    storage_policy: str = "rotate",
+    no_bridge: bool = False,
+    server_executable: str = "diag",
 ) -> tuple[bytes, dayz_test_request.RequestProjectPolicy]:
     selected = _selected_policy(sealed_policies, project)
     if mode not in _accepted_modes():
         _fail(_mode_expected_error())
+    opt_ins = {
+        "storage_policy": storage_policy,
+        "no_bridge": no_bridge,
+        "server_executable": server_executable,
+    }
+    named_opt_ins = {
+        key: value
+        for key, value in opt_ins.items()
+        if value != dayz_test_request.OPT_INS_AT_REST[key]
+    }
     public_extra = _public_mod_list(extra_mods, selected.mod_roots)
     public_base = _public_mod_list(base_mods, selected.mod_roots)
     public_server = _public_mod_list(server_mods, selected.mod_roots)
@@ -521,6 +538,7 @@ def build_run_request(
         base_mods=effective_base,
         server_only_mods=public_server_only,
         project_counts_as_bridge=not project_mod_override,
+        no_bridge=no_bridge,
     )
 
     def _compose(
@@ -570,6 +588,11 @@ def build_run_request(
             # once the gate has actually read the bridge: the value is the instant
             # of that reading, which start_run revalidates before killing anything.
             document["replace_if_not_polling_since"] = replace_if_not_polling_since
+        if named_opt_ins:
+            # An opt-in is named only when it is not at rest, and only that one
+            # travels. Its presence makes the document version 4.
+            document.update(named_opt_ins)
+            document["version"] = 4
         from dayz_mcp import server_cli
 
         document["shared_lock_root"] = os.path.normpath(str(server_cli.shared_root()))
@@ -633,7 +656,7 @@ def build_run_request(
         *(public_extra or []),
         *(public_server_only or []),
     ]
-    if not kill and not any(
+    if not kill and not no_bridge and not any(
         ntpath.basename(mod).casefold() in _BRIDGE_MOD_NAMES
         for mod in effective_mods
     ):
@@ -641,6 +664,51 @@ def build_run_request(
             _fail(_BRIDGE_MOD_MISSING_IN_BASE_MODS)
         _fail(_BRIDGE_MOD_MISSING)
     return parsed.canonical_bytes, selected
+
+
+async def validate_opt_in_request(runtime: _Runtime, **arguments: object) -> None:
+    """Refuse an opt-in before the queue, a takeover or a launch.
+
+    At rest this touches nothing. Otherwise it composes the whole request over
+    the sealed policy, so a refusal carries its sealed name, and then asks the
+    daemon which opt-ins it announces: an older daemon would take the key and
+    ignore it.
+    """
+    opt_ins = {
+        "storage_policy": arguments.get("storage_policy", "rotate"),
+        "no_bridge": arguments.get("no_bridge", False),
+        "server_executable": arguments.get("server_executable", "diag"),
+    }
+    if all(
+        opt_ins[key] == dayz_test_request.OPT_INS_AT_REST[key] for key in opt_ins
+    ):
+        return
+    async with _open_launcher() as opened:
+        opened.validate_native_pe()
+        with secure_launcher.load_verified_bundle(opened) as bundle:
+            build_run_request(bundle.sealed_policies, **arguments)
+    try:
+        status = await runtime.lifecycle_status()
+    except Exception:
+        _fail("lifecycle_status_invalid")
+    capabilities = (
+        status.get("lifecycle_capabilities") if isinstance(status, dict) else None
+    )
+    announced = (
+        {item for item in capabilities if isinstance(item, str)}
+        if isinstance(capabilities, list)
+        else set()
+    )
+    needed: list[str] = []
+    if opt_ins["storage_policy"] == "keep":
+        needed.append("storage_policy_keep")
+    if opt_ins["no_bridge"] is True:
+        needed.append("no_bridge")
+    if opt_ins["server_executable"] == "retail":
+        needed.append("retail_server")
+    for capability in needed:
+        if capability not in announced:
+            _fail(f"daemon_opt_in_unsupported:{capability}")
 
 
 def _runs(status: object) -> list[dict[str, object]]:
@@ -712,6 +780,9 @@ def require_extension_run(
             "run_not_extensible",
             cause=state if isinstance(state, str) and state else "unknown",
         )
+    # A bridge-less run never polls, so a client in it could not be driven.
+    if run.get("no_bridge") is True:
+        raise DayzTestToolError("run_not_extensible", cause="no_bridge")
     if run.get("mod") != "@" + selected_policy.mod:
         _fail("run_project_mismatch")
     if _validated_recorded_leaf(selected_policy, run) is None:
@@ -1097,6 +1168,8 @@ def _probe_server_boot_rpt(
     profiles_dir: Path,
     dev_root: str,
     floor_s: float,
+    *,
+    boot_gate: bool = False,
 ) -> tuple[bool, Path | None]:
     """Return ``(retryable, rpt)`` for ``profiles_dir`` against ``floor_s``."""
     files = _list_rpt_files(profiles_dir)
@@ -1115,8 +1188,13 @@ def _probe_server_boot_rpt(
             stat = item.stat()
         except OSError:
             continue
-        if stat.st_ctime >= cutoff:
-            qualifying.append((stat.st_mtime, item))
+        if boot_gate:
+            # Only a log this launch created can tell the gate the server is up.
+            if not _created_at_or_after_floor(_creation_s(stat), floor_s):
+                continue
+        elif stat.st_ctime < cutoff:
+            continue
+        qualifying.append((stat.st_mtime, item))
     if not qualifying:
         return True, None
     return True, max(qualifying, key=lambda pair: pair[0])[1]
@@ -1162,7 +1240,14 @@ def _measure_server_boot_pbos(
         return None, None
     if deadline is not None and _server_boot_clock() >= deadline:
         return None, None
-    vanilla_files = server_boot.count_vanilla_files(runtime_policy.game_directory)
+    game_directory = runtime_policy.game_directory
+    if parsed.payload.get("server_executable") == "retail":
+        retail_executable = getattr(runtime_policy, "retail_server_executable", None)
+        if not isinstance(retail_executable, str) or not retail_executable:
+            return None, None
+        # The files of the server that starts, not the diag install's.
+        game_directory = ntpath.dirname(retail_executable)
+    vanilla_files = server_boot.count_vanilla_files(game_directory)
     if deadline is not None and _server_boot_clock() >= deadline:
         return vanilla_files, None
     try:
@@ -1325,6 +1410,8 @@ async def _collect_server_boot(
     floor_s: float | None,
     server_wait_s: int | None,
     compile_sink: dict[str, object] | None = None,
+    runtime: _Runtime | None = None,
+    run_id: str | None = None,
 ) -> dict[str, object] | None:
     if preflight or floor_s is None or public_mode not in {"server", "all"}:
         return None
@@ -1334,6 +1421,10 @@ async def _collect_server_boot(
         return None
     if not isinstance(request_doc, dict) or request_doc.get("kill") is True:
         return None
+    boot_gate = (
+        request_doc.get("no_bridge") is True
+        or request_doc.get("server_executable") == "retail"
+    )
     try:
         profile_root = _server_profile_root(policy, public_mode)
         if profile_root is None:
@@ -1344,7 +1435,12 @@ async def _collect_server_boot(
             if server_wait_s is not None
             else request_doc.get("server_wait_s", 60)
         )
-        budget_s = max(0.0, min(float(wait_raw), _SERVER_BOOT_MAX_WAIT_S))
+        if boot_gate:
+            # No bridge announces when this server is up, so the caller asked
+            # for the whole wait; the process going away ends it early.
+            budget_s = max(0.0, float(wait_raw))
+        else:
+            budget_s = max(0.0, min(float(wait_raw), _SERVER_BOOT_MAX_WAIT_S))
         deadline = _server_boot_clock() + budget_s
 
         def _past_deadline() -> bool:
@@ -1375,6 +1471,7 @@ async def _collect_server_boot(
                     profiles_dir,
                     policy.dev_root,
                     floor_s,
+                    boot_gate=boot_gate,
                 )
                 if not retryable:
                     return None
@@ -1467,6 +1564,16 @@ async def _collect_server_boot(
                 last_script_report is not None and last_script_report.complete
             ):
                 break
+            if boot_gate and runtime is not None and run_id is not None:
+                try:
+                    live_status = await runtime.lifecycle_status()
+                except Exception:
+                    live_status = None
+                live_server, _live_client = _liveness_from_status(
+                    live_status, run_id
+                )
+                if live_server is False or _run_is_over(live_status, run_id):
+                    break
             remaining = deadline - _server_boot_clock()
             if remaining <= 0.0:
                 break
@@ -1562,6 +1669,26 @@ def _liveness_from_status(
         elif role == "client":
             client_alive = alive
     return server_alive, client_alive
+
+
+def _run_is_over(status: object, run_id: str | None) -> bool:
+    """A readable status without a live row means the run is over.
+
+    The daemon's reaper empties the processes of a run whose processes are
+    gone and later drops the row, so an EXITED row and a missing row say the
+    same thing. A status that cannot be read says nothing.
+    """
+    if not isinstance(status, dict) or not run_id:
+        return False
+    runs = status.get("runs")
+    if not isinstance(runs, list) or any(
+        not isinstance(item, dict) for item in runs
+    ):
+        return False
+    for item in runs:
+        if item.get("run_id") == run_id:
+            return item.get("state") == "EXITED"
+    return True
 
 
 @dataclass(frozen=True)
@@ -2519,6 +2646,21 @@ _SERVER_START_HUNG_REMEDIATION = (
     "like any readiness timeout. Relaunch with dayz_test_run; in "
     "fb-20260818-232129-1233 one relaunch was enough both times."
 )
+_SERVER_BOOT_EXITED_REMEDIATION = (
+    "the server process of this run exited before it finished loading. Read "
+    "its RPT and script log for the last line before the exit, fix it and "
+    "relaunch with dayz_test_run."
+)
+_SERVER_BOOT_TIMEOUT_REMEDIATION = (
+    "the server process stayed alive but did not load the Mission module "
+    "within server_wait_s, or announced its termination. Read its RPT and "
+    "script log for the last module loaded, then raise server_wait_s or fix "
+    "the scripts before relaunching."
+)
+_SERVER_BOOT_STOP_FAILED_SUFFIX = (
+    " This call could not close the run it started; close it with "
+    "dayz_test_stop."
+)
 
 # fb-20260930-171015-4fdf. The sealed worker (native-launchers/dayz-test-v1/src/
 # app_main.py, main) answers internal_failure for any exception it does not
@@ -2647,6 +2789,9 @@ async def _execute_request(
     server_wait_s: int | None = None,
     focus: str = "keep",
     box_ticket: str | None = None,
+    storage_policy: str = "rotate",
+    no_bridge: bool = False,
+    server_executable: str = "diag",
 ) -> dict[str, object]:
     stdout = bytearray()
     stderr = bytearray()
@@ -2863,6 +3008,9 @@ async def _execute_request(
             observed_status, storage_run_id, storage_operation
         )
     )
+    storage_keep_notice = _storage_keep_notice_from_status(
+        observed_status, storage_run_id, storage_operation
+    )
     compile_sink: dict[str, object] = {}
     server_boot_report = await _collect_server_boot(
         raw_request=raw_request,
@@ -2874,6 +3022,8 @@ async def _execute_request(
         floor_s=server_boot_floor_s,
         server_wait_s=server_wait_s,
         compile_sink=compile_sink,
+        runtime=runtime,
+        run_id=terminal.run_id,
     )
     # The worker_failed and server_start_hung rewrites above have already
     # settled the terminal. A marker renames only the codes the worker has
@@ -2905,6 +3055,8 @@ async def _execute_request(
             server_alive, client_alive = _liveness_from_status(
                 closed_status, terminal.run_id
             )
+            if _run_is_over(closed_status, terminal.run_id):
+                server_alive = False
             # The projection read before the close still says the client is
             # up. Mode all republishes it from this post-close status. The
             # bridge snapshot is the one already read (M19: no second read).
@@ -2914,6 +3066,66 @@ async def _execute_request(
                 terminal,
                 ok=False,
                 error_code="compile_error",
+                exit_code=1,
+            )
+    # A server without the bridge, or the retail one, has no bridge to say it
+    # is up: its scripts and its process are the witness. compile_error above
+    # keeps its own answer.
+    boot_stop: dict[str, object] | None = None
+    if (
+        (no_bridge or server_executable == "retail")
+        and not preflight
+        and public_mode in {"server", "all"}
+        and terminal.ok
+        and isinstance(terminal.run_id, str)
+        and terminal.run_id
+    ):
+        try:
+            boot_status = await runtime.lifecycle_status()
+        except Exception:
+            boot_status = None
+        boot_alive, _boot_client = _liveness_from_status(
+            boot_status, terminal.run_id
+        )
+        if _run_is_over(boot_status, terminal.run_id):
+            # A retired run is a server that is gone, like a dead process.
+            boot_alive = False
+        server_alive = boot_alive
+        boot_complete = (
+            isinstance(server_boot_report, dict)
+            and server_boot_report.get("complete") is True
+        )
+        boot_countdown = (
+            isinstance(server_boot_report, dict)
+            and server_boot_report.get("termination_countdown") is True
+        )
+        boot_failure: str | None = None
+        if boot_alive is False:
+            boot_failure = "server_exited_during_boot"
+        elif boot_alive is not True or not boot_complete or boot_countdown:
+            boot_failure = "server_boot_timeout"
+        if boot_failure is not None:
+            if _run_is_over(boot_status, terminal.run_id):
+                # Nothing is left to close: the reaper already retired it.
+                boot_stop = {"stopped": True, "error": None}
+            else:
+                boot_stop = await _stop_compile_error_run(runtime, terminal.run_id)
+            try:
+                closed_status = await runtime.lifecycle_status()
+            except Exception:
+                closed_status = None
+            if _run_is_over(closed_status, terminal.run_id):
+                # The run was retired while it was being closed.
+                boot_stop = {"stopped": True, "error": None}
+                server_alive = False
+            else:
+                server_alive, _closed_client = _liveness_from_status(
+                    closed_status, terminal.run_id
+                )
+            terminal = replace(
+                terminal,
+                ok=False,
+                error_code=boot_failure,
                 exit_code=1,
             )
     if (
@@ -3006,6 +3218,30 @@ async def _execute_request(
         result["reason"] = WORKER_INTERNAL_FAILURE_REASON
         result["exception_class"] = None
         result["remediation"] = _WORKER_INTERNAL_FAILURE_REMEDIATION
+    if boot_stop is not None:
+        result["server_boot_stop"] = boot_stop
+        remediation = (
+            _SERVER_BOOT_EXITED_REMEDIATION
+            if terminal.error_code == "server_exited_during_boot"
+            else _SERVER_BOOT_TIMEOUT_REMEDIATION
+        )
+        if boot_stop.get("stopped") is not True:
+            remediation += _SERVER_BOOT_STOP_FAILED_SUFFIX
+        result["remediation"] = remediation
+    if storage_policy == "keep":
+        result["storage_policy"] = "keep"
+        result["storage_reset_notice"] = (
+            storage_reset_notice
+            if storage_rotated is True
+            else storage_keep_notice
+            if storage_rotated is False
+            else None
+        )
+    if no_bridge:
+        result["no_bridge"] = True
+        result["extra_mods_defaulted"] = []
+    if server_executable == "retail":
+        result["server_executable"] = "retail"
     return result
 
 
@@ -3083,6 +3319,48 @@ def _storage_observation_from_status(
     if len(found) != 1 or not _operation_matches(found[0], operation_id):
         return None, None, None
     return _decode_storage_observation(found[0])
+
+
+def _storage_keep_notice_from_status(
+    status: object,
+    run_id: object,
+    operation_id: str | None = None,
+) -> str | None:
+    """The kept-storage notice of that run, when it recorded the declared one.
+
+    Same row the rotation reader picks. Any other text, or a value of another
+    type, is not a notice.
+    """
+    if not isinstance(status, dict) or not isinstance(run_id, str) or not run_id:
+        return None
+    row: dict[str, object] | None = None
+    runs = status.get("runs")
+    if isinstance(runs, list):
+        matches = [
+            item
+            for item in runs
+            if isinstance(item, dict) and item.get("run_id") == run_id
+        ]
+        if len(matches) > 1:
+            return None
+        if len(matches) == 1:
+            if not _operation_matches(matches[0], operation_id):
+                return None
+            row = matches[0]
+    if row is None:
+        observations = status.get("storage_observations")
+        if not isinstance(observations, list):
+            return None
+        found = [
+            item
+            for item in observations
+            if isinstance(item, dict) and item.get("run_id") == run_id
+        ]
+        if len(found) != 1 or not _operation_matches(found[0], operation_id):
+            return None
+        row = found[0]
+    notice = row.get("storage_keep_notice")
+    return notice if notice == dayz_test_storage.KEEP_NOTICE else None
 
 
 def _steam_fields_from_status(
@@ -3267,6 +3545,9 @@ async def _execute_preflight(
     started_at: float,
     connect_host: str | None = None,
     mod_dir: str | None = None,
+    storage_policy: str = "rotate",
+    no_bridge: bool = False,
+    server_executable: str = "diag",
 ) -> dict[str, object]:
     """Validate without a lease, a queue slot, a repair, or a process start."""
     skipped = _preflight_skipped_checks(mode, run_id)
@@ -3283,9 +3564,17 @@ async def _execute_preflight(
             skipped=skipped,
             project_mod_replaced=project_mod_override,
         )
-        return _annotate_bridge_default(
+        annotated = _annotate_bridge_default(
             stamped, defaulted, project_mod_replaced=project_mod_override
         )
+        if storage_policy == "keep":
+            annotated["storage_policy"] = "keep"
+        if no_bridge:
+            annotated["no_bridge"] = True
+            annotated["extra_mods_defaulted"] = []
+        if server_executable == "retail":
+            annotated["server_executable"] = "retail"
+        return annotated
 
     async with _open_launcher() as opened:
         opened.validate_native_pe()
@@ -3317,6 +3606,9 @@ async def _execute_preflight(
                 project_mod_override=project_mod_override,
                 connect_host=connect_host,
                 mod_dir=mod_dir,
+                storage_policy=storage_policy,
+                no_bridge=no_bridge,
+                server_executable=server_executable,
             )
             bridge_default = _bridge_default_report(extra_mods, raw_request)
             vpp = preflight_vpp_request(
@@ -3617,6 +3909,9 @@ async def execute_dayz_test_run(
     connect_host: str | None = None,
     mod_dir: str | None = None,
     box_ticket: str | None = None,
+    storage_policy: str = "rotate",
+    no_bridge: bool = False,
+    server_executable: str = "diag",
 ) -> dict[str, object]:
     """Run or preflight a request, with explicit omissions in this adapter.
 
@@ -3664,6 +3959,9 @@ async def execute_dayz_test_run(
             started_at=started_at,
             connect_host=connect_host,
             mod_dir=mod_dir,
+            storage_policy=storage_policy,
+            no_bridge=no_bridge,
+            server_executable=server_executable,
         )
     preflight_skipped_checks: list[str] = []
     await _require_idle_session(runtime, tool="dayz_test_run")
@@ -3696,6 +3994,9 @@ async def execute_dayz_test_run(
                 "player_name": player_name,
                 "server_wait_s": server_wait_s,
                 "project_mod_override": project_mod_override,
+                "storage_policy": storage_policy,
+                "no_bridge": no_bridge,
+                "server_executable": server_executable,
             }
             raw_request, policy = build_run_request(
                 bundle.sealed_policies, **request_arguments
@@ -3970,6 +4271,9 @@ async def execute_dayz_test_run(
                 server_wait_s=server_wait_s,
                 focus=focus,
                 box_ticket=box_ticket,
+                storage_policy=storage_policy,
+                no_bridge=no_bridge,
+                server_executable=server_executable,
             )
             if display is not None and result.get("status") == "succeeded":
                 result["session_idle_s"] = display.session_idle_s

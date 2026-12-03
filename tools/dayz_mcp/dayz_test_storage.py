@@ -68,8 +68,10 @@ MARKER_PRESENT_INVALID = "present_invalid"
 DECISION_SEAL_ONLY = "seal_only"
 DECISION_REUSE = "reuse"
 DECISION_ROTATE = "rotate"
+DECISION_KEEP = "keep"
 
 RESET_NOTICE = "mission_world_and_character_reset"
+KEEP_NOTICE = "storage_kept_by_policy"
 LEGACY_SEAL8 = "legacy"
 
 # Every refusal this module can return in `RotationResult.reason`. The worker,
@@ -1343,6 +1345,43 @@ def _validate_transaction(seal: object, project: object, now: object, txid: obje
         raise StorageError("invalid_txid")
 
 
+def _keep_storage(
+    mission: str, *, seal: str, project: str, marker: MarkerRead
+) -> RotationResult:
+    """Leave an incompatible storage where it is and report it.
+
+    A valid seal of another mod set is replaced by a document `read_marker`
+    reads as invalid, so the next launch without the opt-in sets the storage
+    aside whatever it loads. Any other marker is left untouched.
+    """
+    reason = "kept_without_valid_seal"
+    if marker.state == MARKER_PRESENT_VALID and marker.seal is not None:
+        payload = _canonical(
+            {
+                "schema_version": MARKER_SCHEMA_VERSION,
+                "algorithm": MARKER_ALGORITHM,
+                "project": project,
+                "seal": None,
+                "tainted_by_keep": True,
+                "previous_seal": marker.seal,
+                "kept_seal": seal,
+            }
+        )
+        _publish_payload(ntpath.join(mission, MARKER_NAME), payload, replace=True)
+        reason = "kept_seal_mismatch"
+    return RotationResult(
+        launch_allowed=True,
+        storage_rotated=False,
+        storage_backup=None,
+        storage_marker_backup=None,
+        storage_seal=seal[:8],
+        storage_recovery_required=False,
+        storage_reset_notice=KEEP_NOTICE,
+        decision=DECISION_KEEP,
+        reason=reason,
+    )
+
+
 def prepare_storage(
     mission: str,
     *,
@@ -1350,12 +1389,15 @@ def prepare_storage(
     project: str,
     now: float,
     txid: str,
+    policy: str = "rotate",
 ) -> RotationResult:
     """Single entry point for the launcher: recover, classify, then act.
 
     Called from dayz_test_worker before the first broker frame of a launch that
     starts a server, so a refusal here has never created a process.
     """
+    if type(policy) is not str or policy not in ("rotate", "keep"):
+        raise StorageError("invalid_policy")
     mission = _mission_dir(mission)
     _validate_transaction(seal, project, now, txid)
     if _entry_kind(mission) != "dir":
@@ -1395,6 +1437,8 @@ def prepare_storage(
         seal=seal, marker=marker, storage_present=storage_kind == "dir"
     )
     if decision.action == DECISION_ROTATE:
+        if policy == "keep":
+            return _keep_storage(mission, seal=seal, project=project, marker=marker)
         # The identity is allocated now, from the caller's id, past the
         # retained aborts of this same call chain. Same call, same input,
         # deterministic: no clock and no randomness here.
