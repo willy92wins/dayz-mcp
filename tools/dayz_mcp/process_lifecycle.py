@@ -93,7 +93,7 @@ def restart_debt_pairs(runs: Iterable[RunRecord]) -> list[tuple[str, str]]:
         (run.run_id, record.role)
         for run in runs
         if run.state in _ACTIVE_STATES
-        and not run.no_bridge
+        and getattr(run, "no_bridge", False) is not True
         for record in run.processes
         if record.role in _RESTART_DEBT_ROLES
     ]
