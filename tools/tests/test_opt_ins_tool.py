@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import time
 import unittest
 from collections.abc import Callable
 from itertools import product
@@ -21,7 +23,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from dayz_mcp import dayz_test_request, dayz_test_tool, native_launcher_transaction, server
 from tests.client_helpers import _fixture_client_runtime
 from tests.dayz_test_tool_helpers import RUN_ID, _Bundle, _Opened, _policy, _sealed
-from tests.server_boot_helpers import LAUNCHED, LIVE_PID, BootEnv, StopRuntime
+from tests.server_boot_helpers import LAUNCHED, LIVE_PID, BootEnv, FrozenWallClock, StopRuntime, set_times
 
 OPT_INS: dict[str, object] = {"storage_policy": "keep", "no_bridge": True, "server_executable": "retail"}
 AT_REST: dict[str, object] = {"storage_policy": "rotate", "no_bridge": False, "server_executable": "diag"}
@@ -309,6 +311,38 @@ class BootGateTest(_Launch):
                     self.assertIsNone(result["server_alive"])
                     self.assertIn("dayz_test_stop", result["remediation"])
 
+    @unittest.skipUnless(os.name == "nt", "creation times are set through SetFileTime")
+    async def test_only_the_logs_that_this_launch_wrote_count(self) -> None:
+        # A server that was evicted, or that did not last, created its logs a
+        # second before this launch and wrote them until a moment ago.
+        earlier = (
+            ("it announced its end", MODULES, RPT + COUNTDOWN),
+            ("half its scripts", MODULES, RPT),
+            ("all its scripts", MODULES + MISSION, RPT),
+        )
+        for (label, asked), (left, script, rpt), comes_up in product(self.KINDS.items(), earlier, (True, False)):
+            with self.subTest(label, left=left, comes_up=comes_up):
+                env = self.env()
+                floor = time.time()
+                for name, text in (("DayZServer_x64_2026-12-02_03-59-59.RPT", rpt), ("script_2026-12-02_03-59-59.log", script)):
+                    (env.server_profiles / name).write_text(text, encoding="utf-8")
+                    set_times(env.server_profiles / name, created=floor - 1.0, written=floor + 9.0)
+
+                def this_one_writes(count: int) -> None:
+                    if comes_up and count == 1:
+                        env.write_logs(RPT, MODULES + MISSION)
+                        for path in (env.rpt, env.script_log):
+                            set_times(path, created=floor + 0.5, written=floor + 1.0)
+
+                env.clock.on_sleep = this_one_writes
+                with patch.object(dayz_test_tool, "time", FrozenWallClock(floor)):
+                    result = await self.launch(env, None, **asked)
+                if comes_up:
+                    self.assertEqual((result["status"], result["error_code"], env.kills()), ("succeeded", None, []))
+                    self.assertIs(result["server_boot"]["complete"], True)
+                else:
+                    self.assert_closed(env, result, "server_boot_timeout")
+
     async def test_the_process_is_read_again_after_the_scripts_load(self) -> None:
         env = self.env()
 
@@ -579,6 +613,27 @@ class PublicToolTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_daemon_that_cannot_be_read_launches_nothing(self) -> None:
         self.lifecycle_status.side_effect = RuntimeError("down")
         await self.refusal(storage_policy="keep", takeover=True)
+
+    async def test_a_failure_of_the_launcher_is_said_as_in_a_launch(self) -> None:
+        # Its message can hold paths of the host, and some of its codes have a better name.
+        self.free_box()
+        for error in (
+            FileNotFoundError(2, "No such file or directory", r"C:\Users\somebody\launcher.exe"),
+            ValueError(r"C:\Users\somebody\bundle is not what it was"),
+            ValueError("invalid_native_launcher_bundle"),
+            ValueError("bad_mod_authority"),
+            RuntimeError("somebody"),
+        ):
+            with self.subTest(error=repr(error)):
+                self.open_launcher.side_effect = error
+                checked = await self.refusal(storage_policy="keep")
+                self.open_launcher.side_effect = None
+                self.execute.side_effect = error
+                with self.assertRaises(Exception) as launched:
+                    await self.call()
+                self.execute.reset_mock(side_effect=True)
+                self.assertEqual(checked, str(launched.exception))
+                self.assertNotIn("somebody", checked)
 
     async def test_with_all_in_place_it_launches_as_any_other(self) -> None:
         self.policy = _retail_policy()

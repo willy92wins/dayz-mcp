@@ -64,6 +64,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -74,7 +75,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import dayz_test_tool, server_boot
 from tests.dayz_test_tool_helpers import RUN_ID
-from tests.server_boot_helpers import LAUNCHED, LIVE_PID, BootEnv, StopRuntime
+from tests.server_boot_helpers import LAUNCHED, LIVE_PID, BootEnv, FrozenWallClock, StopRuntime, set_times
 
 FAKE_USER = "UsuarioFicticio"
 FIVE_CODES = (
@@ -713,34 +714,6 @@ class NexoTrainAdapterTest(unittest.TestCase):
 CLIENT_PID = 4244
 
 
-def _set_times(path: Path, *, created: float, written: float) -> None:
-    """Set creation and last-write times apart (Windows only)."""
-    import ctypes
-    import msvcrt
-
-    os.utime(path, (written, written))
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    set_file_time = kernel32.SetFileTime
-    set_file_time.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_uint64),
-        ctypes.POINTER(ctypes.c_uint64),
-        ctypes.POINTER(ctypes.c_uint64),
-    ]
-    set_file_time.restype = ctypes.c_int
-
-    def ticks(value: float) -> ctypes.c_uint64:
-        return ctypes.c_uint64(int(value * 10_000_000) + 116_444_736_000_000_000)
-
-    creation, write = ticks(created), ticks(written)
-    with open(path, "r+b") as handle:
-        osf = msvcrt.get_osfhandle(handle.fileno())
-        if not set_file_time(
-            ctypes.c_void_p(osf), ctypes.byref(creation), ctypes.byref(write), ctypes.byref(write)
-        ):
-            raise ctypes.WinError(ctypes.get_last_error())
-
-
 @unittest.skipUnless(os.name == "nt", "creation times are set through SetFileTime")
 class MarkerOfThisLaunchOnlyTest(_ToolCase):
     """A marker counts only in a file created at or after this launch started.
@@ -752,18 +725,16 @@ class MarkerOfThisLaunchOnlyTest(_ToolCase):
     """
 
     def _older_rpt_with_marker(self, env: "BootEnv") -> None:
-        import time
-
         now = time.time()
         old = env.server_profiles / "DayZDiag_x64_2026-12-02_03-59-59.RPT"
         old.write_text(RPT_HEADER + DETAIL_LINE + MARKER_LINE, encoding="utf-8")
         old_script = env.server_profiles / "script_2026-12-02_03-59-59.log"
         old_script.write_text(MODULE_LINES + DETAIL_LINE + MARKER_LINE, encoding="utf-8")
         env.write_logs(RPT_HEADER, MODULE_LINES + MISSION_LINE)
-        _set_times(old, created=now - 1.0, written=now + 5.0)
-        _set_times(old_script, created=now - 1.0, written=now + 5.0)
-        _set_times(env.rpt, created=now, written=now + 1.0)
-        _set_times(env.script_log, created=now, written=now + 1.0)
+        set_times(old, created=now - 1.0, written=now + 5.0)
+        set_times(old_script, created=now - 1.0, written=now + 5.0)
+        set_times(env.rpt, created=now, written=now + 1.0)
+        set_times(env.script_log, created=now, written=now + 1.0)
 
     async def test_an_older_rpt_inside_the_slack_does_not_close_a_good_launch(self) -> None:
         env = BootEnv(self)
@@ -788,15 +759,13 @@ class MarkerOfThisLaunchOnlyTest(_ToolCase):
         self.assert_no_compile_error(result)
 
     async def test_a_script_log_of_the_same_stamp_created_before_the_launch(self) -> None:
-        import time
-
         env = BootEnv(self)
 
         def write() -> None:
             now = time.time()
             env.write_logs(RPT_HEADER, MODULE_LINES + DETAIL_LINE + MARKER_LINE)
-            _set_times(env.script_log, created=now - 1.0, written=now + 1.0)
-            _set_times(env.rpt, created=now, written=now + 0.5)
+            set_times(env.script_log, created=now - 1.0, written=now + 1.0)
+            set_times(env.rpt, created=now, written=now + 0.5)
 
         runtime = StopRuntime({"runs": [env.run_row(alive=True)]})
         result = await env.run(runtime, dict(LAUNCHED), on_executing=write, mode="server")
@@ -805,15 +774,13 @@ class MarkerOfThisLaunchOnlyTest(_ToolCase):
 
     async def test_a_marker_created_after_the_launch_still_counts(self) -> None:
         """Positive control for the three cases above."""
-        import time
-
         env = BootEnv(self)
 
         def write() -> None:
             now = time.time()
             env.write_logs(RPT_HEADER, MODULE_LINES + DETAIL_LINE + MARKER_LINE)
-            _set_times(env.script_log, created=now, written=now + 1.0)
-            _set_times(env.rpt, created=now, written=now + 0.5)
+            set_times(env.script_log, created=now, written=now + 1.0)
+            set_times(env.rpt, created=now, written=now + 0.5)
 
         runtime = StopRuntime({"runs": [env.run_row(alive=True)]})
         result = await env.run(runtime, dict(LAUNCHED), on_executing=write, mode="server")
@@ -892,40 +859,24 @@ class ModeAllCloseTest(_ToolCase):
 
 # ------------------------------------------------- review round 2 (Sol, P1/P2)
 
-import time as _real_time
-
-
-class _FrozenWallClock:
-    """dayz_test_tool's ``time`` module with time() pinned, so the launch floor is known."""
-
-    def __init__(self, value: float) -> None:
-        self._value = value
-
-    def time(self) -> float:
-        return self._value
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(_real_time, name)
-
-
 @unittest.skipUnless(os.name == "nt", "creation times are set through SetFileTime")
 class FloorToleranceTest(_ToolCase):
     """The allowance under the launch floor covers the coarse file clock (~16 ms), no more."""
 
     async def _run_with_files(self, created_offset: float, *, failed: bool) -> tuple["BootEnv", "StopRuntime", dict]:
         env = BootEnv(self)
-        floor = _real_time.time()
+        floor = time.time()
 
         def write() -> None:
             env.write_logs(RPT_HEADER, MODULE_LINES + DETAIL_LINE + MARKER_LINE)
             for path in (env.rpt, env.script_log):
-                _set_times(path, created=floor + created_offset, written=floor + 1.0)
+                set_times(path, created=floor + created_offset, written=floor + 1.0)
 
         runtime = StopRuntime(
             _status_for("readiness_timeout") if failed else {"runs": [env.run_row(alive=True)]}
         )
         terminal = _terminal_for("readiness_timeout") if failed else dict(LAUNCHED)
-        with patch.object(dayz_test_tool, "time", _FrozenWallClock(floor)):
+        with patch.object(dayz_test_tool, "time", FrozenWallClock(floor)):
             result = await env.run(runtime, terminal, on_executing=write, mode="server")
         return env, runtime, result
 

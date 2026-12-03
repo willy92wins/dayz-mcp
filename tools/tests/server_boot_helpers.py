@@ -8,8 +8,10 @@ terminal the test gives it.
 
 from __future__ import annotations
 
+import os
 import struct
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -56,6 +58,47 @@ class FakeBootClock:
         self.elapsed += seconds * self.speed
         if self.on_sleep is not None:
             self.on_sleep(len(self.sleeps))
+
+
+class FrozenWallClock:
+    """dayz_test_tool's ``time`` module with time() pinned, so the launch floor is known."""
+
+    def __init__(self, value: float) -> None:
+        self._value = value
+
+    def time(self) -> float:
+        return self._value
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(time, name)
+
+
+def set_times(path: Path, *, created: float, written: float) -> None:
+    """Set creation and last-write times apart (Windows only)."""
+    import ctypes
+    import msvcrt
+
+    os.utime(path, (written, written))
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_file_time = kernel32.SetFileTime
+    set_file_time.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    set_file_time.restype = ctypes.c_int
+
+    def ticks(value: float) -> ctypes.c_uint64:
+        return ctypes.c_uint64(int(value * 10_000_000) + 116_444_736_000_000_000)
+
+    creation, write = ticks(created), ticks(written)
+    with open(path, "r+b") as handle:
+        osf = msvcrt.get_osfhandle(handle.fileno())
+        if not set_file_time(
+            ctypes.c_void_p(osf), ctypes.byref(creation), ctypes.byref(write), ctypes.byref(write)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
 
 
 class TempBundle(_Bundle):
