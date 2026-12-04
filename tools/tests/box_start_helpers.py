@@ -400,6 +400,9 @@ class Start:
         }
         return self._start_run(envelope, "server")
 
+    def booking_ends(self, when: float) -> None:
+        self.lifecycle._starting_deadlines[RUN_ID] = when
+
     def joins_my_run(self) -> dict[str, object]:
         """A client that joins the server of this session."""
         self.there.add(MINE)

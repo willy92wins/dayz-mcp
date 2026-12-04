@@ -288,6 +288,20 @@ class ABuild(StartCase):
                 if who == QUEUED:
                     self.assertEqual((start.queue(), start.active_runs()), ([("B", "waiting", None)], []))
 
+    def test_it_is_not_launched_after_its_booking_has_ended(self) -> None:
+        for noted in (False, True):
+            with self.subTest(noted=noted):
+                start = Start(self)
+                start.phase("reserve")
+                start.booking_ends(1.0)
+                start.fails_later(NO_NAME, 2.0)
+                if noted:
+                    # The daemon looks for bookings that have ended in another thread.
+                    start.at(1.5, start.lifecycle.expire_due_starting)
+                answer = start.phase("commit")
+                self.assertEqual(answer.get("error"), "starting_timeout", answer)
+                self.nothing_started(start)
+
     def test_the_claim_of_the_run_is_of_the_session_that_booked_it(self) -> None:
         start = Start(self)
         start.phase("reserve")

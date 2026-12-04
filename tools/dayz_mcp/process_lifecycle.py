@@ -5287,14 +5287,11 @@ class ProcessLifecycle:
         ]
         for run_id in due:
             run = self.manifest.get(run_id)
-            if (
-                run is not None
-                and run.state == "STARTING"
-                and run.starting_phase == "reserved"
-            ):
-                self._liquidate_reserved_locked(run_id, "starting_timeout")
-            else:
+            if run is None or run.state != "STARTING":
                 self._starting_deadlines.pop(run_id, None)
+            elif run.starting_phase == "reserved":
+                self._liquidate_reserved_locked(run_id, "starting_timeout")
+            # Otherwise it is being launched, and the launch looks at its deadline.
 
     def refresh_starting_claims(self) -> None:
         """Refresh 3A claims bound to a live STARTING row. The reaper calls this."""
