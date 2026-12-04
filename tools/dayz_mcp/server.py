@@ -17,7 +17,7 @@ import threading
 import time
 import traceback
 import uuid
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
@@ -800,6 +800,8 @@ BOX_CLAIM_HEARTBEAT_S = 30.0
 # A read that fails for a moment does not cost the caller its place: only ten
 # seconds of failed reads in a row, with no other answer between them, end it.
 BOX_FAILED_READ_S = shared_box_queue.FAILED_READS_S
+# The queue no longer has the place of that ticket.
+BOX_TICKET_GONE = frozenset({"box_ticket_invalid", "box_wait_cancelled"})
 # The wait's abort reason for a call that only replaces the client of its own
 # run: it leaves the FIFO and launches as if it had skipped the wait.
 BOX_WAIT_EXTENSION = "box_wait_extension"
@@ -2191,6 +2193,9 @@ class ClientRuntime:
     ) -> None:
         self.config = config
         self.tool_lock = asyncio.Lock()
+        # The tickets that the calls of this session have in the box queue.
+        self._box_places: set[str] = set()
+        self._box_join_lock = asyncio.Lock()
         self._allow_stale_policy = False
         selected_registration = registration_name(config.instance_token)
         daemon_policy = load_normal_daemon_policy(selected_registration)
@@ -2913,20 +2918,46 @@ class ClientRuntime:
         claim: bool = False,
         start_ticket: str | None = None,
     ) -> dict[str, Any]:
+        """Ask about the box and the place of this session in its queue.
+
+        A leave without a ticket takes out the only place of the session. It is
+        for a join whose answer was lost, so it is not sent while another call
+        has a place, and it never crosses with a join. The place of the lost
+        join then expires by itself.
+        """
+
+        place = ticket if isinstance(ticket, str) and ticket else None
         payload: dict[str, object] = {}
         if wait:
             payload["box_wait"] = True
-        if isinstance(ticket, str) and ticket:
-            payload["box_ticket"] = ticket
+        if place is not None:
+            payload["box_ticket"] = place
         if done:
             payload["box_wait_done"] = True
         if claim:
             payload["box_wait_claim"] = True
         if isinstance(start_ticket, str) and start_ticket:
             payload["box_start_ticket"] = start_ticket
-        return await self._control_with_lazy_spawn(
-            self._control._session_call, "/session/status", payload
-        )
+        join = wait and place is None
+        sweep = done and place is None
+        try:
+            async with self._box_join_lock if join or sweep else nullcontext():
+                if sweep and self._box_places:
+                    return {}
+                answer = await self._control_with_lazy_spawn(
+                    self._control._session_call, "/session/status", payload
+                )
+                if wait and isinstance(answer, dict):
+                    given = answer.get("box_ticket")
+                    if answer.get("box_wait_error") in BOX_TICKET_GONE:
+                        self._box_places.discard(place or "")
+                    elif isinstance(given, str) and given:
+                        self._box_places.add(given)
+                return answer
+        finally:
+            # Not before its answer: the one of a refresh that was on its way can come first.
+            if done and place is not None:
+                self._box_places.discard(place)
 
     async def bind_next_start_ticket(
         self, ticket: str, *, operation_id: object = None
@@ -7702,7 +7733,7 @@ async def execute_wait_for_box(
                 box = _box_from_status(status)
                 next_ticket = status.get("box_ticket")
                 wait_error = status.get("box_wait_error")
-                if wait_error in {"box_ticket_invalid", "box_wait_cancelled"}:
+                if wait_error in BOX_TICKET_GONE:
                     ticket = None
                 elif isinstance(next_ticket, str) and next_ticket:
                     ticket = next_ticket
@@ -7801,21 +7832,32 @@ async def execute_wait_for_box(
                     ticket is None or join_task.done()
                 ):
                     try:
-                        status = await join_task
-                    except ToolError as error:
-                        status = None
-                        if str(error) == "daemon_unavailable":
-                            # It never went out: it queued nothing.
-                            unseen = False
+                        await join_task
                     except (Exception, asyncio.CancelledError):
-                        status = None
-                    else:
-                        # Its answer is seen: a ticket it queued is read here.
-                        unseen = False
-                        if isinstance(status, dict):
-                            next_ticket = status.get("box_ticket")
-                            if isinstance(next_ticket, str) and next_ticket:
-                                ticket = next_ticket
+                        pass
+            # How that request ended is read from the request, not from the
+            # wait for it: a cancellation that comes once the request has
+            # ended would keep its answer from that wait.
+            if (
+                join_task is not None
+                and join_task.done()
+                and not join_task.cancelled()
+            ):
+                join_error = join_task.exception()
+                if join_error is None:
+                    # Its answer is seen: a ticket it queued is read here.
+                    unseen = False
+                    status = join_task.result()
+                    if isinstance(status, dict):
+                        next_ticket = status.get("box_ticket")
+                        if isinstance(next_ticket, str) and next_ticket:
+                            ticket = next_ticket
+                elif (
+                    isinstance(join_error, ToolError)
+                    and str(join_error) == "daemon_unavailable"
+                ):
+                    # It never went out: it queued nothing.
+                    unseen = False
             # Without a ticket, leave-session only for a join whose answer
             # this wait has not seen; otherwise there is nothing of its own
             # to sweep.
