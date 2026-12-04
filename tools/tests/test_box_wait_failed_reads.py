@@ -13,6 +13,9 @@ import unittest
 from dayz_mcp import server
 from tests._tiers import slow_test
 from tests.box_wait_helpers import (
+    AMBIGUOUS,
+    LATE,
+    LOST,
     NO_LIST,
     NO_NAME,
     NO_QUEUE,
@@ -326,6 +329,64 @@ class TheWait(unittest.TestCase):
                 waited = box.wait(60.0, until=60.0)
                 self.names(what, waited)
                 self.assertTrue(10.0 <= box.now <= 12.0, box.now)
+
+
+class TwoCallsOfOneSession(unittest.TestCase):
+    """The first answer of the second call is lost, so it does not know whether it has a place (cf8f)."""
+
+    def turn(self, box: Box) -> None:
+        """The first call still has the place that it had before the second one came."""
+        box.at(1.0, lambda: box.joins("other"))
+        box.at(20.0, box.closes)
+        box.opens()
+        waited = box.wait()
+        self.assertTrue(waited["ok"], waited)
+        self.assertEqual(waited["ticket"], box.tickets[0])
+        self.assertEqual(box.queue()[:2], [("me", "claimed"), ("other", "waiting")])
+
+    def test_the_first_one_keeps_its_place(self) -> None:
+        for what in (LOST, AMBIGUOUS):
+            with self.subTest(what):
+                box = Box(self)
+                box.at(3.0, box.waits_too)
+                box.fails(what, 3.0, request="touch", times=1)
+                self.turn(box)
+
+    def test_the_first_one_keeps_its_place_when_the_second_one_is_cancelled(self) -> None:
+        for what in (LOST, AMBIGUOUS):
+            with self.subTest(what):
+                box = Box(self)
+                box.at(3.0, box.waits_too)
+                box.fails(what, 3.0, request="touch", times=1, takes=2.0)
+                box.at(4.0, lambda box=box: box.elsewhere.cancel())
+                self.turn(box)
+
+    def test_a_call_that_joins_meanwhile_keeps_its_place(self) -> None:
+        box = Box(self)
+        box.opens()
+        # The other call starts during the request that gets lost, and what cleans up after it arrives late.
+        box.fails(LOST, request="touch", times=1)
+        box.fails(LATE, request="leave")
+        box.at(0.0, box.waits_too)
+        box.wait(10.0)
+        # Each call got one place, and nobody took it out.
+        self.assertEqual(len(box.tickets), 2)
+
+    @slow_test
+    def test_a_lost_place_does_not_stay_in_front_of_its_own_call(self) -> None:
+        box = Box(self)
+        box.opens()
+        # The first place of this call expires while the session launches elsewhere; it gives the second one back.
+        box.at(10.0, lambda: box.launches_elsewhere(130.0))
+        box.call(wait_for_box_s=300.0)
+        self.assertEqual((len(box.tickets), box.queue()), (2, []))
+        box.closes()
+        begin = box.now
+        box.fails(AMBIGUOUS, request="touch", times=1)
+        waited = box.wait()
+        self.assertTrue(waited["ok"], waited)
+        self.assertLessEqual(box.now - begin, 2.0)
+        self.assertEqual(box.queue(), [("me", "claimed")])
 
 
 class TheCall(unittest.TestCase):
