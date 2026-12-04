@@ -205,6 +205,58 @@ def _box_wait_cannot_help(
     return None
 
 
+def _box_failed_read(box: object) -> str | None:
+    """The error of an answer that does not know the box, or None.
+
+    An unreadable queue names no places. A UDP table that cannot be read or
+    attributed names no holder. The rest of such an answer can still be good.
+    """
+
+    if not isinstance(box, dict):
+        return None
+    if box.get("reason") == "box_queue_unreadable":
+        return "box_queue_unreadable"
+    if box.get("port_scan_known") is False:
+        return "port_scan_unknown"
+    return None
+
+
+def _box_failed_read_counts(box: object, caller_session: str | None) -> bool:
+    """Whether a failed read counts toward ending the wait.
+
+    A queue that cannot be read always counts: nobody knows whose turn it is.
+    A UDP table that cannot be read counts unless the same answer shows a
+    holder a wait can free: another session's first place, a retail DayZ, a
+    foreign DayZ, another run or the M1 reservation. A run in UNRECONCILED is
+    not freed by a wait, so it does not hide the failure.
+    """
+
+    if not isinstance(box, dict):
+        return True
+    if box.get("reason") == "box_queue_unreadable":
+        return True
+    if box.get("reason") == "retail_quarantine":
+        return False
+    caller = caller_session if isinstance(caller_session, str) and caller_session else None
+    head = _first_box_dict(box.get("queue"))
+    session = head.get("session") if head is not None else None
+    if (
+        isinstance(session, str)
+        and session
+        and (caller is None or not _box_session_is(session, caller))
+    ):
+        return False
+    runs = box.get("runs")
+    if isinstance(runs, list):
+        box = dict(box)
+        box["runs"] = [
+            row
+            for row in runs
+            if not (isinstance(row, dict) and row.get("state") == "UNRECONCILED")
+        ]
+    return not _box_held_by_another(box, caller)
+
+
 def _occupant_from_box(box: dict[str, Any]) -> tuple[dict[str, Any], float | None]:
     run = _first_box_dict(box.get("runs"))
     if run is not None:
@@ -506,7 +558,9 @@ def _port_conflict_fields(
             "reason": reason if isinstance(reason, str) and reason else "port_scan_unknown",
             "hint": (
                 "the daemon could not read the host UDP socket table "
-                "(psutil/netstat): waiting does not help, restore that first"
+                "(psutil/netstat). A DayZ that is closing does this for a "
+                "moment: try again. If it goes on, waiting does not help, "
+                "restore that first"
             ),
         }
     if isinstance(port, int) and not isinstance(port, bool):
@@ -918,7 +972,8 @@ def _session_status_blocked_on(
         reason = box.get("port_scan_reason")
         reason_text = reason if isinstance(reason, str) and reason else "port_scan_unknown"
         return (
-            f"DayZ test box, {reason_text}; next: restore the daemon's view of the "
+            f"DayZ test box, {reason_text}; next: ask again, a DayZ that is closing "
+            "does this for a moment; if it goes on, restore the daemon's view of the "
             "host UDP socket table (psutil/netstat, process attribution) -- "
             "wait_for_box_s does not help"
         )

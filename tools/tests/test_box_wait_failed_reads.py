@@ -12,7 +12,20 @@ import unittest
 
 from dayz_mcp import server
 from tests._tiers import slow_test
-from tests.box_wait_helpers import NO_NAME, NO_QUEUE, NO_TABLE, NO_WRITE, QUEUE, READS, REFUSED, RUN_ID, UDP, Box, session
+from tests.box_wait_helpers import (
+    NO_NAME,
+    NO_QUEUE,
+    NO_TABLE,
+    NO_WRITE,
+    QUEUE,
+    READS,
+    REFUSED,
+    RUN_ID,
+    SLOW,
+    UDP,
+    Box,
+    session,
+)
 
 QUEUED = {"on_busy": "queue"}
 WAITS = {"wait_for_box_s": 600.0}
@@ -58,6 +71,23 @@ class TheWait(unittest.TestCase):
                 self.assertEqual(box.queue(), [("me", "claimed")])
                 self.assertEqual(box.tickets, [waited["ticket"]])
 
+    def test_a_claim_that_the_queue_refuses_is_not_the_turn(self) -> None:
+        for budget in (60.0, 1.0):
+            with self.subTest(budget=budget):
+                box = Box(self)
+                box.fails(SLOW, request="claim", times=1, takes=1.0)
+                box.at(0.5, lambda box=box: box.gets_in_front("other"))
+                box.at(10.0, lambda box=box: box.leaves("other"))
+                waited = box.wait(budget)
+                if budget == 60.0:
+                    self.assertTrue(waited["ok"], waited)
+                    self.assertTrue(10.0 <= box.now <= 12.0, box.now)
+                    self.assertEqual(box.queue(), [("me", "claimed")])
+                else:
+                    self.assertFalse(waited["ok"])
+                    self.assertNotIn("error", waited)
+                    self.assertEqual(waited["box"]["queue"][0]["session"], session("other").session_id[:12])
+
     def test_a_claim_is_the_turn_only_with_a_good_look(self) -> None:
         for what in UDP:
             with self.subTest(what):
@@ -73,6 +103,20 @@ class TheWait(unittest.TestCase):
                 waited = box.wait()
                 self.assertEqual((waited["ok"], waited.get("error")), (False, "port_scan_unknown"))
                 self.assertEqual(waited["ticket"], box.tickets[0])
+
+    def test_a_claim_is_not_the_turn_if_somebody_takes_the_box_meanwhile(self) -> None:
+        for what in (*READS, "daemon_response_ambiguous", SLOW):
+            with self.subTest(what):
+                box = Box(self)
+                box.fails(what, request="claim", times=1, takes=1.0)
+                box.at(0.5, box.opens)
+                box.at(5.0, box.closes)
+                waited = box.wait()
+                self.assertTrue(waited["ok"], waited)
+                self.assertEqual(waited["box"]["foreign"], [])
+                self.assertTrue(5.0 <= box.now <= 7.0, box.now)
+                self.assertEqual(box.queue(), [("me", "claimed")])
+                self.assertEqual(box.tickets, [waited["ticket"]])
 
     def test_ten_seconds_in_a_row_without_a_good_look_end_the_wait(self) -> None:
         for what in READS:
@@ -105,7 +149,7 @@ class TheWait(unittest.TestCase):
                 with self.subTest(what, between=name):
                     box = Box(self)
                     # Nobody is in the box while the reads fail, so nothing but them keeps the call waiting.
-                    box.at(8.0, lambda box=box: setattr(box, "dayz", True))
+                    box.at(8.0, box.opens)
                     box.at(10.0, box.closes)
                     box.fails(what, 0.0, 8.0)
                     box.fails(what, 10.0, 18.0)
@@ -115,11 +159,30 @@ class TheWait(unittest.TestCase):
                     self.assertTrue(waited["ok"], waited)
                     self.assertTrue(18.0 <= box.now <= 20.0, box.now)
 
+    def test_the_time_in_which_the_session_launches_elsewhere_does_not_count(self) -> None:
+        # That launch has the lock of the session, and the wait cannot ask.
+        for what in READS:
+            with self.subTest(what):
+                box = Box(self)
+                box.at(2.0, lambda box=box: box.launches_elsewhere(30.0))
+                box.fails(what, 0.0, 2.0)
+                box.fails(what, 32.0, 35.0)
+                waited = box.wait()
+                self.assertTrue(waited["ok"], waited)
+                self.assertTrue(35.0 <= box.now <= 37.0, box.now)
+                self.assertEqual([waited["ticket"]], box.tickets)
+                box = Box(self)
+                box.at(2.0, lambda box=box: box.launches_elsewhere(30.0))
+                box.fails(what)
+                waited = box.wait(600.0)
+                self.names(what, waited)
+                self.assertTrue(40.0 <= box.now <= 42.0, box.now)
+
     @slow_test
     def test_a_failed_udp_read_does_not_count_while_the_box_is_seen_busy(self) -> None:
         other = session("other")
         holders = {
-            "a DayZ that the daemon did not start": (lambda box: setattr(box, "dayz", True), Box.closes),
+            "a DayZ that the daemon did not start": (Box.opens, Box.closes),
             "the run of another session": (lambda box: box.starts_run("RUNNING", owner=other), Box.ends_run),
             "the M1 reservation": (
                 lambda box: setattr(box, "reserved", True),
@@ -144,6 +207,17 @@ class TheWait(unittest.TestCase):
                         self.assertEqual((waited["ok"], waited.get("error")), (False, "port_scan_unknown"))
                         self.assertTrue(30.0 <= box.now <= 32.0, box.now)
 
+    def test_the_ten_seconds_start_again_when_somebody_comes(self) -> None:
+        for what in UDP:
+            with self.subTest(what):
+                box = Box(self)
+                box.at(6.0, box.opens)
+                box.at(20.0, box.closes)
+                box.fails(what, 0.0, 26.0)
+                waited = box.wait()
+                self.assertTrue(waited["ok"], waited)
+                self.assertTrue(26.0 <= box.now <= 28.0, box.now)
+
     def test_a_run_that_no_wait_frees_does_not_hide_a_broken_table(self) -> None:
         for what in UDP:
             with self.subTest(what):
@@ -153,6 +227,8 @@ class TheWait(unittest.TestCase):
                 waited = box.wait(600.0)
                 self.assertEqual((waited["ok"], waited.get("error")), (False, "port_scan_unknown"))
                 self.assertTrue(10.0 <= box.now <= 12.0, box.now)
+                # The answer still names that run.
+                self.assertEqual([run["run_id"] for run in waited["box"]["runs"]], [RUN_ID])
 
     def test_an_unreadable_queue_counts_also_next_to_a_dayz(self) -> None:
         # Without the queue nobody knows whose turn it is.
@@ -165,6 +241,7 @@ class TheWait(unittest.TestCase):
                 self.assertEqual((waited["ok"], waited.get("error")), (False, "box_queue_unreadable"))
                 self.assertTrue(15.0 <= box.now <= 17.0, box.now)
 
+    @slow_test
     def test_a_wait_that_runs_out_says_what_it_knows(self) -> None:
         for what in READS:
             with self.subTest(what, good_looks="none"):
@@ -265,7 +342,7 @@ class TheCall(unittest.TestCase):
     @slow_test
     def test_a_client_for_its_own_run_does_not_wait_for_that_run(self) -> None:
         for arguments in (QUEUED, WAITS):
-            for what in UDP:
+            for what in READS:
                 with self.subTest(what, **arguments):
                     box = Box(self)
                     box.starts_run("RUNNING_IDLE", launcher=box.me)
@@ -347,20 +424,25 @@ class TheCall(unittest.TestCase):
         self.assertEqual((answer["error_code"], answer["reason"]), ("active_run_exists", "box_queue_unreadable"))
         self.assertEqual((box.launches, box.evicted), ([], []))
 
+    @slow_test
+    def test_a_call_that_lost_the_box_goes_back_to_the_queue_whatever_its_last_look_said(self) -> None:
+        for what in (*READS, SLOW):
+            with self.subTest(what):
+                box = Box(self)
+                box.fails(what, request="look", skip=1, times=1, takes=1.0)
+                if what == SLOW:
+                    # That look already sees who took the box.
+                    box.at(0.5, box.opens)
+                box.is_taken(5.0)
+                answer = box.call(**QUEUED)
+                self.assertEqual((answer["status"], answer.get("box_requeued")), ("succeeded", True), answer)
+                self.assertEqual([launch["queue"] for launch in box.launches], [[("me", "claimed")]] * 2)
+
     def test_a_call_that_lost_the_box_keeps_its_second_place(self) -> None:
         box = Box(self)
-
-        def launch(count: int) -> dict[str, object]:
-            if count > 1:
-                return {**REFUSED, "status": "succeeded", "run_id": RUN_ID, "error_code": None}
-            # Somebody else's DayZ is there when the daemon is about to start this one.
-            box.dayz = True
-            box.at(box.now + 20.0, box.closes)
-            box.at(box.now + 5.0, lambda: box.joins("later"))
-            box.fails(NO_NAME, box.now + 20.0, box.now + 22.0)
-            return dict(REFUSED)
-
-        box.launch = launch
+        box.is_taken(20.0)
+        box.at(5.0, lambda: box.joins("later"))
+        box.fails(NO_NAME, 20.0, 22.0)
         answer = box.call(**QUEUED)
         self.assertEqual((answer["status"], answer.get("box_requeued")), ("succeeded", True), answer)
         self.assertEqual(box.launches[1]["queue"], [("me", "claimed"), ("later", "waiting")])

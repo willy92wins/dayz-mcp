@@ -34,6 +34,7 @@ NO_NAME = "a UDP port whose process has no name"
 NO_QUEUE = "the queue cannot be read"
 LOCKED = "the queue is locked by somebody else"
 NO_WRITE = "the queue cannot be written"
+SLOW = "the answer only takes its time"
 UDP = (NO_TABLE, NO_NAME)
 QUEUE = (NO_QUEUE, LOCKED)
 # What leaves an answer without the state of the box, and the error of a wait that ends over it.
@@ -109,6 +110,7 @@ class Box:
         # A DayZ that the daemon did not start, a retail DayZ and the M1 reservation.
         self.dayz = self.retail = self.reserved = False
         self.launches: list[dict[str, object]] = []
+        self.elsewhere: asyncio.Future[None] | None = None
         self.evicted: list[str] = []
         self.launch: Callable[[int], dict[str, object]] = lambda _count: dict(_LAUNCHED)
         self.tickets: list[str] = []
@@ -276,8 +278,43 @@ class Box:
     def leaves(self, name: str) -> None:
         self.coordinator.box_wait_touch(session(name), done=True)
 
+    def gets_in_front(self, name: str) -> None:
+        """The queue does not do this, and the call has to see it all the same."""
+        self.joins(name)
+        document = {"version": shared_box_queue.VERSION, "entries": self.entries()}
+        document["entries"].insert(0, document["entries"].pop())
+        shared_box_queue._write(self.queue_folder / shared_box_queue.DOCUMENT_NAME, document)
+
+    def opens(self) -> None:
+        self.dayz = True
+
     def closes(self) -> None:
         self.dayz = False
+
+    def launches_elsewhere(self, seconds: float) -> None:
+        """Another call of this session launches: it has the lock of the session for ``seconds``."""
+
+        async def launch() -> None:
+            async with self.client.tool_lock:
+                # The wait comes to the lock in the meantime.
+                for _step in range(5):
+                    await asyncio.sleep(0)
+                self.passes(seconds)
+
+        self.elsewhere = asyncio.ensure_future(launch())
+
+    def is_taken(self, seconds: float) -> None:
+        """The daemon refuses the first launch: somebody else's DayZ is there by then, for ``seconds``."""
+        launched = self.launch
+
+        def launch(count: int) -> dict[str, object]:
+            if count > 1:
+                return launched(count)
+            self.dayz = True
+            self.at(self.now + seconds, self.closes)
+            return dict(REFUSED)
+
+        self.launch = launch
 
     def starts_run(
         self, state: str, *, owner: ClientIdentity | None = None, launcher: ClientIdentity | None = None

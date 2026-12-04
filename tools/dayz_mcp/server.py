@@ -365,6 +365,8 @@ from dayz_mcp.box_occupancy import (
     _apply_box_reservation,
     _apply_takeover_required,
     _attach_queue_offer,
+    _box_failed_read,
+    _box_failed_read_counts,
     _box_from_status,
     _box_head_is,
     _box_held_by_another,
@@ -792,6 +794,12 @@ BOX_WAIT_MIN_POLL_S = 0.05
 # reads again within its budget instead of leaving the FIFO (788c).
 BOX_READ_LOST = frozenset({"daemon_response_ambiguous", "daemon_unavailable"})
 BOX_CLAIM_HEARTBEAT_S = 30.0
+# A read that fails for a moment does not cost the caller its place: only ten
+# seconds of failed reads in a row, with no other answer between them, end it.
+BOX_FAILED_READ_S = 10.0
+# The wait's abort reason for a call that only replaces the client of its own
+# run: it leaves the FIFO and launches as if it had skipped the wait.
+BOX_WAIT_EXTENSION = "box_wait_extension"
 WAIT_FOR_MIN_POLL_INTERVAL_S = 0.5
 WAIT_FOR_CONDITIONS = frozenset({
     "players_at_least",
@@ -7567,9 +7575,17 @@ async def execute_wait_for_box(
 
     Probes under ``tool_lock`` and sleeps outside it, same rule as
     ``wait_for`` / ``ui_dialog``. Does not take a lease and does not
-    require the caller to heartbeat. ``abort_if`` is checked after
-    every status read; a truthy result ends the wait like a timeout
-    (the caller still holds the ticket to leave the FIFO).
+    require the caller to heartbeat. ``abort_if`` is checked after every
+    status read that knows the box; a truthy result ends the wait like a
+    timeout (the caller still holds the ticket to leave the FIFO).
+
+    A read that fails for a moment keeps the ticket and reads again: the
+    queue cannot be read, or the UDP table cannot be read or attributed.
+    Such a read never gives the turn and ``abort_if`` is not asked about
+    it. Ten seconds in a row of failed reads, with no other answer between
+    them, end the wait with the error of the last one. A failed UDP read
+    does not count while the same answer shows who holds the box: the wait
+    is for that holder anyway.
 
     A read whose answer was lost (``BOX_READ_LOST``) keeps the ticket and
     reads again within the budget, so the caller keeps its FIFO place
@@ -7577,11 +7593,13 @@ async def execute_wait_for_box(
     (``daemon_response_ambiguous``) is swept once with leave-session before
     the next join, and the cleanup sends leave-session only for such a join
     whose answer it has not seen. A lost claim counts once a later touch says
-    ``box_claimed`` and that touch's box passes the same checks as any other
-    read.
-    Without ``until``, a wait whose budget runs out on a lost read names
-    it in ``error``; with ``until`` it ends as before. Any other error
-    still raises and leaves the FIFO.
+    ``box_claimed`` and that touch's box is a good read. No claim counts over
+    a box that somebody else holds by then: the wait keeps it and goes on.
+    Without ``until``, a wait whose budget runs out names a lost read in
+    ``error``; with ``until`` it ends as before. A wait whose budget runs
+    out after a failed read answers with the last box that did not count as
+    a failed read, and names the failed read only when there was none. Any
+    other error still raises and leaves the FIFO.
 
     ``until`` is an absolute end in ``time_fn``'s clock that no reply can
     stretch (the dayz_test_run re-queue, inbox 3997): it is checked before
@@ -7601,20 +7619,60 @@ async def execute_wait_for_box(
     session_id = str(getattr(getattr(client, "identity", None), "session_id", "") or "")
     join_task: asyncio.Task[Any] | None = None
     lost: str | None = None
+    # When the first of the failed reads in a row arrived, and the last box
+    # that did not count as one.
+    failed_since: float | None = None
+    last_plain_box: dict[str, Any] | None = None
     # A join sent without a ticket whose answer this wait has not seen may
     # have queued one. Only then does leave-session have a ticket of this
     # wait to sweep; otherwise it could only take the ticket of another wait
     # in the same session.
     unseen = False
+
+    def out_of_time() -> dict[str, Any]:
+        """The answer when the end of the budget passes."""
+        error = lost
+        if error is None and last_plain_box is None:
+            error = _box_failed_read(box)
+        ended: dict[str, Any] = {"ok": False, "ticket": ticket, "box": last_plain_box or box}
+        if error is not None and until is None:
+            ended["error"] = error
+        return ended
+
+    def failed_read_ended() -> dict[str, Any] | None:
+        """Track a failed read; answer once ten seconds of them have run."""
+        nonlocal failed_since, last_plain_box
+        if not _box_failed_read_counts(box, session_id):
+            # Someone is seen in the box: the wait can still free it.
+            failed_since = None
+            last_plain_box = box
+            return None
+        now = clock()
+        if failed_since is None:
+            failed_since = now
+        if now - failed_since >= BOX_FAILED_READ_S:
+            return {
+                "ok": False,
+                "ticket": ticket,
+                "box": box,
+                "error": _box_failed_read(box),
+            }
+        return None
+
     try:
         while True:
             if until is not None and clock() >= deadline:
-                return {"ok": False, "ticket": ticket, "box": box}
+                return out_of_time()
             wait_error = None
+            asked = 0.0 if failed_since is None else clock()
             async with client.tool_lock:
+                if failed_since is not None:
+                    # While another call of the session had the lock, this
+                    # wait could not read again: that time does not count.
+                    failed_since += clock() - asked
                 if until is not None and clock() >= deadline:
                     # The lock was held past the end: no join out of budget.
-                    return {"ok": False, "ticket": ticket, "box": box}
+                    return out_of_time()
                 unseen = ticket is None
                 join_task = asyncio.create_task(
                     client.session_box_status(wait=True, ticket=ticket)
@@ -7645,91 +7703,90 @@ async def execute_wait_for_box(
                     ticket = next_ticket
             else:
                 wait_error = "box_status_invalid"
-            if isinstance(box, dict) and box.get("reason") == "box_queue_unreadable":
-                return {
-                    "ok": False,
-                    "ticket": ticket,
-                    "box": box,
-                    "error": "box_queue_unreadable",
-                }
-            if box.get("port_scan_known") is False:
-                # The box reads occupied because the daemon could not read the
-                # UDP socket table; the FIFO does not repair that, so waiting
-                # would only burn the timeout. Say so at once.
-                return {
-                    "ok": False,
-                    "ticket": ticket,
-                    "box": box,
-                    "error": "port_scan_unknown",
-                }
-            if wait_error == "box_queue_saturated":
-                return {
-                    "ok": False,
-                    "ticket": ticket,
-                    "box": box,
-                    "error": "box_queue_saturated",
-                }
-            if abort_if is not None:
-                reason = abort_if(box)
-                if reason:
-                    payload: dict[str, Any] = {
+            if lost is not None:
+                # A lost answer is not a failed read: it starts the time again.
+                failed_since = None
+            elif _box_failed_read(box) is not None:
+                ended = failed_read_ended()
+                if ended is not None:
+                    return ended
+                # A failed read never gives the turn, and abort_if is not
+                # asked about it: read again after the usual pause.
+            else:
+                failed_since = None
+                last_plain_box = box
+                if wait_error == "box_queue_saturated":
+                    return {
                         "ok": False,
                         "ticket": ticket,
                         "box": box,
+                        "error": "box_queue_saturated",
                     }
-                    if isinstance(reason, str):
-                        payload["error"] = reason
-                    return payload
-            if until is not None and clock() >= deadline:
-                # The reply came back after the end: a free box seen now is
-                # not a grant.
-                return {"ok": False, "ticket": ticket, "box": box}
-            if isinstance(status, dict) and status.get("box_claimed") is True:
-                # A claim whose answer was lost landed: the touch says this
-                # ticket holds it, and the checks above passed on its box.
-                return {"ok": True, "ticket": ticket, "box": box}
-            ready = (
-                isinstance(ticket, str)
-                and ticket
-                and wait_error is None
-                and _box_ready_for(box, session_id)
-            )
-            if ready:
-                async with client.tool_lock:
-                    if until is not None and clock() >= deadline:
-                        # The lock was held past the end: no claim out of
-                        # budget; the caller releases the ticket.
-                        return {"ok": False, "ticket": ticket, "box": box}
-                    join_task = asyncio.create_task(
-                        client.session_box_status(
-                            wait=True, ticket=ticket, claim=True
-                        )
-                    )
-                    try:
-                        claimed = await asyncio.shield(join_task)
-                    except ToolError as error:
-                        if str(error) not in BOX_READ_LOST:
-                            raise
-                        # It may have landed; the next join's touch says so.
-                        claimed, lost = None, str(error)
-                holds_claim = lost is None
-                if holds_claim and isinstance(claimed, dict):
-                    box = _box_from_status(claimed)
-                    holds_claim = claimed.get("box_claimed") is not False
-                if holds_claim and until is not None and clock() >= deadline:
-                    # Claimed too late: the caller releases the ticket, and
-                    # with it the claim.
-                    return {"ok": False, "ticket": ticket, "box": box}
-                if holds_claim:
+                if abort_if is not None:
+                    reason = abort_if(box)
+                    if reason:
+                        payload: dict[str, Any] = {
+                            "ok": False,
+                            "ticket": ticket,
+                            "box": box,
+                        }
+                        if isinstance(reason, str):
+                            payload["error"] = reason
+                        return payload
+                if until is not None and clock() >= deadline:
+                    # The reply came back after the end: a free box seen now
+                    # is not a grant.
+                    return out_of_time()
+                if (
+                    isinstance(status, dict)
+                    and status.get("box_claimed") is True
+                    and not _box_held_by_another(box, session_id)
+                ):
+                    # A claim without a good answer landed: the touch says
+                    # this ticket holds it, and its box was a good read. Over
+                    # somebody who came meanwhile the wait goes on.
                     return {"ok": True, "ticket": ticket, "box": box}
+                ready = (
+                    isinstance(ticket, str)
+                    and ticket
+                    and wait_error is None
+                    and _box_ready_for(box, session_id)
+                )
+                if ready:
+                    async with client.tool_lock:
+                        if until is not None and clock() >= deadline:
+                            # The lock was held past the end: no claim out of
+                            # budget; the caller releases the ticket.
+                            return out_of_time()
+                        join_task = asyncio.create_task(
+                            client.session_box_status(
+                                wait=True, ticket=ticket, claim=True
+                            )
+                        )
+                        try:
+                            claimed = await asyncio.shield(join_task)
+                        except ToolError as error:
+                            if str(error) not in BOX_READ_LOST:
+                                raise
+                            claimed, lost = None, str(error)
+                    answered = _box_from_status(claimed)
+                    if isinstance(claimed, dict) and _box_failed_read(answered) is None:
+                        box = last_plain_box = answered
+                        if (
+                            claimed.get("box_wait_error") is None
+                            and claimed.get("box_claimed") is not False
+                            and not _box_held_by_another(box, session_id)
+                        ):
+                            if until is not None and clock() >= deadline:
+                                # Claimed too late: the caller releases the
+                                # ticket, and with it the claim.
+                                return out_of_time()
+                            return {"ok": True, "ticket": ticket, "box": box}
+                    # A claim without a good answer may have landed; the next
+                    # join's touch says so.
             remaining = deadline - clock()
             if remaining <= 0.0:
-                ended: dict[str, Any] = {"ok": False, "ticket": ticket, "box": box}
-                if lost is not None and until is None:
-                    # The last read was lost: the box state is not known.
-                    # A re-queue (until) answers with the refusal it proved.
-                    ended["error"] = lost
-                return ended
+                return out_of_time()
             await sleeper(min(poll, remaining))
     except BaseException:
         with anyio.CancelScope(shield=True):
@@ -8498,7 +8555,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "with the full session id. A client that is still polling is "
             "client_already_polling. "
             "port_scan_unknown means the daemon could not read the socket "
-            "table: fix the host, waiting does not help. "
+            "table for 10 s in a row while the call waited: fix the host, "
+            "waiting longer does not help. "
             f"0 is the immediate reject. wait_for_box_s must be <= "
             f"{BOX_WAIT_MAX_S:g}. Choose port= from "
             "session_status.box.ports_in_use. width/height are copied into "
@@ -8648,6 +8706,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         clock = client._time_fn
         started = time.monotonic()
         box_ticket: str | None = None
+        # The box that gave the turn.
+        turn_box: object = None
         claim_task: asyncio.Task[None] | None = None
         caller_session = str(getattr(client.identity, "session_id", "") or "") or None
         # An opt-in that the project, the mode or the daemon does not admit is
@@ -8856,7 +8916,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     # This call extends the caller's own run. The FIFO is for
                     # a fresh launch, and adopt is the lease, not a refusal.
                     cannot = None
-                if cannot is not None:
+                if cannot is not None and peeked.get("port_scan_known") is not False:
+                    # A first look that could not read the UDP ports is not a
+                    # refusal: the wait reads again like it does over a busy box.
                     failed = _failed_active_run_result(
                         project=project,
                         mode=mode,
@@ -8865,8 +8927,6 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         caller_session=caller_session,
                         port=port,
                     )
-                    if peeked.get("port_scan_known") is False:
-                        failed["error_code"] = "port_scan_unknown"
                     if cannot in {"own_run", "adopt"}:
                         failed["reason"] = cannot
                     return annotated(failed)
@@ -8879,25 +8939,27 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     peeked_status if isinstance(peeked_status, dict) else {}
                 )
             # An eligible client extension does not wait out the server it keeps.
-            skip_box_wait = extension_exempt(peeked) if wait_s > 0.0 or on_busy == "queue" else False
+            skip_box_wait = (
+                (wait_s > 0.0 or on_busy == "queue")
+                and _box_failed_read(peeked) is None
+                and extension_exempt(peeked)
+            )
             if not skip_box_wait and (on_busy == "queue" or wait_s > 0.0):
                 await report("queued", "waiting for box")
                 wait_budget = wait_s
-                abort = None
                 if on_busy == "queue":
                     wait_budget = wait_s if wait_s > 0.0 else BOX_WAIT_MAX_S
-                    session_for_wait = caller_session
 
-                    def abort(box: dict[str, Any]) -> object:
-                        reason = _box_wait_cannot_help(
-                            box, caller_session=session_for_wait, port=port
+                # A call that only replaces the client of its own run leaves
+                # the FIFO; a plain wait ends for no other reason.
+                def abort(box: dict[str, Any]) -> object:
+                    if extension_exempt(box):
+                        return BOX_WAIT_EXTENSION
+                    if on_busy == "queue":
+                        return _box_wait_cannot_help(
+                            box, caller_session=caller_session, port=port
                         )
-                        if (
-                            reason in {"own_run", "adopt"}
-                            and extension_exempt(box)
-                        ):
-                            return None
-                        return reason
+                    return None
 
                 box_wait_deadline = clock() + wait_budget
                 waited = await execute_wait_for_box(
@@ -8906,18 +8968,26 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 ticket = waited.get("ticket")
                 box_ticket = ticket if isinstance(ticket, str) else None
                 if not waited.get("ok"):
-                    failed = _failed_active_run_result(
-                        project=project,
-                        mode=mode,
-                        box=waited.get("box"),
-                        started=started,
-                        caller_session=caller_session,
-                        port=port,
-                    )
-                    if waited.get("error") is None:
-                        failed.update(_retail_box_fields(waited.get("box")))
-                    return annotated(wait_failed(waited, failed))
+                    if waited.get("error") == BOX_WAIT_EXTENSION:
+                        # A good read shows this call replaces the client of
+                        # its own run: leave the FIFO and launch as if it had
+                        # not waited.
+                        await release_box()
+                        box_wait_deadline = None
+                    else:
+                        failed = _failed_active_run_result(
+                            project=project,
+                            mode=mode,
+                            box=waited.get("box"),
+                            started=started,
+                            caller_session=caller_session,
+                            port=port,
+                        )
+                        if waited.get("error") is None:
+                            failed.update(_retail_box_fields(waited.get("box")))
+                        return annotated(wait_failed(waited, failed))
                 if box_ticket:
+                    turn_box = waited.get("box")
                     claim_task = asyncio.create_task(
                         _heartbeat_box_claim(client, box_ticket)
                     )
@@ -8991,9 +9061,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                             port=port,
                         )
                     )
-                if box.get("reason") == "box_queue_unreadable":
+                if box.get("reason") == "box_queue_unreadable" and not (
+                    box_ticket and target is None
+                ):
                     # An unreadable shared queue occupies the box. Takeover
-                    # must not evict, and the launch must not spawn.
+                    # must not evict, and the launch must not spawn. A call
+                    # that holds the turn needs no eviction: the daemon reads
+                    # the queue again before it starts anything.
                     return annotated(
                         _failed_active_run_result(
                             project=project,
@@ -9114,8 +9188,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     isinstance(result, dict)
                     and result.get("build_completed") is True
                 )
-            # The box this launch was admitted over, read under the same lock.
-            admitted_box: object = box
+            # The box this launch was admitted over: the one that gave it the
+            # turn, or the look above for a call that did not wait.
+            admitted_box: object = turn_box or box
             # The box read after a refusal, while this call still holds any
             # claim of its own: a holder seen here took the box during the call.
             box_now: dict[str, Any] | None = None
