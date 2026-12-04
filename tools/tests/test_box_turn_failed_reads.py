@@ -155,6 +155,23 @@ class NothingStartsOnAFailedRead(unittest.TestCase):
                 self.assertEqual([entry["ticket"] for entry in wait.entries()], [turn.ticket])
 
 
+class TwoThatArriveTogether(unittest.TestCase):
+    def test_the_one_that_claims_first_starts_and_the_other_one_waits(self) -> None:
+        with Wait() as wait:
+            locks: list[float] = []
+
+            def lock() -> None:
+                # The queue is empty when this process looks, and the other one claims just before it does.
+                locks.append(wait.clock.elapsed)
+                if len(locks) == 2:
+                    wait.other_claims()
+
+            wait.faults["lock"] = lock
+            wait.plan(3.0, wait.other_leaves)
+            self.assertIsNone(wait.turn().wait_turn())
+            self.assertGreaterEqual(wait.clock.elapsed, 3.0)
+
+
 class ReadsThatKeepFailing(unittest.TestCase):
     def test_after_10_s_in_a_row_it_leaves_and_says_which_read(self) -> None:
         for what, (read, fail) in {**SCANS, **QUEUE}.items():
@@ -301,6 +318,18 @@ class TheEndOfTheWait(unittest.TestCase):
                 fail(wait, lambda wait=wait: wait.between(1.0, 3.0))
                 code, line = wait.main(["not-started"], wait_s=5.0)
                 self.assertEqual((code, line), (75, {"box_turn": "wait_expired", "exit": 75}))
+
+    def test_a_claim_that_comes_after_the_end_does_not_start(self) -> None:
+        with Wait() as wait:
+
+            def slow_scan() -> list[dict]:
+                wait.clock.elapsed += 2.0
+                return FREE_NAMES
+
+            wait.names = slow_scan
+            code, line = wait.main(["not-started"], wait_s=1.0)
+            self.assertEqual((code, line), (75, {"box_turn": "wait_expired", "exit": 75}))
+            self.assertEqual(wait.entries(), [])
 
     def test_a_short_wait_without_one_good_read_is_unreadable(self) -> None:
         for what, (read, fail) in {**SCANS, **QUEUE}.items():
