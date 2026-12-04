@@ -11,9 +11,13 @@ Frozen before the fix:
      the entry says "unknown".
   2. Whatever a reader answers, an entry holds only the words of the contract, as
      plain strings, and no answer can raise out of step().
+  3. The names of the keys (FocusFns.switch_key_names) are read the same way: when
+     a poll that saw a switch key down has read and decided everything else, and
+     without the guard's lock. A steal logged by that poll gets the names of that
+     poll; a later poll does not change them.
 
-One test starts a thread: it checks that another thread is not kept waiting. No test
-touches the desktop or sends input.
+Two tests start a thread: they check that another thread is not kept waiting. No
+test touches the desktop or sends input.
 """
 from __future__ import annotations
 
@@ -56,8 +60,11 @@ class Desk(FakeDesktop):
         self.key_names: tuple = ()
         self.kinds: dict[int, object] = {}
         self.on_kind = None
+        self.on_names = None
 
     def switch_key_names(self):
+        if self.on_names is not None:
+            self.on_names()
         return self.key_names
 
     def window_kind(self, hwnd: int):
@@ -245,6 +252,22 @@ class LateKindReaderTest(_Case):
         self.assertEqual(seen[1]["returned"], 1)
         self.assertEqual(entry["prev_window"], "app")
 
+    def test_a_poll_that_fails_after_logging_a_steal_still_reads_the_kind(
+        self,
+    ) -> None:
+        guard = self.guard()
+
+        def broken() -> float:
+            raise OSError("no idle time")
+
+        guard.fns = replace(guard.fns, idle_s=broken)
+        self.desk.steal(CLIENT)
+        with self.assertRaises(OSError):
+            self.tick(guard)
+        (entry,) = steals(guard)
+        self.assertEqual(entry["prev_window"], "app")
+        self.assertEqual(self.desk.calls, [("kind", PERSON)])
+
     def test_an_exception_of_a_poll_still_leaves_it(self) -> None:
         guard = self.guard()
 
@@ -254,6 +277,157 @@ class LateKindReaderTest(_Case):
         guard.fns = replace(guard.fns, foreground=broken)
         with self.assertRaises(OSError):
             self.tick(guard)
+
+
+class LateNamesReaderTest(_Case):
+    """The names of the keys are evidence too, read when the poll is over."""
+
+    def press_and_steal(self, guard: FocusGuard, names) -> dict:
+        """A switch key goes down and DayZ takes the front before the next poll."""
+        self.desk.keys = True
+        self.desk.key_names = names
+        self.desk.steal(CLIENT)
+        self.tick(guard)
+        (entry,) = steals(guard)
+        return entry
+
+    def test_the_names_are_read_when_the_poll_has_decided(self) -> None:
+        guard = self.guard()
+        seen: list[list[dict]] = []
+        self.desk.on_names = lambda: seen.append(steals(guard))
+        entry = self.press_and_steal(guard, ("alt",))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(seen[0]), 1, "the names were read before the steal")
+        (during,) = seen[0]
+        self.assertEqual(during["outcome"], "user_switched")
+        self.assertIn(during["keys"], KEY_LABELS)
+        self.assertEqual(entry["keys"], "alt")
+
+    def test_a_names_reader_that_hangs_does_not_keep_other_threads_waiting(
+        self,
+    ) -> None:
+        guard = self.guard()
+        seen: list[dict] = []
+        in_time: list[bool] = []
+        threads: list[threading.Thread] = []
+
+        def hangs() -> None:
+            def ask() -> None:
+                seen.append(guard.evidence())
+                seen.append(guard.summary())
+
+            thread = threading.Thread(target=ask, daemon=True)
+            threads.append(thread)
+            thread.start()
+            thread.join(WAIT_S)
+            in_time.append(not thread.is_alive())
+
+        self.desk.on_names = hangs
+        self.addCleanup(lambda: [thread.join(WAIT_S) for thread in threads])
+        entry = self.press_and_steal(guard, ("alt", "tab"))
+        self.assertEqual(
+            in_time, [True], "evidence() and summary() waited for the reader"
+        )
+        (during,) = [item for item in seen[0]["entries"] if item["kind"] == "steal"]
+        self.assertEqual(during["outcome"], "user_switched")
+        self.assertEqual(seen[1]["user_switched"], 1)
+        self.assertEqual(entry["keys"], "alt+tab")
+
+    def test_a_steal_at_the_first_poll_of_a_press_has_the_names_of_that_poll(
+        self,
+    ) -> None:
+        for names, label in (
+            (("alt",), "alt"),
+            (("tab", "alt"), "alt+tab"),
+            (("win",), "win"),
+            ((), "unknown"),
+        ):
+            with self.subTest(names=names):
+                self.setUp()
+                guard = self.guard()
+                entry = self.press_and_steal(guard, names)
+                self.assertEqual(entry["outcome"], "user_switched")
+                self.assertEqual(entry["keys"], label)
+                self.assertEqual(entry["key_down_s"], 0.0)
+
+    def test_the_poll_of_the_steal_adds_its_names_to_those_of_the_press(self) -> None:
+        guard = self.guard()
+        self.desk.keys = True
+        self.desk.key_names = ("alt",)
+        self.tick(guard)
+        self.desk.key_names = ("tab",)
+        self.desk.steal(CLIENT)
+        self.tick(guard)
+        (entry,) = steals(guard)
+        self.assertEqual(entry["keys"], "alt+tab")
+
+    def test_names_seen_after_the_steal_do_not_reach_its_entry(self) -> None:
+        guard = self.guard()
+        entry = self.key_steal(guard, ("alt",))
+        self.assertEqual(entry["keys"], "alt")
+        self.desk.key_names = ("alt", "tab")
+        self.tick(guard)  # the key is still down and DayZ is still in front
+        (entry,) = steals(guard)
+        self.assertEqual(entry["keys"], "alt")
+
+    def test_a_new_press_after_the_steal_does_not_reach_its_entry(self) -> None:
+        guard = self.guard()
+        self.desk.keys = True
+        self.desk.key_names = ("alt",)
+        self.tick(guard)
+        self.desk.keys = False
+        self.desk.steal(CLIENT)
+        self.tick(guard)  # released: the steal is logged with the names of the press
+        (entry,) = steals(guard)
+        self.assertEqual(entry["keys"], "alt")
+        self.desk.keys = True
+        self.desk.key_names = ("win",)
+        self.tick(guard)  # a new press while DayZ is still in front
+        (entry,) = steals(guard)
+        self.assertEqual(entry["keys"], "alt")
+
+    def test_the_names_are_asked_once_for_each_poll_that_saw_a_key_down(self) -> None:
+        guard = self.guard()
+        asked: list[int] = []
+        self.desk.on_names = lambda: asked.append(1)
+        self.tick(guard)  # no key down: not asked
+        self.assertEqual(len(asked), 0)
+        self.desk.keys = True
+        self.desk.key_names = ("alt",)
+        self.tick(guard)
+        self.tick(guard)
+        self.assertEqual(len(asked), 2)
+        self.desk.keys = False
+        self.desk.steal(CLIENT)
+        self.tick(guard)  # released: the steal keeps the names of the press
+        self.tick(guard)
+        self.assertEqual(len(asked), 2)
+        (entry,) = steals(guard)
+        self.assertEqual(entry["outcome"], "user_switched")
+        self.assertEqual(entry["keys"], "alt")
+
+    def test_a_poll_that_fails_after_a_key_was_seen_still_reads_the_names(
+        self,
+    ) -> None:
+        guard = self.guard()
+        asked: list[int] = []
+        self.desk.on_names = lambda: asked.append(1)
+        self.desk.keys = True
+        self.desk.key_names = ("win",)
+
+        def broken() -> int:
+            raise OSError("no foreground")
+
+        good = guard.fns
+        guard.fns = replace(good, foreground=broken)
+        with self.assertRaises(OSError):
+            self.tick(guard)
+        self.assertEqual(len(asked), 1)
+        guard.fns = good
+        self.desk.steal(CLIENT)
+        self.tick(guard)
+        (entry,) = steals(guard)
+        self.assertEqual(entry["keys"], "win")
 
 
 class OddAnswerTest(_Case):
@@ -286,7 +460,7 @@ class OddAnswerTest(_Case):
                 entry = self.plain_steal(guard)
                 self.assertEqual(entry["outcome"], "returned")
                 self.assertIs(type(entry["prev_window"]), str)
-                self.assertIn(entry["prev_window"], WINDOW_KINDS)
+                self.assertEqual(entry["prev_window"], "unknown")
                 dumped = json.dumps(guard.evidence())
                 self.assertNotIn("CabinetWClass", dumped)
                 self.assertNotIn("Shell_TrayWnd", dumped)
@@ -302,13 +476,15 @@ class OddAnswerTest(_Case):
                 self.assertEqual(entry["prev_window"], answer)
 
     def test_only_the_names_of_the_contract_reach_keys(self) -> None:
-        for names in (
-            (_Claiming("secret"),),
-            (_Late("alt"),),
-            (_Raising("alt"),),
-            ("alt", _Claiming("secret")),
-            ("ctrl",),
-            (7, None, ["alt"]),
+        for names, label in (
+            ((_Claiming("secret"),), "unknown"),
+            ((_Claiming("alt"),), "unknown"),
+            ((_Late("alt"),), "unknown"),
+            ((_Raising("alt"),), "unknown"),
+            (("alt", _Claiming("secret")), "alt"),
+            ((_Raising("tab"), "win"), "win"),
+            (("ctrl",), "unknown"),
+            ((7, None, ["alt"]), "unknown"),
         ):
             with self.subTest(names=repr(names)):
                 self.setUp()
@@ -317,6 +493,7 @@ class OddAnswerTest(_Case):
                 self.assertEqual(entry["outcome"], "user_switched")
                 self.assertIs(type(entry["keys"]), str)
                 self.assertIn(entry["keys"], KEY_LABELS)
+                self.assertEqual(entry["keys"], label)
                 self.assertNotIn("secret", json.dumps(guard.evidence()))
                 self.assertNotIn("ctrl", json.dumps(guard.evidence()))
                 self.tick(guard)  # a later poll of the same press does not fail either
