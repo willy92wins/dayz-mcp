@@ -7832,21 +7832,32 @@ async def execute_wait_for_box(
                     ticket is None or join_task.done()
                 ):
                     try:
-                        status = await join_task
-                    except ToolError as error:
-                        status = None
-                        if str(error) == "daemon_unavailable":
-                            # It never went out: it queued nothing.
-                            unseen = False
+                        await join_task
                     except (Exception, asyncio.CancelledError):
-                        status = None
-                    else:
-                        # Its answer is seen: a ticket it queued is read here.
-                        unseen = False
-                        if isinstance(status, dict):
-                            next_ticket = status.get("box_ticket")
-                            if isinstance(next_ticket, str) and next_ticket:
-                                ticket = next_ticket
+                        pass
+            # How that request ended is read from the request, not from the
+            # wait for it: a cancellation that comes once the request has
+            # ended would keep its answer from that wait.
+            if (
+                join_task is not None
+                and join_task.done()
+                and not join_task.cancelled()
+            ):
+                join_error = join_task.exception()
+                if join_error is None:
+                    # Its answer is seen: a ticket it queued is read here.
+                    unseen = False
+                    status = join_task.result()
+                    if isinstance(status, dict):
+                        next_ticket = status.get("box_ticket")
+                        if isinstance(next_ticket, str) and next_ticket:
+                            ticket = next_ticket
+                elif (
+                    isinstance(join_error, ToolError)
+                    and str(join_error) == "daemon_unavailable"
+                ):
+                    # It never went out: it queued nothing.
+                    unseen = False
             # Without a ticket, leave-session only for a join whose answer
             # this wait has not seen; otherwise there is nothing of its own
             # to sweep.
