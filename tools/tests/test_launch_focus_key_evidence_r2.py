@@ -499,6 +499,22 @@ class OddAnswerTest(_Case):
                 self.tick(guard)  # a later poll of the same press does not fail either
                 self.assertTrue(guard.armed)
 
+    def test_names_given_before_an_answer_fails_are_kept(self) -> None:
+        def names():
+            yield "alt"
+            raise ValueError("no more names")
+
+        def fresh() -> None:
+            self.desk.key_names = names()
+
+        guard = self.guard()
+        self.desk.on_names = fresh
+        entry = self.key_steal(guard, ())
+        self.assertEqual(entry["outcome"], "user_switched")
+        self.assertEqual(entry["keys"], "alt")
+        self.tick(guard)
+        self.assertTrue(guard.armed)
+
     def test_plain_names_are_kept(self) -> None:
         guard = self.guard()
         entry = self.key_steal(guard, ("tab", "alt"))
