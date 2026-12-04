@@ -816,11 +816,17 @@ def admit(
 
 
 def claim_refresh_keeps(payload: object) -> bool:
-    """The claim heartbeat keeps the launch only while the answer says so."""
+    """The claim heartbeat keeps the launch unless the answer says it is gone.
+
+    A refresh that could not be written leaves the claim as it was: the next
+    refresh tries again.
+    """
 
     if not isinstance(payload, dict):
         return True
     error = payload.get("box_wait_error")
+    if error == "box_queue_unreadable":
+        return True
     if error in {"box_ticket_invalid", "box_wait_cancelled"}:
         return False
     if payload.get("box_ticket") is None and error:

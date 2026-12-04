@@ -23,10 +23,10 @@ Call `session_status` and inspect `box.occupied`:
    - **`error_code="active_run_exists"`**: read `reason`. With `queue_offer` null these are terminal (stop, do not re-queue):
      - `port_in_use_foreign`: a process outside the managed runs holds your `port`; pick a port in neither `ports_in_use` nor `foreign_ports_all`, or wait for its holder to exit.
      - `box_reserved`, or `own_run`.
-     - `box_queue_unreadable` (shared queue file unreadable; box stays occupied and `takeover` is not offered).
+     - `box_queue_unreadable` (the shared queue file could not be read, for 10 s in a row if the call waited; box stays occupied and `takeover` is not offered).
    - **`error_code="run_protected"`**: an ownerless `RUNNING_IDLE` launched by another session cannot be evicted even with `takeover=true`. Terminal unless `queue_offer` is actionable (see above).
    - **`error_code="takeover_required"`**: a foreign run holds the box. Never pass `takeover=true` to evict someone else's run; terminal unless `queue_offer` is actionable (see above).
-   - **`error_code="port_scan_unknown"`**: the host socket table could not be read; waiting cannot fix it. Terminal.
+   - **`error_code="port_scan_unknown"`**: the call waited and could not read the host socket table for 10 s in a row; waiting longer cannot fix it. Terminal.
    - **`error_code="box_queue_saturated"`**: the FIFO cap is full (transient). Retry within the 1800 s deadline with a bounded `wait_for_box_s`.
 4. If a queued launch hits `m1.espera` or loses the box during build, `dayz_test_run(..., on_busy="queue")` re-enters the FIFO automatically within the remaining wait budget and marks `box_requeued: true` on the reply.
 5. To cancel a `STARTING` launch from the same session when `run_id` is not yet known, call `dayz_test_stop` without `run_id`; if cancellation cannot settle within its bound, it fails closed with `launch_cancel_pending`.
