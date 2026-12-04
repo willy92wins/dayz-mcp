@@ -440,6 +440,92 @@ class TwoCallsOfOneSession(unittest.TestCase):
         self.assertEqual(box.queue(), [("me", "claimed")])
 
 
+class _Loop(asyncio.SelectorEventLoop):
+    """A loop with a clock that a test moves, so the 5 s of a clean-up end when the test says so."""
+
+    now = 0.0
+
+    def time(self) -> float:
+        return self.now
+
+
+class ACancelledCall(unittest.TestCase):
+    """Somebody cancels a call during its first request: it leaves with the place that the request got (cf8f)."""
+
+    def cancelled(
+        self, box: Box, *, again: bool = False, clean_up_ends_after: int | None = None
+    ) -> list[dict[str, object]]:
+        """The call from its start to its end, and what it sent to the daemon.
+
+        ``again``: a second cancellation comes once that request has ended and before the call goes on.
+        ``clean_up_ends_after``: the 5 s of its clean-up end that many turns of the loop after the first one.
+        """
+        sent: list[dict[str, object]] = []
+        request = box.client._control_with_lazy_spawn
+        loop = _Loop()
+        self.addCleanup(loop.close)
+
+        async def call() -> None:
+            task = asyncio.ensure_future(box._wait(box.client, 60.0))
+
+            async def control(_call: object, *arguments: object) -> dict[str, object]:
+                first = not sent
+                sent.append(dict(arguments[1]))  # type: ignore[call-overload]
+                try:
+                    return await request(_call, *arguments)
+                finally:
+                    if first and again:
+                        # Asked for before the request ends, so it comes before the call goes on.
+                        loop.call_soon(task.cancel)
+
+            box.client._control_with_lazy_spawn = control  # type: ignore[method-assign]
+            while not sent:
+                await asyncio.sleep(0)
+            task.cancel()
+            if clean_up_ends_after is not None:
+                for _turn in range(clean_up_ends_after):
+                    await asyncio.sleep(0)
+                loop.now += 5.0
+            for _turn in range(200):
+                if task.done():
+                    break
+                await asyncio.sleep(0)
+            self.assertTrue(task.done(), "the call does not end")
+            self.assertTrue(task.cancelled(), "the call does not end as a cancelled one")
+
+        loop.run_until_complete(call())
+        return sent
+
+    def test_it_leaves_with_its_place_when_it_is_cancelled_again_as_that_request_ends(self) -> None:
+        box = Box(self)
+        box.opens()
+        # The answer takes its time, so the call is cleaning up when it comes.
+        box.fails(BACK, request="touch", times=1)
+        sent = self.cancelled(box, again=True)
+        [ticket] = box.tickets
+        self.assertEqual(sent, [{"box_wait": True}, {"box_wait_done": True, "box_ticket": ticket}])
+        self.assertEqual((box.queue(), box.client._box_places), ([], set()))
+
+    def test_it_asks_for_nothing_when_that_request_never_went_out(self) -> None:
+        box = Box(self)
+        box.opens()
+        for what in (LATE, "daemon_unavailable"):
+            box.fails(what, request="touch", times=1)
+        sent = self.cancelled(box, again=True)
+        self.assertEqual(sent, [{"box_wait": True}])
+        self.assertEqual((box.queue(), box.client._box_places), ([], set()))
+
+    def test_it_leaves_no_place_behind_whenever_the_time_of_its_clean_up_ends(self) -> None:
+        # Before the answer of that request, in its turn of the loop and after it.
+        for turns in range(10):
+            with self.subTest(turns=turns):
+                box = Box(self)
+                box.opens()
+                box.fails(BACK, request="touch", times=1)
+                self.cancelled(box, clean_up_ends_after=turns)
+                self.assertEqual((box.queue(), box.client._box_places), ([], set()))
+
+
 class TheCall(unittest.TestCase):
     """``dayz_test_run`` over the same box."""
 
