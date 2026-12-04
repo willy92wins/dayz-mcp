@@ -105,6 +105,9 @@ class Wait:
     def plan(self, at: float, action: Callable[[], None]) -> None:
         self._plans.append((at, action))
 
+    def other_waits(self) -> None:
+        self._other(claim=False, done=False)
+
     def other_claims(self) -> None:
         self._other(claim=True, done=False)
 
@@ -186,3 +189,80 @@ class Wait:
                 ["run", "--purpose", "wait", "--holder", "me", "--wait-s", str(wait_s), "--", *command]
             )
         return code, json.loads(stderr.getvalue().strip().split("\n")[-1])
+
+
+# --- how each read can fail -----------------------------------------------------------------------------------------
+
+
+def refused() -> PermissionError:
+    return PermissionError(13, "The process cannot access the file because it is being used by another process")
+
+
+def answer(value: object) -> object:
+    if isinstance(value, BaseException):
+        raise value
+    return value
+
+
+def break_names(wait: Wait, broken: object, during: Callable[[], bool]) -> None:
+    good = wait.names
+    wait.names = lambda: answer(broken) if during() else good()
+
+
+def break_udp(wait: Wait, broken: object, during: Callable[[], bool]) -> None:
+    good = wait.udp
+    wait.udp = lambda: answer(broken) if during() else good()
+
+
+def break_queue(wait: Wait, kind: str, make: Callable[[], object], during: Callable[[], bool]) -> None:
+    wait.faults[kind] = lambda: make() if during() else None
+
+
+Fault = Callable[[Wait, Callable[[], bool]], None]
+
+# What the last line calls each failure, and how to cause it while ``during()`` is true.
+SCANS: dict[str, tuple[str, Fault]] = {
+    "the process list is not known": (
+        "dayz_processes",
+        lambda wait, during: break_names(wait, [{"known": False, "processes": []}], during),
+    ),
+    "one of the two process lists is not a list": (
+        "dayz_processes",
+        lambda wait, during: break_names(wait, [*FREE_NAMES, {"known": True, "processes": None}], during),
+    ),
+    "the process list cannot be asked for": (
+        "dayz_processes",
+        lambda wait, during: break_names(wait, refused(), during),
+    ),
+    "the UDP table is not known": (
+        "udp_ports",
+        lambda wait, during: break_udp(wait, {"known": False, "holders": []}, during),
+    ),
+    "the UDP table is not a table": (
+        "udp_ports",
+        lambda wait, during: break_udp(wait, {"known": True, "holders": [7]}, during),
+    ),
+    "the UDP table cannot be asked for": ("udp_ports", lambda wait, during: break_udp(wait, refused(), during)),
+    "a UDP port of a process without a name": ("udp_holder", lambda wait, during: break_udp(wait, UNNAMED_UDP, during)),
+}
+QUEUE: dict[str, tuple[str, Fault]] = {
+    "the queue cannot be read": (
+        "box_queue",
+        lambda wait, during: break_queue(wait, "read", lambda: "unreadable", during),
+    ),
+    "the queue cannot be written": ("box_queue", lambda wait, during: break_queue(wait, "write", refused, during)),
+    "the temporary file of the queue changed": (
+        "box_queue",
+        lambda wait, during: break_queue(wait, "write", lambda: RuntimeError("atomic_temporary_changed"), during),
+    ),
+    "the queue is written and the write still fails": (
+        "box_queue",
+        lambda wait, during: break_queue(
+            wait, "write done", lambda: RuntimeError("atomic_replace_identity_mismatch"), during
+        ),
+    ),
+    "the lock of the queue does not come": (
+        "box_queue",
+        lambda wait, during: break_queue(wait, "lock", lambda: TimeoutError("box_queue_lock_timeout"), during),
+    ),
+}
