@@ -67,6 +67,18 @@ STEAL_KEYS = {
     "detect_window",
     "press_rule_switched",
 }
+# The 5fe3 measurement adds these to a steal entry. test_launch_focus_key_evidence.py
+# pins each of them; the tests here go on pinning the fields above.
+KEY_EVIDENCE_KEYS = {
+    "front_s",
+    "front_open",
+    "keys",
+    "key_down_s",
+    "window_n",
+    "prev_window",
+    "prev_front_s",
+}
+STEAL_KEYS |= KEY_EVIDENCE_KEYS
 CATEGORIES = {"run", "person", "other", "none"}
 OUTCOMES = {
     "pending",
@@ -134,7 +146,7 @@ class _GuardCase(unittest.TestCase):
         return at
 
     def assert_entry(self, entry: dict, expected: dict) -> None:
-        self.assertEqual(set(entry), set(expected))
+        self.assertEqual(set(entry) - KEY_EVIDENCE_KEYS, set(expected))
         for key, want in expected.items():
             got = entry[key]
             if isinstance(want, float):
