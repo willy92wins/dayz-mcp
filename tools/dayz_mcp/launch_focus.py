@@ -695,6 +695,9 @@ class FocusGuard:
             names_entry = self._names_entry
             self._names_pending = False
             self._names_entry = None
+            # No reader is asked while a window waits to be shown again.
+            if self._fence:
+                return
             pending = self._kind_pending
             self._kind_pending = None
         if names_wanted:
