@@ -46,6 +46,8 @@ class Command:
 
     def send_signal(self, _signal: int) -> None:
         if self.poll() is None:
+            # It shares the stderr of box_turn until it is stopped.
+            print('"the command is stopped"', file=sys.stderr)
             self.stopped = True
             self.returncode = 1
 
@@ -152,11 +154,13 @@ class TheQueueDropsTheClaim(unittest.TestCase):
         # A reset of the queue, or 10 minutes without a refresh.
         with Hold() as hold:
             hold.plan(3.0, hold.drops_me)
+            # One refresh later, and for good.
+            hold.plan(3.4, hold.note_owner)
             hold.plan(8.0, hold.note_owner)
             self.assertEqual(hold.run(), RAN)
             self.assertFalse(hold.command.stopped)
             self.assertEqual({place.state for place in hold.places}, {"claimed"})
-            self.assertEqual(hold.owners, [Command.pid])
+            self.assertEqual(hold.owners, [Command.pid, Command.pid])
             self.assertEqual(hold.entries(), [])
 
     def test_it_is_one_turn_also_when_the_queue_fails_while_it_is_taken_again(self) -> None:
@@ -201,6 +205,7 @@ class TheQueueDropsTheClaim(unittest.TestCase):
             hold.plan(3.0, hold.other_waits)
             self.assertEqual(hold.run(), RAN)
             self.assertFalse(hold.command.stopped)
+            self.assertEqual((hold.places[-1].position, hold.places[-1].state), (2, "waiting"))
             self.assertEqual([entry["holder"] for entry in hold.entries()], ["other"])
 
     def test_the_turn_is_taken_again_when_the_next_one_leaves(self) -> None:
@@ -225,6 +230,16 @@ class TheQueueDropsTheClaim(unittest.TestCase):
                 self.assertGreaterEqual(hold.clock.elapsed, claims_at)
                 self.assertLess(hold.clock.elapsed, claims_at + 2.0)
                 self.assertEqual([entry["holder"] for entry in hold.entries()], ["other"])
+
+    def test_a_lost_turn_leaves_nothing_in_the_queue(self) -> None:
+        # Its new place reached the disk but the answer was lost, and then the next one claimed.
+        with Hold() as hold:
+            hold.plan(3.0, hold.drops_me)
+            hold.plan(3.0, hold.other_waits)
+            QUEUE["the queue is written and the write still fails"][1](hold, hold.running(3.0, 3.4))
+            hold.plan(3.4, hold.other_claims)
+            self.assertEqual(hold.run(), (70, {"box_turn": "claim_lost", "exit": 70}))
+            self.assertEqual([entry["holder"] for entry in hold.entries()], ["other"])
 
 
 class ARealCommand(unittest.TestCase):
