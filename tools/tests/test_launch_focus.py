@@ -899,6 +899,8 @@ class RealBindingTest(unittest.TestCase):
             GetCursorPos=_Call(cursor_pos),
             WindowFromPoint=_Call(from_point),
             GetAncestor=_Call(0x70),
+            GetShellWindow=_Call(0x90),
+            GetClassNameW=_Call(0),
         )
         kernel32 = SimpleNamespace(GetTickCount=_Call(3500))
         libraries = {"user32": user32, "kernel32": kernel32}
@@ -932,6 +934,11 @@ class RealBindingTest(unittest.TestCase):
                 "GetCursorPos": ([ctypes.POINTER(wintypes.POINT)], wintypes.BOOL),
                 "WindowFromPoint": ([wintypes.POINT], hwnd),
                 "GetAncestor": ([hwnd, wintypes.UINT], hwnd),
+                "GetShellWindow": ([], hwnd),
+                "GetClassNameW": (
+                    [hwnd, wintypes.LPWSTR, ctypes.c_int],
+                    ctypes.c_int,
+                ),
             },
         )
         self.assertEqual(
