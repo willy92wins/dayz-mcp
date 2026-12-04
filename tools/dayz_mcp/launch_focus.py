@@ -28,7 +28,9 @@ cursor read when the steal is detected not the person window), then a previous
 window to give back to, then presence (idle_s greater than PRESENT_S), then the
 attempt limit, then identity (verify), and only then the give-back. The window
 at the press is recorded with its provenance, for the evidence only, and what a
-rule based on the press would have decided is logged, never applied. Intent and
+rule based on the press would have decided is logged, never applied. Each steal
+also records how long a run window kept the front, the switch keys of the last
+press, which run window took the front, and what was in front before it. Intent and
 presence are heuristics: PRESENT_S is a presence heuristic, not a promise that
 Windows grants the foreground.
 
@@ -58,6 +60,9 @@ SW_SHOWNOACTIVATE = 4
 GA_ROOT = 2
 MOUSE_BUTTONS = (0x01, 0x02, 0x04, 0x05, 0x06)
 SWITCH_KEYS = (0x12, 0x5B, 0x5C)
+SWITCH_KEY_NAMES = ("alt", "win", "tab")
+SWITCH_KEY_VKS = {"alt": (0x12,), "win": (0x5B, 0x5C), "tab": (0x09,)}
+SHELL_APP_CLASSES = ("CabinetWClass", "ExploreWClass", "ApplicationFrameWindow")
 LOG_MAX = 16
 
 
@@ -80,6 +85,8 @@ class FocusFns:
     mouse_down: Callable[[], bool]
     switch_keys_down: Callable[[], bool]
     cursor_window: Callable[[], int]
+    switch_key_names: Callable[[], Iterable[str]] | None = None
+    window_kind: Callable[[int], str] | None = None
 
 
 _REAL: FocusFns | None = None
@@ -112,6 +119,10 @@ def bind_real_win32() -> FocusFns:
     user32.WindowFromPoint.restype = wintypes.HWND
     user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
     user32.GetAncestor.restype = wintypes.HWND
+    user32.GetShellWindow.argtypes = []
+    user32.GetShellWindow.restype = wintypes.HWND
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
     kernel32.GetTickCount.argtypes = []
     kernel32.GetTickCount.restype = wintypes.DWORD
 
@@ -164,6 +175,24 @@ def bind_real_win32() -> FocusFns:
             return 0
         return int(user32.GetAncestor(hwnd, GA_ROOT) or 0)
 
+    def switch_key_names() -> tuple[str, ...]:
+        names = []
+        for name in SWITCH_KEY_NAMES:
+            if keys_down(SWITCH_KEY_VKS[name]):
+                names.append(name)
+        return tuple(names)
+
+    def window_kind(hwnd: int) -> str:
+        shell = user32.GetShellWindow()
+        shell_pid = window_pid(int(shell)) if shell else 0
+        pid = window_pid(hwnd)
+        class_name = ""
+        if shell_pid and pid == shell_pid:
+            buffer = ctypes.create_unicode_buffer(256)
+            if user32.GetClassNameW(hwnd, buffer, len(buffer)):
+                class_name = buffer.value
+        return classify_window(shell_pid, pid, class_name)
+
     return FocusFns(
         foreground=foreground,
         window_pid=window_pid,
@@ -175,6 +204,8 @@ def bind_real_win32() -> FocusFns:
         mouse_down=mouse_down,
         switch_keys_down=switch_keys_down,
         cursor_window=cursor_window,
+        switch_key_names=switch_key_names,
+        window_kind=window_kind,
     )
 
 
@@ -183,6 +214,18 @@ def real_win32() -> FocusFns:
     if _REAL is None:
         _REAL = bind_real_win32()
     return _REAL
+
+
+def classify_window(shell_pid: int, pid: int, class_name: str) -> str:
+    if not shell_pid or not pid:
+        return "unknown"
+    if pid != shell_pid:
+        return "app"
+    if not class_name:
+        return "unknown"
+    if class_name in SHELL_APP_CLASSES:
+        return "app"
+    return "shell"
 
 
 class FocusGuard:
@@ -230,6 +273,14 @@ class FocusGuard:
         self._press_longest_gap = 0.0
         self._prev_poll_at: float | None = None
         self._mouse_was_down = False
+        self._key_was_down = False
+        self._key_names: set[str] = set()
+        self._key_first: float | None = None
+        self._key_last: float | None = None
+        self._window_numbers: dict[int, int] = {}
+        self._person_since: float | None = None
+        self._front_entry: dict | None = None
+        self._front_at: float | None = None
         self._log: list[dict] = []
         self._dropped = 0
         self._in_steal = False
@@ -371,9 +422,12 @@ class FocusGuard:
             and self.fns.window_pid(self._person) in self._pids
         ):
             self._person = None
+            self._person_since = None
         if foreground_before:
             before = int(foreground_before)
             if self.fns.window_pid(before) not in self._pids:
+                if self._person != before:
+                    self._person_since = now
                 self._person = before
 
     def step(self) -> None:
@@ -403,16 +457,27 @@ class FocusGuard:
             if mouse_down:
                 self._last_mouse = now
             self._mouse_was_down = mouse_down
-            if self.fns.switch_keys_down():
+            keys_down = bool(self.fns.switch_keys_down())
+            if keys_down:
                 self._last_key = now
+                if not self._key_was_down:
+                    self._key_names = set()
+                    self._key_first = now
+                self._key_last = now
+                self._read_key_names()
+            self._key_was_down = keys_down
             fg = int(self.fns.foreground() or 0)
             is_run = fg != 0 and self.fns.window_pid(fg) in self._pids
             if not is_run:
+                self._close_front(now)
                 self._in_steal = False
                 if fg != 0:
+                    if self._person != fg:
+                        self._person_since = now
                     self._person = fg
                 return
             if self._in_steal:
+                self._touch_front(now)
                 return
             self._in_steal = True
             self._counters["steals"] += 1
@@ -440,6 +505,24 @@ class FocusGuard:
                 input_kind = "mouse"
             else:
                 input_kind = "none"
+            keys_label = self._keys_label()
+            key_down_s = (
+                round(self._key_last - self._key_first, 2)
+                if keys_label is not None
+                and self._key_first is not None
+                and self._key_last is not None
+                else None
+            )
+            if prev is None:
+                prev_kind = "none"
+                prev_front = None
+            else:
+                prev_kind = self._read_window_kind(prev)
+                prev_front = (
+                    round(now - self._person_since, 2)
+                    if self._person_since is not None
+                    else None
+                )
             steal_entry: dict = {
                 "kind": "steal",
                 "at_s": self._at_s(now),
@@ -482,8 +565,17 @@ class FocusGuard:
                 ),
                 "detect_window": self._category(detect, prev),
                 "press_rule_switched": bool(press_rule_switched),
+                "front_s": 0.0,
+                "front_open": True,
+                "keys": keys_label,
+                "key_down_s": key_down_s,
+                "window_n": self._window_number(fg),
+                "prev_window": prev_kind,
+                "prev_front_s": prev_front,
             }
             self._append_log(steal_entry)
+            self._front_entry = steal_entry
+            self._front_at = now
             if switched:
                 steal_entry["outcome"] = "user_switched"
                 self._counters["user_switched"] += 1
@@ -527,6 +619,7 @@ class FocusGuard:
                 self._counters[outcome] += 1
                 if departed:
                     self._in_steal = False
+                    self._close_front(self.clock())
                 if not restored:
                     self._counters["restore_failed"] += 1
                     self.disarm("restore_failed")
@@ -537,6 +630,64 @@ class FocusGuard:
             return int(self.fns.foreground() or 0)
         except Exception:
             return 0
+
+    def _read_key_names(self) -> None:
+        reader = self.fns.switch_key_names
+        if reader is None:
+            return
+        try:
+            names = reader()
+        except Exception:
+            return
+        try:
+            for name in names:
+                if name in SWITCH_KEY_NAMES:
+                    self._key_names.add(name)
+        except Exception:
+            return
+
+    def _keys_label(self) -> str | None:
+        if self._key_first is None:
+            return None
+        if not self._key_names:
+            return "unknown"
+        return "+".join(
+            name for name in SWITCH_KEY_NAMES if name in self._key_names
+        )
+
+    def _read_window_kind(self, hwnd: int) -> str:
+        reader = self.fns.window_kind
+        if reader is None:
+            return "unknown"
+        try:
+            answer = reader(hwnd)
+        except Exception:
+            return "unknown"
+        if answer == "shell" or answer == "app":
+            return answer
+        return "unknown"
+
+    def _window_number(self, hwnd: int) -> int:
+        number = self._window_numbers.get(hwnd)
+        if number is None:
+            number = len(self._window_numbers) + 1
+            self._window_numbers[hwnd] = number
+        return number
+
+    def _touch_front(self, now: float) -> None:
+        entry = self._front_entry
+        if entry is None or self._front_at is None:
+            return
+        if entry.get("front_open"):
+            entry["front_s"] = round(now - self._front_at, 2)
+
+    def _close_front(self, now: float) -> None:
+        entry = self._front_entry
+        if entry is None or self._front_at is None:
+            return
+        if entry.get("front_open"):
+            entry["front_s"] = round(now - self._front_at, 2)
+            entry["front_open"] = False
 
     def _read_pid(self, hwnd: int) -> int:
         try:
