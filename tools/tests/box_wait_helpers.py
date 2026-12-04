@@ -37,6 +37,7 @@ LOCKED = "the queue is locked by somebody else"
 NO_WRITE = "the queue cannot be written"
 SLOW = "the answer only takes its time"
 LATE = "the request takes its time to arrive"
+BACK = "the answer takes its time to come back"
 # The client gets the same error for both: the request did not arrive, or only its answer was lost.
 LOST = "the request is lost"
 AMBIGUOUS = "daemon_response_ambiguous"
@@ -116,6 +117,7 @@ class Box:
         self.dayz = self.retail = self.reserved = False
         self.launches: list[dict[str, object]] = []
         self.elsewhere: asyncio.Future[object] | None = None
+        self.asked = 0
         self.evicted: list[str] = []
         self.launch: Callable[[int], dict[str, object]] = lambda _count: dict(_LAUNCHED)
         self.tickets: list[str] = []
@@ -231,6 +233,7 @@ class Box:
 
     async def _request(self, _call: object, *arguments: object) -> dict[str, object]:
         """What the client sends to /session/status, and its answer."""
+        self.asked += 1
         await asyncio.sleep(0)
         body = arguments[1] if len(arguments) > 1 else {}
         assert isinstance(body, dict)
@@ -252,6 +255,8 @@ class Box:
         answer = self.answer(self.me, body)
         if AMBIGUOUS in self.failing:
             raise ToolError(AMBIGUOUS)
+        for _step in range(5 if BACK in failing else 0):
+            await asyncio.sleep(0)
         return answer
 
     def answer(self, identity: ClientIdentity, body: dict[str, object]) -> dict[str, object]:
@@ -366,6 +371,18 @@ class Box:
             return await self._wait(self.client, budget)
 
         return asyncio.run(calls())
+
+    def cancelled_call(self, request: int) -> None:
+        """Another call of this session from its start to its end: somebody cancels it during that request."""
+
+        async def call() -> None:
+            self.waits_too()
+            while self.asked < request:
+                await asyncio.sleep(0)
+            self.elsewhere.cancel()
+            await asyncio.wait([self.elsewhere])
+
+        asyncio.run(call())
 
     async def _wait(self, client: object, budget: float, **options: object) -> dict[str, object]:
         options.setdefault("time_fn", self.time)

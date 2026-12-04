@@ -14,6 +14,7 @@ from dayz_mcp import server
 from tests._tiers import slow_test
 from tests.box_wait_helpers import (
     AMBIGUOUS,
+    BACK,
     LATE,
     LOST,
     NO_LIST,
@@ -379,6 +380,19 @@ class TwoCallsOfOneSession(unittest.TestCase):
         box.fails(LATE, request="leave")
         box.wait_after_a_cancelled_call(10.0)
         self.assertEqual(len(box.tickets), 1)
+
+    def test_the_place_of_a_cancelled_call_is_forgotten(self) -> None:
+        box = Box(self)
+        box.opens()
+        # Somebody cancels it during its first refresh, whose answer comes while its leave is on its way.
+        box.fails(BACK, request="touch", skip=1, times=1)
+        box.fails(LATE, request="leave", times=1)
+        box.cancelled_call(request=2)
+        self.assertEqual(box.queue(), [])
+        # So the next call can take out the place of its own lost answer.
+        box.fails(AMBIGUOUS, request="touch", times=1)
+        box.wait(10.0)
+        self.assertEqual((len(box.tickets), box.queue()), (3, [("me", "waiting")]))
 
     @slow_test
     def test_a_lost_place_does_not_stay_in_front_of_its_own_call(self) -> None:
