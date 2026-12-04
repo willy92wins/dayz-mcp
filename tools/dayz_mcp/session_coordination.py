@@ -2071,6 +2071,29 @@ class SessionCoordinator:
                 )
             )
 
+    def committed_active(
+        self,
+        owner_session_id: str,
+        lease_id: str,
+        command_id: int,
+        command: str,
+    ) -> bool:
+        """The committed command is still of the active lease, by the clock alone.
+
+        Nothing expires here. The lifecycle asks right before it creates a
+        process, with the lock that the cleanup of an ended lease needs.
+        """
+
+        with self._condition:
+            lease = self._active
+            return bool(
+                lease is not None
+                and self._time_fn() < lease.effective_expiry()
+                and lease.client.session_id == owner_session_id
+                and lease.lease_id == lease_id
+                and lease.committed_commands.get(command_id) == command
+            )
+
     def cleanup_authority_active(
         self, owner_session_id: str, lease_id: str
     ) -> bool:
@@ -2131,13 +2154,21 @@ class SessionCoordinator:
         reservation_id: str,
         reason: str,
         http_status: int = 409,
+        *,
+        expire: bool = True,
     ) -> AuthorizationDecision:
+        """Refuse one exact reservation and note why.
+
+        With ``expire=False`` a lease that has ended is not released here: the
+        lifecycle refuses with the lock that the cleanup of a lease needs.
+        """
+
         if not isinstance(reason, str) or not reason:
             raise ValueError("invalid_rejection_reason")
         if not isinstance(http_status, int) or isinstance(http_status, bool):
             raise ValueError("invalid_http_status")
         with self._condition:
-            degraded = self._expire_due()
+            degraded = self._expire_due(release_lease=expire)
             lease = self._exact_lease_locked(owner_session_id, lease_id)
             if lease is None:
                 return AuthorizationDecision(
@@ -2173,7 +2204,7 @@ class SessionCoordinator:
                 decision="authorization_rejected",
             )
             self._condition.notify_all()
-            degraded.extend(self._expire_due())
+            degraded.extend(self._expire_due(release_lease=expire))
             if not audit_ok:
                 return AuthorizationDecision(
                     False,
@@ -2231,9 +2262,17 @@ class SessionCoordinator:
         command_id: int,
         *,
         command_succeeded: bool = False,
+        expire: bool = True,
     ) -> None:
+        """Close one committed command of one exact lease.
+
+        With ``expire=False`` a lease that has ended is not released here: the
+        lifecycle closes its command with the lock that the cleanup of a lease
+        needs.
+        """
+
         with self._condition:
-            self._expire_due()
+            self._expire_due(release_lease=expire)
             lease = self._exact_lease_locked(owner_session_id, lease_id)
             if lease is None:
                 return
@@ -2244,7 +2283,7 @@ class SessionCoordinator:
             if removed_command is not None or removed_pin is not None:
                 self._bump_revision_locked()
             self._condition.notify_all()
-            self._expire_due()
+            self._expire_due(release_lease=expire)
 
     def abort_authorization(
         self, owner_session_id: str, command: str, reason: str
@@ -3163,14 +3202,24 @@ class SessionCoordinator:
             "attached_required": True,
         }
 
-    def _expire_due(self, protect_ticket_id: str | None = None) -> list[str]:
+    def _expire_due(
+        self, protect_ticket_id: str | None = None, *, release_lease: bool = True
+    ) -> list[str]:
+        """Expire what is due: rows, tickets and, with ``release_lease``, the lease.
+
+        Releasing a lease runs its cleanup and waits for it. A caller that holds
+        a lock which that cleanup needs passes ``release_lease=False``: an ended
+        lease then stays as it is until the next caller without such a lock.
+        """
+
         self._expire_rows_locked()
         self._purge_operation_tombstones_locked()
         self._purge_box_locked()
         self._purge_expiry_grace_locked()
         degraded = self._cancel_expired_tickets_locked(protect_ticket_id)
         if (
-            self._active is not None
+            release_lease
+            and self._active is not None
             and self._time_fn() >= self._active.effective_expiry()
         ):
             _, release_degraded = self._release_active_locked("lease_expired")
@@ -3327,29 +3376,46 @@ class SessionCoordinator:
             if isinstance(raw_result, CleanupDisposition):
                 if not raw_result.fence_required:
                     cleanup_result = dict(raw_result.terminal_result)
-                elif not raw_result.terminal_event.wait(
-                    max(
+                else:
+                    # The lifecycle closes the runs of the lease in a thread of
+                    # its own, and that thread asks this coordinator for the
+                    # place of each run in the queue: it needs this lock. Wait
+                    # for it as for the cleanup above, without the lock.
+                    terminal_wait_s = max(
                         0.0,
                         self._cleanup_timeout_s
                         - (time.monotonic() - cleanup_started_at),
                     )
-                ):
-                    cleanup_timed_out = True
-                    self._watch_fenced_cleanup_locked(
-                        lease=lease,
-                        disposition=raw_result,
-                        started_event=started_event,
-                        audit_reason=audit_reason,
-                        cleanup_started_at=cleanup_started_at,
-                    )
-                    return {"error": "lifecycle_cleanup_pending"}, self._unique(
-                        degraded
-                    )
-                elif raw_result.terminal_result.get("terminal_safe") is not True:
-                    return {"error": "lifecycle_cleanup_pending"}, self._unique(
-                        [*degraded, "lifecycle_cleanup_ambiguous"]
-                    )
-                else:
+                    self._condition.release()
+                    try:
+                        terminal_reached = raw_result.terminal_event.wait(
+                            terminal_wait_s
+                        )
+                    finally:
+                        self._condition.acquire()
+                    if self._releasing is not lease:
+                        # Somebody closed this fence meanwhile (the repair of a
+                        # lifecycle fault does). What is fenced now, if
+                        # anything, is not of this release.
+                        return {"error": "lifecycle_cleanup_pending"}, self._unique(
+                            degraded
+                        )
+                    if not terminal_reached:
+                        cleanup_timed_out = True
+                        self._watch_fenced_cleanup_locked(
+                            lease=lease,
+                            disposition=raw_result,
+                            started_event=started_event,
+                            audit_reason=audit_reason,
+                            cleanup_started_at=cleanup_started_at,
+                        )
+                        return {"error": "lifecycle_cleanup_pending"}, self._unique(
+                            degraded
+                        )
+                    if raw_result.terminal_result.get("terminal_safe") is not True:
+                        return {"error": "lifecycle_cleanup_pending"}, self._unique(
+                            [*degraded, "lifecycle_cleanup_ambiguous"]
+                        )
                     cleanup_result = dict(raw_result.terminal_result)
             elif isinstance(raw_result, dict):
                 cleanup_result = dict(raw_result)

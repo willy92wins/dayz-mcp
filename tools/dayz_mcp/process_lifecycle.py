@@ -4453,6 +4453,15 @@ class ProcessLifecycle:
             decision.reservation_id,
         )
 
+    # These calls do not release a lease that has ended. The cleanup of a lease
+    # takes _operation_lock (begin_release_owner), and the lifecycle refuses a
+    # reservation, closes a command and asks whether its lease is still good
+    # with that lock taken: a release from one of those calls would wait for
+    # its own caller until the cleanup timeout. They pass expire=False and look
+    # at the clock alone. The next request that holds no such lock releases the
+    # lease. abort_reservation and note_run_reaped have no such argument yet
+    # (inbox 1b09).
+
     def _reject_reserved(
         self,
         authority: tuple[str, str, str],
@@ -4461,7 +4470,7 @@ class ProcessLifecycle:
         status: int = 409,
     ) -> dict[str, object]:
         decision = self.coordinator.reject_reservation(
-            authority[0], authority[1], authority[2], reason, status
+            authority[0], authority[1], authority[2], reason, status, expire=False
         )
         result = self._decision_error(decision)
         if decision.cleanup_degraded:
@@ -4488,14 +4497,22 @@ class ProcessLifecycle:
         self, authority: tuple[str, str, str], command_id: int
     ) -> None:
         self.coordinator.finish_operation_exact(
-            authority[0], authority[1], command_id
+            authority[0], authority[1], command_id, expire=False
         )
 
     def _reservation_active(
         self, authority: tuple[str, str, str], command: str
     ) -> bool:
         return self.coordinator.reservation_active(
-            authority[0], authority[1], authority[2], command
+            authority[0], authority[1], authority[2], command, expire=False
+        )
+
+    def _committed_active(
+        self, authority: tuple[str, str, str], command_id: int, command: str
+    ) -> bool:
+        """The command that this operation committed is still of a lease that has not ended."""
+        return self.coordinator.committed_active(
+            authority[0], authority[1], command_id, command
         )
 
     # Steam app folder of the client -> folder of its dedicated server.
@@ -5036,6 +5053,7 @@ class ProcessLifecycle:
                 authority[1],
                 authority[2],
                 reason,
+                expire=False,
             )
             return self._error("audit_failed", 503)
         return self._reject_reserved(authority, "lifecycle_start", reason, status)
@@ -5989,12 +6007,12 @@ class ProcessLifecycle:
             envelope = {}
         if not self._shared_lock_matches(envelope):
             self.coordinator.reject_reservation(
-                authority[0], authority[1], authority[2], "shared_lock_root_mismatch", 403
+                authority[0], authority[1], authority[2], "shared_lock_root_mismatch", 403, expire=False
             )
             return self._error("shared_lock_root_mismatch", 403)
         if not self._audit("lifecycle_start", client, "lease_valid", "allowed"):
             self.coordinator.reject_reservation(
-                authority[0], authority[1], authority[2], "audit_failed"
+                authority[0], authority[1], authority[2], "audit_failed", expire=False
             )
             return self._error("audit_failed", 503)
         command_id = self._commit_reserved(authority, "lifecycle_start")
@@ -6219,7 +6237,7 @@ class ProcessLifecycle:
                             run_id=existing.run_id,
                         ):
                             self.coordinator.reject_reservation(
-                                authority[0], authority[1], authority[2], "audit_failed"
+                                authority[0], authority[1], authority[2], "audit_failed", expire=False
                             )
                             return self._error("audit_failed", 503)
                         command_id = self._commit_reserved(authority, command)
@@ -6319,7 +6337,7 @@ class ProcessLifecycle:
             steam_fields = {"steam_preparation": steam.payload()} if steam is not None else {}
             if not self._audit("lifecycle_start", client, "lease_valid", "allowed", **steam_fields):
                 self.coordinator.reject_reservation(
-                    authority[0], authority[1], authority[2], "audit_failed"
+                    authority[0], authority[1], authority[2], "audit_failed", expire=False
                 )
                 return self._error("audit_failed", 503)
             refusal_reason, refusal_processes = self._retail_verdict()
@@ -6723,8 +6741,9 @@ class ProcessLifecycle:
                 # write to disk, and binding the launch focus can wait for its
                 # lock, so the file may appear meanwhile. A refused start has
                 # used up its focus mode, as any failed start does. What is
-                # left until the process starts is a clock read; closing that
-                # window too would need M1 to hold the box admission lock
+                # left until the process starts is the question about the
+                # lease below, which reads no file, and a clock read; closing
+                # that window too would need M1 to hold the box admission lock
                 # while it writes the file. The refusal is settled like a
                 # launcher failure (box_reservation.py).
                 if box_reservation.current_reservation() is not None:
@@ -6744,6 +6763,34 @@ class ProcessLifecycle:
                         launched=None,
                         record=None,
                         confirmed_error="active_run_exists",
+                        attempt_started_at=attempt_started_at,
+                    )
+                    if not audited:
+                        self._add_degradation(settled, "audit_failed")
+                    return settled
+                # The lease once more, after every read that can take time: a
+                # look at the box waits and looks again, and a lease that
+                # nobody renews ends meanwhile. Its cleanup would close this
+                # process a moment after it started. The refusal is settled
+                # like the one above; the lease itself is left to the next
+                # request (see _reject_reserved).
+                if not self._committed_active(authority, command_id, command):
+                    audited = self._audit(
+                        "lifecycle_start_rejected",
+                        client,
+                        "lease_invalid",
+                        "rejected",
+                        run_id=run_id,
+                        stage="spawn",
+                    )
+                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    settled = self._settle_failed_launch(
+                        client=client,
+                        previous=previous,
+                        provisional=provisional,
+                        launched=None,
+                        record=None,
+                        confirmed_error="lease_invalid",
                         attempt_started_at=attempt_started_at,
                     )
                     if not audited:
@@ -7302,7 +7349,7 @@ class ProcessLifecycle:
                 run_id=run_id,
             ):
                 self.coordinator.reject_reservation(
-                    authority[0], authority[1], authority[2], "audit_failed"
+                    authority[0], authority[1], authority[2], "audit_failed", expire=False
                 )
                 return self._error("audit_failed", 503)
             command_id = self._commit_reserved(authority, command)
@@ -8163,7 +8210,7 @@ class ProcessLifecycle:
             foreign_pids=list(buckets["foreign"]),
         ):
             self.coordinator.reject_reservation(
-                authority[0], authority[1], authority[2], "audit_failed"
+                authority[0], authority[1], authority[2], "audit_failed", expire=False
             )
             return self._error("audit_failed", 503)
         command_id = self._commit_reserved(authority, command)
@@ -8522,7 +8569,7 @@ class ProcessLifecycle:
                 foreign_pids=list(foreign_pids),
             ):
                 self.coordinator.reject_reservation(
-                    authority[0], authority[1], authority[2], "audit_failed"
+                    authority[0], authority[1], authority[2], "audit_failed", expire=False
                 )
                 return self._error("audit_failed", 503)
             if self._quarantined():
@@ -9185,7 +9232,7 @@ class ProcessLifecycle:
                     owned_pids=[record.pid for record in owned],
                 ):
                     self.coordinator.reject_reservation(
-                        authority[0], authority[1], authority[2], "audit_failed"
+                        authority[0], authority[1], authority[2], "audit_failed", expire=False
                     )
                     return self._error("audit_failed", 503)
                 command_id = self._commit_reserved(authority, command)
@@ -9270,6 +9317,7 @@ class ProcessLifecycle:
                             authority[1],
                             authority[2],
                             "close_failed",
+                            expire=False,
                         )
                         extra = getattr(rejected, "cleanup_degraded", ())
                         if extra:
@@ -9406,7 +9454,7 @@ class ProcessLifecycle:
                     pid=player.pid,
                 ):
                     self.coordinator.reject_reservation(
-                        authority[0], authority[1], authority[2], "audit_failed"
+                        authority[0], authority[1], authority[2], "audit_failed", expire=False
                     )
                     return self._error("audit_failed", 503)
                 command_id = self._commit_reserved(authority, command)
@@ -9494,6 +9542,7 @@ class ProcessLifecycle:
                             authority[1],
                             authority[2],
                             "foreground_failed",
+                            expire=False,
                         )
                         extra = getattr(rejected, "cleanup_degraded", ())
                         if extra:
@@ -10841,7 +10890,7 @@ class ProcessLifecycle:
                         "lifecycle_adopt", client, "identity_match", "allowed", run_id=run_id
                     ):
                         self.coordinator.reject_reservation(
-                            authority[0], authority[1], authority[2], "audit_failed"
+                            authority[0], authority[1], authority[2], "audit_failed", expire=False
                         )
                         return self._error("audit_failed", 503)
                     command_id = self._commit_reserved(authority, command)
@@ -10901,7 +10950,7 @@ class ProcessLifecycle:
                 )
                 if not self._audit("lifecycle_adopt", client, adopt_reason, "allowed", run_id=run_id):
                     self.coordinator.reject_reservation(
-                        authority[0], authority[1], authority[2], "audit_failed"
+                        authority[0], authority[1], authority[2], "audit_failed", expire=False
                     )
                     return self._error("audit_failed", 503)
                 if self._quarantined():
@@ -10976,6 +11025,7 @@ class ProcessLifecycle:
                             authority[1],
                             authority[2],
                             "adopt_failed",
+                            expire=False,
                         )
                         extra = getattr(rejected, "cleanup_degraded", ())
                         if extra:
