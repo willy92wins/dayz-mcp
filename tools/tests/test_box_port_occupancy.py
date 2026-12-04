@@ -39,6 +39,7 @@ from tests.process_lifecycle_helpers import (
     FakeLauncher,
     IDENTITY_A,
     process,
+    skip_start_pauses,
     snapshot,
 )
 
@@ -93,6 +94,7 @@ class PortOccupancyTest(unittest.TestCase):
             id_fn=lambda: "run-1",
             argv_of=_argv_lookup(self.argv),
         )
+        skip_start_pauses(self.lifecycle)
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -261,12 +263,13 @@ class PortOccupancyTest(unittest.TestCase):
         self.assertEqual(self.launcher.calls, [])
 
     def test_start_refuses_an_unattributable_holder_of_the_requested_port(self) -> None:
+        # The port of a DayZ that closes is like this for a moment.
         self.port_holders = _holders((2302, None, None))
 
         result = self.lifecycle.start_run(IDENTITY_A, self.token_a, self.request(port=2302))
 
         self.assertEqual(result.get("error"), "active_run_exists")
-        self.assertEqual(self.rejected_reasons()[-1], "port_in_use_foreign")
+        self.assertEqual(self.rejected_reasons()[-1], "port_attribution_unknown")
 
     def test_start_proceeds_when_holders_are_unrelated(self) -> None:
         self.port_holders = _holders((53, 4032, "svchost.exe"), (2402, 5555, "python.exe"))

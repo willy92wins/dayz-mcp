@@ -32,6 +32,7 @@ from dayz_mcp import (
     box_reservation,
     dayz_test_storage,
     launch_focus,
+    shared_box_queue,
     window_close,
     window_foreground,
 )
@@ -112,6 +113,18 @@ _REAPABLE_STATES = frozenset({"RUNNING", "RUNNING_IDLE", "UNRECONCILED"})
 # before the durable UNRECONCILED/launch_cancel_degraded answer can exist.
 _STARTING_CANCEL_KILL_WAIT_S = 5.0
 _STARTING_CANCEL_SETTLE_S = _STARTING_CANCEL_KILL_WAIT_S + 7.0
+# A read of the box that fails does not end a start: it looks again after this
+# pause, for at most shared_box_queue.FAILED_READS_S of failed reads in a row.
+_START_LOOK_PAUSE_S = 0.5
+# The reasons of a read that failed. Any other reason says who has the box.
+_FAILED_BOX_READS = frozenset(
+    {
+        "box_queue_unreadable",
+        "diag_snapshot_unknown",
+        "port_scan_unknown",
+        "port_attribution_unknown",
+    }
+)
 # ah-starting-spawn-20261110: how many spawn-window cancels ack_run remembers.
 _SPAWN_WINDOW_CANCEL_CAP = 64
 _HEX = frozenset("0123456789abcdef")
@@ -4957,6 +4970,52 @@ class ProcessLifecycle:
                 return None, "launch_request_hash_mismatch"
         return result, None
 
+    def _start_pause(self, seconds: float, cancelled: threading.Event | None) -> bool:
+        """The pause between two looks at the box. True when a stop ended it."""
+        if cancelled is None:
+            time.sleep(seconds)
+            return False
+        return cancelled.wait(seconds)
+
+    def _look_until_answered(
+        self, look: Callable[[], str | None], cancelled: threading.Event | None = None
+    ) -> str | None:
+        """Look, and look again while the answer is only that a read failed.
+
+        Any other answer ends it at once. So does the last failed one, after
+        FAILED_READS_S from the first of them, whichever reads failed.
+        """
+        failed_since: float | None = None
+        while True:
+            reason = look()
+            if reason is None or reason not in _FAILED_BOX_READS:
+                return reason
+            now = self._mono()
+            if failed_since is None:
+                failed_since = now
+            elif now - failed_since >= shared_box_queue.FAILED_READS_S:
+                return reason
+            if self._start_pause(_START_LOOK_PAUSE_S, cancelled):
+                return reason
+
+    def _box_look(
+        self, registered_pids: set[int], requested_port: int | None
+    ) -> str | None:
+        """Who has the box: the M1 reservation, the process list or the ports.
+
+        Whoever one of them shows is the answer, also when another one could
+        not be read. The reservation is a file that can appear meanwhile, so it
+        is read last.
+        """
+        listed = self._foreign_diag_reason(registered_pids)
+        ports = self._foreign_port_reason(registered_pids, requested_port)
+        if box_reservation.current_reservation() is not None:
+            return box_reservation.BOX_RESERVED
+        for reason in (listed, ports):
+            if reason is not None and reason not in _FAILED_BOX_READS:
+                return reason
+        return listed or ports
+
     def _start_rejection(
         self,
         client: ClientIdentity,
@@ -5228,14 +5287,11 @@ class ProcessLifecycle:
         ]
         for run_id in due:
             run = self.manifest.get(run_id)
-            if (
-                run is not None
-                and run.state == "STARTING"
-                and run.starting_phase == "reserved"
-            ):
-                self._liquidate_reserved_locked(run_id, "starting_timeout")
-            else:
+            if run is None or run.state != "STARTING":
                 self._starting_deadlines.pop(run_id, None)
+            elif run.starting_phase == "reserved":
+                self._liquidate_reserved_locked(run_id, "starting_timeout")
+            # Otherwise it is being launched, and the launch looks at its deadline.
 
     def refresh_starting_claims(self) -> None:
         """Refresh 3A claims bound to a live STARTING row. The reaper calls this."""
@@ -5345,31 +5401,6 @@ class ProcessLifecycle:
         if isinstance(wait, bool) or not isinstance(wait, (int, float)):
             return False
         if float(wait) > float(build_lock_wait_s()):
-            return False
-        return True
-
-    def _claim_blocks_commit(self, run_id: str, session_id: str) -> bool:
-        from dayz_mcp.shared_box_queue import document_path
-
-        path = document_path(None)
-        if not path.is_file():
-            return False
-        try:
-            document = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return True
-        entries = document.get("entries") if isinstance(document, dict) else None
-        if not isinstance(entries, list) or not entries:
-            return True
-        head = entries[0]
-        if not isinstance(head, dict):
-            return True
-        if head.get("run_id") == run_id and head.get("session_id") == session_id and head.get("state") == "claimed":
-            head["touched_at"] = time.time()
-            try:
-                path.write_text(json.dumps(document), encoding="utf-8")
-            except OSError:
-                return True
             return False
         return True
 
@@ -5997,8 +6028,11 @@ class ProcessLifecycle:
             self._finish_committed(authority, command_id)
             return self._error("manifest_failed", 503)
         if callable(getattr(self.coordinator, "box_bind_run", None)):
-            bind_reason = self.coordinator.box_bind_run(
-                client, self._start_box_ticket(client, parsed), new_run_id, mint_if_empty=True
+            ticket = self._start_box_ticket(client, parsed)
+            bind_reason = self._look_until_answered(
+                lambda: self.coordinator.box_bind_run(
+                    client, ticket, new_run_id, mint_if_empty=True
+                )
             )
             if bind_reason:
                 self._finish_committed(authority, command_id)
@@ -6205,59 +6239,33 @@ class ProcessLifecycle:
                     )
             elif active:
                 return self._start_rejection(client, authority, "active_run_exists")
-            if existing is None and callable(
-                getattr(self.coordinator, "box_admit_start", None)
-            ):
-                queue_reason = self.coordinator.box_admit_start(
-                    client, parsed.get("box_ticket"), operation_id=authority[1]
-                )
-                if queue_reason:
-                    return self._start_rejection(
-                        client,
-                        authority,
-                        "active_run_exists",
-                        audit_reason=str(queue_reason),
-                    )
-            elif existing is None:
-                blocker = getattr(self.coordinator, "box_blocks_start", None)
-                if callable(blocker) and blocker(client):
-                    return self._start_rejection(
-                        client,
-                        authority,
-                        "active_run_exists",
-                        audit_reason="box_claimed",
-                    )
-            # The DayZ Studio (M1) reservation file (box_reservation.py). Read
-            # again after the last socket-table read, before the storage
-            # rotation, and once more right before the spawn.
-            if box_reservation.current_reservation() is not None:
-                return self._start_rejection(
-                    client,
-                    authority,
-                    "active_run_exists",
-                    audit_reason=box_reservation.BOX_RESERVED,
-                )
             registered_pids = {
                 record.pid for run in active for record in run.processes
             }
-            foreign_diag_reason = self._foreign_diag_reason(registered_pids)
-            if foreign_diag_reason is not None:
-                return self._start_rejection(
-                    client,
-                    authority,
-                    "active_run_exists",
-                    audit_reason=foreign_diag_reason,
-                )
             requested_port = _requested_port(parsed["argv"])
-            foreign_port_reason = self._foreign_port_reason(
-                registered_pids, requested_port
-            )
-            if foreign_port_reason is not None:
+
+            def admission_look() -> str | None:
+                """Who is in front of this start in the queue, and then who has the box."""
+                if existing is None:
+                    if callable(getattr(self.coordinator, "box_admit_start", None)):
+                        queue_reason = self.coordinator.box_admit_start(
+                            client, parsed.get("box_ticket"), operation_id=authority[1]
+                        )
+                        if queue_reason:
+                            return str(queue_reason)
+                    else:
+                        blocker = getattr(self.coordinator, "box_blocks_start", None)
+                        if callable(blocker) and blocker(client):
+                            return "box_claimed"
+                return self._box_look(registered_pids, requested_port)
+
+            admission_reason = self._look_until_answered(admission_look)
+            if admission_reason is not None:
                 return self._start_rejection(
                     client,
                     authority,
                     "active_run_exists",
-                    audit_reason=foreign_port_reason,
+                    audit_reason=admission_reason,
                 )
             refusal_reason, refusal_processes = self._retail_verdict()
             if refusal_reason is not None:
@@ -6524,21 +6532,41 @@ class ProcessLifecycle:
                         confirmed_error=prepare_error,
                         attempt_started_at=attempt_started_at,
                     )
-                # Last look at the socket table before the bind. Audit, reserve
-                # and persistence sat between the admission probe and here; a
-                # server that appeared meanwhile must not be launched over. The
-                # window that remains is between this read and DayZ's own bind.
-                pre_launch_reason = self._foreign_port_reason(
-                    registered_pids, requested_port
+                # Last look at the box before the process. Audit, reserve and
+                # persistence sat between the admission and here; a server that
+                # appeared meanwhile must not be launched over. The claim of the
+                # run is written in the same look, before the storage rotation.
+                def last_look() -> str | None:
+                    reason = self._box_look(registered_pids, requested_port)
+                    if reason is not None or not (existing is None or reserved_commit):
+                        return reason
+                    if not callable(getattr(self.coordinator, "box_bind_run", None)):
+                        return None
+                    bound = self.coordinator.box_bind_run(
+                        client,
+                        parsed.get("box_ticket"),
+                        run_id,
+                        operation_id=authority[1],
+                    )
+                    return str(bound) if bound else None
+
+                pre_launch_reason = self._look_until_answered(
+                    last_look, cancel.requested
                 )
-                # The M1 reservation file, read after the socket table: the
-                # last look before the spawn (box_reservation.py).
-                if (
-                    pre_launch_reason is None
-                    and box_reservation.current_reservation() is not None
-                ):
-                    pre_launch_reason = box_reservation.BOX_RESERVED
                 if pre_launch_reason is not None:
+                    if cancel.requested.is_set():
+                        # A stop ended the look: this is not a refusal.
+                        return self._settle_cancelled_launch(
+                            client=client,
+                            previous=previous,
+                            provisional=provisional,
+                            launched=None,
+                            record=None,
+                            minted=minted,
+                            launch_role=launch_role,
+                            attempt_started_at=attempt_started_at,
+                            cancel=cancel,
+                        )
                     audited = self._audit(
                         "lifecycle_start_rejected",
                         client,
@@ -6562,39 +6590,22 @@ class ProcessLifecycle:
                         # the way _start_rejection publishes it, not swallowed.
                         self._add_degradation(settled, "audit_failed")
                     return settled
-                # Reserve the turn before rotating storage. A later FIFO
-                # refusal must not leave storage_1 on the backup.
-                if existing is None and callable(
-                    getattr(self.coordinator, "box_bind_run", None)
-                ):
-                    bind_reason = self.coordinator.box_bind_run(
-                        client,
-                        parsed.get("box_ticket"),
-                        run_id,
-                        operation_id=authority[1],
+                # A retail DayZ can open while the look waits.
+                refusal_reason, refusal_processes = self._retail_verdict()
+                if refusal_reason is not None:
+                    self._record_retail_refusal(
+                        client, refusal_reason, refusal_processes, authority[1]
                     )
-                    if bind_reason:
-                        audited = self._audit(
-                            "lifecycle_start_rejected",
-                            client,
-                            str(bind_reason),
-                            "rejected",
-                            run_id=run_id,
-                            stage="spawn",
-                        )
-                        self._retire_minted(run_id, launch_role, minted, "launch_failed")
-                        settled = self._settle_failed_launch(
-                            client=client,
-                            previous=previous,
-                            provisional=provisional,
-                            launched=None,
-                            record=None,
-                            confirmed_error="active_run_exists",
-                            attempt_started_at=attempt_started_at,
-                        )
-                        if not audited:
-                            self._add_degradation(settled, "audit_failed")
-                        return settled
+                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    return self._settle_failed_launch(
+                        client=client,
+                        previous=previous,
+                        provisional=provisional,
+                        launched=None,
+                        record=None,
+                        confirmed_error="retail_quarantine",
+                        attempt_started_at=attempt_started_at,
+                    )
 
                 # M15 (fichas 4407 + 01ae) / Codex F-01. Last step before the
                 # spawn and after EVERY admission: a refusal above this line has
@@ -6738,21 +6749,6 @@ class ProcessLifecycle:
                     if not audited:
                         self._add_degradation(settled, "audit_failed")
                     return settled
-                if _START_PHASE.get() == "commit" and self._claim_blocks_commit(
-                    run_id, client.session_id
-                ):
-                    self._liquidate_reserved_locked(
-                        run_id, "launch_cancelled", holding=True
-                    )
-                    return self._settle_failed_launch(
-                        client=client,
-                        previous=None,
-                        provisional=provisional,
-                        launched=None,
-                        record=None,
-                        confirmed_error="active_run_exists",
-                        attempt_started_at=attempt_started_at,
-                    )
                 launched_at = self._server_start_clock()
                 try:
                     launched = self.launcher(
@@ -11779,12 +11775,14 @@ class ProcessLifecycle:
         """Refuse to launch on top of a socket this lifecycle does not own.
 
         A holder is foreign when its pid is not a process of an active run (an
-        unattributable pid counts as foreign). It blocks the launch when it is
-        a DayZ image on any port, or any image on the port this launch asked
-        for. Always a fresh probe: the 1.5 s box cache serves readers, and a
-        server that appeared a second ago is exactly the case this guards
-        (fb-20260904-114520-6927: a 6-minute-old foreign server on 2302 was
-        launched over because the name probe did not list it).
+        unattributable pid counts as foreign). A holder with a name wins over one
+        without: a DayZ image occupies any port, another program occupies the
+        port this launch asked for, and the error window of a DayZ occupies any
+        port. A port of the launch nobody can be named for is a read that
+        failed, so a start looks again. Always a fresh probe: the 1.5 s box cache
+        serves readers, and a server that appeared a second ago is exactly the
+        case this guards (fb-20260904-114520-6927: a 6-minute-old foreign server
+        on 2302 was launched over because the name probe did not list it).
         """
         reason, holders = self._port_holders()
         if reason is not None or holders is None:
@@ -11807,10 +11805,11 @@ class ProcessLifecycle:
                         return PORT_HELD_BY_CRASH_REPORTER
                     crash_reporter_held = True
                     continue
-            if _is_dayz_image(name) or (
-                requested_port is not None and holder["port"] == requested_port
-            ):
+            if _is_dayz_image(name):
                 return "port_in_use_foreign"
+            if requested_port is not None and holder["port"] == requested_port:
+                if not _holder_unattributed(pid, name):
+                    return "port_in_use_foreign"
             if _holder_unattributed(pid, name):
                 unattributed = True
         # A holder nobody can be named for might be a DayZ image on another
@@ -11818,10 +11817,10 @@ class ProcessLifecycle:
         # Linux: "uid:<n>" is a socket the kernel says belongs to another user
         # (orphan_guard._label_other_users_sockets); it has no PID for this user
         # to read, and it already blocked above if it holds the requested port.
-        if unattributed:
-            return "port_attribution_unknown"
         if crash_reporter_held:
             return PORT_HELD_BY_CRASH_REPORTER
+        if unattributed:
+            return "port_attribution_unknown"
         return None
 
     def box_occupancy(self, *, now: float | None = None) -> dict[str, object]:

@@ -50,6 +50,7 @@ from tests.process_lifecycle_helpers import (
     FakeLauncher,
     IDENTITY_A,
     process,
+    skip_start_pauses,
     snapshot,
 )
 from tests.lifecycle_helpers import HASH_A, HASH_B, stamp_launcher
@@ -176,6 +177,7 @@ class LifecycleReconcileTest(unittest.TestCase):
         # one probe here so a red check costs no wall clock.
         self.lifecycle._role_release_tries = 1
         self.lifecycle._role_release_interval_s = 0.0
+        skip_start_pauses(self.lifecycle)
         self.bridge = FakeBridgeBindings()
         self.lifecycle.bridge_probe = self.bridge.status_snapshot
 
