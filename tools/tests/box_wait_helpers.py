@@ -31,6 +31,7 @@ from tests.steam_helpers import FakeSteamGate
 
 NO_TABLE = "the UDP table cannot be read"
 NO_NAME = "a UDP port whose process has no name"
+NO_LIST = "the process list cannot be read"
 NO_QUEUE = "the queue cannot be read"
 LOCKED = "the queue is locked by somebody else"
 NO_WRITE = "the queue cannot be written"
@@ -188,7 +189,7 @@ class Box:
 
     def _dayz(self) -> dict[str, object]:
         rows = [{"pid": 4242, "name": "DayZDiag_x64.exe"}] if self.dayz else []
-        return {"known": True, "processes": rows}
+        return {"known": NO_LIST not in self.failing, "processes": rows}
 
     def _retail(self) -> dict[str, object]:
         rows = [{"pid": 77, "name": "DayZ_x64.exe"}] if self.retail else []
@@ -201,7 +202,8 @@ class Box:
         if self.dayz:
             rows.append({"port": 2302, "pid": 4242, "name": "DayZDiag_x64.exe"})
         if NO_NAME in self.failing:
-            rows.append({"port": 2305, "pid": 5151, "name": None})
+            # A DayZ that closes: its port is the one of the launch, if nobody else has it.
+            rows.append({"port": 2305 if self.dayz else 2302, "pid": 5151, "name": None})
         return {"known": True, "holders": rows}
 
     def _broken_queue(self) -> contextlib.AbstractContextManager[object]:

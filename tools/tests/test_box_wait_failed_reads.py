@@ -13,6 +13,7 @@ import unittest
 from dayz_mcp import server
 from tests._tiers import slow_test
 from tests.box_wait_helpers import (
+    NO_LIST,
     NO_NAME,
     NO_QUEUE,
     NO_TABLE,
@@ -29,6 +30,17 @@ from tests.box_wait_helpers import (
 
 QUEUED = {"on_busy": "queue"}
 WAITS = {"wait_for_box_s": 600.0}
+# Who else can have the box: how they come and how they go.
+HOLDERS = {
+    "a DayZ that the daemon did not start": (Box.opens, Box.closes),
+    "the run of another session": (lambda box: box.starts_run("RUNNING", owner=session("other")), Box.ends_run),
+    "the M1 reservation": (
+        lambda box: setattr(box, "reserved", True),
+        lambda box: setattr(box, "reserved", False),
+    ),
+    "a retail DayZ": (lambda box: setattr(box, "retail", True), lambda box: setattr(box, "retail", False)),
+}
+IN_FRONT = {"a call in front": (lambda box: box.joins("other"), lambda box: box.leaves("other"))}
 
 
 class TheWait(unittest.TestCase):
@@ -88,15 +100,30 @@ class TheWait(unittest.TestCase):
                     self.assertNotIn("error", waited)
                     self.assertEqual(waited["box"]["queue"][0]["session"], session("other").session_id[:12])
 
+    def test_another_call_of_the_session_can_be_in_front(self) -> None:
+        box = Box(self)
+        in_front = box.coordinator.box_wait_touch(box.me)["box_ticket"]
+        box.at(5.0, lambda: box.coordinator.box_wait_touch(box.me, in_front, done=True))
+        waited = box.wait()
+        self.assertTrue(waited["ok"], waited)
+        self.assertTrue(5.0 <= box.now <= 7.0, box.now)
+        self.assertEqual(box.queue(), [("me", "claimed")])
+
     def test_a_claim_is_the_turn_only_with_a_good_look(self) -> None:
-        for what in UDP:
+        for what in (*UDP, NO_LIST):
             with self.subTest(what):
                 box = Box(self)
                 box.fails(what, request="claim", times=1)
+                # The next looks show that the claim landed.
+                box.fails(NO_LIST, 0.5, 3.0)
                 waited = box.wait()
                 self.assertTrue(waited["ok"], waited)
-                self.assertIs(waited["box"]["port_scan_known"], True)
+                self.assertTrue(3.0 <= box.now <= 5.0, box.now)
+                self.assertEqual((waited["box"]["port_scan_known"], waited["box"]["scan_known"]), (True, True))
                 self.assertEqual(box.queue(), [("me", "claimed")])
+                self.assertEqual(box.tickets, [waited["ticket"]])
+        for what in UDP:
+            with self.subTest(what, until="the end"):
                 box = Box(self)
                 box.fails(what, request="claim")
                 box.fails(what, begin=0.5)
@@ -104,19 +131,42 @@ class TheWait(unittest.TestCase):
                 self.assertEqual((waited["ok"], waited.get("error")), (False, "port_scan_unknown"))
                 self.assertEqual(waited["ticket"], box.tickets[0])
 
+    @slow_test
     def test_a_claim_is_not_the_turn_if_somebody_takes_the_box_meanwhile(self) -> None:
-        for what in (*READS, "daemon_response_ambiguous", SLOW):
-            with self.subTest(what):
-                box = Box(self)
-                box.fails(what, request="claim", times=1, takes=1.0)
-                box.at(0.5, box.opens)
-                box.at(5.0, box.closes)
-                waited = box.wait()
-                self.assertTrue(waited["ok"], waited)
-                self.assertEqual(waited["box"]["foreign"], [])
-                self.assertTrue(5.0 <= box.now <= 7.0, box.now)
-                self.assertEqual(box.queue(), [("me", "claimed")])
-                self.assertEqual(box.tickets, [waited["ticket"]])
+        kinds = (*READS, NO_LIST, "daemon_response_ambiguous")
+        # While the daemon answers the claim, or between that answer and the next look.
+        moments = [(what, 1.0) for what in (*kinds, SLOW)] + [(what, 0.0) for what in kinds]
+        for name, (arrives, leaves) in HOLDERS.items():
+            for what, takes in moments:
+                with self.subTest(what, holder=name, takes=takes):
+                    box = Box(self)
+                    box.fails(what, request="claim", times=1, takes=takes)
+                    box.at(0.5, lambda box=box, arrives=arrives: arrives(box))
+                    box.at(5.0, lambda box=box, leaves=leaves: leaves(box))
+                    waited = box.wait()
+                    self.assertTrue(waited["ok"], waited)
+                    self.assertTrue(5.0 <= box.now <= 7.0, box.now)
+                    self.assertEqual(box.queue(), [("me", "claimed")])
+                    self.assertEqual(box.tickets, [waited["ticket"]])
+
+    def test_a_claim_that_the_queue_drops_while_it_answers_is_not_the_turn(self) -> None:
+        box = Box(self)
+        touch = box.coordinator.box_wait_touch
+
+        def touched(identity: object, ticket: object = None, **options: object) -> dict[str, object]:
+            answer = touch(identity, ticket, **options)
+            if options.get("claim"):
+                box.coordinator.box_wait_touch = touch  # type: ignore[method-assign]
+                touch(identity, ticket, done=True)
+                box.joins("other")
+            return answer
+
+        box.coordinator.box_wait_touch = touched  # type: ignore[method-assign,assignment]
+        box.at(10.0, lambda: box.leaves("other"))
+        waited = box.wait()
+        self.assertTrue(waited["ok"], waited)
+        self.assertTrue(10.0 <= box.now <= 12.0, box.now)
+        self.assertEqual(box.queue(), [("me", "claimed")])
 
     def test_ten_seconds_in_a_row_without_a_good_look_end_the_wait(self) -> None:
         for what in READS:
@@ -180,18 +230,7 @@ class TheWait(unittest.TestCase):
 
     @slow_test
     def test_a_failed_udp_read_does_not_count_while_the_box_is_seen_busy(self) -> None:
-        other = session("other")
-        holders = {
-            "a DayZ that the daemon did not start": (Box.opens, Box.closes),
-            "the run of another session": (lambda box: box.starts_run("RUNNING", owner=other), Box.ends_run),
-            "the M1 reservation": (
-                lambda box: setattr(box, "reserved", True),
-                lambda box: setattr(box, "reserved", False),
-            ),
-            "a retail DayZ": (lambda box: setattr(box, "retail", True), lambda box: setattr(box, "retail", False)),
-            "a call in front": (lambda box: box.joins("other"), lambda box: box.leaves("other")),
-        }
-        for name, (arrives, leaves) in holders.items():
+        for name, (arrives, leaves) in {**HOLDERS, **IN_FRONT}.items():
             for what, until in ((NO_NAME, 23.0), (NO_TABLE, 600.0)):
                 with self.subTest(what, holder=name, until=until):
                     box = Box(self)
@@ -437,6 +476,52 @@ class TheCall(unittest.TestCase):
                 answer = box.call(**QUEUED)
                 self.assertEqual((answer["status"], answer.get("box_requeued")), ("succeeded", True), answer)
                 self.assertEqual([launch["queue"] for launch in box.launches], [[("me", "claimed")]] * 2)
+
+    def names_the_holder(self, answer: dict[str, object]) -> None:
+        """It is refused over somebody, and a wait can free the box: the queue is offered."""
+        self.assertEqual(answer["status"], "failed", answer)
+        self.assertNotIn(answer.get("reason"), ("port_scan_unknown", "port_attribution_unknown"))
+        self.assertNotIn("socket table", str(answer["hint"]))
+        offer = answer["queue_offer"]
+        assert isinstance(offer, dict), answer
+        self.assertEqual(offer["retry"]["on_busy"], "queue")
+
+    @slow_test
+    def test_a_wait_that_runs_out_names_who_has_the_box_whatever_its_last_look_said(self) -> None:
+        for name, (arrives, _leaves) in {**HOLDERS, **IN_FRONT}.items():
+            for what in UDP:
+                for arguments in (QUEUED, {}):
+                    with self.subTest(what, holder=name, **arguments):
+                        box = Box(self)
+                        arrives(box)
+                        box.fails(what, 14.5)
+                        answer = box.call(wait_for_box_s=15.0, **arguments)
+                        self.assertEqual((box.now, box.launches), (15.0, []))
+                        self.names_the_holder(answer)
+
+    @slow_test
+    def test_a_refusal_names_who_took_the_box_whatever_the_look_after_it_said(self) -> None:
+        # A call that waited, one whose first look was good and one whose first look failed too.
+        calls = (
+            ({**QUEUED, "wait_for_box_s": 15.0}, 2, "box_taken_before_launch"),
+            ({}, 1, "box_taken_before_launch"),
+            ({}, 0, None),
+        )
+        for name, (arrives, _leaves) in HOLDERS.items():
+            if name == "a retail DayZ":
+                # That refusal has its own code.
+                continue
+            for what in UDP:
+                for arguments, good_looks, reason in calls:
+                    with self.subTest(what, holder=name, good_looks=good_looks):
+                        box = Box(self)
+                        box.launch = lambda _count, box=box, arrives=arrives: arrives(box) or dict(REFUSED)
+                        box.fails(what, request="look", skip=good_looks)
+                        answer = box.call(**arguments)
+                        self.assertEqual((box.now, len(box.launches)), (arguments.get("wait_for_box_s", 0.0), 1))
+                        self.assertEqual(answer.get("box_requeued", False), bool(arguments))
+                        self.assertEqual(answer["reason"], "box_reserved" if box.reserved else reason)
+                        self.names_the_holder(answer)
 
     def test_a_call_that_lost_the_box_keeps_its_second_place(self) -> None:
         box = Box(self)

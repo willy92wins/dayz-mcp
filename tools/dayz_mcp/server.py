@@ -365,11 +365,13 @@ from dayz_mcp.box_occupancy import (
     _apply_box_reservation,
     _apply_takeover_required,
     _attach_queue_offer,
+    _box_claim_is_turn,
     _box_failed_read,
     _box_failed_read_counts,
     _box_from_status,
     _box_head_is,
     _box_held_by_another,
+    _box_of_refusal,
     _box_queue_offer,
     _box_queue_position,
     _box_ready_for,
@@ -7308,6 +7310,7 @@ def _failed_active_run_result(
             "client_alive": None,
             "server_boot": None,
         }
+    box = _box_of_refusal(box, caller_session)
     extra = occupancy_error_fields(box, caller_session=caller_session)
     extra.update(_port_conflict_fields(box, port, caller_session=caller_session))
     _name_foreign_holder(extra, box)
@@ -7594,7 +7597,8 @@ async def execute_wait_for_box(
     the next join, and the cleanup sends leave-session only for such a join
     whose answer it has not seen. A lost claim counts once a later touch says
     ``box_claimed`` and that touch's box is a good read. No claim counts over
-    a box that somebody else holds by then: the wait keeps it and goes on.
+    a box that somebody else has by then, or whose processes could not be
+    read: the wait keeps it and goes on.
     Without ``until``, a wait whose budget runs out names a lost read in
     ``error``; with ``until`` it ends as before. A wait whose budget runs
     out after a failed read answers with the last box that did not count as
@@ -7740,7 +7744,7 @@ async def execute_wait_for_box(
                 if (
                     isinstance(status, dict)
                     and status.get("box_claimed") is True
-                    and not _box_held_by_another(box, session_id)
+                    and _box_claim_is_turn(box, session_id)
                 ):
                     # A claim without a good answer landed: the touch says
                     # this ticket holds it, and its box was a good read. Over
@@ -7775,7 +7779,7 @@ async def execute_wait_for_box(
                         if (
                             claimed.get("box_wait_error") is None
                             and claimed.get("box_claimed") is not False
-                            and not _box_held_by_another(box, session_id)
+                            and _box_claim_is_turn(box, session_id)
                         ):
                             if until is not None and clock() >= deadline:
                                 # Claimed too late: the caller releases the
