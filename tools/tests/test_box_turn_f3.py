@@ -393,33 +393,32 @@ class BoxTurnF3(unittest.TestCase):
         )
         self.assertIs(json.loads(gone.stdout)["occupied"], False)
 
-    def test_p1_1_scan_unknown_exits_70_without_waiting(self) -> None:
-        started = time.monotonic()
-        proc = self._run(
-            [
-                "run",
-                "--purpose",
-                "t",
-                "--wait-s",
-                "5",
-                "--",
-                sys.executable,
-                "-c",
-                "pass",
-            ],
-            spec=self._spec(scan="unknown"),
-        )
-        self.assertLess(time.monotonic() - started, 3.0)
+    def test_p1_1_reads_that_never_work_exit_70_without_starting_the_command(self) -> None:
+        marker = self.root / "must-not-run"
+        command = [sys.executable, "-c", f"import pathlib; pathlib.Path({str(marker)!r}).touch()"]
+        proc = self._run(["run", "--purpose", "t", "--wait-s", "1", "--", *command], spec=self._spec(scan="unknown"))
         self.assertEqual(proc.returncode, 70)
-        self.assertEqual(self._line(proc), {"box_turn": "unreadable", "exit": 70})
-        self.assertFalse((self.root / "box-queue.json").exists())
+        line = self._line(proc)
+        self.assertIn(line.pop("read", None), ("dayz_processes", "udp_ports"))
+        self.assertEqual(line, {"box_turn": "unreadable", "exit": 70})
+        status = self._run(["status", "--json"])
+        self.assertEqual(json.loads(status.stdout)["queue"], [])
 
-        (self.root / "box-queue.json").write_text("{", encoding="utf-8")
-        broken = self._run(
-            ["run", "--purpose", "t", "--wait-s", "5", "--", sys.executable, "-c", "pass"],
-        )
+        document = self.root / "box-queue.json"
+        document.write_text("{", encoding="utf-8")
+        broken = self._run(["run", "--purpose", "t", "--wait-s", "1", "--", *command])
         self.assertEqual(broken.returncode, 70)
-        self.assertEqual(self._line(broken), {"box_turn": "unreadable", "exit": 70})
+        self.assertEqual(self._line(broken), {"box_turn": "unreadable", "exit": 70, "read": "box_queue"})
+        self.assertEqual(document.read_text(encoding="utf-8"), "{")
+        self.assertFalse(marker.exists())
+
+    def test_a_udp_port_without_a_name_in_the_first_reads_does_not_stop_the_command(self) -> None:
+        proc = self._run(
+            ["run", "--purpose", "t", "--wait-s", "20", "--", sys.executable, "-c", "import sys; sys.exit(7)"],
+            spec=self._spec(udp_unnamed_reads=3),
+        )
+        self.assertEqual(proc.returncode, 7)
+        self.assertEqual(self._line(proc), {"box_turn": "ran", "exit": 7})
 
     def test_p1_2_command_stdio_is_inherited(self) -> None:
         proc = self._run(
