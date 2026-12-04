@@ -110,6 +110,8 @@ class Start:
         self.asked: dict[str, int] = {}
         # What happens between the admission of a start and its last look at the box.
         self.then: list[Callable[[], object]] = []
+        # What happens during the next read of the list, of the ports or of the queue.
+        self.during: dict[str, Callable[[], object]] = {}
         # When each process started, and who was in the box.
         self.launches: list[tuple[float, set[str]]] = []
         self.steam_takes = 0.0
@@ -198,6 +200,7 @@ class Start:
         self.asked[what] = self.asked.get(what, 0) + 1
         if self.asked[what] > 300:
             raise SystemExit("the start looks again and again, and the time does not pass")
+        self.during.pop(what, lambda: None)()
 
     def _host(self) -> contextlib.AbstractContextManager[object]:
         """What the daemon reads outside the lifecycle: the files of the queue and the reservation."""

@@ -48,7 +48,7 @@ _DAYZ_IMAGES = frozenset(
 )
 _POLL_S = 0.2
 # The seconds in a row of failed passes after which the wait ends.
-_FAILED_S = 10.0
+_FAILED_S = shared_box_queue.FAILED_READS_S
 _REFRESH_S = 0.5
 _DEFAULT_WAIT_S = 600.0
 _CHILD_STOP_S = 5.0

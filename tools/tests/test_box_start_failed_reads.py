@@ -31,6 +31,7 @@ from tests.box_start_helpers import (
     PROGRAM,
     QUEUED,
     REPORTER,
+    RESERVED,
     RETAIL,
     RUN_ID,
     SERVER,
@@ -171,6 +172,21 @@ class AStart(StartCase):
                         # Only the last look writes the queue.
                         self.refused_over(start, answer, who, LAST_LOOK if what == NO_WRITE else look, what)
                         self.assertTrue(1.0 <= start.now <= soon(what, 2.0), start.now)
+
+    def test_a_reservation_that_comes_during_a_look_is_seen_in_it(self) -> None:
+        for look in LOOKS:
+            with self.subTest(look=look):
+                start = Start(self)
+                start.claims()
+
+                def comes(start: Start = start) -> None:
+                    start.during["ports"] = lambda: start.comes(RESERVED)
+
+                if look == ADMISSION:
+                    comes()
+                else:
+                    start.then.append(comes)
+                self.refused_over(start, start.starts(), RESERVED, look)
 
     def test_only_failed_reads_in_a_row_count(self) -> None:
         with self.subTest("a good look between the two"):
