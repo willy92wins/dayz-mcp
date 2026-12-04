@@ -1,9 +1,11 @@
 """fb-20260904-114520-6927, round 2: the caller learns WHY a launch was refused.
 
 An unreadable socket table makes the box read occupied; the FIFO wait cannot
-repair that, so the wait fails at once with port_scan_unknown. A port held by a
-process that is not a managed run leaves the box free but the launch refused;
-the result names the port instead of prescribing a wait that never ends.
+repair that, so a wait that reads nothing else for 10 s fails with
+port_scan_unknown (test_box_wait_failed_reads.py has the reads that fail for a
+moment). A port held by a process that is not a managed run leaves the box free
+but the launch refused; the result names the port instead of prescribing a wait
+that never ends.
 """
 from __future__ import annotations
 
@@ -14,8 +16,8 @@ from dayz_mcp import server
 from tests.test_box_occupancy import FakeBoxClient
 
 
-class WaitFailsFastOnUnreadableTableTest(unittest.IsolatedAsyncioTestCase):
-    async def test_port_scan_unknown_returns_at_once(self) -> None:
+class WaitEndsOnUnreadableTableTest(unittest.IsolatedAsyncioTestCase):
+    async def test_port_scan_unknown_returns_after_ten_seconds(self) -> None:
         unreadable = {
             "box": {
                 "occupied": True,
@@ -29,23 +31,25 @@ class WaitFailsFastOnUnreadableTableTest(unittest.IsolatedAsyncioTestCase):
             },
             "box_ticket": "t1",
         }
-        client = FakeBoxClient([unreadable])
-        sleeps: list[float] = []
+        client = FakeBoxClient([unreadable] * 100)
+        now = [0.0]
 
         async def sleeper(delay: float) -> None:
-            sleeps.append(delay)
+            now[0] += delay
 
         result = await server.execute_wait_for_box(
-            client, 600.0, sleep_fn=sleeper, time_fn=lambda: 0.0, poll_interval_s=0.05
+            client, 600.0, sleep_fn=sleeper, time_fn=lambda: now[0], poll_interval_s=1.0
         )
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"], "port_scan_unknown")
         self.assertFalse(result["box"]["port_scan_known"])
-        self.assertEqual(sleeps, [])
+        self.assertTrue(10.0 <= now[0] <= 11.0, now)
         # Like the timeout return, the ticket is handed back so the caller
-        # (dayz_test_run) releases it; no second daemon call is made here.
+        # (dayz_test_run) releases it; the wait only refreshes it.
         self.assertEqual(result["ticket"], "t1")
-        self.assertEqual(client.calls, [{"wait": True, "ticket": None}])
+        self.assertEqual(client.calls[0], {"wait": True, "ticket": None})
+        for call in client.calls[1:]:
+            self.assertEqual(call, {"wait": True, "ticket": "t1"})
 
 
 class ActiveRunDiagnosisTest(unittest.TestCase):
