@@ -515,6 +515,16 @@ class ACancelledCall(unittest.TestCase):
         self.assertEqual(sent, [{"box_wait": True}])
         self.assertEqual((box.queue(), box.client._box_places), ([], set()))
 
+    def test_it_asks_for_nothing_when_that_request_got_no_place(self) -> None:
+        box = Box(self)
+        box.opens()
+        # The daemon cannot read its queue, so the answer comes without a ticket.
+        for what in (NO_QUEUE, BACK):
+            box.fails(what, request="touch", times=1)
+        sent = self.cancelled(box, again=True)
+        self.assertEqual(sent, [{"box_wait": True}])
+        self.assertEqual((box.tickets, box.queue(), box.client._box_places), ([], [], set()))
+
     def test_it_leaves_no_place_behind_whenever_the_time_of_its_clean_up_ends(self) -> None:
         # Before the answer of that request, in its turn of the loop and after it.
         for turns in range(10):
