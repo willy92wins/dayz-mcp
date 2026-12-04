@@ -13,7 +13,7 @@ _TOOLS = Path(__file__).resolve().parents[1]
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
-from dayz_mcp import shared_box_queue as queue
+from dayz_mcp import box_turn, shared_box_queue as queue
 from tests.box_turn_helpers import DAYZ_NAMES, DAYZ_UDP, FREE_NAMES, FREE_UDP, UNNAMED_UDP, Wait
 
 
@@ -311,6 +311,29 @@ class ItsOwnPlace(unittest.TestCase):
             self.assertEqual([entry["ticket"] for entry in wait.entries()], [turn.ticket])
             self.assertNotEqual(turn.ticket, killed.ticket)
 
+    def test_the_place_of_a_dead_process_that_had_the_same_pid_is_not_its_own(self) -> None:
+        # The queue keeps a place while nobody can say which process has its pid now.
+        before = {"identity_complete": True, "creation_time_utc": "2020-01-01T00:00:00.000000Z"}
+        unknown = {"identity_complete": False, "error": "identity_unavailable"}
+        with Wait() as wait:
+            with patch.object(queue, "default_snapshot", lambda pid: {"pid": pid, **before}):
+                wait.turn()._touch(claim=False)
+            with patch.object(queue, "default_snapshot", lambda pid: {"pid": pid, **unknown}):
+                code, line = wait.main(["not-started"], wait_s=20.0)
+            self.assertEqual((code, line), (70, {"box_turn": "unreadable", "exit": 70, "read": "box_queue"}))
+            self.assertEqual([entry["state"] for entry in wait.entries()], ["waiting"])
+
+    def test_a_first_place_whose_write_failed_is_kept_behind_another_one(self) -> None:
+        _read, fail = QUEUE["the queue is written and the write still fails"]
+        with Wait() as wait:
+            wait.other_claims()
+            wait.plan(3.0, wait.other_leaves)
+            fail(wait, lambda: wait.between(0.0, 0.1))
+            turn = wait.turn()
+            self.assertIsNone(turn.wait_turn())
+            self.assertEqual({place.position for place in wait.places if place.at < 3.0}, {2})
+            self.assertEqual({place.ticket for place in wait.places}, {turn.ticket})
+
     def test_two_places_of_its_own_do_not_block_each_other(self) -> None:
         # It joined, the answer was lost, the next look failed and it joined again.
         with Wait() as wait:
@@ -362,6 +385,14 @@ class TheEndOfTheWait(unittest.TestCase):
                 code, line = wait.main(["not-started"], wait_s=3.0)
                 self.assertEqual((code, line), (70, {"box_turn": "unreadable", "exit": 70, "read": read}))
                 self.assertGreaterEqual(wait.clock.elapsed, 3.0)
+
+
+class TheStatus(unittest.TestCase):
+    def test_a_dayz_that_only_a_udp_port_shows_occupies_the_box(self) -> None:
+        with Wait() as wait:
+            wait.udp = lambda: DAYZ_UDP
+            status = box_turn.collect_status()
+            self.assertEqual((status["occupied"], status["reason"]), (True, "dayz"))
 
 
 if __name__ == "__main__":

@@ -152,7 +152,7 @@ class Wait:
         for _at, action in due:
             action()
         for index, entry in enumerate(self.entries()):
-            if entry["session_id"] == f"external:{os.getpid()}":
+            if entry["session_id"] != OTHER:
                 self.places.append(Place(self.clock.elapsed, index + 1, entry["ticket"], entry["state"]))
 
     def _wrap(self, kind: str, real: Callable) -> Callable:
