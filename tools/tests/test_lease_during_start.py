@@ -1,0 +1,573 @@
+"""A lease that its session gives back, or that ends, while a start of that session goes on.
+
+fb-20261204-111603-7524: the release of a lease whose launch nobody had confirmed kept the lock of the
+coordinator while the lifecycle closed the run, and closing the run needs that lock. Both waited until the
+time limit of the cleanup: every other session waited with them, and the release answered 202.
+
+fb-20261204-130800-7edc: a start that found its own lease ended began the cleanup of that lease, which needs
+the lock that the start has. The daemon waited for itself until the same limit, and a lease that ended between
+the last look at the box and the process did not stop the process.
+
+Real: the lifecycle and its manifest, the lease, the queue and the cleanup that the daemon gives to the
+coordinator (daemon.cleanup_begin). The test has the clock and the processes. No process starts.
+"""
+from __future__ import annotations
+
+import ast
+import os
+import threading
+import time
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+from unittest.mock import patch
+
+from dayz_mcp import daemon, process_lifecycle
+from dayz_mcp.process_lifecycle import ProcessRecord
+from dayz_mcp.session_coordination import SESSION_TTL_S, CleanupDisposition, SessionCoordinator
+from tests.box_start_helpers import RUN_ID, SERVER, Start
+from tests.lease_helpers import AuditSink, CleanupSink, FakeClock, SequentialIds, _identity
+from tests.process_lifecycle_helpers import IDENTITY_A, IDENTITY_B
+
+# The time limit of a cleanup while a test waits for an answer. A daemon that waits for itself takes all of it.
+LIMIT_S = 10.0
+# How long a test waits for an answer that has nothing to wait for.
+SOON_S = 5.0
+START = "lifecycle_start"
+
+
+class _Call(threading.Thread):
+    """A request to the daemon from another thread, and its answer."""
+
+    def __init__(self, request: Callable[[], object]) -> None:
+        super().__init__(daemon=True)
+        self._request = request
+        self.answer: object = None
+        self.start()
+
+    def run(self) -> None:
+        self.answer = self._request()
+
+    def answered(self, seconds: float) -> bool:
+        self.join(seconds)
+        return not self.is_alive()
+
+
+class _End(threading.Event):
+    """The end of the cleanup of a run. It tells when a release begins to wait for it."""
+
+    def __init__(self, awaited: threading.Event, end: threading.Event | None = None) -> None:
+        super().__init__()
+        self._awaited = awaited
+        self._end = end
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self._awaited.set()
+        return super().wait(timeout) if self._end is None else self._end.wait(timeout)
+
+
+def _rests(test: unittest.TestCase) -> None:
+    """Every thread that the test starts ends with it: one that goes on would write in a folder that is gone."""
+    before = set(threading.enumerate())
+
+    def rest() -> None:
+        # A thread can start another one while it ends: the cleanup of a lease starts the one that closes its runs.
+        end = time.monotonic() + 60.0
+        while time.monotonic() < end:
+            left = [thread for thread in threading.enumerate() if thread not in before]
+            if not left:
+                return
+            for thread in left:
+                thread.join(max(0.0, end - time.monotonic()))
+
+    test.addCleanup(rest)
+
+
+class _SlowNotes(AuditSink):
+    """Writing down one kind of event takes time."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__()
+        self.clock = clock
+        self.takes: dict[object, float] = {}
+
+    def __call__(self, event: dict[str, object]) -> None:
+        self.clock.advance(self.takes.get(event.get("event"), 0.0))
+        super().__call__(event)
+
+
+class _Bridge:
+    """What the state of the bridge does for an owner without commands in flight."""
+
+    def cleanup_owner(self, _session_id: str, _lease_id: str, _reason: str, _vehicle_active: bool) -> dict[str, object]:
+        return {"cancelled": 0, "vehicle_release_enqueued": 0, "bot_stop_enqueued": 0}
+
+
+class Daemon:
+    """The cleanup of a lease as the daemon does it: the commands of the bridge, then the runs of the lifecycle."""
+
+    def __init__(self, test: unittest.TestCase, start: Start, limit_s: float) -> None:
+        self.start = start
+        # Why the coordinator began each cleanup.
+        self.cleanups: list[str] = []
+        # A release began to wait for the end of a run.
+        self.awaited = threading.Event()
+        shared = patch.dict(os.environ, {"DAYZ_MCP_SHARED_ROOT": str(start.shared)})
+        shared.start()
+        test.addCleanup(shared.stop)
+        _rests(test)
+        start.coordinator._cleanup = self._cleanup  # type: ignore[attr-defined]
+        start.coordinator._cleanup_timeout_s = limit_s  # type: ignore[attr-defined]
+
+    def _cleanup(
+        self, session_id: str, lease_id: str, reason: str, vehicle_active: bool
+    ) -> dict[str, object] | CleanupDisposition:
+        self.cleanups.append(reason)
+        ended = daemon.cleanup_begin(_Bridge(), self.start.lifecycle, session_id, lease_id, reason, vehicle_active)  # type: ignore[arg-type]
+        if isinstance(ended, CleanupDisposition):
+            return CleanupDisposition(
+                ended.fence_required, _End(self.awaited, ended.terminal_event), ended.terminal_result
+            )
+        return ended
+
+    def closes_the_run_when_told(self) -> threading.Event:
+        """The process of the run does not end until the test says so."""
+        told = threading.Event()
+        terminate = self.start.guard.terminate
+
+        def waits(record: ProcessRecord) -> dict[str, object]:
+            told.wait(60.0)
+            return terminate(record)
+
+        self.start.guard.terminate = waits  # type: ignore[method-assign]
+        return told
+
+
+class AReleaseDuringAStart(unittest.TestCase):
+    """fb-20261204-111603-7524: the session gives back its lease, and nobody has confirmed its launch."""
+
+    def test_the_other_sessions_are_answered_while_its_run_is_closed(self) -> None:
+        start = Start(self)
+        its_daemon = Daemon(self, start, LIMIT_S)
+        start.claims()
+        self.assertEqual(start.starts().get("state"), "RUNNING")
+        self.assertFalse(start.runs.get(RUN_ID).launch_acknowledged)
+        run_may_end = its_daemon.closes_the_run_when_told()
+
+        release = _Call(lambda: start.coordinator.release(IDENTITY_A, start.token))
+        self.assertTrue(its_daemon.awaited.wait(SOON_S), "the release did not get to wait for the run")
+        other = _Call(lambda: start.coordinator.status(IDENTITY_B))
+        answered = other.answered(SOON_S)
+        run_may_end.set()
+        self.assertTrue(release.answered(LIMIT_S + SOON_S) and other.answered(LIMIT_S + SOON_S))
+
+        self.assertTrue(answered, "another session waited for the release")
+        status, told = release.answer  # type: ignore[misc]
+        self.assertEqual((status, told.get("released"), told.get("cleanup_degraded")), (200, True, []), told)
+        self.assertEqual(told["cleanup"].get("runs_released"), [RUN_ID], told)
+        self.assertEqual((start.active_runs(), start.queue()), ([], []))
+
+
+class TheWaitForTheRun(unittest.TestCase):
+    """The same release with a coordinator alone: the test has the cleanup of each lease and its end."""
+
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        self.audit = AuditSink()
+        self.a, self.b = _identity("a"), _identity("b")
+        sessions = (self.a.session_id, self.b.session_id)
+        # For the lease of each session: a release began to wait for its run, the end of that wait and what the cleanup says.
+        self.awaited = {session: threading.Event() for session in sessions}
+        self.ends = {session: _End(self.awaited[session]) for session in sessions}
+        self.said: dict[str, dict[str, object]] = {session: {} for session in sessions}
+        self.coordinator = SessionCoordinator(
+            time_fn=self.clock,
+            token_fn=SequentialIds("token"),
+            id_fn=SequentialIds("id"),
+            audit=self.audit,
+            cleanup=lambda session, _lease, _reason, _vehicle: CleanupDisposition(
+                True, self.ends[session], self.said[session]
+            ),
+            cleanup_timeout_s=LIMIT_S,
+        )
+        _rests(self)
+        self.addCleanup(lambda: [end.set() for end in self.ends.values()])
+
+    def releases(self, who: object, lease: dict[str, object]) -> _Call:
+        """A release from another thread, once it waits for the run of its lease."""
+        release = _Call(lambda: self.coordinator.release(who, lease["lease_token"]))  # type: ignore[arg-type]
+        self.assertTrue(self.awaited[who.session_id].wait(SOON_S), "the release did not get to wait for the run")  # type: ignore[attr-defined]
+        return release
+
+    def run_ends(self, who: object, **said: object) -> None:
+        self.said[who.session_id].update(said)  # type: ignore[attr-defined]
+        self.ends[who.session_id].set()  # type: ignore[attr-defined]
+
+    def test_the_other_sessions_are_answered_while_it_waits(self) -> None:
+        _, lease = self.coordinator.acquire(self.a, "owner")
+        release = self.releases(self.a, lease)
+        other = _Call(lambda: self.coordinator.status(self.b))
+        answered = other.answered(SOON_S)
+        self.run_ends(self.a, terminal_safe=True, runs_released=["R"])
+        self.assertTrue(release.answered(LIMIT_S + SOON_S) and other.answered(LIMIT_S + SOON_S))
+
+        self.assertTrue(answered, "another session waited for the release")
+        self.assertEqual(other.answer["owner"]["state"], "releasing")  # type: ignore[index]
+        status, told = release.answer  # type: ignore[misc]
+        self.assertEqual((status, told.get("released")), (200, True), told)
+        self.assertEqual(told["cleanup"].get("runs_released"), ["R"], told)
+        self.assertIsNone(self.coordinator.status(self.b)["owner"])
+
+    def test_a_run_that_did_not_close_keeps_the_box_fenced(self) -> None:
+        _, lease = self.coordinator.acquire(self.a, "owner")
+        release = self.releases(self.a, lease)
+        self.run_ends(self.a, terminal_safe=False, error="identity_ambiguous")
+        self.assertTrue(release.answered(LIMIT_S + SOON_S))
+
+        status, told = release.answer  # type: ignore[misc]
+        self.assertEqual((status, told.get("error"), told.get("released")), (202, "lifecycle_cleanup_pending", False), told)
+        self.assertIn("lifecycle_cleanup_ambiguous", told["cleanup_degraded"])
+        self.assertEqual(self.coordinator.status(self.a)["self"]["state"], "releasing")
+
+    def test_a_run_that_closes_after_the_limit_frees_the_lease_by_itself(self) -> None:
+        self.coordinator._cleanup_timeout_s = 0.05  # type: ignore[attr-defined]
+        _, lease = self.coordinator.acquire(self.a, "owner")
+        release = self.releases(self.a, lease)
+        self.assertTrue(release.answered(SOON_S))
+        status, told = release.answer  # type: ignore[misc]
+        self.assertEqual((status, told.get("error"), told.get("released")), (202, "lifecycle_cleanup_pending", False), told)
+        self.assertEqual(self.coordinator.status(self.b)["owner"]["state"], "releasing")
+
+        self.run_ends(self.a, terminal_safe=True, runs_released=["R"])
+        # Nobody asks for that lease again: a status only looks.
+        patience = time.monotonic() + SOON_S
+        while self.coordinator.status(self.b)["owner"] is not None and time.monotonic() < patience:
+            time.sleep(0.01)
+        self.assertIsNone(self.coordinator.status(self.b)["owner"], "nobody finished the release once the run closed")
+
+    def test_a_fence_that_somebody_closed_meanwhile_is_not_closed_again(self) -> None:
+        """A repair closes the fence of the lease while its release waits. The next lease is being released when that wait ends."""
+        _, first = self.coordinator.acquire(self.a, "owner")
+        release = self.releases(self.a, first)
+        self.coordinator.arm_lifecycle_recovery_fault({"fault_id": "F"})
+        self.assertTrue(self.coordinator.complete_lifecycle_recovery_fault("F"))
+        status, second = self.coordinator.acquire(self.b, "next")
+        self.assertEqual(status, 200, second)
+        next_release = self.releases(self.b, second)
+
+        self.run_ends(self.a, terminal_safe=True, runs_released=["R"])
+        self.assertTrue(release.answered(LIMIT_S + SOON_S))
+        # The fence of the next lease is not of the first release.
+        self.assertEqual(self.coordinator.status(self.b)["self"]["state"], "releasing")
+        finished = [
+            event
+            for event in self.audit.events
+            if (event.get("event"), event.get("lease_id")) == ("session_release_finished", first["lease_id"])
+        ]
+        self.assertEqual(len(finished), 1, finished)
+        status, told = release.answer  # type: ignore[misc]
+        self.assertEqual((status, told.get("released")), (202, False), told)
+
+        self.run_ends(self.b, terminal_safe=True)
+        self.assertTrue(next_release.answered(LIMIT_S + SOON_S))
+        self.assertEqual(next_release.answer[0], 200)  # type: ignore[index]
+
+
+class ALeaseThatEndsDuringItsStart(unittest.TestCase):
+    """fb-20261204-130800-7edc: nobody renews the lease, and its start takes longer than the lease lasts."""
+
+    def a_start(self) -> tuple[Start, Daemon]:
+        start = Start(self)
+        return start, Daemon(self, start, 2.0)
+
+    def nothing_started(self, start: Start) -> None:
+        self.assertEqual((start.launches, start.active_runs()), ([], []))
+        # A claim for that run would keep the others out of the box.
+        self.assertNotIn(RUN_ID, [run for _session, _state, run in start.queue()])
+
+    def left_to_the_next_request(self, start: Start, its_daemon: Daemon) -> None:
+        """The start cleaned nothing. The next request of anybody cleans the lease, once, and the lease is free."""
+        self.assertEqual(its_daemon.cleanups, [], "the start began a cleanup that needs the lock of the start")
+        seen = start.coordinator.status(IDENTITY_B)
+        self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+        self.assertIsNone(seen["owner"], seen)
+        self.assertEqual(start.coordinator.acquire(IDENTITY_B, "start")[0], 200)
+
+    def test_a_start_that_finds_its_lease_ended_does_not_clean_it(self) -> None:
+        start, its_daemon = self.a_start()
+        start.steam_takes = SESSION_TTL_S + 5.0
+        answer = start.starts(start.client_request())
+        self.assertEqual((answer.get("error"), answer.get("_http_status")), ("lease_invalid", 409), answer)
+        self.nothing_started(start)
+        self.left_to_the_next_request(start, its_daemon)
+
+    def ends_at_the_last_look(self, start: Start) -> None:
+        """The lease has 5 s left when the start is let in, and the last read of the ports takes them."""
+        start.steam_takes = SESSION_TTL_S - 5.0
+        start.then.append(lambda: start.during.__setitem__("ports", lambda: start.passes(5.0)))
+
+    def test_a_lease_that_ends_after_the_last_look_starts_no_process(self) -> None:
+        for noted in (True, False):
+            with self.subTest(noted=noted):
+                start, its_daemon = self.a_start()
+                self.ends_at_the_last_look(start)
+                if not noted:
+                    start.audit.fail_events.add("lifecycle_start_rejected")
+                answer = start.starts(start.client_request())
+                self.assertEqual((answer.get("error"), answer.get("_http_status")), ("lease_invalid", 409), answer)
+                self.assertEqual(start.refusals(), [("lease_invalid", "spawn")])
+                # A refusal that could not be written down says so.
+                self.assertEqual(answer.get("cleanup_degraded"), None if noted else ["audit_failed"], answer)
+                self.nothing_started(start)
+                self.left_to_the_next_request(start, its_daemon)
+
+    def test_a_client_that_does_not_join_leaves_the_server_of_its_run_as_it_was(self) -> None:
+        start, its_daemon = self.a_start()
+        self.ends_at_the_last_look(start)
+        answer = start.joins_my_run()
+        self.assertEqual((answer.get("error"), answer.get("_http_status")), ("lease_invalid", 409), answer)
+        self.assertEqual((start.refusals(), start.launches), ([("lease_invalid", "spawn")], []))
+        run = start.runs.get(RUN_ID)
+        self.assertEqual(
+            (run.state, run.owner_lease_id, [record.role for record in run.processes]),
+            ("RUNNING", start.lease_id, ["server"]),
+        )
+        self.assertEqual(its_daemon.cleanups, [], "the start began a cleanup that needs the lock of the start")
+
+    def test_a_lease_is_good_until_its_last_second(self) -> None:
+        start, its_daemon = self.a_start()
+        start.steam_takes = SESSION_TTL_S - 5.0
+        start.then.append(lambda: start.during.__setitem__("ports", lambda: start.passes(4.0)))
+        answer = start.starts(start.client_request())
+        self.assertEqual((answer.get("state"), answer.get("error")), ("RUNNING", None), answer)
+        self.assertEqual([when for when, _there in start.launches], [SESSION_TTL_S - 1.0])
+        self.assertEqual((start.refusals(), start.active_runs(), its_daemon.cleanups), ([], ["RUNNING"], []))
+
+    def test_a_refusal_does_not_clean_the_lease_that_ended_during_its_look(self) -> None:
+        for noted in (True, False):
+            with self.subTest(noted=noted):
+                start, its_daemon = self.a_start()
+                start.comes(SERVER)
+                start.during["list"] = lambda start=start: start.passes(SESSION_TTL_S + 1.0)
+                if not noted:
+                    start.audit.fail_events.add("lifecycle_start_rejected")
+                answer = start.starts()
+                refusal = ("active_run_exists", 409) if noted else ("audit_failed", 503)
+                self.assertEqual((answer.get("error"), answer.get("_http_status")), refusal, answer)
+                self.assertNotIn("cleanup_degraded", answer)
+                self.nothing_started(start)
+                self.left_to_the_next_request(start, its_daemon)
+
+
+class ALeaseThatEndsDuringAStop(unittest.TestCase):
+    """The other operations of the lifecycle ask the coordinator through the same calls as a start. A stop is one."""
+
+    def test_a_stop_does_not_clean_the_lease_that_ended_while_it_worked(self) -> None:
+        start = Start(self)
+        its_daemon = Daemon(self, start, 2.0)
+        start.claims()
+        self.assertEqual(start.starts().get("state"), "RUNNING")
+        look = start.guard.snapshot
+        looks: list[int] = []
+
+        def takes_long(pid: int) -> dict[str, object]:
+            # The first look of the stop at a process of the run takes longer than the lease lasts.
+            if not looks:
+                start.passes(SESSION_TTL_S + 1.0)
+            looks.append(pid)
+            return look(pid)
+
+        start.guard.snapshot = takes_long  # type: ignore[method-assign]
+        answer = start.lifecycle.stop_run(IDENTITY_A, start.token, RUN_ID)
+
+        self.assertTrue(looks, "the stop did not look at the process, so its lease did not end")
+        self.assertEqual(its_daemon.cleanups, [], "the stop began a cleanup that needs the lock of the stop")
+        self.assertEqual((answer.get("ok"), answer.get("state")), (True, "EXITED"), answer)
+        self.assertNotIn("cleanup_degraded", answer)
+        self.assertEqual((start.active_runs(), start.queue()), ([], []))
+        seen = start.coordinator.status(IDENTITY_B)
+        self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+        self.assertIsNone(seen["owner"], seen)
+
+
+class WhatTheLifecycleAsksOverAnEndedLease(unittest.TestCase):
+    """The lifecycle asks the coordinator with its own lock taken, and the cleanup of a lease needs that lock."""
+
+    def setUp(self) -> None:
+        self.a_lease_with_a_start()
+
+    def a_lease_with_a_start(self, holds_s: float = 15.0) -> None:
+        """A session has the lease, and the coordinator has let one start of it in. Once committed, the start
+        holds the lease for holds_s, as the time limit of a command does."""
+        self.clock = FakeClock()
+        self.cleanup = CleanupSink()
+        self.audit = _SlowNotes(self.clock)
+        self.coordinator = SessionCoordinator(
+            time_fn=self.clock,
+            token_fn=SequentialIds("token"),
+            id_fn=SequentialIds("id"),
+            audit=self.audit,
+            cleanup=self.cleanup,
+        )
+        self.a = _identity("a")
+        _, self.lease = self.coordinator.acquire(self.a, "owner")
+        decision = self.coordinator.authorize(self.a, self.lease["lease_token"], START, holds_s)
+        self.authority = (decision.owner_session_id, decision.lease_id, decision.reservation_id)
+
+    def noted(self) -> list[object]:
+        return [event.get("event") for event in self.audit.events]
+
+    def commits(self, command_id: int = -1) -> None:
+        self.assertTrue(self.coordinator.commit_authorization(*self.authority, command_id, START, {}))
+
+    def cleaned(self) -> list[str]:
+        return [reason for _session, reason, _vehicle in self.cleanup.calls]
+
+    def test_a_committed_start_is_good_while_its_lease_is(self) -> None:
+        self.commits()
+        session, lease_id, _reservation = self.authority
+        good = self.coordinator.committed_active
+        self.assertTrue(good(session, lease_id, -1, START))
+        self.assertFalse(good(session, lease_id, -2, START))
+        self.assertFalse(good(session, lease_id, -1, "lifecycle_stop"))
+        self.assertFalse(good(session, "another-lease", -1, START))
+        self.assertFalse(good("another-session", lease_id, -1, START))
+        self.clock.advance(SESSION_TTL_S - 0.5)
+        self.assertTrue(good(session, lease_id, -1, START))
+        self.clock.advance(0.5)
+        self.assertFalse(good(session, lease_id, -1, START))
+        self.assertEqual(self.cleaned(), [], "asking ended the lease")
+
+    def test_a_start_that_was_not_committed_is_not_good(self) -> None:
+        session, lease_id, _reservation = self.authority
+        self.assertFalse(self.coordinator.committed_active(session, lease_id, -1, START))
+
+    def test_a_committed_start_of_a_lease_that_is_being_released_is_not_good(self) -> None:
+        end = threading.Event()
+        _rests(self)
+        self.addCleanup(end.set)
+        self.coordinator._cleanup = lambda *_owner: CleanupDisposition(True, end, {})  # type: ignore[attr-defined]
+        self.coordinator._cleanup_timeout_s = 0.01  # type: ignore[attr-defined]
+        self.commits()
+        self.assertEqual(self.coordinator.release(self.a, self.lease["lease_token"])[0], 202)
+        self.assertEqual(self.coordinator.status(self.a)["self"]["state"], "releasing")
+        session, lease_id, _reservation = self.authority
+        self.assertFalse(self.coordinator.committed_active(session, lease_id, -1, START))
+
+    def test_a_refusal_leaves_the_ended_lease_to_the_next_request(self) -> None:
+        self.clock.advance(SESSION_TTL_S)
+        self.assertFalse(self.coordinator.reservation_active(*self.authority, START, expire=False))
+        refused = self.coordinator.reject_reservation(*self.authority, "active_run_exists", expire=False)
+        self.assertEqual((refused.allowed, refused.error, refused.http_status), (False, "active_run_exists", 409))
+        self.assertEqual(refused.cleanup_degraded, ())
+        self.assertEqual(self.cleaned(), [], "the refusal ended the lease")
+        # The reservation of that start is gone with the refusal.
+        self.assertFalse(self.coordinator.commit_authorization(*self.authority, -1, START, {}))
+        self.assertEqual(self.coordinator.expire_due(), ())
+        self.assertEqual(self.cleaned(), ["lease_expired"])
+
+    def test_the_end_of_a_command_leaves_the_ended_lease_to_the_next_request(self) -> None:
+        self.commits()
+        self.clock.advance(SESSION_TTL_S)
+        session, lease_id, _reservation = self.authority
+        self.coordinator.finish_operation_exact(session, lease_id, -1, expire=False)
+        self.assertEqual(self.cleaned(), [], "the end of the command ended the lease")
+        # The command is closed all the same: nobody can deliver it for that lease any more.
+        self.assertFalse(self.coordinator.claim_dispatch(session, lease_id, -1, START))
+        self.assertEqual(self.coordinator.expire_due(), ())
+        self.assertEqual(self.cleaned(), ["lease_expired"])
+
+    def test_whoever_does_not_say_so_ends_the_lease_as_before(self) -> None:
+        """The callers on the side of the bridge do not say so, and keep what they had: the lease ends first."""
+        calls: dict[str, Callable[[], object]] = {
+            "a refusal": lambda: self.coordinator.reject_reservation(*self.authority, "active_run_exists"),
+            "the end of a command": lambda: self.coordinator.finish_operation_exact(*self.authority[:2], -1),
+            "a question": lambda: self.coordinator.reservation_active(*self.authority, START),
+        }
+        for name, call in calls.items():
+            with self.subTest(name):
+                self.a_lease_with_a_start()
+                self.clock.advance(SESSION_TTL_S)
+                call()
+                self.assertEqual(self.cleaned(), ["lease_expired"])
+                # The lease was gone before the call looked for its reservation: there was nothing to refuse.
+                self.assertNotIn("session_rejected", self.noted())
+
+    def test_a_lease_that_ended_is_cleaned_as_it_was_before_its_command_is_closed(self) -> None:
+        """The same order for the end of a command: its cleanup still knows about the vehicle that the command
+        let go."""
+        token = self.lease["lease_token"]
+        for command_id, command, args in ((-2, "vehicle_trace", {"mode": "start"}), (-3, "vehicle_release", {})):
+            decision = self.coordinator.authorize(self.a, token, command, 15.0)
+            reserved = (decision.owner_session_id, decision.lease_id, decision.reservation_id)
+            self.assertTrue(self.coordinator.commit_authorization(*reserved, command_id, command, args))
+        self.clock.advance(SESSION_TTL_S)
+        session, lease_id, _reservation = self.authority
+        self.coordinator.finish_operation_exact(session, lease_id, -3, command_succeeded=True)
+        self.assertEqual(self.cleanup.calls, [(session, "lease_expired", True)])
+
+    def test_a_lease_that_ends_while_its_refusal_is_written_down(self) -> None:
+        """The note of a refusal is a write to disk, and it can take what the lease had left."""
+        for says, cleaned in ((False, []), (True, ["lease_expired"])):
+            with self.subTest(expire=says):
+                self.a_lease_with_a_start()
+                self.audit.takes["session_rejected"] = 2.0
+                self.clock.advance(SESSION_TTL_S - 1.0)
+                refused = self.coordinator.reject_reservation(*self.authority, "active_run_exists", expire=says)
+                self.assertEqual((refused.error, refused.http_status), ("active_run_exists", 409))
+                self.assertIn("session_rejected", self.noted())
+                self.assertEqual(self.cleaned(), cleaned)
+
+    def test_a_lease_that_only_its_command_held(self) -> None:
+        """A command can hold its lease for longer than the lease lasts. The lease ends when that command does."""
+        for says, cleaned in ((False, []), (True, ["lease_expired"])):
+            with self.subTest(expire=says):
+                self.a_lease_with_a_start(holds_s=SESSION_TTL_S + 60.0)
+                self.commits()
+                self.clock.advance(SESSION_TTL_S + 30.0)
+                session, lease_id, _reservation = self.authority
+                self.assertTrue(self.coordinator.committed_active(session, lease_id, -1, START))
+                self.coordinator.finish_operation_exact(session, lease_id, -1, expire=says)
+                self.assertEqual(self.cleaned(), cleaned)
+                self.assertFalse(self.coordinator.committed_active(session, lease_id, -1, START))
+
+    def test_a_refusal_still_takes_the_tickets_that_ended_out_of_the_queue(self) -> None:
+        other = _identity("b")
+        status, queued = self.coordinator.acquire(other, "next")
+        self.assertEqual(status, 202, queued)
+        self.clock.advance(SESSION_TTL_S)
+        self.coordinator.reject_reservation(*self.authority, "active_run_exists", expire=False)
+        self.assertEqual(self.cleaned(), [])
+        self.assertEqual(self.coordinator.queued_session_ids(), ())
+
+
+class TheCallsOfTheLifecycle(unittest.TestCase):
+    def test_none_of_them_ends_a_lease(self) -> None:
+        """Each of these calls is made with the lock of the lifecycle taken, or can be. The call that renews
+        the lease (authorize) is not one of them: it has to end a lease to refuse it, and it is made before the
+        lock is taken. abort_reservation and note_run_reaped still end a lease (inbox 1b09)."""
+        ending = {"reject_reservation", "finish_operation_exact", "reservation_active"}
+        tree = ast.parse(Path(process_lifecycle.__file__).read_text(encoding="utf-8"))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ending
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "coordinator"
+        ]
+        self.assertEqual({call.func.attr for call in calls}, ending)  # type: ignore[attr-defined]
+        left_to_others = [
+            call.lineno
+            for call in calls
+            if any(
+                keyword.arg == "expire" and isinstance(keyword.value, ast.Constant) and keyword.value.value is False
+                for keyword in call.keywords
+            )
+        ]
+        self.assertEqual(left_to_others, [call.lineno for call in calls])
+
+
+if __name__ == "__main__":
+    unittest.main()
