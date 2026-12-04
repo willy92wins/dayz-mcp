@@ -246,7 +246,8 @@ class Turn:
         self.holder = holder
         self.wait_s = wait_s
         self.command = command
-        self.session_id = f"external:{os.getpid()}"
+        # Unique: a process that was killed can have left a place in the queue, and Windows can use its pid again.
+        self.session_id = f"external:{os.getpid()}:{uuid.uuid4().hex}"
         self.ticket: str | None = None
         # The read of the last failed pass of the wait. ``run`` prints it.
         self.last_read: str | None = None
@@ -309,9 +310,8 @@ class Turn:
             return "failed", "box_queue"
         entries = view.get("entries") or []
         for entry in entries:
-            # A write that failed can have reached the disk. The session alone is not enough: a killed process that had
-            # this pid leaves its claim on its command.
-            if entry["session_id"] == self.session_id and entry["owner_pid"] == os.getpid():
+            # A write that failed can have reached the disk.
+            if entry["session_id"] == self.session_id:
                 self.ticket = entry["ticket"]
                 break
         if entries and (self.ticket is None or entries[0]["ticket"] != self.ticket):
@@ -352,7 +352,6 @@ class Turn:
         deadline = time.monotonic() + self.wait_s
         failed_since: float | None = None
         any_good = False
-        self.last_read = None
         while True:
             try:
                 look, read = self._gate()
