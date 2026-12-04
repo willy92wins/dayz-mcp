@@ -407,6 +407,21 @@ class TwoCallsOfOneSession(unittest.TestCase):
         self.assertTrue(asyncio.run(calls())["ok"])
         self.assertEqual(box.now, 0.0)
 
+    def test_the_place_of_a_ticket_that_the_daemon_does_not_know_is_forgotten(self) -> None:
+        box = Box(self)
+        box.opens()
+        # Its place goes out of the queue behind the back of the daemon, which then calls its ticket invalid.
+        box.at(3.0, box.loses_my_place)
+        waited = box.wait(10.0)
+        # It joined again, and it has that second place.
+        self.assertEqual((len(box.tickets), box.queue()), (2, [("me", "waiting")]))
+        asyncio.run(server._release_box_wait_ticket(box.client, waited["ticket"]))
+        self.assertEqual(box.queue(), [])
+        # So the next call can take out the place of its own lost answer.
+        box.fails(AMBIGUOUS, request="touch", times=1)
+        box.wait(10.0)
+        self.assertEqual((len(box.tickets), box.queue()), (4, [("me", "waiting")]))
+
     def test_the_place_of_a_cancelled_call_is_forgotten(self) -> None:
         for answer in (SLOW, AMBIGUOUS):
             with self.subTest(leave=answer):

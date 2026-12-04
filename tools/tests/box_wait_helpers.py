@@ -302,6 +302,12 @@ class Box:
         document["entries"].insert(0, document["entries"].pop())
         shared_box_queue._write(self.queue_folder / shared_box_queue.DOCUMENT_NAME, document)
 
+    def loses_my_place(self) -> None:
+        """The places of this session go out of the queue file, and the daemon is not the one that takes them out."""
+        entries = [item for item in self.entries() if item["session_id"] != self.me.session_id]
+        document = {"version": shared_box_queue.VERSION, "entries": entries}
+        shared_box_queue._write(self.queue_folder / shared_box_queue.DOCUMENT_NAME, document)
+
     def opens(self) -> None:
         self.dayz = True
 
