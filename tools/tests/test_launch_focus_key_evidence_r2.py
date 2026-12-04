@@ -15,6 +15,9 @@ Frozen before the fix:
      a poll that saw a switch key down has read and decided everything else, and
      without the guard's lock. A steal logged by that poll gets the names of that
      poll; a later poll does not change them.
+  4. A window that the guard minimized and still has to show again comes before the
+     evidence: no reader is asked while one waits, so a reader cannot hold that
+     show back. The kind is read when none waits, before run() returns.
 
 Two tests start a thread: they check that another thread is not kept waiting. No
 test touches the desktop or sends input.
@@ -428,6 +431,80 @@ class LateNamesReaderTest(_Case):
         self.tick(guard)
         (entry,) = steals(guard)
         self.assertEqual(entry["keys"], "win")
+
+
+class RestoreFirstTest(_Case):
+    """A window the guard still has to show again comes before the evidence."""
+
+    def late_minimize(self, guard: FocusGuard) -> dict:
+        """The minimize of the give-back does not take effect: the guard gives up,
+        disarms and keeps the window to show it again when the minimize lands."""
+        self.desk.minimize_pending = True  # ShowWindowAsync only posts the minimize
+        self.desk.steal(CLIENT)
+        self.tick(guard)
+        (entry,) = steals(guard)
+        self.assertFalse(guard.armed)
+        self.assertFalse(guard.wait_idle(0))
+        return entry
+
+    def test_the_kind_is_asked_when_no_window_waits_to_be_shown_again(self) -> None:
+        guard = self.guard()
+        waiting: list[bool] = []
+        self.desk.on_kind = lambda hwnd: waiting.append(not guard.wait_idle(0))
+        entry = self.late_minimize(guard)
+        self.assertEqual(self.desk.calls, [("minimize", CLIENT)])
+        self.assertEqual(entry["prev_window"], "unknown")
+        self.desk.deliver_pending()  # the minimize lands
+        for _ in range(3):
+            self.tick(guard)
+        (entry,) = steals(guard)
+        self.assertEqual(
+            self.desk.calls,
+            [
+                ("minimize", CLIENT),
+                ("show_no_activate", CLIENT),
+                ("kind", PERSON),
+            ],
+        )
+        self.assertEqual(waiting, [False])
+        self.assertTrue(guard.wait_idle(0))
+        self.assertEqual(entry["prev_window"], "app")
+        self.tick(guard)  # read once
+        self.assertEqual(self.desk.calls.count(("kind", PERSON)), 1)
+
+    def test_run_returns_with_the_kind_read(self) -> None:
+        guard = self.guard()
+        self.desk.kinds[PERSON] = "shell"
+        self.late_minimize(guard)
+        self.desk.deliver_pending()
+        summary = guard.run()
+        self.assertEqual(summary["disarmed"], "restore_failed")
+        self.assertEqual(self.desk.shows(), [CLIENT])
+        (entry,) = steals(guard)
+        self.assertEqual(entry["prev_window"], "shell")
+
+    def test_a_window_that_is_gone_does_not_keep_the_kind_waiting(self) -> None:
+        guard = self.guard()
+        self.late_minimize(guard)
+        del self.desk.pids[CLIENT]  # the window was closed: nothing to show again
+        self.tick(guard)
+        (entry,) = steals(guard)
+        self.assertTrue(guard.wait_idle(0))
+        self.assertEqual(entry["prev_window"], "app")
+        self.assertEqual(self.desk.shows(), [])
+
+    def test_the_names_are_not_asked_while_a_window_waits_to_be_shown_again(
+        self,
+    ) -> None:
+        guard = self.guard()
+        asked: list[int] = []
+        self.desk.on_names = lambda: asked.append(1)
+        self.late_minimize(guard)
+        self.desk.keys = True
+        self.desk.key_names = ("alt",)
+        self.tick(guard)
+        self.tick(guard)
+        self.assertEqual(asked, [])
 
 
 class OddAnswerTest(_Case):
