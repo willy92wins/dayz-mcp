@@ -27,6 +27,7 @@ from tests.process_lifecycle_helpers import (
     FakeGuard,
     FakeLauncher,
     process,
+    skip_start_pauses,
     snapshot,
 )
 from tests.steam_helpers import FakeSteamGate
@@ -101,6 +102,7 @@ class ReserveTests(unittest.TestCase):
             id_fn=lambda: "run-1",
         )
         self.lifecycle.monotonic_fn = lambda: self.clock["t"]
+        skip_start_pauses(self.lifecycle)
         self.lifecycle.build_budget_s = 10.0
         self.lifecycle.spawn_budget_s = 5.0
 
@@ -734,7 +736,6 @@ class Round4Tests(ReserveTests):
         self.assertEqual(self.store.get(RUN).state, "EXITED")
 
     def test_h3_reserve_binds_claim_and_commit_refuses_a_stolen_head(self) -> None:
-        import time as _time
         from dayz_mcp import shared_box_queue
 
         reserved = self.lifecycle.start_run(IDENTITY, self.token, self.envelope("reserve"))
@@ -744,15 +745,7 @@ class Round4Tests(ReserveTests):
         document = json.loads(
             shared_box_queue.document_path(self.root / "shared").read_text(encoding="utf-8")
         )
-        document["entries"] = [
-            {
-                "ticket": "t-B",
-                "session_id": "B",
-                "state": "claimed",
-                "run_id": "other",
-                "touched_at": _time.time(),
-            }
-        ]
+        document["entries"][0] |= {"ticket": "t-B", "session_id": "B", "run_id": "other"}
         shared_box_queue.document_path(self.root / "shared").write_text(
             json.dumps(document), encoding="utf-8"
         )

@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+import time
 from tempfile import TemporaryDirectory
 
-from dayz_mcp.process_lifecycle import ProcessRecord, RunManifestStore, RunRecord
+from dayz_mcp.process_lifecycle import ProcessLifecycle, ProcessRecord, RunManifestStore, RunRecord
 from dayz_mcp.runtime_state import RuntimePaths
 from dayz_mcp.session_coordination import ClientIdentity
 
@@ -104,6 +106,19 @@ def snapshot(record: ProcessRecord) -> dict[str, object]:
         "identity_scheme": record.identity_scheme,
         "identity_complete": True,
     }
+
+
+def skip_start_pauses(lifecycle: ProcessLifecycle) -> None:
+    """A start looks again while a read of the box fails: here that time only passes on its clock."""
+    clock = getattr(lifecycle, "monotonic_fn", None) or time.monotonic
+    skipped = [0.0]
+
+    def pause(seconds: float, cancelled: threading.Event | None) -> bool:
+        skipped[0] += seconds
+        return cancelled is not None and cancelled.is_set()
+
+    lifecycle.monotonic_fn = lambda: clock() + skipped[0]
+    lifecycle._start_pause = pause
 
 
 def run_sha256(run: RunRecord) -> str:

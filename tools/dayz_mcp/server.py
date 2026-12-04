@@ -47,6 +47,7 @@ from dayz_mcp import (
     orphan_guard,
     playbook_tool as playbook_tool_mod,
     registry_lock,
+    shared_box_queue,
     skills_catalog,
     tool_pack as tool_pack_mod,
     ui_dialog as ui_dialog_mod,
@@ -798,7 +799,7 @@ BOX_READ_LOST = frozenset({"daemon_response_ambiguous", "daemon_unavailable"})
 BOX_CLAIM_HEARTBEAT_S = 30.0
 # A read that fails for a moment does not cost the caller its place: only ten
 # seconds of failed reads in a row, with no other answer between them, end it.
-BOX_FAILED_READ_S = 10.0
+BOX_FAILED_READ_S = shared_box_queue.FAILED_READS_S
 # The queue no longer has the place of that ticket.
 BOX_TICKET_GONE = frozenset({"box_ticket_invalid", "box_wait_cancelled"})
 # The wait's abort reason for a call that only replaces the client of its own
@@ -8563,8 +8564,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "occupied box even without a run record, and a launch onto a "
             "port held by a process that is not ours is refused "
             "(active_run_exists; reason port_in_use_foreign names the port) "
-            "by a socket-table read repeated right before the launch; the "
-            "only window left is between that read and DayZ's own bind. "
+            "by a look at the box repeated right before the launch, which "
+            "tries again for up to 10 s while a read fails; the only window "
+            "left is between that look and DayZ's own bind. "
             f"While {box_reservation.BOX_RESERVATION_PATH} exists the box is "
             "reserved for DayZ Studio (M1) and reads occupied "
             "(session_status.box.reservation {path, age_s}): a launch is "
