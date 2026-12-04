@@ -282,6 +282,8 @@ class FocusGuard:
         self._front_entry: dict | None = None
         self._front_at: float | None = None
         self._kind_pending: tuple[dict, int] | None = None
+        self._names_pending = False
+        self._names_entry: dict | None = None
         self._log: list[dict] = []
         self._dropped = 0
         self._in_steal = False
@@ -432,12 +434,12 @@ class FocusGuard:
                 self._person = before
 
     def step(self) -> None:
-        # The kind is read after the poll, without the lock, so a slow
-        # reader cannot move the decision or hold up other callers.
+        # The evidence readers run after the poll, without the lock, so a
+        # slow reader cannot move the decision or hold up other callers.
         try:
             self._poll()
         finally:
-            self._read_pending_kind()
+            self._read_pending()
 
     def _poll(self) -> None:
         with self._lock:
@@ -473,7 +475,7 @@ class FocusGuard:
                     self._key_names = set()
                     self._key_first = now
                 self._key_last = now
-                self._read_key_names()
+                self._names_pending = True
             self._key_was_down = keys_down
             fg = int(self.fns.foreground() or 0)
             is_run = fg != 0 and self.fns.window_pid(fg) in self._pids
@@ -583,6 +585,7 @@ class FocusGuard:
                 "prev_front_s": prev_front,
             }
             self._append_log(steal_entry)
+            self._names_entry = steal_entry
             if prev is not None:
                 self._kind_pending = (steal_entry, prev)
             self._front_entry = steal_entry
@@ -642,24 +645,26 @@ class FocusGuard:
         except Exception:
             return 0
 
-    def _read_key_names(self) -> None:
+    def _read_key_names(self) -> set[str]:
         reader = self.fns.switch_key_names
         if reader is None:
-            return
+            return set()
         try:
             names = reader()
         except Exception:
-            return
+            return set()
+        found: set[str] = set()
         try:
             for name in names:
                 if type(name) is not str:
                     continue
                 for known in SWITCH_KEY_NAMES:
                     if name == known:
-                        self._key_names.add(known)
+                        found.add(known)
                         break
         except Exception:
-            return
+            return found
+        return found
 
     def _keys_label(self) -> str | None:
         if self._key_first is None:
@@ -684,10 +689,20 @@ class FocusGuard:
             return "unknown"
         return "unknown"
 
-    def _read_pending_kind(self) -> None:
+    def _read_pending(self) -> None:
         with self._lock:
+            names_wanted = self._names_pending
+            names_entry = self._names_entry
+            self._names_pending = False
+            self._names_entry = None
             pending = self._kind_pending
             self._kind_pending = None
+        if names_wanted:
+            found = self._read_key_names()
+            with self._lock:
+                self._key_names.update(found)
+                if names_entry is not None:
+                    names_entry["keys"] = self._keys_label()
         if pending is None:
             return
         entry, prev = pending
