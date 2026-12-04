@@ -141,8 +141,11 @@ class LeaseListDocsTest(unittest.TestCase):
             m, "lease-list sentence moved; update the regex, never the list")
         listed = set(re.findall(r"`([a-z_]+)`", m.group(1)))
         mutating = (SERVER_COMMANDS | CLIENT_COMMANDS) - READ_ONLY_COMMANDS
+        # bot and npc_drive send two commands each, none of them named after the tool.
+        self.assertLessEqual(
+            {"bot_start", "bot_stop", "infected_drive", "survivor_drive"}, mutating)
         expected = (mutating & _tool_names()) | {
-            "dayz_test_run", "dayz_test_stop"}
+            "dayz_test_run", "dayz_test_stop", "bot", "npc_drive"}
         self.assertEqual(
             listed, expected,
             f"README-mcp omits {sorted(expected - listed)} from the lease list "
@@ -699,13 +702,18 @@ class WorldSpawnNopersistFlagDocsTest(unittest.TestCase):
             None,
         )
         self.assertIsNotNone(fn, "object_delete vanished from server.py")
+        # The description is an f-string: join its literal parts.
         description = ""
         for dec in fn.decorator_list:
             if not isinstance(dec, ast.Call):
                 continue
             for kw in dec.keywords:
                 if kw.arg == "description":
-                    description = ast.literal_eval(kw.value)
+                    description = "".join(
+                        node.value
+                        for node in ast.walk(kw.value)
+                        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    )
         self.assertIn(
             "Spawn with ECE_NOPERSISTENCY_WORLD so the object is not saved "
             "into a later run.",
@@ -806,7 +814,8 @@ class NamespaceSourceMismatchDocsTest(unittest.TestCase):
             dayz_test_worker.WORKER_ERROR_CODES,
         )
         server = _doc("tools/dayz_mcp/server.py")
-        description = server[server.index("async def dayz_test_run") - 2500 : server.index("async def dayz_test_run")]
+        end = server.index("async def dayz_test_run")
+        description = server[server.rindex("@app.tool(", 0, end) : end]
         self.assertIn("build_namespace_source_mismatch", description)
         self.assertIn("ignoring ASCII case", description)
         self.assertIn("pack_only=true", description)
@@ -883,9 +892,9 @@ class ServerModClientToolsDocsTest(unittest.TestCase):
                 "probes vehicle_telemetry on client when probeable; skips only "
                 "that seat precheck without client bridge"
             ),
-            "scene_clear": (
-                "_client_seat_refusal probes vehicle_telemetry on client; "
-                "fails whole with vehicle_seat_unverified without client bridge"
+            "vehicle_enter": (
+                "authority=client sends vehicle_get_in_client; the default "
+                "authority=server needs no client bridge"
             ),
             "session_release": (
                 "explicit release runs cleanup_owner: with a lease-end round "
@@ -1041,7 +1050,7 @@ def _servermod_release_paragraphs(text: str) -> list[str]:
 _SERVERMOD_LINE_CITE = re.compile(r"(`[\w./-]+\.(?:py|c|md|toml)):\d+(?:-\d+)?(?=`)")
 _SERVERMOD_RELEASE_SHA256 = (
     # The explicit session_release paragraph.
-    "83ac75eb794189918775eab8214b1b6092f06ddab8c00c3c174b2d04515c132f",
+    "9a6a7f2c1f6059559bcae2898e79f8982fdfc064479eb9d215cd8291488a15ff",
     # The expired-lease paragraph.
     "0f6a66eed9db545b2d8df4e69c7c1ef14e40158048affcf2e67f5a428809c20f",
 )

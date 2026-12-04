@@ -2137,24 +2137,22 @@ class ExecuteWaitForBoxLostReadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["ticket"], "t1")
         self.assertNotIn("error", result)
 
-    async def test_a_recovered_claim_still_ends_on_port_scan_unknown(
-        self,
-    ) -> None:
+    async def test_a_recovered_claim_needs_a_box_that_was_read(self) -> None:
         # GA14 H3: the touch that confirms a lost claim is a read like any
         # other; its box is checked before the claim counts.
-        client = FakeBoxClient([
+        confirmed = {"box": self.QUEUED, "box_ticket": "t1", "box_claimed": True}
+        unread = {**confirmed, "box": {**self.QUEUED, "port_scan_known": False}}
+        lost = [
             {"box": self.FREE, "box_ticket": "t1"},
             server_module.ToolError("daemon_response_ambiguous"),
-            {
-                "box": {**self.QUEUED, "port_scan_known": False},
-                "box_ticket": "t1",
-                "box_claimed": True,
-            },
-        ])
+        ]
+        client = FakeBoxClient([*lost, unread, confirmed])
         result = await self._wait(client, 5.0)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["ticket"], "t1")
-        self.assertEqual(result["error"], "port_scan_unknown")
+        self.assertEqual((result["ok"], result["ticket"]), (True, "t1"))
+        self.assertEqual(client.statuses, [])
+        client = FakeBoxClient([*lost, *[unread] * 200])
+        result = await self._wait(client, 5.0)
+        self.assertEqual((result["ok"], result["ticket"]), (False, "t1"))
 
     async def test_a_recovered_claim_still_ends_on_abort_if(self) -> None:
         client = FakeBoxClient([

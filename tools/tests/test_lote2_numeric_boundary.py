@@ -159,7 +159,11 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         # list, include_unverified a bool).
         # + 3 from loot_los_cone (radius_m/half_yaw_deg/timeout_s; uids a string
         # list, include_unverified a bool).
-        self.assertEqual(len(rows), 255)
+        # - 35 + 18 from group B1: 14 tools with numeric parameters are gone and
+        # the merged ones keep one row per shared parameter (http_capture,
+        # session_ticket, npc_drive and bot, plus the new fields of action_use,
+        # inventory_give, ui_menu_set and world_spawn).
+        self.assertEqual(len(rows), 238)
         self.assertIn(("loot_los_cone", "radius_m", "float"), rows)
         self.assertIn(("loot_los_cone", "half_yaw_deg", "float"), rows)
         self.assertIn(("loot_los_cone", "timeout_s", "float"), rows)
@@ -182,11 +186,9 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("chat_read", "marker", "int"), rows)
         self.assertIn(("chat_read", "max_lines", "int"), rows)
         self.assertIn(("chat_read", "timeout_s", "float"), rows)
-        self.assertIn(("ui_pause", "timeout_s", "float"), rows)
+        self.assertIn(("ui_menu_set", "scale", "float"), rows)
         self.assertIn(("ui_menu_set", "timeout_s", "float"), rows)
-        self.assertIn(("ui_map_set", "scale", "float"), rows)
-        self.assertIn(("ui_map_set", "center", "vector"), rows)
-        self.assertIn(("ui_map_set", "timeout_s", "float"), rows)
+        self.assertIn(("ui_menu_set", "center", "vector"), rows)
         self.assertIn(("query_player_state", "trigger_cursor", "int"), rows)
         self.assertIn(("query_player_state", "trigger_run", "int"), rows)
         self.assertIn(("query_all_players", "timeout_s", "float"), rows)
@@ -208,15 +210,15 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("players_visibility", "pos", "vector"), rows)
         self.assertIn(("players_visibility", "radius", "float"), rows)
         self.assertIn(("players_visibility", "timeout_s", "float"), rows)
-        self.assertIn(("world_spawn_batch", "per_tick", "int"), rows)
-        self.assertIn(("world_spawn_batch", "timeout_s", "float"), rows)
+        self.assertIn(("world_spawn", "per_tick", "int"), rows)
+        self.assertIn(("world_spawn", "timeout_s", "float"), rows)
         self.assertIn(("scene_entities", "timeout_s", "float"), rows)
-        self.assertIn(("scene_clear", "timeout_s", "float"), rows)
+        self.assertIn(("object_delete", "timeout_s", "float"), rows)
         self.assertIn(("actor_emote", "wait_s", "float"), rows)
         self.assertIn(("actor_emote", "timeout_s", "float"), rows)
-        self.assertIn(("survivor_drive", "object_id", "int"), rows)
-        self.assertIn(("survivor_drive", "heading", "float"), rows)
-        self.assertIn(("survivor_drive", "timeout_s", "float"), rows)
+        self.assertIn(("npc_drive", "object_id", "int"), rows)
+        self.assertIn(("npc_drive", "heading", "float"), rows)
+        self.assertIn(("npc_drive", "timeout_s", "float"), rows)
         self.assertIn(("camera_path_play", "timeout_s", "float"), rows)
         for name in (
             "focus_distance",
@@ -233,13 +235,11 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("action_cursor", "timeout_s", "float"), rows)
         self.assertIn(("player_look_at", "pos", "vector"), rows)
         self.assertIn(("player_look_at", "timeout_s", "float"), rows)
-        self.assertIn(("action_hold", "hold_timeout_s", "float"), rows)
-        self.assertIn(("action_hold", "timeout_s", "float"), rows)
-        self.assertIn(("action_hold", "door_index", "int"), rows)
-        self.assertIn(("action_hold", "component_index", "int"), rows)
-        self.assertIn(("action_hold", "pos", "vector"), rows)
-        self.assertIn(("action_hold", "cursor_pos", "vector"), rows)
+        self.assertIn(("action_use", "hold_timeout_s", "float"), rows)
+        self.assertIn(("action_use", "timeout_s", "float"), rows)
+        self.assertIn(("action_use", "door_index", "int"), rows)
         self.assertIn(("action_use", "component_index", "int"), rows)
+        self.assertIn(("action_use", "pos", "vector"), rows)
         self.assertIn(("action_use", "cursor_pos", "vector"), rows)
         self.assertIn(("player_heal", "timeout_s", "float"), rows)
         self.assertIn(("player_godmode", "timeout_s", "float"), rows)
@@ -267,9 +267,9 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("dayz_test_run", "client_start_budget_s", "float"), rows)
         self.assertIn(("dayz_test_close", "graceful_timeout_s", "float"), rows)
         self.assertIn(("dayz_test_foreground", "hold_s", "float"), rows)
-        self.assertIn(("inventory_attach", "pos", "vector"), rows)
-        self.assertIn(("inventory_attach", "object_id", "int"), rows)
-        self.assertIn(("inventory_attach", "timeout_s", "float"), rows)
+        self.assertIn(("inventory_give", "pos", "vector"), rows)
+        self.assertIn(("inventory_give", "object_id", "int"), rows)
+        self.assertIn(("inventory_give", "timeout_s", "float"), rows)
         self.assertIn(("weapon_state", "timeout_s", "float"), rows)
         self.assertIn(("object_doors", "pos", "vector"), rows)
         self.assertIn(("object_doors", "object_id", "int"), rows)
@@ -282,7 +282,6 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("weapon_aim", "timeout_s", "float"), rows)
         self.assertIn(("weapon_fire", "timeout_s", "float"), rows)
         self.assertIn(("weapon_sights", "timeout_s", "float"), rows)
-        self.assertIn(("action_use", "door_index", "int"), rows)
 
     async def test_every_numeric_parameter_rejects_both_booleans_before_handler(self):
         for name, param, shape in self.rows:

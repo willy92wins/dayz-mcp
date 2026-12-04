@@ -91,8 +91,8 @@ when a file's `expect_*` fields do not match the verdict.
 
 Lifecycle and lease tools (`dayz_test_run`, `dayz_test_stop`,
 `dayz_test_close`, `exec_enforce`, `session_release`,
-`session_acquire`, `session_acquire_wait`,
-`session_wait`, `session_cancel`, `session_heartbeat`,
+`session_ticket`, `session_acquire_wait`,
+`session_heartbeat`,
 `playbook_run`, `playbook_reload`) are denied by the MCP adapter
 (`tools/dayz_mcp/playbook_tool.py`), not by this runner. CLI `--live`
 does not apply that denylist.
@@ -139,7 +139,7 @@ are not observational predicates). The known path is:
 2. **Spawn** — `playbook_run(name="place_safely", params={"x":..,"z":..})`
    then `world_spawn`. Gate: S2 `object_inspect` at `(x, y, z)` for
    `vehicle_type` (default `CivilianSedan`).
-3. **Prepare** — `vehicle_prepare_fixture` then `vehicle_get_in_client`.
+3. **Prepare** — `vehicle_prepare_fixture` then `vehicle_enter(authority="client")`.
    Gate: S3 `vehicle_telemetry` `seated` and `is_owner`.
 4. **Trace** — `engine_set start` then `vehicle_trace`. Gate: S4
    `engine_on_server`. A PASS means the path is observed, not that a

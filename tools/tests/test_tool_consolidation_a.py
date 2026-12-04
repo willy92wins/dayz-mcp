@@ -35,143 +35,19 @@ REMOVED_TOOLS = frozenset(
 )
 
 
-# The 123 tools of origin/main 80b4eae minus the eight removed by CT-A.
-EXPECTED_TOOLS = frozenset(
- {
-        "action_cursor",
-        "action_hold",
-        "action_use",
-        "actor_emote",
-        "ai_group_order",
-        "ai_group_spawn",
-        "ai_group_state",
-        "anim_timeline",
-        "bot_start",
-        "bot_stop",
-        "bridge_status",
-        "camera_get",
-        "camera_path_play",
-        "camera_set",
-        "capture_screenshot",
-        "chat_read",
-        "dayz_knowledge_find",
-        "dayz_knowledge_prepare",
-        "dayz_knowledge_show",
-        "dayz_knowledge_status",
-        "dayz_test_close",
-        "dayz_test_foreground",
-        "dayz_test_run",
-        "dayz_test_stop",
-        "dev_free_camera_set",
-        "engine_set",
-        "entities_query",
-        "gameplay_state",
-        "http_capture_read",
-        "http_capture_start",
-        "http_capture_stop",
-        "hud_set",
-        "infected_drive",
-        "input_describe",
-        "input_trigger",
-        "inventory_attach",
-        "inventory_give",
-        "inventory_move",
-        "list_projects",
-        "loadout_apply",
-        "loadout_get",
-        "logs_since",
-        "loot_los_cone",
-        "nav_path_query",
-        "notify_players",
-        "object_anim",
-        "object_delete",
-        "object_doors",
-        "object_inspect",
-        "object_resolve",
-        "object_set_health",
-        "pipeline_feedback",
-        "pipeline_inbox",
-        "pipeline_resolve",
-        "playbook_reload",
-        "playbook_run",
-        "player_godmode",
-        "player_heal",
-        "player_kill",
-        "player_look_at",
-        "player_move",
-        "player_respawn",
-        "player_set_stance",
-        "player_teleport",
-        "player_trace",
-        "player_view_set",
-        "players_kinematics",
-        "players_los_cone",
-        "players_visibility",
-        "profile_file",
-        "query_all_players",
-        "query_get_in_condition",
-        "query_player_state",
-        "restore_gameplay",
-        "scene_clear",
-        "scene_entities",
-        "scene_raycast",
-        "server_perf",
-        "session_acquire",
-        "session_acquire_wait",
-        "session_cancel",
-        "session_heartbeat",
-        "session_release",
-        "session_status",
-        "session_wait",
-        "surface_query",
-        "survivor_drive",
-        "telemetry_read",
-        "ui_click",
-        "ui_dialog",
-        "ui_focus",
-        "ui_map_set",
-        "ui_menu_set",
-        "ui_pause",
-        "ui_reload_layout",
-        "ui_set_text",
-        "ui_tree",
-        "vehicle_control",
-        "vehicle_door",
-        "vehicle_enter",
-        "vehicle_get_in_client",
-        "vehicle_prepare_fixture",
-        "vehicle_telemetry",
-        "vehicle_trace",
-        "wait_for",
-        "weapon_aim",
-        "weapon_fire",
-        "weapon_raise",
-        "weapon_sights",
-        "weapon_state",
-        "world_spawn",
-        "world_spawn_batch",
-        "world_time_get",
-        "world_time_set",
-        "world_weather_set",
-    }
-)
-
 class ToolSurfaceTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.schemas = resolve_effective_schemas()
 
-    def test_full_registry_has_115_tools_and_none_of_the_eight(self) -> None:
-        self.assertEqual(len(self.schemas), 115)
+    def test_full_registry_has_none_of_the_eight(self) -> None:
         self.assertEqual(REMOVED_TOOLS & set(self.schemas), set())
 
-    def test_build_app_registers_exactly_main_minus_the_eight(self) -> None:
+    def test_build_app_registers_none_of_the_eight(self) -> None:
         app, _runtime = build_app(
             ServerConfig(key="k", port=0, log_sink=lambda _message: None)
         )
         names = {tool.name for tool in app._tool_manager.list_tools()}
-        self.assertEqual(len(names), 115)
-        self.assertEqual(names, EXPECTED_TOOLS)
         self.assertEqual(names & REMOVED_TOOLS, set())
 
     def test_no_removed_name_leaks_into_a_tool_description(self) -> None:

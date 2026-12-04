@@ -58,6 +58,7 @@ LIFECYCLE_REJECTION_CODES = frozenset(
     {
         "bridge_state_unreadable",
         "client_polling_since_decision",
+        "executable_not_allowed",
         # ah-starting-cancel-20261109-1444: a launch cancelled during its
         # STARTING window is a named outcome, not worker_failed. The degraded
         # and pending variants are the fail-closed answers of the same path.
@@ -173,6 +174,9 @@ class WorkerRuntimePolicy:
     build_source_basename: str | None
     server_extra_args: tuple[str, ...] = ()
     client_extra_args: tuple[str, ...] = ()
+    # Optional per-project retail server. Only a local absolute path named
+    # DayZServer_x64.exe, without case.
+    retail_server_executable: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +307,14 @@ def _local_path(value: object) -> bool:
 _BUILD_SOURCE_BASENAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
 
 
+def valid_retail_server_executable(value: object) -> bool:
+    """A local absolute path whose file name is DayZServer_x64.exe, without case."""
+    return (
+        _local_path(value)
+        and ntpath.basename(str(value)).casefold() == "dayzserver_x64.exe"
+    )
+
+
 def _valid_build_source_basename(value: object) -> bool:
     if value is None:
         return True
@@ -385,6 +397,10 @@ def runtime_policy_acceptable(runtime: WorkerRuntimePolicy) -> bool:
             )
         )
         and _valid_build_source_basename(runtime.build_source_basename)
+        and (
+            runtime.retail_server_executable is None
+            or valid_retail_server_executable(runtime.retail_server_executable)
+        )
         and type(runtime.server_extra_args) is tuple
         and type(runtime.client_extra_args) is tuple
         and valid_extra_args(runtime.server_extra_args)
@@ -406,6 +422,9 @@ _WORKER_RUNTIME_PROJECT_KEYS = frozenset(
 )
 
 _WORKER_RUNTIME_EXTRA_ARGS_KEYS = frozenset({"client_extra_args", "server_extra_args"})
+_WORKER_RUNTIME_OPTIONAL_KEYS = _WORKER_RUNTIME_EXTRA_ARGS_KEYS | {
+    "retail_server_executable"
+}
 
 
 def worker_runtime_from_document(
@@ -433,13 +452,17 @@ def worker_runtime_from_document(
         if type(item) is not dict or not (
             _WORKER_RUNTIME_PROJECT_KEYS
             <= set(item)
-            <= _WORKER_RUNTIME_PROJECT_KEYS | _WORKER_RUNTIME_EXTRA_ARGS_KEYS
+            <= _WORKER_RUNTIME_PROJECT_KEYS | _WORKER_RUNTIME_OPTIONAL_KEYS
         ):
             raise ValueError("worker_runtime_invalid")
         # The builder writes an extra-args list only when it is non-empty.
         for key in _WORKER_RUNTIME_EXTRA_ARGS_KEYS & set(item):
             if type(item[key]) is not list or not item[key] or not valid_extra_args(item[key]):
                 raise ValueError("worker_runtime_invalid")
+        if "retail_server_executable" in item and not valid_retail_server_executable(
+            item["retail_server_executable"]
+        ):
+            raise ValueError("worker_runtime_invalid")
         if type(item["mod"]) is not str or not item["mod"]:
             raise ValueError("worker_runtime_invalid")
         if type(item["dev_root"]) is not str:
@@ -469,6 +492,7 @@ def worker_runtime_from_document(
             build_source_basename=item["build_source_basename"],
             server_extra_args=tuple(item.get("server_extra_args", ())),
             client_extra_args=tuple(item.get("client_extra_args", ())),
+            retail_server_executable=item.get("retail_server_executable"),
         )
         if not runtime_policy_acceptable(policy):
             raise ValueError("worker_runtime_invalid")
@@ -653,10 +677,19 @@ def _start_core(
     client_profiles = ntpath.join(client_root, profile_name)
     mod_string = _mods(payload, runtime)
     port = int(payload["port"])
+    retail_server = role == "server" and payload.get("server_executable") == "retail"
     if role == "server":
+        if retail_server:
+            if runtime.retail_server_executable is None:
+                raise _failed("runtime_policy_invalid")
+            executable = runtime.retail_server_executable
+            prefix: list[str] = []
+        else:
+            executable = runtime.diag_executable
+            prefix = ["-server"]
         argv = [
-            runtime.diag_executable,
-            "-server",
+            executable,
+            *prefix,
             "-config=" + ntpath.join(server_root, "serverDZ.cfg"),
             "-profiles=" + server_profiles,
             "-mission=" + mission,
@@ -716,7 +749,11 @@ def _start_core(
     witness = payload.get("replace_if_not_polling_since")
     core: dict[str, object] = {
         "argv": argv,
-        "cwd": runtime.game_directory,
+        "cwd": (
+            ntpath.dirname(runtime.retail_server_executable)
+            if retail_server
+            else runtime.game_directory
+        ),
         "label": f"@{runtime.mod} {role}",
         "mission": mission,
         "mod": "@" + runtime.mod,
@@ -740,6 +777,11 @@ def _start_core(
         # to a tree the engine already chose. The seal is added before _start
         # hashes the core, so launch_request_sha256 covers it.
         core["storage_seal"] = _modset_seal(payload, runtime)
+        # Only an opt-in that is not at its default widens these bytes.
+        if payload.get("storage_policy") == "keep":
+            core["storage_policy"] = "keep"
+        if role == "server" and payload.get("no_bridge") is True:
+            core["no_bridge"] = True
     return core
 
 def _modset_seal(

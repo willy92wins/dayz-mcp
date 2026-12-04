@@ -3,8 +3,9 @@
 Production ``python -m dayz_mcp.box_turn`` never reads this module and never
 reads probe settings from the environment. Tests pass a JSON spec as the
 first argument. The spec may set ``scan`` (``inject`` or ``unknown``),
-``pidfile`` (live pids that count as DayZ) and ``reservation`` (a path for
-``reservation_at``).
+``pidfile`` (live pids that count as DayZ), ``udp_unnamed_reads`` (how many
+of the first UDP reads show a port whose process has no name) and
+``reservation`` (a path for ``reservation_at``).
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ def install(spec: dict) -> None:
     scan = spec.get("scan")
     pidfile = spec.get("pidfile") if isinstance(spec.get("pidfile"), str) else ""
     reservation = spec.get("reservation") if isinstance(spec.get("reservation"), str) else ""
+    unnamed_left = int(spec.get("udp_unnamed_reads") or 0)
 
     def names() -> list[dict]:
         if scan == "unknown":
@@ -55,8 +57,12 @@ def install(spec: dict) -> None:
         return [{"known": True, "processes": processes}]
 
     def udp() -> dict:
+        nonlocal unnamed_left
         if scan == "unknown":
             return {"known": False, "holders": []}
+        if unnamed_left > 0:
+            unnamed_left -= 1
+            return {"known": True, "holders": [{"port": 2302, "pid": 4242, "name": None}]}
         return {"known": True, "holders": []}
 
     def reserved() -> dict | None:

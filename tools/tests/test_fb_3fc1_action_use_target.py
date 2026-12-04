@@ -595,7 +595,7 @@ class Fb3fc1ActionUseCensusTest(unittest.TestCase):
                 "client",
                 {
                     "state": "announced",
-                    "announced_commands": ["action_use"],
+                    "announced_commands": ["action_hold", "action_use"],
                 },
                 registered,
             )
@@ -604,7 +604,7 @@ class Fb3fc1ActionUseCensusTest(unittest.TestCase):
                 "client",
                 {
                     "state": "announced",
-                    "announced_commands": ["action_use", "action_use_target"],
+                    "announced_commands": ["action_hold", "action_use", "action_use_target"],
                 },
                 registered,
             )

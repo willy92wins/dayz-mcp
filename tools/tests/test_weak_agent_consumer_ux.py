@@ -24,9 +24,7 @@ from tests.mcp_helpers import _content_json
 
 
 LOW_LEVEL_TOOLS = (
-    "session_acquire",
-    "session_wait",
-    "session_cancel",
+    "session_ticket",
     "session_heartbeat",
 )
 

@@ -10,7 +10,6 @@ from tests.steam_helpers import FakeSteamGate
 import ast
 import dataclasses
 import functools
-import hashlib
 import json
 import os
 import re
@@ -40,6 +39,7 @@ from dayz_mcp.process_lifecycle import (
 from dayz_mcp.runtime_state import JsonlAuditWriter, RuntimePaths
 from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
 from tests.lifecycle_helpers import stamp_launcher
+from tests.process_lifecycle_helpers import run_sha256
 from tests._source_snapshot import source_of
 from tests._tiers import slow_test
 
@@ -1699,14 +1699,7 @@ class LifecycleFenceTest(unittest.TestCase):
     def test_repair_recovery_fault_retires_bindings(self) -> None:
         run_id, instance, _record = self._start_bound_client()
         run = self._mark_unacknowledged(run_id)
-        run_hash = hashlib.sha256(
-            json.dumps(
-                dataclasses.asdict(run),
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        run_hash = run_sha256(run)
         result = self.lifecycle.repair_recovery_fault(
             {
                 "scope": "run",

@@ -270,6 +270,8 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
                 )
             )
         self.assertEqual(result.get("error"), "occupant_client_seated")
+        self.assertIn("ActionGetOutTransport", result.get("hint"))
+        self.assertIn("seated 0 in vehicle_telemetry", result.get("hint"))
         self.assertEqual([item.args[0] for item in call.await_args_list], ["vehicle_telemetry"])
 
     @slow_test

@@ -38,6 +38,27 @@ def current_sealed_caller() -> SealedCaller | None:
     return _SEALED_CALLER.get()
 
 
+_SEALED_PEER: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "dayz_mcp_sealed_peer", default=False
+)
+
+
+def publish_sealed_peer(verdict: object) -> contextvars.Token:
+    """Publish that this call's peer was verified as the sealed launcher."""
+
+    return _SEALED_PEER.set(
+        verdict is True or isinstance(verdict, SealedCaller)
+    )
+
+
+def reset_sealed_peer(token: contextvars.Token) -> None:
+    _SEALED_PEER.reset(token)
+
+
+def sealed_peer_verified() -> bool:
+    return _SEALED_PEER.get() is True
+
+
 STARTING_DEADLINE_CAP_S = 11_700.0
 DEFAULT_BUILD_BUDGET_S = 7200.0
 DEFAULT_SPAWN_BUDGET_S = 240.0

@@ -9,8 +9,9 @@ Probes, in production:
 - DayZ by image name: ``orphan_guard.snapshot_retail_processes`` and
   ``orphan_guard.snapshot_processes_by_name`` (diag and dedicated server).
 - DayZ by UDP holder: ``orphan_guard.snapshot_udp_port_holders``. A name in
-  the DayZ image set occupies the box. A holder with no image name is an
-  indeterminate scan. TCP listeners are not consulted.
+  the DayZ image set occupies the box. A holder with no image name is a read
+  that failed: ``status`` calls it ``scan_unknown`` and still occupies, and
+  the wait keeps its place and looks again. TCP listeners are not consulted.
 - ``box_reservation.current_reservation`` (``m1.espera``).
 - The shared queue (``shared_box_queue.read_view``).
 
@@ -46,6 +47,8 @@ _DAYZ_IMAGES = frozenset(
     }
 )
 _POLL_S = 0.2
+# The seconds in a row of failed passes after which the wait ends.
+_FAILED_S = shared_box_queue.FAILED_READS_S
 _REFRESH_S = 0.5
 _DEFAULT_WAIT_S = 600.0
 _CHILD_STOP_S = 5.0
@@ -80,10 +83,13 @@ def clear_probe_hooks() -> None:
     _reservation_hook = None
 
 
-def _emit(kind: str, code: int) -> int:
+def _emit(kind: str, code: int, read: str | None = None) -> int:
+    body: dict[str, object] = {"box_turn": kind, "exit": code}
+    if read is not None:
+        body["read"] = read
     sys.stderr.write("\n")
     print(
-        json.dumps({"box_turn": kind, "exit": code}, ensure_ascii=False),
+        json.dumps(body, ensure_ascii=False),
         file=sys.stderr,
         flush=True,
     )
@@ -125,28 +131,32 @@ def _name_reason(snapshot: dict) -> str | None:
     return None
 
 
+def _udp_scan(snapshot: dict) -> tuple[bool, str | None]:
+    """What the UDP table shows: a DayZ image, and the read that failed, if any."""
+
+    holders = snapshot.get("holders")
+    if snapshot.get("known") is not True or not isinstance(holders, list):
+        return False, "udp_ports"
+    dayz = False
+    unnamed = False
+    for row in holders:
+        if not isinstance(row, dict):
+            return dayz, "udp_ports"
+        name = row.get("name")
+        if isinstance(name, str) and name.casefold() in _DAYZ_IMAGES:
+            dayz = True
+        elif name is None:
+            unnamed = True
+    return dayz, "udp_holder" if unnamed else None
+
+
 def _udp_reason(snapshot: dict) -> str | None:
     """DayZ images occupy. An unnamed holder is indeterminate. TCP is absent."""
 
-    if snapshot.get("known") is not True:
+    dayz, failed = _udp_scan(snapshot)
+    if failed is not None:
         return "scan_unknown"
-    holders = snapshot.get("holders")
-    if not isinstance(holders, list):
-        return "scan_unknown"
-    saw_dayz = False
-    saw_unknown = False
-    for row in holders:
-        if not isinstance(row, dict):
-            return "scan_unknown"
-        name = row.get("name")
-        if isinstance(name, str) and name.casefold() in _DAYZ_IMAGES:
-            saw_dayz = True
-            continue
-        if name is None:
-            saw_unknown = True
-    if saw_unknown:
-        return "scan_unknown"
-    if saw_dayz:
+    if dayz:
         return "dayz"
     return None
 
@@ -236,8 +246,11 @@ class Turn:
         self.holder = holder
         self.wait_s = wait_s
         self.command = command
-        self.session_id = f"external:{os.getpid()}"
+        # Unique: a process that was killed can have left a place in the queue, and Windows can use its pid again.
+        self.session_id = f"external:{os.getpid()}:{uuid.uuid4().hex}"
         self.ticket: str | None = None
+        # The read of the last failed pass of the wait. ``run`` prints it.
+        self.last_read: str | None = None
 
     def _touch(self, *, claim: bool, done: bool = False) -> dict:
         return shared_box_queue.touch(
@@ -258,8 +271,7 @@ class Turn:
         if not isinstance(response, dict):
             return {}
         if response.get("box_wait_error") == "box_ticket_invalid":
-            # Keep the original ticket. Minting a new claim mid-command
-            # would skip the physical probes.
+            # The queue dropped the place. The caller joins again.
             return response
         ticket = response.get("box_ticket")
         if isinstance(ticket, str) and ticket:
@@ -267,11 +279,16 @@ class Turn:
         return response
 
     def _leave(self) -> None:
+        """Drop the place.
+
+        A write that fails leaves it: this process ends, and the next reader of the queue drops it as departed.
+        """
+
         if self.ticket is None:
             return
         try:
             self._touch(claim=False, done=True)
-        except (shared_box_queue.QueueUnreadable, OSError, TimeoutError):
+        except Exception:
             return
 
     def _unreadable(self, result: dict, response: dict) -> bool:
@@ -279,68 +296,104 @@ class Turn:
             return True
         return response.get("box_wait_error") == "box_queue_unreadable"
 
-    def _gate(self) -> str:
-        """``free`` to claim, ``busy`` to keep waiting, ``unreadable`` to stop.
+    def _own_entry(self, entries: list[dict]) -> dict | None:
+        """The first entry of this turn. A write that failed can have reached the disk, so only the document knows."""
 
-        An indeterminate scan is ``unreadable`` immediately. It is not a wait.
+        for entry in entries:
+            if entry["session_id"] == self.session_id:
+                return entry
+        return None
+
+    def _gate(self) -> tuple[str, str | None]:
+        """One look at the box: ``free``, ``busy`` or ``failed``, and the read that failed.
+
+        A read that fails is not the end of the wait. While another entry or a
+        DayZ holds the box the other reads do not count, so a failed one is not
+        named. Only a free look can become a claim.
         """
 
         view = _view()
         if view.get("unreadable"):
-            return "unreadable"
-        if probe_reason() == "scan_unknown":
-            return "unreadable"
-        if physical_reason() is not None:
-            return "busy"
-        entries = view.get("entries")
-        if not isinstance(entries, list) or not entries:
-            return "free"
-        head = entries[0]
-        if not isinstance(head, dict):
-            return "busy"
-        if head.get("state") == "claimed" and head.get("ticket") != self.ticket:
-            return "busy"
-        if self.ticket is None:
-            return "busy"
-        if head.get("ticket") == self.ticket:
-            return "free"
-        return "busy"
+            return "failed", "box_queue"
+        entries = view.get("entries") or []
+        own = self._own_entry(entries)
+        if own is not None:
+            self.ticket = own["ticket"]
+        if entries and (self.ticket is None or entries[0]["ticket"] != self.ticket):
+            return "busy", None
+
+        try:
+            if _reservation() is not None:
+                return "busy", None
+        except Exception:
+            return "busy", None
+
+        try:
+            names = [_name_reason(snapshot) for snapshot in _name_snapshots()]
+        except Exception:
+            names = ["scan_unknown"]
+        try:
+            udp_dayz, udp_failed = _udp_scan(_udp_snapshot())
+        except Exception:
+            udp_dayz, udp_failed = False, "udp_ports"
+        if "dayz" in names or udp_dayz:
+            return "busy", None
+        if "scan_unknown" in names:
+            return "failed", "dayz_processes"
+        if udp_failed is not None:
+            return "failed", udp_failed
+        return "free", None
 
     def wait_turn(self) -> str | None:
-        """Claim the head, or return ``wait_expired`` / ``unreadable``."""
+        """Wait until this process can start the command.
+
+        Returns ``None`` to start it, ``wait_expired`` when the wait is over and
+        ``unreadable`` when the reads kept failing or none of them ever worked.
+        A failed pass keeps its ticket and looks again; only a free look whose
+        answer is claimed starts the command. ``last_read`` names the read of
+        the last failed pass.
+        """
 
         deadline = time.monotonic() + self.wait_s
+        failed_since: float | None = None
+        any_good = False
         while True:
             try:
-                gate = self._gate()
-            except (OSError, TimeoutError):
-                self._leave()
-                return "unreadable"
-            if gate == "unreadable":
-                self._leave()
-                return "unreadable"
+                look, read = self._gate()
+            except Exception:
+                look, read = "failed", "box_queue"
+            response: dict = {}
             try:
-                result = self._touch(claim=gate == "free")
-            except shared_box_queue.QueueUnreadable:
-                self._leave()
-                return "unreadable"
-            response = self._remember(result)
-            if self._unreadable(result, response):
-                self._leave()
-                return "unreadable"
-            if response.get("box_claimed") is True:
-                if time.monotonic() >= deadline:
-                    self._leave()
-                    return "wait_expired"
+                result = self._touch(claim=look == "free")
+            except Exception:
+                look, read = "failed", "box_queue"
+            else:
+                response = self._remember(result)
+                if self._unreadable(result, response):
+                    look, read = "failed", "box_queue"
+                elif response.get("box_wait_error") == "box_ticket_invalid":
+                    # The queue dropped the place: join again at the end.
+                    self.ticket = None
+            self.last_read = read if look == "failed" else None
+            now = time.monotonic()
+            if look == "free" and response.get("box_claimed") is True and now < deadline:
                 return None
-            if time.monotonic() >= deadline:
+            if look == "failed":
+                if failed_since is None:
+                    failed_since = now
+                if now - failed_since >= _FAILED_S:
+                    self._leave()
+                    return "unreadable"
+            else:
+                failed_since = None
+                any_good = True
+            if now >= deadline:
                 self._leave()
-                return "wait_expired"
-            remaining = deadline - time.monotonic()
-            time.sleep(min(_POLL_S, max(0.0, remaining)))
+                return "wait_expired" if any_good else "unreadable"
+            time.sleep(min(_POLL_S, max(0.0, deadline - now)))
 
     def _attach_child(self, child: subprocess.Popen) -> None:
-        """Keep the claim on the live child if the wrapper later exits."""
+        """Keep the claim on the live child if the wrapper later exits. After a failure the next refresh tries again."""
 
         pid = getattr(child, "pid", None)
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
@@ -360,7 +413,7 @@ class Turn:
                 owner_created=created,
                 now=time.time(),
             )
-        except (shared_box_queue.QueueUnreadable, OSError, TimeoutError):
+        except Exception:
             return
 
     def _popen(self) -> subprocess.Popen:
@@ -399,18 +452,38 @@ class Turn:
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
                 continue
 
-    def _refresh_while(self, child: subprocess.Popen) -> int:
+    def _refresh(self, child: subprocess.Popen) -> bool:
+        """One pass over the queue while the command runs: first the look, then the write.
+
+        False when another one has the turn. A pass that fails changes nothing:
+        the command goes on and the next pass tries again.
+        """
+
+        try:
+            view = _view()
+            if view.get("unreadable"):
+                return True
+            entries = view["entries"]
+            own = self._own_entry(entries)
+            self.ticket = own["ticket"] if own is not None else None
+            if entries and entries[0] is not own and entries[0]["state"] == "claimed":
+                return False
+            self._remember(self._touch(claim=True))
+            if own is None or own["owner_pid"] != child.pid:
+                self._attach_child(child)
+        except Exception:
+            pass
+        return True
+
+    def _refresh_while(self, child: subprocess.Popen) -> int | None:
+        """The exit code of the command, or None when another one has the turn and the command is alive."""
+
         while True:
             try:
                 return child.wait(timeout=_REFRESH_S)
             except subprocess.TimeoutExpired:
-                try:
-                    result = self._touch(claim=True)
-                except shared_box_queue.QueueUnreadable:
-                    continue
-                response = self._remember(result)
-                if response.get("box_wait_error") == "box_ticket_invalid":
-                    return 70
+                if not self._refresh(child) and child.poll() is None:
+                    return None
             except KeyboardInterrupt:
                 # Ctrl+C on this console reaches a foreground child. If it is
                 # still alive, stop it and wait. A child that will not die
@@ -425,11 +498,11 @@ class Turn:
     def run(self) -> int:
         failed = self.wait_turn()
         if failed == "wait_expired":
-            return _emit("wait_expired", 75)
+            return _emit("wait_expired", 75, self.last_read)
         if failed is not None:
-            return _emit("unreadable", 70)
+            return _emit("unreadable", 70, self.last_read)
         child: subprocess.Popen | None = None
-        code = 1
+        code: int | None = None
         try:
             try:
                 child = self._popen()
@@ -437,13 +510,13 @@ class Turn:
                 return _emit("unreadable", 70)
             self._attach_child(child)
             code = self._refresh_while(child)
-            if code == 70 and child.poll() is None:
-                return _emit("claim_lost", 70)
         finally:
             if child is not None and child.poll() is None:
                 self._stop_child(child)
             if child is None or child.poll() is not None:
                 self._leave()
+        if code is None:
+            return _emit("claim_lost", 70)
         return _emit("ran", int(code))
 
 

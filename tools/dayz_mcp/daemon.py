@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import math
 import hashlib
-import dataclasses
 import json
 import os
 import subprocess
@@ -769,7 +768,7 @@ def _activate_server_coordination(
         backup_receipt_sha256 = lifecycle_recovery_store.create_manifest_backup(
             raw
         )
-        run_payload = dataclasses.asdict(run)
+        run_payload = run.to_payload()
         run_record_sha256 = hashlib.sha256(
             json.dumps(
                 run_payload,

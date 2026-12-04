@@ -220,9 +220,12 @@ _ADVISORY = {
     "remediation": sp.REMEDIATION_STEAM_APP_VIEW_STALE,
 }
 _TOOLS = {
-    "session_status": {},
-    "session_acquire": {"purpose": "fixture"},
-    "session_acquire_wait": {"purpose": "fixture"},
+    "session_status": ({}, "session_status"),
+    "session_ticket": (
+        {"op": "open", "purpose": "fixture"},
+        "session_acquire",
+    ),
+    "session_acquire_wait": ({"purpose": "fixture"}, "session_acquire_wait"),
 }
 
 
@@ -239,11 +242,11 @@ class SessionToolsCarryTheAdvisoryTest(unittest.IsolatedAsyncioTestCase):
         self.runtime = _fixture_client_runtime(config)
         with patch.object(server, "ClientRuntime", return_value=self.runtime):
             self.app, _built = build_app(config)
-        for tool in _TOOLS:
+        for _arguments, method in _TOOLS.values():
             answer = AsyncMock(
                 side_effect=lambda *_a, **_k: {"status": "active", "warnings": ["already_here"]}
             )
-            self.enter(patch.object(self.runtime, tool, new=answer))
+            self.enter(patch.object(self.runtime, method, new=answer))
         self.enter(
             patch.dict(
                 server._steam_app_view_cache,
@@ -256,7 +259,8 @@ class SessionToolsCarryTheAdvisoryTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patcher.stop)
 
     async def call(self, tool: str) -> dict:
-        return _content_json(await self.app.call_tool(tool, _TOOLS[tool]))
+        arguments, _method = _TOOLS[tool]
+        return _content_json(await self.app.call_tool(tool, arguments))
 
     def observed(self, **behaviour):
         return patch.object(server, "observe_app_steam_view", **behaviour)
@@ -360,7 +364,7 @@ class SessionToolsCarryTheAdvisoryTest(unittest.IsolatedAsyncioTestCase):
             first = await self.call("session_status")
             # The 2 s wait, not the query's 10 s, nor a wait twice as long.
             self.assertLess(time.monotonic() - began, 3.5)
-            second = await self.call("session_acquire")
+            second = await self.call("session_ticket")
             third = await self.call("session_acquire_wait")
             for result in (first, second, third):
                 self.assertEqual(result["status"], "active")

@@ -161,13 +161,13 @@ class Fb1004TeardownCopyTest(unittest.TestCase):
             : source.index("async def player_teleport(")
         ]
         get_in_desc = source[
-            source.index("Seat the connected ")
-            : source.index("async def vehicle_get_in_client(")
+            source.index("authority='client' seats the connected client")
+            : source.index("async def vehicle_enter(")
         ]
         for name, description in (
             ("object_delete", delete_desc),
             ("player_teleport", teleport_desc),
-            ("vehicle_get_in_client", get_in_desc),
+            ("vehicle_enter(authority='client')", get_in_desc),
         ):
             with self.subTest(tool=name):
                 self.assertIn("does not survive the", description)
@@ -186,10 +186,10 @@ class Fb1004TeardownCopyTest(unittest.TestCase):
         self.assertNotIn("pos:", body)
         # #302 supersedes the historical no-seat-precheck contract. The
         # behavioral refusal and normal forwarding are covered by its tests.
-        # #312 moved the guard into a helper that scene_clear also calls.
+        # #312 moved the guard into a helper that the scene path also calls.
         self.assertIn("_client_seat_refusal(", body)
         guard = _python_def(
-            source, "async def _client_seat_refusal(", "async def scene_clear("
+            source, "async def _client_seat_refusal(", "async def object_delete("
         )
         self.assertIn("vehicle_client_seated", guard)
         self.assertNotIn("async def object_resolve(", body)

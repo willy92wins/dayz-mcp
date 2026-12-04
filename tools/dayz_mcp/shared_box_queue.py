@@ -28,6 +28,10 @@ _monotonic = time.monotonic
 WAITING_TTL_S = 120.0
 CLAIM_TTL_S = 600.0
 LOCK_WAIT_S = 5.0
+# A read of the box can fail for a moment while another DayZ closes. A wait for
+# the box, or a start, ends after this many seconds in a row of failed reads
+# with no other answer between them.
+FAILED_READS_S = 10.0
 DOCUMENT_NAME = "box-queue.json"
 LOCK_NAME = "box-queue.lock"
 VERSION = 1
@@ -740,6 +744,16 @@ def bind_run(
     def mutator(document: dict) -> tuple[dict, dict]:
         current = _resolve_now(now)
         entries = document["entries"]
+        head = entries[0] if entries else None
+        if (
+            head is not None
+            and head.get("state") == "claimed"
+            and head.get("session_id") == session_id
+            and head.get("run_id") == run_id
+        ):
+            # The booking of this run wrote this claim: it is only refreshed.
+            head["touched_at"] = current
+            return {"version": VERSION, "entries": entries}, {"reason": None}
         reason = admission(entries, session_id, ticket, current)
         if reason is not None:
             return document, {"write": False, "reason": reason}
@@ -816,11 +830,17 @@ def admit(
 
 
 def claim_refresh_keeps(payload: object) -> bool:
-    """The claim heartbeat keeps the launch only while the answer says so."""
+    """The claim heartbeat keeps the launch unless the answer says it is gone.
+
+    A refresh that could not be written leaves the claim as it was: the next
+    refresh tries again.
+    """
 
     if not isinstance(payload, dict):
         return True
     error = payload.get("box_wait_error")
+    if error == "box_queue_unreadable":
+        return True
     if error in {"box_ticket_invalid", "box_wait_cancelled"}:
         return False
     if payload.get("box_ticket") is None and error:

@@ -34,7 +34,7 @@ class SceneClearSeatGuardTest(unittest.IsolatedAsyncioTestCase):
 
     async def _clear(self, scene_id: str = _SCENE) -> dict:
         return _content_json(await self.app.call_tool(
-            "scene_clear", {"scene_id": scene_id, "timeout_s": 2.0}
+            "object_delete", {"scene_id": scene_id, "timeout_s": 2.0}
         ))
 
     def _assert_refused(self, result: dict, error: str) -> None:
@@ -169,7 +169,7 @@ class SceneClearSeatGuardTest(unittest.IsolatedAsyncioTestCase):
         })
         with patch.object(runtime, "call_bridge", new=AsyncMock(return_value=_CLEARED)) as call:
             result = _content_json(await app.call_tool(
-                "scene_clear", {"scene_id": _SCENE, "timeout_s": 2.0}
+                "object_delete", {"scene_id": _SCENE, "timeout_s": 2.0}
             ))
         self._assert_refused(result, "vehicle_seat_unverified")
         self.assertIn("live", result["hint"])
@@ -177,7 +177,7 @@ class SceneClearSeatGuardTest(unittest.IsolatedAsyncioTestCase):
 
     def test_description_states_the_seat_check(self) -> None:
         tools = {tool.name: tool for tool in self.app._tool_manager.list_tools()}
-        clear = tools["scene_clear"].description
+        clear = tools["object_delete"].description
         for claim in ("vehicle_seat_unverified", "vehicle_client_seated", "deleted=0"):
             with self.subTest(claim=claim):
                 self.assertIn(claim, clear)

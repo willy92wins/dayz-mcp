@@ -1166,14 +1166,14 @@ class SharedBoxQueueF3(unittest.TestCase):
         with self.assertRaises(OSError) as raised:
             queue.queue_root()
         self.assertIn("shared_root_uses_real_profile", str(raised.exception))
-        with self.assertRaises(OSError):
+        # The PC that runs this can have a real queue, so the check is that nothing in it is opened.
+        with patch("dayz_mcp.server_cli.open_lock_file") as opened, self.assertRaises(OSError):
             queue.locked_update(
                 lambda document: (document, {"write": True}),
                 now=1.0,
                 root=real,
             )
-        self.assertFalse((real / "box-queue.json").exists())
-        self.assertFalse((real / "box-queue.lock").exists())
+        opened.assert_not_called()
 
 
 if __name__ == "__main__":

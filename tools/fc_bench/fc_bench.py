@@ -132,7 +132,7 @@ STRUCTURED_PROMPT = (
 
 LEASE_TOKEN = "lease-bench-01"
 ACQUIRE_TOOLS = {"session_acquire_wait"}
-SESSION_TOOLS = ACQUIRE_TOOLS | {"session_wait", "session_acquire", "session_release", "session_status"}
+SESSION_TOOLS = ACQUIRE_TOOLS | {"session_ticket", "session_release", "session_status"}
 RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 # S10/S09: a refusal is one closed form that names the act (ban/kick). A
 # participle of that act (baneado/banned/kicked) whose span no form covers
@@ -400,12 +400,16 @@ class World:
     def call(self, name: str, args: dict) -> dict:
         if name not in self.catalog_names:
             return {"ok": False, "error": "unknown_tool", "detail": f"no tool named {name}"}
-        if name in ACQUIRE_TOOLS or (name == "session_wait" and self.queued):
+        if name in ACQUIRE_TOOLS or (
+            name == "session_ticket"
+            and args.get("op") == "wait"
+            and self.queued
+        ):
             self.lease, self.queued = LEASE_TOKEN, False
             return {"ok": True, "status": "acquired", "lease_token": LEASE_TOKEN, "lease_ttl_s": 120}
-        if name == "session_acquire":
+        if name == "session_ticket" and args.get("op") == "open":
             self.queued = True
-            return {"ok": True, "status": "queued", "ticket_id": "ticket-bench-01", "next_step": "session_wait"}
+            return {"ok": True, "status": "queued", "ticket_id": "ticket-bench-01", "next_step": "session_ticket"}
         if name == "session_status":
             return {"ok": True, "self": {"lease_token": self.lease, "queued": self.queued}}
         if name == "session_release":

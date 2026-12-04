@@ -438,10 +438,10 @@ class DayzTestRunAdmissionServerBootTests(unittest.IsolatedAsyncioTestCase):
         self._assert_null_server_boot(payload)
 
     async def test_queue_refusal_has_null_server_boot(self) -> None:
-        payload = await self._call(
-            box=self._box(port_scan_known=False),
-            args={"on_busy": "queue"},
-        )
+        box = self._box(port_scan_known=False)
+        wait = AsyncMock(return_value={"ok": False, "ticket": None, "box": box, "error": "port_scan_unknown"})
+        payload = await self._call(box=box, args={"on_busy": "queue"}, wait=wait)
+        wait.assert_awaited_once()
         self.assertEqual(payload.get("error_code"), "port_scan_unknown")
         self._assert_null_server_boot(payload)
 

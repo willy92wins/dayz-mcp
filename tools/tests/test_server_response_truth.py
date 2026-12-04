@@ -110,38 +110,77 @@ class VersionBlockedNoRunTest(unittest.TestCase):
 
 
 class EngineSetResponseTest(unittest.IsolatedAsyncioTestCase):
-    async def test_matching_engine_readback_confirms_state_and_preserves_fields(self) -> None:
-        result, calls = await _call_tool_with_bridge_result(
-            "engine_set",
-            {"mode": "start"},
-            {"ok": 1, "engine_on_server": 1, "sent": 1},
+    """The confirmation is the engine the server reads, not the client's echo."""
+
+    async def _engine_set(
+        self,
+        mode: str,
+        client: dict[str, Any],
+        telemetry: dict[str, Any],
+    ) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any], str, float]]]:
+        app, runtime = build_app(ServerConfig(log_sink=lambda _message: None))
+        calls: list[tuple[str, dict[str, Any], str, float]] = []
+        answers = {
+            "engine_set": client,
+            "vehicle_telemetry": {
+                "ok": 1,
+                "found": 1,
+                "type": "CivilianSedan",
+                "pos_real": [7500.0, 12.0, 7500.0],
+            },
+            "telemetry_read": {"ok": 1, "telemetry": telemetry},
+        }
+
+        async def call_bridge(
+            command: str,
+            args: dict[str, Any],
+            peer: str,
+            timeout_s: float,
+        ) -> dict[str, Any]:
+            calls.append((command, args, peer, timeout_s))
+            return dict(answers[command])
+
+        runtime.call_bridge = call_bridge  # type: ignore[method-assign]
+        result = _content_json(
+            await app.call_tool("engine_set", {"mode": mode, "timeout_s": 0.3})
+        )
+        return result, calls
+
+    async def test_matching_server_engine_confirms_state_and_preserves_fields(self) -> None:
+        result, calls = await self._engine_set(
+            "start",
+            {"ok": 1, "engine_on_server": 0, "sent": 1},
+            {"found": 1, "engine_on_server": 1},
         )
 
         self.assertIs(result.get("command_sent"), True)
         self.assertIs(result.get("state_confirmed"), True)
+        self.assertEqual(result["engine_on_server"], 1)
+        self.assertEqual(result["engine_on_client"], 0)
         self.assertEqual(result["sent"], 1)
         self.assertEqual(calls[0][0:3], ("engine_set", {"mode": "start"}, "client"))
 
-    async def test_mismatched_engine_readback_rejects_state_confirmation(self) -> None:
-        result, _calls = await _call_tool_with_bridge_result(
-            "engine_set",
-            {"mode": "stop"},
-            {"ok": 1, "engine_on_server": 1},
+    async def test_mismatched_server_engine_rejects_state_confirmation(self) -> None:
+        result, _calls = await self._engine_set(
+            "stop",
+            {"ok": 1, "engine_on_server": 0},
+            {"found": 1, "engine_on_server": 1},
         )
 
         self.assertIs(result.get("command_sent"), True)
         self.assertIs(result.get("state_confirmed"), False)
+        self.assertEqual(result["engine_on_server"], 1)
 
-    async def test_missing_engine_readback_is_accepted_but_not_confirmed(self) -> None:
-        result, _calls = await _call_tool_with_bridge_result(
-            "engine_set",
-            {"mode": "start"},
-            {"ok": 1},
+    async def test_missing_server_engine_is_accepted_but_not_confirmed(self) -> None:
+        result, _calls = await self._engine_set(
+            "start", {"ok": 1, "engine_on_server": 1}, {"found": 1}
         )
 
         self.assertIs(result.get("command_sent"), True)
         self.assertIn("state_confirmed", result)
         self.assertIsNone(result.get("state_confirmed"))
+        self.assertIsNone(result["engine_on_server"])
+        self.assertEqual(result["engine_on_client"], 1)
 
 
 class WorldTimeSetResponseTest(unittest.IsolatedAsyncioTestCase):
@@ -547,7 +586,7 @@ class ToolDescriptionTruthTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("query_all_players (in_vehicle)", description)
         self.assertNotIn("confirms the command was accepted", description)
         self.assertIn("client-side ownership", description)
-        self.assertIn("vehicle_get_in_client", description)
+        self.assertIn('vehicle_enter(authority="client")', description)
 
     @slow_test
     async def test_capture_screenshot_warns_about_focus_and_two_clients(self) -> None:
@@ -583,17 +622,17 @@ class ToolDescriptionTruthTest(unittest.IsolatedAsyncioTestCase):
     async def test_engine_set_documents_ownership_and_confirmation_fields(self) -> None:
         description = self.tools["engine_set"].description or ""
         self.assertIn("client-side ownership", description)
-        self.assertIn("vehicle_get_in_client", description)
+        self.assertIn('vehicle_enter(authority="client")', description)
         self.assertIn("command_sent", description)
         self.assertIn("state_confirmed", description)
         self.assertIn("accepted, not confirmed", description)
 
-    async def test_vehicle_get_in_client_is_not_server_crew(self) -> None:
-        description = self.tools["vehicle_get_in_client"].description or ""
+    async def test_vehicle_enter_client_authority_is_not_server_crew(self) -> None:
+        description = self.tools["vehicle_enter"].description or ""
         self.assertIn("does not place the player in the server crew", description)
         self.assertIn("ActionSwitchLights", description)
         self.assertIn("ActionCondition on the client", description)
-        self.assertIn("server step, which reads vehicle_enter's server seat", description)
+        self.assertIn("server step, which reads authority='server' seating", description)
 
     async def test_world_time_set_description_matches_divmod_overflow(self) -> None:
         description = self.tools["world_time_set"].description or ""

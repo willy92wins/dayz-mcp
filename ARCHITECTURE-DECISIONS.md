@@ -46,7 +46,7 @@ If you are about to change one of these rules, you are changing the design, not 
    - *Where:* `tools/dayz_mcp/session_coordination.py` for the lease; `tools/dayz_mcp/idle_warden.py` for the exception. Use state is `_use_projection` in `tools/dayz_mcp/process_lifecycle.py`; the input signal is `tools/dayz_mcp/input_activity.py`.
    - *Decisions:*
      - D-15;
-     - D-19: only a live `session_wait` can claim the head of the queue;
+     - D-19: only a live `session_ticket(op="wait")` can claim the head of the queue;
      - D-20: a token is published only after its write-ahead log entry is durable;
      - D-81: activity that resets the 10-minute cut is a leased agent, or keyboard or mouse while a window of the run is in front. Warn at 10:00 and close at 11:00. Those are the owner's words, and they are the measured outcome when the lease queue is empty (pass B round 1), not a deadline. The run is a candidate from 600 s; the warning follows the lease; the close is no earlier than 60 s after the last confirmed warning. With no way to warn, a live client is not cut. While someone is playing, only the session that launched the run may adopt it or stop it.
      - D-82: before that cut, only the launching session may adopt an ownerless `RUNNING_IDLE` run. An ownerless `UNRECONCILED` run has no `use_state` and keeps its recovery adoption, so another session may adopt it. Once `use_state` is `abandoned`, any session may adopt that `RUNNING_IDLE` run, or the warden may close it.

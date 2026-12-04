@@ -143,20 +143,28 @@ class PreconditionDocsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Dump(s_TraceId)", abort)
         self.assertLess(abort.index("Dump("), abort.index("ClearState("))
 
-    def test_player_teleport_names_occupant_client_seated_and_one_car_limit(self) -> None:
+    def test_player_teleport_names_occupant_client_seated_and_the_way_out(self) -> None:
         description = _tool_description(self.app, "player_teleport")
         self.assertTrue(description.startswith(LEASE_TOOL_LINE), description)
         self.assertIn("occupant_client_seated", description)
-        self.assertIn("One car per run", description)
-        self.assertIn("no get-out", description)
         body = _method_body(
             SERVER_BRIDGE.read_text(encoding="utf-8"),
             "protected bool DispatchPlayerTeleport(",
         )
         self.assertIn('result.error = "occupant_client_seated"', body)
-        get_in = _tool_description(self.app, "vehicle_get_in_client")
+        get_in = _tool_description(self.app, "vehicle_enter")
         self.assertIn("occupant_client_seated", get_in)
-        self.assertIn("One car per run", get_in)
+        # The way out of the client seat: the server seat too, the action, and the telemetry.
+        for text in (description, get_in):
+            self.assertIn("ActionGetOutTransport", text)
+            self.assertIn("seated 0 in vehicle_telemetry", text)
+            self.assertNotIn("no get-out", text)
+            self.assertNotIn("One car per run", text)
+        self.assertIn("authority='server' on the same vehicle", get_in)
+        self.assertIn("ActionGetOutTransport with target='self'", get_in)
+        self.assertIn("CrewCanGetThrough", get_in)
+        self.assertIn("vehicle_door", get_in)
+        self.assertIn("vehicle_enter", description)
         self.assertIn("does not survive the run", description)
         self.assertIn("does not survive the run", get_in)
         delete = _tool_description(self.app, "object_delete")

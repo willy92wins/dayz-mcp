@@ -68,6 +68,25 @@ class EmptyUidToolRefusalTest(unittest.IsolatedAsyncioTestCase):
                     call.assert_not_awaited()
                     self.assertIn("uid", _error_text(caught.exception))
 
+    async def test_client_authority_refuses_uid_before_bridge(self) -> None:
+        with patch.object(self.runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})) as call:
+            with self.assertRaises(Exception) as caught:
+                await self.app.call_tool(
+                    "vehicle_enter",
+                    {"pos": [1.0, 2.0, 3.0], "uid": UID, "authority": "client"},
+                )
+        call.assert_not_awaited()
+        self.assertIn("uid only applies to authority='server'", _error_text(caught.exception))
+
+    async def test_unknown_authority_is_refused_before_bridge(self) -> None:
+        with patch.object(self.runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})) as call:
+            with self.assertRaises(Exception) as caught:
+                await self.app.call_tool(
+                    "vehicle_enter", {"pos": [1.0, 2.0, 3.0], "authority": "bogus"}
+                )
+        call.assert_not_awaited()
+        self.assertIn("be one of 'server' or 'client'", _error_text(caught.exception))
+
     async def test_with_uid_reaches_bridge(self) -> None:
         for tool, (_without_uid, with_uid, cmd) in TOOL_CASES.items():
             with self.subTest(tool=tool):

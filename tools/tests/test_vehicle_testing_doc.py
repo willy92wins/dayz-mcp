@@ -5,7 +5,7 @@ replica of a client-owned car "never even moves" from the spawn point --
 while its test ladder never called `vehicle_enter`, so the claim's own
 evidence was client-get-in-only. The doc now scopes that claim to the runs
 that measured it, adds a server-side ladder (fixture -> teleport ->
-`vehicle_enter` -> `vehicle_get_in_client` -> engine/control) whose final
+`vehicle_enter` -> its `authority="client"` form -> engine/control) whose final
 step compares server- against client-side positions instead of assuming
 replication, and states that `vehicle_release` clears trace/control without
 dismounting anybody.
@@ -39,7 +39,7 @@ _STEP_VERBS = (
     "world_spawn",
     "player_teleport",
     "vehicle_enter",
-    "vehicle_get_in_client",
+    'vehicle_enter(authority="client")',
     "engine_set",
 )
 
@@ -66,9 +66,12 @@ def _numbered_items(section: str) -> list[str]:
 
 
 def _first_command(item: str) -> str | None:
-    """First backticked verb of a step, args allowed ("engine_set start")."""
+    """First backticked verb of a step, args allowed ("engine_set start").
+
+    A call form keeps its arguments: they name the variant of a merged tool.
+    """
     for span in re.findall(r"`([^`]+)`", item):
-        m = re.match(r"[a-z][a-z_0-9]*", span)
+        m = re.match(r"[a-z][a-z_0-9]*(\([^)]*\))?", span)
         if m and (m.end() == len(span) or span[m.end()] == " "):
             return m.group(0)
     return None
@@ -87,7 +90,7 @@ class ServerLadderOrderTest(unittest.TestCase):
         self.assertGreaterEqual(
             len(items), 5,
             "the server-side ladder lost steps; restore the fixture -> "
-            "teleport -> vehicle_enter -> vehicle_get_in_client -> "
+            "teleport -> vehicle_enter -> vehicle_enter(authority=client) -> "
             "engine/control sequence")
 
     def test_ladder_steps_run_in_recipe_order(self) -> None:

@@ -54,6 +54,8 @@ tools/_broker/*.log
 tools/_broker/.e2e.key
 tools/_broker/e2e_result.json
 tools/_session_coordination/e2e_result.json
+tools/_session_coordination/h8_real_result.json
+tools/_session_coordination/h8_distributed_result.json
 tools/_session_coordination/*probe*.json
 tools/_session_coordination/*preflight*.json
 

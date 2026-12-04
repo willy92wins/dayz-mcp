@@ -27,6 +27,7 @@ from tests.process_lifecycle_helpers import (
     FakeGuard,
     FakeLauncher,
     process,
+    skip_start_pauses,
     snapshot,
 )
 from tests.steam_helpers import FakeSteamGate
@@ -64,6 +65,10 @@ class ReserveTests(unittest.TestCase):
         exe = self.game / "DayZDiag_x64.exe"
         exe.write_bytes(b"")
         self.exe = exe
+        # The commit of a reservation creates its run, so it looks at the
+        # mission's storage: a start without a mission or a seal is refused.
+        self.mission = self.root / "mission"
+        self.mission.mkdir()
         paths = RuntimePaths(
             self.root / "runtime",
             self.root / "runtime" / "audit",
@@ -97,6 +102,7 @@ class ReserveTests(unittest.TestCase):
             id_fn=lambda: "run-1",
         )
         self.lifecycle.monotonic_fn = lambda: self.clock["t"]
+        skip_start_pauses(self.lifecycle)
         self.lifecycle.build_budget_s = 10.0
         self.lifecycle.spawn_budget_s = 5.0
 
@@ -116,7 +122,8 @@ class ReserveTests(unittest.TestCase):
             "label": "gate",
             "mod": "@SameMod",
             "profiles": "profiles",
-            "mission": "test",
+            "mission": str(self.mission),
+            "storage_seal": "a" * 64,
             "new_run_id": RUN,
             "launch_operation_id": OP,
         }
@@ -729,7 +736,6 @@ class Round4Tests(ReserveTests):
         self.assertEqual(self.store.get(RUN).state, "EXITED")
 
     def test_h3_reserve_binds_claim_and_commit_refuses_a_stolen_head(self) -> None:
-        import time as _time
         from dayz_mcp import shared_box_queue
 
         reserved = self.lifecycle.start_run(IDENTITY, self.token, self.envelope("reserve"))
@@ -739,15 +745,7 @@ class Round4Tests(ReserveTests):
         document = json.loads(
             shared_box_queue.document_path(self.root / "shared").read_text(encoding="utf-8")
         )
-        document["entries"] = [
-            {
-                "ticket": "t-B",
-                "session_id": "B",
-                "state": "claimed",
-                "run_id": "other",
-                "touched_at": _time.time(),
-            }
-        ]
+        document["entries"][0] |= {"ticket": "t-B", "session_id": "B", "run_id": "other"}
         shared_box_queue.document_path(self.root / "shared").write_text(
             json.dumps(document), encoding="utf-8"
         )

@@ -672,12 +672,12 @@ class DescriptionsTest(unittest.TestCase):
             ("query_player_state", "water and energy are the body's stats, 0 to 5000, as player_heal reads them"),
             ("query_player_state", "an older PBO leaves them out"),
             (
-                "action_hold",
+                "action_use",
                 "On 1.29 drink and eat actions whose component is a CAContinuousQuantityRepeat, such as "
                 "ActionDrink and ActionEatFruit, count a cycle only when the item runs out, so "
                 "completed_cycles stays 0 while they consume",
             ),
-            ("action_hold", "read the item with object_inspect(want=['quantity'])"),
+            ("action_use", "read the item with object_inspect(want=['quantity'])"),
         ):
             with self.subTest(tool=tool, sentence=sentence):
                 self.assertIn(sentence, _published()[tool]["description"])

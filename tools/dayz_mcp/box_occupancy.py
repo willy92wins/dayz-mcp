@@ -205,6 +205,96 @@ def _box_wait_cannot_help(
     return None
 
 
+def _box_failed_read(box: object) -> str | None:
+    """The error of an answer that does not know the box, or None.
+
+    An unreadable queue names no places. A UDP table that cannot be read or
+    attributed names no holder. The rest of such an answer can still be good.
+    """
+
+    if not isinstance(box, dict):
+        return None
+    if box.get("reason") == "box_queue_unreadable":
+        return "box_queue_unreadable"
+    if box.get("port_scan_known") is False:
+        return "port_scan_unknown"
+    return None
+
+
+def _box_shows_another(box: dict[str, Any], caller_session: str | None) -> bool:
+    """Whether the answer shows somebody else in the box or first in its queue.
+
+    A retail DayZ, the first place of another session, or who
+    _box_held_by_another reads: a foreign DayZ, another run, another claim or
+    the M1 reservation.
+    """
+
+    if box.get("reason") == "retail_quarantine":
+        return True
+    caller = caller_session if isinstance(caller_session, str) and caller_session else None
+    head = _first_box_dict(box.get("queue"))
+    session = head.get("session") if head is not None else None
+    if (
+        isinstance(session, str)
+        and session
+        and (caller is None or not _box_session_is(session, caller))
+    ):
+        return True
+    return _box_held_by_another(box, caller)
+
+
+def _box_claim_is_turn(box: dict[str, Any], caller_session: str | None) -> bool:
+    """Whether a claim gives the turn: the processes are known and nobody else is seen.
+
+    The queue and the UDP ports of this answer could be read.
+    """
+
+    return box.get("scan_known") is not False and not _box_shows_another(box, caller_session)
+
+
+def _box_failed_read_counts(box: object, caller_session: str | None) -> bool:
+    """Whether a failed read counts toward ending the wait.
+
+    A queue that cannot be read always counts: nobody knows whose turn it is.
+    A UDP table that cannot be read counts unless the same answer shows
+    somebody that a wait can free. A run in UNRECONCILED is not freed by a
+    wait, so it does not hide the failure.
+    """
+
+    if not isinstance(box, dict):
+        return True
+    if box.get("reason") == "box_queue_unreadable":
+        return True
+    runs = box.get("runs")
+    if isinstance(runs, list):
+        box = dict(box)
+        box["runs"] = [
+            row
+            for row in runs
+            if not (isinstance(row, dict) and row.get("state") == "UNRECONCILED")
+        ]
+    return not _box_shows_another(box, caller_session)
+
+
+def _box_of_refusal(box: object, caller_session: str | None) -> object:
+    """The box as a refusal tells it.
+
+    While the same answer shows somebody that a wait can free, a UDP table
+    that could not be read is not the reason, and the queue is offered. The
+    ports of that table are not told either: one without a process name can
+    be the port of the launch, left by a DayZ that is closing.
+    """
+
+    if (
+        not isinstance(box, dict)
+        or box.get("port_scan_known") is not False
+        or _box_failed_read_counts(box, caller_session)
+    ):
+        return box
+    untold = ("port_scan_known", "foreign_ports", "foreign_ports_all")
+    return {key: value for key, value in box.items() if key not in untold}
+
+
 def _occupant_from_box(box: dict[str, Any]) -> tuple[dict[str, Any], float | None]:
     run = _first_box_dict(box.get("runs"))
     if run is not None:
@@ -506,7 +596,9 @@ def _port_conflict_fields(
             "reason": reason if isinstance(reason, str) and reason else "port_scan_unknown",
             "hint": (
                 "the daemon could not read the host UDP socket table "
-                "(psutil/netstat): waiting does not help, restore that first"
+                "(psutil/netstat). A DayZ that is closing does this for a "
+                "moment: try again. If it goes on, waiting does not help, "
+                "restore that first"
             ),
         }
     if isinstance(port, int) and not isinstance(port, bool):
@@ -637,6 +729,7 @@ def _enrich_active_run_result(
         )
         payload["queue_offer"] = None
         return payload
+    box = _box_of_refusal(box, caller_session)
     extra = occupancy_error_fields(box, caller_session=caller_session)
     payload = dict(result)
     payload.update(extra)
@@ -809,6 +902,7 @@ def _box_taken_result(
     A run id is kept only when the worker could not confirm its stop, so the
     caller can stop it.
     """
+    box = _box_of_refusal(box, caller_session)
     payload = dict(result)
     payload.update(occupancy_error_fields(box, caller_session=caller_session))
     conflict = _port_conflict_fields(box, port, caller_session=caller_session)
@@ -918,7 +1012,8 @@ def _session_status_blocked_on(
         reason = box.get("port_scan_reason")
         reason_text = reason if isinstance(reason, str) and reason else "port_scan_unknown"
         return (
-            f"DayZ test box, {reason_text}; next: restore the daemon's view of the "
+            f"DayZ test box, {reason_text}; next: ask again, a DayZ that is closing "
+            "does this for a moment; if it goes on, restore the daemon's view of the "
             "host UDP socket table (psutil/netstat, process attribution) -- "
             "wait_for_box_s does not help"
         )

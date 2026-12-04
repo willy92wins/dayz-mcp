@@ -26,9 +26,12 @@ from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
 
 _TOOLS = {
-    "session_status": {},
-    "session_acquire": {"purpose": "fixture"},
-    "session_acquire_wait": {"purpose": "fixture"},
+    "session_status": ({}, "session_status"),
+    "session_ticket": (
+        {"op": "open", "purpose": "fixture"},
+        "session_acquire",
+    ),
+    "session_acquire_wait": ({"purpose": "fixture"}, "session_acquire_wait"),
 }
 _OBSERVER = "dayz-mcp-steam-app-view"
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
@@ -78,9 +81,9 @@ class _SessionToolsFixture(unittest.IsolatedAsyncioTestCase):
         self.runtime = _fixture_client_runtime(config)
         with patch.object(server, "ClientRuntime", return_value=self.runtime):
             self.app, _built = build_app(config)
-        for tool in _TOOLS:
+        for _arguments, method in _TOOLS.values():
             answer = AsyncMock(return_value={"status": "active", "warnings": []})
-            self.enter(patch.object(self.runtime, tool, new=answer))
+            self.enter(patch.object(self.runtime, method, new=answer))
         self.enter(
             patch.dict(
                 server._steam_app_view_cache,
@@ -111,7 +114,8 @@ class _SessionToolsFixture(unittest.IsolatedAsyncioTestCase):
         _RecordingProvider.reads = []
         before = set(threading.enumerate())
         try:
-            result = _content_json(await self.app.call_tool(tool, _TOOLS[tool]))
+            arguments, _method = _TOOLS[tool]
+            result = _content_json(await self.app.call_tool(tool, arguments))
         finally:
             started = [
                 thread

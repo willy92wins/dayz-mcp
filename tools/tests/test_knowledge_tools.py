@@ -128,15 +128,15 @@ class KnowledgeMcpToolsTest(unittest.IsolatedAsyncioTestCase):
         target.write_text(json.dumps(INDEX), encoding="utf-8")
         return target
 
-    async def test_server_build_registers_both_knowledge_tools(self) -> None:
+    async def test_server_build_registers_the_knowledge_query_tool(self) -> None:
         app, _runtime = build_app(ServerConfig(log_sink=lambda _message: None))
 
         names = {tool.name for tool in await app.list_tools()}
 
         self.assertIn("dayz_knowledge_find", names)
-        self.assertIn("dayz_knowledge_show", names)
+        self.assertNotIn("dayz_knowledge_show", names)
 
-    async def test_registered_find_and_show_use_default_path_without_writing(self) -> None:
+    async def test_registered_find_modes_use_default_path_without_writing(self) -> None:
         index_path = self._write_index()
         before_bytes = index_path.read_bytes()
         before_mtime = index_path.stat().st_mtime_ns
@@ -149,13 +149,52 @@ class KnowledgeMcpToolsTest(unittest.IsolatedAsyncioTestCase):
                 await app.call_tool("dayz_knowledge_find", {"query": "players"})
             )
             shown = _content_value(
-                await app.call_tool("dayz_knowledge_show", {"name": "GetPosition"})
+                await app.call_tool(
+                    "dayz_knowledge_find",
+                    {"query": "GetPosition", "exact": True},
+                )
             )
 
         self.assertEqual(found, [INDEX[0]])
         self.assertEqual(shown, INDEX[1])
         self.assertEqual(index_path.read_bytes(), before_bytes)
         self.assertEqual(index_path.stat().st_mtime_ns, before_mtime)
+
+    async def test_find_publishes_exact_and_rejects_a_non_bool_exact(self) -> None:
+        index_path = self._write_index()
+        with patch.dict(
+            os.environ, {"DAYZ_MCP_KNOWLEDGE_JSON": str(index_path)}
+        ):
+            app = FastMCP("knowledge-exact-test")
+            knowledge.register_knowledge_tools(app)
+            tools = {tool.name: tool for tool in await app.list_tools()}
+            properties = tools["dayz_knowledge_find"].inputSchema["properties"]
+            self.assertEqual(set(properties), {"query", "exact"})
+            self.assertIs(properties["exact"]["default"], False)
+            with self.assertRaises(Exception):
+                await app.call_tool(
+                    "dayz_knowledge_find", {"query": "GetPosition", "exact": 1}
+                )
+
+    async def test_find_answers_a_list_and_exact_answers_one_entry(self) -> None:
+        # One text block per entry and {"result": [...]} for the list, and the
+        # bare entry for exact: the two replies FastMCP gave the two old tools.
+        index_path = self._write_index()
+        with patch.dict(
+            os.environ, {"DAYZ_MCP_KNOWLEDGE_JSON": str(index_path)}
+        ):
+            app = FastMCP("knowledge-reply-test")
+            knowledge.register_knowledge_tools(app)
+            hits = knowledge.find(INDEX, "get")
+            self.assertGreater(len(hits), 1)
+            blocks, structured = await app.call_tool("dayz_knowledge_find", {"query": "get"})
+            self.assertEqual([json.loads(block.text) for block in blocks], hits)
+            self.assertEqual(structured, {"result": hits})
+            blocks, structured = await app.call_tool(
+                "dayz_knowledge_find", {"query": "GetPosition", "exact": True}
+            )
+            self.assertEqual([json.loads(block.text) for block in blocks], [INDEX[1]])
+            self.assertEqual(structured, INDEX[1])
 
     async def test_missing_env_override_returns_typed_install_remedy(self) -> None:
         missing = self.local_app_data / "missing.json"
@@ -179,15 +218,15 @@ class KnowledgeMcpToolsTest(unittest.IsolatedAsyncioTestCase):
         knowledge.register_knowledge_tools(app)
         tools = {tool.name: tool for tool in await app.list_tools()}
 
-        for name in ("dayz_knowledge_find", "dayz_knowledge_show"):
-            description = tools[name].description or ""
-            with self.subTest(tool=name):
-                self.assertIn("Returns", description)
-                self.assertIn(
-                    "If the index is missing, call dayz_knowledge_status",
-                    description,
-                )
-                self.assertIn("can_prepare", description)
+        name = "dayz_knowledge_find"
+        description = tools[name].description or ""
+        self.assertIn("Returns", description)
+        self.assertIn(
+            "If the index is missing, call dayz_knowledge_status",
+            description,
+        )
+        self.assertIn("can_prepare", description)
+        self.assertIn("exact=True", description)
 
         status_desc = tools["dayz_knowledge_status"].description or ""
         self.assertIn("install_command", status_desc)
@@ -340,17 +379,26 @@ class KnowledgeMcpToolsTest(unittest.IsolatedAsyncioTestCase):
                             await app.call_tool("dayz_knowledge_find", {"query": "players"})
                         )
                         shown = _content_value(
-                            await app.call_tool("dayz_knowledge_show", {"name": "GetPosition"})
+                            await app.call_tool(
+                                "dayz_knowledge_find",
+                                {"query": "GetPosition", "exact": True},
+                            )
                         )
                         self.assertEqual(found, [INDEX[0]])
                         self.assertEqual(shown, INDEX[1])
                         with self.assertRaises(ToolError) as unknown:
-                            await app.call_tool("dayz_knowledge_show", {"name": "Unknown"})
+                            await app.call_tool(
+                                "dayz_knowledge_find",
+                                {"query": "Unknown", "exact": True},
+                            )
                         self.assertIn("unknown_api:", str(unknown.exception))
                     else:
                         for tool_name, arguments in (
                             ("dayz_knowledge_find", {"query": "players"}),
-                            ("dayz_knowledge_show", {"name": "GetPosition"}),
+                            (
+                                "dayz_knowledge_find",
+                                {"query": "GetPosition", "exact": True},
+                            ),
                         ):
                             with self.subTest(tool=tool_name), self.assertRaises(ToolError) as raised:
                                 await app.call_tool(tool_name, arguments)
@@ -379,7 +427,10 @@ class KnowledgeMcpToolsTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(knowledge.load_index(index_path), INDEX)
                         self.assertEqual(
                             _content_value(
-                                await app.call_tool("dayz_knowledge_show", {"name": "GetPosition"})
+                                await app.call_tool(
+                                    "dayz_knowledge_find",
+                                    {"query": "GetPosition", "exact": True},
+                                )
                             ),
                             INDEX[1],
                         )
@@ -413,7 +464,7 @@ class KnowledgeMcpToolsTest(unittest.IsolatedAsyncioTestCase):
             knowledge.register_knowledge_tools(app)
             for tool_name, arguments in (
                 ("dayz_knowledge_find", {"query": "API"}),
-                ("dayz_knowledge_show", {"name": "API"}),
+                ("dayz_knowledge_find", {"query": "API", "exact": True}),
             ):
                 with self.subTest(tool=tool_name), self.assertRaises(ToolError) as raised:
                     await app.call_tool(tool_name, arguments)
