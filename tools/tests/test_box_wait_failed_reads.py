@@ -381,6 +381,15 @@ class TwoCallsOfOneSession(unittest.TestCase):
         box.wait_after_a_cancelled_call(10.0)
         self.assertEqual(len(box.tickets), 1)
 
+    def test_a_call_that_waits_behind_a_cancelled_one_keeps_its_place(self) -> None:
+        box = Box(self)
+        box.opens()
+        # The request that gets lost takes its time: the one of this call is there before its cleanup is.
+        for what in (LATE, LOST):
+            box.fails(what, request="touch", times=1)
+        box.wait_after_a_cancelled_call(10.0)
+        self.assertEqual(len(box.tickets), 1)
+
     def test_the_place_of_a_cancelled_call_is_forgotten(self) -> None:
         box = Box(self)
         box.opens()
