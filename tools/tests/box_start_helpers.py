@@ -350,6 +350,10 @@ class Start:
         assert claimed["box_claimed"] is True, claimed
         self.coordinator.bind_next_start_ticket(IDENTITY_A, ticket, operation_id=self.lease_id)
 
+    def refuses_another(self) -> str | None:
+        """Why the queue refuses another start with the same lease, or None."""
+        return self.coordinator.box_admit_start(IDENTITY_A, None, operation_id=self.lease_id)
+
     def request(self, **changes: object) -> dict[str, object]:
         """A server that creates its run."""
         request: dict[str, object] = {

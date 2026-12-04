@@ -101,6 +101,13 @@ class AStart(StartCase):
                     self.launched(start, start.starts(), 2.0, soon(what, 2.0))
                     self.assertEqual(start.queue(), MINE)
 
+    def test_the_ticket_of_the_turn_is_for_one_start(self) -> None:
+        start = Start(self)
+        start.claims()
+        self.assertIsNone(start.refuses_another())
+        self.launched(start, start.starts(), 0.0, 0.0)
+        self.assertEqual(start.refuses_another(), "box_queue_ahead")
+
     def test_ten_seconds_in_a_row_without_a_good_read_refuse_it_as_before(self) -> None:
         for look, stage in LOOKS.items():
             for what, reason in FAILED.items():
