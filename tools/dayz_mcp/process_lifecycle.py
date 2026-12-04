@@ -6027,11 +6027,12 @@ class ProcessLifecycle:
         except Exception:
             self._finish_committed(authority, command_id)
             return self._error("manifest_failed", 503)
-        binder = getattr(self.coordinator, "box_bind_run", None)
-        if callable(binder):
+        if callable(getattr(self.coordinator, "box_bind_run", None)):
             ticket = self._start_box_ticket(client, parsed)
             bind_reason = self._look_until_answered(
-                lambda: binder(client, ticket, new_run_id, mint_if_empty=True)
+                lambda: self.coordinator.box_bind_run(
+                    client, ticket, new_run_id, mint_if_empty=True
+                )
             )
             if bind_reason:
                 self._finish_committed(authority, command_id)
@@ -6246,9 +6247,8 @@ class ProcessLifecycle:
             def admission_look() -> str | None:
                 """Who is in front of this start in the queue, and then who has the box."""
                 if existing is None:
-                    admit = getattr(self.coordinator, "box_admit_start", None)
-                    if callable(admit):
-                        queue_reason = admit(
+                    if callable(getattr(self.coordinator, "box_admit_start", None)):
+                        queue_reason = self.coordinator.box_admit_start(
                             client, parsed.get("box_ticket"), operation_id=authority[1]
                         )
                         if queue_reason:
@@ -6540,10 +6540,9 @@ class ProcessLifecycle:
                     reason = self._box_look(registered_pids, requested_port)
                     if reason is not None or not (existing is None or reserved_commit):
                         return reason
-                    binder = getattr(self.coordinator, "box_bind_run", None)
-                    if not callable(binder):
+                    if not callable(getattr(self.coordinator, "box_bind_run", None)):
                         return None
-                    bound = binder(
+                    bound = self.coordinator.box_bind_run(
                         client,
                         parsed.get("box_ticket"),
                         run_id,
