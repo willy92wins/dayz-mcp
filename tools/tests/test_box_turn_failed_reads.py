@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -51,8 +52,14 @@ SCANS: dict[str, tuple[str, Fault]] = {
         lambda wait, during: _names(wait, [*FREE_NAMES, {"known": True, "processes": None}], during),
     ),
     "the process list cannot be asked for": ("dayz_processes", lambda wait, during: _names(wait, _refused(), during)),
-    "the UDP table is not known": ("udp_ports", lambda wait, during: _udp(wait, {"known": False, "holders": []}, during)),
-    "the UDP table is not a table": ("udp_ports", lambda wait, during: _udp(wait, {"known": True, "holders": [7]}, during)),
+    "the UDP table is not known": (
+        "udp_ports",
+        lambda wait, during: _udp(wait, {"known": False, "holders": []}, during),
+    ),
+    "the UDP table is not a table": (
+        "udp_ports",
+        lambda wait, during: _udp(wait, {"known": True, "holders": [7]}, during),
+    ),
     "the UDP table cannot be asked for": ("udp_ports", lambda wait, during: _udp(wait, _refused(), during)),
     "a UDP port of a process without a name": ("udp_holder", lambda wait, during: _udp(wait, UNNAMED_UDP, during)),
 }
@@ -112,6 +119,7 @@ class OneFailedRead(unittest.TestCase):
                 self.assertGreaterEqual(wait.clock.elapsed, 8.0)
                 self.assertLess(wait.clock.elapsed, 11.0)
                 self.assertEqual({place.ticket for place in wait.places}, {turn.ticket})
+                self.assertEqual({place.state for place in wait.places if place.at < 1.0}, {"waiting"})
                 self.assertEqual([entry["state"] for entry in wait.entries()], ["claimed"])
 
     def test_the_queue_may_fail_before_the_first_place(self) -> None:
@@ -189,8 +197,18 @@ class ReadsThatKeepFailing(unittest.TestCase):
         def the_reservation(wait: Wait) -> None:
             wait.reserved = lambda: {"holder": "m1"} if wait.between(0.0, 13.0) else None
 
+        def a_reservation_that_cannot_be_asked_for(wait: Wait) -> None:
+            wait.reserved = lambda: _answer(_refused() if wait.between(0.0, 13.0) else None)
+
         same_read = {a_dayz_process: {"dayz_processes"}, a_dayz_port: {"udp_ports", "udp_holder"}}
-        for taken_by in (another_in_the_queue, a_dayz_process, a_dayz_port, the_reservation):
+        takers = (
+            another_in_the_queue,
+            a_dayz_process,
+            a_dayz_port,
+            the_reservation,
+            a_reservation_that_cannot_be_asked_for,
+        )
+        for taken_by in takers:
             for what, (read, fail) in SCANS.items():
                 if read in same_read.get(taken_by, set()):
                     continue
@@ -201,6 +219,23 @@ class ReadsThatKeepFailing(unittest.TestCase):
                     self.assertIsNone(turn.wait_turn())
                     self.assertGreaterEqual(wait.clock.elapsed, 13.0)
                     self.assertEqual({place.ticket for place in wait.places}, {turn.ticket})
+
+    def test_one_of_the_two_process_lists_is_enough_to_see_a_dayz(self) -> None:
+        unknown, dayz = {"known": False, "processes": []}, DAYZ_NAMES[1]
+        for lists in ([unknown, dayz], [dayz, unknown]):
+            with self.subTest(lists=lists), Wait() as wait:
+                wait.names = lambda lists=lists, wait=wait: lists if wait.between(0.0, 13.0) else FREE_NAMES
+                self.assertIsNone(wait.turn().wait_turn())
+                self.assertGreaterEqual(wait.clock.elapsed, 13.0)
+
+    def test_a_dayz_port_next_to_a_port_without_a_name_is_a_dayz(self) -> None:
+        dayz, unnamed = DAYZ_UDP["holders"], UNNAMED_UDP["holders"]
+        for holders in ([*dayz, *unnamed], [*unnamed, *dayz]):
+            with self.subTest(holders=holders), Wait() as wait:
+                both = {"known": True, "holders": holders}
+                wait.udp = lambda both=both, wait=wait: both if wait.between(0.0, 13.0) else FREE_UDP
+                self.assertIsNone(wait.turn().wait_turn())
+                self.assertGreaterEqual(wait.clock.elapsed, 13.0)
 
 
 class ADroppedPlace(unittest.TestCase):
@@ -214,6 +249,35 @@ class ADroppedPlace(unittest.TestCase):
             self.assertGreaterEqual(wait.clock.elapsed, 5.0)
             self.assertEqual(len({place.ticket for place in wait.places}), 2, wait.places)
             self.assertEqual({place.position for place in wait.places if place.at < 5.0}, {2})
+
+
+class ItsOwnPlace(unittest.TestCase):
+    """A write of the queue can reach the disk and fail, so a process may have to find its place there."""
+
+    def test_the_claim_of_another_process_that_had_the_same_pid_is_not_its_own(self) -> None:
+        # A ``box_turn`` that is killed leaves its claim on its command, and Windows can use its pid again.
+        command = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        self.addCleanup(command.communicate)
+        with Wait() as wait:
+            killed = wait.turn()
+            killed._remember(killed._touch(claim=True))
+            killed._attach_child(command)
+            self.assertEqual([entry["owner_pid"] for entry in wait.entries()], [command.pid])
+            wait.plan(3.0, killed._leave)
+            turn = wait.turn()
+            self.assertIsNone(turn.wait_turn())
+            self.assertGreaterEqual(wait.clock.elapsed, 3.0)
+            self.assertEqual([entry["ticket"] for entry in wait.entries()], [turn.ticket])
+            self.assertNotEqual(turn.ticket, killed.ticket)
+
+    def test_two_places_of_its_own_do_not_block_each_other(self) -> None:
+        # It joined, the answer was lost, the next look failed and it joined again.
+        with Wait() as wait:
+            turn = wait.turn(wait_s=5.0)
+            turn._touch(claim=False)
+            turn._remember(turn._touch(claim=False))
+            self.assertEqual(len(wait.entries()), 2)
+            self.assertIsNone(turn.wait_turn())
 
 
 class TheEndOfTheWait(unittest.TestCase):
