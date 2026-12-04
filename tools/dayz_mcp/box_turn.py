@@ -271,8 +271,7 @@ class Turn:
         if not isinstance(response, dict):
             return {}
         if response.get("box_wait_error") == "box_ticket_invalid":
-            # Keep the original ticket. Minting a new claim mid-command
-            # would skip the physical probes.
+            # The queue dropped the place. The caller joins again.
             return response
         ticket = response.get("box_ticket")
         if isinstance(ticket, str) and ticket:
@@ -297,6 +296,14 @@ class Turn:
             return True
         return response.get("box_wait_error") == "box_queue_unreadable"
 
+    def _own_entry(self, entries: list[dict]) -> dict | None:
+        """The first entry of this turn. A write that failed can have reached the disk, so only the document knows."""
+
+        for entry in entries:
+            if entry["session_id"] == self.session_id:
+                return entry
+        return None
+
     def _gate(self) -> tuple[str, str | None]:
         """One look at the box: ``free``, ``busy`` or ``failed``, and the read that failed.
 
@@ -309,11 +316,9 @@ class Turn:
         if view.get("unreadable"):
             return "failed", "box_queue"
         entries = view.get("entries") or []
-        for entry in entries:
-            # A write that failed can have reached the disk.
-            if entry["session_id"] == self.session_id:
-                self.ticket = entry["ticket"]
-                break
+        own = self._own_entry(entries)
+        if own is not None:
+            self.ticket = own["ticket"]
         if entries and (self.ticket is None or entries[0]["ticket"] != self.ticket):
             return "busy", None
 
@@ -388,7 +393,7 @@ class Turn:
             time.sleep(min(_POLL_S, max(0.0, deadline - now)))
 
     def _attach_child(self, child: subprocess.Popen) -> None:
-        """Keep the claim on the live child if the wrapper later exits."""
+        """Keep the claim on the live child if the wrapper later exits. After a failure the next refresh tries again."""
 
         pid = getattr(child, "pid", None)
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
@@ -408,7 +413,7 @@ class Turn:
                 owner_created=created,
                 now=time.time(),
             )
-        except (shared_box_queue.QueueUnreadable, OSError, TimeoutError):
+        except Exception:
             return
 
     def _popen(self) -> subprocess.Popen:
@@ -447,18 +452,38 @@ class Turn:
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
                 continue
 
-    def _refresh_while(self, child: subprocess.Popen) -> int:
+    def _refresh(self, child: subprocess.Popen) -> bool:
+        """One pass over the queue while the command runs: first the look, then the write.
+
+        False when another one has the turn. A pass that fails changes nothing:
+        the command goes on and the next pass tries again.
+        """
+
+        try:
+            view = _view()
+            if view.get("unreadable"):
+                return True
+            entries = view["entries"]
+            own = self._own_entry(entries)
+            self.ticket = own["ticket"] if own is not None else None
+            if entries and entries[0] is not own and entries[0]["state"] == "claimed":
+                return False
+            self._remember(self._touch(claim=True))
+            if own is None or own["owner_pid"] != child.pid:
+                self._attach_child(child)
+        except Exception:
+            pass
+        return True
+
+    def _refresh_while(self, child: subprocess.Popen) -> int | None:
+        """The exit code of the command, or None when another one has the turn and the command is alive."""
+
         while True:
             try:
                 return child.wait(timeout=_REFRESH_S)
             except subprocess.TimeoutExpired:
-                try:
-                    result = self._touch(claim=True)
-                except shared_box_queue.QueueUnreadable:
-                    continue
-                response = self._remember(result)
-                if response.get("box_wait_error") == "box_ticket_invalid":
-                    return 70
+                if not self._refresh(child) and child.poll() is None:
+                    return None
             except KeyboardInterrupt:
                 # Ctrl+C on this console reaches a foreground child. If it is
                 # still alive, stop it and wait. A child that will not die
@@ -477,7 +502,7 @@ class Turn:
         if failed is not None:
             return _emit("unreadable", 70, self.last_read)
         child: subprocess.Popen | None = None
-        code = 1
+        code: int | None = None
         try:
             try:
                 child = self._popen()
@@ -485,13 +510,13 @@ class Turn:
                 return _emit("unreadable", 70)
             self._attach_child(child)
             code = self._refresh_while(child)
-            if code == 70 and child.poll() is None:
-                return _emit("claim_lost", 70)
         finally:
             if child is not None and child.poll() is None:
                 self._stop_child(child)
             if child is None or child.poll() is not None:
                 self._leave()
+        if code is None:
+            return _emit("claim_lost", 70)
         return _emit("ran", int(code))
 
 

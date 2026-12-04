@@ -6,7 +6,6 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Callable
 from unittest.mock import patch
 
 _TOOLS = Path(__file__).resolve().parents[1]
@@ -14,75 +13,19 @@ if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
 from dayz_mcp import box_turn, shared_box_queue as queue
-from tests.box_turn_helpers import DAYZ_NAMES, DAYZ_UDP, FREE_NAMES, FREE_UDP, UNNAMED_UDP, Wait
-
-
-def _refused() -> PermissionError:
-    return PermissionError(13, "The process cannot access the file because it is being used by another process")
-
-
-def _answer(value: object) -> object:
-    if isinstance(value, BaseException):
-        raise value
-    return value
-
-
-def _names(wait: Wait, broken: object, during: Callable[[], bool]) -> None:
-    good = wait.names
-    wait.names = lambda: _answer(broken) if during() else good()
-
-
-def _udp(wait: Wait, broken: object, during: Callable[[], bool]) -> None:
-    good = wait.udp
-    wait.udp = lambda: _answer(broken) if during() else good()
-
-
-def _queue(wait: Wait, kind: str, make: Callable[[], object], during: Callable[[], bool]) -> None:
-    wait.faults[kind] = lambda: make() if during() else None
-
-
-Fault = Callable[[Wait, Callable[[], bool]], None]
-
-# What the last line calls each failure, and how to cause it while ``during()`` is true.
-SCANS: dict[str, tuple[str, Fault]] = {
-    "the process list is not known": (
-        "dayz_processes",
-        lambda wait, during: _names(wait, [{"known": False, "processes": []}], during),
-    ),
-    "one of the two process lists is not a list": (
-        "dayz_processes",
-        lambda wait, during: _names(wait, [*FREE_NAMES, {"known": True, "processes": None}], during),
-    ),
-    "the process list cannot be asked for": ("dayz_processes", lambda wait, during: _names(wait, _refused(), during)),
-    "the UDP table is not known": (
-        "udp_ports",
-        lambda wait, during: _udp(wait, {"known": False, "holders": []}, during),
-    ),
-    "the UDP table is not a table": (
-        "udp_ports",
-        lambda wait, during: _udp(wait, {"known": True, "holders": [7]}, during),
-    ),
-    "the UDP table cannot be asked for": ("udp_ports", lambda wait, during: _udp(wait, _refused(), during)),
-    "a UDP port of a process without a name": ("udp_holder", lambda wait, during: _udp(wait, UNNAMED_UDP, during)),
-}
-QUEUE: dict[str, tuple[str, Fault]] = {
-    "the queue cannot be read": ("box_queue", lambda wait, during: _queue(wait, "read", lambda: "unreadable", during)),
-    "the queue cannot be written": ("box_queue", lambda wait, during: _queue(wait, "write", _refused, during)),
-    "the temporary file of the queue changed": (
-        "box_queue",
-        lambda wait, during: _queue(wait, "write", lambda: RuntimeError("atomic_temporary_changed"), during),
-    ),
-    "the queue is written and the write still fails": (
-        "box_queue",
-        lambda wait, during: _queue(
-            wait, "write done", lambda: RuntimeError("atomic_replace_identity_mismatch"), during
-        ),
-    ),
-    "the lock of the queue does not come": (
-        "box_queue",
-        lambda wait, during: _queue(wait, "lock", lambda: TimeoutError("box_queue_lock_timeout"), during),
-    ),
-}
+from tests.box_turn_helpers import (
+    DAYZ_NAMES,
+    DAYZ_UDP,
+    FREE_NAMES,
+    FREE_UDP,
+    QUEUE,
+    SCANS,
+    UNNAMED_UDP,
+    Wait,
+    answer,
+    break_udp,
+    refused,
+)
 
 
 def _dayz_until(wait: Wait, end: float) -> None:
@@ -100,7 +43,7 @@ class OneFailedRead(unittest.TestCase):
             marker = wait.root / "started"
             wait.other_claims()
             wait.plan(3.0, wait.other_leaves)
-            _udp(wait, UNNAMED_UDP, lambda: wait.between(1.0, 1.5) or wait.between(3.0, 3.5))
+            break_udp(wait, UNNAMED_UDP, lambda: wait.between(1.0, 1.5) or wait.between(3.0, 3.5))
             code, line = wait.main(_touch_file(marker, 7))
             self.assertEqual((code, line), (7, {"box_turn": "ran", "exit": 7}))
             self.assertTrue(marker.exists())
@@ -239,7 +182,7 @@ class ReadsThatKeepFailing(unittest.TestCase):
             wait.reserved = lambda: {"holder": "m1"} if wait.between(0.0, 13.0) else None
 
         def a_reservation_that_cannot_be_asked_for(wait: Wait) -> None:
-            wait.reserved = lambda: _answer(_refused() if wait.between(0.0, 13.0) else None)
+            wait.reserved = lambda: answer(refused() if wait.between(0.0, 13.0) else None)
 
         same_read = {a_dayz_process: {"dayz_processes"}, a_dayz_port: {"udp_ports", "udp_holder"}}
         takers = (
