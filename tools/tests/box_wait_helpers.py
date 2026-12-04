@@ -356,6 +356,17 @@ class Box:
         """``execute_wait_for_box`` from its start to its end."""
         return asyncio.run(self._wait(self.client, budget, **options))
 
+    def wait_after_a_cancelled_call(self, budget: float = 60.0) -> dict[str, object]:
+        """Somebody cancels another call of this session during its first request, and this one starts."""
+
+        async def calls() -> dict[str, object]:
+            self.waits_too()
+            await asyncio.sleep(0)
+            self.elsewhere.cancel()
+            return await self._wait(self.client, budget)
+
+        return asyncio.run(calls())
+
     async def _wait(self, client: object, budget: float, **options: object) -> dict[str, object]:
         options.setdefault("time_fn", self.time)
         return await _EXECUTE_WAIT_FOR_BOX(client, budget, sleep_fn=self.sleep, **options)

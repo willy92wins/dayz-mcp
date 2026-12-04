@@ -372,6 +372,14 @@ class TwoCallsOfOneSession(unittest.TestCase):
         # Each call got one place, and nobody took it out.
         self.assertEqual(len(box.tickets), 2)
 
+    def test_a_call_that_joins_while_a_cancelled_one_cleans_up_keeps_its_place(self) -> None:
+        box = Box(self)
+        box.opens()
+        box.fails(LOST, request="touch", times=1)
+        box.fails(LATE, request="leave")
+        box.wait_after_a_cancelled_call(10.0)
+        self.assertEqual(len(box.tickets), 1)
+
     @slow_test
     def test_a_lost_place_does_not_stay_in_front_of_its_own_call(self) -> None:
         box = Box(self)
