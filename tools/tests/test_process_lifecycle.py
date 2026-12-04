@@ -47,6 +47,7 @@ from tests.process_lifecycle_helpers import (
     legacy_process,
     process,
     run_sha256,
+    skip_start_pauses,
     snapshot,
 )
 from tests._tiers import slow_test
@@ -774,6 +775,7 @@ class ProcessLifecycleTest(unittest.TestCase):
             launcher=self.launcher,
             id_fn=lambda: "run-1",
         )
+        skip_start_pauses(self.lifecycle)
         self.bridge = FakeBridgeBindings()
         self.lifecycle.bridge_probe = self.bridge.status_snapshot
 
