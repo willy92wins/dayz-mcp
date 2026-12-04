@@ -7,11 +7,13 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Callable
+from unittest.mock import patch
 
 _TOOLS = Path(__file__).resolve().parents[1]
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
+from dayz_mcp import shared_box_queue as queue
 from tests.box_turn_helpers import DAYZ_NAMES, DAYZ_UDP, FREE_NAMES, FREE_UDP, UNNAMED_UDP, Wait
 
 
@@ -186,6 +188,28 @@ class ReadsThatKeepFailing(unittest.TestCase):
                 self.assertFalse(marker.exists())
                 if read != "box_queue":
                     self.assertEqual(wait.entries(), [])
+
+    def test_a_place_that_cannot_be_written_down_is_a_failed_read(self) -> None:
+        def the_second_read_of_each_pass_fails(wait: Wait) -> None:
+            reads: list[float] = []
+
+            def read() -> object:
+                # The first one is the look and the second one is for the place.
+                reads.append(wait.clock.elapsed)
+                return "unreadable" if len(reads) % 2 == 0 else None
+
+            wait.faults["read"] = read
+
+        def its_own_process_cannot_be_identified(_wait: Wait) -> None:
+            unknown = {"identity_complete": False, "error": "access_denied"}
+            self.enterContext(patch.object(queue, "default_snapshot", lambda pid: {"pid": pid, **unknown}))
+
+        for fail in (the_second_read_of_each_pass_fails, its_own_process_cannot_be_identified):
+            with self.subTest(fail.__name__), Wait() as wait:
+                fail(wait)
+                code, line = wait.main(["not-started"], wait_s=20.0)
+                self.assertEqual((code, line), (70, {"box_turn": "unreadable", "exit": 70, "read": "box_queue"}))
+                self.assertLess(wait.clock.elapsed, 15.0)
 
     def test_a_good_read_starts_the_count_again(self) -> None:
         # Two stretches of 6 s, with 1 s between them in which every read is good and a DayZ is seen.
