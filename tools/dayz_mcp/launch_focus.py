@@ -281,6 +281,7 @@ class FocusGuard:
         self._person_since: float | None = None
         self._front_entry: dict | None = None
         self._front_at: float | None = None
+        self._kind_pending: tuple[dict, int] | None = None
         self._log: list[dict] = []
         self._dropped = 0
         self._in_steal = False
@@ -431,6 +432,14 @@ class FocusGuard:
                 self._person = before
 
     def step(self) -> None:
+        # The kind is read after the poll, without the lock, so a slow
+        # reader cannot move the decision or hold up other callers.
+        try:
+            self._poll()
+        finally:
+            self._read_pending_kind()
+
+    def _poll(self) -> None:
         with self._lock:
             now = self.clock()
             self._service_fence(now)
@@ -517,7 +526,7 @@ class FocusGuard:
                 prev_kind = "none"
                 prev_front = None
             else:
-                prev_kind = self._read_window_kind(prev)
+                prev_kind = "unknown"
                 prev_front = (
                     round(now - self._person_since, 2)
                     if self._person_since is not None
@@ -574,6 +583,8 @@ class FocusGuard:
                 "prev_front_s": prev_front,
             }
             self._append_log(steal_entry)
+            if prev is not None:
+                self._kind_pending = (steal_entry, prev)
             self._front_entry = steal_entry
             self._front_at = now
             if switched:
@@ -641,8 +652,12 @@ class FocusGuard:
             return
         try:
             for name in names:
-                if name in SWITCH_KEY_NAMES:
-                    self._key_names.add(name)
+                if type(name) is not str:
+                    continue
+                for known in SWITCH_KEY_NAMES:
+                    if name == known:
+                        self._key_names.add(known)
+                        break
         except Exception:
             return
 
@@ -661,11 +676,24 @@ class FocusGuard:
             return "unknown"
         try:
             answer = reader(hwnd)
+            if type(answer) is str and answer == "shell":
+                return "shell"
+            if type(answer) is str and answer == "app":
+                return "app"
         except Exception:
             return "unknown"
-        if answer == "shell" or answer == "app":
-            return answer
         return "unknown"
+
+    def _read_pending_kind(self) -> None:
+        with self._lock:
+            pending = self._kind_pending
+            self._kind_pending = None
+        if pending is None:
+            return
+        entry, prev = pending
+        kind = self._read_window_kind(prev)
+        with self._lock:
+            entry["prev_window"] = kind
 
     def _window_number(self, hwnd: int) -> int:
         number = self._window_numbers.get(hwnd)
