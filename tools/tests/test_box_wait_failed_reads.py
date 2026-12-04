@@ -390,18 +390,38 @@ class TwoCallsOfOneSession(unittest.TestCase):
         box.wait_after_a_cancelled_call(10.0)
         self.assertEqual(len(box.tickets), 1)
 
-    def test_the_place_of_a_cancelled_call_is_forgotten(self) -> None:
+    def test_a_call_gives_its_turn_back_while_another_one_asks_for_a_place(self) -> None:
         box = Box(self)
-        box.opens()
-        # Somebody cancels it during its first refresh, whose answer comes while its leave is on its way.
-        box.fails(BACK, request="touch", skip=1, times=1)
-        box.fails(LATE, request="leave", times=1)
-        box.cancelled_call(request=2)
-        self.assertEqual(box.queue(), [])
-        # So the next call can take out the place of its own lost answer.
-        box.fails(AMBIGUOUS, request="touch", times=1)
-        box.wait(10.0)
-        self.assertEqual((len(box.tickets), box.queue()), (3, [("me", "waiting")]))
+        ticket = box.wait()["ticket"]
+        asked = box.asked
+        box.fails(LATE, request="touch", times=1)
+
+        async def calls() -> dict[str, object]:
+            box.waits_too()
+            while box.asked == asked:
+                await asyncio.sleep(0)
+            await server._release_box_wait_ticket(box.client, ticket)
+            return await box.elsewhere
+
+        # The other call finds the box free at once, not at its second look.
+        self.assertTrue(asyncio.run(calls())["ok"])
+        self.assertEqual(box.now, 0.0)
+
+    def test_the_place_of_a_cancelled_call_is_forgotten(self) -> None:
+        for answer in (SLOW, AMBIGUOUS):
+            with self.subTest(leave=answer):
+                box = Box(self)
+                box.opens()
+                # Somebody cancels it during its first refresh, whose answer comes while its leave is on its way.
+                box.fails(BACK, request="touch", skip=1, times=1)
+                for what in (LATE, answer):
+                    box.fails(what, request="leave", times=1)
+                box.cancelled_call(request=2)
+                self.assertEqual(box.queue(), [])
+                # So the next call can take out the place of its own lost answer.
+                box.fails(AMBIGUOUS, request="touch", times=1)
+                box.wait(10.0)
+                self.assertEqual((len(box.tickets), box.queue()), (3, [("me", "waiting")]))
 
     @slow_test
     def test_a_lost_place_does_not_stay_in_front_of_its_own_call(self) -> None:
