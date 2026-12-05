@@ -408,6 +408,39 @@ class ALeaseThatEndsDuringItsStart(unittest.TestCase):
         self.assertEqual([when for when, _there in start.launches], [SESSION_TTL_S - 1.0])
         self.assertEqual((start.refusals(), start.active_runs(), its_daemon.cleanups), ([], ["RUNNING"], []))
 
+    def test_a_lease_that_ends_during_the_last_look_at_the_box_starts_no_process(self) -> None:
+        """The last look at the box reads a file, and the lease can end while it is read (found in review). The
+        start holds its answer about the lease against the clock once more after that read."""
+        for read_takes, refused in ((0.5, False), (1.0, True), (2.0, True)):
+            with self.subTest(read_takes=read_takes):
+                start, its_daemon = self.a_start()
+                start.steam_takes = SESSION_TTL_S - 5.0
+                start.then.append(lambda start=start: start.during.__setitem__("ports", lambda: start.passes(4.0)))
+                focused, looks, last = start.lifecycle._launch_focus_for_run, start._reservation, []
+
+                def focus(*args: object, focused=focused, last=last) -> object:
+                    last.append(True)
+                    return focused(*args)
+
+                def look(start=start, looks=looks, last=last, read_takes=read_takes) -> dict[str, object] | None:
+                    # The first read after the launch focus is the last look before the process.
+                    if last:
+                        last.pop()
+                        start.passes(read_takes)
+                    return looks()
+
+                start.lifecycle._launch_focus_for_run = focus  # type: ignore[method-assign]
+                start._reservation = look  # type: ignore[method-assign]
+                answer = start.starts(start.client_request())
+                if not refused:
+                    self.assertEqual((answer.get("state"), answer.get("error")), ("RUNNING", None), answer)
+                    self.assertEqual([when for when, _there in start.launches], [SESSION_TTL_S - 0.5])
+                    continue
+                self.assertEqual((answer.get("error"), answer.get("_http_status")), ("lease_invalid", 409), answer)
+                self.assertEqual(start.refusals(), [("lease_invalid", "spawn")])
+                self.nothing_started(start)
+                self.left_to_the_next_request(start, its_daemon)
+
     def test_a_refusal_does_not_clean_the_lease_that_ended_during_its_look(self) -> None:
         for noted in (True, False):
             with self.subTest(noted=noted):
