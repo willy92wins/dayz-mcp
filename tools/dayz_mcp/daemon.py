@@ -2003,6 +2003,10 @@ def _run_daemon_body(
     stop = threading.Event() if stop is None else stop
     stop_declaration = threading.Lock()
     stop_declared: list[bool] = [False]
+    release_drain_lock = threading.Lock()
+    release_drain_thread: list[threading.Thread | None] = [None]
+    release_drain_deadline: list[float] = [0.0]
+    release_drain_outcome: dict[str, object] = {}
 
     def declare_stop(reason: str) -> None:
         """At most ONE daemon_stopping row per daemon, whoever arrives first.
@@ -2046,7 +2050,45 @@ def _run_daemon_body(
         if coordinator is None:
             return
         try:
-            if not coordinator.stop_releases():
+            with release_drain_lock:
+                drain_thread = release_drain_thread[0]
+                if drain_thread is None:
+                    bound = coordinator.release_stop_timeout_s
+                    deadline = time.monotonic() + bound
+
+                    def drain() -> None:
+                        try:
+                            done = coordinator.stop_releases(bound)
+                        except Exception:
+                            with release_drain_lock:
+                                release_drain_outcome["failed"] = True
+                        else:
+                            with release_drain_lock:
+                                release_drain_outcome["done"] = done
+
+                    drain_thread = threading.Thread(
+                        target=drain,
+                        name="dayz-mcp-release-drain",
+                        daemon=True,
+                    )
+                    release_drain_thread[0] = drain_thread
+                    release_drain_deadline[0] = deadline
+                    try:
+                        drain_thread.start()
+                    except Exception:
+                        release_drain_thread[0] = None
+                        raise
+                    first = True
+                else:
+                    deadline = release_drain_deadline[0]
+                    first = False
+            drain_thread.join(max(0.0, deadline - time.monotonic()))
+            with release_drain_lock:
+                failed = bool(release_drain_outcome.get("failed"))
+                done = release_drain_outcome.get("done")
+            if first and not failed and (
+                drain_thread.is_alive() or done is not True
+            ):
                 log("DAEMON: a lease release was still in flight at exit")
         except Exception:
             pass

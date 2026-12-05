@@ -409,6 +409,7 @@ class SessionCoordinator:
         self._grant_inflight: _GrantInFlight | None = None
         self._handoff_pending = False
         self._releases_stopped = False
+        self._release_arming: _Lease | None = None
         self._release_audit_worker_active = 0
         self._handoff_audit_failed = False
         self._grant_audit_failed = False
@@ -2993,6 +2994,9 @@ class SessionCoordinator:
             if current is None or self._lifecycle_fault_id(current) != fault_id:
                 return False
             lease = self._releasing
+            # Arming a marker is not waiting on the lifecycle: it goes on alone.
+            if lease is self._release_arming:
+                lease = None
             previous = copy.deepcopy(current)
             self._lifecycle_recovery_fault = None
             if lease is None:
@@ -3070,15 +3074,17 @@ class SessionCoordinator:
         with self._condition:
             return tuple(self._expire_due())
 
+    @property
+    def release_stop_timeout_s(self) -> float:
+        return self._cleanup_timeout_s + RELEASE_AUDIT_TIMEOUT_S + 1.0
+
     def stop_releases(self, timeout_s: float | None = None) -> bool:
         """Begin no new release, and wait for the releases in flight to end."""
 
+        self._releases_stopped = True
         with self._condition:
-            self._releases_stopped = True
             if timeout_s is None:
-                timeout_s = (
-                    self._cleanup_timeout_s + RELEASE_AUDIT_TIMEOUT_S + 1.0
-                )
+                timeout_s = self.release_stop_timeout_s
 
             # A faulted release waits for an operator, not for time.
             def none_in_flight() -> bool:
@@ -3349,12 +3355,17 @@ class SessionCoordinator:
         # lock, so another request cannot release the same lease again.
         self._active = None
         self._releasing = lease
-        if not self._arm_wal_locked(
-            operation="release",
-            lease=lease,
-            ticket=None,
-            reason="lease_ttl" if reason == "lease_expired" else reason,
-        ):
+        self._release_arming = lease
+        try:
+            armed = self._arm_wal_locked(
+                operation="release",
+                lease=lease,
+                ticket=None,
+                reason="lease_ttl" if reason == "lease_expired" else reason,
+            )
+        finally:
+            self._release_arming = None
+        if not armed:
             self._active = lease
             self._releasing = None
             self._condition.notify_all()
