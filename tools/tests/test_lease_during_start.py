@@ -651,10 +651,13 @@ class TheReaperAndAFailedStopOverAnEndedLease(unittest.TestCase):
         self.assertTrue(failed, "the stop did not write the run down, so its lease did not end")
         self.assertEqual(its_daemon.cleanups, ["lease_expired"], "the stop left the lease that ended")
         self.assertEqual(with_the_lock, [False], "the stop ended the lease with the lock of the lifecycle taken")
-        degraded = answer.get("cleanup_degraded", [])
-        self.assertEqual(answer.get("error"), "manifest_failed", answer)
-        self.assertIn("manifest_failed", degraded, answer)
-        self.assertNotIn("cleanup_timeout", degraded, answer)
+        # The cleanup of the lease cannot tell that process either and leaves the run to an operator, as before. The
+        # answer says so, and no cleanup_timeout: nothing waited for the stop.
+        self.assertEqual(
+            (answer.get("error"), answer.get("cleanup_degraded")),
+            ("manifest_failed", ["manifest_failed", "lifecycle_cleanup_ambiguous"]),
+            answer,
+        )
 
     def test_with_nobody_to_ask_that_stop_ends_its_lease_and_the_server_of_its_run(self) -> None:
         """Found in review: after that stop nobody may ask the coordinator, as no request comes and the idle warden
@@ -694,6 +697,30 @@ class TheReaperAndAFailedStopOverAnEndedLease(unittest.TestCase):
         self.assertEqual(sorted(record.pid for record in start.guard.terminate_calls), sorted(seen))
         self.assertEqual(its_daemon.cleanups, ["lease_expired"])
         self.assertEqual(with_the_lock, [False], "the stop ended the lease with the lock of the lifecycle taken")
+
+    def test_a_stop_that_writes_its_run_down_leaves_the_lease_that_ended_to_the_next_request(self) -> None:
+        """Control: only the stop that cannot write its run down ends the lease, as only its abort did before. A stop
+        that writes its run down while its lease ends leaves that lease to the next request, as on main."""
+        start, its_daemon = self.a_run()
+        self.its_processes_are(start, {"error": "identity_unavailable"})
+        replace = start.runs.replace
+        wrote: list[object] = []
+
+        def ends(run: object) -> None:
+            # The lease ends while the stop works; the manifest is written.
+            if not wrote:
+                start.passes(SESSION_TTL_S + 1.0)
+            wrote.append(run)
+            return replace(run)
+
+        start.runs.replace = ends  # type: ignore[method-assign]
+        try:
+            answer = start.lifecycle.stop_run(IDENTITY_A, start.token, RUN_ID)
+        finally:
+            start.runs.replace = replace  # type: ignore[method-assign]
+        self.assertTrue(wrote, answer)
+        self.assertNotEqual(answer.get("error"), "manifest_failed", answer)
+        _left_to_the_next_request(self, start, its_daemon)
 
     def test_a_failed_close_still_cleans_the_lease_that_ended_without_waiting_for_itself(self) -> None:
         """Control: a close aborts its reservation after its lock is let go, in the handler of the try whose body
