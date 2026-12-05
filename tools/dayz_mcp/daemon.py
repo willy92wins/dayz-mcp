@@ -2041,6 +2041,16 @@ def _run_daemon_body(
             log=log,
         )
 
+    def stop_coordinator_releases() -> None:
+        coordinator = getattr(state, "coordination", None)
+        if coordinator is None:
+            return
+        try:
+            if not coordinator.stop_releases():
+                log("DAEMON: a lease release was still in flight at exit")
+        except Exception:
+            pass
+
     def on_idle(reason: str = "idle") -> None:
         if reason == "idle":
             log("DAEMON: idle (no game polls, no client requests); releasing port and exiting")
@@ -2051,6 +2061,7 @@ def _run_daemon_body(
             httpd.server_close()
         except Exception:
             pass
+        stop_coordinator_releases()
         declare_stop(reason)
         stop.set()
 
@@ -2099,6 +2110,7 @@ def _run_daemon_body(
     except KeyboardInterrupt:
         on_idle("keyboard_interrupt")
         return 130
+    stop_coordinator_releases()
     declare_stop("stop_signalled")
     return 0
 
