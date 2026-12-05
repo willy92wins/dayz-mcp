@@ -419,6 +419,34 @@ class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
         self.assertEqual(box.cleanups, cleaned, "a release began after the daemon returned")
         self.assertIsNone(box.store.load(), "a marker is armed after the daemon returned")
 
+    def test_and_counts_a_release_from_before_its_marker_is_written(self) -> None:
+        """A release is in flight from its start, before its marker is on disk: a daemon that returned while that
+        marker was written would end with it armed. The stop answers at once, with no time to wait, whether a release
+        is in flight."""
+        root = _folder(self)
+        _rests(self)
+        writing = threading.Event()  # The release of the lease of A writes its marker.
+        goes_on = threading.Event()
+        self.addCleanup(goes_on.set)
+
+        def arm(marker: dict[str, object]) -> str:
+            if marker.get("operation") == "release":
+                writing.set()
+                goes_on.wait(LIMIT_S)
+            return box.store.arm(marker)
+
+        box = _Box(root, arm=arm)
+        coordinator = box.coordinator
+        _takes_the_box(self, box, IDENTITY_A)
+        box.clock.advance(SESSION_TTL_S + 1.0)
+        releasing = _Call(coordinator.expire_due)
+        self.assertTrue(writing.wait(SOON_S), "nobody began to release the lease that ended")
+        self.assertFalse(coordinator.stop_releases(0.0), "the stop did not count a release that writes its marker")
+        goes_on.set()
+        self.assertTrue(releasing.answered(LIMIT_S), "the release did not end")
+        self.assertTrue(coordinator.stop_releases(LIMIT_S), "a release stayed in flight")
+        self.assertIsNone(box.store.load(), "a marker stayed armed")
+
     def stops_after_a_release_that_ended_in_a_fault(self, marker: bool) -> None:
         local, root = _folder(self), _folder(self)
         _rests(self)
