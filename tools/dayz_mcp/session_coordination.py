@@ -2230,11 +2230,18 @@ class SessionCoordinator:
         command_id: int,
         command: str,
         reason: str,
+        *,
+        expire: bool = True,
     ) -> tuple[str, ...]:
-        """Close committed metadata and leave a durable rejection event."""
+        """Close committed metadata and leave a durable rejection event.
+
+        With ``expire=False`` a lease that has ended is not released here: the
+        state of the bridge gives up the commands of a run for the lifecycle,
+        with the lock that the cleanup of a lease needs.
+        """
 
         with self._condition:
-            degraded = self._expire_due()
+            degraded = self._expire_due(release_lease=expire)
             lease = self._exact_lease_locked(client.session_id, lease_id)
             if lease is not None:
                 lease.committed_commands.pop(command_id, None)
@@ -2252,7 +2259,7 @@ class SessionCoordinator:
             ):
                 degraded.append("audit_failed")
             self._condition.notify_all()
-            degraded.extend(self._expire_due())
+            degraded.extend(self._expire_due(release_lease=expire))
             return tuple(self._unique(degraded))
 
     def finish_operation_exact(

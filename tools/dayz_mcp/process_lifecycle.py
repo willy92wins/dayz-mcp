@@ -4613,7 +4613,10 @@ class ProcessLifecycle:
 
         The lock order is the established one: _prepare_instance already calls
         ``bindings.prepare`` under _operation_lock, and ServerState never takes
-        _operation_lock while holding its own lock (loopback.py:1250).
+        _operation_lock while holding its own lock (loopback.py:1250). The
+        snapshot also gives up the commands whose time is up, so the daemon
+        passes it with ``expire=False`` (daemon._lifecycle_bridge_probe): the
+        cleanup of a lease that has ended needs _operation_lock (7edc).
 
         No probe, an unreadable one, or a snapshot without a client row are all
         the same answer: None. The caller turns that into a refusal, never into
@@ -6736,44 +6739,14 @@ class ProcessLifecycle:
                 focus_before = self._focus_foreground()
                 self._remember_focus_launch(run_id)
                 self._launch_focus_for_run(client, run_id, authority[1])
-                # The M1 reservation file once more, the last look before the
-                # spawn: the storage rotation and the launch intent above
-                # write to disk, and binding the launch focus can wait for its
-                # lock, so the file may appear meanwhile. A refused start has
-                # used up its focus mode, as any failed start does. What is
-                # left until the process starts is the question about the
-                # lease below, which reads no file, and a clock read; closing
-                # that window too would need M1 to hold the box admission lock
-                # while it writes the file. The refusal is settled like a
-                # launcher failure (box_reservation.py).
-                if box_reservation.current_reservation() is not None:
-                    audited = self._audit(
-                        "lifecycle_start_rejected",
-                        client,
-                        box_reservation.BOX_RESERVED,
-                        "rejected",
-                        run_id=run_id,
-                        stage="spawn",
-                    )
-                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
-                    settled = self._settle_failed_launch(
-                        client=client,
-                        previous=previous,
-                        provisional=provisional,
-                        launched=None,
-                        record=None,
-                        confirmed_error="active_run_exists",
-                        attempt_started_at=attempt_started_at,
-                    )
-                    if not audited:
-                        self._add_degradation(settled, "audit_failed")
-                    return settled
                 # The lease once more, after every read that can take time: a
                 # look at the box waits and looks again, and a lease that
                 # nobody renews ends meanwhile. Its cleanup would close this
-                # process a moment after it started. The refusal is settled
-                # like the one above; the lease itself is left to the next
-                # request (see _reject_reserved).
+                # process a moment after it started. Asking takes the lock of
+                # the coordinator, which another request can hold, so it comes
+                # before the last look at the M1 reservation below. The refusal
+                # is settled like that one; the lease itself is left to the
+                # next request (see _reject_reserved).
                 if not self._committed_active(authority, command_id, command):
                     audited = self._audit(
                         "lifecycle_start_rejected",
@@ -6791,6 +6764,37 @@ class ProcessLifecycle:
                         launched=None,
                         record=None,
                         confirmed_error="lease_invalid",
+                        attempt_started_at=attempt_started_at,
+                    )
+                    if not audited:
+                        self._add_degradation(settled, "audit_failed")
+                    return settled
+                # The M1 reservation file once more, the last look before the
+                # spawn: the storage rotation and the launch intent above
+                # write to disk, and binding the launch focus and asking about
+                # the lease can wait for a lock, so the file may appear
+                # meanwhile. A refused start has used up its focus mode, as any
+                # failed start does. What is left until the process starts is a
+                # clock read; closing that window too would need M1 to hold the
+                # box admission lock while it writes the file. The refusal is
+                # settled like a launcher failure (box_reservation.py).
+                if box_reservation.current_reservation() is not None:
+                    audited = self._audit(
+                        "lifecycle_start_rejected",
+                        client,
+                        box_reservation.BOX_RESERVED,
+                        "rejected",
+                        run_id=run_id,
+                        stage="spawn",
+                    )
+                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    settled = self._settle_failed_launch(
+                        client=client,
+                        previous=previous,
+                        provisional=provisional,
+                        launched=None,
+                        record=None,
+                        confirmed_error="active_run_exists",
                         attempt_started_at=attempt_started_at,
                     )
                     if not audited:

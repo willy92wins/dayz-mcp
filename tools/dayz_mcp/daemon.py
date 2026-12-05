@@ -121,6 +121,25 @@ def cleanup_begin(
     return disposition
 
 
+def _lifecycle_bridge_probe(state: object) -> Callable[[], dict] | None:
+    """The look of the lifecycle at the bridge: ServerState.status_snapshot,
+    leaving a lease that has ended to the next request.
+
+    The lifecycle looks with its own lock taken (_client_peer_row), and a
+    snapshot first gives up the commands whose time is up, closing each with
+    the coordinator. Over a lease that has ended that would begin its cleanup,
+    which needs the lock of the lifecycle (inbox 7edc).
+    """
+    snapshot = getattr(state, "status_snapshot", None)
+    if not callable(snapshot):
+        return None
+
+    def look() -> dict:
+        return snapshot(expire=False)
+
+    return look
+
+
 def idle_hold_probe(
     state: ServerState | None,
     lifecycle: ProcessLifecycle | None,
@@ -820,7 +839,8 @@ def _activate_server_coordination(
         bindings=state,
         # 79e2: the same ServerState, read-only, so start_run can revalidate a
         # client replacement against the bridge at the instant of the kill.
-        bridge_probe=getattr(state, "status_snapshot", None),
+        # 7edc: a look that leaves a lease that has ended to the next request.
+        bridge_probe=_lifecycle_bridge_probe(state),
         daemon_generation=daemon_generation,
         focus_fns=_launch_focus_fns(),
     )
