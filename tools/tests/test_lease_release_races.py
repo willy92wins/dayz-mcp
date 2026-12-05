@@ -1,0 +1,386 @@
+"""Two requests that end the same lease, and a daemon that stops while a lease ends.
+
+fb-20261205-030557-9b7c. A release writes its marker (what the coordination writes on disk before it changes
+anything) with the lock of the coordinator let go. A request of another session that came meanwhile found the same
+lease still there and still ended, and released it too: it cleaned that lease, wrote its end down and gave the box to
+the next session. Then the first release went on: it ended the lease of that next session, which heard lease_invalid,
+and cleaned the first lease a second time.
+
+A daemon that stopped while a lease ended returned without waiting for that release. Its process ended with the
+marker of the release armed on disk, and the next daemon read that marker as a fault: every acquire answered 503
+coordination_audit_fault until an operator repaired it.
+
+Real: the coordinator with its marker and its snapshots on disk, as the daemon wires it, and for the stop the daemon
+itself (daemon.run_daemon) from its start to its wait. The test has the clock, the cleanup of a lease and the moment a
+step goes on. No port is bound and no process starts.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import threading
+import time
+import unittest
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from dayz_mcp import daemon, loopback
+from dayz_mcp.runtime_state import (
+    CoordinationFaultStore,
+    CoordinationSnapshotStore,
+    RuntimePaths,
+    recover_coordination_startup,
+)
+from dayz_mcp.session_coordination import SESSION_TTL_S, ClientIdentity, SessionCoordinator
+from tests.lease_helpers import AuditSink, FakeClock
+from tests.process_lifecycle_helpers import IDENTITY_A, IDENTITY_B
+
+# How long a test waits for what has to come.
+LIMIT_S = 10.0
+# How long a test waits for an answer that has nothing to wait for.
+SOON_S = 5.0
+# The time limit of the cleanup of a lease where the daemon stops. At that limit a release goes on without its cleanup.
+CLEANUP_LIMIT_S = 1.0
+
+
+class _Call(threading.Thread):
+    """A request from another thread, and its answer."""
+
+    def __init__(self, request: Callable[[], object]) -> None:
+        super().__init__(daemon=True)
+        self._request = request
+        self.answer: object = None
+        self.start()
+
+    def run(self) -> None:
+        self.answer = self._request()
+
+    def answered(self, seconds: float) -> bool:
+        self.join(seconds)
+        return not self.is_alive()
+
+
+def _folder(test: unittest.TestCase) -> Path:
+    folder = TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    return Path(folder.name)
+
+
+def _rests(test: unittest.TestCase) -> None:
+    """Every thread that the test starts ends with it: one that goes on would write in a folder that is gone. Call it
+    after the folders of the test, so that it runs before they go."""
+    before = set(threading.enumerate())
+
+    def rest() -> None:
+        # A thread can start another one while it ends: a release starts the one that writes its end down.
+        end = time.monotonic() + 60.0
+        while time.monotonic() < end:
+            left = [thread for thread in threading.enumerate() if thread not in before]
+            if not left:
+                return
+            for thread in left:
+                thread.join(max(0.0, end - time.monotonic()))
+
+    test.addCleanup(rest)
+
+
+def _paths(root: Path) -> RuntimePaths:
+    return RuntimePaths(root, root / "audit", root / "coordination.json", root / "runs.json")
+
+
+class _Box:
+    """The coordinator as the daemon wires it (daemon._activate_server_coordination): its marker and its snapshots are
+    on disk. The test has the clock and the cleanup of a lease."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        generation: str = "generation-a",
+        arm: Callable[[dict[str, object]], str] | None = None,
+        cleanup: Callable[[str, str, str, bool], dict[str, object]] | None = None,
+        cleanup_limit_s: float = LIMIT_S,
+        recovered_fault: dict[str, object] | None = None,
+    ) -> None:
+        self.store = CoordinationFaultStore(_paths(root))
+        self.clock = FakeClock()
+        # The lease of each cleanup that the coordinator began, and why it began it.
+        self.cleanups: list[tuple[str, str]] = []
+        snapshots = CoordinationSnapshotStore(_paths(root), generation)
+        self.coordinator = SessionCoordinator(
+            time_fn=self.clock,
+            daemon_generation=generation,
+            audit=AuditSink(),
+            cleanup=cleanup or self._cleans,
+            cleanup_timeout_s=cleanup_limit_s,
+            recovered_audit_fault=recovered_fault,
+            fault_arm=arm or self.store.arm,
+            fault_transition=self.store.transition,
+            fault_clear=self.store.clear,
+            persist_snapshot=snapshots.ensure_coordination,
+        )
+
+    def _cleans(self, _session_id: str, lease_id: str, reason: str, _vehicle_active: bool) -> dict[str, object]:
+        self.cleanups.append((lease_id, reason))
+        return {"cancelled": 0}
+
+
+def _takes_the_box(test: unittest.TestCase, box: _Box, client: ClientIdentity) -> dict[str, object]:
+    status, granted = box.coordinator.acquire(client, "start")
+    test.assertEqual(status, 200, granted)
+    return granted
+
+
+class TwoRequestsEndOneLease(unittest.TestCase):
+    """fb-20261205-030557-9b7c: a release writes its marker with the lock of the coordinator let go."""
+
+    def test_a_request_while_a_release_writes_its_marker_does_not_release_that_lease_again(self) -> None:
+        """The lease of A has ended, and a request begins its release. While that release writes its marker, B asks
+        for the box and does not wait for that write, whatever it gets. The lease of A is cleaned once, the box ends
+        with B, the lease of B stays good, and no marker stays armed."""
+        root = _folder(self)
+        _rests(self)
+        writing = threading.Event()  # The first release of the lease of A writes its marker.
+        goes_on = threading.Event()
+        self.addCleanup(goes_on.set)
+
+        def arm(marker: dict[str, object]) -> str:
+            if marker.get("operation") == "release" and not writing.is_set():
+                writing.set()
+                goes_on.wait(LIMIT_S)
+            return box.store.arm(marker)
+
+        box = _Box(root, arm=arm)
+        coordinator = box.coordinator
+        lease_a = _takes_the_box(self, box, IDENTITY_A)["lease_id"]
+        box.clock.advance(SESSION_TTL_S + 1.0)
+
+        first = _Call(coordinator.expire_due)
+        self.assertTrue(writing.wait(SOON_S), "nobody began to release the lease of A")
+        second = _Call(lambda: coordinator.acquire(IDENTITY_B, "start"))
+        self.assertTrue(second.answered(SOON_S), "B waited for the marker that a release of another session writes")
+        status, answer = second.answer  # type: ignore[misc]
+        ticket = None
+        if status == 202:
+            # B waits its turn. A release writes its end down in a thread of its own, and the box is free for the
+            # next lease once that is written: B takes it then, unless something still holds it.
+            ticket = answer["ticket"]
+            with coordinator._condition:  # type: ignore[attr-defined]
+                coordinator._condition.wait_for(  # type: ignore[attr-defined]
+                    lambda: not coordinator._handoff_pending, SOON_S  # type: ignore[attr-defined]
+                )
+            status, answer = coordinator.wait(IDENTITY_B, ticket, 0.0)
+        goes_on.set()
+        self.assertTrue(first.answered(LIMIT_S), "the first release of the lease of A did not end")
+        if status == 202:
+            status, answer = coordinator.wait(IDENTITY_B, ticket, SOON_S)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(
+            coordinator.heartbeat(IDENTITY_B, answer["lease_token"])[0],
+            200,
+            "a second release of the lease of A ended the lease of B",
+        )
+        seen = coordinator.status(IDENTITY_B)
+        self.assertEqual((seen["owner"] or {}).get("lease_id"), answer["lease_id"], seen)
+        self.assertEqual(
+            [reason for lease, reason in box.cleanups if lease == lease_a],
+            ["lease_expired"],
+            "the lease of A was cleaned more than once",
+        )
+        self.assertIsNone(box.store.load(), "a marker stayed armed")
+
+
+def _config() -> SimpleNamespace:
+    """A daemon that stops when it is idle: the watchdog of the test says when."""
+    return SimpleNamespace(
+        key="fixture-key",
+        keyfile=None,
+        port=8765,
+        idle_timeout_s=60.0,
+        enable_exec_enforce=False,
+        exec_allowlist=None,
+        require_version=False,
+        expected_game_version=None,
+        log_sink=lambda _message: None,
+    )
+
+
+class _Httpd:
+    """The server of the daemon. It serves until it is shut down, and binds no port."""
+
+    server_address = ("127.0.0.1", 8765)
+
+    def __init__(self) -> None:
+        self.closed = threading.Event()
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        self.closed.wait(LIMIT_S)
+
+    def shutdown(self) -> None:
+        self.closed.set()
+
+    def server_close(self) -> None:
+        self.closed.set()
+
+
+class _Watchdog:
+    """The idle watchdog of the daemon. The test says when the daemon is idle."""
+
+    def __init__(self) -> None:
+        self.installed = threading.Event()
+        self.on_idle: Callable[[str], None] | None = None
+
+    def __call__(self, **kwargs: object) -> None:
+        self.on_idle = kwargs["on_idle"]  # type: ignore[assignment]
+        self.installed.set()
+
+    def idle(self) -> None:
+        assert self.on_idle is not None
+        self.on_idle("idle")
+
+
+class _Stop(threading.Event):
+    """The stop of the daemon. The test can make the wait of the daemon raise KeyboardInterrupt, as Ctrl+C does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._interrupted = False
+
+    def interrupt(self) -> None:
+        self._interrupted = True
+        super().set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        woke = super().wait(timeout)
+        if timeout is None and self._interrupted:
+            self._interrupted = False
+            raise KeyboardInterrupt
+        return woke
+
+
+@contextmanager
+def _a_daemon(
+    test: unittest.TestCase, local: Path, state: loopback.ServerState, watchdog: _Watchdog
+) -> Iterator[None]:
+    """daemon.run_daemon with this state of the bridge, up to its wait. Its runtime root is in ``local``, a folder of
+    the test, nobody else owns the port and its startup succeeds. Nothing outside the test is touched: no port, no
+    probe of another daemon, no migration, no row in the log of the daemons."""
+    environment = patch.dict(os.environ, {"LOCALAPPDATA": str(local)})
+    environment.start()
+    test.addCleanup(environment.stop)
+    for selector in ("DAYZ_MCP_INSTANCE", "DAYZ_MCP_PORT", "DAYZ_MCP_GAME_PATH"):
+        os.environ.pop(selector, None)
+    httpd = _Httpd()
+    test.addCleanup(httpd.closed.set)
+    with (
+        patch.object(daemon.orphan_guard, "full_image_path_of", return_value=sys.executable),
+        patch.object(daemon.orphan_guard, "probe_status_healthy", return_value=False),
+        patch.object(daemon.orphan_guard, "install_idle_watchdog", side_effect=watchdog),
+        patch.object(daemon, "_ensure_identity_migration", return_value=None),
+        patch.object(daemon, "build_server_state", return_value=state),
+        patch.object(daemon, "make_status_provider", return_value=lambda: {}),
+        patch.object(daemon, "_bind_with_reclaim", return_value=httpd),
+        patch.object(daemon, "_activate_server_coordination", return_value=None),
+        patch.object(daemon, "_status_accredits_generation", return_value=True),
+        patch.object(daemon, "_record_daemon_started", return_value=None),
+        patch.object(daemon, "_record_daemon_stopping", return_value=None),
+    ):
+        yield
+
+
+class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
+    """fb-20261205-030557-9b7c: the daemon returned while the release of a lease was in flight."""
+
+    def stops_while_a_lease_ends(self, how: str) -> None:
+        local, root, left = _folder(self), _folder(self), _folder(self)
+        _rests(self)
+        returned = threading.Event()  # The daemon returned: its process ends there.
+        self.addCleanup(returned.set)
+        cleaning = threading.Event()
+
+        def cleanup(_session_id: str, _lease_id: str, _reason: str, _vehicle_active: bool) -> dict[str, object]:
+            # A cleanup that is not over before the daemon returns. A daemon that waits for the release waits until the
+            # release goes on without its cleanup, at the time limit of that cleanup.
+            cleaning.set()
+            returned.wait(LIMIT_S)
+            return {"cancelled": 0}
+
+        box = _Box(root, cleanup=cleanup, cleanup_limit_s=CLEANUP_LIMIT_S)
+        _takes_the_box(self, box, IDENTITY_A)
+        box.clock.advance(SESSION_TTL_S + 1.0)
+        state = loopback.ServerState("k", coordination=box.coordinator)
+        stop, watchdog = _Stop(), _Watchdog()
+
+        def runs() -> int:
+            try:
+                return daemon.run_daemon(_config(), stop=stop)
+            finally:
+                # The process of the daemon ends here. What is on disk now is what the next daemon finds.
+                try:
+                    shutil.copytree(root, left / "disk")
+                finally:
+                    returned.set()
+
+        with _a_daemon(self, local, state, watchdog):
+            running = _Call(runs)
+            self.assertTrue(watchdog.installed.wait(SOON_S), "the daemon did not get to its wait")
+            releasing = _Call(box.coordinator.expire_due)  # A request of some session, or a pass of the reaper.
+            self.assertTrue(cleaning.wait(SOON_S), "nobody began to release the lease that ended")
+            self.assertEqual((box.store.load() or {}).get("state"), "armed", "the release armed no marker")
+            if how == "idle":
+                idle = _Call(watchdog.idle)
+            elif how == "stop_signalled":
+                stop.set()
+            else:
+                stop.interrupt()
+            self.assertTrue(running.answered(LIMIT_S), "the daemon did not return")
+            if how == "idle":
+                self.assertTrue(idle.answered(LIMIT_S), "the daemon did not end its idle stop")
+        self.assertEqual(running.answer, 130 if how == "keyboard_interrupt" else 0)
+        self.assertTrue(releasing.answered(LIMIT_S), "the release did not end")
+        disk = _paths(left / "disk")
+        self.assertIsNone(
+            CoordinationFaultStore(disk).load(), "the daemon returned while the marker of a release was armed"
+        )
+        recovered = recover_coordination_startup(disk, CoordinationFaultStore(disk), "generation-b")
+        self.assertIsNone(recovered.audit_fault, "the next daemon starts with a fault")
+        after = _Box(left / "disk", generation="generation-b", recovered_fault=recovered.audit_fault)
+        self.assertEqual(after.coordinator.acquire(IDENTITY_B, "start")[0], 200)
+
+    def test_it_returns_once_the_release_in_flight_has_ended(self) -> None:
+        """Whichever way it stops: idle, told to stop, or interrupted. The release goes on without its cleanup at the
+        time limit of that cleanup, writes its end down and clears its marker, and then the daemon returns. The next
+        daemon finds no marker and gives the box."""
+        for how in ("idle", "stop_signalled", "keyboard_interrupt"):
+            with self.subTest(how=how):
+                self.stops_while_a_lease_ends(how)
+
+    def test_and_begins_no_release_once_it_has_returned(self) -> None:
+        """A request that was in flight when the daemon stopped, or a pass of the reaper, can still ask the coordinator
+        once the daemon has returned, and the process ends under it. That ask begins no release: the release would arm
+        its marker and end with the process."""
+        local, root = _folder(self), _folder(self)
+        _rests(self)
+        box = _Box(root)
+        _takes_the_box(self, box, IDENTITY_A)
+        box.clock.advance(SESSION_TTL_S + 1.0)
+        state = loopback.ServerState("k", coordination=box.coordinator)
+        stop, watchdog = _Stop(), _Watchdog()
+        with _a_daemon(self, local, state, watchdog):
+            running = _Call(lambda: daemon.run_daemon(_config(), stop=stop))
+            self.assertTrue(watchdog.installed.wait(SOON_S), "the daemon did not get to its wait")
+            stop.set()
+            self.assertTrue(running.answered(LIMIT_S), "the daemon did not return")
+        cleaned = list(box.cleanups)
+        box.coordinator.expire_due()
+        self.assertEqual(box.cleanups, cleaned, "a release began after the daemon returned")
+        self.assertIsNone(box.store.load(), "a marker is armed after the daemon returned")
+
+
+if __name__ == "__main__":
+    unittest.main()

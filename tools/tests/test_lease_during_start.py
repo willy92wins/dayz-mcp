@@ -15,6 +15,11 @@ the lock is let go: the stop before it answers, and the reaper of the daemon aft
 the idle warden off nobody else might (found in review), and a pass that took nothing away leaves the lease alone, as
 before: ending it there raced with the requests that end it too (found in review).
 
+fb-20261205-030557-9b7c: the server of such a run died after a pass of the reaper found it alive, and a request of
+another session ended the lease before the next pass. The cleanup of the lease heard from the guard that no process
+had that PID and read it as a process that it could not tell: the run went UNRECONCILED and the lease stayed releasing
+for good. A process that is not there is gone. One that the guard cannot tell still goes to an operator.
+
 Real: the lifecycle and its manifest, the lease, the queue and the cleanup that the daemon gives to the
 coordinator (daemon.cleanup_begin), and where a test says so the state of the bridge. The test has the clock and
 the processes. No process starts.
@@ -36,7 +41,8 @@ from dayz_mcp.process_lifecycle import ProcessRecord
 from dayz_mcp.session_coordination import SESSION_TTL_S, CleanupDisposition, SessionCoordinator
 from tests.box_start_helpers import RESERVED, RUN_ID, SERVER, Start
 from tests.lease_helpers import AuditSink, CleanupSink, FakeClock, SequentialIds, _identity
-from tests.process_lifecycle_helpers import IDENTITY_A, IDENTITY_B
+from tests.process_lifecycle_helpers import IDENTITY_A, IDENTITY_B, process
+from tests.process_lifecycle_helpers import snapshot as seen_by_the_guard
 
 # The time limit of a cleanup while a test waits for an answer. A daemon that waits for itself takes all of it.
 LIMIT_S = 10.0
@@ -625,6 +631,59 @@ class TheReaperAndAFailedStopOverAnEndedLease(unittest.TestCase):
         self.assertIsNone(seen["owner"], seen)
         _handed_over(start.coordinator)
         self.assertEqual(start.coordinator.acquire(IDENTITY_B, "start")[0], 200)
+
+    def test_a_request_that_ends_the_lease_after_the_server_died_finds_the_server_gone(self) -> None:
+        """fb-20261205-030557-9b7c: the server of the run, whose launch nobody confirmed, dies after a pass of the
+        reaper found it alive, and a request of another session ends the lease before the next pass. The cleanup of
+        the lease asks the guard for that server and hears that no process has its PID (process_not_found). That
+        server is gone: the run ends with nothing to terminate, and the lease is free."""
+        start, its_daemon = self.a_run()
+        self.assertFalse(start.runs.get(RUN_ID).launch_acknowledged)
+        start.passes(SESSION_TTL_S + 1.0)
+        self.its_processes_are(start, {"error": "process_not_found", "exit_code": 4})
+        start.there.clear()
+        seen = start.coordinator.status(IDENTITY_B)
+        self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+        self.assertEqual(
+            (start.runs.get(RUN_ID).state, start.active_runs(), start.guard.terminate_calls),
+            ("EXITED", [], []),
+            "the cleanup read a server that is gone as one that it cannot tell",
+        )
+        self.assertIsNone(seen["owner"], seen)
+        _handed_over(start.coordinator)
+        self.assertEqual(start.coordinator.acquire(IDENTITY_B, "start")[0], 200)
+
+    def test_and_still_terminates_the_processes_of_that_run_that_are_there(self) -> None:
+        """The same run with a client too, still there and still the process that the run wrote down. The server is
+        gone and comes first: the cleanup goes on to the client, terminates that one and only that one, and the run
+        ends."""
+        start, its_daemon = self.a_run()
+        run = start.runs.get(RUN_ID)
+        server = run.processes[0]
+        client = process(4747, "client")
+        run.processes.append(client)
+        start.runs.replace(run)
+        start.passes(SESSION_TTL_S + 1.0)
+        start.guard.snapshots[server.pid] = {"error": "process_not_found", "exit_code": 4}
+        start.guard.snapshots[client.pid] = seen_by_the_guard(client)
+        seen = start.coordinator.status(IDENTITY_B)
+        self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+        self.assertEqual([record.pid for record in start.guard.terminate_calls], [client.pid])
+        self.assertEqual((start.runs.get(RUN_ID).state, start.active_runs()), ("EXITED", []))
+        self.assertIsNone(seen["owner"], seen)
+
+    def test_but_a_server_that_the_guard_cannot_tell_still_goes_to_an_operator(self) -> None:
+        """As before: when the guard cannot say what has that PID, the cleanup terminates nothing, leaves the run to an
+        operator, and the lease stays releasing."""
+        for unknown in ({"error": "identity_unavailable"}, {"error": "guard_unavailable", "exit_code": 3}):
+            with self.subTest(unknown=unknown):
+                start, its_daemon = self.a_run()
+                start.passes(SESSION_TTL_S + 1.0)
+                self.its_processes_are(start, unknown)
+                seen = start.coordinator.status(IDENTITY_B)
+                self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+                self.assertEqual((start.runs.get(RUN_ID).state, start.guard.terminate_calls), ("UNRECONCILED", []))
+                self.assertEqual((seen["owner"] or {}).get("state"), "releasing", seen)
 
     def test_nor_a_stop_that_cannot_write_down_a_process_whose_owner_it_cannot_tell(self) -> None:
         """That stop ends the lease that ended while it worked once it has let go of its lock, before it answers, as
