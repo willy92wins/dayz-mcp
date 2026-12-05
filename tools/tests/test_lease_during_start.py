@@ -8,6 +8,13 @@ fb-20261204-130800-7edc: a start that found its own lease ended began the cleanu
 the lock that the start has. The daemon waited for itself until the same limit, and a lease that ended between
 the last look at the box and the process did not stop the process.
 
+fb-20261204-222403-1b09: the reaper notes each run that it takes away, and a stop aborts its reservation when it
+cannot write down a process whose owner it cannot tell, both with the lock of the lifecycle taken. Each began the
+cleanup of a lease that had ended, and waited for itself the same way. Now they leave that lease there and end it once
+the lock is let go: the stop before it answers, and the reaper of the daemon after a pass that took runs away. With
+the idle warden off nobody else might (found in review), and a pass that took nothing away leaves the lease alone, as
+before: ending it there raced with the requests that end it too (found in review).
+
 Real: the lifecycle and its manifest, the lease, the queue and the cleanup that the daemon gives to the
 coordinator (daemon.cleanup_begin), and where a test says so the state of the bridge. The test has the clock and
 the processes. No process starts.
@@ -511,6 +518,237 @@ class ALeaseThatEndsDuringAStop(unittest.TestCase):
         self.stopped(start, its_daemon, answer)
 
 
+class TheReaperAndAFailedStopOverAnEndedLease(unittest.TestCase):
+    """fb-20261204-222403-1b09: two more calls of the lifecycle to the coordinator are made with its lock taken. The
+    reaper notes each run that it takes away (note_run_reaped), and a stop aborts its reservation when it cannot
+    write down a process whose owner it cannot tell (abort_reservation). Each began the cleanup of a lease that had
+    ended right there, and waited for itself until the limit of that cleanup."""
+
+    def a_run(self) -> tuple[Start, Daemon]:
+        start = Start(self)
+        its_daemon = Daemon(self, start, 2.0)
+        start.claims()
+        self.assertEqual(start.starts().get("state"), "RUNNING")
+        return start, its_daemon
+
+    def its_processes_are(self, start: Start, snapshot: dict[str, object]) -> None:
+        for record in start.runs.get(RUN_ID).processes:
+            start.guard.snapshots[record.pid] = dict(snapshot)
+
+    def one_pass_of_the_reaper(self, start: Start) -> None:
+        """One pass of the reaper of the daemon (daemon.install_run_reaper). Nobody else asks the coordinator: no
+        request comes, and there is no idle warden."""
+        stop = threading.Event()
+        reap = start.lifecycle.reap_dead_runs
+
+        def the_last() -> list[str]:
+            stop.set()  # The pass goes on to its end, and the reaper does not begin another.
+            return reap()
+
+        start.lifecycle.reap_dead_runs = the_last  # type: ignore[method-assign]
+        said: list[str] = []
+        try:
+            reaper = daemon.install_run_reaper(start.lifecycle, interval_s=60.0, log=said.append, stop=stop)
+            reaper.join(LIMIT_S)
+        finally:
+            start.lifecycle.reap_dead_runs = reap  # type: ignore[method-assign]
+        self.assertFalse(reaper.is_alive(), "the pass of the reaper did not end")
+        self.assertEqual([line for line in said if "failed" in line], [])
+
+    def releases_say_if_the_lock_is_taken(self, start: Start) -> list[bool]:
+        """From now on, for each lease that the coordinator ends: whether whoever ends it has the lock of the
+        lifecycle."""
+        said: list[bool] = []
+        release = start.coordinator._release_active_locked  # type: ignore[attr-defined]
+
+        def says(reason: str) -> object:
+            said.append(start.lifecycle._operation_lock._is_owned())  # type: ignore[attr-defined]
+            return release(reason)
+
+        start.coordinator._release_active_locked = says  # type: ignore[attr-defined]
+        return said
+
+    def test_the_reaper_does_not_clean_the_lease_that_ended(self) -> None:
+        """The pass of the reaper of the daemon over a run whose processes are gone."""
+        start, its_daemon = self.a_run()
+        self.its_processes_are(start, {"error": "process_not_found", "exit_code": 4})
+        start.there.clear()
+        start.passes(SESSION_TTL_S + 1.0)
+        self.assertEqual(start.lifecycle.reap_dead_runs(), [RUN_ID])
+        self.assertEqual(start.active_runs(), [])
+        _left_to_the_next_request(self, start, its_daemon)
+
+    def test_the_pass_of_the_reaper_ends_that_lease_once_it_lets_go_of_the_lock(self) -> None:
+        """The whole pass of the daemon: the reaper takes the run away, and the lease that its note left ends in the
+        same pass, with the lock of the lifecycle let go. Its cleanup finds the run already taken away."""
+        start, its_daemon = self.a_run()
+        self.its_processes_are(start, {"error": "process_not_found", "exit_code": 4})
+        start.there.clear()
+        start.passes(SESSION_TTL_S + 1.0)
+        with_the_lock = self.releases_say_if_the_lock_is_taken(start)
+        self.one_pass_of_the_reaper(start)
+        self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+        self.assertEqual(with_the_lock, [False], "the lease ended with the lock of the lifecycle taken")
+        self.assertEqual((start.active_runs(), start.guard.terminate_calls), ([], []))
+        self.assertIsNone(start.coordinator.status(IDENTITY_B)["owner"])
+
+    def test_a_pass_that_takes_nothing_away_leaves_the_lease_to_the_pass_that_does(self) -> None:
+        """Found in review: the server of the run, whose launch nobody confirmed, dies just after a pass of the reaper
+        found it alive. When that pass ended the lease, the cleanup found the server gone before the reaper had taken
+        the run away, could not tell it, and left the lease releasing for good. That pass leaves the lease, as before
+        1b09; the next one takes the run away and ends the lease."""
+        start, its_daemon = self.a_run()
+        self.assertFalse(start.runs.get(RUN_ID).launch_acknowledged)
+        start.passes(SESSION_TTL_S + 1.0)
+        reap = start.lifecycle.reap_dead_runs
+
+        def then_it_dies() -> list[str]:
+            taken = reap()
+            self.its_processes_are(start, {"error": "process_not_found", "exit_code": 4})
+            start.there.clear()
+            return taken
+
+        start.lifecycle.reap_dead_runs = then_it_dies  # type: ignore[method-assign]
+        try:
+            self.one_pass_of_the_reaper(start)
+        finally:
+            start.lifecycle.reap_dead_runs = reap  # type: ignore[method-assign]
+        self.assertEqual(
+            (its_daemon.cleanups, start.runs.get(RUN_ID).state),
+            ([], "RUNNING"),
+            "a pass that took nothing away ended the lease",
+        )
+        self.one_pass_of_the_reaper(start)
+        self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+        self.assertEqual((start.runs.get(RUN_ID).state, start.active_runs()), ("EXITED", []))
+        seen = start.coordinator.status(IDENTITY_B)
+        self.assertIsNone(seen["owner"], seen)
+        _handed_over(start.coordinator)
+        self.assertEqual(start.coordinator.acquire(IDENTITY_B, "start")[0], 200)
+
+    def test_nor_a_stop_that_cannot_write_down_a_process_whose_owner_it_cannot_tell(self) -> None:
+        """That stop ends the lease that ended while it worked once it has let go of its lock, before it answers, as
+        its abort did before with the lock taken. It waits for nothing of its own."""
+        start, its_daemon = self.a_run()
+        self.its_processes_are(start, {"error": "identity_unavailable"})
+        with_the_lock = self.releases_say_if_the_lock_is_taken(start)
+        replace = start.runs.replace
+        failed: list[object] = []
+
+        def fails(run: object) -> None:
+            # The lease ends while the stop works, and the manifest cannot be written.
+            if failed:
+                return replace(run)
+            failed.append(run)
+            start.passes(SESSION_TTL_S + 1.0)
+            raise OSError("disk")
+
+        start.runs.replace = fails  # type: ignore[method-assign]
+        try:
+            answer = start.lifecycle.stop_run(IDENTITY_A, start.token, RUN_ID)
+        finally:
+            start.runs.replace = replace  # type: ignore[method-assign]
+        self.assertTrue(failed, "the stop did not write the run down, so its lease did not end")
+        self.assertEqual(its_daemon.cleanups, ["lease_expired"], "the stop left the lease that ended")
+        self.assertEqual(with_the_lock, [False], "the stop ended the lease with the lock of the lifecycle taken")
+        # The cleanup of the lease cannot tell that process either and leaves the run to an operator, as before. The
+        # answer says so, and no cleanup_timeout: nothing waited for the stop.
+        self.assertEqual(
+            (answer.get("error"), answer.get("cleanup_degraded")),
+            ("manifest_failed", ["manifest_failed", "lifecycle_cleanup_ambiguous"]),
+            answer,
+        )
+
+    def test_with_nobody_to_ask_that_stop_ends_its_lease_and_the_server_of_its_run(self) -> None:
+        """Found in review: after that stop nobody may ask the coordinator, as no request comes and the idle warden
+        can be off. The server of the run, whose launch nobody confirmed, then kept the box of every daemon. The
+        stop ends the lease before it answers, and the cleanup of the lease ends that server, as the abort did
+        before."""
+        start, its_daemon = self.a_run()
+        run = start.runs.get(RUN_ID)
+        self.assertFalse(run.launch_acknowledged, run)
+        seen = {record.pid: dict(start.guard.snapshots[record.pid]) for record in run.processes}
+        self.its_processes_are(start, {"error": "identity_unavailable"})
+        with_the_lock = self.releases_say_if_the_lock_is_taken(start)
+        replace = start.runs.replace
+        failed: list[object] = []
+
+        def fails(record: object) -> None:
+            # The lease ends while the stop works and the manifest cannot be written; then the process is told again.
+            if failed:
+                return replace(record)
+            failed.append(record)
+            start.passes(SESSION_TTL_S + 1.0)
+            start.guard.snapshots.update(seen)
+            raise OSError("disk")
+
+        start.runs.replace = fails  # type: ignore[method-assign]
+        try:
+            answer = start.lifecycle.stop_run(IDENTITY_A, start.token, RUN_ID)
+        finally:
+            start.runs.replace = replace  # type: ignore[method-assign]
+        self.assertEqual(answer.get("error"), "manifest_failed", answer)
+        # Nothing else comes: no request, no idle warden, no pass of the reaper. Before the fix of 1b09 the abort
+        # began the cleanup with the lock taken, and it closed the run once the stop let go of that lock.
+        patience = time.monotonic() + SOON_S
+        while (start.active_runs() or start.queue()) and time.monotonic() < patience:
+            time.sleep(0.01)
+        self.assertEqual((start.active_runs(), start.queue()), ([], []), "the run still has the box")
+        self.assertEqual(sorted(record.pid for record in start.guard.terminate_calls), sorted(seen))
+        self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+        self.assertEqual(with_the_lock, [False], "the stop ended the lease with the lock of the lifecycle taken")
+
+    def test_a_stop_that_writes_its_run_down_leaves_the_lease_that_ended_to_the_next_request(self) -> None:
+        """Control: only the stop that cannot write its run down ends the lease, as only its abort did before. A stop
+        that writes its run down while its lease ends leaves that lease to the next request, as on main."""
+        start, its_daemon = self.a_run()
+        self.its_processes_are(start, {"error": "identity_unavailable"})
+        replace = start.runs.replace
+        wrote: list[object] = []
+
+        def ends(run: object) -> None:
+            # The lease ends while the stop works; the manifest is written.
+            if not wrote:
+                start.passes(SESSION_TTL_S + 1.0)
+            wrote.append(run)
+            return replace(run)
+
+        start.runs.replace = ends  # type: ignore[method-assign]
+        try:
+            answer = start.lifecycle.stop_run(IDENTITY_A, start.token, RUN_ID)
+        finally:
+            start.runs.replace = replace  # type: ignore[method-assign]
+        self.assertTrue(wrote, answer)
+        self.assertNotEqual(answer.get("error"), "manifest_failed", answer)
+        _left_to_the_next_request(self, start, its_daemon)
+
+    def test_a_failed_close_still_cleans_the_lease_that_ended_without_waiting_for_itself(self) -> None:
+        """Control: a close aborts its reservation after its lock is let go, in the handler of the try whose body
+        took the lock, so the cleanup that the abort begins takes that lock as before. A foreground and an adoption
+        abort the same way."""
+        start, its_daemon = self.a_run()
+        get = start.runs.get
+        failed: list[object] = []
+
+        def fails(run_id: object) -> object:
+            # Inside the lock of the close the lease ends, and the manifest cannot be read.
+            if failed or not start.lifecycle._operation_lock._is_owned():  # type: ignore[attr-defined]
+                return get(run_id)
+            failed.append(run_id)
+            start.passes(SESSION_TTL_S + 1.0)
+            raise OSError("disk")
+
+        start.runs.get = fails  # type: ignore[method-assign]
+        try:
+            answer = start.lifecycle.close_run(IDENTITY_A, start.token, RUN_ID)
+        finally:
+            start.runs.get = get  # type: ignore[method-assign]
+        self.assertEqual(failed, [RUN_ID])
+        self.assertEqual(answer.get("error"), "close_failed", answer)
+        self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+        self.assertNotIn("cleanup_timeout", answer.get("cleanup_degraded", []), answer)
+
+
 class WhatTheLifecycleDoesThroughTheBridgeOverAnEndedLease(unittest.TestCase):
     """The lifecycle also reaches the coordinator through the state of the bridge, with its own lock taken: what it
     takes away from the bridge gives up the commands queued there, and each one is closed with the coordinator
@@ -680,12 +918,36 @@ class WhatTheLifecycleAsksOverAnEndedLease(unittest.TestCase):
         self.assertEqual(self.coordinator.expire_due(), ())
         self.assertEqual(self.cleaned(), ["lease_expired"])
 
+    def test_an_abort_leaves_the_ended_lease_to_the_next_request(self) -> None:
+        self.clock.advance(SESSION_TTL_S)
+        self.assertEqual(self.coordinator.abort_reservation(*self.authority, "manifest_failed", expire=False), ())
+        self.assertEqual(self.cleaned(), [], "the abort ended the lease")
+        # The reservation of that operation is gone with the abort, which writes that down.
+        self.assertIn("session_rejected", self.noted())
+        self.assertFalse(self.coordinator.commit_authorization(*self.authority, -1, START, {}))
+        self.assertEqual(self.coordinator.expire_due(), ())
+        self.assertEqual(self.cleaned(), ["lease_expired"])
+
+    def test_the_note_of_a_reaped_run_leaves_the_ended_lease_to_the_next_request(self) -> None:
+        self.clock.advance(SESSION_TTL_S)
+        before = self.coordinator.durable_revision()
+        self.coordinator.note_run_reaped(self.a.session_id, expire=False)
+        self.assertEqual(self.cleaned(), [], "the note of a reaped run ended the lease")
+        # It still wakes whoever waits.
+        self.assertGreater(self.coordinator.durable_revision(), before)
+        self.assertIn("run_reaped_wake", self.noted())
+        self.assertEqual(self.coordinator.expire_due(), ())
+        self.assertEqual(self.cleaned(), ["lease_expired"])
+
     def test_whoever_does_not_say_so_ends_the_lease_as_before(self) -> None:
-        """The callers on the side of the bridge do not say so, and keep what they had: the lease ends first."""
+        """The callers on the side of the bridge do not say so, nor do the aborts of a failed close, foreground or
+        adoption, made after the lock of the lifecycle is let go. They keep what they had: the lease ends first."""
         calls: dict[str, Callable[[], object]] = {
             "a refusal": lambda: self.coordinator.reject_reservation(*self.authority, "active_run_exists"),
             "the end of a command": lambda: self.coordinator.finish_operation_exact(*self.authority[:2], -1),
             "a question": lambda: self.coordinator.reservation_active(*self.authority, START),
+            "an abort": lambda: self.coordinator.abort_reservation(*self.authority, "close_failed"),
+            "the note of a reaped run": lambda: self.coordinator.note_run_reaped(self.a.session_id),
         }
         for name, call in calls.items():
             with self.subTest(name):
@@ -718,6 +980,17 @@ class WhatTheLifecycleAsksOverAnEndedLease(unittest.TestCase):
                 self.clock.advance(SESSION_TTL_S - 1.0)
                 refused = self.coordinator.reject_reservation(*self.authority, "active_run_exists", expire=says)
                 self.assertEqual((refused.error, refused.http_status), ("active_run_exists", 409))
+                self.assertIn("session_rejected", self.noted())
+                self.assertEqual(self.cleaned(), cleaned)
+
+    def test_a_lease_that_ends_while_its_abort_is_written_down(self) -> None:
+        """The same for the note of an abort."""
+        for says, cleaned in ((False, []), (True, ["lease_expired"])):
+            with self.subTest(expire=says):
+                self.a_lease_with_a_start()
+                self.audit.takes["session_rejected"] = 2.0
+                self.clock.advance(SESSION_TTL_S - 1.0)
+                self.coordinator.abort_reservation(*self.authority, "manifest_failed", expire=says)
                 self.assertIn("session_rejected", self.noted())
                 self.assertEqual(self.cleaned(), cleaned)
 
@@ -786,13 +1059,56 @@ def _expire_off(call: ast.Call, off: bool) -> bool:
     return False
 
 
+def _parents(tree: ast.AST) -> dict[ast.AST, ast.AST]:
+    """Each node of a tree, and the node that holds it."""
+    return {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+
+def _function_of(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str:
+    """The name of the function that node is in."""
+    while node in parents:
+        node = parents[node]
+        if isinstance(node, ast.FunctionDef):
+            return node.name
+    return ""
+
+
+def _in_the_lock(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
+    """node is in the body of a `with self._operation_lock:` of its own function. A node in a handler of a try whose
+    body takes the lock is not: the with has let the lock go when the handler runs."""
+    child = node
+    while child in parents and not isinstance(child, ast.FunctionDef):
+        parent = parents[child]
+        if (
+            isinstance(parent, ast.With)
+            and child in parent.body
+            and any(_on(item.context_expr, "_operation_lock", set()) for item in parent.items)
+        ):
+            return True
+        child = parent
+    return False
+
+
 class TheCallsOfTheLifecycle(unittest.TestCase):
+    # The aborts of a failed close, foreground and adoption still end a lease that has ended. Each is made in a
+    # handler of the try whose body took the lock of the lifecycle, so that lock has been let go when it is made.
+    AFTER_THE_LOCK = frozenset(
+        {("abort_reservation", "close_run"), ("abort_reservation", "foreground_run"), ("abort_reservation", "adopt_run")}
+    )
+
     def test_none_of_them_ends_a_lease(self) -> None:
         """Each of these calls is made with the lock of the lifecycle taken, or can be. The call that renews
         the lease (authorize) is not one of them: it has to end a lease to refuse it, and it is made before the
-        lock is taken. abort_reservation and note_run_reaped still end a lease (inbox 1b09)."""
-        ending = {"reject_reservation", "finish_operation_exact", "reservation_active"}
+        lock is taken. Nor are the aborts made after the lock is let go (the next test)."""
+        ending = {
+            "reject_reservation",
+            "finish_operation_exact",
+            "reservation_active",
+            "abort_reservation",
+            "note_run_reaped",
+        }
         tree = ast.parse(Path(process_lifecycle.__file__).read_text(encoding="utf-8"))
+        parents = _parents(tree)
         calls = [
             node
             for node in ast.walk(tree)
@@ -803,15 +1119,48 @@ class TheCallsOfTheLifecycle(unittest.TestCase):
             and node.func.value.attr == "coordinator"
         ]
         self.assertEqual({call.func.attr for call in calls}, ending)  # type: ignore[attr-defined]
+        held = [
+            call
+            for call in calls
+            if (call.func.attr, _function_of(call, parents)) not in self.AFTER_THE_LOCK  # type: ignore[attr-defined]
+        ]
         left_to_others = [
             call.lineno
-            for call in calls
+            for call in held
             if any(
                 keyword.arg == "expire" and isinstance(keyword.value, ast.Constant) and keyword.value.value is False
                 for keyword in call.keywords
             )
         ]
-        self.assertEqual(left_to_others, [call.lineno for call in calls])
+        self.assertEqual(left_to_others, [call.lineno for call in held])
+
+    def test_the_aborts_that_end_a_lease_are_made_after_the_lock_is_let_go(self) -> None:
+        """Each of them is out of the body of every `with self._operation_lock:` of its function, and the lifecycle
+        does not call that function with the lock taken. The lock is an RLock: a caller that holds it would hold it
+        for the abort too. Calls from other modules are not followed."""
+        tree = ast.parse(Path(process_lifecycle.__file__).read_text(encoding="utf-8"))
+        parents = _parents(tree)
+        for method, function in sorted(self.AFTER_THE_LOCK):
+            with self.subTest(function):
+                made = [
+                    node
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == method
+                    and _function_of(node, parents) == function
+                ]
+                self.assertEqual(len(made), 1, [call.lineno for call in made])
+                self.assertFalse(_in_the_lock(made[0], parents), made[0].lineno)
+                called_with_the_lock = [
+                    node.lineno
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == function
+                    and (_in_the_lock(node, parents) or _function_of(node, parents).endswith("_locked"))
+                ]
+                self.assertEqual(called_with_the_lock, [])
 
     def test_nor_do_its_calls_through_the_state_of_the_bridge(self) -> None:
         """The lifecycle holds the state of the bridge as its bindings, and the daemon gives it a look at that state

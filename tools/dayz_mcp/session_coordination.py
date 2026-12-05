@@ -2136,11 +2136,20 @@ class SessionCoordinator:
         lease_id: str,
         reservation_id: str,
         reason: str,
+        *,
+        expire: bool = True,
     ) -> tuple[str, ...]:
+        """Abort one exact reservation of an operation that could not complete.
+
+        With ``expire=False`` a lease that has ended is not released here: a
+        stop of the lifecycle aborts with the lock that the cleanup of a lease
+        needs.
+        """
+
         if not isinstance(reason, str) or not reason:
             raise ValueError("invalid_abort_reason")
         with self._condition:
-            degraded = self._expire_due()
+            degraded = self._expire_due(release_lease=expire)
             lease = self._exact_lease_locked(owner_session_id, lease_id)
             if lease is None:
                 return tuple(self._unique(degraded))
@@ -2167,7 +2176,7 @@ class SessionCoordinator:
             ):
                 degraded.append("audit_failed")
             self._condition.notify_all()
-            degraded.extend(self._expire_due())
+            degraded.extend(self._expire_due(release_lease=expire))
             return tuple(self._unique(degraded))
 
     def reject_reservation(
@@ -2919,12 +2928,19 @@ class SessionCoordinator:
         with self._condition:
             return self._revision
 
-    def note_run_reaped(self, owner_session_id: str | None) -> None:
+    def note_run_reaped(self, owner_session_id: str | None, *, expire: bool = True) -> None:
+        """Wake whoever waits: a run of owner_session_id was reaped.
+
+        With ``expire=False`` a lease that has ended is not released here: the
+        reaper of the lifecycle notes its runs with the lock that the cleanup
+        of a lease needs.
+        """
+
         with self._condition:
             before = self._revision
             if isinstance(owner_session_id, str) and owner_session_id:
                 self._box_leave_session_locked(owner_session_id)
-            self._expire_due()
+            self._expire_due(release_lease=expire)
             if self._revision == before:
                 self._bump_revision_locked()
             self._condition.notify_all()

@@ -4459,8 +4459,12 @@ class ProcessLifecycle:
     # with that lock taken: a release from one of those calls would wait for
     # its own caller until the cleanup timeout. They pass expire=False and look
     # at the clock alone. The next request that holds no such lock releases the
-    # lease. abort_reservation and note_run_reaped have no such argument yet
-    # (inbox 1b09).
+    # lease. So do the abort of a stop that cannot write its run down
+    # (_stop_run) and the note of a run that the reaper took away
+    # (_reap_run_locked), which released it before: stop_run, and the reaper of
+    # the daemon after a pass that took runs away, release it once the lock is
+    # let go. The aborts of a failed close, foreground and adoption are made
+    # after the lock is let go, and release an ended lease as before.
 
     def _reject_reserved(
         self,
@@ -8325,13 +8329,31 @@ class ProcessLifecycle:
         stop aimed at a launch that is not acknowledged yet is registered for
         its whole duration, so the launch's ack cannot take _operation_lock
         ahead of it and turn the cancel into a stop of an acknowledged run.
+
+        fb-20261204-222403-1b09: a stop that cannot write its run down aborts
+        its reservation with _operation_lock taken, where a lease that ended is
+        not released (expire=False): its cleanup needs that lock. Once
+        _stop_run has let go of it, that lease ends here, before the answer, as
+        the abort ended it before: else the server of a launch that nobody
+        confirmed kept the box until somebody asked.
         """
         pending: list[str] = []
+        owed: list[str] = []
         try:
-            return self._stop_run(client, token, run_id, pending)
+            result = self._stop_run(client, token, run_id, pending, owed)
         finally:
             if pending and isinstance(run_id, str):
                 self._end_start_stop(run_id, pending[0])
+        if owed:
+            degraded = [str(item) for item in self.coordinator.expire_due()]
+            if degraded:
+                before = result.get("cleanup_degraded")
+                result["cleanup_degraded"] = list(
+                    dict.fromkeys(
+                        [*(before if isinstance(before, list) else []), *degraded]
+                    )
+                )
+        return result
 
     def _stop_run(
         self,
@@ -8339,6 +8361,7 @@ class ProcessLifecycle:
         token: str | None,
         run_id: object,
         pending: list[str],
+        owed: list[str],
     ) -> dict[str, object]:
         """Stop the run. Ordinary callers are unchanged.
 
@@ -8533,8 +8556,11 @@ class ProcessLifecycle:
                             authority[1],
                             authority[2],
                             "manifest_failed",
+                            expire=False,
                         )
                     )
+                    # stop_run ends the lease that ended meanwhile, once this lock is let go.
+                    owed.append("manifest_failed")
                     result["cleanup_degraded"] = list(
                         dict.fromkeys(degraded)
                     )
@@ -11578,7 +11604,7 @@ class ProcessLifecycle:
         self._remember_reaped_owner(
             run.run_id, owner_session_id, owner_lease_id, reaped_records
         )
-        self.coordinator.note_run_reaped(owner_session_id)
+        self.coordinator.note_run_reaped(owner_session_id, expire=False)
         return ""
 
     def _remember_reaped_owner(
