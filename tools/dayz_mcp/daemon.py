@@ -2089,7 +2089,21 @@ def _run_daemon_body(
             if first and not failed and (
                 drain_thread.is_alive() or done is not True
             ):
-                log("DAEMON: a lease release was still in flight at exit")
+                # A thread of its own writes the line: the log can block, so
+                # the caller returns at its budget whether it landed or not.
+                def write_drain_line() -> None:
+                    log(
+                        "DAEMON: the lease release drain had not ended "
+                        "by its deadline at exit"
+                    )
+
+                log_thread = threading.Thread(
+                    target=write_drain_line,
+                    name="dayz-mcp-release-drain-log",
+                    daemon=True,
+                )
+                log_thread.start()
+                log_thread.join(DAEMON_EVENT_WRITE_BUDGET_S)
         except Exception:
             pass
 
