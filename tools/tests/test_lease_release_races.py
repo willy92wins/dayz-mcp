@@ -8,7 +8,8 @@ and cleaned the first lease a second time.
 
 A daemon that stopped while a lease ended returned without waiting for that release. Its process ended with the
 marker of the release armed on disk, and the next daemon read that marker as a fault: every acquire answered 503
-coordination_audit_fault until an operator repaired it.
+coordination_audit_fault until an operator repaired it. A release that ended in a fault is not in flight: the box
+waits for an operator there, and a daemon that stops does not wait for it.
 
 Real: the coordinator with its marker and its snapshots on disk, as the daemon wires it, and for the stop the daemon
 itself (daemon.run_daemon) from its start to its wait. The test has the clock, the cleanup of a lease and the moment a
@@ -95,7 +96,8 @@ def _paths(root: Path) -> RuntimePaths:
 
 class _Box:
     """The coordinator as the daemon wires it (daemon._activate_server_coordination): its marker and its snapshots are
-    on disk. The test has the clock and the cleanup of a lease."""
+    on disk. The test has the clock and the cleanup of a lease. With ``marker`` False the coordinator writes neither, as
+    a coordinator without its stores."""
 
     def __init__(
         self,
@@ -106,6 +108,8 @@ class _Box:
         cleanup: Callable[[str, str, str, bool], dict[str, object]] | None = None,
         cleanup_limit_s: float = LIMIT_S,
         recovered_fault: dict[str, object] | None = None,
+        audit: AuditSink | None = None,
+        marker: bool = True,
     ) -> None:
         self.store = CoordinationFaultStore(_paths(root))
         self.clock = FakeClock()
@@ -115,14 +119,14 @@ class _Box:
         self.coordinator = SessionCoordinator(
             time_fn=self.clock,
             daemon_generation=generation,
-            audit=AuditSink(),
+            audit=audit or AuditSink(),
             cleanup=cleanup or self._cleans,
             cleanup_timeout_s=cleanup_limit_s,
             recovered_audit_fault=recovered_fault,
-            fault_arm=arm or self.store.arm,
-            fault_transition=self.store.transition,
-            fault_clear=self.store.clear,
-            persist_snapshot=snapshots.ensure_coordination,
+            fault_arm=(arm or self.store.arm) if marker else None,
+            fault_transition=self.store.transition if marker else None,
+            fault_clear=self.store.clear if marker else None,
+            persist_snapshot=snapshots.ensure_coordination if marker else None,
         )
 
     def _cleans(self, _session_id: str, lease_id: str, reason: str, _vehicle_active: bool) -> dict[str, object]:
@@ -380,6 +384,39 @@ class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
         box.coordinator.expire_due()
         self.assertEqual(box.cleanups, cleaned, "a release began after the daemon returned")
         self.assertIsNone(box.store.load(), "a marker is armed after the daemon returned")
+
+    def stops_after_a_release_that_ended_in_a_fault(self, marker: bool) -> None:
+        local, root = _folder(self), _folder(self)
+        _rests(self)
+        audit = AuditSink()
+        audit.fail_events.add("session_release_finished")
+        box = _Box(root, audit=audit, marker=marker)
+        _takes_the_box(self, box, IDENTITY_A)
+        box.clock.advance(SESSION_TTL_S + 1.0)
+        box.coordinator.expire_due()
+        coordinator = box.coordinator
+        with coordinator._condition:
+            # The release writes its end down in a thread of its own.
+            ended = coordinator._condition.wait_for(lambda: coordinator._handoff_audit_failed, LIMIT_S)
+            handed_over = coordinator._handoff_pending
+        self.assertTrue(ended, "the release did not end in a fault")
+        self.assertTrue(handed_over, "the box is not left handed over, so this test shows nothing")
+        state = loopback.ServerState("k", coordination=coordinator)
+        stop, watchdog = _Stop(), _Watchdog()
+        with _a_daemon(self, local, state, watchdog):
+            running = _Call(lambda: daemon.run_daemon(_config(), stop=stop))
+            self.assertTrue(watchdog.installed.wait(SOON_S), "the daemon did not get to its wait")
+            stop.set()
+            self.assertTrue(running.answered(SOON_S), "the daemon waited for a release that ended in a fault")
+        self.assertEqual(running.answer, 0)
+
+    def test_but_does_not_wait_for_a_release_that_ended_in_a_fault(self) -> None:
+        """A release that could not write its end down leaves the box to an operator: it stays handed over until the
+        operator repairs it, and nothing more happens there by itself. With a marker on disk or without one, a daemon
+        that stops does not wait for that release."""
+        for marker in (True, False):
+            with self.subTest(marker=marker):
+                self.stops_after_a_release_that_ended_in_a_fault(marker)
 
 
 if __name__ == "__main__":
