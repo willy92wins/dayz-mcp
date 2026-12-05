@@ -1203,6 +1203,28 @@ def _make_idle_seconds(state: ServerState, start: float) -> Callable[[], float]:
     return idle_seconds
 
 
+def _expire_ended_leases(lifecycle: Any, log: Callable[[str], None]) -> None:
+    """End the lease whose time is up, with no lock of the lifecycle held.
+
+    The lifecycle tells the coordinator about its runs with its lock held, and
+    there the coordinator only reads the clock: the cleanup of a lease that
+    ended needs that lock (fb-20261204-222403-1b09). The next request ends such
+    a lease, and so does the idle warden when it is on. With the warden off and
+    no request, this pass does, so that a launch nobody confirmed does not keep
+    the box.
+    """
+    expire_due = getattr(getattr(lifecycle, "coordinator", None), "expire_due", None)
+    if not callable(expire_due):
+        return
+    try:
+        degraded = expire_due()
+    except Exception as exc:  # never let it kill the reaper thread
+        log(f"REAPER: expire_due failed: {exc}")
+        return
+    if degraded:
+        log(f"REAPER: lease expiry degraded {list(degraded)}")
+
+
 def install_run_reaper(
     lifecycle: Any,
     *,
@@ -1214,8 +1236,11 @@ def install_run_reaper(
     confirmed dead (ProcessLifecycle.reap_dead_runs). Reaps first, then waits, so the
     first pass runs immediately — a fresh/restarted daemon clears a crashed run's stale
     RUNNING_IDLE record within one tick instead of blocking every start until a manual
-    admin reconcile. The reaper never terminates a process; it only retires runs with
-    zero live processes. ``stop`` and ``interval_s`` are injectable for deterministic tests."""
+    admin reconcile. The reaper never terminates a process itself; it only retires runs
+    with zero live processes. After the reap, with its lock let go, each pass ends a
+    lease whose time is up as any request does (_expire_ended_leases), and the cleanup
+    of that lease closes the launches of its owner that nobody confirmed.
+    ``stop`` and ``interval_s`` are injectable for deterministic tests."""
 
     def _loop() -> None:
         while stop is None or not stop.is_set():
@@ -1232,6 +1257,8 @@ def install_run_reaper(
                 reaped = []
             if reaped:
                 log(f"REAPER: retired dead runs {reaped}")
+            # After the reap and out of its try: a failed reap does not keep a lease.
+            _expire_ended_leases(lifecycle, log)
             if stop is not None:
                 if stop.wait(interval_s):
                     return
