@@ -386,13 +386,13 @@ class ALeaseThatEndsDuringItsStart(unittest.TestCase):
         reserve the box meanwhile (found in review). The look at its reservation stays the last one before the
         process."""
         start, its_daemon = self.a_start()
-        asks = start.coordinator.committed_active
+        asks = start.coordinator.committed_until
 
-        def reserved_meanwhile(*question: object) -> bool:
+        def reserved_meanwhile(*question: object) -> float | None:
             start.comes(RESERVED)
             return asks(*question)  # type: ignore[arg-type]
 
-        start.coordinator.committed_active = reserved_meanwhile  # type: ignore[method-assign]
+        start.coordinator.committed_until = reserved_meanwhile  # type: ignore[method-assign]
         answer = start.starts(start.client_request())
         self.assertEqual((answer.get("error"), answer.get("_http_status")), ("active_run_exists", 409), answer)
         self.assertEqual(start.refusals(), [(box_reservation.BOX_RESERVED, "spawn")])

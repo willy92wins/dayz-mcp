@@ -2071,6 +2071,33 @@ class SessionCoordinator:
                 )
             )
 
+    def committed_until(
+        self,
+        owner_session_id: str,
+        lease_id: str,
+        command_id: int,
+        command: str,
+    ) -> float | None:
+        """Until when the committed command is still of the active lease, by the clock alone.
+
+        None when it is not, now. Nothing expires here. The lifecycle asks right
+        before it creates a process, with the lock that the cleanup of an ended
+        lease needs; it then reads a file and holds this answer against the
+        clock once more with still_before, which takes no lock.
+        """
+
+        with self._condition:
+            lease = self._active
+            if (
+                lease is None
+                or lease.client.session_id != owner_session_id
+                or lease.lease_id != lease_id
+                or lease.committed_commands.get(command_id) != command
+            ):
+                return None
+            until = lease.effective_expiry()
+            return until if self._time_fn() < until else None
+
     def committed_active(
         self,
         owner_session_id: str,
@@ -2078,21 +2105,17 @@ class SessionCoordinator:
         command_id: int,
         command: str,
     ) -> bool:
-        """The committed command is still of the active lease, by the clock alone.
+        """The committed command is still of the active lease, by the clock alone. Nothing expires here."""
 
-        Nothing expires here. The lifecycle asks right before it creates a
-        process, with the lock that the cleanup of an ended lease needs.
-        """
+        return (
+            self.committed_until(owner_session_id, lease_id, command_id, command)
+            is not None
+        )
 
-        with self._condition:
-            lease = self._active
-            return bool(
-                lease is not None
-                and self._time_fn() < lease.effective_expiry()
-                and lease.client.session_id == owner_session_id
-                and lease.lease_id == lease_id
-                and lease.committed_commands.get(command_id) == command
-            )
+    def still_before(self, moment: float) -> bool:
+        """The clock of the coordinator has not reached ``moment`` yet: a read of the clock, without the lock."""
+
+        return self._time_fn() < moment
 
     def cleanup_authority_active(
         self, owner_session_id: str, lease_id: str

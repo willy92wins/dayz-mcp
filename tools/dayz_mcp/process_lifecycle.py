@@ -4507,11 +4507,14 @@ class ProcessLifecycle:
             authority[0], authority[1], authority[2], command, expire=False
         )
 
-    def _committed_active(
+    def _committed_until(
         self, authority: tuple[str, str, str], command_id: int, command: str
-    ) -> bool:
-        """The command that this operation committed is still of a lease that has not ended."""
-        return self.coordinator.committed_active(
+    ) -> float | None:
+        """Until when the command that this operation committed is still of a lease that has not ended.
+
+        None when it is not, now (SessionCoordinator.committed_until).
+        """
+        return self.coordinator.committed_until(
             authority[0], authority[1], command_id, command
         )
 
@@ -6739,15 +6742,28 @@ class ProcessLifecycle:
                 focus_before = self._focus_foreground()
                 self._remember_focus_launch(run_id)
                 self._launch_focus_for_run(client, run_id, authority[1])
-                # The lease once more, after every read that can take time: a
-                # look at the box waits and looks again, and a lease that
-                # nobody renews ends meanwhile. Its cleanup would close this
-                # process a moment after it started. Asking takes the lock of
-                # the coordinator, which another request can hold, so it comes
-                # before the last look at the M1 reservation below. The refusal
-                # is settled like that one; the lease itself is left to the
-                # next request (see _reject_reserved).
-                if not self._committed_active(authority, command_id, command):
+                # The lease and the M1 reservation once more, after every read
+                # that can take time. A look at the box waits and looks again,
+                # and a lease that nobody renews ends meanwhile: its cleanup
+                # would close this process a moment after it started. The
+                # storage rotation and the launch intent above write to disk,
+                # and binding the launch focus and asking about the lease can
+                # wait for a lock, so the M1 file may appear meanwhile. Asking
+                # about the lease takes the lock of the coordinator, which
+                # another request can hold, so it comes first; then the M1
+                # file, the last look at the box; then the answer about the
+                # lease against the clock once more, without that lock, since
+                # the lease can end while the file is read (a lease that a
+                # heartbeat renews during that read is refused too). What is
+                # left until the process starts is a clock read; closing that
+                # window too would need M1 to hold the box admission lock while
+                # it writes the file. Each refusal is settled like a launcher
+                # failure (box_reservation.py), and a refused start has used up
+                # its focus mode, as any failed start does. The lease itself is
+                # left to the next request (see _reject_reserved).
+                good_until = self._committed_until(authority, command_id, command)
+                reserved = box_reservation.current_reservation()
+                if good_until is None or not self.coordinator.still_before(good_until):
                     audited = self._audit(
                         "lifecycle_start_rejected",
                         client,
@@ -6769,16 +6785,7 @@ class ProcessLifecycle:
                     if not audited:
                         self._add_degradation(settled, "audit_failed")
                     return settled
-                # The M1 reservation file once more, the last look before the
-                # spawn: the storage rotation and the launch intent above
-                # write to disk, and binding the launch focus and asking about
-                # the lease can wait for a lock, so the file may appear
-                # meanwhile. A refused start has used up its focus mode, as any
-                # failed start does. What is left until the process starts is a
-                # clock read; closing that window too would need M1 to hold the
-                # box admission lock while it writes the file. The refusal is
-                # settled like a launcher failure (box_reservation.py).
-                if box_reservation.current_reservation() is not None:
+                if reserved is not None:
                     audited = self._audit(
                         "lifecycle_start_rejected",
                         client,
