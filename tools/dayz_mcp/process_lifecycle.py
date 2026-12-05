@@ -4459,8 +4459,10 @@ class ProcessLifecycle:
     # with that lock taken: a release from one of those calls would wait for
     # its own caller until the cleanup timeout. They pass expire=False and look
     # at the clock alone. The next request that holds no such lock releases the
-    # lease. abort_reservation and note_run_reaped have no such argument yet
-    # (inbox 1b09).
+    # lease. So do the abort of a stop that cannot write its run down
+    # (_stop_run) and the note of a run that the reaper took away
+    # (_reap_run_locked). The aborts of a failed close, foreground and adoption
+    # are made after the lock is let go, and release an ended lease as before.
 
     def _reject_reserved(
         self,
@@ -8533,6 +8535,7 @@ class ProcessLifecycle:
                             authority[1],
                             authority[2],
                             "manifest_failed",
+                            expire=False,
                         )
                     )
                     result["cleanup_degraded"] = list(
@@ -11578,7 +11581,7 @@ class ProcessLifecycle:
         self._remember_reaped_owner(
             run.run_id, owner_session_id, owner_lease_id, reaped_records
         )
-        self.coordinator.note_run_reaped(owner_session_id)
+        self.coordinator.note_run_reaped(owner_session_id, expire=False)
         return ""
 
     def _remember_reaped_owner(
