@@ -408,6 +408,9 @@ class SessionCoordinator:
         self._releasing: _Lease | None = None
         self._grant_inflight: _GrantInFlight | None = None
         self._handoff_pending = False
+        self._releases_stopped = False
+        self._release_arming: _Lease | None = None
+        self._release_audit_worker_active = 0
         self._handoff_audit_failed = False
         self._grant_audit_failed = False
         self._audit_fault = copy.deepcopy(recovered_audit_fault)
@@ -1560,7 +1563,7 @@ class SessionCoordinator:
             cleanup_result, release_degraded = self._release_active_locked(reason)
             degraded.extend(release_degraded)
             if self._active is lease:
-                # Only a release WAL that could not be armed leaves it active.
+                # A failed WAL arm or a stopping daemon leaves it active.
                 return 503, {
                     **self._audit_failed_payload("wal_arm"),
                     "cleanup_degraded": self._unique(degraded),
@@ -2462,7 +2465,7 @@ class SessionCoordinator:
             cleanup, release_degraded = self._release_active_locked("admin_release")
             degraded.extend(release_degraded)
             if self._active is lease:
-                # Only a release WAL that could not be armed leaves it active.
+                # A failed WAL arm or a stopping daemon leaves it active.
                 return 503, {
                     **self._audit_failed_payload("wal_arm"),
                     "cleanup_degraded": self._unique(degraded),
@@ -2991,6 +2994,9 @@ class SessionCoordinator:
             if current is None or self._lifecycle_fault_id(current) != fault_id:
                 return False
             lease = self._releasing
+            # Arming a marker is not waiting on the lifecycle: it goes on alone.
+            if lease is self._release_arming:
+                lease = None
             previous = copy.deepcopy(current)
             self._lifecycle_recovery_fault = None
             if lease is None:
@@ -3067,6 +3073,35 @@ class SessionCoordinator:
 
         with self._condition:
             return tuple(self._expire_due())
+
+    @property
+    def release_stop_timeout_s(self) -> float:
+        return self._cleanup_timeout_s + RELEASE_AUDIT_TIMEOUT_S + 1.0
+
+    def stop_releases(self, timeout_s: float | None = None) -> bool:
+        """Begin no new release, and wait for the releases in flight to end."""
+
+        self._releases_stopped = True
+        with self._condition:
+            if timeout_s is None:
+                timeout_s = self.release_stop_timeout_s
+
+            # A faulted release waits for an operator, not for time.
+            def none_in_flight() -> bool:
+                return (
+                    self._releasing is None
+                    and self._release_audit_worker_active == 0
+                    and not (
+                        self._audit_fault is None
+                        and not self._handoff_audit_failed
+                        and (
+                            self._handoff_pending
+                            or self._wal_marker is not None
+                        )
+                    )
+                )
+
+            return self._condition.wait_for(none_in_flight, timeout_s)
 
     def expected_repair_snapshot_revision(self, fault_id: str) -> int | None:
         with self._condition:
@@ -3314,18 +3349,30 @@ class SessionCoordinator:
         lease = self._active
         if lease is None:
             return {}, []
-        if not self._arm_wal_locked(
-            operation="release",
-            lease=lease,
-            ticket=None,
-            reason="lease_ttl" if reason == "lease_expired" else reason,
-        ):
+        if self._releases_stopped:
+            return {}, ["daemon_stopping"]
+        # The lease leaves _active before the marker write lets go of the
+        # lock, so another request cannot release the same lease again.
+        self._active = None
+        self._releasing = lease
+        self._release_arming = lease
+        try:
+            armed = self._arm_wal_locked(
+                operation="release",
+                lease=lease,
+                ticket=None,
+                reason="lease_ttl" if reason == "lease_expired" else reason,
+            )
+        finally:
+            self._release_arming = None
+        if not armed:
+            self._active = lease
+            self._releasing = None
+            self._condition.notify_all()
             return {}, ["audit_failed", "wal_arm_failed"]
         attached_at_expiry = False
         if reason == "lease_expired":
             attached_at_expiry = self._probe_attached_run_locked(lease)
-        self._active = None
-        self._releasing = lease
         self._clear_start_pin_locked(lease)
         self._open_lease_end_round_locked(lease)
         round_id = (
@@ -3684,6 +3731,7 @@ class SessionCoordinator:
                             self._latch_wal_fault_locked(
                                 "audit_failed", "audit_failed"
                             )
+                    self._release_audit_worker_active -= 1
                     self._condition.notify_all()
                 done.set()
 
@@ -3695,6 +3743,7 @@ class SessionCoordinator:
         if wait_s == 0.0:
             wait_s = min(0.005, self._cleanup_timeout_s)
         start_error = False
+        self._release_audit_worker_active += 1
         self._condition.release()
         try:
             try:
@@ -3707,6 +3756,8 @@ class SessionCoordinator:
             self._condition.acquire()
         if start_error:
             self._release_audit_worker_slots.release()
+            self._release_audit_worker_active -= 1
+            self._condition.notify_all()
             return "not_started"
         if not done.is_set():
             return "pending"

@@ -2003,6 +2003,10 @@ def _run_daemon_body(
     stop = threading.Event() if stop is None else stop
     stop_declaration = threading.Lock()
     stop_declared: list[bool] = [False]
+    release_drain_lock = threading.Lock()
+    release_drain_thread: list[threading.Thread | None] = [None]
+    release_drain_deadline: list[float] = [0.0]
+    release_drain_outcome: dict[str, object] = {}
 
     def declare_stop(reason: str) -> None:
         """At most ONE daemon_stopping row per daemon, whoever arrives first.
@@ -2041,6 +2045,68 @@ def _run_daemon_body(
             log=log,
         )
 
+    def stop_coordinator_releases() -> None:
+        coordinator = getattr(state, "coordination", None)
+        if coordinator is None:
+            return
+        try:
+            with release_drain_lock:
+                drain_thread = release_drain_thread[0]
+                if drain_thread is None:
+                    bound = coordinator.release_stop_timeout_s
+                    deadline = time.monotonic() + bound
+
+                    def drain() -> None:
+                        try:
+                            done = coordinator.stop_releases(bound)
+                        except Exception:
+                            with release_drain_lock:
+                                release_drain_outcome["failed"] = True
+                        else:
+                            with release_drain_lock:
+                                release_drain_outcome["done"] = done
+
+                    drain_thread = threading.Thread(
+                        target=drain,
+                        name="dayz-mcp-release-drain",
+                        daemon=True,
+                    )
+                    release_drain_thread[0] = drain_thread
+                    release_drain_deadline[0] = deadline
+                    try:
+                        drain_thread.start()
+                    except Exception:
+                        release_drain_thread[0] = None
+                        raise
+                    first = True
+                else:
+                    deadline = release_drain_deadline[0]
+                    first = False
+            drain_thread.join(max(0.0, deadline - time.monotonic()))
+            with release_drain_lock:
+                failed = bool(release_drain_outcome.get("failed"))
+                done = release_drain_outcome.get("done")
+            if first and not failed and (
+                drain_thread.is_alive() or done is not True
+            ):
+                # A thread of its own writes the line: the log can block, so
+                # the caller returns at its budget whether it landed or not.
+                def write_drain_line() -> None:
+                    log(
+                        "DAEMON: the lease release drain had not ended "
+                        "by its deadline at exit"
+                    )
+
+                log_thread = threading.Thread(
+                    target=write_drain_line,
+                    name="dayz-mcp-release-drain-log",
+                    daemon=True,
+                )
+                log_thread.start()
+                log_thread.join(DAEMON_EVENT_WRITE_BUDGET_S)
+        except Exception:
+            pass
+
     def on_idle(reason: str = "idle") -> None:
         if reason == "idle":
             log("DAEMON: idle (no game polls, no client requests); releasing port and exiting")
@@ -2051,6 +2117,7 @@ def _run_daemon_body(
             httpd.server_close()
         except Exception:
             pass
+        stop_coordinator_releases()
         declare_stop(reason)
         stop.set()
 
@@ -2099,6 +2166,7 @@ def _run_daemon_body(
     except KeyboardInterrupt:
         on_idle("keyboard_interrupt")
         return 130
+    stop_coordinator_releases()
     declare_stop("stop_signalled")
     return 0
 

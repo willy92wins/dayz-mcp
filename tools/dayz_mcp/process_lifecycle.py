@@ -11196,6 +11196,12 @@ class ProcessLifecycle:
                                 actual = self.guard.snapshot(record.pid)
                             except Exception:
                                 actual = {"error": "guard_unavailable"}
+                            if (
+                                isinstance(actual, dict)
+                                and actual.get("error") == "process_not_found"
+                                and actual.get("exit_code") == 4
+                            ):
+                                continue
                             if not self._identity_matches(record, actual):
                                 self._persist_unreconciled_and_arm(
                                     current, "identity_ambiguous"
