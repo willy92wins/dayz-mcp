@@ -10,7 +10,8 @@ the last look at the box and the process did not stop the process.
 
 fb-20261204-222403-1b09: the reaper notes each run that it takes away, and a stop aborts its reservation when it
 cannot write down a process whose owner it cannot tell, both with the lock of the lifecycle taken. Each began the
-cleanup of a lease that had ended, and waited for itself the same way.
+cleanup of a lease that had ended, and waited for itself the same way. Now they leave that lease, and the pass of the
+reaper of the daemon ends it once the lock is let go: with the idle warden off, nobody else might (found in review).
 
 Real: the lifecycle and its manifest, the lease, the queue and the cleanup that the daemon gives to the
 coordinator (daemon.cleanup_begin), and where a test says so the state of the bridge. The test has the clock and
@@ -532,6 +533,39 @@ class TheReaperAndAFailedStopOverAnEndedLease(unittest.TestCase):
         for record in start.runs.get(RUN_ID).processes:
             start.guard.snapshots[record.pid] = dict(snapshot)
 
+    def one_pass_of_the_reaper(self, start: Start) -> None:
+        """One pass of the reaper of the daemon (daemon.install_run_reaper). Nobody else asks the coordinator: no
+        request comes, and there is no idle warden."""
+        stop = threading.Event()
+        reap = start.lifecycle.reap_dead_runs
+
+        def the_last() -> list[str]:
+            stop.set()  # The pass goes on to its end, and the reaper does not begin another.
+            return reap()
+
+        start.lifecycle.reap_dead_runs = the_last  # type: ignore[method-assign]
+        said: list[str] = []
+        try:
+            reaper = daemon.install_run_reaper(start.lifecycle, interval_s=60.0, log=said.append, stop=stop)
+            reaper.join(LIMIT_S)
+        finally:
+            start.lifecycle.reap_dead_runs = reap  # type: ignore[method-assign]
+        self.assertFalse(reaper.is_alive(), "the pass of the reaper did not end")
+        self.assertEqual([line for line in said if "failed" in line], [])
+
+    def releases_say_if_the_lock_is_taken(self, start: Start) -> list[bool]:
+        """From now on, for each lease that the coordinator ends: whether whoever ends it has the lock of the
+        lifecycle."""
+        said: list[bool] = []
+        release = start.coordinator._release_active_locked  # type: ignore[attr-defined]
+
+        def says(reason: str) -> object:
+            said.append(start.lifecycle._operation_lock._is_owned())  # type: ignore[attr-defined]
+            return release(reason)
+
+        start.coordinator._release_active_locked = says  # type: ignore[attr-defined]
+        return said
+
     def test_the_reaper_does_not_clean_the_lease_that_ended(self) -> None:
         """The pass of the reaper of the daemon over a run whose processes are gone."""
         start, its_daemon = self.a_run()
@@ -541,6 +575,20 @@ class TheReaperAndAFailedStopOverAnEndedLease(unittest.TestCase):
         self.assertEqual(start.lifecycle.reap_dead_runs(), [RUN_ID])
         self.assertEqual(start.active_runs(), [])
         _left_to_the_next_request(self, start, its_daemon)
+
+    def test_the_pass_of_the_reaper_ends_that_lease_once_it_lets_go_of_the_lock(self) -> None:
+        """The whole pass of the daemon: the reaper takes the run away, and the lease that its note left ends in the
+        same pass, with the lock of the lifecycle let go. Its cleanup finds the run already taken away."""
+        start, its_daemon = self.a_run()
+        self.its_processes_are(start, {"error": "process_not_found", "exit_code": 4})
+        start.there.clear()
+        start.passes(SESSION_TTL_S + 1.0)
+        with_the_lock = self.releases_say_if_the_lock_is_taken(start)
+        self.one_pass_of_the_reaper(start)
+        self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+        self.assertEqual(with_the_lock, [False], "the lease ended with the lock of the lifecycle taken")
+        self.assertEqual((start.active_runs(), start.guard.terminate_calls), ([], []))
+        self.assertIsNone(start.coordinator.status(IDENTITY_B)["owner"])
 
     def test_nor_a_stop_that_cannot_write_down_a_process_whose_owner_it_cannot_tell(self) -> None:
         start, its_daemon = self.a_run()
@@ -567,6 +615,42 @@ class TheReaperAndAFailedStopOverAnEndedLease(unittest.TestCase):
             (answer.get("error"), answer.get("cleanup_degraded")), ("manifest_failed", ["manifest_failed"]), answer
         )
         start.coordinator.status(IDENTITY_B)
+        self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+
+    def test_with_nobody_to_ask_the_reaper_ends_the_lease_that_a_failed_stop_left(self) -> None:
+        """Found in review: after that stop nobody may ask the coordinator, as no request comes and the idle warden
+        can be off. The server of the run, whose launch nobody confirmed, then kept the box of every daemon. The
+        pass of the reaper ends the lease, and its cleanup ends that server, as the abort did before."""
+        start, its_daemon = self.a_run()
+        run = start.runs.get(RUN_ID)
+        self.assertFalse(run.launch_acknowledged, run)
+        seen = {record.pid: dict(start.guard.snapshots[record.pid]) for record in run.processes}
+        self.its_processes_are(start, {"error": "identity_unavailable"})
+        replace = start.runs.replace
+        failed: list[object] = []
+
+        def fails(record: object) -> None:
+            # The lease ends while the stop works and the manifest cannot be written; then the process is told again.
+            if failed:
+                return replace(record)
+            failed.append(record)
+            start.passes(SESSION_TTL_S + 1.0)
+            start.guard.snapshots.update(seen)
+            raise OSError("disk")
+
+        start.runs.replace = fails  # type: ignore[method-assign]
+        try:
+            answer = start.lifecycle.stop_run(IDENTITY_A, start.token, RUN_ID)
+        finally:
+            start.runs.replace = replace  # type: ignore[method-assign]
+        self.assertEqual(answer.get("error"), "manifest_failed", answer)
+        self.one_pass_of_the_reaper(start)
+        # Before the fix of 1b09 the abort began the cleanup, which closed the run once the stop let go of the lock.
+        patience = time.monotonic() + SOON_S
+        while (start.active_runs() or start.queue()) and time.monotonic() < patience:
+            time.sleep(0.01)
+        self.assertEqual((start.active_runs(), start.queue()), ([], []), "the run still has the box")
+        self.assertEqual(sorted(record.pid for record in start.guard.terminate_calls), sorted(seen))
         self.assertEqual(its_daemon.cleanups, ["lease_expired"])
 
     def test_a_failed_close_still_cleans_the_lease_that_ended_without_waiting_for_itself(self) -> None:
