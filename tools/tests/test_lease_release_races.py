@@ -10,7 +10,9 @@ A daemon that stopped while a lease ended returned without waiting for that rele
 marker of the release armed on disk, and the next daemon read that marker as a fault: every acquire answered 503
 coordination_audit_fault until an operator repaired it. A release that ended in a fault is not in flight: the box
 waits for an operator there, and a daemon that stops does not wait for it. Nor does a daemon wait past the bound of
-its stop: not for a request that holds the lock of the coordinator, and not twice on its way out.
+its stop: not for a request that holds the lock of the coordinator, not twice on its way out, and not for its own log.
+When the drain of the releases has not ended at that bound, the daemon says that, and no more: the drain may not have
+reached the coordinator, so a release may or may not have been in flight.
 
 The repair of a fault of the lifecycle ends the release that waits for that fault. A release that only writes its
 marker is not that one, and goes on by itself.
@@ -51,6 +53,8 @@ LIMIT_S = 10.0
 SOON_S = 5.0
 # The time limit of the cleanup of a lease where the daemon stops. At that limit a release goes on without its cleanup.
 CLEANUP_LIMIT_S = 1.0
+# What the daemon logs when the drain of the lease releases has not ended at the bound of its stop.
+DRAIN_LINE = "DAEMON: the lease release drain had not ended by its deadline at exit"
 
 
 class _Call(threading.Thread):
@@ -568,7 +572,7 @@ class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
 
     def test_and_an_idle_stop_waits_for_a_release_in_flight_once(self) -> None:
         """The daemon is idle while a release writes its end down, and that write does not end. The idle stop waits for
-        that release up to the bound of the stop and says that it is still in flight. Then the daemon returns: it does
+        that release up to the bound of the stop and says that the drain had not ended. Then the daemon returns: it does
         not wait for that release a second time."""
         local, root = _folder(self), _folder(self)
         _rests(self)
@@ -604,12 +608,59 @@ class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
         self.assertTrue(stopped, "the daemon did not end its idle stop")
         self.assertEqual(running.answer, 0)
         self.assertEqual(
-            [line for line in said if "still in flight" in line],
-            ["DAEMON: a lease release was still in flight at exit"],
+            [line for line in said if "drain" in line],
+            [DRAIN_LINE],
             "the daemon did not wait for the release in flight once",
         )
         self.assertTrue(at_once, "the daemon waited for the release in flight a second time")
         self.assertTrue(releasing.answered(LIMIT_S), "the release did not end")
+
+    def test_and_returns_at_its_bound_while_its_log_does_not_take_the_line_of_its_drain(self) -> None:
+        """No lease ends, and a request holds the lock of the coordinator past the bound of the stop. The daemon is told
+        to stop meanwhile, and its log does not take the line that the stop writes then, as a pipe that nobody reads.
+        The daemon returns at its bound all the same: until it returns it holds its root. And the line says that the
+        drain had not ended, not that a release was in flight: none was."""
+        local, root = _folder(self), _folder(self)
+        _rests(self)
+        held = threading.Event()  # A request holds the lock of the coordinator.
+        lets_go = threading.Event()  # That request lets the lock go.
+        stopping = threading.Event()  # From here on the log of the daemon takes no line until the test says so.
+        goes_on = threading.Event()  # The log takes its lines again.
+        self.addCleanup(lets_go.set)
+        self.addCleanup(goes_on.set)
+        said: list[str] = []
+
+        def log(message: str) -> None:
+            if stopping.is_set():
+                said.append(message)
+                goes_on.wait(3 * LIMIT_S)
+
+        box = _Box(root, cleanup_limit_s=CLEANUP_LIMIT_S)
+        coordinator = box.coordinator
+
+        def holds() -> None:
+            with coordinator._condition:
+                held.set()
+                lets_go.wait(3 * LIMIT_S)
+
+        state = loopback.ServerState("k", coordination=coordinator)
+        stop, watchdog = _Stop(), _Watchdog()
+        with _a_daemon(self, local, state, watchdog):
+            running = _Call(lambda: daemon.run_daemon(_config(log), stop=stop))
+            self.assertTrue(watchdog.installed.wait(SOON_S), "the daemon did not get to its wait")
+            holding = _Call(holds)  # A request of some session.
+            self.assertTrue(held.wait(SOON_S), "nobody holds the lock of the coordinator")
+            stopping.set()
+            stop.set()
+            in_time = running.answered(LIMIT_S)
+            # The daemon returns before its patches go, whatever it did.
+            goes_on.set()
+            self.assertTrue(running.answered(LIMIT_S), "the daemon did not return")
+            lets_go.set()
+        self.assertTrue(in_time, "the daemon waited for its log past the bound of its stop")
+        self.assertEqual(running.answer, 0)
+        self.assertEqual(said, [DRAIN_LINE], "the daemon did not say that the drain had not ended, and only that")
+        self.assertTrue(holding.answered(LIMIT_S), "the request did not end")
 
 
 if __name__ == "__main__":
