@@ -198,6 +198,40 @@ class TwoRequestsEndOneLease(unittest.TestCase):
         )
         self.assertIsNone(box.store.load(), "a marker stayed armed")
 
+    def test_and_a_marker_that_cannot_be_written_leaves_the_lease_as_it_was(self) -> None:
+        """A release whose marker cannot be written does not begin: the lease of A stays the active one and nothing is
+        left releasing. Its next release, once the marker can be written, gives the box to B."""
+        root = _folder(self)
+        _rests(self)
+        full = threading.Event()  # The disk takes no marker of a release.
+        full.set()
+
+        def arm(marker: dict[str, object]) -> str:
+            if marker.get("operation") == "release" and full.is_set():
+                raise OSError("no space left on the device")
+            return box.store.arm(marker)
+
+        box = _Box(root, arm=arm)
+        coordinator = box.coordinator
+        granted = _takes_the_box(self, box, IDENTITY_A)
+        status, answer = coordinator.release(IDENTITY_A, granted["lease_token"])
+        self.assertEqual(status, 503, answer)
+        seen = coordinator.snapshot_payload()
+        self.assertEqual(
+            ((seen["active"] or {}).get("lease_id"), seen["releasing"]),
+            (granted["lease_id"], None),
+            "a release that did not begin left the lease releasing",
+        )
+        self.assertEqual(box.cleanups, [])
+        full.clear()
+        self.assertEqual(coordinator.release(IDENTITY_A, granted["lease_token"])[0], 200)
+        with coordinator._condition:  # type: ignore[attr-defined]
+            coordinator._condition.wait_for(  # type: ignore[attr-defined]
+                lambda: not coordinator._handoff_pending, SOON_S  # type: ignore[attr-defined]
+            )
+        self.assertEqual(coordinator.acquire(IDENTITY_B, "start")[0], 200)
+        self.assertIsNone(box.store.load(), "a marker stayed armed")
+
 
 def _config() -> SimpleNamespace:
     """A daemon that stops when it is idle: the watchdog of the test says when."""
