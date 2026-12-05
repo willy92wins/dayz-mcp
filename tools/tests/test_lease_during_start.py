@@ -9,7 +9,8 @@ the lock that the start has. The daemon waited for itself until the same limit, 
 the last look at the box and the process did not stop the process.
 
 Real: the lifecycle and its manifest, the lease, the queue and the cleanup that the daemon gives to the
-coordinator (daemon.cleanup_begin). The test has the clock and the processes. No process starts.
+coordinator (daemon.cleanup_begin), and where a test says so the state of the bridge. The test has the clock and
+the processes. No process starts.
 """
 from __future__ import annotations
 
@@ -18,14 +19,15 @@ import os
 import threading
 import time
 import unittest
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
-from dayz_mcp import daemon, process_lifecycle
+from dayz_mcp import box_reservation, daemon, loopback, process_lifecycle, session_coordination
 from dayz_mcp.process_lifecycle import ProcessRecord
 from dayz_mcp.session_coordination import SESSION_TTL_S, CleanupDisposition, SessionCoordinator
-from tests.box_start_helpers import RUN_ID, SERVER, Start
+from tests.box_start_helpers import RESERVED, RUN_ID, SERVER, Start
 from tests.lease_helpers import AuditSink, CleanupSink, FakeClock, SequentialIds, _identity
 from tests.process_lifecycle_helpers import IDENTITY_A, IDENTITY_B
 
@@ -108,6 +110,8 @@ class Daemon:
 
     def __init__(self, test: unittest.TestCase, start: Start, limit_s: float) -> None:
         self.start = start
+        # The state of the bridge that the cleanup goes through (_the_bridge puts the real one here).
+        self.bridge: object = _Bridge()
         # Why the coordinator began each cleanup.
         self.cleanups: list[str] = []
         # A release began to wait for the end of a run.
@@ -123,7 +127,7 @@ class Daemon:
         self, session_id: str, lease_id: str, reason: str, vehicle_active: bool
     ) -> dict[str, object] | CleanupDisposition:
         self.cleanups.append(reason)
-        ended = daemon.cleanup_begin(_Bridge(), self.start.lifecycle, session_id, lease_id, reason, vehicle_active)  # type: ignore[arg-type]
+        ended = daemon.cleanup_begin(self.bridge, self.start.lifecycle, session_id, lease_id, reason, vehicle_active)  # type: ignore[arg-type]
         if isinstance(ended, CleanupDisposition):
             return CleanupDisposition(
                 ended.fence_required, _End(self.awaited, ended.terminal_event), ended.terminal_result
@@ -141,6 +145,51 @@ class Daemon:
 
         self.start.guard.terminate = waits  # type: ignore[method-assign]
         return told
+
+
+def _handed_over(coordinator: SessionCoordinator) -> None:
+    """A release writes down its end in a thread of its own and waits 50 ms for it. The box is free for the next
+    lease once that is written, which on a busy machine can take longer."""
+    patience = time.monotonic() + SOON_S
+    while coordinator._handoff_pending and time.monotonic() < patience:  # type: ignore[attr-defined]
+        time.sleep(0.01)
+
+
+def _left_to_the_next_request(test: unittest.TestCase, start: Start, its_daemon: Daemon) -> None:
+    """Nothing was cleaned. The next request of anybody cleans the lease, once, and the lease is free."""
+    test.assertEqual(its_daemon.cleanups, [], "a call began a cleanup that needs the lock of the lifecycle")
+    seen = start.coordinator.status(IDENTITY_B)
+    test.assertEqual(its_daemon.cleanups, ["lease_expired"])
+    test.assertIsNone(seen["owner"], seen)
+    _handed_over(start.coordinator)
+    test.assertEqual(start.coordinator.acquire(IDENTITY_B, "start")[0], 200)
+
+
+# A command for the server of the run.
+TELEPORT = ("player_teleport", {"uid": "player-1", "pos": [1.0, 2.0, 3.0]})
+
+
+def _the_bridge(test: unittest.TestCase, start: Start, its_daemon: Daemon) -> tuple[loopback.ServerState, int]:
+    """The state of the bridge, wired as the daemon wires it (daemon._activate_server_coordination): the lifecycle
+    binds its runs there, the bridge closes the commands of a lease with the coordinator, and the cleanup of a lease
+    goes through it. The server of the run is bound, and the session has one command for it in the queue."""
+    state = loopback.ServerState("k", coordination=start.coordinator, time_fn=start.time)
+    state.lifecycle = start.lifecycle
+    state.retail_probe = lambda: {"known": True, "processes": []}
+    start.lifecycle.bindings = state
+    its_daemon.bridge = state
+    state.install_bound_peer(instance=str(uuid.uuid4()), role="server", pid=4949, run_id=RUN_ID)
+    command, args = TELEPORT
+    status, queued = state.enqueue_command(
+        command,
+        args,
+        peer="server",
+        identity_payload=IDENTITY_A.to_payload(),
+        lease_token=start.token,
+        operation_timeout_s=10.0,
+    )
+    test.assertEqual(status, 200, queued)
+    return state, int(queued["id"])
 
 
 class AReleaseDuringAStart(unittest.TestCase):
@@ -230,7 +279,8 @@ class TheWaitForTheRun(unittest.TestCase):
         self.assertEqual(self.coordinator.status(self.a)["self"]["state"], "releasing")
 
     def test_a_run_that_closes_after_the_limit_frees_the_lease_by_itself(self) -> None:
-        self.coordinator._cleanup_timeout_s = 0.05  # type: ignore[attr-defined]
+        # The limit also bounds the first wait, for the thread that begins the cleanup: a second leaves it time.
+        self.coordinator._cleanup_timeout_s = 1.0  # type: ignore[attr-defined]
         _, lease = self.coordinator.acquire(self.a, "owner")
         release = self.releases(self.a, lease)
         self.assertTrue(release.answered(SOON_S))
@@ -251,6 +301,7 @@ class TheWaitForTheRun(unittest.TestCase):
         release = self.releases(self.a, first)
         self.coordinator.arm_lifecycle_recovery_fault({"fault_id": "F"})
         self.assertTrue(self.coordinator.complete_lifecycle_recovery_fault("F"))
+        _handed_over(self.coordinator)
         status, second = self.coordinator.acquire(self.b, "next")
         self.assertEqual(status, 200, second)
         next_release = self.releases(self.b, second)
@@ -287,11 +338,7 @@ class ALeaseThatEndsDuringItsStart(unittest.TestCase):
 
     def left_to_the_next_request(self, start: Start, its_daemon: Daemon) -> None:
         """The start cleaned nothing. The next request of anybody cleans the lease, once, and the lease is free."""
-        self.assertEqual(its_daemon.cleanups, [], "the start began a cleanup that needs the lock of the start")
-        seen = start.coordinator.status(IDENTITY_B)
-        self.assertEqual(its_daemon.cleanups, ["lease_expired"])
-        self.assertIsNone(seen["owner"], seen)
-        self.assertEqual(start.coordinator.acquire(IDENTITY_B, "start")[0], 200)
+        _left_to_the_next_request(self, start, its_daemon)
 
     def test_a_start_that_finds_its_lease_ended_does_not_clean_it(self) -> None:
         start, its_daemon = self.a_start()
@@ -334,6 +381,24 @@ class ALeaseThatEndsDuringItsStart(unittest.TestCase):
         )
         self.assertEqual(its_daemon.cleanups, [], "the start began a cleanup that needs the lock of the start")
 
+    def test_the_last_look_at_the_box_comes_after_the_last_question_about_the_lease(self) -> None:
+        """Asking about the lease takes the lock of the coordinator, which another request can hold, and M1 can
+        reserve the box meanwhile (found in review). The look at its reservation stays the last one before the
+        process."""
+        start, its_daemon = self.a_start()
+        asks = start.coordinator.committed_active
+
+        def reserved_meanwhile(*question: object) -> bool:
+            start.comes(RESERVED)
+            return asks(*question)  # type: ignore[arg-type]
+
+        start.coordinator.committed_active = reserved_meanwhile  # type: ignore[method-assign]
+        answer = start.starts(start.client_request())
+        self.assertEqual((answer.get("error"), answer.get("_http_status")), ("active_run_exists", 409), answer)
+        self.assertEqual(start.refusals(), [(box_reservation.BOX_RESERVED, "spawn")])
+        self.nothing_started(start)
+        self.assertEqual(its_daemon.cleanups, [])
+
     def test_a_lease_is_good_until_its_last_second(self) -> None:
         start, its_daemon = self.a_start()
         start.steam_takes = SESSION_TTL_S - 5.0
@@ -362,11 +427,14 @@ class ALeaseThatEndsDuringItsStart(unittest.TestCase):
 class ALeaseThatEndsDuringAStop(unittest.TestCase):
     """The other operations of the lifecycle ask the coordinator through the same calls as a start. A stop is one."""
 
-    def test_a_stop_does_not_clean_the_lease_that_ended_while_it_worked(self) -> None:
+    def a_run(self) -> tuple[Start, Daemon]:
         start = Start(self)
         its_daemon = Daemon(self, start, 2.0)
         start.claims()
         self.assertEqual(start.starts().get("state"), "RUNNING")
+        return start, its_daemon
+
+    def stops_while_its_lease_ends(self, start: Start) -> dict[str, object]:
         look = start.guard.snapshot
         looks: list[int] = []
 
@@ -379,8 +447,10 @@ class ALeaseThatEndsDuringAStop(unittest.TestCase):
 
         start.guard.snapshot = takes_long  # type: ignore[method-assign]
         answer = start.lifecycle.stop_run(IDENTITY_A, start.token, RUN_ID)
-
         self.assertTrue(looks, "the stop did not look at the process, so its lease did not end")
+        return answer
+
+    def stopped(self, start: Start, its_daemon: Daemon, answer: dict[str, object]) -> None:
         self.assertEqual(its_daemon.cleanups, [], "the stop began a cleanup that needs the lock of the stop")
         self.assertEqual((answer.get("ok"), answer.get("state")), (True, "EXITED"), answer)
         self.assertNotIn("cleanup_degraded", answer)
@@ -388,6 +458,105 @@ class ALeaseThatEndsDuringAStop(unittest.TestCase):
         seen = start.coordinator.status(IDENTITY_B)
         self.assertEqual(its_daemon.cleanups, ["lease_expired"])
         self.assertIsNone(seen["owner"], seen)
+
+    def test_a_stop_does_not_clean_the_lease_that_ended_while_it_worked(self) -> None:
+        start, its_daemon = self.a_run()
+        self.stopped(start, its_daemon, self.stops_while_its_lease_ends(start))
+
+    def test_nor_when_that_lease_has_a_command_for_the_run(self) -> None:
+        """The stop takes the run away from the bridge, which gives up the command and closes it with the
+        coordinator (found in review)."""
+        start, its_daemon = self.a_run()
+        state, command_id = _the_bridge(self, start, its_daemon)
+        answer = self.stops_while_its_lease_ends(start)
+        result = state.take_result(command_id)
+        self.assertIsNotNone(result, "the command was not given up")
+        self.assertNotIn("cleanup_degraded", result, result)
+        self.assertFalse(
+            start.coordinator.claim_dispatch(IDENTITY_A.session_id, start.lease_id, command_id, TELEPORT[0])
+        )
+        self.stopped(start, its_daemon, answer)
+
+
+class WhatTheLifecycleDoesThroughTheBridgeOverAnEndedLease(unittest.TestCase):
+    """The lifecycle also reaches the coordinator through the state of the bridge, with its own lock taken: what it
+    takes away from the bridge gives up the commands queued there, and each one is closed with the coordinator
+    (found in review)."""
+
+    def a_lease_that_ended_with_a_command_for_its_run(self) -> tuple[Start, Daemon, loopback.ServerState, int]:
+        start = Start(self)
+        its_daemon = Daemon(self, start, 2.0)
+        start.claims()
+        self.assertEqual(start.starts().get("state"), "RUNNING")
+        state, command_id = _the_bridge(self, start, its_daemon)
+        start.passes(SESSION_TTL_S + 1.0)
+        return start, its_daemon, state, command_id
+
+    def given_up(self, start: Start, its_daemon: Daemon, state: loopback.ServerState, command_id: int) -> None:
+        self.assertEqual(its_daemon.cleanups, [], "the call began a cleanup that needs the lock of the lifecycle")
+        result = state.take_result(command_id) or {}
+        self.assertNotIn("cleanup_degraded", result, result)
+        # Closed all the same: nobody can deliver it for that lease any more.
+        self.assertFalse(
+            start.coordinator.claim_dispatch(IDENTITY_A.session_id, start.lease_id, command_id, TELEPORT[0])
+        )
+        _left_to_the_next_request(self, start, its_daemon)
+
+    def test_what_the_lifecycle_takes_away_leaves_the_lease_to_the_next_request(self) -> None:
+        takes_away: dict[str, Callable[[loopback.ServerState], object]] = {
+            "a run": lambda state: state.retire_run(RUN_ID, "stopped"),
+            "a role": lambda state: state.retire_role(RUN_ID, "server", "replace-role"),
+            "the queues of a run, fenced": lambda state: state.fence_runs([RUN_ID]),
+            "the queues of a run": lambda state: state.drain_pending_for_run(RUN_ID),
+        }
+        for name, call in takes_away.items():
+            with self.subTest(name):
+                start, its_daemon, state, command_id = self.a_lease_that_ended_with_a_command_for_its_run()
+                call(state)
+                self.given_up(start, its_daemon, state, command_id)
+
+    def test_the_look_of_the_lifecycle_at_the_bridge_leaves_the_lease_to_the_next_request(self) -> None:
+        """The daemon also gives the lifecycle a look at the bridge, which it takes with its lock to check a client
+        before it replaces it. A look gives up the commands whose time is up."""
+        start, its_daemon, state, command_id = self.a_lease_that_ended_with_a_command_for_its_run()
+        start.lifecycle.bridge_probe = daemon._lifecycle_bridge_probe(state)
+        # The row of the client, as the lifecycle reads it through that look.
+        self.assertIsInstance(start.lifecycle._client_peer_row(), dict)
+        self.given_up(start, its_daemon, state, command_id)
+
+    def test_the_other_looks_at_the_bridge_end_the_lease_as_before(self) -> None:
+        """The status that the MCP server reads is not taken with the lock of the lifecycle."""
+        _start, its_daemon, state, _command_id = self.a_lease_that_ended_with_a_command_for_its_run()
+        state.status_snapshot()
+        self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+
+    def test_the_other_ways_to_give_up_a_command_end_the_lease_as_before(self) -> None:
+        """The bridge also gives up a command when its client or its tool abandons it, when its time runs out, and
+        when its session or the server goes away. None of them holds the lock of the lifecycle."""
+        gives_up: dict[str, Callable[[Start, loopback.ServerState, int], object]] = {
+            "its client abandons it": lambda start, state, command_id: state.request_abandon(
+                identity_payload=IDENTITY_A.to_payload(),
+                generation=state.daemon_generation,
+                command_id=command_id,
+                reason="cancelled",
+                lease_token=start.token,
+                lease_token_supplied=True,
+            ),
+            "its tool abandons it": lambda _start, state, command_id: state.abandon_command(command_id, "cancelled"),
+            "its time runs out": lambda _start, state, _command_id: state.reap_expired_commands(),
+            "its session goes away": lambda _start, state, _command_id: state.cancel_owner_pending(
+                IDENTITY_A.session_id, "session_gone"
+            ),
+            "the server stops": lambda _start, state, _command_id: state.cancel_pending(),
+        }
+        for name, call in gives_up.items():
+            with self.subTest(name):
+                start, its_daemon, state, command_id = self.a_lease_that_ended_with_a_command_for_its_run()
+                call(start, state, command_id)
+                self.assertEqual(its_daemon.cleanups, ["lease_expired"])
+
+    def test_a_bridge_without_a_status_gives_the_lifecycle_no_look(self) -> None:
+        self.assertIsNone(daemon._lifecycle_bridge_probe(object()))
 
 
 class WhatTheLifecycleAsksOverAnEndedLease(unittest.TestCase):
@@ -447,7 +616,8 @@ class WhatTheLifecycleAsksOverAnEndedLease(unittest.TestCase):
         _rests(self)
         self.addCleanup(end.set)
         self.coordinator._cleanup = lambda *_owner: CleanupDisposition(True, end, {})  # type: ignore[attr-defined]
-        self.coordinator._cleanup_timeout_s = 0.01  # type: ignore[attr-defined]
+        # The limit also bounds the first wait, for the thread that begins the cleanup: a second leaves it time.
+        self.coordinator._cleanup_timeout_s = 1.0  # type: ignore[attr-defined]
         self.commits()
         self.assertEqual(self.coordinator.release(self.a, self.lease["lease_token"])[0], 202)
         self.assertEqual(self.coordinator.status(self.a)["self"]["state"], "releasing")
@@ -541,6 +711,48 @@ class WhatTheLifecycleAsksOverAnEndedLease(unittest.TestCase):
         self.assertEqual(self.coordinator.queued_session_ids(), ())
 
 
+def _methods(module: object, name: str) -> dict[str, ast.FunctionDef]:
+    """The methods of a class, read from the source of its module."""
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))  # type: ignore[attr-defined]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == name:
+            return {item.name: item for item in node.body if isinstance(item, ast.FunctionDef)}
+    raise AssertionError(f"no class {name}")
+
+
+def _on(node: ast.expr, attr: str, aliases: set[str]) -> bool:
+    """node is self.<attr>, or a local name bound to it."""
+    if isinstance(node, ast.Name):
+        return node.id in aliases
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == attr
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+    )
+
+
+def _aliases(function: ast.FunctionDef, attr: str) -> set[str]:
+    """The local names that a function binds to self.<attr>."""
+    return {
+        target.id
+        for node in ast.walk(function)
+        if isinstance(node, ast.Assign) and _on(node.value, attr, set())
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+
+
+def _expire_off(call: ast.Call, off: bool) -> bool:
+    """The call says expire=False, or passes on an expire that is off."""
+    for keyword in call.keywords:
+        if keyword.arg == "expire":
+            if isinstance(keyword.value, ast.Constant):
+                return keyword.value.value is False
+            return off and isinstance(keyword.value, ast.Name) and keyword.value.id == "expire"
+    return False
+
+
 class TheCallsOfTheLifecycle(unittest.TestCase):
     def test_none_of_them_ends_a_lease(self) -> None:
         """Each of these calls is made with the lock of the lifecycle taken, or can be. The call that renews
@@ -567,6 +779,97 @@ class TheCallsOfTheLifecycle(unittest.TestCase):
             )
         ]
         self.assertEqual(left_to_others, [call.lineno for call in calls])
+
+    def test_nor_do_its_calls_through_the_state_of_the_bridge(self) -> None:
+        """The lifecycle holds the state of the bridge as its bindings, and the daemon gives it a look at that state
+        (bridge_probe). From each method that the lifecycle calls there, every call to the coordinator that can end
+        a lease gets expire=False, passed down from method to method. The calls of the bridge into other modules
+        are not followed."""
+        coordinator = _methods(session_coordination, "SessionCoordinator")
+        # The methods of the coordinator whose body gets to the release of a lease through other methods of it.
+        ends = {"_expire_due", "_release_active_locked"}
+        while True:
+            more = {
+                name
+                for name, function in coordinator.items()
+                if name not in ends
+                and any(
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and _on(node.func, node.func.attr, set())
+                    and node.func.attr in ends
+                    for node in ast.walk(function)
+                )
+            }
+            if not more:
+                break
+            ends |= more
+
+        def says_expire(name: str) -> bool:
+            arguments = coordinator[name].args
+            return "expire" in [argument.arg for argument in (*arguments.args, *arguments.kwonlyargs)]
+
+        # What the lifecycle calls on the state of the bridge, and whether expire is off from there.
+        entries: set[tuple[str, bool]] = set()
+        for function in _methods(process_lifecycle, "ProcessLifecycle").values():
+            bound = _aliases(function, "bindings")
+            for node in ast.walk(function):
+                if not isinstance(node, ast.Call):
+                    continue
+                if isinstance(node.func, ast.Attribute) and _on(node.func.value, "bindings", bound):
+                    entries.add((node.func.attr, False))
+                if (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id in {"getattr", "hasattr"}
+                    and len(node.args) >= 2
+                    and _on(node.args[0], "bindings", bound)
+                    and isinstance(node.args[1], ast.Constant)
+                ):
+                    entries.add((str(node.args[1].value), False))
+        wiring = ast.parse(Path(daemon.__file__).read_text(encoding="utf-8"))
+        probes = [
+            ast.unparse(keyword.value)
+            for node in ast.walk(wiring)
+            if isinstance(node, ast.Call)
+            for keyword in node.keywords
+            if keyword.arg == "bridge_probe"
+        ]
+        looks = [
+            node
+            for node in ast.walk(wiring)
+            if isinstance(node, ast.FunctionDef) and node.name == "_lifecycle_bridge_probe"
+        ]
+        look_is_off = bool(looks) and any(
+            isinstance(node, ast.Call) and _expire_off(node, False) for node in ast.walk(looks[0])
+        )
+        entries.add(("status_snapshot", probes == ["_lifecycle_bridge_probe(state)"] and look_is_off))
+
+        state = _methods(loopback, "ServerState")
+        loud: set[str] = set()
+        quiet: set[str] = set()
+        queue = [entry for entry in entries if entry[0] in state]
+        seen = set(queue)
+        while queue:
+            name, off = queue.pop()
+            function = state[name]
+            coordination = _aliases(function, "coordination")
+            for node in ast.walk(function):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                called, target = node.func.attr, node.func.value
+                passes_off = _expire_off(node, off)
+                if isinstance(target, ast.Name) and target.id == "self" and called in state:
+                    if (called, passes_off) not in seen:
+                        seen.add((called, passes_off))
+                        queue.append((called, passes_off))
+                elif _on(target, "coordination", coordination) and called in ends:
+                    site = f"loopback.py:{node.lineno} {called}"
+                    (quiet if passes_off and says_expire(called) else loud).add(site)
+        self.assertEqual(sorted(loud), [], "a call of the lifecycle through the bridge can end a lease")
+        # Not an empty walk: the calls that close a command are among the ones that it found.
+        self.assertTrue(
+            {"discard_committed", "finish_operation_exact"} <= {site.split()[-1] for site in quiet}, sorted(quiet)
+        )
 
 
 if __name__ == "__main__":
