@@ -4483,7 +4483,7 @@ class ServerState:
                 )
                 self._tombstone_run_activity(run_id)
                 close_outcomes = self._drain_close_outcomes_locked()
-        self._flush_queue_discards(discarded_exec, finished_operations)
+        self._flush_queue_discards(discarded_exec, finished_operations, expire=False)
         self._flush_close_outcomes(close_outcomes)
         self._release_harness_profile(
             run_id, role, sweep=False,
@@ -4506,7 +4506,7 @@ class ServerState:
                 self._fenced_runs.discard(run_id)
                 self._tombstone_run_activity(run_id)
             close_outcomes = self._drain_close_outcomes_locked()
-        self._flush_queue_discards(discarded_exec, finished_operations)
+        self._flush_queue_discards(discarded_exec, finished_operations, expire=False)
         self._flush_close_outcomes(close_outcomes)
         self._release_harness_profile(run_id, None, sweep=True)
 
@@ -5300,14 +5300,25 @@ class ServerState:
         self,
         discarded_exec: list[tuple[str, str, int]],
         finished_operations: list[tuple[ClientIdentity, str, int, str, str]],
+        *,
+        expire: bool = True,
     ) -> None:
+        """Note the discarded exec commands and close the discarded commands
+        with the coordinator.
+
+        retire_role, retire_run, drain_pending_for_run and fence_runs pass
+        ``expire=False``. The lifecycle calls them with its own lock taken,
+        and closing a command of a lease that has ended would begin the
+        cleanup of that lease, which needs that lock (inbox 7edc). The next
+        request that holds no such lock cleans the lease.
+        """
         for expr, main_fn, command_id in discarded_exec:
             try:
                 if self.exec_audit is not None:
                     self.exec_audit(expr, "discarded", main_fn, command_id)
             except Exception:
                 pass
-        self._finish_operations(finished_operations)
+        self._finish_operations(finished_operations, expire=expire)
 
     def drain_pending_for_run(self, run_id: str) -> None:
         """Empty bound queues for this run without retiring the binding."""
@@ -5318,7 +5329,7 @@ class ServerState:
         finished_operations: list[tuple[ClientIdentity, str, int, str, str]] = []
         with self._lock:
             self._drain_run_locked(run_id, discarded_exec, finished_operations)
-        self._flush_queue_discards(discarded_exec, finished_operations)
+        self._flush_queue_discards(discarded_exec, finished_operations, expire=False)
 
     def fence_runs(self, run_ids: list[str]) -> None:
         """Raise the logical owner-fence and empty queues under the poll/enqueue lock."""
@@ -5336,7 +5347,7 @@ class ServerState:
                     self._tombstone_run_activity(run_id, fail_closed=True)
                     self._drain_run_locked(run_id, discarded_exec, finished_operations)
         finally:
-            self._flush_queue_discards(discarded_exec, finished_operations)
+            self._flush_queue_discards(discarded_exec, finished_operations, expire=False)
 
     def _tombstone_run_activity(
         self, run_id: str | None, *, fail_closed: bool = False
@@ -7642,14 +7653,14 @@ class ServerState:
         }
         return True, "", release_id
 
-    def _flush_abandon_outcome(self, outcome: dict) -> None:
+    def _flush_abandon_outcome(self, outcome: dict, *, expire: bool = True) -> None:
         for expr, main_fn, discarded_id in outcome["discarded_exec"]:
             try:
                 if self.exec_audit is not None:
                     self.exec_audit(expr, "discarded", main_fn, discarded_id)
             except Exception:
                 pass
-        self._finish_operations(outcome["finished_operations"])
+        self._finish_operations(outcome["finished_operations"], expire=expire)
         coordination = self.coordination
         if coordination is None:
             return
@@ -7659,10 +7670,16 @@ class ServerState:
                 lease_id,
                 finished_id,
                 command_succeeded=False,
+                expire=expire,
             )
 
     def abandon_command(
-        self, command_id: int, reason: str = "tool_timeout", *, deadline: bool = False
+        self,
+        command_id: int,
+        reason: str = "tool_timeout",
+        *,
+        deadline: bool = False,
+        expire: bool = True,
     ) -> dict:
         quarantine = self._retail_quarantine_reason()
         with self._lock:
@@ -7674,7 +7691,7 @@ class ServerState:
             )
         if outcome is not None:
             try:
-                self._flush_abandon_outcome(outcome)
+                self._flush_abandon_outcome(outcome, expire=expire)
             finally:
                 self._audit_abandon_release(outcome, "deadline" if deadline else reason)
             return dict(outcome["body"])
@@ -7707,7 +7724,9 @@ class ServerState:
             return {"status": "dropped"}
         return {"status": "noop"}
 
-    def reap_expired_commands(self, now: float | None = None) -> int:
+    def reap_expired_commands(
+        self, now: float | None = None, *, expire: bool = True
+    ) -> int:
         if now is None:
             now = self._now()
         with self._lock:
@@ -7718,7 +7737,9 @@ class ServerState:
             ]
         abandoned = 0
         for command_id in expired:
-            body = self.abandon_command(command_id, "tool_timeout", deadline=True)
+            body = self.abandon_command(
+                command_id, "tool_timeout", deadline=True, expire=expire
+            )
             if isinstance(body, dict) and body.get("status") != "noop":
                 abandoned += 1
         return abandoned
@@ -8465,13 +8486,15 @@ class ServerState:
     def _finish_operations(
         self,
         operations: list[tuple[ClientIdentity, str, int, str, str]],
+        *,
+        expire: bool = True,
     ) -> None:
         coordination = self.coordination
         if coordination is None:
             return
         for client, lease_id, command_id, command, reason in operations:
             degraded = coordination.discard_committed(
-                client, lease_id, command_id, command, reason
+                client, lease_id, command_id, command, reason, expire=expire
             )
             if not degraded:
                 continue
@@ -9437,11 +9460,19 @@ class ServerState:
 
         return 200, {"ok": True, "ms": delay_ms}
 
-    def status_snapshot(self, now: float | None = None) -> dict:
+    def status_snapshot(
+        self, now: float | None = None, *, expire: bool = True
+    ) -> dict:
+        """The status of the bridge, after giving up the commands whose time is up.
+
+        With ``expire=False`` closing those commands does not clean a lease
+        that has ended: the lifecycle looks with its own lock taken, and that
+        cleanup needs it (daemon._lifecycle_bridge_probe, inbox 7edc).
+        """
         self._flush_pending_audits()
         if now is None:
             now = self._now()
-        self.reap_expired_commands(now)
+        self.reap_expired_commands(now, expire=expire)
         no_bridge = self._active_no_bridge_run_id() is not None
         with self._lock:
             last_poll_at = dict(self._last_poll_at)
