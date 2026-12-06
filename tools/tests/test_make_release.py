@@ -246,6 +246,12 @@ class MakeReleaseTest(unittest.TestCase):
             ).hexdigest(),
         }
         self.assertEqual(checksums, expected)
+        self.assertEqual(
+            self.sums_path.read_bytes(),
+            "".join(f"{expected[name]}  {name}\n" for name in ordered_names).encode(
+                "ascii"
+            ),
+        )
 
         self.assertEqual(len(self.signature_calls), 1)
         _addons, _keys, snapshot = self.signature_calls[0]
@@ -257,6 +263,39 @@ class MakeReleaseTest(unittest.TestCase):
                 "keys/DayZ_MCP.bikey": BIKEY_BYTES,
             },
         )
+
+    def test_stage_hashes_zip_without_read_bytes_and_hashes_wheel_once(self) -> None:
+        release = self.require_release()
+        original_read_bytes = Path.read_bytes
+
+        def reject_whole_zip_read(path: Path) -> bytes:
+            if path == self.zip_path:
+                self.fail("stage_release must not read the entire ZIP into memory")
+            return original_read_bytes(path)
+
+        with (
+            mock.patch.object(Path, "read_bytes", reject_whole_zip_read),
+            mock.patch.object(release, "_sha256", wraps=release._sha256) as hash_bytes,
+        ):
+            self.stage()
+
+        self.assertEqual(hash_bytes.call_args_list.count(mock.call(WHEEL_BYTES)), 1)
+
+    def test_sha256_file_handles_empty_input_and_chunk_boundaries(self) -> None:
+        release = self.require_release()
+        path = self.root / "hash-source.bin"
+        chunk_size = 1024 * 1024
+        payload = b"\x00\r\n\xff" * (chunk_size // 4) + b"\x01"
+        for size in (0, 1, chunk_size - 1, chunk_size, chunk_size + 1):
+            with self.subTest(size=size):
+                data = payload[:size]
+                path.write_bytes(data)
+                self.assertEqual(release._sha256_file(path), hashlib.sha256(data).hexdigest())
+
+    def test_sha256_file_propagates_missing_file(self) -> None:
+        release = self.require_release()
+        with self.assertRaises(FileNotFoundError):
+            release._sha256_file(self.root / "missing.zip")
 
     def test_zip_has_exact_layout_and_pbo_bytes(self) -> None:
         self.stage()
