@@ -215,6 +215,14 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _zip_entry(name: str, data: bytes) -> tuple[zipfile.ZipInfo, bytes]:
     info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
     info.compress_type = zipfile.ZIP_DEFLATED
@@ -488,9 +496,10 @@ def stage_release(
     requirements_text = lock_text.replace("\r\n", "\n").replace("\r", "\n")
     if not requirements_text.endswith("\n"):
         requirements_text += "\n"
+    wheel_sha256 = _sha256(wheel_bytes)
     requirements_text += (
         f"{WHEEL_PROJECT} @ {RELEASE_DOWNLOAD_URL}/v{version}/{wheel_name}"
-        f" --hash=sha256:{_sha256(wheel_bytes)}\n"
+        f" --hash=sha256:{wheel_sha256}\n"
     )
     requirements_bytes = requirements_text.encode("utf-8")
 
@@ -536,9 +545,9 @@ def stage_release(
     checksum_lines = ""
     for name in SHA256SUMS_ENTRY_NAMES:
         if name == VERSION_ASSET_NAME:
-            checksum_lines += f"{_sha256(zip_path.read_bytes())}  {zip_path.name}\n"
+            checksum_lines += f"{_sha256_file(zip_path)}  {zip_path.name}\n"
         checksum_lines += f"{_sha256(content_bytes[name])}  {name}\n"
-    checksum_lines += f"{_sha256(wheel_bytes)}  {wheel_name}\n"
+    checksum_lines += f"{wheel_sha256}  {wheel_name}\n"
     checksum_lines += f"{_sha256(requirements_bytes)}  {REQUIREMENTS_ASSET_NAME}\n"
     checksums_path.write_text(checksum_lines, encoding="ascii", newline="\n")
     return zip_path, version_path, wheel_path, requirements_path, checksums_path
