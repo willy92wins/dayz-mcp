@@ -24,15 +24,20 @@ class MCPBridge : Managed
 	// scene_raycast excludes a player only when ignore="player" and uid names that
 	// player (PlayerIdentity.GetPlainId()). The default empty ignore excludes no
 	// one, so a nearby player stays a hit. Attachments and the item in hands follow
-	// that player. After a self contact the ray recasts on the original from->to
-	// axis, RAYCAST_SELF_STEP_M past the farthest self contact (never behind the
-	// last origin), up to RAYCAST_SELF_SKIP_MAX recasts, so one ray costs at most
-	// RAYCAST_SELF_SKIP_MAX + 1 engine casts. Every reported distance is from the
-	// original from. A ray that runs out of recasts before reaching to has
-	// hit=false and budget_exhausted=true: it is not a clear line, and
-	// scene_raycast answers raycast_budget_exhausted.
+	// that player. A self contact, even one behind the origin, makes the ray recast
+	// on the original from->to axis past the farthest self contact (never behind
+	// the last origin); the step starts at RAYCAST_SELF_STEP_M and doubles up to
+	// RAYCAST_SELF_STEP_MAX_M, up to RAYCAST_SELF_SKIP_MAX recasts. One reverse
+	// cast over the stepped span then finds an obstacle the steps passed
+	// (gap_hit), so one ray costs at most RAYCAST_SELF_SKIP_MAX + 2 engine casts.
+	// Every reported distance is from the original from, and the nearest other
+	// contact is chosen by that distance. A ray that runs out of recasts, or whose
+	// last cast saw only self contacts already passed, has hit=false and
+	// budget_exhausted=true: it is not a clear line, and scene_raycast answers
+	// raycast_budget_exhausted.
 	protected const float RAYCAST_SELF_STEP_M = 0.001;
-	protected const int RAYCAST_SELF_SKIP_MAX = 64;
+	protected const float RAYCAST_SELF_STEP_MAX_M = 0.25;
+	protected const int RAYCAST_SELF_SKIP_MAX = 32;
 	protected const float TELEMETRY_OBJECT_AT_MAX_RADIUS = 50.0;
 	protected const int TELEMETRY_MOD_MAX_CLASSES = 8;
 	protected const int TELEMETRY_MOD_MAX_FIELDS = 32;
@@ -6989,8 +6994,9 @@ class MCPBridge : Managed
 	}
 
 	// scene_raycast's default ray (rvproxy, view geometry, VISIBILITY_RAY_RADIUS)
-	// from the head to pos, ignoring the player's own entity. Clear when
-	// nothing is hit or the nearest hit is within radius of pos. The ray goes
+	// from the head to pos, excluding the player and what it wears, carries or
+	// holds. Clear when nothing is hit or the nearest hit is within radius of
+	// pos; a ray out of recasts (budget_exhausted) is not clear. The ray goes
 	// to pos only, so a volume of radius around pos can be partly seen while
 	// this is false: only IsInApproxFov covers the whole volume.
 	protected bool HasLineOfSight(PlayerBase player, vector head, vector target, float radius)
@@ -8317,6 +8323,47 @@ class MCPBridge : Managed
 		return false;
 	}
 
+	// Projection of pos on the from->to axis, measured from validation.from.
+	protected float RaycastAlong(MCPRaycastValidation validation, vector axisDir, vector pos)
+	{
+		vector back = pos - validation.from;
+		return (back[0] * axisDir[0]) + (back[1] * axisDir[1]) + (back[2] * axisDir[2]);
+	}
+
+	protected void FillRaycastRVHit(MCPRaycastValidation validation, RaycastRVResult rayHit, MCPRaycastHit hit)
+	{
+		hit.hit = true;
+		VectorToArray(rayHit.pos, hit.pos);
+		VectorToArray(rayHit.dir, hit.normal);
+		hit.distance = vector.Distance(validation.from, rayHit.pos);
+		hit.component = rayHit.component;
+		hit.hier_level = rayHit.hierLevel;
+		hit.entry = rayHit.entry;
+		hit.exit = rayHit.exit;
+		hit.object_type = "";
+		hit.object_class = "";
+		hit.parent_type = "";
+		hit.surface_name = "";
+		hit.surface_type = "";
+
+		if (rayHit.obj)
+		{
+			hit.object_type = rayHit.obj.GetType();
+			hit.object_class = rayHit.obj.ClassName();
+		}
+
+		if (rayHit.hierLevel > 0 && rayHit.parent)
+		{
+			hit.parent_type = rayHit.parent.GetType();
+		}
+
+		if (rayHit.surface)
+		{
+			hit.surface_name = rayHit.surface.GetName();
+			hit.surface_type = rayHit.surface.GetSurfaceType();
+		}
+	}
+
 	protected void PopulateRaycastRVProxy(MCPRaycastValidation validation, Object ignore, MCPRaycastHit hit)
 	{
 		float totalLength = vector.Distance(validation.from, validation.to);
@@ -8324,11 +8371,16 @@ class MCPBridge : Managed
 		vector axisDir = axis.Normalized();
 		vector origin = validation.from;
 		float originAlong = 0.0;
+		float step = RAYCAST_SELF_STEP_M;
+		float gapEnd = 0.0;
+		float nextAlong = 0.0;
 		bool settled = false;
 		int skipped = 0;
 		hit.hit = false;
 		hit.budget_exhausted = false;
 		hit.recasts = 0;
+		hit.reverse_check = false;
+		hit.gap_hit = false;
 
 		while (!settled)
 		{
@@ -8340,32 +8392,34 @@ class MCPBridge : Managed
 			int bestIndex = -1;
 			float bestDistanceSq = float.MAX;
 			int selfIndex = -1;
-			float selfAlong = -1.0;
+			float selfAlong = 0.0;
 			int i = 0;
 			while (i < results.Count())
 			{
 				RaycastRVResult current = results.Get(i);
 				if (current)
 				{
-					// Projection of the contact on the original axis, from validation.from.
-					vector back = current.pos - validation.from;
-					float along = (back[0] * axisDir[0]) + (back[1] * axisDir[1]) + (back[2] * axisDir[2]);
-					// Only a recast drops contacts behind its origin (already passed);
-					// the first cast keeps a contact slightly behind from (radius sweep).
-					if (skipped == 0 || along >= originAlong)
+					float along = RaycastAlong(validation, axisDir, current.pos);
+					// Classify first: a self contact counts wherever it is, even behind
+					// the origin, so it advances the origin or uses the budget. Dropping
+					// it would end the loop as a clear line that nobody verified.
+					bool isSelf = IsRaycastSelfHit(current.obj, ignore) || (current.hierLevel > 0 && IsRaycastSelfHit(current.parent, ignore));
+					if (isSelf)
 					{
-						float distanceSq = vector.DistanceSq(origin, current.pos);
-						bool isSelf = IsRaycastSelfHit(current.obj, ignore) || (current.hierLevel > 0 && IsRaycastSelfHit(current.parent, ignore));
-						if (isSelf)
+						// The farthest self contact on the axis: one recast passes them all.
+						if (selfIndex < 0 || along > selfAlong)
 						{
-							// The farthest self contact on the axis: one recast passes them all.
-							if (along > selfAlong)
-							{
-								selfAlong = along;
-								selfIndex = i;
-							}
+							selfAlong = along;
+							selfIndex = i;
 						}
-						else if (distanceSq < bestDistanceSq)
+					}
+					else if (skipped == 0 || along >= originAlong)
+					{
+						// Only a recast drops other contacts behind its origin (the
+						// reverse check covers what lies behind). The nearest is by
+						// distance from the original from: the distance published.
+						float distanceSq = vector.DistanceSq(validation.from, current.pos);
+						if (distanceSq < bestDistanceSq)
 						{
 							bestDistanceSq = distanceSq;
 							bestIndex = i;
@@ -8379,56 +8433,41 @@ class MCPBridge : Managed
 			if (ok && bestIndex >= 0)
 			{
 				RaycastRVResult rayHit = results.Get(bestIndex);
-				if (!rayHit)
+				if (rayHit)
 				{
-					settled = true;
+					FillRaycastRVHit(validation, rayHit, hit);
 				}
-				else
-				{
-					hit.hit = true;
-					VectorToArray(rayHit.pos, hit.pos);
-					VectorToArray(rayHit.dir, hit.normal);
-					hit.distance = vector.Distance(validation.from, rayHit.pos);
-					hit.component = rayHit.component;
-					hit.hier_level = rayHit.hierLevel;
-					hit.entry = rayHit.entry;
-					hit.exit = rayHit.exit;
-
-					if (rayHit.obj)
-					{
-						hit.object_type = rayHit.obj.GetType();
-						hit.object_class = rayHit.obj.ClassName();
-					}
-
-					if (rayHit.hierLevel > 0 && rayHit.parent)
-					{
-						hit.parent_type = rayHit.parent.GetType();
-					}
-
-					if (rayHit.surface)
-					{
-						hit.surface_name = rayHit.surface.GetName();
-						hit.surface_type = rayHit.surface.GetSurfaceType();
-					}
-
-					settled = true;
-				}
+				gapEnd = originAlong;
+				settled = true;
 			}
 			else if (ok && selfIndex >= 0 && totalLength > 0.0)
 			{
 				// rvproxy often returns only the nearest contact. If that is the
-				// excluded player, recast on the original axis from just past it, or
-				// the wall behind is lost and hit=false. The next origin is never
-				// behind this one, so every recast advances at least one step.
+				// excluded player, recast on the original axis from past it. The
+				// next origin is never behind this one, and the step doubles up to
+				// RAYCAST_SELF_STEP_MAX_M, so a 1 m weapon whose every cast moves
+				// 1 mm is crossed in a dozen recasts.
 				skipped = skipped + 1;
-				float nextAlong = selfAlong;
+				nextAlong = selfAlong;
 				if (nextAlong < originAlong)
 				{
 					nextAlong = originAlong;
 				}
-				nextAlong = nextAlong + RAYCAST_SELF_STEP_M;
+				nextAlong = nextAlong + step;
+				step = step * 2.0;
+				if (step > RAYCAST_SELF_STEP_MAX_M)
+				{
+					step = RAYCAST_SELF_STEP_MAX_M;
+				}
 				if (nextAlong >= totalLength)
 				{
+					if (selfAlong < originAlong)
+					{
+						// The last cast saw only self contacts already passed: nothing
+						// says the rest of the line is clear.
+						hit.budget_exhausted = true;
+					}
+					gapEnd = totalLength;
 					settled = true;
 				}
 				else if (skipped > RAYCAST_SELF_SKIP_MAX)
@@ -8446,7 +8485,61 @@ class MCPBridge : Managed
 			}
 			else
 			{
+				gapEnd = originAlong;
 				settled = true;
+			}
+		}
+
+		if (hit.budget_exhausted || skipped == 0 || gapEnd <= 0.0)
+		{
+			return;
+		}
+
+		// The steps past self contacts were not cast forward. One reverse cast,
+		// from the end of the stepped span back to from, finds an obstacle in
+		// them: its nearest other contact in the span is the hit (gap_hit, the
+		// face toward to, so distance is long by at most that obstacle's depth).
+		hit.reverse_check = true;
+		vector gapEndPos = validation.from + (axisDir * gapEnd);
+		RaycastRVParams backParams = new RaycastRVParams(gapEndPos, validation.from, ignore, validation.radius);
+		backParams.type = validation.intersect_type;
+		array<ref RaycastRVResult> backResults = new array<ref RaycastRVResult>();
+		bool backOk = DayZPhysics.RaycastRVProxy(backParams, backResults);
+		int gapIndex = -1;
+		float gapDistanceSq = float.MAX;
+		if (hit.hit)
+		{
+			gapDistanceSq = hit.distance * hit.distance;
+		}
+		int j = 0;
+		while (j < backResults.Count())
+		{
+			RaycastRVResult back = backResults.Get(j);
+			if (back)
+			{
+				bool backSelf = IsRaycastSelfHit(back.obj, ignore) || (back.hierLevel > 0 && IsRaycastSelfHit(back.parent, ignore));
+				float backAlong = RaycastAlong(validation, axisDir, back.pos);
+				if (!backSelf && backAlong <= gapEnd)
+				{
+					float backDistanceSq = vector.DistanceSq(validation.from, back.pos);
+					if (backDistanceSq < gapDistanceSq)
+					{
+						gapDistanceSq = backDistanceSq;
+						gapIndex = j;
+					}
+				}
+			}
+
+			j = j + 1;
+		}
+
+		if (backOk && gapIndex >= 0)
+		{
+			RaycastRVResult gapHit = backResults.Get(gapIndex);
+			if (gapHit)
+			{
+				FillRaycastRVHit(validation, gapHit, hit);
+				hit.gap_hit = true;
 			}
 		}
 	}
@@ -8459,9 +8552,10 @@ class MCPBridge : Managed
 		vector axisDir = axis.Normalized();
 		vector origin = validation.from;
 		float originAlong = 0.0;
+		float step = RAYCAST_SELF_STEP_M;
 		float selfAlong = 0.0;
 		float nextAlong = 0.0;
-		vector selfBack;
+		float gapEnd = 0.0;
 		Object hitObject = null;
 		vector hitPosition;
 		vector hitNormal;
@@ -8471,26 +8565,34 @@ class MCPBridge : Managed
 		int skipped = 0;
 		hit.budget_exhausted = false;
 		hit.recasts = 0;
+		hit.reverse_check = false;
+		hit.gap_hit = false;
 		while (!settled)
 		{
 			hitObject = null;
 			ok = DayZPhysics.RayCastBullet(origin, validation.to, collisionLayerMask, ignore, hitObject, hitPosition, hitNormal, hitFraction);
 			settled = true;
+			gapEnd = originAlong;
 			if (ok && IsRaycastSelfHit(hitObject, ignore))
 			{
 				// RayCastBullet skips one object. What the player wears, carries or holds is
-				// still hit: go on from just past it, to the first hit that is not the player.
-				// Recast on the original axis, never behind the last origin.
+				// still hit: go on from past it, to the first hit that is not the player.
+				// Recast on the original axis, never behind the last origin, with the
+				// step doubling up to RAYCAST_SELF_STEP_MAX_M.
 				skipped = skipped + 1;
 				ok = false;
-				selfBack = hitPosition - validation.from;
-				selfAlong = (selfBack[0] * axisDir[0]) + (selfBack[1] * axisDir[1]) + (selfBack[2] * axisDir[2]);
+				selfAlong = RaycastAlong(validation, axisDir, hitPosition);
 				nextAlong = selfAlong;
 				if (nextAlong < originAlong)
 				{
 					nextAlong = originAlong;
 				}
-				nextAlong = nextAlong + RAYCAST_SELF_STEP_M;
+				nextAlong = nextAlong + step;
+				step = step * 2.0;
+				if (step > RAYCAST_SELF_STEP_MAX_M)
+				{
+					step = RAYCAST_SELF_STEP_MAX_M;
+				}
 				if (totalLength > 0.0 && nextAlong < totalLength)
 				{
 					if (skipped > RAYCAST_SELF_SKIP_MAX)
@@ -8504,6 +8606,38 @@ class MCPBridge : Managed
 						hit.recasts = skipped;
 						settled = false;
 					}
+				}
+				else
+				{
+					if (selfAlong < originAlong)
+					{
+						// Only a self contact already passed: the rest is not verified.
+						hit.budget_exhausted = true;
+					}
+					gapEnd = totalLength;
+				}
+			}
+		}
+
+		if (!hit.budget_exhausted && skipped > 0 && gapEnd > 0.0)
+		{
+			// One reverse cast over the stepped span, as in the rvproxy path.
+			hit.reverse_check = true;
+			vector gapEndPos = validation.from + (axisDir * gapEnd);
+			Object backObject = null;
+			vector backPosition;
+			vector backNormal;
+			float backFraction;
+			bool backOk = DayZPhysics.RayCastBullet(gapEndPos, validation.from, collisionLayerMask, ignore, backObject, backPosition, backNormal, backFraction);
+			if (backOk && !IsRaycastSelfHit(backObject, ignore) && RaycastAlong(validation, axisDir, backPosition) <= gapEnd)
+			{
+				if (!ok || vector.Distance(validation.from, backPosition) < vector.Distance(validation.from, hitPosition))
+				{
+					ok = true;
+					hitObject = backObject;
+					hitPosition = backPosition;
+					hitNormal = backNormal;
+					hit.gap_hit = true;
 				}
 			}
 		}

@@ -557,6 +557,11 @@ class MCPRaycastHit
 	// Recasts past the excluded player's contacts (0 without one); the engine
 	// casts of this ray are recasts + 1.
 	int recasts;
+	// True when a reverse cast checked the span the recast steps passed.
+	bool reverse_check;
+	// True when the hit came from that reverse cast: pos is the obstacle's face
+	// toward to, so distance is long by at most the obstacle's depth.
+	bool gap_hit;
 
 	void MCPRaycastHit()
 	{
