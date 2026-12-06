@@ -109,10 +109,10 @@ WORKER_ERROR_CODES = frozenset(
 # from the first start. The sealed launcher ends each lifecycle child after 20 s and answers broker_child_failed for it,
 # while the daemon goes on with the start. Past this bound the worker stops the run and ends with worker_start_timeout.
 START_ANSWER_WAIT_S = 235.0
-# How often the worker reads the status while the daemon goes on with that start, and asks again for an ack that got
-# no answer. A start asked while the first goes on waits in the daemon for its operation lock, and holds it, once its
-# turn comes, ahead of the ack of the launch: the worker asks for a commit again only once the status shows the run
-# RUNNING, and for a direct start not at all.
+# How often the worker reads the status while the daemon goes on with that start, and while an ack that got no answer
+# waits there. A start or an ack asked while the first goes on waits in the daemon for its operation lock, and holds it,
+# once its turn comes, ahead of what the worker asks next: the worker asks for a commit again only once the status shows
+# the run RUNNING, for a direct start not at all, and for an ack not at all.
 START_STATUS_POLL_S = 2.0
 
 
@@ -1183,8 +1183,8 @@ def _unanswered(result: dict[str, object]) -> bool:
     return result.get("ok") is False and result.get("error") == "broker_child_failed"
 
 
-async def _launch_shown(broker: Broker, run_id: str, operation_id: str) -> str | None:
-    """How the daemon shows this launch: "STARTING" past its reservation, "RUNNING", or None for anything else.
+async def _launch_row(broker: Broker, run_id: str, operation_id: str) -> dict[str, object] | None:
+    """The row of this launch on the status: the one row of its run, with its operation. None for anything else.
 
     The status never waits for the operation lock that the daemon holds for the whole start of a server, so it answers
     while that start goes on.
@@ -1196,10 +1196,18 @@ async def _launch_shown(broker: Broker, run_id: str, operation_id: str) -> str |
     rows = [row for row in runs if isinstance(row, dict) and row.get("run_id") == run_id]
     if len(rows) != 1 or rows[0].get("launch_operation_id") != operation_id:
         return None
-    state = rows[0].get("state")
+    return rows[0]
+
+
+async def _launch_shown(broker: Broker, run_id: str, operation_id: str) -> str | None:
+    """How the daemon shows this launch: "STARTING" past its reservation, "RUNNING", or None for anything else."""
+    row = await _launch_row(broker, run_id, operation_id)
+    if row is None:
+        return None
+    state = row.get("state")
     if state == "RUNNING":
         return "RUNNING"
-    if state == "STARTING" and rows[0].get("starting_phase") != "reserved":
+    if state == "STARTING" and row.get("starting_phase") != "reserved":
         return "STARTING"
     return None
 
@@ -1364,22 +1372,21 @@ async def _start(
         )
         # 5930: the daemon shows a run RUNNING before the start that made it lets the operation lock go, a lock that is
         # one for all its runs, and the ack waits for that lock with no bound, past the 15 s that the lifecycle CLI
-        # gives it. While the status shows this launch RUNNING, the worker asks again for an ack that got no answer,
-        # within the time it gives the start. Each ack with no answer goes on waiting for the lock in the daemon, with
-        # its authorization of 15 s: it acks this launch if it gets the lock within them, the same as the daemon answers
-        # each ack of a launch it acked, and else answers lease_invalid and changes nothing.
+        # gives it. An ack with no answer goes on waiting there, authorized for as long as the lease lives (the 15 s
+        # that the daemon asks for each command only keep the lease alive that long), and acks this launch once it
+        # gets the lock. An ack asked again would wait there the same way and take the lock after the worker has moved
+        # on, ahead of the start of the client or of a stop. So while the status shows this launch RUNNING, the worker
+        # reads it until it shows the launch acknowledged, within the time it gives the start, and asks for no other ack.
         while _unanswered(ack):
-            if await _launch_shown(broker, target_run_id, operation_id) != "RUNNING":
+            row = await _launch_row(broker, target_run_id, operation_id)
+            if row is None or row.get("state") != "RUNNING":
                 break
-            if clock() >= answer_by:
+            if row.get("launch_acknowledged") is True:
+                ack = {"ok": True, "run_id": target_run_id, "state": "RUNNING"}
+            elif clock() >= answer_by:
                 raise _failed("worker_start_timeout")
-            await asyncio.sleep(START_STATUS_POLL_S)
-            ack = await _lifecycle(
-                broker,
-                "ack",
-                run_id=target_run_id,
-                operation_id=operation_id,
-            )
+            else:
+                await asyncio.sleep(START_STATUS_POLL_S)
         if not _successful_run(ack, target_run_id, "RUNNING"):
             # ah-starting-spawn-20261110: a same-session stop cancelled this
             # launch after its process spawned and before this ack.
