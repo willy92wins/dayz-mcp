@@ -17,6 +17,7 @@ Lifecycle (deliberately different from the embedded server.py):
 from __future__ import annotations
 
 import math
+import codecs
 import hashlib
 import json
 import os
@@ -307,11 +308,56 @@ def _noop(_message: str) -> None:
     return
 
 
+# Codecs that begin each text they encode with a byte order mark: a line encoded on its own would carry one.
+_CODECS_WITH_A_BOM = frozenset({"utf-8-sig", "utf-16", "utf-32"})
+
+
+def _write_log_line(message: str) -> None:
+    """The sink of the log when the config names none: one line to stderr (fb-20261205-235628-56db).
+
+    print(..., file=sys.stderr) holds the lock of the buffer under sys.stderr for as long as its write
+    blocks, and on a stderr that is a full pipe that nobody reads it blocks until somebody reads. A daemon
+    thread that logs then (the one that writes the line of the release drain, the run reaper, the input
+    sampler) still holds that lock while the process ends, and the flushes of stderr on the way out wait for
+    it: the one of logging at exit with no bound, so the process does not end until somebody reads the
+    pipe; the one of CPython at its very end for 1 s, and then CPython aborts the process ("Fatal Python
+    error: _enter_buffered_busy").
+
+    Here the line goes to the raw file under that buffer, which takes no lock: a write that blocks holds up
+    its own thread and nothing else, and the process ends with its code. The stream is flushed first, as
+    print flushes it: what another writer left in stderr without its newline goes out before the line, and
+    nothing of it stays behind for the flushes at exit to write. That flush takes the lock, and holds it
+    while it writes only when something is left to write. The bytes of the line are the ones print writes:
+    the encoding, the errors and the newline of the stream.
+
+    Only the stderr that CPython made (sys.__stderr__) goes this way, and not with a codec that begins each
+    text with a byte order mark. Any other stderr (one in memory, None, one that -u leaves unbuffered, one
+    that the program put in place, which keeps its own write) gets the line from print as before.
+    """
+    stream = sys.stderr
+    raw = getattr(getattr(stream, "buffer", None), "raw", None)
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    if raw is None or stream is not sys.__stderr__ or codecs.lookup(encoding).name in _CODECS_WITH_A_BOM:
+        print(message, file=stream, flush=True)
+        return
+    stream.flush()
+    text = message + "\n"
+    if os.linesep != "\n":
+        text = text.replace("\n", os.linesep)  # What the text layer of stderr writes for a newline here.
+    data = memoryview(text.encode(encoding, getattr(stream, "errors", None) or "strict"))
+    while data:
+        written = raw.write(data)
+        # None (a raw file that does not block, and is full) or 0 (one that took nothing): the rest is lost.
+        if not written:
+            return
+        data = data[written:]
+
+
 def _log_sink(config: Any) -> Callable[[str], None]:
     sink = getattr(config, "log_sink", None)
     if sink is not None:
         return sink
-    return lambda message: print(message, file=sys.stderr, flush=True)
+    return _write_log_line
 
 
 def _required_keyfile(config: Any) -> str:
@@ -2092,10 +2138,15 @@ def _run_daemon_body(
                 # A thread of its own writes the line: the log can block, so
                 # the caller returns at its budget whether it landed or not.
                 def write_drain_line() -> None:
-                    log(
-                        "DAEMON: the lease release drain had not ended "
-                        "by its deadline at exit"
-                    )
+                    try:
+                        log(
+                            "DAEMON: the lease release drain had not ended "
+                            "by its deadline at exit"
+                        )
+                    except Exception:
+                        # The line is lost. Left to threading.excepthook, its
+                        # traceback would go to stderr from this daemon thread.
+                        pass
 
                 log_thread = threading.Thread(
                     target=write_drain_line,
