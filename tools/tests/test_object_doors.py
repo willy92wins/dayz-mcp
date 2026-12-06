@@ -260,6 +260,7 @@ class ObjectDoorsEnforceContractTest(unittest.TestCase):
             "players_visibility=pos,radius\n"
             "scene_clear=scene_id\n"
             "scene_entities=scene_id\n"
+            "scene_raycast=from,ignore,intersect,method,radius,to,uid\n"
             "server_perf=window_s\n"
             "survivor_drive=heading,heading_set,mode,object_id,speed,speed_set\n"
             "survivor_drive_release=command_id,object_id\n"

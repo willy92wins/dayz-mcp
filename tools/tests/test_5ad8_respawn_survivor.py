@@ -102,6 +102,7 @@ SERVER_CONTRACT = {
     "players_visibility": ("pos", "radius"),
     "scene_clear": ("scene_id",),
     "scene_entities": ("scene_id",),
+    "scene_raycast": ("from", "ignore", "intersect", "method", "radius", "to", "uid"),
     "server_perf": ("window_s",),
     "survivor_drive": ("heading", "heading_set", "mode", "object_id", "speed", "speed_set"),
     "survivor_drive_release": ("command_id", "object_id"),

@@ -2018,7 +2018,7 @@ class DispatchPlayersLosConeTest(unittest.TestCase):
             'if (gapKind == "")',
             "hit = new MCPRaycastHit();",
             "LosConeCastRay(obsHead, rowTargetHead, obsPlayer, hit);",
-            "row.ray_hit = hit.hit;",
+            "row.ray_hit = hit.hit || hit.budget_exhausted;",
             "VectorToArray(hitPos, row.hit_pos);",
             "row.hit_pos_available = true;",
             "row.hit_distance_m = hit.distance;",
