@@ -691,6 +691,7 @@ class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
         state = loopback.ServerState("k", coordination=coordinator)
         stop, watchdog = _Stop(), _Watchdog()
         hook = patch.object(threading, "excepthook", lambda args: hooked.append(getattr(args.thread, "name", "?")))
+        earlier = set(threading.enumerate())
         with hook, _a_daemon(self, local, state, watchdog):
             running = _Call(lambda: daemon.run_daemon(_config(log), stop=stop))
             self.assertTrue(watchdog.installed.wait(SOON_S), "the daemon did not get to its wait")
@@ -699,9 +700,17 @@ class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
             stopping.set()
             stop.set()
             self.assertTrue(running.answered(LIMIT_S), "the daemon did not return")
+            # The thread that says the line can still be between said.append and its raise: the hook stays the
+            # patch until that thread ends.
+            for thread in set(threading.enumerate()) - earlier:
+                if thread.name == "dayz-mcp-release-drain-log":
+                    thread.join(LIMIT_S)
+                    self.assertFalse(thread.is_alive(), "the thread that says the line did not end")
             lets_go.set()
         self.assertEqual(running.answer, 0)
-        self.assertEqual(said, [DRAIN_LINE], "the daemon did not try to say that the drain had not ended, and only that")
+        self.assertEqual(
+            said, [DRAIN_LINE], "the daemon did not try to say that the drain had not ended, and only that"
+        )
         self.assertEqual(hooked, [], "what the log raised reached threading.excepthook")
         self.assertTrue(holding.answered(LIMIT_S), "the request did not end")
 
