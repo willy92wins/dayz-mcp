@@ -104,14 +104,15 @@ WORKER_ERROR_CODES = frozenset(
 ) | PRE_ADMISSION_REJECTION_CODES | LIFECYCLE_REJECTION_CODES | dayz_test_readiness.READINESS_ERROR_CODES
 
 
-# fb-20261205-235636-5930. How long the worker waits for the answer to the start of a server: the bound that the
-# lifecycle CLI gives a start (native-launchers/dayz-test-v1/src/app_main.py, its deadline for "start"). The sealed
-# launcher ends each lifecycle child after 20 s and answers broker_child_failed for it, while the daemon goes on with
-# the start. Past this bound the worker stops the run and ends with worker_start_timeout.
+# fb-20261205-235636-5930. How long the worker waits for the answer to the start of a server, and for its ack: the
+# bound that the lifecycle CLI gives a start (native-launchers/dayz-test-v1/src/app_main.py, its deadline for "start"),
+# from the first start. The sealed launcher ends each lifecycle child after 20 s and answers broker_child_failed for it,
+# while the daemon goes on with the start. Past this bound the worker stops the run and ends with worker_start_timeout.
 START_ANSWER_WAIT_S = 235.0
-# How often the worker reads the status while the daemon goes on with that start. It asks for the start again only
-# once the status shows the run RUNNING: a start asked while the first goes on waits in the daemon for its operation
-# lock, and holds it, once its turn comes, ahead of the ack of the launch.
+# How often the worker reads the status while the daemon goes on with that start, and asks again for an ack that got
+# no answer. A start asked while the first goes on waits in the daemon for its operation lock, and holds it, once its
+# turn comes, ahead of the ack of the launch: the worker asks for a commit again only once the status shows the run
+# RUNNING, and for a direct start not at all.
 START_STATUS_POLL_S = 2.0
 
 
@@ -1361,6 +1362,24 @@ async def _start(
             run_id=target_run_id,
             operation_id=operation_id,
         )
+        # 5930: the daemon shows a run RUNNING before the start that made it lets the operation lock go, a lock that is
+        # one for all its runs, and the ack waits for that lock with no bound, past the 15 s that the lifecycle CLI
+        # gives it. While the status shows this launch RUNNING, the worker asks again for an ack that got no answer,
+        # within the time it gives the start. Each ack with no answer goes on waiting for the lock in the daemon, with
+        # its authorization of 15 s: it acks this launch if it gets the lock within them, the same as the daemon answers
+        # each ack of a launch it acked, and else answers lease_invalid and changes nothing.
+        while _unanswered(ack):
+            if await _launch_shown(broker, target_run_id, operation_id) != "RUNNING":
+                break
+            if clock() >= answer_by:
+                raise _failed("worker_start_timeout")
+            await asyncio.sleep(START_STATUS_POLL_S)
+            ack = await _lifecycle(
+                broker,
+                "ack",
+                run_id=target_run_id,
+                operation_id=operation_id,
+            )
         if not _successful_run(ack, target_run_id, "RUNNING"):
             # ah-starting-spawn-20261110: a same-session stop cancelled this
             # launch after its process spawned and before this ack.
