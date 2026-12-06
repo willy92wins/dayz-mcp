@@ -82,8 +82,11 @@ class _SlowStartBroker(_Broker):
     lock go, and each ack that waited runs in turn, as ack_run does: the first acks the launch, which the status then
     shows (`launch_acknowledged`), and each one after it (`late_acks`) takes the lock again after the worker has moved
     on. A start of the client gets no answer while there are late acks: one of them held the lock past the child of
-    that start (P1-1 of the review of round 3). `stopped_running` counts the stops of the run once the daemon has made it
-    RUNNING.
+    that start (P1-1 of the review of round 3). With `let_go_at_stop`, the first start lets the lock go just before a
+    stop of the run reaches the daemon, so the acks that waited run first: the stop is then the stop of an acknowledged
+    run, which registers no cancel of the launch and waits for the lock, and it gets no answer while there are late
+    acks (P1-2 of the review of round 3). `stopped_running` counts the stops that stopped the run once the daemon had
+    made it RUNNING.
 
     A read of the status before the first start of the server (a build reads its reservation) shows the row reserved
     and does not count.
@@ -100,6 +103,7 @@ class _SlowStartBroker(_Broker):
         ack_room: int | None = None,
         lost_after_running: int = 0,
         held_reads: int | None = 0,
+        let_go_at_stop: bool = False,
     ) -> None:
         super().__init__()
         self.reads_left = reads
@@ -111,6 +115,7 @@ class _SlowStartBroker(_Broker):
         self.ack_room = ack_room
         self.lost_after_running = lost_after_running
         self.held_left = held_reads
+        self.let_go_at_stop = let_go_at_stop
         self.starts = 0
         self.reads = 0
         self.acks = 0
@@ -157,6 +162,14 @@ class _SlowStartBroker(_Broker):
         request = native_broker_protocol.decode_request(frame)
         command = request.payload.get("command")
         if command == "stop" and self.ended:
+            if self.let_go_at_stop and self._lock_held():
+                # The first start lets the lock go just before this stop reaches the daemon: the acks that waited run first.
+                self.held_left = 0
+                self._let_the_lock_go()
+            if self.late_acks:
+                # The launch is acked, so this stop waits for the lock, and a late ack holds it past the child of the stop.
+                self.requests.append(request)
+                return {"ok": False, "error": "broker_child_failed"}
             self.stopped_running += 1
         if command == "status":
             self.requests.append(request)
@@ -685,6 +698,25 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         stops = [item.payload.get("run_id") for item in broker.requests if item.payload.get("command") == "stop"]
         self.assertEqual(stops, [RUN_ID])
         self.assertEqual(commands[-1], "stop")
+
+    def test_at_its_bound_leaves_no_late_ack_to_hold_the_lock_ahead_of_its_stop(self) -> None:
+        # P1-2 of the review of round 3. The first start holds the lock past the bound of the worker and lets it go just
+        # before the stop of the cleanup reaches the daemon. The acks that waited run first: the first acks the launch,
+        # so the stop is that of an acknowledged run and waits for the lock. A late ack behind it would hold the lock past
+        # the child of the stop, and the release of the lease would leave the acknowledged server running, since it ends
+        # only the launches that were never acknowledged. With one ack, the stop gets the lock after it and stops the run.
+        broker = _SlowStartBroker(5, held_reads=None, let_go_at_stop=True)
+
+        with mock.patch.object(dayz_test_worker, "START_ANSWER_WAIT_S", 0.7, create=True):
+            with mock.patch.object(dayz_test_worker, "START_STATUS_POLL_S", 0.1, create=True):
+                with self.assertRaises(dayz_test_worker.DayzTestWorkerError) as raised:
+                    run_worker(_raw(), broker)
+
+        error = raised.exception
+        self.assertEqual(error.code, "worker_start_timeout")
+        self.assertEqual((broker.acks, broker.acknowledged, broker.late_acks), (1, True, 0))
+        self.assertEqual(broker.stopped_running, 1)
+        self.assertFalse(error.cleanup_degraded)
 
     def test_whose_run_the_status_does_not_show_in_progress_is_asked_for_twice_as_before(self) -> None:
         cases = {
