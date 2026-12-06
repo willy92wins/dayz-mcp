@@ -109,6 +109,10 @@ WORKER_ERROR_CODES = frozenset(
 # launcher ends each lifecycle child after 20 s and answers broker_child_failed for it, while the daemon goes on with
 # the start. Past this bound the worker stops the run and ends with worker_start_timeout.
 START_ANSWER_WAIT_S = 235.0
+# How often the worker reads the status while the daemon goes on with that start. It asks for the start again only
+# once the status shows the run RUNNING: a start asked while the first goes on waits in the daemon for its operation
+# lock, and holds it, once its turn comes, ahead of the ack of the launch.
+START_STATUS_POLL_S = 2.0
 
 
 _BUILD_COMPLETED: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -1178,8 +1182,8 @@ def _unanswered(result: dict[str, object]) -> bool:
     return result.get("ok") is False and result.get("error") == "broker_child_failed"
 
 
-async def _launch_begun(broker: Broker, run_id: str, operation_id: str) -> bool:
-    """Whether the daemon shows this launch begun: STARTING past its reservation, or RUNNING.
+async def _launch_shown(broker: Broker, run_id: str, operation_id: str) -> str | None:
+    """How the daemon shows this launch: "STARTING" past its reservation, "RUNNING", or None for anything else.
 
     The status never waits for the operation lock that the daemon holds for the whole start of a server, so it answers
     while that start goes on.
@@ -1187,12 +1191,16 @@ async def _launch_begun(broker: Broker, run_id: str, operation_id: str) -> bool:
     status = await _lifecycle(broker, "status", run_id=run_id)
     runs = status.get("runs")
     if not isinstance(runs, list):
-        return False
+        return None
     rows = [row for row in runs if isinstance(row, dict) and row.get("run_id") == run_id]
     if len(rows) != 1 or rows[0].get("launch_operation_id") != operation_id:
-        return False
+        return None
     state = rows[0].get("state")
-    return state == "RUNNING" or (state == "STARTING" and rows[0].get("starting_phase") != "reserved")
+    if state == "RUNNING":
+        return "RUNNING"
+    if state == "STARTING" and rows[0].get("starting_phase") != "reserved":
+        return "STARTING"
+    return None
 
 
 async def _stop_best_effort(broker: Broker, run_id: str) -> bool:
@@ -1290,11 +1298,18 @@ async def _start(
         ):
             result = await invoke_start()
             # 5930: a start that takes longer than a launcher child gets no answer, while the daemon goes on with it.
-            # The same start asked again waits in the daemon behind that one and gets its answer when it ends.
-            while _unanswered(result) and await _launch_begun(broker, target_run_id, operation_id):
+            # The worker reads the status until the daemon shows the run RUNNING, and then asks for the same start
+            # once more for its answer.
+            while _unanswered(result):
+                shown = await _launch_shown(broker, target_run_id, operation_id)
+                if shown is None:
+                    break
                 if clock() >= answer_by:
                     raise _failed("worker_start_timeout")
-                result = await invoke_start()
+                if shown == "RUNNING":
+                    result = await invoke_start()
+                else:
+                    await asyncio.sleep(START_STATUS_POLL_S)
         elif (
             operation_id is None
             and result.get("ok") is False
