@@ -99,8 +99,21 @@ WORKER_ERROR_CODES = frozenset(
         "starting_timeout",
         "worker_failed",
         "worker_identity_failed",
+        "worker_start_timeout",
     }
 ) | PRE_ADMISSION_REJECTION_CODES | LIFECYCLE_REJECTION_CODES | dayz_test_readiness.READINESS_ERROR_CODES
+
+
+# fb-20261205-235636-5930. How long the worker waits for the answer to the start of a server, and for its ack: the
+# bound that the lifecycle CLI gives a start (native-launchers/dayz-test-v1/src/app_main.py, its deadline for "start"),
+# from the first start. The sealed launcher ends each lifecycle child after 20 s and answers broker_child_failed for it,
+# while the daemon goes on with the start. Past this bound the worker stops the run and ends with worker_start_timeout.
+START_ANSWER_WAIT_S = 235.0
+# How often the worker reads the status while the daemon goes on with that start, and while an ack that got no answer
+# waits there. A start or an ack asked while the first goes on waits in the daemon for its operation lock, and holds it,
+# once its turn comes, ahead of what the worker asks next: the worker asks for a commit again only once the status shows
+# the run RUNNING, for a direct start not at all, and for an ack not at all.
+START_STATUS_POLL_S = 2.0
 
 
 _BUILD_COMPLETED: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -1165,6 +1178,40 @@ def _running_role_pids(
     return frozenset(pids)
 
 
+def _unanswered(result: dict[str, object]) -> bool:
+    """The launcher's answer for a lifecycle child that gave none (one it ended at its deadline), not the daemon's."""
+    return result.get("ok") is False and result.get("error") == "broker_child_failed"
+
+
+async def _launch_row(broker: Broker, run_id: str, operation_id: str) -> dict[str, object] | None:
+    """The row of this launch on the status: the one row of its run, with its operation. None for anything else.
+
+    The status never waits for the operation lock that the daemon holds for the whole start of a server, so it answers
+    while that start goes on.
+    """
+    status = await _lifecycle(broker, "status", run_id=run_id)
+    runs = status.get("runs")
+    if not isinstance(runs, list):
+        return None
+    rows = [row for row in runs if isinstance(row, dict) and row.get("run_id") == run_id]
+    if len(rows) != 1 or rows[0].get("launch_operation_id") != operation_id:
+        return None
+    return rows[0]
+
+
+async def _launch_shown(broker: Broker, run_id: str, operation_id: str) -> str | None:
+    """How the daemon shows this launch: "STARTING" past its reservation, "RUNNING", or None for anything else."""
+    row = await _launch_row(broker, run_id, operation_id)
+    if row is None:
+        return None
+    state = row.get("state")
+    if state == "RUNNING":
+        return "RUNNING"
+    if state == "STARTING" and row.get("starting_phase") != "reserved":
+        return "STARTING"
+    return None
+
+
 async def _stop_best_effort(broker: Broker, run_id: str) -> bool:
     try:
         result = await _lifecycle(broker, "stop", run_id=run_id)
@@ -1231,6 +1278,8 @@ async def _start(
                 request=request,
             )
 
+        clock = asyncio.get_running_loop().time
+        answer_by = clock() + START_ANSWER_WAIT_S
         try:
             result = await invoke_start()
         except DayzTestWorkerError:
@@ -1257,6 +1306,25 @@ async def _start(
             STEAM_PREPARATION_REJECTION_CODES | {"storage_recovery_required"}
         ):
             result = await invoke_start()
+            # 5930: a start that takes longer than a launcher child gets no answer, while the daemon goes on with it.
+            # The worker reads the status until the daemon shows the run RUNNING. A direct start asked again then
+            # would wait in the daemon for the operation lock, which the first start still holds when the run turns
+            # RUNNING, and hold it ahead of the ack: the worker takes that row for the answer that the daemon gives the
+            # retry of a RUNNING launch. A commit it asks for once more: the daemon answers the commit of a RUNNING
+            # run without the lock, with what is left of its reservation.
+            while _unanswered(result):
+                shown = await _launch_shown(broker, target_run_id, operation_id)
+                if shown is None:
+                    break
+                if clock() >= answer_by:
+                    raise _failed("worker_start_timeout")
+                if shown == "RUNNING":
+                    if reserved is None:
+                        result = {"ok": True, "run_id": target_run_id, "state": "RUNNING"}
+                    else:
+                        result = await invoke_start()
+                else:
+                    await asyncio.sleep(START_STATUS_POLL_S)
         elif (
             operation_id is None
             and result.get("ok") is False
@@ -1302,6 +1370,23 @@ async def _start(
             run_id=target_run_id,
             operation_id=operation_id,
         )
+        # 5930: the daemon shows a run RUNNING before the start that made it lets the operation lock go, a lock that is
+        # one for all its runs, and the ack waits for that lock with no bound, past the 15 s that the lifecycle CLI
+        # gives it. An ack with no answer goes on waiting there, authorized for as long as the lease lives (the 15 s
+        # that the daemon asks for each command only keep the lease alive that long), and acks this launch once it
+        # gets the lock. An ack asked again would wait there the same way and take the lock after the worker has moved
+        # on, ahead of the start of the client or of a stop. So while the status shows this launch RUNNING, the worker
+        # reads it until it shows the launch acknowledged, within the time it gives the start, and asks for no other ack.
+        while _unanswered(ack):
+            row = await _launch_row(broker, target_run_id, operation_id)
+            if row is None or row.get("state") != "RUNNING":
+                break
+            if row.get("launch_acknowledged") is True:
+                ack = {"ok": True, "run_id": target_run_id, "state": "RUNNING"}
+            elif clock() >= answer_by:
+                raise _failed("worker_start_timeout")
+            else:
+                await asyncio.sleep(START_STATUS_POLL_S)
         if not _successful_run(ack, target_run_id, "RUNNING"):
             # ah-starting-spawn-20261110: a same-session stop cancelled this
             # launch after its process spawned and before this ack.
