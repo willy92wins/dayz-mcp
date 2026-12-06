@@ -662,6 +662,58 @@ class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
         self.assertEqual(said, [DRAIN_LINE], "the daemon did not say that the drain had not ended, and only that")
         self.assertTrue(holding.answered(LIMIT_S), "the request did not end")
 
+    def test_and_a_log_that_fails_on_the_line_of_its_drain_reaches_no_hook_of_the_threads(self) -> None:
+        """fb-20261205-235628-56db. As above, but the log fails on the line that the stop writes instead of holding it,
+        as one whose stream was closed. The thread that writes the line loses it: what failed does not reach
+        threading.excepthook, which would print its traceback to stderr from a daemon thread. The daemon returns 0."""
+        local, root = _folder(self), _folder(self)
+        _rests(self)
+        held = threading.Event()  # A request holds the lock of the coordinator.
+        lets_go = threading.Event()  # That request lets the lock go.
+        stopping = threading.Event()  # From here on the log of the daemon fails.
+        self.addCleanup(lets_go.set)
+        said: list[str] = []
+        hooked: list[str] = []
+
+        def log(message: str) -> None:
+            if stopping.is_set():
+                said.append(message)
+                raise ValueError("I/O operation on closed file.")
+
+        box = _Box(root, cleanup_limit_s=CLEANUP_LIMIT_S)
+        coordinator = box.coordinator
+
+        def holds() -> None:
+            with coordinator._condition:
+                held.set()
+                lets_go.wait(3 * LIMIT_S)
+
+        state = loopback.ServerState("k", coordination=coordinator)
+        stop, watchdog = _Stop(), _Watchdog()
+        hook = patch.object(threading, "excepthook", lambda args: hooked.append(getattr(args.thread, "name", "?")))
+        earlier = set(threading.enumerate())
+        with hook, _a_daemon(self, local, state, watchdog):
+            running = _Call(lambda: daemon.run_daemon(_config(log), stop=stop))
+            self.assertTrue(watchdog.installed.wait(SOON_S), "the daemon did not get to its wait")
+            holding = _Call(holds)  # A request of some session.
+            self.assertTrue(held.wait(SOON_S), "nobody holds the lock of the coordinator")
+            stopping.set()
+            stop.set()
+            self.assertTrue(running.answered(LIMIT_S), "the daemon did not return")
+            # The thread that says the line can still be between said.append and its raise: the hook stays the
+            # patch until that thread ends.
+            for thread in set(threading.enumerate()) - earlier:
+                if thread.name == "dayz-mcp-release-drain-log":
+                    thread.join(LIMIT_S)
+                    self.assertFalse(thread.is_alive(), "the thread that says the line did not end")
+            lets_go.set()
+        self.assertEqual(running.answer, 0)
+        self.assertEqual(
+            said, [DRAIN_LINE], "the daemon did not try to say that the drain had not ended, and only that"
+        )
+        self.assertEqual(hooked, [], "what the log raised reached threading.excepthook")
+        self.assertTrue(holding.answered(LIMIT_S), "the request did not end")
+
 
 if __name__ == "__main__":
     unittest.main()
