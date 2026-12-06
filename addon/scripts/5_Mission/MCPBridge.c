@@ -21,14 +21,14 @@ class MCPBridge : Managed
 	protected const int TELEMETRY_JSONL_DEFAULT_MAX_LINES = 64;
 	protected const int MAX_JSONL_LINE_CHARS = 4096;
 	protected const float RAYCAST_MAX_RADIUS = 5.0;
-	// scene_raycast leaves the body its ray starts in: the nearest player whose chest is within
-	// RAYCAST_SELF_ORIGIN_MAX_M of the ray's origin is the caller itself, and a ray from its head must
-	// not hit it at 0.004 m. The bullet path steps RAYCAST_SELF_STEP_M past each hit on
-	// the player or on what it wears, carries or holds, up to RAYCAST_SELF_SKIP_MAX times.
-	protected const float RAYCAST_SELF_ORIGIN_MAX_M = 1.5;
-	protected const float RAYCAST_SELF_CHEST_M = 0.9;
-	protected const float RAYCAST_SELF_STEP_M = 0.02;
-	protected const int RAYCAST_SELF_SKIP_MAX = 8;
+	// scene_raycast excludes a player only when ignore="player" and uid names that
+	// player (PlayerIdentity.GetPlainId()). The default empty ignore excludes no
+	// one, so a nearby player stays a hit. Attachments and the item in hands follow
+	// that player. After a self contact the ray continues from RAYCAST_SELF_STEP_M
+	// past it, up to RAYCAST_SELF_SKIP_MAX times, and every reported distance is
+	// from the original from.
+	protected const float RAYCAST_SELF_STEP_M = 0.001;
+	protected const int RAYCAST_SELF_SKIP_MAX = 512;
 	protected const float TELEMETRY_OBJECT_AT_MAX_RADIUS = 50.0;
 	protected const int TELEMETRY_MOD_MAX_CLASSES = 8;
 	protected const int TELEMETRY_MOD_MAX_FIELDS = 32;
@@ -3714,7 +3714,13 @@ class MCPBridge : Managed
 			method = "rvproxy";
 		}
 
-		Object ignore = ResolveRaycastIgnore(command.args, validation.from);
+		Object ignore = ResolveRaycastIgnore(command.args);
+		if (command.args.ignore == "player" && !ignore)
+		{
+			result.ok = false;
+			result.error = "player_not_found";
+			return true;
+		}
 		MCPRaycastHit hit = new MCPRaycastHit();
 		hit.method = method;
 
@@ -7835,6 +7841,11 @@ class MCPBridge : Managed
 			validation.error = "bad_args";
 			return validation;
 		}
+		if (args.ignore == "player" && args.uid == "")
+		{
+			validation.error = "bad_args";
+			return validation;
+		}
 
 		validation.from = Vector(fromX, fromY, fromZ);
 		validation.to = Vector(toX, toY, toZ);
@@ -8226,53 +8237,28 @@ class MCPBridge : Managed
 		return encoded;
 	}
 
-	// The player the ray belongs to: the one whose chest is nearest to its origin. ignore=player
-	// names it at any distance; an empty ignore names it only when the origin is inside its body
-	// (RAYCAST_SELF_ORIGIN_MAX_M), so a ray that starts away from every player still hits one.
-	protected Object ResolveRaycastIgnore(MCPArgs args, vector origin)
+	// The player to exclude, only when the caller asked: ignore="player" and uid
+	// is that player's PlayerIdentity.GetPlainId(). An empty ignore excludes no
+	// one, even when the ray starts on a player. Nearby players stay hits. In MP
+	// the old nearest-chest heuristic could name someone else; identity does not.
+	protected Object ResolveRaycastIgnore(MCPArgs args)
 	{
 		if (!args)
 		{
 			return null;
 		}
 
-		m_Players.Clear();
-		GetGame().GetPlayers(m_Players);
-		Man nearest = null;
-		float nearestDistanceSq = float.MAX;
-		int i = 0;
-		while (i < m_Players.Count())
-		{
-			Man candidate = m_Players.Get(i);
-			if (candidate)
-			{
-				float candidateDistanceSq = vector.DistanceSq(origin, candidate.GetPosition() + Vector(0.0, RAYCAST_SELF_CHEST_M, 0.0));
-				if (candidateDistanceSq < nearestDistanceSq)
-				{
-					nearestDistanceSq = candidateDistanceSq;
-					nearest = candidate;
-				}
-			}
-
-			i = i + 1;
-		}
-
-		if (!nearest)
+		if (args.ignore != "player")
 		{
 			return null;
 		}
 
-		if (args.ignore == "player")
+		if (args.uid == "")
 		{
-			return nearest;
+			return null;
 		}
 
-		if (nearestDistanceSq <= RAYCAST_SELF_ORIGIN_MAX_M * RAYCAST_SELF_ORIGIN_MAX_M)
-		{
-			return nearest;
-		}
-
-		return null;
+		return FindHumanByUid(args.uid);
 	}
 
 	// True when obj is the player or anything on it: worn, in its inventory or in its
@@ -8306,70 +8292,123 @@ class MCPBridge : Managed
 
 	protected void PopulateRaycastRVProxy(MCPRaycastValidation validation, Object ignore, MCPRaycastHit hit)
 	{
-		RaycastRVParams rvParams = new RaycastRVParams(validation.from, validation.to, ignore, validation.radius);
-		rvParams.type = validation.intersect_type;
+		float totalLength = vector.Distance(validation.from, validation.to);
+		vector origin = validation.from;
+		bool settled = false;
+		int skipped = 0;
+		hit.hit = false;
 
-		array<ref RaycastRVResult> results = new array<ref RaycastRVResult>();
-		bool ok = DayZPhysics.RaycastRVProxy(rvParams, results);
-		int bestIndex = -1;
-		float bestDistanceSq = float.MAX;
-		int i = 0;
-		while (i < results.Count())
+		while (!settled)
 		{
-			RaycastRVResult current = results.Get(i);
-			// The ray's first hit that is not the player: ignore is the player when the
-			// caller asked for it or the ray starts in its body, and what it wears, carries
-			// or holds is the player's too.
-			if (current && !IsRaycastSelfHit(current.obj, ignore) && !(current.hierLevel > 0 && IsRaycastSelfHit(current.parent, ignore)))
+			RaycastRVParams rvParams = new RaycastRVParams(origin, validation.to, ignore, validation.radius);
+			rvParams.type = validation.intersect_type;
+
+			array<ref RaycastRVResult> results = new array<ref RaycastRVResult>();
+			bool ok = DayZPhysics.RaycastRVProxy(rvParams, results);
+			int bestIndex = -1;
+			float bestDistanceSq = float.MAX;
+			int selfIndex = -1;
+			float selfDistanceSq = float.MAX;
+			int i = 0;
+			while (i < results.Count())
 			{
-				float distanceSq = vector.DistanceSq(validation.from, current.pos);
-				if (distanceSq < bestDistanceSq)
+				RaycastRVResult current = results.Get(i);
+				if (current)
 				{
-					bestDistanceSq = distanceSq;
-					bestIndex = i;
+					// Contacts already behind the current origin are from an earlier
+					// self hit that was filtered; do not recast from them again.
+					vector back = current.pos - origin;
+					vector ahead = validation.to - validation.from;
+					float along = (back[0] * ahead[0]) + (back[1] * ahead[1]) + (back[2] * ahead[2]);
+					if (along >= 0.0)
+					{
+						float distanceSq = vector.DistanceSq(origin, current.pos);
+						bool isSelf = IsRaycastSelfHit(current.obj, ignore) || (current.hierLevel > 0 && IsRaycastSelfHit(current.parent, ignore));
+						if (isSelf)
+						{
+							if (distanceSq < selfDistanceSq)
+							{
+								selfDistanceSq = distanceSq;
+								selfIndex = i;
+							}
+						}
+						else if (distanceSq < bestDistanceSq)
+						{
+							bestDistanceSq = distanceSq;
+							bestIndex = i;
+						}
+					}
 				}
+
+				i = i + 1;
 			}
 
-			i = i + 1;
-		}
+			if (ok && bestIndex >= 0)
+			{
+				RaycastRVResult rayHit = results.Get(bestIndex);
+				if (!rayHit)
+				{
+					settled = true;
+				}
+				else
+				{
+					hit.hit = true;
+					VectorToArray(rayHit.pos, hit.pos);
+					VectorToArray(rayHit.dir, hit.normal);
+					hit.distance = vector.Distance(validation.from, rayHit.pos);
+					hit.component = rayHit.component;
+					hit.hier_level = rayHit.hierLevel;
+					hit.entry = rayHit.entry;
+					hit.exit = rayHit.exit;
 
-		if (!ok || bestIndex < 0)
-		{
-			hit.hit = false;
-			return;
-		}
+					if (rayHit.obj)
+					{
+						hit.object_type = rayHit.obj.GetType();
+						hit.object_class = rayHit.obj.ClassName();
+					}
 
-		RaycastRVResult rayHit = results.Get(bestIndex);
-		if (!rayHit)
-		{
-			hit.hit = false;
-			return;
-		}
+					if (rayHit.hierLevel > 0 && rayHit.parent)
+					{
+						hit.parent_type = rayHit.parent.GetType();
+					}
 
-		hit.hit = true;
-		VectorToArray(rayHit.pos, hit.pos);
-		VectorToArray(rayHit.dir, hit.normal);
-		hit.distance = vector.Distance(validation.from, rayHit.pos);
-		hit.component = rayHit.component;
-		hit.hier_level = rayHit.hierLevel;
-		hit.entry = rayHit.entry;
-		hit.exit = rayHit.exit;
+					if (rayHit.surface)
+					{
+						hit.surface_name = rayHit.surface.GetName();
+						hit.surface_type = rayHit.surface.GetSurfaceType();
+					}
 
-		if (rayHit.obj)
-		{
-			hit.object_type = rayHit.obj.GetType();
-			hit.object_class = rayHit.obj.ClassName();
-		}
-
-		if (rayHit.hierLevel > 0 && rayHit.parent)
-		{
-			hit.parent_type = rayHit.parent.GetType();
-		}
-
-		if (rayHit.surface)
-		{
-			hit.surface_name = rayHit.surface.GetName();
-			hit.surface_type = rayHit.surface.GetSurfaceType();
+					settled = true;
+				}
+			}
+			else if (ok && selfIndex >= 0 && totalLength > 0.0)
+			{
+				// rvproxy often returns only the nearest contact. If that is the
+				// excluded player, recast from just past it or the wall behind is lost
+				// and hit=false.
+				RaycastRVResult selfHit = results.Get(selfIndex);
+				skipped = skipped + 1;
+				if (selfHit && skipped <= RAYCAST_SELF_SKIP_MAX)
+				{
+					origin = selfHit.pos + ((validation.to - validation.from).Normalized() * RAYCAST_SELF_STEP_M);
+					if (vector.Distance(validation.from, origin) < totalLength)
+					{
+						settled = false;
+					}
+					else
+					{
+						settled = true;
+					}
+				}
+				else
+				{
+					settled = true;
+				}
+			}
+			else
+			{
+				settled = true;
+			}
 		}
 	}
 
@@ -8398,7 +8437,7 @@ class MCPBridge : Managed
 				ok = false;
 				if (skipped <= RAYCAST_SELF_SKIP_MAX && totalLength > 0.0)
 				{
-					origin = hitPosition + ((validation.to - validation.from) * (RAYCAST_SELF_STEP_M / totalLength));
+					origin = hitPosition + ((validation.to - validation.from).Normalized() * RAYCAST_SELF_STEP_M);
 					if (vector.Distance(validation.from, origin) < totalLength)
 					{
 						settled = false;
@@ -8415,14 +8454,7 @@ class MCPBridge : Managed
 
 		VectorToArray(hitPosition, hit.pos);
 		VectorToArray(hitNormal, hit.normal);
-		if (skipped == 0)
-		{
-			hit.distance = hitFraction * vector.Distance(validation.from, validation.to);
-		}
-		else
-		{
-			hit.distance = vector.Distance(validation.from, hitPosition);
-		}
+		hit.distance = vector.Distance(validation.from, hitPosition);
 		if (hitObject)
 		{
 			hit.object_type = hitObject.GetType();

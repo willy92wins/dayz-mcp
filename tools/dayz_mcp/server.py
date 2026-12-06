@@ -10701,11 +10701,14 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "semantics are established (vanilla names it a collision position). "
             "With method='bullet', the implementation performs a raycast and "
             "does not use radius. "
-            "The ray never answers with the caller itself: a hit on the "
-            "player whose chest is nearest to from, or on anything it wears, "
-            "carries or holds, is skipped and the first other hit is the "
-            "answer. An empty ignore does this only when from is within 1.5 m "
-            "of that player's chest; ignore='player' does it at any distance. "
+            "The ray excludes a player only when ignore='player' and uid "
+            "names that player (PlayerIdentity.GetPlainId()): that player, "
+            "and anything it wears, carries or holds, is skipped and the "
+            "first other hit is the answer, with every distance measured "
+            "from the original from. The default empty ignore is the "
+            "opt-out and excludes no one, so a nearby player stays a hit. "
+            "ignore='player' without uid is refused; a uid that is not "
+            "connected is player_not_found. "
             "A reported floor experiment suggested a sweep-centre offset for "
             "that geometry; that interpretation is not promised for all "
             "surfaces, and engine measurements are required before any "
@@ -10717,6 +10720,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         to: list[StrictFloat],
         method: str = "rvproxy",
         ignore: str = "",
+        uid: str = "",
         radius: StrictFloat = 0.05,
         intersect: str = "view",
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
@@ -10742,6 +10746,18 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             raise ToolError(
                 _bad_args("ignore", ignore, "be empty or 'player'")
             )
+        if not isinstance(uid, str):
+            raise ToolError(_bad_args("uid", uid, "be a string"))
+        if ignore == "player" and not uid.strip():
+            raise ToolError(
+                _bad_args(
+                    "uid",
+                    uid,
+                    "name the player to exclude when ignore is 'player'",
+                )
+            )
+        if uid != "":
+            args["uid"] = uid
         if intersect not in {"view", "fire", "geom", "ifire"}:
             raise ToolError(
                 _bad_args(
@@ -10899,7 +10915,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             return await runtime.call_bridge("surface_query", args, "server", _timeout(timeout_s))
 
     # Mutating teleport of a connected player.
-    async def _surface_clearance(pos: list[float], timeout: float) -> dict[str, Any] | None:
+    async def _surface_clearance(pos: list[float], timeout: float, uid: str) -> dict[str, Any] | None:
         """Covered-column check for a surface landing; None means clear to land.
 
         Mirrors the certified site gate probe (g0_site_gate.canopy_gate): surface Y
@@ -10936,10 +10952,12 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 "from": [x, surface_y + CLEARANCE_PROBE_UP_M, z],
                 "to": [x, surface_y - CLEARANCE_PROBE_DOWN_M, z],
                 "method": "rvproxy",
-                # The probe must ignore players: the column often contains the
-                # very player being teleported, and the ray hits their head at
-                # dy ~1.67 m (measured, multi-agent run 2026-08-24).
+                # The probe must ignore the teleported player (the column
+                # often contains them, and the ray hits their head at
+                # dy ~1.67 m, measured 2026-08-24). Name that player by uid;
+                # a nearer other player in the column must still be a hit.
                 "ignore": "player",
+                "uid": uid,
                 "radius": 0.05,
                 "intersect": "geom",
             },
@@ -11049,7 +11067,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         ),
                     }
             if not skip_clearance_check:
-                refusal = await _surface_clearance(args["pos"], _timeout(timeout_s))
+                refusal = await _surface_clearance(args["pos"], _timeout(timeout_s), uid)
                 if refusal is not None:
                     return refusal
             return await runtime.call_bridge("player_teleport", args, "server", _timeout(timeout_s))

@@ -2820,15 +2820,29 @@ _COMMAND_ARG_SCHEMAS: dict[str, _CommandSchema] = {
     "scene_raycast": _command_schema(
         _schema_variant(
             required=("from", "to", "method", "ignore", "radius", "intersect"),
+            optional=("uid",),
             validators={
                 "from": _is_real_vector3,
                 "to": _is_real_vector3,
                 "method": _one_of("rvproxy", "bullet"),
-                "ignore": _one_of("", "player"),
+                "ignore": _one_of(""),
                 "radius": _SAFE_NON_NEGATIVE_REAL,
                 "intersect": _one_of("view", "fire", "geom", "ifire"),
+                "uid": _is_non_empty_string,
             },
-        )
+        ),
+        _schema_variant(
+            required=("from", "to", "method", "ignore", "radius", "intersect", "uid"),
+            validators={
+                "from": _is_real_vector3,
+                "to": _is_real_vector3,
+                "method": _one_of("rvproxy", "bullet"),
+                "ignore": _one_of("player"),
+                "radius": _SAFE_NON_NEGATIVE_REAL,
+                "intersect": _one_of("view", "fire", "geom", "ifire"),
+                "uid": _is_non_empty_string,
+            },
+        ),
     ),
     # object_at also carries wait_for(entity_state)'s probe (_entity_wait_request).
     # The variants stay closed. _validate_telemetry_read_args applies them first,

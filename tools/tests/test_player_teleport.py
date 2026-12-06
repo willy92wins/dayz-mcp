@@ -190,6 +190,7 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.args[1]["to"], [7500.0, 5.0, 7500.0])
         self.assertEqual(second.args[1]["intersect"], "geom")
         self.assertEqual(second.args[1]["ignore"], "player")
+        self.assertEqual(second.args[1]["uid"], "player-1")
         self.assertEqual(third.args[0], COMMAND)
 
     async def test_covered_column_refuses_without_teleporting(self) -> None:
