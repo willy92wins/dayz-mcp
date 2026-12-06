@@ -99,8 +99,16 @@ WORKER_ERROR_CODES = frozenset(
         "starting_timeout",
         "worker_failed",
         "worker_identity_failed",
+        "worker_start_timeout",
     }
 ) | PRE_ADMISSION_REJECTION_CODES | LIFECYCLE_REJECTION_CODES | dayz_test_readiness.READINESS_ERROR_CODES
+
+
+# fb-20261205-235636-5930. How long the worker waits for the answer to the start of a server: the bound that the
+# lifecycle CLI gives a start (native-launchers/dayz-test-v1/src/app_main.py, its deadline for "start"). The sealed
+# launcher ends each lifecycle child after 20 s and answers broker_child_failed for it, while the daemon goes on with
+# the start. Past this bound the worker stops the run and ends with worker_start_timeout.
+START_ANSWER_WAIT_S = 235.0
 
 
 _BUILD_COMPLETED: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -1165,6 +1173,28 @@ def _running_role_pids(
     return frozenset(pids)
 
 
+def _unanswered(result: dict[str, object]) -> bool:
+    """The launcher's answer for a lifecycle child that gave none (one it ended at its deadline), not the daemon's."""
+    return result.get("ok") is False and result.get("error") == "broker_child_failed"
+
+
+async def _launch_begun(broker: Broker, run_id: str, operation_id: str) -> bool:
+    """Whether the daemon shows this launch begun: STARTING past its reservation, or RUNNING.
+
+    The status never waits for the operation lock that the daemon holds for the whole start of a server, so it answers
+    while that start goes on.
+    """
+    status = await _lifecycle(broker, "status", run_id=run_id)
+    runs = status.get("runs")
+    if not isinstance(runs, list):
+        return False
+    rows = [row for row in runs if isinstance(row, dict) and row.get("run_id") == run_id]
+    if len(rows) != 1 or rows[0].get("launch_operation_id") != operation_id:
+        return False
+    state = rows[0].get("state")
+    return state == "RUNNING" or (state == "STARTING" and rows[0].get("starting_phase") != "reserved")
+
+
 async def _stop_best_effort(broker: Broker, run_id: str) -> bool:
     try:
         result = await _lifecycle(broker, "stop", run_id=run_id)
@@ -1231,6 +1261,8 @@ async def _start(
                 request=request,
             )
 
+        clock = asyncio.get_running_loop().time
+        answer_by = clock() + START_ANSWER_WAIT_S
         try:
             result = await invoke_start()
         except DayzTestWorkerError:
@@ -1257,6 +1289,12 @@ async def _start(
             STEAM_PREPARATION_REJECTION_CODES | {"storage_recovery_required"}
         ):
             result = await invoke_start()
+            # 5930: a start that takes longer than a launcher child gets no answer, while the daemon goes on with it.
+            # The same start asked again waits in the daemon behind that one and gets its answer when it ends.
+            while _unanswered(result) and await _launch_begun(broker, target_run_id, operation_id):
+                if clock() >= answer_by:
+                    raise _failed("worker_start_timeout")
+                result = await invoke_start()
         elif (
             operation_id is None
             and result.get("ok") is False
