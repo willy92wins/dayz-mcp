@@ -12,6 +12,9 @@ launch (round 1 of the review of #517). So does a direct start asked once the st
 shows it RUNNING before the first start lets the lock go (round 2). For a direct start the worker takes that row of the
 status for its answer: it is what the daemon answers a direct start of a launch it made RUNNING. A commit it asks for once
 more, as the daemon answers the commit of a run it made RUNNING without the lock, with what is left of the reservation.
+The first start can then still hold the lock, which is one for all the runs of the daemon, and the ack waits for it
+there with no bound, past the 15 s that the lifecycle CLI gives it. While the status shows the launch RUNNING, the
+worker asks again for an ack that got no answer, within the time it gives the start (round 3).
 
 Fake: the broker, as a daemon that ends the start of the server once its status has been read a number of times. Until
 then each start of the server gets no answer (broker_child_failed) and the status shows the run of that start in
@@ -44,6 +47,7 @@ OTHER_RUN_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 # The fake answers no more starts or reads of the status than these: a worker that does not stop asking fails here.
 MOST_STARTS = 50
 MOST_READS = 2000
+MOST_ACKS = 50
 # The row the status shows for the run while the daemon makes it: a direct start, and a commit.
 STARTING = {"state": "STARTING", "starting_phase": None}
 SPAWNING = {"state": "STARTING", "starting_phase": "spawning"}
@@ -65,8 +69,12 @@ class _SlowStartBroker(_Broker):
     `queued` counts the starts of the server that are still in the daemon when their child has ended: those asked while
     the daemon made the first one, and the direct ones among the `lost_after_running`. Each of them waits in the
     daemon for the operation lock and holds it, once its turn comes, while the ack needs it. With `ack_room`, an ack
-    behind more of them than that gets no answer either. `stopped_running` counts the stops of the run once the daemon
-    has made it RUNNING.
+    behind more of them than that gets no answer either. `held_acks` acks get no answer: the first start still holds
+    the lock after RUNNING. An ack with no answer goes on waiting for the lock in the daemon (`pending_acks`). It has
+    the authorization of 15 s that the daemon gives each command (process_lifecycle.py, _authorize): if it gets the lock
+    within them it acks this launch, as the daemon answers each ack of a launch it acked the same (ack_run), and else it
+    answers lease_invalid and changes nothing. `stopped_running` counts the stops of the run once the daemon has made it
+    RUNNING.
 
     A read of the status before the first start of the server (a build reads its reservation) shows the row reserved
     and does not count.
@@ -82,6 +90,7 @@ class _SlowStartBroker(_Broker):
         others: tuple[dict[str, object], ...] = (),
         ack_room: int | None = None,
         lost_after_running: int = 0,
+        held_acks: int = 0,
     ) -> None:
         super().__init__()
         self.reads_left = reads
@@ -92,9 +101,12 @@ class _SlowStartBroker(_Broker):
         self.status_lost = status_lost
         self.ack_room = ack_room
         self.lost_after_running = lost_after_running
+        self.held_acks = held_acks
         self.starts = 0
         self.reads = 0
+        self.acks = 0
         self.queued = 0
+        self.pending_acks = 0
         self.stopped_running = 0
         self.operation: str | None = None
         self.ended = False
@@ -152,9 +164,18 @@ class _SlowStartBroker(_Broker):
                 return {"ok": False, "error": "broker_child_failed"}
             row = self._row()
             return {"runs": self.others + ([] if row is None else [row])}
-        if command == "ack" and self.ack_room is not None and self.queued > self.ack_room:
-            self.requests.append(request)
-            return {"ok": False, "error": "broker_child_failed"}
+        if command == "ack":
+            self.acks += 1
+            if self.acks > MOST_ACKS:
+                raise AssertionError("the worker did not stop asking for the ack")
+            behind = self.ack_room is not None and self.queued > self.ack_room
+            if behind or self.held_acks:
+                # It waited in the daemon for the operation lock past its time, and stays there.
+                if not behind:
+                    self.held_acks -= 1
+                self.pending_acks += 1
+                self.requests.append(request)
+                return {"ok": False, "error": "broker_child_failed"}
         if command == "start":
             body = json.loads(request.stdin)
             spawn = body.get("spawn_request")
@@ -267,6 +288,14 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         )
         return result, waits
 
+    def _build_outcome(self, broker: _Broker, **changes: object) -> tuple[object, list[tuple[object, object, object]]]:
+        """Run the worker with a build: its exit code, or the code it failed with, and its lifecycle commands."""
+        try:
+            result, _waits = self._build_and_run(broker, **changes)
+        except dayz_test_worker.DayzTestWorkerError as error:
+            return error.code, _lifecycle(broker)
+        return result.exit_code, _lifecycle(broker)
+
     def test_reads_the_status_until_the_run_is_running_and_takes_that_for_its_answer(self) -> None:
         broker = _SlowStartBroker(3)
 
@@ -308,6 +337,69 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         self.assertEqual(_outcome(broker), (0, ["start", "start", "status", "status", "status", "ack"]))
         self.assertEqual(broker.queued, 1)
         self.assertEqual(broker.stopped_running, 0)
+
+    def test_asks_for_the_ack_again_while_the_first_start_holds_the_lock_after_running(self) -> None:
+        # Round 3. The daemon shows the run RUNNING (process_lifecycle.py, _start_run_reserved_holding) before the first
+        # start lets the operation lock go, and the ack waits for that lock with no bound (ack_run) while the lifecycle
+        # CLI gives it 15 s (app_main.py). The first start held the lock 15 s more: the ack got no answer, and the stop
+        # of the cleanup cancelled the server the daemon had made RUNNING.
+        broker = _SlowStartBroker(3, held_acks=1)
+
+        self.assertEqual(
+            _outcome(broker),
+            (0, ["start", "start", "status", "status", "status", "ack", "status", "ack"]),
+        )
+        self.assertEqual(broker.stopped_running, 0)
+        # The ack that got no answer goes on waiting in the daemon, one for each ack asked again: the time the worker
+        # gives the start bounds them (test_asks_for_the_ack_again_one_pause_apart_within_the_time_of_the_start).
+        self.assertEqual(broker.pending_acks, 1)
+
+    def test_whose_ack_got_no_answer_and_whose_run_is_no_longer_running_fails_as_before(self) -> None:
+        # A stop ended the run while the ack waited in the daemon. The worker asks for no other ack, and the code is its
+        # own only while the status shows the launch RUNNING, also past the time it gives the start.
+        broker = _SlowStartBroker(1, held_acks=1)
+        original = broker.invoke
+
+        async def invoke(frame: bytes) -> dict[str, object]:
+            request = native_broker_protocol.decode_request(frame)
+            answer = await original(frame)
+            if request.payload.get("command") == "ack":
+                await asyncio.sleep(0.3)
+                broker.reads_left = None
+                broker.ended = False
+                broker.shown = {"state": "EXITED", "starting_phase": None}
+            return answer
+
+        broker.invoke = invoke  # type: ignore[method-assign]
+
+        with mock.patch.object(dayz_test_worker, "START_ANSWER_WAIT_S", 0.2, create=True):
+            code, _commands_seen = _outcome(broker)
+
+        self.assertEqual(code, "worker_failed")
+        self.assertEqual(broker.acks, 1)
+        stops = [item.payload.get("run_id") for item in broker.requests if item.payload.get("command") == "stop"]
+        self.assertEqual(stops, [RUN_ID])
+
+    def test_whose_ack_asked_again_is_cancelled_ends_with_launch_cancelled(self) -> None:
+        # A stop of the same session reached the launch while its first ack waited: the daemon answers the next ack
+        # launch_cancelled (process_lifecycle.py, ack_run), and the worker asks for no other.
+        broker = _SlowStartBroker(3, held_acks=1)
+        original = broker.invoke
+
+        async def invoke(frame: bytes) -> dict[str, object]:
+            request = native_broker_protocol.decode_request(frame)
+            answer = await original(frame)
+            if request.payload.get("command") == "ack" and broker.acks > 1:
+                return {"ok": False, "error": "launch_cancelled"}
+            return answer
+
+        broker.invoke = invoke  # type: ignore[method-assign]
+
+        code, commands = _outcome(broker)
+
+        self.assertEqual(code, "launch_cancelled")
+        self.assertEqual(broker.acks, 2)
+        self.assertEqual(commands[:8], ["start", "start", "status", "status", "status", "ack", "status", "ack"])
 
     def test_finds_its_run_among_the_others_of_the_status(self) -> None:
         others = (
@@ -394,6 +486,64 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         # The readiness of the server waits what is left of the reservation, which the answer of the commit carries.
         self.assertEqual(waits, [int(REMAINING_S)])
 
+    def test_with_a_build_asks_again_for_the_ack_after_its_commit(self) -> None:
+        # The daemon answers the commit of a run it made RUNNING without the lock, which the first commit can still hold.
+        broker = _SlowStartBroker(3, shown=SPAWNING, held_acks=1)
+
+        self.assertEqual(
+            self._build_outcome(broker, mode="all", server_wait_s=120),
+            (
+                0,
+                [
+                    ("start", "server", "reserve"),
+                    ("status", None, None),
+                    ("start", "server", "commit"),
+                    ("start", "server", "commit"),
+                    ("status", None, None),
+                    ("status", None, None),
+                    ("status", None, None),
+                    ("start", "server", "commit"),
+                    ("ack", None, None),
+                    ("status", None, None),
+                    ("ack", None, None),
+                    ("start", "client", None),
+                ],
+            ),
+        )
+        self.assertEqual(broker.stopped_running, 0)
+
+    def test_with_a_build_whose_commit_asked_again_is_answered_running_asks_for_the_ack_again(self) -> None:
+        # The daemon made the run RUNNING while the first commit still held the lock, and answered the commit that main
+        # asks again without it: the worker read no status, and the ack waits for the lock all the same.
+        broker = _SlowStartBroker(None, shown=SPAWNING, held_acks=1)
+        original = broker.invoke
+
+        async def invoke(frame: bytes) -> dict[str, object]:
+            request = native_broker_protocol.decode_request(frame)
+            if request.payload.get("command") == "start" and broker.starts == 1 and not broker.ended:
+                broker.ended = True
+                broker.processes.append({"pid": 100, "role": "server"})
+            return await original(frame)
+
+        broker.invoke = invoke  # type: ignore[method-assign]
+
+        self.assertEqual(
+            self._build_outcome(broker),
+            (
+                0,
+                [
+                    ("start", "server", "reserve"),
+                    ("status", None, None),
+                    ("start", "server", "commit"),
+                    ("start", "server", "commit"),
+                    ("ack", None, None),
+                    ("status", None, None),
+                    ("ack", None, None),
+                ],
+            ),
+        )
+        self.assertEqual(broker.stopped_running, 0)
+
     def test_that_never_answers_ends_with_the_code_of_the_worker_and_its_run_stopped(self) -> None:
         broker = _SlowStartBroker(None, each_s=0.05)
 
@@ -418,6 +568,28 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         self.assertFalse(error.cleanup_degraded)
         self.assertIsNone(error.run_id)
         self.assertEqual((error.attempt_run_id, error.launch_operation_id), (RUN_ID, OPERATION_ID))
+
+    def test_asks_for_the_ack_again_one_pause_apart_within_the_time_of_the_start(self) -> None:
+        # Each ack asked again waits for the lock in the daemon like the first, and one with no answer goes on waiting
+        # there. The worker asks for them one pause apart, and no longer than it waits for the start: 235 s from the
+        # first start, the bound that the lifecycle CLI gives a start (app_main.py).
+        broker = _SlowStartBroker(4, held_acks=MOST_ACKS)
+
+        began = time.monotonic()
+        with mock.patch.object(dayz_test_worker, "START_ANSWER_WAIT_S", 0.6, create=True):
+            with mock.patch.object(dayz_test_worker, "START_STATUS_POLL_S", 0.1, create=True):
+                code, commands = _outcome(broker)
+        waited = time.monotonic() - began
+
+        self.assertEqual(code, "worker_start_timeout")
+        self.assertGreaterEqual(waited, 0.6)
+        # The start takes three pauses of 0.1 s of the 0.6 s; then one ack per pause in what is left, not 0.6 s more.
+        self.assertGreaterEqual(broker.acks, 2)
+        self.assertLessEqual(broker.acks, 5)
+        self.assertEqual(broker.pending_acks, broker.acks)
+        stops = [item.payload.get("run_id") for item in broker.requests if item.payload.get("command") == "stop"]
+        self.assertEqual(stops, [RUN_ID])
+        self.assertEqual(commands[-1], "stop")
 
     def test_whose_run_the_status_does_not_show_in_progress_is_asked_for_twice_as_before(self) -> None:
         cases = {
