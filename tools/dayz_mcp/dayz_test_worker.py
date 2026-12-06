@@ -1298,8 +1298,11 @@ async def _start(
         ):
             result = await invoke_start()
             # 5930: a start that takes longer than a launcher child gets no answer, while the daemon goes on with it.
-            # The worker reads the status until the daemon shows the run RUNNING, and then asks for the same start
-            # once more for its answer.
+            # The worker reads the status until the daemon shows the run RUNNING. A direct start asked again then
+            # would wait in the daemon for the operation lock, which the first start still holds when the run turns
+            # RUNNING, and hold it ahead of the ack: the worker takes that row for the answer that the daemon gives the
+            # retry of a RUNNING launch. A commit it asks for once more: the daemon answers the commit of a RUNNING
+            # run without the lock, with what is left of its reservation.
             while _unanswered(result):
                 shown = await _launch_shown(broker, target_run_id, operation_id)
                 if shown is None:
@@ -1307,7 +1310,10 @@ async def _start(
                 if clock() >= answer_by:
                     raise _failed("worker_start_timeout")
                 if shown == "RUNNING":
-                    result = await invoke_start()
+                    if reserved is None:
+                        result = {"ok": True, "run_id": target_run_id, "state": "RUNNING"}
+                    else:
+                        result = await invoke_start()
                 else:
                     await asyncio.sleep(START_STATUS_POLL_S)
         elif (
