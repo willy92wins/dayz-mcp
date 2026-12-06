@@ -369,7 +369,9 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         self.assertEqual(error.code, "worker_start_timeout")
         # It waited its whole time, reading the status, and asked for no start while the daemon made the first.
         self.assertGreaterEqual(waited, 0.5)
-        self.assertGreater(broker.reads, 2)
+        self.assertGreaterEqual(broker.reads, 2)
+        # One read per pause: no more than 0.5 s of pauses of 0.05 s allow. Each read is a child of the launcher.
+        self.assertLessEqual(broker.reads, 12)
         self.assertEqual(broker.starts, 2)
         stops = [item for item in broker.requests if item.payload.get("command") == "stop"]
         self.assertEqual([item.payload.get("run_id") for item in stops], [RUN_ID])
