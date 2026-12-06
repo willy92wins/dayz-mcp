@@ -196,5 +196,41 @@ class SceneRaycastToolBlankUidTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ignore=''", error)
 
 
+
+class SceneRaycastSurfaceTextTest(unittest.IsolatedAsyncioTestCase):
+    """Sol 6.2 P3: the argument order and what the descriptions promise."""
+
+    async def asyncSetUp(self) -> None:
+        app, _runtime = server.build_app(
+            server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
+        )
+        self.tools = {tool.name: tool for tool in await app.list_tools()}
+
+    async def test_uid_comes_last_so_the_positional_order_is_unchanged(self) -> None:
+        # The schema publishes from_pos as `from` (moved to the end by the alias);
+        # every other argument keeps the order it had before uid existed.
+        names = [n for n in self.tools["scene_raycast"].inputSchema["properties"] if n not in ("from", "from_pos")]
+        self.assertEqual(names, ["to", "method", "ignore", "radius", "intersect", "timeout_s", "uid"])
+
+    async def test_players_visibility_says_the_ray_excludes_the_players_gear(self) -> None:
+        text = self.tools["players_visibility"].description
+        self.assertNotIn("not checked", text)
+        self.assertIn("wears, carries or holds", text)
+        self.assertIn("raycast_budget_exhausted", text)
+
+    async def test_the_cones_say_an_exhausted_ray_is_ray_hit_without_hit_fields(self) -> None:
+        for name in ("players_los_cone", "loot_los_cone"):
+            with self.subTest(tool=name):
+                text = self.tools[name].description
+                self.assertIn("ray_hit is also true, with no hit fields", text)
+                self.assertIn("raycast_budget_exhausted, a per-ray limit, not the per-observer", text)
+
+    async def test_scene_raycast_tells_the_two_budgets_apart(self) -> None:
+        text = self.tools["scene_raycast"].description
+        self.assertIn("it is not the cones' gap_kind=ray_budget_exceeded", text)
+        self.assertIn("raycast.gap_hit", text)
+        self.assertIn("raycast.reverse_check", text)
+        self.assertIn("at most 32 recasts", text)
+
 if __name__ == "__main__":
     unittest.main()

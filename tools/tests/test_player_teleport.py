@@ -257,6 +257,28 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(payload["ray_error"], ray_error)
                 self.assertIn(ray_error, payload["detail"])
 
+    async def test_a_clearance_ray_refused_at_enqueue_still_names_its_cause(self) -> None:
+        # Sol 6.2 P2-C: a 409 at enqueue raises ToolError inside call_bridge;
+        # it must still be clearance_unverified with ray_error, not escape.
+        from mcp.server.fastmcp.exceptions import ToolError
+
+        for refused in ("arg_contract_mismatch", "bridge_capability_missing"):
+            with self.subTest(refused=refused):
+                app, runtime = await self._build()
+                responses = [ON_FOOT, {"ok": 1, "y": 10.0}, ToolError(refused)]
+                with patch.object(
+                    runtime, "call_bridge", new=AsyncMock(side_effect=responses)
+                ) as call:
+                    result = await app.call_tool(
+                        COMMAND, {"uid": "player-1", "pos": [7500.0, 0.0, 7500.0], "timeout_s": 1.0}
+                    )
+                awaited = [item.args[0] for item in call.await_args_list]
+                self.assertEqual(awaited, ["vehicle_telemetry", "surface_query", "scene_raycast"])
+                payload = _content_json(result)
+                self.assertEqual(payload["error"], "clearance_unverified")
+                self.assertEqual(payload["ray_error"], refused)
+                self.assertIn(refused, payload["detail"])
+
     async def test_a_blank_uid_is_bad_args_before_any_probe(self) -> None:
         app, runtime = await self._build()
         with patch.object(runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})) as call:
