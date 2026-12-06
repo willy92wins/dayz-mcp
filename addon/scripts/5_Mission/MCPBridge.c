@@ -8459,20 +8459,21 @@ class MCPBridge : Managed
 				{
 					step = RAYCAST_SELF_STEP_MAX_M;
 				}
-				if (nextAlong >= totalLength)
+				if (skipped > RAYCAST_SELF_SKIP_MAX)
 				{
-					if (selfAlong < originAlong)
+					// The limit comes first: a jump to to is a recast like any other.
+					hit.budget_exhausted = true;
+					settled = true;
+				}
+				else if (nextAlong >= totalLength)
+				{
+					if (selfAlong <= originAlong)
 					{
-						// The last cast saw only self contacts already passed: nothing
-						// says the rest of the line is clear.
+						// The last cast saw only self contacts already passed, or one at
+						// its own origin (no advance): nothing says the rest is clear.
 						hit.budget_exhausted = true;
 					}
 					gapEnd = totalLength;
-					settled = true;
-				}
-				else if (skipped > RAYCAST_SELF_SKIP_MAX)
-				{
-					hit.budget_exhausted = true;
 					settled = true;
 				}
 				else
@@ -8500,6 +8501,7 @@ class MCPBridge : Managed
 		// them: its nearest other contact in the span is the hit (gap_hit, the
 		// face toward to, so distance is long by at most that obstacle's depth).
 		hit.reverse_check = true;
+		hit.recasts = hit.recasts + 1;
 		vector gapEndPos = validation.from + (axisDir * gapEnd);
 		RaycastRVParams backParams = new RaycastRVParams(gapEndPos, validation.from, ignore, validation.radius);
 		backParams.type = validation.intersect_type;
@@ -8593,25 +8595,24 @@ class MCPBridge : Managed
 				{
 					step = RAYCAST_SELF_STEP_MAX_M;
 				}
-				if (totalLength > 0.0 && nextAlong < totalLength)
+				if (skipped > RAYCAST_SELF_SKIP_MAX)
 				{
-					if (skipped > RAYCAST_SELF_SKIP_MAX)
-					{
-						hit.budget_exhausted = true;
-					}
-					else
-					{
-						originAlong = nextAlong;
-						origin = validation.from + (axisDir * originAlong);
-						hit.recasts = skipped;
-						settled = false;
-					}
+					// The limit comes first: a jump to to is a recast like any other.
+					hit.budget_exhausted = true;
+				}
+				else if (totalLength > 0.0 && nextAlong < totalLength)
+				{
+					originAlong = nextAlong;
+					origin = validation.from + (axisDir * originAlong);
+					hit.recasts = skipped;
+					settled = false;
 				}
 				else
 				{
-					if (selfAlong < originAlong)
+					if (selfAlong <= originAlong)
 					{
-						// Only a self contact already passed: the rest is not verified.
+						// Only a self contact already passed or at the origin (no
+						// advance): the rest is not verified.
 						hit.budget_exhausted = true;
 					}
 					gapEnd = totalLength;
@@ -8623,6 +8624,7 @@ class MCPBridge : Managed
 		{
 			// One reverse cast over the stepped span, as in the rvproxy path.
 			hit.reverse_check = true;
+			hit.recasts = hit.recasts + 1;
 			vector gapEndPos = validation.from + (axisDir * gapEnd);
 			Object backObject = null;
 			vector backPosition;

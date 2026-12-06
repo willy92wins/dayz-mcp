@@ -70,20 +70,20 @@ BULLET_CALL = (
     "ok = DayZPhysics.RayCastBullet(origin, validation.to, collisionLayerMask, ignore, "
     "hitObject, hitPosition, hitNormal, hitFraction);"
 )
-# The translator has no mixed value/out calls: the bullet cast becomes a value call
-# plus reads of what it wrote. Nothing else in the body changes.
-BULLET_CALL_FAKE = (
-    "ok = BulletCast(origin, validation.to, ignore); hitObject = BulletObject(); "
-    "hitPosition = BulletPosition(); hitNormal = BulletNormal(); hitFraction = 0.5;"
+# The translator has no mixed value/out calls: every bullet cast becomes a value call
+# with the same from, to and ignore, plus reads of what it wrote. Nothing else changes.
+_BULLET_RE = re.compile(
+    r"DayZPhysics\.RayCastBullet\((\w+), ([\w.]+), collisionLayerMask, (\w+), (\w+), (\w+), (\w+), (\w+)\);"
 )
-BULLET_BACK_CALL = (
-    "bool backOk = DayZPhysics.RayCastBullet(gapEndPos, validation.from, collisionLayerMask, ignore, "
-    "backObject, backPosition, backNormal, backFraction);"
-)
-BULLET_BACK_CALL_FAKE = (
-    "bool backOk = BulletCast(gapEndPos, validation.from, ignore); backObject = BulletObject(); "
-    "backPosition = BulletPosition(); backNormal = BulletNormal(); backFraction = 0.5;"
-)
+
+
+def _fake_bullet_calls(source: str) -> str:
+    return _BULLET_RE.sub(
+        lambda m: "BulletCast(%s, %s, %s); %s = BulletObject(); %s = BulletPosition(); %s = BulletNormal(); %s = 0.5;"
+        % m.groups(),
+        source,
+    )
+
 
 CLASS_TYPES = (
     "array", "Object", "Man", "EntityAI", "RaycastRVResult", "RaycastRVParams",
@@ -266,8 +266,11 @@ def _compile_bullet(players: list[Thing], bullet) -> dict[str, object]:
     calls: list[object] = []
     last: dict[str, object] = {"obj": None, "pos": V((0.0, 0.0, 0.0))}
 
+    ignores: list[object] = []
+
     def bullet_cast(origin, to, ignore):
         calls.append(V(origin))
+        ignores.append(ignore)
         ok, obj, pos = bullet(V(origin), V(to), ignore, len(calls))
         last["obj"] = obj
         last["pos"] = V(pos)
@@ -284,13 +287,12 @@ def _compile_bullet(players: list[Thing], bullet) -> dict[str, object]:
             "BulletPosition": lambda: last["pos"],
             "BulletNormal": lambda: V((0.0, 1.0, 0.0)),
             "bullet_calls": calls,
+            "bullet_ignores": ignores,
         }
     )
     translate(SOURCE, SIG_SELF, namespace, class_types=CLASS_TYPES)
     body_source = (
-        SOURCE.replace(BULLET_CALL, BULLET_CALL_FAKE)
-        .replace(BULLET_BACK_CALL, BULLET_BACK_CALL_FAKE)
-        .replace("validation.from", "validation.start")
+        _fake_bullet_calls(SOURCE).replace("validation.from", "validation.start")
     )
     translate(body_source, SIG_ALONG, namespace, class_types=CLASS_TYPES)
     translate(body_source, SIG_BULLET, namespace, class_types=CLASS_TYPES)
@@ -527,7 +529,8 @@ class RVProxyFirstNonSelfHitTest(unittest.TestCase):
         hit, namespace = self._populate(None, self.player, rv_proxy=rv_proxy)
         self.assertEqual(hit.object_type.text, "Land_Container_1Bo")
         self.assertEqual(len(_forward_calls(namespace)), 2)
-        self.assertEqual(hit.recasts, 1)
+        self.assertEqual(hit.recasts, 2)
+        self.assertEqual(len(namespace["engine_calls"]), hit.recasts + 1)
         self.assertAlmostEqual(seen[1], 0.401)
 
     def test_the_recast_stays_on_the_original_axis(self) -> None:
@@ -614,7 +617,8 @@ class BulletPathTest(unittest.TestCase):
         self.assertAlmostEqual(hit.distance, 2.5)
         # Five forward casts and the one reverse cast over the stepped span.
         self.assertEqual(len(calls), 6)
-        self.assertEqual(hit.recasts, 4)
+        # recasts counts every engine cast after the first, the reverse one too.
+        self.assertEqual(hit.recasts, 5)
         self.assertIs(hit.reverse_check, True)
         self.assertIs(hit.gap_hit, False)
         self.assertIs(hit.budget_exhausted, False)
@@ -859,6 +863,154 @@ class SelfContactBehindOriginTest(unittest.TestCase):
                     if hit.hit:
                         self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
                         self.assertGreaterEqual(hit.distance, wall_at - 1e-9)
+
+
+class JumpToTheEndTest(unittest.TestCase):
+    """Sol 6.2 00:43 P1-2: the jump to `to` does not dodge the budget or the no-advance rule."""
+
+    def setUp(self) -> None:
+        self.player = Thing("SurvivorM_Hassan", uid="player-a")
+        self.vest = Thing("PlateCarrierVest", root=self.player)
+
+    def _both(self, rv, bullet, to):
+        ns = _compile([self.player], rv_proxy=rv)
+        rv_hit = _new_hit()
+        ns["PopulateRaycastRVProxy"](_ray((0.0, 0.0, 0.0), to), self.player, rv_hit)
+        bns = _compile_bullet([self.player], bullet)
+        b_hit = _new_hit()
+        bns["PopulateRaycastBullet"](_ray((0.0, 0.0, 0.0), to), self.player, b_hit)
+        return (("rvproxy", rv_hit, ns["engine_calls"]), ("bullet", b_hit, bns["bullet_calls"]))
+
+    def test_a_self_contact_at_the_origin_then_a_jump_to_to_is_not_clear(self) -> None:
+        # to=0.022: the first cast sees the vest at 0.020, the recast from 0.021 sees
+        # it at 0.021, its own origin. The next step reaches to: no advance, not clear.
+        def at(origin_z):
+            return 0.020 if origin_z < 0.0205 else origin_z
+
+        def rv(params, results, engine_calls):
+            if params.args[1][2] < params.args[0][2]:
+                return False
+            results.append(_hit_row(self.vest, (0.0, 0.0, at(params.args[0][2]))))
+            return True
+
+        def bullet(origin, to, ignore, n):
+            if to[2] < origin[2]:
+                return False, None, (0.0, 0.0, 0.0)
+            return True, self.vest, (0.0, 0.0, at(origin[2]))
+
+        for name, hit, _calls in self._both(rv, bullet, (0.0, 0.0, 0.022)):
+            with self.subTest(method=name):
+                self.assertFalse(hit.hit)
+                self.assertIs(hit.budget_exhausted, True)
+
+    def test_the_jump_to_to_after_the_last_allowed_recast_is_budget_exhausted(self) -> None:
+        # Every cast sees the vest 0.5 mm past its origin; to=6.4 is reached by the
+        # 33rd step. The limit applies before the jump: exhausted, 33 casts, no reverse.
+        def rv(params, results, engine_calls):
+            if params.args[1][2] < params.args[0][2]:
+                return False
+            results.append(_hit_row(self.vest, (0.0, 0.0, params.args[0][2] + 0.0005)))
+            return True
+
+        def bullet(origin, to, ignore, n):
+            if to[2] < origin[2]:
+                return False, None, (0.0, 0.0, 0.0)
+            return True, self.vest, (0.0, 0.0, origin[2] + 0.0005)
+
+        limit = _constants()["RAYCAST_SELF_SKIP_MAX"]
+        for name, hit, calls in self._both(rv, bullet, (0.0, 0.0, 6.4)):
+            with self.subTest(method=name):
+                self.assertFalse(hit.hit)
+                self.assertIs(hit.budget_exhausted, True)
+                self.assertEqual(len(calls), limit + 1)
+                self.assertIs(hit.reverse_check, False)
+
+
+class ReverseCastContractTest(unittest.TestCase):
+    """The reverse check: its span, its order, its ignore, and that it never replaces a nearer hit."""
+
+    def setUp(self) -> None:
+        self.player = Thing("SurvivorM_Hassan", uid="player-a")
+        self.rifle = Thing("M4A1", root=self.player)
+        self.wall = Thing("Land_Wall_Concrete", entity=False)
+        self.post = Thing("Land_Pole", entity=False)
+
+    def _rv(self, forward_after, back):
+        # First cast: the rifle at 0.4 (self); later forward casts: forward_after;
+        # the reverse cast (toward z=0): back.
+        def rv(params, results, engine_calls):
+            if params.args[1][2] < params.args[0][2]:
+                results.extend(back)
+                return bool(back)
+            if len(engine_calls) == 1:
+                results.append(_hit_row(self.rifle, (0.0, 0.0, 0.4)))
+                return True
+            results.extend(forward_after)
+            return bool(forward_after)
+
+        ns = _compile([self.player], rv_proxy=rv)
+        hit = _new_hit()
+        ns["PopulateRaycastRVProxy"](_ray((0.0, 0.0, 0.0), (0.0, 0.0, 10.0)), self.player, hit)
+        return hit, ns
+
+    def _bullet(self, forward_after, back):
+        def bullet(origin, to, ignore, n):
+            if to[2] < origin[2]:
+                return back
+            if n == 1:
+                return True, self.rifle, (0.0, 0.0, 0.4)
+            return forward_after
+
+        ns = _compile_bullet([self.player], bullet)
+        hit = _new_hit()
+        ns["PopulateRaycastBullet"](_ray((0.0, 0.0, 0.0), (0.0, 0.0, 10.0)), self.player, hit)
+        return hit, ns
+
+    def test_a_reverse_contact_past_the_span_is_not_the_hit(self) -> None:
+        # Span = [from, 0.401]. A contact at 1.5 is past it: neither a clear ray nor
+        # the wall at 3 m may become that contact.
+        for forward in ([], [_hit_row(self.wall, (0.0, 0.0, 3.0))]):
+            with self.subTest(forward=bool(forward)):
+                hit, _ = self._rv(forward, [_hit_row(self.post, (0.0, 0.0, 1.5))])
+                if forward:
+                    self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
+                else:
+                    self.assertFalse(hit.hit)
+                self.assertIs(hit.gap_hit, False)
+        for forward in ((False, None, (0.0, 0.0, 0.0)), (True, self.wall, (0.0, 0.0, 3.0))):
+            with self.subTest(bullet_forward=forward[0]):
+                hit, _ = self._bullet(forward, (True, self.post, (0.0, 0.0, 1.5)))
+                if forward[0]:
+                    self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
+                else:
+                    self.assertFalse(hit.hit)
+                self.assertIs(hit.gap_hit, False)
+
+    def test_a_reverse_contact_never_replaces_a_nearer_forward_hit(self) -> None:
+        # Forward hit at 0.45 m; the reverse contact is in the span (along 0.3) but
+        # 0.58 m from from (off to the side): the forward hit stays.
+        hit, _ = self._rv([_hit_row(self.wall, (0.0, 0.0, 0.45))], [_hit_row(self.post, (0.5, 0.0, 0.3))])
+        self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
+        self.assertAlmostEqual(hit.distance, 0.45)
+        self.assertIs(hit.gap_hit, False)
+        hit, _ = self._bullet((True, self.wall, (0.0, 0.0, 0.45)), (True, self.post, (0.5, 0.0, 0.3)))
+        self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
+        self.assertAlmostEqual(hit.distance, 0.45)
+        self.assertIs(hit.gap_hit, False)
+
+    def test_the_reverse_cast_is_last_from_the_last_forward_origin_back_to_from_with_ignore(self) -> None:
+        hit, ns = self._rv([_hit_row(self.wall, (0.0, 0.0, 3.0))], [])
+        calls = ns["engine_calls"]
+        last_forward = _forward_calls(ns)[-1]
+        self.assertIs(calls[-1] is last_forward, False)
+        self.assertEqual(list(calls[-1].args[0]), list(last_forward.args[0]))
+        self.assertEqual(list(calls[-1].args[1]), [0.0, 0.0, 0.0])
+        self.assertIs(calls[-1].args[2], self.player)
+        hit, ns = self._bullet((True, self.wall, (0.0, 0.0, 3.0)), (False, None, (0.0, 0.0, 0.0)))
+        calls = ns["bullet_calls"]
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(list(calls[2]), list(calls[1]))
+        self.assertIs(ns["bullet_ignores"][2], self.player)
 
 
 class NearestByPublishedDistanceTest(unittest.TestCase):
