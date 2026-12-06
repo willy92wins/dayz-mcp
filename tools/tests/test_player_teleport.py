@@ -232,6 +232,41 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
         awaited = [item.args[0] for item in call.await_args_list]
         self.assertEqual(awaited, ["vehicle_telemetry", "surface_query", "scene_raycast"])
 
+    async def test_a_refused_clearance_ray_names_its_cause(self) -> None:
+        # #519 P2-3: a uid that is not connected (or a ray out of recasts, or a
+        # bridge refused for its arg contract) is clearance_unverified with the
+        # ray's own error, not "found no ground".
+        for ray_error in ("player_not_found", "raycast_budget_exhausted", "arg_contract_mismatch"):
+            with self.subTest(ray_error=ray_error):
+                app, runtime = await self._build()
+                responses = [
+                    ON_FOOT,
+                    {"ok": 1, "y": 10.0},
+                    {"ok": False, "error": ray_error, "raycast": {"hit": False, "budget_exhausted": True}},
+                ]
+                with patch.object(
+                    runtime, "call_bridge", new=AsyncMock(side_effect=responses)
+                ) as call:
+                    result = await app.call_tool(
+                        COMMAND, {"uid": "nobody", "pos": [7500.0, 0.0, 7500.0], "timeout_s": 1.0}
+                    )
+                awaited = [item.args[0] for item in call.await_args_list]
+                self.assertEqual(awaited, ["vehicle_telemetry", "surface_query", "scene_raycast"])
+                payload = _content_json(result)
+                self.assertEqual(payload["error"], "clearance_unverified")
+                self.assertEqual(payload["ray_error"], ray_error)
+                self.assertIn(ray_error, payload["detail"])
+
+    async def test_a_blank_uid_is_bad_args_before_any_probe(self) -> None:
+        app, runtime = await self._build()
+        with patch.object(runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})) as call:
+            with self.assertRaises(Exception) as caught:
+                await app.call_tool(
+                    COMMAND, {"uid": "   ", "pos": [7500.0, 0.0, 7500.0], "timeout_s": 1.0}
+                )
+        call.assert_not_awaited()
+        self.assertIn("uid", str(caught.exception))
+
     async def test_explicit_above_surface_target_skips_the_column_probe(self) -> None:
         app, runtime = await self._build()
         responses = [

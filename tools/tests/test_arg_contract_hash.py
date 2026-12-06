@@ -491,6 +491,7 @@ class ArgContractHashTest(unittest.TestCase):
             "players_visibility=pos,radius\n"
             "scene_clear=scene_id\n"
             "scene_entities=scene_id\n"
+            "scene_raycast=from,ignore,intersect,method,radius,to,uid\n"
             "server_perf=window_s\n"
             "survivor_drive=heading,heading_set,mode,object_id,speed,speed_set\n"
             "survivor_drive_release=command_id,object_id\n"
@@ -500,7 +501,7 @@ class ArgContractHashTest(unittest.TestCase):
             "world_spawn_batch=items,scene_id",
         )
         self.assertEqual(
-            server_module.EXPECTED_SERVER_ARG_CONTRACT_HASH, "49cc1290c4293fcb"
+            server_module.EXPECTED_SERVER_ARG_CONTRACT_HASH, "359ffbbe4f75e398"
         )
         self.assertEqual(
             server_module.server_arg_contract_hash(),

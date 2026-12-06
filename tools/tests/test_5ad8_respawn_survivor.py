@@ -358,10 +358,10 @@ class EnforceSourceTest(unittest.TestCase):
         self.assertEqual(SERVER_CAPABILITY_BITS[:48], SERVER_BITS)
         self.assertEqual(SERVER_CAPABILITY_BITS[48:], ("player_set_stance", "players_kinematics", "players_los_cone", "loot_los_cone"))
         self.assertEqual(SERVER_ARG_CONTRACT, SERVER_CONTRACT)
-        self.assertEqual(server_arg_contract_hash(), "49cc1290c4293fcb")
-        self.assertEqual(bridge_readiness.EXPECTED_SERVER_ARG_CONTRACT_HASH, "49cc1290c4293fcb")
+        self.assertEqual(server_arg_contract_hash(), "359ffbbe4f75e398")
+        self.assertEqual(bridge_readiness.EXPECTED_SERVER_ARG_CONTRACT_HASH, "359ffbbe4f75e398")
         self.assertIn(
-            'SERVER_ARG_CONTRACT_HASH = "49cc1290c4293fcb"',
+            'SERVER_ARG_CONTRACT_HASH = "359ffbbe4f75e398"',
             SERVER_BRIDGE_PATH.read_text(encoding="utf-8"),
         )
         self.assertIsNone(_BRIDGE_COMMAND_TOOLS["client"][COMMAND])
@@ -395,7 +395,7 @@ class CompatibilityTest(unittest.TestCase):
         state = _state()
         status, body = state.record_poll(
             "server", VERSION, instance=INST_SERVER, source_pid=PID_SERVER,
-            cm="1.ffffffffffff", ach="49cc1290c4293fcb",
+            cm="1.ffffffffffff", ach="359ffbbe4f75e398",
         )
         self.assertEqual(status, 200, body)
         _poll_client(state, without_pinned)

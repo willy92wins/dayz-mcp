@@ -10707,8 +10707,15 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "first other hit is the answer, with every distance measured "
             "from the original from. The default empty ignore is the "
             "opt-out and excludes no one, so a nearby player stays a hit. "
-            "ignore='player' without uid is refused; a uid that is not "
-            "connected is player_not_found. "
+            "ignore='player' without uid, or a blank uid, is refused "
+            "(bad_args); a uid that is not connected is player_not_found. "
+            "When the excluded player's contacts use every recast before the "
+            "ray reaches to, the reply is ok=false with "
+            "raycast_budget_exhausted (raycast.budget_exhausted=true): not a "
+            "clear line; raycast.recasts counts the recasts made. A bridge "
+            "that does not announce this argument contract is refused "
+            "ignore='player' (arg_contract_mismatch, or "
+            "bridge_capability_missing without a fresh census). "
             "A reported floor experiment suggested a sweep-centre offset for "
             "that geometry; that interpretation is not promised for all "
             "surfaces, and engine measurements are required before any "
@@ -10748,12 +10755,17 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             )
         if not isinstance(uid, str):
             raise ToolError(_bad_args("uid", uid, "be a string"))
-        if ignore == "player" and not uid.strip():
+        if uid != "" and not uid.strip():
+            raise ToolError(_bad_args("uid", uid, "be a player uid, not blank"))
+        if ignore == "player" and not uid:
             raise ToolError(
                 _bad_args(
                     "uid",
                     uid,
-                    "name the player to exclude when ignore is 'player'",
+                    "name the player to exclude when ignore is 'player' "
+                    "(migration: ignore='player' no longer means the first "
+                    "player; pass uid=<PlayerIdentity plain id, as listed by "
+                    "query_all_players>, or ignore='' to exclude no one)",
                 )
             )
         if uid != "":
@@ -10967,6 +10979,18 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         raycast: dict[str, Any] = {}
         if isinstance(ray, dict) and isinstance(ray.get("raycast"), dict):
             raycast = ray["raycast"]
+        if not (isinstance(ray, dict) and ray.get("ok")):
+            # Name the cause (player_not_found, raycast_budget_exhausted,
+            # arg_contract_mismatch, ...): unverified is not clear.
+            ray_error = ray.get("error") if isinstance(ray, dict) else None
+            return {
+                "ok": False,
+                "error": "clearance_unverified",
+                "detail": "clearance ray refused: "
+                + (ray_error if isinstance(ray_error, str) and ray_error else "no reply"),
+                "ray_error": ray_error if isinstance(ray_error, str) else "",
+                "surface_y": surface_y,
+            }
         hit_pos = raycast.get("pos")
         if not (raycast.get("hit") and isinstance(hit_pos, list) and len(hit_pos) == 3):
             return {

@@ -551,6 +551,12 @@ class MCPRaycastHit
 	string surface_type;
 	bool entry;
 	bool exit;
+	// True when the excluded player's contacts used every recast before the ray
+	// reached to: hit is false but the line is not known to be clear.
+	bool budget_exhausted;
+	// Recasts past the excluded player's contacts (0 without one); the engine
+	// casts of this ray are recasts + 1.
+	int recasts;
 
 	void MCPRaycastHit()
 	{

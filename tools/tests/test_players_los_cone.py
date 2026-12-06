@@ -79,7 +79,7 @@ CENSUS_FIXTURE = (
     Path(__file__).resolve().parent / "fixtures" / "bridge_capabilities_v1.json"
 )
 PREVIOUS_ACH = "c282097c3d1855ba"
-NEW_ACH = "49cc1290c4293fcb"
+NEW_ACH = "359ffbbe4f75e398"
 WIRE_KEYS = {"uids", "radius", "half_yaw_deg"}
 
 PREVIOUS_50_SERVER_BITS: tuple[str, ...] = (
