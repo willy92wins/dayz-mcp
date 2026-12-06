@@ -2,62 +2,95 @@
 
 fb-20261205-235636-5930. Each lifecycle command of the worker runs in a child of the sealed native launcher, which ends
 that child after 20 s (launcher.cpp, child_deadline) and answers broker_child_failed for it. The daemon goes on with
-the start: it holds its operation lock for the whole start of a server, so the same start asked again waits behind it
-and gets the answer once it ends. The worker asked once more and, when that answer was broker_child_failed too, gave
-up: worker_failed, and its cleanup stopped the run, which cancelled the start the daemon was still making. The host
-then put the daemon's last_start_error, launch_cancelled, in place of worker_failed.
+the start: it holds its operation lock for the whole start of a server. The worker asked once more and, when that answer
+was broker_child_failed too, gave up: worker_failed, and its cleanup stopped the run, which cancelled the start the
+daemon was still making. The host then put the daemon's last_start_error, launch_cancelled, in place of worker_failed.
 
-Fake: the broker. Its start of the server gets no answer (broker_child_failed) a number of times while its status
-shows the run of that start; then the start answers RUNNING.
+The worker now reads the status, which never waits for that lock, until the daemon shows the run RUNNING, and only then
+asks for the same start again. A start asked while the first goes on waits in the daemon for the lock and, once its turn
+comes, holds it ahead of the ack of the launch (round 1 of the review of #517).
+
+Fake: the broker, as a daemon that ends the start of the server once its status has been read a number of times. Until
+then each start of the server gets no answer (broker_child_failed) and the status shows the run of that start in
+progress.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from dayz_mcp import dayz_test_tool, dayz_test_worker, native_broker_protocol
-from tests.dayz_test_worker_helpers import _Broker, _raw, run_worker
+from dayz_mcp import (
+    dayz_test_readiness,
+    dayz_test_request,
+    dayz_test_tool,
+    dayz_test_worker,
+    native_broker_protocol,
+)
+from tests.dayz_test_worker_helpers import POLICY, RUNTIME, _Broker, _raw, run_worker
 
 RUN_ID = "12345678-1234-4234-8234-1234567890ab"
 OPERATION_ID = "87654321-4321-4321-8321-ba0987654321"
-# The fake answers no more starts than this: a worker that does not stop asking fails here, at once.
+OTHER_RUN_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+# The fake answers no more starts or reads of the status than these: a worker that does not stop asking fails here.
 MOST_STARTS = 50
-# The row the status shows for the run while its start gets no answer.
+MOST_READS = 2000
+# The row the status shows for the run while the daemon makes it: a direct start, and a commit.
 STARTING = {"state": "STARTING", "starting_phase": None}
+SPAWNING = {"state": "STARTING", "starting_phase": "spawning"}
+# What is left of the reservation when the daemon answers a commit of a run it already made RUNNING: it answers that
+# commit without its operation lock (process_lifecycle.py, _observe_start_phase).
+REMAINING_S = 37.0
 
 
 class _SlowStartBroker(_Broker):
-    """The start of the server gets no answer `lost` times, each after `each_s`; then RUNNING.
+    """A daemon that ends the start of the server when its status has been read `reads` times (None: never).
 
-    While it gets none, the status shows the run of that start with the fields of `shown` (None: no row for it, or the
-    status itself unanswered when `status_lost`). Once the start answers, the status shows the run RUNNING.
+    Until then each start of the server gets no answer, and the status shows the run of that start with the fields of
+    `shown` (None: no row for it; `status_lost`: the status itself unanswered). The read that ends it already shows
+    the run RUNNING. From then on a start of the server answers RUNNING: a commit with what is left of its reservation,
+    as the daemon answers it without the lock; a direct start without it, as the daemon answers it under the lock.
+
+    `queued` counts the starts of the server asked while the daemon made the first one: each of them waits in the
+    daemon for the operation lock and holds it, once its turn comes, while the ack needs it. With `ack_room`, an ack
+    behind more of them than that gets no answer either.
+
+    A read of the status before the first start of the server (a build reads its reservation) shows the row reserved
+    and does not count.
     """
 
     def __init__(
         self,
-        lost: int,
+        reads: int | None,
         *,
         shown: dict[str, object] | None = STARTING,
         each_s: float = 0.0,
         status_lost: bool = False,
         others: tuple[dict[str, object], ...] = (),
+        ack_room: int | None = None,
     ) -> None:
         super().__init__()
-        self.lost = lost
+        self.reads_left = reads
         self.shown = None if shown is None else dict(shown)
         # Rows of other runs, which the status lists before the one of this start.
         self.others = [dict(row) for row in others]
         self.each_s = each_s
         self.status_lost = status_lost
+        self.ack_room = ack_room
         self.starts = 0
+        self.reads = 0
+        self.queued = 0
         self.operation: str | None = None
-        self.answered = False
+        self.ended = False
 
     def _row(self) -> dict[str, object] | None:
-        if self.answered:
+        if self.ended:
             return {
                 "run_id": self.current_run_id,
                 "launch_operation_id": self.operation,
@@ -80,23 +113,61 @@ class _SlowStartBroker(_Broker):
         command = request.payload.get("command")
         if command == "status":
             self.requests.append(request)
+            if self.starts == 0:
+                # A build reads its reservation before the start of the server: the row is still reserved.
+                return {
+                    "runs": self.others
+                    + [
+                        {
+                            "run_id": self.current_run_id,
+                            "launch_operation_id": self.operation,
+                            "state": "STARTING",
+                            "starting_phase": "reserved",
+                            "processes": [],
+                        }
+                    ]
+                }
+            self.reads += 1
+            if self.reads > MOST_READS:
+                raise AssertionError("the worker did not stop reading the status")
+            if self.reads_left is not None and not self.ended:
+                self.reads_left -= 1
+                self.ended = self.reads_left <= 0
             if self.status_lost:
                 return {"ok": False, "error": "broker_child_failed"}
             row = self._row()
             return {"runs": self.others + ([] if row is None else [row])}
-        if command == "start" and json.loads(request.stdin).get("role") == "server":
-            self.starts += 1
-            if self.starts > MOST_STARTS:
-                raise AssertionError("the worker did not stop asking for the start")
-            self.current_run_id = request.payload["run_id"]
-            self.operation = request.payload["launch_operation_id"]
-            if self.lost > 0:
-                self.lost -= 1
-                self.requests.append(request)
-                if self.each_s:
-                    await asyncio.sleep(self.each_s)
-                return {"ok": False, "error": "broker_child_failed"}
-            self.answered = True
+        if command == "ack" and self.ack_room is not None and self.queued > self.ack_room:
+            self.requests.append(request)
+            return {"ok": False, "error": "broker_child_failed"}
+        if command == "start":
+            body = json.loads(request.stdin)
+            spawn = body.get("spawn_request")
+            phase = body.get("start_phase")
+            if phase == "reserve":
+                self.operation = request.payload["launch_operation_id"]
+            if (spawn if isinstance(spawn, dict) else body).get("role") == "server" and phase in (None, "commit"):
+                self.starts += 1
+                if self.starts > MOST_STARTS:
+                    raise AssertionError("the worker did not stop asking for the start")
+                self.current_run_id = request.payload["run_id"]
+                self.operation = request.payload["launch_operation_id"]
+                if not self.ended:
+                    if self.starts > 1:
+                        self.queued += 1
+                    self.requests.append(request)
+                    if self.each_s:
+                        await asyncio.sleep(self.each_s)
+                    return {"ok": False, "error": "broker_child_failed"}
+                if phase == "commit":
+                    self.requests.append(request)
+                    self.processes.append({"pid": 100 + len(self.processes), "role": "server"})
+                    return {
+                        "ok": True,
+                        "run_id": self.current_run_id,
+                        "state": "RUNNING",
+                        "starting_remaining_s": REMAINING_S,
+                    }
         return await super().invoke(frame)
 
 
@@ -104,8 +175,71 @@ def _commands(broker: _Broker) -> list[object]:
     return [item.payload.get("command") for item in broker.requests]
 
 
+def _lifecycle(broker: _Broker) -> list[tuple[object, object, object]]:
+    """Each lifecycle command with the role and the phase of a start."""
+    steps = []
+    for item in broker.requests:
+        if item.kind is not native_broker_protocol.BrokerKind.LIFECYCLE_CLI:
+            continue
+        role = phase = None
+        if item.payload.get("command") == "start":
+            body = json.loads(item.stdin)
+            spawn = body.get("spawn_request")
+            role = (spawn if isinstance(spawn, dict) else body).get("role")
+            phase = body.get("start_phase")
+        steps.append((item.payload.get("command"), role, phase))
+    return steps
+
+
+# Seven ids: the two of the server's launch first, as the worker takes them.
+_IDS = (
+    RUN_ID,
+    OPERATION_ID,
+    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+    "ffffffff-ffff-4fff-8fff-ffffffffffff",
+)
+
+
 class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
-    def test_gets_its_answer_after_three_starts_without_one(self) -> None:
+    def setUp(self) -> None:
+        # The worker reads the status at once again: the waits of these tests are in reads, not in seconds.
+        self.enterContext(mock.patch.object(dayz_test_worker, "START_STATUS_POLL_S", 0.0, create=True))
+
+    def _build_and_run(self, broker: _Broker, **changes: object) -> tuple[dayz_test_worker.WorkerResult, list[int]]:
+        """Run the worker with a build, which reserves the launch and then commits it; return the readiness waits."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        source = Path(temporary.name).resolve() / POLICY.mod
+        source.mkdir()
+        policy = dataclasses.replace(POLICY, default_source=str(source))
+        parsed = dayz_test_request.parse_dayz_test_request(
+            _raw(version=4, build=True, pack_only=True, **changes), policies=(policy,)
+        )
+        waits: list[int] = []
+        ids = iter(_IDS)
+
+        async def ready(_run_id: str, _port: int, timeout: int) -> dayz_test_readiness.ReadinessResult:
+            waits.append(timeout)
+            return dayz_test_readiness.ReadinessResult(ready=True, error_code=None)
+
+        result = asyncio.run(
+            dayz_test_worker.execute_dayz_test_worker(
+                parsed.canonical_bytes,
+                request_sha256=parsed.sha256,
+                request_policies=(policy,),
+                runtime_policy=RUNTIME,
+                broker=broker,
+                id_fn=lambda: next(ids),
+                readiness_probe=ready,
+                has_binarizable_assets=lambda _source: False,
+            )
+        )
+        return result, waits
+
+    def test_reads_the_status_until_the_run_is_running_and_only_then_asks_again(self) -> None:
         broker = _SlowStartBroker(3)
 
         result = run_worker(_raw(), broker)
@@ -113,59 +247,130 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         self.assertEqual((result.exit_code, result.run_id), (0, RUN_ID))
         self.assertEqual(
             _commands(broker),
-            ["start", "start", "status", "start", "status", "start", "ack"],
+            ["start", "start", "status", "status", "status", "start", "ack"],
         )
         starts = [item for item in broker.requests if item.payload.get("command") == "start"]
         # The same start each time: the same run, the same operation, the same request.
         self.assertEqual({item.payload["run_id"] for item in starts}, {RUN_ID})
         self.assertEqual({item.payload["launch_operation_id"] for item in starts}, {OPERATION_ID})
         self.assertEqual(len({item.stdin for item in starts}), 1)
+        # Only the start that main already asked again waited in the daemon behind the first.
+        self.assertEqual(broker.queued, 1)
         self.assertNotIn("stop", _commands(broker))
 
-    def test_finds_its_run_among_the_others_of_the_status(self) -> None:
-        other = {
-            "run_id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
-            "launch_operation_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
-            "state": "EXITED",
-            "starting_phase": None,
-            "processes": [],
-        }
-        broker = _SlowStartBroker(3, others=(other,))
+    def test_leaves_the_ack_no_starts_to_wait_behind(self) -> None:
+        # The 15 s of the ack (app_main.py) cover the one start that main asks again, not more.
+        broker = _SlowStartBroker(4, ack_room=1)
 
         result = run_worker(_raw(), broker)
 
         self.assertEqual((result.exit_code, result.run_id), (0, RUN_ID))
+        self.assertEqual(_commands(broker)[-1], "ack")
         self.assertNotIn("stop", _commands(broker))
+
+    def test_finds_its_run_among_the_others_of_the_status(self) -> None:
+        others = (
+            # Listed first, as it is no run of this launch: neither the first row nor any row in progress will do.
+            {
+                "run_id": OTHER_RUN_ID,
+                "launch_operation_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+                "state": "EXITED",
+                "starting_phase": None,
+                "processes": [],
+            },
+            {
+                "run_id": OTHER_RUN_ID,
+                "launch_operation_id": OPERATION_ID,
+                "state": "RUNNING",
+                "starting_phase": None,
+                "processes": [],
+            },
+        )
+        broker = _SlowStartBroker(3, others=others)
+
+        result = run_worker(_raw(), broker)
+
+        self.assertEqual((result.exit_code, result.run_id), (0, RUN_ID))
+        self.assertEqual(
+            _commands(broker),
+            ["start", "start", "status", "status", "status", "start", "ack"],
+        )
 
     def test_whose_answer_was_lost_after_it_ended_gets_it_again(self) -> None:
         # The daemon ended the start in the window of the second child, and the launcher ended that child before the
-        # answer reached it: the status shows the run RUNNING.
-        broker = _SlowStartBroker(2, shown={"state": "RUNNING", "starting_phase": None})
+        # answer reached it: the first status shows the run RUNNING.
+        broker = _SlowStartBroker(1)
 
         result = run_worker(_raw(), broker)
 
         self.assertEqual((result.exit_code, result.run_id), (0, RUN_ID))
         self.assertEqual(_commands(broker), ["start", "start", "status", "start", "ack"])
 
-    def test_in_mode_all_also_gets_its_answer(self) -> None:
+    def test_in_mode_all_gets_its_answer_and_starts_the_client(self) -> None:
         broker = _SlowStartBroker(3)
 
         result = run_worker(_raw(mode="all"), broker)
 
         self.assertEqual((result.exit_code, result.run_id), (0, RUN_ID))
-        self.assertNotIn("stop", _commands(broker))
+        self.assertEqual(
+            _lifecycle(broker),
+            [
+                ("start", "server", None),
+                ("start", "server", None),
+                ("status", None, None),
+                ("status", None, None),
+                ("status", None, None),
+                ("start", "server", None),
+                ("ack", None, None),
+                ("start", "client", None),
+            ],
+        )
+        self.assertEqual(broker.queued, 1)
+
+    def test_with_a_build_its_commit_waits_the_same_way(self) -> None:
+        # The reservation is taken; the commit is the start that takes long, and the status shows it spawning.
+        broker = _SlowStartBroker(3, shown=SPAWNING)
+
+        result, waits = self._build_and_run(broker, mode="all", server_wait_s=120)
+
+        self.assertEqual((result.exit_code, result.run_id), (0, RUN_ID))
+        self.assertEqual(
+            _lifecycle(broker),
+            [
+                ("start", "server", "reserve"),
+                # The build reads its reservation.
+                ("status", None, None),
+                ("start", "server", "commit"),
+                ("start", "server", "commit"),
+                ("status", None, None),
+                ("status", None, None),
+                ("status", None, None),
+                ("start", "server", "commit"),
+                ("ack", None, None),
+                ("start", "client", None),
+            ],
+        )
+        self.assertEqual(broker.queued, 1)
+        # The readiness of the server waits what is left of the reservation, which the answer of the commit carries.
+        self.assertEqual(waits, [int(REMAINING_S)])
 
     def test_that_never_answers_ends_with_the_code_of_the_worker_and_its_run_stopped(self) -> None:
-        broker = _SlowStartBroker(MOST_STARTS, each_s=0.05)
+        broker = _SlowStartBroker(None, each_s=0.05)
 
+        began = time.monotonic()
         with mock.patch.object(dayz_test_worker, "START_ANSWER_WAIT_S", 0.5, create=True):
-            with self.assertRaises(dayz_test_worker.DayzTestWorkerError) as raised:
-                run_worker(_raw(), broker)
+            with mock.patch.object(dayz_test_worker, "START_STATUS_POLL_S", 0.05, create=True):
+                with self.assertRaises(dayz_test_worker.DayzTestWorkerError) as raised:
+                    run_worker(_raw(), broker)
+        waited = time.monotonic() - began
 
         error = raised.exception
-        # The worker raises its code only in the wait, after a status that shows the launch begun.
+        # The worker raises its code only in the wait, after a status that shows the launch in progress.
         self.assertEqual(error.code, "worker_start_timeout")
-        self.assertLess(broker.starts, MOST_STARTS)
+        # It waited its whole time, reading the status, and asked for no start while the daemon made the first.
+        self.assertGreaterEqual(waited, 0.5)
+        self.assertGreater(broker.reads, 2)
+        self.assertEqual(broker.starts, 2)
         stops = [item for item in broker.requests if item.payload.get("command") == "stop"]
         self.assertEqual([item.payload.get("run_id") for item in stops], [RUN_ID])
         self.assertFalse(error.cleanup_degraded)
@@ -187,7 +392,7 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         for wait_s in (None, 0.0):
             for name, options in cases.items():
                 with self.subTest(name, wait_s=wait_s):
-                    broker = _SlowStartBroker(MOST_STARTS, **options)
+                    broker = _SlowStartBroker(None, **options)
 
                     with self.assertRaises(dayz_test_worker.DayzTestWorkerError) as raised:
                         if wait_s is None:
@@ -198,16 +403,17 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
 
                     self.assertEqual(raised.exception.code, "worker_failed")
                     self.assertEqual(broker.starts, 2)
+                    self.assertEqual(broker.reads, 1)
                     self.assertIn("stop", _commands(broker))
 
     def test_stops_waiting_at_an_answer_of_the_daemon(self) -> None:
-        broker = _SlowStartBroker(2)
+        broker = _SlowStartBroker(1)
         refused = {"ok": False, "error": "lease_invalid", "status": 409}
         original = broker.invoke
 
         async def invoke(frame: bytes) -> dict[str, object]:
             request = native_broker_protocol.decode_request(frame)
-            if request.payload.get("command") == "start" and broker.lost == 0 and broker.starts == 2:
+            if request.payload.get("command") == "start" and broker.ended and broker.starts == 2:
                 broker.starts += 1
                 broker.requests.append(request)
                 return dict(refused)
