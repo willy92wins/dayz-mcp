@@ -307,11 +307,48 @@ def _noop(_message: str) -> None:
     return
 
 
+def _write_log_line(message: str) -> None:
+    """The sink of the log when the config names none: one line to stderr (fb-20261205-235628-56db).
+
+    print(..., file=sys.stderr) holds the lock of the buffer under sys.stderr for as long as its write
+    blocks, and on a stderr that is a full pipe that nobody reads it blocks until somebody reads. A daemon
+    thread that logs then (the one that writes the line of the release drain, the run reaper, the input
+    sampler) still holds that lock while the process ends, and the flushes of stderr on the way out wait for
+    it: the one of logging at exit with no bound, so the process does not end until somebody reads the
+    pipe; the one of CPython at its very end for 1 s, and then CPython aborts the process ("Fatal Python
+    error: _enter_buffered_busy").
+
+    Here the line goes to the raw file under that buffer, which takes no lock: a write that blocks holds up
+    its own thread and nothing else, and the process ends with its code. The bytes are the ones print
+    writes: the encoding, the errors and the newline of the stream. A line written here may land before
+    a part of a line that another writer left in the buffer of stderr without its newline.
+
+    A stderr with no raw file under a buffer (one in memory, None, or one that -u leaves unbuffered)
+    takes no such lock, and gets the line from print as before.
+    """
+    stream = sys.stderr
+    raw = getattr(getattr(stream, "buffer", None), "raw", None)
+    if raw is None:
+        print(message, file=stream, flush=True)
+        return
+    text = message + "\n"
+    if os.linesep != "\n":
+        text = text.replace("\n", os.linesep)  # What the text layer of stderr writes for a newline here.
+    data = memoryview(
+        text.encode(getattr(stream, "encoding", None) or "utf-8", getattr(stream, "errors", None) or "strict")
+    )
+    while data:
+        written = raw.write(data)
+        if written is None:  # A raw file that does not block, and is full: the rest of the line is lost.
+            return
+        data = data[written:]
+
+
 def _log_sink(config: Any) -> Callable[[str], None]:
     sink = getattr(config, "log_sink", None)
     if sink is not None:
         return sink
-    return lambda message: print(message, file=sys.stderr, flush=True)
+    return _write_log_line
 
 
 def _required_keyfile(config: Any) -> str:
@@ -2092,10 +2129,15 @@ def _run_daemon_body(
                 # A thread of its own writes the line: the log can block, so
                 # the caller returns at its budget whether it landed or not.
                 def write_drain_line() -> None:
-                    log(
-                        "DAEMON: the lease release drain had not ended "
-                        "by its deadline at exit"
-                    )
+                    try:
+                        log(
+                            "DAEMON: the lease release drain had not ended "
+                            "by its deadline at exit"
+                        )
+                    except Exception:
+                        # The line is lost. Left to threading.excepthook, its
+                        # traceback would go to stderr from this daemon thread.
+                        pass
 
                 log_thread = threading.Thread(
                     target=write_drain_line,
