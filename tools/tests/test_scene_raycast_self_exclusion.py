@@ -533,10 +533,12 @@ class RVProxyFirstNonSelfHitTest(unittest.TestCase):
 
         hit, namespace = self._populate(None, self.player, rv_proxy=rv_proxy)
         calls = namespace["engine_calls"]
-        self.assertEqual([list(p.args[0]) for p in calls], [[0.0, 0.0, 0.0]] * 3)
-        self.assertEqual([p.args[3] for p in calls], [0.05] * 3)
+        # Three sweeps, then the radius-0 control of the axis with the same exclusions.
+        self.assertEqual([list(p.args[0]) for p in calls], [[0.0, 0.0, 0.0]] * 4)
+        self.assertEqual([p.args[3] for p in calls], [0.05, 0.05, 0.05, 0.0])
         self.assertEqual(calls[1].excluded, [self.rifle, self.vest])
         self.assertEqual(calls[2].excluded, [self.rifle, self.vest, bag])
+        self.assertEqual(calls[3].excluded, [self.rifle, self.vest, bag])
         self.assertFalse(hit.hit)
         self.assertIs(hit.budget_exhausted, False)
 
@@ -632,6 +634,13 @@ class SweepHarness:
     def _rv_engine(self, params, results, engine_calls):
         world = self.world
         skip = {params.args[2]}
+        if getattr(world, "pick_then_filter", False):
+            # Sol 6.2 05:01 P1-2: the engine picks its contacts first, then drops
+            # the excluded ones (an excluded own object can hide what is behind).
+            found = world.contacts(params.args[0][2] - world.magnitude, world.length, params.args[3], skip)
+            found = [c for c in found if c[0] not in params.excluded]
+            results.extend(_hit_row(thing, pos) for thing, pos in found)
+            return bool(found)
         if world.honours_excluded:
             skip.update(params.excluded)
         found = world.contacts(params.args[0][2] - world.magnitude, world.length, params.args[3], skip)
@@ -674,7 +683,35 @@ class SweepHarness:
                 return True
         return False
 
-    def random_world(self, rng, engine, all_contacts, honours, magnitude, tie_rate=0.4, f32=None):
+    @staticmethod
+    def foreign_in_start_sphere(world: SweepWorld, radius: float) -> str:
+        """Sol 6.2 05:01 P1-1: what foreign_on_ray (0 < key) does not see.
+
+        "axis": a foreign slab whose face lies inside the starting sphere ahead of
+        from (0 < s <= radius); the radius-0 control must find it. "off_axis": a
+        foreign point inside the starting sphere off the axis; blind, as on main
+        (only counted). "" otherwise. Something containing from is neither.
+        """
+        if radius <= 0.0:
+            return ""
+        kind_found = ""
+        for thing, is_self, kind, a, b in world.objects:
+            if is_self:
+                continue
+            if kind == "slab":
+                s = world.along(a)
+                if 0.0 < s and s - radius <= 0.0:
+                    return "axis"
+            elif b <= radius:
+                A = world.along(a)
+                key = A - (radius * radius - b * b) ** 0.5
+                if key <= 0.0 and (A > 0.0 or b > 0.0) and A * A + b * b > 0.0:
+                    if b == 0.0 and A > 0.0:
+                        return "axis"
+                    kind_found = "off_axis"
+        return kind_found
+
+    def random_world(self, rng, engine, all_contacts, honours, magnitude, tie_rate=0.4, f32=None, start_rate=0.0):
         objects, z = [], rng.choice((0.0, rng.uniform(-0.05, 0.0), rng.uniform(0.0, 0.05)))
         selfs = []
         for thing in rng.sample(self.gear, rng.randint(1, 4)):
@@ -684,7 +721,14 @@ class SweepHarness:
             z = z + length + rng.choice((0.0, 0.0, rng.uniform(0.0, 0.3)))
         span = z + 1.0
         for thing in rng.sample(self.foreign, rng.randint(0, 3)):
-            if rng.random() < 0.6:
+            if start_rate and rng.random() < start_rate:
+                # Inside the starting sphere (r up to 0.2): on the axis or off it.
+                if rng.random() < 0.5:
+                    at = rng.uniform(0.0005, 0.2)
+                    objects.append((thing, False, "slab", at, at + rng.uniform(0.0005, 0.010)))
+                else:
+                    objects.append((thing, False, "point", rng.uniform(-0.1, 0.2), rng.uniform(0.0, 0.2)))
+            elif rng.random() < 0.6:
                 if rng.random() < tie_rate and selfs:
                     at = rng.choice(selfs)  # exactly at a self entry face: a tie
                     if at <= 0.0:
@@ -743,6 +787,144 @@ class NoGapPropertyTest(unittest.TestCase):
 
     def test_bullet_never_a_false_clear(self) -> None:
         self.assertEqual(self._sweep("bullet", 0.0, 4000), [])
+
+
+class StartSphereTest(unittest.TestCase):
+    """Sol 6.2 05:01 P1-1: a foreign object already inside the starting sphere.
+
+    A sweep never reports what overlaps its starting sphere, and the oracle above
+    (0 < key) is blind there too. Here: on the axis, the radius-0 control cast
+    finds it; off the axis it stays unseen, as on main for an unarmed observer
+    (and for an armed one the PR then clears where main stopped on the gear).
+    """
+
+    def setUp(self) -> None:
+        self.h = SweepHarness()
+        self.vest, self.plate, self.post = self.h.gear[0], self.h.foreign[0], self.h.foreign[1]
+
+    def test_an_on_axis_plate_inside_the_start_sphere_is_the_hit(self) -> None:
+        # Plate face 0.02 m ahead of from, r=0.05, the vest at 0.3: the radius
+        # sweep starts already overlapping the plate, meets the vest, excludes it
+        # and comes out clear; the axis control meets the plate.
+        for engine in ENGINES:
+            for all_contacts in (False, True):
+                for radius, at in ((0.05, 0.005), (0.05, 0.02), (0.05, 0.049), (0.2, 0.1), (0.2, 0.19)):
+                    world = SweepWorld([(self.plate, False, "slab", at, at + 0.002),
+                                        (self.vest, True, "slab", 0.3, 0.35)],
+                                       engine=engine, all_contacts=all_contacts)
+                    hit, casts = self.h.run(world, 10.0, "rvproxy", radius)
+                    with self.subTest(engine=engine, all_contacts=all_contacts, radius=radius, at=at):
+                        self.assertTrue(hit.hit)
+                        self.assertEqual(hit.object_type.text, "Land_Plate")
+                        self.assertAlmostEqual(hit.distance, at, places=6)
+                        self.assertEqual(casts, 3)
+
+    def test_an_unarmed_observer_keeps_mains_blind_zone_and_no_extra_cast(self) -> None:
+        # Nothing of the player's met: one cast, exactly main's answer.
+        for radius, at in ((0.05, 0.02), (0.2, 0.1)):
+            world = SweepWorld([(self.plate, False, "slab", at, at + 0.002)])
+            hit, casts = self.h.run(world, 10.0, "rvproxy", radius)
+            main = SweepWorld([(self.plate, False, "slab", at, at + 0.002)]).contacts(0.0, 10.0, radius, set())
+            with self.subTest(radius=radius, at=at):
+                self.assertEqual(casts, 1)
+                self.assertEqual(main, [])
+                self.assertFalse(hit.hit)
+
+    def test_off_the_axis_inside_the_start_sphere_is_documented_blind(self) -> None:
+        # A point 0.01 m ahead and 0.03 m off the axis, r=0.05: neither the
+        # sweep nor the axis control sees it. Stated limit, not a guarantee.
+        world = SweepWorld([(self.post, False, "point", 0.01, 0.03), (self.vest, True, "slab", 0.3, 0.35)])
+        hit, casts = self.h.run(world, 10.0, "rvproxy", 0.05)
+        self.assertFalse(hit.hit)
+        self.assertEqual(casts, 3)
+        self.assertEqual(self.h.foreign_in_start_sphere(world, 0.05), "off_axis")
+
+    def test_the_header_and_changelog_state_the_start_sphere_limit(self) -> None:
+        header = " ".join(SOURCE[: SOURCE.index("RAYCAST_SELF_SKIP_MAX = 32")].replace("//", " ").split())
+        self.assertIn("Off the axis inside the starting sphere stays unseen: the guarantee excludes it", header)
+        changelog = (addon_root().parents[0] / "CHANGELOG.md")
+        if not changelog.exists():
+            changelog = addon_root().parents[1] / "CHANGELOG.md"
+        text = changelog.read_text(encoding="utf-8")
+        self.assertIn("the guarantee excludes it", text)
+        self.assertIn("one excluded object is not enough for a bullet clear past two", text)
+
+
+class PickThenFilterHazardTest(unittest.TestCase):
+    """Sol 6.2 05:01 P1-2, conditional on RAW: what the code cannot defend.
+
+    An engine that picks the nearest contact and only then drops the excluded
+    one answers an empty cast past the vest, which is exactly what an honoured
+    exclusion answers. The code cannot tell them apart, so this model clears a
+    ray with a wall behind the vest: a false clear. The RAW runner's
+    FAIL_FALSE_CLEAR_AFTER_FILTER class is the check; this test pins the hazard.
+    """
+
+    def test_a_nearest_only_pick_then_filter_engine_would_clear_through_a_wall(self) -> None:
+        h = SweepHarness()
+        vest, wall = h.gear[0], h.foreign[2]
+        world = SweepWorld([(vest, True, "slab", 0.3, 0.35), (wall, False, "slab", 3.0, 3.2)])
+        world.pick_then_filter = True
+        hit, casts = h.run(world, 10.0, "rvproxy", 0.05)
+        self.assertFalse(hit.hit)
+        self.assertIs(hit.budget_exhausted, False)
+        self.assertEqual(casts, 3)  # the vest, the empty cast, the radius-0 control
+        honoured = SweepWorld([(vest, True, "slab", 0.3, 0.35), (wall, False, "slab", 3.0, 3.2)])
+        hit, _ = h.run(honoured, 10.0, "rvproxy", 0.05)
+        self.assertTrue(hit.hit)
+        self.assertEqual(hit.object_type.text, "Land_Wall")
+
+
+START_WORLDS = int(os.environ.get("RAYCAST_R8_START_WORLDS", "400"))
+
+
+class StartSpherePropertyTest(unittest.TestCase):
+    """The oracle's starting-sphere zone (Sol 6.2 05:01): half the foreign objects
+    inside the starting sphere, on or off the axis, five engines.
+
+    On the axis: a clear answer only where main is clear too (nothing of the
+    player's met, main's blind zone). Off the axis: counted, not asserted (blind
+    on main as well); STATS holds the counts for the report.
+    """
+
+    STATS: dict[str, int] = {}
+
+    def setUp(self) -> None:
+        self.h = SweepHarness()
+
+    def _run(self, radius: float, seed: int) -> dict[str, int]:
+        stats = {"worlds": 0, "axis": 0, "axis_clear": 0, "axis_clear_main_blocked": 0,
+                 "off_axis": 0, "off_axis_clear": 0, "off_axis_clear_main_blocked": 0}
+        for engine in ENGINES:
+            rng = random.Random(seed + ENGINES.index(engine))
+            for n in range(START_WORLDS):
+                magnitude = (0.0, 100.0, 7500.0)[n % 3]
+                world, length = self.h.random_world(rng, engine, rng.random() < 0.5, True, magnitude, start_rate=0.5)
+                category = self.h.foreign_in_start_sphere(world, radius)
+                hit, _ = self.h.run(world, length, "rvproxy", radius)
+                stats["worlds"] += 1
+                if not category:
+                    continue
+                stats[category] += 1
+                if hit.hit or hit.budget_exhausted:
+                    continue
+                stats[category + "_clear"] += 1
+                main = world.contacts(0.0, world.length, radius, {self.h.player})
+                if main:
+                    stats[category + "_clear_main_blocked"] += 1
+        return stats
+
+    def test_radius_0_05_on_the_axis_never_clears_where_main_blocks(self) -> None:
+        stats = self._run(0.05, 5000)
+        StartSpherePropertyTest.STATS["r0.05"] = stats
+        self.assertGreater(stats["axis"], 0)
+        self.assertEqual(stats["axis_clear_main_blocked"], 0, stats)
+
+    def test_radius_0_2_on_the_axis_never_clears_where_main_blocks(self) -> None:
+        stats = self._run(0.2, 6000)
+        StartSpherePropertyTest.STATS["r0.2"] = stats
+        self.assertGreater(stats["axis"], 0)
+        self.assertEqual(stats["axis_clear_main_blocked"], 0, stats)
 
 
 class AuditorReprosR7Test(unittest.TestCase):
@@ -830,6 +1012,13 @@ class AuditorReprosR7Test(unittest.TestCase):
                 self.assertTrue(hit.hit or hit.budget_exhausted)
 
 
+# Exact engine casts for the armed observer below (helmet around from, vest,
+# 1 m rifle, magazine): own objects met + clear sweep + radius-0 control.
+COST_CASTS = {(e, False): 6 for e in ENGINES}
+COST_CASTS.update({(e, True): 3 for e in ENGINES})
+COST_CASTS[("invisible", False)] = 5
+
+
 class CostTest(unittest.TestCase):
     """False blocks: an armed observer (vest, backpack, 1 m rifle) on a clean line."""
 
@@ -848,8 +1037,9 @@ class CostTest(unittest.TestCase):
                 with self.subTest(engine=engine, all_contacts=all_contacts):
                     self.assertFalse(hit.hit)
                     self.assertIs(hit.budget_exhausted, False)
-                    # One cast per object of the player's met, plus the clear one.
-                    self.assertLessEqual(casts, 5 if not all_contacts else 2)
+                    # One sweep per object of the player's met (nearest-only), or one
+                    # for all of them, then the clear sweep and the radius-0 control.
+                    self.assertEqual(casts, COST_CASTS[(engine, all_contacts)])
 
     def test_bullet_passes_one_object_of_the_player_and_blocks_on_two(self) -> None:
         # Stated trade-off: one ignore slot. A second object of the player's on
@@ -943,9 +1133,8 @@ class SourceShapeTest(unittest.TestCase):
         # SKIP_MAX + 1 engine casts: 1056, against 2080 with 64 and 16,416 with 512.
         # No step, hole, walk or advance is left: every cast is the whole ray.
         constants = _constants()
-        self.assertLessEqual(constants["RAYCAST_SELF_SKIP_MAX"], 32)
-        self.assertGreaterEqual(constants["RAYCAST_SELF_SKIP_MAX"], 16)
-        self.assertLessEqual(32 * (constants["RAYCAST_SELF_SKIP_MAX"] + 1), 1056)
+        self.assertEqual(constants["RAYCAST_SELF_SKIP_MAX"], 32)
+        self.assertEqual(32 * (constants["RAYCAST_SELF_SKIP_MAX"] + 1), 1056)
         for gone in ("RAYCAST_SELF_ADVANCE_M", "RaycastAlong", "RAYCAST_SELF_STEP_M", "RAYCAST_SELF_STEP_MAX_M", "RAYCAST_SELF_HOLE_OK_M", "RAYCAST_SELF_WALK_MAX", "gap_hit"):
             self.assertNotIn(gone, SOURCE)
 
@@ -964,9 +1153,29 @@ class SourceShapeTest(unittest.TestCase):
             self.assertNotEqual(found, -1, needle)
             position = found
 
-    def test_the_cones_read_an_exhausted_ray_as_blocked(self) -> None:
-        self.assertEqual(SOURCE.count("row.ray_hit = hit.hit || hit.budget_exhausted;"), 2)
-        self.assertNotIn("row.ray_hit = hit.hit;", SOURCE)
+    def test_the_cones_publish_an_exhausted_ray_as_a_gap_row_not_a_bare_hit(self) -> None:
+        # Sol 6.2 05:01 P2: ray_hit=true with no hit fields is a malformed row for the
+        # antihack cone reader, which then refuses the whole reading. An exhausted ray
+        # is a gap row (ray_budget_exceeded: no ray_hit, no hit fields, not a ray).
+        self.assertNotIn("hit.hit || hit.budget_exhausted", SOURCE)
+        block = (
+            "if (hit.budget_exhausted)",
+            'row.gap_kind = "ray_budget_exceeded";',
+            "else",
+            "obsSummary.rays = obsSummary.rays + 1;",
+            "row.ray_hit = hit.hit;",
+        )
+        self.assertEqual(SOURCE.count("row.ray_hit = hit.hit;"), 2)
+        start = 0
+        for _ in range(2):
+            cast = SOURCE.index("LosConeCastRay(obsHead, row", start)
+            position = cast
+            for needle in block:
+                found = SOURCE.find(needle, position)
+                self.assertNotEqual(found, -1, needle)
+                self.assertLess(found - cast, 600, needle)
+                position = found
+            start = position
         messages = (addon_root() / "scripts" / "5_Mission" / "MCPMessages.c").read_text(encoding="utf-8")
         self.assertIn("bool budget_exhausted;", messages[messages.index("class MCPRaycastHit"):])
 
@@ -998,7 +1207,12 @@ class SourceShapeTest(unittest.TestCase):
         self.assertIn("IsRaycastSelfHit(current.obj, ignore)", body)
         self.assertIn("IsRaycastSelfHit(current.parent, ignore)", body)
         self.assertIn("DayZPhysics.RaycastRVProxy(rvParams, results, excluded);", body)
-        self.assertIn("new RaycastRVParams(validation.from, validation.to, ignore, validation.radius);", body)
+        self.assertIn("float castRadius = validation.radius;", body)
+        self.assertIn("new RaycastRVParams(validation.from, validation.to, ignore, castRadius);", body)
+        # Sol 6.2 05:01 P1-1: a clear sweep past the player's own objects is
+        # checked once more on the axis with radius 0, same exclusions.
+        self.assertIn("else if (castRadius > 0.0 && excluded.Count() > 0)", body)
+        self.assertIn("castRadius = 0.0;", body)
         self.assertIn("if (excluded.Find(selfObject) < 0)", body)
         self.assertNotIn("origin", body)
         self.assertNotIn("origin = selfHit.pos", body)

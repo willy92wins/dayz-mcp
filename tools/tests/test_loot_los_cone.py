@@ -1915,6 +1915,36 @@ class _FakeItem:
         return "clothing" in self._categories
 
 
+    def test_an_exhausted_ray_is_a_gap_row_before_the_ray_rows_and_not_a_ray(self) -> None:
+        # Sol 6.2 05:01 P2: the bridge publishes a ray out of recasts as a
+        # ray_budget_exceeded gap row (no ray_hit, no hit fields), even at a row
+        # position under the per-observer ray limit, and does not count it in rays.
+        empty_hit = dict(
+            ray_hit=0, hit_pos=[], hit_pos_available=0, hit_distance_m=0.0,
+            hit_distance_m_available=0, clearance_m=0.0, clearance_m_available=0,
+            hit_type="", hit_type_available=0, hit_class="", hit_class_available=0,
+        )
+        exhausted = _wire_row(gap_kind="ray_budget_exceeded", **empty_hit)
+        wire = {
+            "ok": 1,
+            FIELD: _wire_read(
+                observers=[_wire_observer(in_radius=2, in_cone=2, rays=1, rows=2)],
+                rows=[exhausted, _wire_row()],
+            ),
+        }
+        published = loot_los_cone.normalize_bridge_result(wire)
+        rows = published["evidence"]["rows"]
+        self.assertEqual([r["gap_kind"] for r in rows], ["ray_budget_exceeded", ""])
+        for absent in ("ray_hit", "hit_pos", "hit_distance_m", "clearance_m", "hit_type", "hit_class"):
+            self.assertNotIn(absent, rows[0])
+        self.assertIs(rows[1]["ray_hit"], True)
+        self.assertEqual(published[FIELD]["observers"][0]["rays"], 1)
+        # Counting it as a ray is refused: rays counts the gap-less rows only.
+        wire[FIELD]["observers"] = [_wire_observer(in_radius=2, in_cone=2, rays=2, rows=2)]
+        with self.assertRaises(ValueError):
+            loot_los_cone.normalize_bridge_result(wire)
+
+
 class LootConeCandidateTest(unittest.TestCase):
     """T10: translated real LootConeCandidate body with doubles (kills M1, M2)."""
 
@@ -2548,6 +2578,38 @@ class DispatchLootLosConeTest(unittest.TestCase):
         self.assertIs(normalized["loot_los_cone"]["truncated"], False)
         self.assertIs(normalized["evidence"]["truncated"], False)
 
+    def test_t11_an_exhausted_ray_is_a_gap_row_not_a_bare_ray_hit_real_body(self) -> None:
+        # Sol 6.2 05:01 P2: before the fix the row was ray_hit=true with no hit
+        # fields, which the antihack cone reader refuses for the whole reading.
+        obs = _FakePlayer("obs-a", (0.0, 1.7, 0.0), heading_rad=0.0)
+        items = [_FakeItem("Can_00", (0.0, 1.7, 1.0)), _FakeItem("Can_01", (0.0, 1.7, 2.0))]
+        seq = [0]
+
+        def ray_handler(_f: object, _t: object, _o: object, hit: object) -> None:
+            seq[0] += 1
+            hit.hit = False  # type: ignore[attr-defined]
+            if seq[0] == 1:
+                hit.budget_exhausted = True  # type: ignore[attr-defined]
+
+        dispatch, meta = self._build_dispatch([obs], items, ray_handler=ray_handler)
+        args = SimpleNamespace(
+            uids=_LootConeArray([_LootConeString.of("obs-a")]), radius=8.0, half_yaw_deg=10.0
+        )
+        _post, result = self._run_dispatch(dispatch, args)
+        read = result.loot_los_cone
+        self.assertEqual(len(meta["ray_calls"]), 2)  # type: ignore[arg-type]
+        row0, row1 = read.rows.Get(0), read.rows.Get(1)
+        self.assertEqual((row0.item_type.text, row0.gap_kind.text), ("Can_00", "ray_budget_exceeded"))
+        self.assertIs(row0.ray_hit, False)
+        self.assertIs(row0.hit_pos_available, False)
+        self.assertEqual((row1.item_type.text, row1.gap_kind.text), ("Can_01", ""))
+        self.assertEqual(read.observers.Get(0).rays, 1)
+        normalized = loot_los_cone.normalize_bridge_result({"ok": 1, FIELD: _to_wire_value(read)})
+        out0 = normalized["evidence"]["rows"][0]
+        self.assertEqual(out0["gap_kind"], "ray_budget_exceeded")
+        self.assertNotIn("ray_hit", out0)
+        self.assertIs(normalized["evidence"]["rows"][1]["ray_hit"], False)
+
     def test_t11_dispatch_truncates_past_16_rows_per_observer_real_body(self) -> None:
         obs = _FakePlayer("obs-a", (0.0, 1.7, 0.0), heading_rad=0.0)
         items = [
@@ -2822,7 +2884,10 @@ class DispatchLootLosConeTest(unittest.TestCase):
             'if (gapKind == "")',
             "hit = new MCPRaycastHit();",
             "LosConeCastRay(obsHead, rowItemPos, obsPlayer, hit);",
-            "row.ray_hit = hit.hit || hit.budget_exhausted;",
+            "if (hit.budget_exhausted)",
+            'row.gap_kind = "ray_budget_exceeded";',
+            "obsSummary.rays = obsSummary.rays + 1;",
+            "row.ray_hit = hit.hit;",
             "VectorToArray(hitPos, row.hit_pos);",
             "row.hit_pos_available = true;",
             "row.hit_distance_m = hit.distance;",

@@ -222,8 +222,9 @@ class SceneRaycastSurfaceTextTest(unittest.IsolatedAsyncioTestCase):
         for name in ("players_los_cone", "loot_los_cone"):
             with self.subTest(tool=name):
                 text = self.tools[name].description
-                self.assertIn("ray_hit is also true, with no hit fields", text)
-                self.assertIn("raycast_budget_exhausted, a per-ray limit, not the per-observer", text)
+                self.assertIn("is a gap row too: gap_kind=ray_budget_exceeded, no", text.replace("\n", " "))
+                self.assertIn("never a clear line", text)
+                self.assertNotIn("ray_hit is also true", text)
 
     async def test_scene_raycast_tells_the_two_budgets_apart(self) -> None:
         text = self.tools["scene_raycast"].description
@@ -233,6 +234,9 @@ class SceneRaycastSurfaceTextTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("never moving the origin", text)
         self.assertIn("raycast.gap_unverified", text)
         self.assertIn("at most 32 recasts", text)
+        self.assertIn("one more cast of the axis with radius 0", text)
+        self.assertIn("off the axis inside the starting sphere is not covered", text)
+        self.assertIn("a second one on the ray is gap_unverified", text)
 
 if __name__ == "__main__":
     unittest.main()

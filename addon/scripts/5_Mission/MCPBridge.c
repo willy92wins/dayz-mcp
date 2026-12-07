@@ -33,7 +33,12 @@ class MCPBridge : Managed
 	// gap_unverified. That, or RAYCAST_SELF_SKIP_MAX recasts still meeting that
 	// player, is hit=false with budget_exhausted=true: not a clear line, and
 	// scene_raycast answers raycast_budget_exhausted. One ray costs at most
-	// RAYCAST_SELF_SKIP_MAX + 1 engine casts.
+	// RAYCAST_SELF_SKIP_MAX + 1 engine casts. A sweep never reports what already
+	// overlaps its starting sphere (around from), on main too. With radius > 0, a
+	// ray that met that player's objects is clear only after one more cast of the
+	// axis with radius 0 and the same exclusions, which sees the axis inside that
+	// sphere. Off the axis inside the starting sphere stays unseen: the guarantee
+	// excludes it (main stopped on the gear there for an armed observer).
 	protected const int RAYCAST_SELF_SKIP_MAX = 32;
 	protected const float TELEMETRY_OBJECT_AT_MAX_RADIUS = 50.0;
 	protected const int TELEMETRY_MOD_MAX_CLASSES = 8;
@@ -7081,6 +7086,7 @@ class MCPBridge : Managed
 	}
 
 	// Empty string while position is within the ray budget; ray_budget_exceeded past it.
+	// A row whose ray ran out of recasts (budget_exhausted) gets the same gap kind.
 	protected string LosConeGapKind(int position, int raysMax)
 	{
 		if (position < raysMax)
@@ -7331,9 +7337,17 @@ class MCPBridge : Managed
 						{
 							hit = new MCPRaycastHit();
 							LosConeCastRay(obsHead, rowTargetHead, obsPlayer, hit);
-							obsSummary.rays = obsSummary.rays + 1;
-							// A ray out of recasts is not clear: ray_hit stays true, with no hit fields.
-							row.ray_hit = hit.hit || hit.budget_exhausted;
+							if (hit.budget_exhausted)
+							{
+								// A ray out of recasts (or unverified) has no result: a gap row,
+								// with no ray_hit and no hit fields, never a clear line.
+								row.gap_kind = "ray_budget_exceeded";
+							}
+							else
+							{
+								obsSummary.rays = obsSummary.rays + 1;
+								row.ray_hit = hit.hit;
+							}
 							if (hit.hit)
 							{
 								hitPos = Vector(hit.pos.Get(0), hit.pos.Get(1), hit.pos.Get(2));
@@ -7658,9 +7672,17 @@ class MCPBridge : Managed
 						{
 							hit = new MCPRaycastHit();
 							LosConeCastRay(obsHead, rowItemPos, obsPlayer, hit);
-							obsSummary.rays = obsSummary.rays + 1;
-							// A ray out of recasts is not clear: ray_hit stays true, with no hit fields.
-							row.ray_hit = hit.hit || hit.budget_exhausted;
+							if (hit.budget_exhausted)
+							{
+								// A ray out of recasts (or unverified) has no result: a gap row,
+								// with no ray_hit and no hit fields, never a clear line.
+								row.gap_kind = "ray_budget_exceeded";
+							}
+							else
+							{
+								obsSummary.rays = obsSummary.rays + 1;
+								row.ray_hit = hit.hit;
+							}
 							if (hit.hit)
 							{
 								hitPos = Vector(hit.pos.Get(0), hit.pos.Get(1), hit.pos.Get(2));
@@ -8320,7 +8342,7 @@ class MCPBridge : Managed
 		return false;
 	}
 
-	// Projection of pos on the from->to axis, measured from validation.from.
+	// The answer's fields; distance is from validation.from to the contact pos.
 	protected void FillRaycastRVHit(MCPRaycastValidation validation, RaycastRVResult rayHit, MCPRaycastHit hit)
 	{
 		hit.hit = true;
@@ -8364,6 +8386,7 @@ class MCPBridge : Managed
 		// at least one more object of that player than the last (all its contacts
 		// in a cast), else the engine did not exclude them: gap_unverified.
 		array<Object> excluded = new array<Object>();
+		float castRadius = validation.radius;
 		int casts = 0;
 		bool settled = false;
 		RaycastRVResult answer = null;
@@ -8383,7 +8406,7 @@ class MCPBridge : Managed
 			else
 			{
 				casts = casts + 1;
-				RaycastRVParams rvParams = new RaycastRVParams(validation.from, validation.to, ignore, validation.radius);
+				RaycastRVParams rvParams = new RaycastRVParams(validation.from, validation.to, ignore, castRadius);
 				rvParams.type = validation.intersect_type;
 
 				array<ref RaycastRVResult> results = new array<ref RaycastRVResult>();
@@ -8445,6 +8468,15 @@ class MCPBridge : Managed
 						hit.gap_unverified = true;
 						settled = true;
 					}
+				}
+				else if (castRadius > 0.0 && excluded.Count() > 0)
+				{
+					// No contact with radius. The sweep never reports what already overlaps
+					// its starting sphere (main's blind zone too), and here main would have
+					// stopped on the player's own object. Cast the axis once more with
+					// radius 0, same exclusions: it sees what lies on the axis inside that
+					// sphere. Off the axis inside it stays unseen, as on main.
+					castRadius = 0.0;
 				}
 				else
 				{
