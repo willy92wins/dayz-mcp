@@ -552,17 +552,16 @@ class MCPRaycastHit
 	bool entry;
 	bool exit;
 	// True when the excluded player's contacts used every recast before the ray
-	// reached to: hit is false but the line is not known to be clear.
+	// reached to, or a cast covered nothing (gap_unverified): hit is false but
+	// the line is not known to be clear.
 	bool budget_exhausted;
 	// Engine casts after the first: the recasts past the excluded player's
-	// contacts and the walk casts (0 without one); the engine casts of this
+	// contacts (0 without one); the engine casts of this
 	// ray are recasts + 1.
 	int recasts;
-	// True when the hit was found by the walk of a stretch the recast steps
-	// skipped (an obstacle inside or just past the player's own gear).
-	bool gap_hit;
-	// True when such a stretch could not be walked within the cast limit: the
-	// ray is not verified (budget_exhausted is true too), never a clear line.
+	// True when a cast returned only the excluded player's contacts at or behind
+	// its own origin: it covered nothing, so the ray is not verified
+	// (budget_exhausted is true too), never a clear line.
 	bool gap_unverified;
 
 	void MCPRaycastHit()

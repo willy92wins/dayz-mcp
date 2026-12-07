@@ -24,26 +24,20 @@ class MCPBridge : Managed
 	// scene_raycast excludes a player only when ignore="player" and uid names that
 	// player (PlayerIdentity.GetPlainId()). The default empty ignore excludes no
 	// one, so a nearby player stays a hit. Attachments and the item in hands follow
-	// that player. A self contact, even one behind the origin, makes the ray recast
-	// on the original from->to axis past the farthest self contact (never behind
-	// the last origin). The step is RAYCAST_SELF_STEP_M after a cast that moved
-	// further, and doubles up to RAYCAST_SELF_STEP_MAX_M after one that did not,
-	// up to RAYCAST_SELF_SKIP_MAX recasts. A step over RAYCAST_SELF_HOLE_OK_M is a
-	// stretch nobody cast through: forward casts walk it 1 mm past each self
-	// contact ahead (RAYCAST_SELF_HOLE_OK_M when none is ahead), at most
-	// RAYCAST_SELF_WALK_MAX in all, and the first other contact is the hit
-	// (gap_hit). The walk shares the SKIP_MAX recasts of the ray: one ray costs
-	// at most RAYCAST_SELF_SKIP_MAX + 1 engine casts.
-	// Every reported distance is from the original from, and the nearest other
-	// contact is chosen by that distance. A ray that runs out of recasts, whose
-	// last cast saw only self contacts already passed or at its origin, or whose
-	// walk cannot finish (gap_unverified) has hit=false and budget_exhausted=true:
-	// it is not a clear line, and scene_raycast answers raycast_budget_exhausted.
-	protected const float RAYCAST_SELF_STEP_M = 0.001;
-	protected const float RAYCAST_SELF_STEP_MAX_M = 0.25;
-	protected const float RAYCAST_SELF_HOLE_OK_M = 0.004;
+	// that player. The ray never skips: each recast starts exactly at the nearest
+	// self contact ahead of the last cast's origin, on the original from->to axis,
+	// so every point of [from, to] up to the answer was covered by some cast whose
+	// first returned contact lay past it. Any other contact any cast returns is the
+	// answer (the nearest by distance from the original from, the distance
+	// published), wherever it projects on the axis. A cast whose only contacts are
+	// self contacts at or behind its origin (no advance over
+	// RAYCAST_SELF_ADVANCE_M) covers nothing: gap_unverified. That, or
+	// RAYCAST_SELF_SKIP_MAX recasts without reaching to, is hit=false with
+	// budget_exhausted=true: not a clear line, and scene_raycast answers
+	// raycast_budget_exhausted. One ray costs at most RAYCAST_SELF_SKIP_MAX + 1
+	// engine casts.
+	protected const float RAYCAST_SELF_ADVANCE_M = 0.00001;
 	protected const int RAYCAST_SELF_SKIP_MAX = 32;
-	protected const int RAYCAST_SELF_WALK_MAX = 16;
 	protected const float TELEMETRY_OBJECT_AT_MAX_RADIUS = 50.0;
 	protected const int TELEMETRY_MOD_MAX_CLASSES = 8;
 	protected const int TELEMETRY_MOD_MAX_FIELDS = 32;
@@ -8372,274 +8366,118 @@ class MCPBridge : Managed
 
 	protected void PopulateRaycastRVProxy(MCPRaycastValidation validation, Object ignore, MCPRaycastHit hit)
 	{
+		// Invariant (no gaps): every point of [from, to] up to the answer lies between a
+		// cast's origin and the first contact that cast returned, and the next cast starts
+		// exactly at that contact. A cast that returns only the excluded player's contacts
+		// at or behind its origin covers nothing: the ray is not verified.
 		float totalLength = vector.Distance(validation.from, validation.to);
 		vector axis = validation.to - validation.from;
 		vector axisDir = axis.Normalized();
 		vector origin = validation.from;
 		float originAlong = 0.0;
-		float step = RAYCAST_SELF_STEP_M;
-		float baseAlong = 0.0;
-		float nextAlong = 0.0;
-		float hitAlong = totalLength;
-		RaycastRVResult answer = null;
+		int casts = 0;
 		bool settled = false;
-		int skipped = 0;
-		array<float> gapStarts = new array<float>();
-		array<float> gapEnds = new array<float>();
+		RaycastRVResult answer = null;
 		hit.hit = false;
 		hit.budget_exhausted = false;
-		hit.recasts = 0;
-		hit.gap_hit = false;
 		hit.gap_unverified = false;
+		hit.recasts = 0;
 
 		while (!settled)
 		{
-			RaycastRVParams rvParams = new RaycastRVParams(origin, validation.to, ignore, validation.radius);
-			rvParams.type = validation.intersect_type;
-
-			array<ref RaycastRVResult> results = new array<ref RaycastRVResult>();
-			bool ok = DayZPhysics.RaycastRVProxy(rvParams, results);
-			int bestIndex = -1;
-			float bestDistanceSq = float.MAX;
-			float bestAlong = 0.0;
-			int selfIndex = -1;
-			float selfAlong = 0.0;
-			int i = 0;
-			while (i < results.Count())
+			if (casts > RAYCAST_SELF_SKIP_MAX)
 			{
-				RaycastRVResult current = results.Get(i);
-				if (current)
-				{
-					float along = RaycastAlong(validation, axisDir, current.pos);
-					// Classify first: a self contact counts wherever it is, even behind
-					// the origin, so it advances the origin or uses the budget. Dropping
-					// it would end the loop as a clear line that nobody verified.
-					bool isSelf = IsRaycastSelfHit(current.obj, ignore) || (current.hierLevel > 0 && IsRaycastSelfHit(current.parent, ignore));
-					if (isSelf)
-					{
-						// The farthest self contact on the axis: one recast passes them all.
-						if (selfIndex < 0 || along > selfAlong)
-						{
-							selfAlong = along;
-							selfIndex = i;
-						}
-					}
-					else if (skipped == 0 || along >= originAlong)
-					{
-						// Only a recast drops other contacts behind its origin (a skipped
-						// stretch is walked below). The nearest is by distance from the
-						// original from: the distance published.
-						float distanceSq = vector.DistanceSq(validation.from, current.pos);
-						if (distanceSq < bestDistanceSq)
-						{
-							bestDistanceSq = distanceSq;
-							bestIndex = i;
-							bestAlong = along;
-						}
-					}
-				}
-
-				i = i + 1;
-			}
-
-			if (ok && bestIndex >= 0)
-			{
-				RaycastRVResult rayHit = results.Get(bestIndex);
-				if (rayHit)
-				{
-					// Filled after the walk: a nearer contact there replaces it, and a
-					// stretch it cannot verify leaves no hit fields at all.
-					answer = rayHit;
-					hitAlong = bestAlong;
-				}
+				// Every recast used and the ray has not reached to: not a clear line.
+				hit.budget_exhausted = true;
 				settled = true;
 			}
-			else if (ok && selfIndex >= 0 && totalLength > 0.0)
+			else
 			{
-				// rvproxy often returns only the nearest contact. If that is the
-				// excluded player, recast on the original axis from past it, never
-				// behind this origin. A cast that moved more than the step goes back
-				// to 1 mm; one that did not doubles the step up to
-				// RAYCAST_SELF_STEP_MAX_M, and a step over RAYCAST_SELF_HOLE_OK_M is
-				// a stretch nobody cast through: it is walked after the loop.
-				skipped = skipped + 1;
-				if (skipped > RAYCAST_SELF_SKIP_MAX)
+				casts = casts + 1;
+				RaycastRVParams rvParams = new RaycastRVParams(origin, validation.to, ignore, validation.radius);
+				rvParams.type = validation.intersect_type;
+
+				array<ref RaycastRVResult> results = new array<ref RaycastRVResult>();
+				bool ok = DayZPhysics.RaycastRVProxy(rvParams, results);
+				int bestIndex = -1;
+				float bestDistanceSq = float.MAX;
+				bool selfSeen = false;
+				bool selfAhead = false;
+				float nextAlong = 0.0;
+				int i = 0;
+				while (i < results.Count())
 				{
-					// The limit comes first: a jump to to is a recast like any other.
-					hit.budget_exhausted = true;
+					RaycastRVResult current = results.Get(i);
+					if (current)
+					{
+						bool isSelf = IsRaycastSelfHit(current.obj, ignore) || (current.hierLevel > 0 && IsRaycastSelfHit(current.parent, ignore));
+						if (isSelf)
+						{
+							// The nearest self contact ahead of this origin bounds what this
+							// cast verified; the next cast starts exactly there.
+							selfSeen = true;
+							float along = RaycastAlong(validation, axisDir, current.pos);
+							if (along > originAlong + RAYCAST_SELF_ADVANCE_M && (!selfAhead || along < nextAlong))
+							{
+								nextAlong = along;
+								selfAhead = true;
+							}
+						}
+						else
+						{
+							// Any other contact is a candidate, wherever it projects (also
+							// behind a recast origin: a radius sweep beside a wall). The
+							// nearest is by distance from the original from, the distance
+							// that is published.
+							float distanceSq = vector.DistanceSq(validation.from, current.pos);
+							if (distanceSq < bestDistanceSq)
+							{
+								bestDistanceSq = distanceSq;
+								bestIndex = i;
+							}
+						}
+					}
+
+					i = i + 1;
+				}
+
+				if (ok && bestIndex >= 0)
+				{
+					answer = results.Get(bestIndex);
 					settled = true;
 				}
-				else
+				else if (ok && selfSeen && totalLength > 0.0)
 				{
-					baseAlong = selfAlong;
-					if (baseAlong < originAlong)
+					if (!selfAhead)
 					{
-						baseAlong = originAlong;
+						// Only self contacts at or behind the origin: this cast covered
+						// nothing, and nothing says the rest is clear.
+						hit.budget_exhausted = true;
+						hit.gap_unverified = true;
+						settled = true;
 					}
-					if (selfAlong > originAlong + step)
+					else if (nextAlong >= totalLength)
 					{
-						step = RAYCAST_SELF_STEP_M;
-					}
-					nextAlong = baseAlong + step;
-					if (step > RAYCAST_SELF_HOLE_OK_M)
-					{
-						gapStarts.Insert(baseAlong);
-						gapEnds.Insert(nextAlong);
-					}
-					step = step * 2.0;
-					if (step > RAYCAST_SELF_STEP_MAX_M)
-					{
-						step = RAYCAST_SELF_STEP_MAX_M;
-					}
-					if (nextAlong >= totalLength)
-					{
-						if (selfAlong <= originAlong)
-						{
-							// The last cast saw only self contacts already passed, or one at
-							// its own origin (no advance): nothing says the rest is clear.
-							hit.budget_exhausted = true;
-						}
+						// Covered up to to.
 						settled = true;
 					}
 					else
 					{
 						originAlong = nextAlong;
 						origin = validation.from + (axisDir * originAlong);
-						hit.recasts = skipped;
-						settled = false;
 					}
-				}
-			}
-			else
-			{
-				settled = true;
-			}
-		}
-
-		if (hit.budget_exhausted)
-		{
-			return;
-		}
-
-		// Walk each skipped stretch nearer than the answer with forward casts, 1 mm
-		// past each self contact ahead of the cast (RAYCAST_SELF_HOLE_OK_M past the
-		// origin when the contact is not ahead), at most RAYCAST_SELF_WALK_MAX casts
-		// and within the RAYCAST_SELF_SKIP_MAX recasts of the ray, never twice over
-		// a stretch an earlier walk passed. The
-		// first other contact found is the hit (gap_hit). A stretch the walk cannot
-		// finish is not verified: budget_exhausted and gap_unverified, never clear.
-		int walkCasts = 0;
-		bool walking = true;
-		int g = 0;
-		float walkedAlong = 0.0;
-		while (walking && g < gapStarts.Count())
-		{
-			// A stretch already walked past by an earlier one costs no cast.
-			float walkAlong = gapStarts.Get(g) + RAYCAST_SELF_STEP_M;
-			if (walkAlong < walkedAlong)
-			{
-				walkAlong = walkedAlong;
-			}
-			float walkEnd = gapEnds.Get(g);
-			while (walking && walkAlong < walkEnd)
-			{
-				if (walkCasts >= RAYCAST_SELF_WALK_MAX || hit.recasts + walkCasts >= RAYCAST_SELF_SKIP_MAX)
-				{
-					hit.hit = false;
-					hit.budget_exhausted = true;
-					hit.gap_unverified = true;
-					walking = false;
 				}
 				else
 				{
-					walkCasts = walkCasts + 1;
-					vector walkOrigin = validation.from + (axisDir * walkAlong);
-					RaycastRVParams walkParams = new RaycastRVParams(walkOrigin, validation.to, ignore, validation.radius);
-					walkParams.type = validation.intersect_type;
-					array<ref RaycastRVResult> walkResults = new array<ref RaycastRVResult>();
-					bool walkOk = DayZPhysics.RaycastRVProxy(walkParams, walkResults);
-					int walkBest = -1;
-					float walkBestSq = float.MAX;
-					float walkBestAlong = 0.0;
-					int walkSelf = -1;
-					float walkSelfAlong = 0.0;
-					int j = 0;
-					while (j < walkResults.Count())
-					{
-						RaycastRVResult walkCur = walkResults.Get(j);
-						if (walkCur)
-						{
-							float stepAlong = RaycastAlong(validation, axisDir, walkCur.pos);
-							bool stepSelf = IsRaycastSelfHit(walkCur.obj, ignore) || (walkCur.hierLevel > 0 && IsRaycastSelfHit(walkCur.parent, ignore));
-							if (stepSelf)
-							{
-								if (walkSelf < 0 || stepAlong > walkSelfAlong)
-								{
-									walkSelfAlong = stepAlong;
-									walkSelf = j;
-								}
-							}
-							else if (stepAlong >= walkAlong)
-							{
-								float stepSq = vector.DistanceSq(validation.from, walkCur.pos);
-								if (stepSq < walkBestSq)
-								{
-									walkBestSq = stepSq;
-									walkBest = j;
-									walkBestAlong = stepAlong;
-								}
-							}
-						}
-
-						j = j + 1;
-					}
-
-					if (walkOk && walkBest >= 0)
-					{
-						if (walkBestAlong < hitAlong)
-						{
-							RaycastRVResult gapHit = walkResults.Get(walkBest);
-							if (gapHit)
-							{
-								answer = gapHit;
-								hit.gap_hit = true;
-								hitAlong = walkBestAlong;
-							}
-						}
-						// The nearest other contact from here is known: nothing nearer is left.
-						walking = false;
-					}
-					else if (walkOk && walkSelf >= 0)
-					{
-						// [walkAlong, walkSelfAlong) is verified: go on 1 mm past the
-						// contact. A contact at or behind the origin verifies nothing:
-						// go on RAYCAST_SELF_HOLE_OK_M, the hole the steps accept.
-						if (walkSelfAlong > walkAlong)
-						{
-							walkAlong = walkSelfAlong + RAYCAST_SELF_STEP_M;
-						}
-						else
-						{
-							walkAlong = walkAlong + RAYCAST_SELF_HOLE_OK_M;
-						}
-					}
-					else
-					{
-						// Nothing at all ahead of this origin: the rest is clear.
-						walking = false;
-					}
+					// No contact: [origin, to] is clear, and so is the ray.
+					settled = true;
 				}
 			}
-
-			if (walkAlong > walkedAlong)
-			{
-				walkedAlong = walkAlong;
-			}
-			g = g + 1;
 		}
 
-		hit.recasts = hit.recasts + walkCasts;
-		if (!hit.budget_exhausted && answer)
+		hit.recasts = casts - 1;
+		// An answer ends the loop, so an unverified ray never carries hit fields.
+		if (answer)
 		{
 			FillRaycastRVHit(validation, answer, hit);
 		}
@@ -8653,160 +8491,60 @@ class MCPBridge : Managed
 		vector axisDir = axis.Normalized();
 		vector origin = validation.from;
 		float originAlong = 0.0;
-		float step = RAYCAST_SELF_STEP_M;
 		float selfAlong = 0.0;
-		float baseAlong = 0.0;
-		float nextAlong = 0.0;
-		float hitAlong = totalLength;
 		Object hitObject = null;
 		vector hitPosition;
 		vector hitNormal;
 		float hitFraction;
 		bool ok = false;
 		bool settled = false;
-		int skipped = 0;
-		array<float> gapStarts = new array<float>();
-		array<float> gapEnds = new array<float>();
+		int casts = 0;
 		hit.budget_exhausted = false;
-		hit.recasts = 0;
-		hit.gap_hit = false;
 		hit.gap_unverified = false;
+		hit.recasts = 0;
 		while (!settled)
 		{
-			hitObject = null;
-			ok = DayZPhysics.RayCastBullet(origin, validation.to, collisionLayerMask, ignore, hitObject, hitPosition, hitNormal, hitFraction);
-			settled = true;
-			if (ok && IsRaycastSelfHit(hitObject, ignore))
+			if (casts > RAYCAST_SELF_SKIP_MAX)
 			{
-				// RayCastBullet skips one object. What the player wears, carries or holds is
-				// still hit: go on from past it, to the first hit that is not the player.
-				// Recast on the original axis, never behind the last origin, with the step
-				// rules of the rvproxy path; a long step is walked after the loop.
-				skipped = skipped + 1;
 				ok = false;
-				selfAlong = RaycastAlong(validation, axisDir, hitPosition);
-				if (skipped > RAYCAST_SELF_SKIP_MAX)
+				hit.budget_exhausted = true;
+				settled = true;
+			}
+			else
+			{
+				// The invariant of the rvproxy path: each cast starts exactly at the
+				// player's contact the last one returned, and covers up to its own.
+				casts = casts + 1;
+				hitObject = null;
+				ok = DayZPhysics.RayCastBullet(origin, validation.to, collisionLayerMask, ignore, hitObject, hitPosition, hitNormal, hitFraction);
+				settled = true;
+				if (ok && IsRaycastSelfHit(hitObject, ignore))
 				{
-					// The limit comes first: a jump to to is a recast like any other.
-					hit.budget_exhausted = true;
-				}
-				else
-				{
-					baseAlong = selfAlong;
-					if (baseAlong < originAlong)
+					// RayCastBullet skips one object. What the player wears, carries or
+					// holds is still hit.
+					ok = false;
+					selfAlong = RaycastAlong(validation, axisDir, hitPosition);
+					if (totalLength <= 0.0)
 					{
-						baseAlong = originAlong;
+						settled = true;
 					}
-					if (selfAlong > originAlong + step)
+					else if (selfAlong <= originAlong + RAYCAST_SELF_ADVANCE_M)
 					{
-						step = RAYCAST_SELF_STEP_M;
+						// A self contact at or behind the origin: nothing covered.
+						hit.budget_exhausted = true;
+						hit.gap_unverified = true;
 					}
-					nextAlong = baseAlong + step;
-					if (step > RAYCAST_SELF_HOLE_OK_M)
+					else if (selfAlong < totalLength)
 					{
-						gapStarts.Insert(baseAlong);
-						gapEnds.Insert(nextAlong);
-					}
-					step = step * 2.0;
-					if (step > RAYCAST_SELF_STEP_MAX_M)
-					{
-						step = RAYCAST_SELF_STEP_MAX_M;
-					}
-					if (totalLength > 0.0 && nextAlong < totalLength)
-					{
-						originAlong = nextAlong;
+						originAlong = selfAlong;
 						origin = validation.from + (axisDir * originAlong);
-						hit.recasts = skipped;
 						settled = false;
 					}
-					else if (selfAlong <= originAlong)
-					{
-						// Only a self contact already passed or at the origin (no
-						// advance): the rest is not verified.
-						hit.budget_exhausted = true;
-					}
 				}
 			}
 		}
 
-		if (ok)
-		{
-			hitAlong = RaycastAlong(validation, axisDir, hitPosition);
-		}
-
-		// Walk the skipped stretches nearer than the answer, as in the rvproxy path.
-		int walkCasts = 0;
-		bool walking = !hit.budget_exhausted;
-		int g = 0;
-		float walkedAlong = 0.0;
-		while (walking && g < gapStarts.Count())
-		{
-			// A stretch already walked past by an earlier one costs no cast.
-			float walkAlong = gapStarts.Get(g) + RAYCAST_SELF_STEP_M;
-			if (walkAlong < walkedAlong)
-			{
-				walkAlong = walkedAlong;
-			}
-			float walkEnd = gapEnds.Get(g);
-			while (walking && walkAlong < walkEnd)
-			{
-				if (walkCasts >= RAYCAST_SELF_WALK_MAX || hit.recasts + walkCasts >= RAYCAST_SELF_SKIP_MAX)
-				{
-					ok = false;
-					hit.budget_exhausted = true;
-					hit.gap_unverified = true;
-					walking = false;
-				}
-				else
-				{
-					walkCasts = walkCasts + 1;
-					vector walkOrigin = validation.from + (axisDir * walkAlong);
-					Object walkObject = null;
-					vector walkPosition;
-					vector walkNormal;
-					float walkFraction;
-					bool walkOk = DayZPhysics.RayCastBullet(walkOrigin, validation.to, collisionLayerMask, ignore, walkObject, walkPosition, walkNormal, walkFraction);
-					float stepAlong = RaycastAlong(validation, axisDir, walkPosition);
-					if (walkOk && !IsRaycastSelfHit(walkObject, ignore))
-					{
-						if (stepAlong < hitAlong)
-						{
-							ok = true;
-							hitObject = walkObject;
-							hitPosition = walkPosition;
-							hitNormal = walkNormal;
-							hitAlong = stepAlong;
-							hit.gap_hit = true;
-						}
-						walking = false;
-					}
-					else if (walkOk)
-					{
-						// As in the rvproxy walk.
-						if (stepAlong > walkAlong)
-						{
-							walkAlong = stepAlong + RAYCAST_SELF_STEP_M;
-						}
-						else
-						{
-							walkAlong = walkAlong + RAYCAST_SELF_HOLE_OK_M;
-						}
-					}
-					else
-					{
-						walking = false;
-					}
-				}
-			}
-
-			if (walkAlong > walkedAlong)
-			{
-				walkedAlong = walkAlong;
-			}
-			g = g + 1;
-		}
-
-		hit.recasts = hit.recasts + walkCasts;
+		hit.recasts = casts - 1;
 		hit.hit = ok;
 		if (!ok)
 		{
