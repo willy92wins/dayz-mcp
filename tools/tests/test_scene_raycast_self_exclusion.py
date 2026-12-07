@@ -19,8 +19,10 @@ The contract, in the Enforce source:
   behind the last origin, with a step that doubles from RAYCAST_SELF_STEP_M
   (1 mm) to RAYCAST_SELF_STEP_MAX_M (P2-B); only a recast drops other contacts
   behind its origin;
-- after any recast, one reverse cast over the stepped span finds an obstacle
-  the steps jumped (gap_hit);
+- every stretch a step over RAYCAST_SELF_HOLE_OK_M jumped is then walked with
+  forward casts (RAYCAST_SELF_WALK_MAX, within the recast limit); an obstacle
+  found there is the hit (gap_hit), and a stretch the walk cannot finish is
+  gap_unverified and budget_exhausted, never a clear line (Sol 6.2 00:43 P1-1);
 - the bullet path recasts the same way past each self hit;
 - both stop after RAYCAST_SELF_SKIP_MAX recasts, or when the last cast saw
   only self contacts already passed, with hit=false and budget_exhausted=true,
@@ -256,7 +258,7 @@ def _new_hit() -> SimpleNamespace:
     return SimpleNamespace(
         hit=None, method="", pos=[], normal=[], distance=0.0, object_type="", object_class="",
         parent_type="", component=0, hier_level=0, surface_name="", surface_type="", entry=0, exit=0,
-        budget_exhausted=None, recasts=None, reverse_check=None, gap_hit=None,
+        budget_exhausted=None, recasts=None, gap_hit=None, gap_unverified=None,
     )
 
 
@@ -300,7 +302,7 @@ def _compile_bullet(players: list[Thing], bullet) -> dict[str, object]:
 
 
 def _forward_calls(namespace: dict[str, object]) -> list[object]:
-    """The rvproxy casts toward to; the reverse check casts toward from."""
+    """Every rvproxy cast goes toward to (there is no reverse cast any more)."""
     return [p for p in namespace["engine_calls"] if list(p.args[1]) != [0.0, 0.0, 0.0]]
 
 
@@ -529,7 +531,7 @@ class RVProxyFirstNonSelfHitTest(unittest.TestCase):
         hit, namespace = self._populate(None, self.player, rv_proxy=rv_proxy)
         self.assertEqual(hit.object_type.text, "Land_Container_1Bo")
         self.assertEqual(len(_forward_calls(namespace)), 2)
-        self.assertEqual(hit.recasts, 2)
+        self.assertEqual(hit.recasts, 1)
         self.assertEqual(len(namespace["engine_calls"]), hit.recasts + 1)
         self.assertAlmostEqual(seen[1], 0.401)
 
@@ -615,12 +617,11 @@ class BulletPathTest(unittest.TestCase):
         self.assertTrue(hit.hit)
         self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
         self.assertAlmostEqual(hit.distance, 2.5)
-        # Five forward casts and the one reverse cast over the stepped span.
-        self.assertEqual(len(calls), 6)
-        # recasts counts every engine cast after the first, the reverse one too.
-        self.assertEqual(hit.recasts, 5)
-        self.assertIs(hit.reverse_check, True)
+        # Five casts, each 1 mm past the last contact: no stretch to walk.
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(hit.recasts, 4)
         self.assertIs(hit.gap_hit, False)
+        self.assertIs(hit.gap_unverified, False)
         self.assertIs(hit.budget_exhausted, False)
 
     def test_a_surface_one_centimetre_past_gear_is_not_skipped(self) -> None:
@@ -691,28 +692,36 @@ class AxisWorld:
     """Objects on the +z axis as [start, end] segments, and a nearest-only engine.
 
     A forward cast from an origin outside every segment returns the nearest
-    entry face ahead; from inside a self segment it returns a contact `crawl`
-    metres ahead while that is still inside (the 1 mm per recast worst case).
-    A reverse cast (toward z=0) returns the nearest face behind its origin.
+    entry face ahead. From inside a segment, inside="crawl" returns a contact
+    `crawl` metres ahead while that is still inside (the 1 mm per recast worst
+    case: the engine says nothing about what lies further in), and
+    inside="exit" returns its exit face (the next face of the mesh). A cast
+    toward z=0 returns the nearest face behind its origin.
     `stuck` maps an object to a z it is reported at by every forward cast from
     an origin below `stuck_until` (a sweep that still overlaps it, or a polluted
-    result list). Nothing else is returned, as with rvproxy's nearest contact.
+    result list), for the first `stuck_casts` casts when that is set. Nothing
+    else is returned, as with rvproxy's nearest contact.
     """
 
-    def __init__(self, segments, crawl=0.001, stuck=None, stuck_until=0.0):
+    def __init__(self, segments, crawl=0.001, stuck=None, stuck_until=0.0, inside="crawl", stuck_casts=None):
         self.segments = list(segments)
         self.crawl = crawl
         self.stuck = stuck
         self.stuck_until = stuck_until
+        self.inside = inside
+        self.stuck_casts = stuck_casts
+        self.casts = 0
 
     def cast(self, origin_z: float, to_z: float):
+        self.casts += 1
         if to_z >= origin_z:
-            if self.stuck is not None and origin_z < self.stuck_until:
+            stuck_now = self.stuck_casts is None or self.casts <= self.stuck_casts
+            if self.stuck is not None and origin_z < self.stuck_until and stuck_now:
                 return self.stuck
             best = None
             for obj, start, end in self.segments:
                 if start <= origin_z < end:
-                    z = min(origin_z + self.crawl, end)
+                    z = end if self.inside == "exit" else min(origin_z + self.crawl, end)
                 elif start >= origin_z:
                     z = start
                 else:
@@ -733,6 +742,8 @@ class AxisWorld:
         return best
 
     def rv_proxy(self):
+        self.casts = 0
+
         def engine(params, results, engine_calls):
             found = self.cast(params.args[0][2], params.args[1][2])
             if found is None:
@@ -742,6 +753,8 @@ class AxisWorld:
         return engine
 
     def bullet(self):
+        self.casts = 0
+
         def engine(origin, to, ignore, n):
             found = self.cast(origin[2], to[2])
             if found is None:
@@ -905,7 +918,7 @@ class JumpToTheEndTest(unittest.TestCase):
 
     def test_the_jump_to_to_after_the_last_allowed_recast_is_budget_exhausted(self) -> None:
         # Every cast sees the vest 0.5 mm past its origin; to=6.4 is reached by the
-        # 33rd step. The limit applies before the jump: exhausted, 33 casts, no reverse.
+        # 33rd step. The limit applies before the jump: exhausted, 33 casts, no walk.
         def rv(params, results, engine_calls):
             if params.args[1][2] < params.args[0][2]:
                 return False
@@ -923,94 +936,138 @@ class JumpToTheEndTest(unittest.TestCase):
                 self.assertFalse(hit.hit)
                 self.assertIs(hit.budget_exhausted, True)
                 self.assertEqual(len(calls), limit + 1)
-                self.assertIs(hit.reverse_check, False)
+                self.assertIs(hit.gap_unverified, False)
 
 
-class ReverseCastContractTest(unittest.TestCase):
-    """The reverse check: its span, its order, its ignore, and that it never replaces a nearer hit."""
+class WalkContractTest(unittest.TestCase):
+    """P1-1 (Sol 6.2 00:43): the walk of a skipped stretch replaces the reverse cast.
+
+    The engine reports the vest at 0.010 to the first 8 casts (a sweep that
+    still overlaps it): the steps double past 4 mm and the ray goes on from
+    0.255 m. The later casts are an honest nearest-face engine.
+    """
 
     def setUp(self) -> None:
         self.player = Thing("SurvivorM_Hassan", uid="player-a")
-        self.rifle = Thing("M4A1", root=self.player)
+        self.vest = Thing("PlateCarrierVest", root=self.player)
         self.wall = Thing("Land_Wall_Concrete", entity=False)
+        self.plank = Thing("Land_Plank", entity=False)
         self.post = Thing("Land_Pole", entity=False)
 
-    def _rv(self, forward_after, back):
-        # First cast: the rifle at 0.4 (self); later forward casts: forward_after;
-        # the reverse cast (toward z=0): back.
-        def rv(params, results, engine_calls):
-            if params.args[1][2] < params.args[0][2]:
-                results.extend(back)
-                return bool(back)
-            if len(engine_calls) == 1:
-                results.append(_hit_row(self.rifle, (0.0, 0.0, 0.4)))
-                return True
-            results.extend(forward_after)
-            return bool(forward_after)
+    def _world(self, segments):
+        return AxisWorld(segments, stuck=(self.vest, 0.010), stuck_until=99.0, inside="exit", stuck_casts=8)
 
-        ns = _compile([self.player], rv_proxy=rv)
-        hit = _new_hit()
-        ns["PopulateRaycastRVProxy"](_ray((0.0, 0.0, 0.0), (0.0, 0.0, 10.0)), self.player, hit)
-        return hit, ns
+    def _both(self, world, to=(0.0, 0.0, 10.0)):
+        ns = _compile([self.player], rv_proxy=world.rv_proxy())
+        rv_hit = _new_hit()
+        ns["PopulateRaycastRVProxy"](_ray((0.0, 0.0, 0.0), to), self.player, rv_hit)
+        rv_origins = [p.args[0][2] for p in ns["engine_calls"]]
+        rv_ignores = [p.args[2] for p in ns["engine_calls"]]
+        rv_tos = [p.args[1][2] for p in ns["engine_calls"]]
+        bns = _compile_bullet([self.player], world.bullet())
+        b_hit = _new_hit()
+        bns["PopulateRaycastBullet"](_ray((0.0, 0.0, 0.0), to), self.player, b_hit)
+        b_origins = [c[2] for c in bns["bullet_calls"]]
+        return (
+            ("rvproxy", rv_hit, rv_origins, rv_ignores, rv_tos),
+            ("bullet", b_hit, b_origins, bns["bullet_ignores"], [to[2]] * len(b_origins)),
+        )
 
-    def _bullet(self, forward_after, back):
-        def bullet(origin, to, ignore, n):
-            if to[2] < origin[2]:
-                return back
-            if n == 1:
-                return True, self.rifle, (0.0, 0.0, 0.4)
-            return forward_after
+    def test_a_plank_the_steps_jumped_is_found_by_the_walk(self) -> None:
+        # The 5 cm board at 0.10 m is inside the stretch [0.137, 0.265) and those
+        # before it that the steps jumped; the first pass, from 0.265, answers the
+        # wall at 3 m. The first walk cast, from 0.018, sees the board.
+        for name, hit, origins, ignores, tos in self._both(self._world([(self.plank, 0.10, 0.15), (self.wall, 3.0, 3.2)])):
+            with self.subTest(method=name):
+                self.assertTrue(hit.hit)
+                self.assertEqual(hit.object_type.text, "Land_Plank")
+                self.assertIs(hit.gap_hit, True)
+                self.assertIs(hit.gap_unverified, False)
+                self.assertIs(hit.budget_exhausted, False)
+                self.assertLessEqual(hit.distance, 0.15 + 1e-9)
+                self.assertEqual(hit.recasts + 1, len(origins))
+                self.assertLessEqual(hit.recasts, _constants()["RAYCAST_SELF_SKIP_MAX"])
 
-        ns = _compile_bullet([self.player], bullet)
-        hit = _new_hit()
-        ns["PopulateRaycastBullet"](_ray((0.0, 0.0, 0.0), (0.0, 0.0, 10.0)), self.player, hit)
-        return hit, ns
-
-    def test_a_reverse_contact_past_the_span_is_not_the_hit(self) -> None:
-        # Span = [from, 0.401]. A contact at 1.5 is past it: neither a clear ray nor
-        # the wall at 3 m may become that contact.
-        for forward in ([], [_hit_row(self.wall, (0.0, 0.0, 3.0))]):
-            with self.subTest(forward=bool(forward)):
-                hit, _ = self._rv(forward, [_hit_row(self.post, (0.0, 0.0, 1.5))])
-                if forward:
-                    self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
-                else:
-                    self.assertFalse(hit.hit)
+    def test_walk_casts_go_forward_from_inside_the_stretch_with_the_ignore(self) -> None:
+        for name, hit, origins, ignores, tos in self._both(self._world([(self.wall, 3.0, 3.2)])):
+            with self.subTest(method=name):
+                self.assertTrue(hit.hit)
+                self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
                 self.assertIs(hit.gap_hit, False)
-        for forward in ((False, None, (0.0, 0.0, 0.0)), (True, self.wall, (0.0, 0.0, 3.0))):
-            with self.subTest(bullet_forward=forward[0]):
-                hit, _ = self._bullet(forward, (True, self.post, (0.0, 0.0, 1.5)))
-                if forward[0]:
-                    self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
-                else:
-                    self.assertFalse(hit.hit)
+                self.assertIs(hit.budget_exhausted, False)
+                first_pass = origins[:9]
+                walk = origins[9:]
+                self.assertTrue(walk, origins)
+                self.assertTrue(all(b > a for a, b in zip(first_pass, first_pass[1:])), first_pass)
+                # Every walk cast starts inside a stretch the steps jumped, nearer than the hit.
+                self.assertTrue(all(0.0 < z < first_pass[-1] for z in walk), walk)
+                self.assertTrue(all(b > a for a, b in zip(walk, walk[1:])), walk)
+                self.assertTrue(all(i is self.player for i in ignores))
+                self.assertTrue(all(t == 10.0 for t in tos))
+
+    def test_a_walk_contact_never_replaces_a_nearer_hit(self) -> None:
+        # The first pass hits the post at 0.20; the plank at 0.21 the walk could see
+        # is farther: the post stays the hit.
+        world = self._world([(self.post, 0.20, 0.205), (self.plank, 0.21, 0.30)])
+        world.stuck_until = 0.0
+        for name, hit, origins, ignores, tos in self._both(world):
+            with self.subTest(method=name):
+                self.assertEqual(hit.object_type.text, "Land_Pole")
+                self.assertAlmostEqual(hit.distance, 0.20)
                 self.assertIs(hit.gap_hit, False)
 
-    def test_a_reverse_contact_never_replaces_a_nearer_forward_hit(self) -> None:
-        # Forward hit at 0.45 m; the reverse contact is in the span (along 0.3) but
-        # 0.58 m from from (off to the side): the forward hit stays.
-        hit, _ = self._rv([_hit_row(self.wall, (0.0, 0.0, 0.45))], [_hit_row(self.post, (0.5, 0.0, 0.3))])
-        self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
-        self.assertAlmostEqual(hit.distance, 0.45)
-        self.assertIs(hit.gap_hit, False)
-        hit, _ = self._bullet((True, self.wall, (0.0, 0.0, 0.45)), (True, self.post, (0.5, 0.0, 0.3)))
-        self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
-        self.assertAlmostEqual(hit.distance, 0.45)
-        self.assertIs(hit.gap_hit, False)
+    def test_two_planks_in_one_jumped_stretch_answer_the_nearer(self) -> None:
+        # P2-1: boards at 0.152 and 0.155 m, both in the stretch [0.127, 0.255].
+        world = self._world([(self.plank, 0.152, 0.154), (self.post, 0.155, 0.158), (self.wall, 3.0, 3.2)])
+        for name, hit, origins, ignores, tos in self._both(world):
+            with self.subTest(method=name):
+                self.assertTrue(hit.hit)
+                self.assertEqual(hit.object_type.text, "Land_Plank")
+                self.assertIs(hit.gap_hit, True)
+                self.assertLessEqual(hit.distance, 0.154 + 1e-9)
+                self.assertGreaterEqual(hit.distance, 0.152 - 1e-9)
 
-    def test_the_reverse_cast_is_last_from_the_last_forward_origin_back_to_from_with_ignore(self) -> None:
-        hit, ns = self._rv([_hit_row(self.wall, (0.0, 0.0, 3.0))], [])
-        calls = ns["engine_calls"]
-        last_forward = _forward_calls(ns)[-1]
-        self.assertIs(calls[-1] is last_forward, False)
-        self.assertEqual(list(calls[-1].args[0]), list(last_forward.args[0]))
-        self.assertEqual(list(calls[-1].args[1]), [0.0, 0.0, 0.0])
-        self.assertIs(calls[-1].args[2], self.player)
-        hit, ns = self._bullet((True, self.wall, (0.0, 0.0, 3.0)), (False, None, (0.0, 0.0, 0.0)))
-        calls = ns["bullet_calls"]
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(list(calls[2]), list(calls[1]))
-        self.assertIs(ns["bullet_ignores"][2], self.player)
+    def test_the_walk_shares_the_recast_limit_of_the_ray(self) -> None:
+        # The vest stays stuck up to 4 m: the steps use 24 recasts to get there,
+        # and the walk may only use what is left of the 32, not 16 more.
+        world = AxisWorld([(self.wall, 6.0, 6.2)], stuck=(self.vest, 0.010), stuck_until=4.0, inside="exit")
+        limit = _constants()["RAYCAST_SELF_SKIP_MAX"]
+        for name, hit, origins, ignores, tos in self._both(world):
+            with self.subTest(method=name):
+                self.assertFalse(hit.hit)
+                self.assertIs(hit.gap_unverified, True)
+                self.assertEqual(len(origins), limit + 1)
+                self.assertEqual(hit.recasts, limit)
+
+    def test_the_walk_never_casts_again_over_a_stretch_it_already_passed(self) -> None:
+        # The sweep reports the rifle for 13 casts; then the engine answers the next
+        # face. The steps end past the muzzle in 12 casts; the walk casts from
+        # 0.058 (still the sweep, 4 mm on), from 0.062 (the muzzle at 1.05 m, past
+        # every stretch but the last) and from 1.051, which verifies the rest.
+        rifle = Thing("M4A1", root=self.player)
+        world = AxisWorld([(rifle, 0.05, 1.05)], stuck=(rifle, 0.05), stuck_until=1.05, inside="exit", stuck_casts=13)
+        for name, hit, origins, ignores, tos in self._both(world):
+            with self.subTest(method=name):
+                self.assertFalse(hit.hit)
+                self.assertIs(hit.budget_exhausted, False)
+                self.assertIs(hit.gap_unverified, False)
+                walk = origins[12:]
+                self.assertEqual(len(walk), 3, walk)
+                self.assertAlmostEqual(walk[0], 0.058)
+                self.assertAlmostEqual(walk[2], 1.051)
+
+    def test_a_walk_that_cannot_finish_is_unverified_not_clear(self) -> None:
+        # The vest stays stuck for every cast: neither the steps nor the walk verify
+        # the stretch, and the line is not clear.
+        world = AxisWorld([(self.wall, 3.0, 3.2)], stuck=(self.vest, 0.010), stuck_until=0.6, inside="exit")
+        limit = _constants()["RAYCAST_SELF_SKIP_MAX"]
+        for name, hit, origins, ignores, tos in self._both(world):
+            with self.subTest(method=name):
+                self.assertFalse(hit.hit)
+                self.assertIs(hit.budget_exhausted, True)
+                self.assertIs(hit.gap_unverified, True)
+                self.assertLessEqual(len(origins), limit + 1)
+                self.assertEqual(hit.recasts + 1, len(origins))
 
 
 class NearestByPublishedDistanceTest(unittest.TestCase):
@@ -1043,12 +1100,13 @@ class NearestByPublishedDistanceTest(unittest.TestCase):
 
 
 class AdaptiveStepTest(unittest.TestCase):
-    """P2-B: a 1 m weapon whose every cast moves 1 mm is crossed in at most 32 recasts."""
+    """P2-B and P1-1: a 1 m weapon, an obstacle inside or past it, two engine models."""
 
     def setUp(self) -> None:
         self.player = Thing("SurvivorM_Hassan", uid="player-a")
         self.rifle = Thing("M4A1", root=self.player)
         self.wall = Thing("Land_Wall_Concrete", entity=False)
+        self.hangar = Thing("Land_Airfield_Small_Hangar", entity=False)
 
     def _both(self, world, to=(0.0, 0.0, 10.0)):
         rv = _compile([self.player], rv_proxy=world.rv_proxy())
@@ -1059,38 +1117,98 @@ class AdaptiveStepTest(unittest.TestCase):
         bullet["PopulateRaycastBullet"](_ray((0.0, 0.0, 0.0), to), self.player, bullet_hit)
         return (("rvproxy", rv_hit), ("bullet", bullet_hit))
 
-    def test_a_one_metre_weapon_is_crossed_to_the_wall_behind(self) -> None:
-        world = AxisWorld([(self.rifle, 0.05, 1.05), (self.wall, 2.0, 2.2)], crawl=0.001)
-        for name, hit in self._both(world):
-            with self.subTest(method=name):
-                self.assertTrue(hit.hit)
-                self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
-                self.assertAlmostEqual(hit.distance, 2.0)
-                self.assertIs(hit.budget_exhausted, False)
-                self.assertLessEqual(hit.recasts, 32)
+    OBSTACLES = (
+        ("plate", 0.90, 0.905),
+        ("wall_0.30", 0.30, 0.32),
+        ("wall_0.60", 0.60, 0.62),
+        ("wall_0.95", 0.95, 0.97),
+        ("wall_1.04", 1.04, 1.06),
+    )
 
-    def test_a_clear_line_past_a_one_metre_weapon_is_clear_not_a_false_block(self) -> None:
+    def test_exit_face_engine_rifle_and_a_foreign_plate_or_wall_is_the_hit(self) -> None:
+        # The Sol 6.2 00:43 repro: own rifle 0.05-1.05 m, a foreign plate at
+        # 0.90-0.905 or a wall at 0.30/0.60/0.95/1.04, and an engine that answers
+        # the next face from inside the rifle.
+        for label, start, end in self.OBSTACLES:
+            world = AxisWorld([(self.rifle, 0.05, 1.05), (self.wall, start, end), (self.hangar, 6.0, 6.5)], inside="exit")
+            for name, hit in self._both(world):
+                with self.subTest(obstacle=label, method=name):
+                    self.assertTrue(hit.hit)
+                    self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
+                    self.assertGreaterEqual(hit.distance, start - 1e-9)
+                    self.assertLessEqual(hit.distance, end + 1e-9)
+                    self.assertIs(hit.budget_exhausted, False)
+
+    def test_exit_face_engine_a_clear_line_past_a_one_metre_weapon_is_clear(self) -> None:
         # The antihack inverse control: an armed observer with a clean line.
-        world = AxisWorld([(self.rifle, 0.05, 1.05)], crawl=0.001)
+        world = AxisWorld([(self.rifle, 0.05, 1.05)], inside="exit")
         for name, hit in self._both(world, to=(0.0, 0.0, 20.0)):
             with self.subTest(method=name):
                 self.assertFalse(hit.hit)
                 self.assertIs(hit.budget_exhausted, False)
-                self.assertLessEqual(hit.recasts, 32)
+                self.assertIs(hit.gap_unverified, False)
+                self.assertLessEqual(hit.recasts, 2)
 
-    def test_a_thin_wall_the_steps_jump_is_found_by_the_reverse_cast(self) -> None:
-        # The step has grown to 25 cm by the muzzle: the recast from 0.814 m goes
-        # on from 1.065 m, past a 5 mm board at 1.055 m. The reverse cast over
-        # the span finds it.
-        world = AxisWorld([(self.rifle, 0.05, 1.05), (self.wall, 1.055, 1.06)], crawl=0.001)
+    def test_crawl_engine_never_answers_clear_or_the_object_behind_the_plate(self) -> None:
+        # The worst case: from inside the rifle the engine only says "rifle, 1 mm
+        # ahead", nothing about what lies further in. 32 recasts cannot cast every
+        # millimetre of a metre: whatever is unverified ends budget_exhausted. The
+        # answer is the obstacle or not a clear line, never the hangar at 6 m and
+        # never ok with no hit (the r4 code answered the hangar: P1-1).
+        for label, start, end in self.OBSTACLES:
+            world = AxisWorld([(self.rifle, 0.05, 1.05), (self.wall, start, end), (self.hangar, 6.0, 6.5)], crawl=0.001)
+            for name, hit in self._both(world):
+                with self.subTest(obstacle=label, method=name):
+                    self.assertTrue(hit.hit or hit.budget_exhausted)
+                    if not hit.hit:
+                        # No hit fields on an unverified ray (not the hangar's).
+                        self.assertEqual(getattr(hit.object_type, "text", hit.object_type), "")
+                    if hit.hit:
+                        self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
+                        self.assertLessEqual(hit.distance, end + 1e-9)
+                    self.assertLessEqual(hit.recasts, _constants()["RAYCAST_SELF_SKIP_MAX"])
+
+    def test_crawl_engine_clear_line_past_a_one_metre_weapon_is_unverified(self) -> None:
+        # The trade-off, explicit: with an engine that crawls, a clean line past a
+        # 1 m weapon cannot be verified in 32 recasts, so it is not reported clear
+        # (budget_exhausted, gap_unverified: a block, not a false clear). The
+        # in-game RAW case says whether the engine crawls.
+        world = AxisWorld([(self.rifle, 0.05, 1.05)], crawl=0.001)
+        for name, hit in self._both(world, to=(0.0, 0.0, 20.0)):
+            with self.subTest(method=name):
+                self.assertFalse(hit.hit)
+                self.assertIs(hit.budget_exhausted, True)
+                self.assertIs(hit.gap_unverified, True)
+                self.assertLessEqual(hit.recasts, _constants()["RAYCAST_SELF_SKIP_MAX"])
+
+    def test_a_thin_plank_against_the_barrel_is_a_gap_hit(self) -> None:
+        # The steps reach 25 cm by the muzzle while the sweep still reports the rifle;
+        # a 5 mm plank 2 mm past the muzzle is in the jumped stretch and the walk
+        # (an engine that answers the next face once the sweep clears) finds it.
+        world = AxisWorld(
+            [(self.rifle, 0.05, 1.05), (self.wall, 1.052, 1.057), (self.hangar, 6.0, 6.5)],
+            stuck=(self.rifle, 0.05), stuck_until=1.05, inside="exit", stuck_casts=13,
+        )
         for name, hit in self._both(world):
             with self.subTest(method=name):
                 self.assertTrue(hit.hit)
                 self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
-                self.assertIs(hit.reverse_check, True)
                 self.assertIs(hit.gap_hit, True)
-                self.assertGreaterEqual(hit.distance, 1.055 - 1e-9)
-                self.assertLessEqual(hit.distance, 1.06 + 1e-9)
+                self.assertGreaterEqual(hit.distance, 1.052 - 1e-9)
+                self.assertLessEqual(hit.distance, 1.057 + 1e-9)
+
+    def test_two_plates_past_the_barrel_answer_the_nearer_at_1_052(self) -> None:
+        # P2-1: plates at 1.052 and 1.055 in one jumped stretch.
+        world = AxisWorld(
+            [(self.rifle, 0.05, 1.05), (self.wall, 1.052, 1.054), (self.hangar, 1.055, 1.058)],
+            stuck=(self.rifle, 0.05), stuck_until=1.05, inside="exit", stuck_casts=13,
+        )
+        for name, hit in self._both(world):
+            with self.subTest(method=name):
+                self.assertTrue(hit.hit)
+                self.assertEqual(hit.object_type.text, "Land_Wall_Concrete")
+                self.assertIs(hit.gap_hit, True)
+                self.assertLessEqual(hit.distance, 1.054 + 1e-9)
 
 
 class LineOfSightFailClosedTest(unittest.TestCase):
@@ -1157,16 +1275,18 @@ class SourceShapeTest(unittest.TestCase):
 
     def test_the_step_is_small_and_the_recast_budget_is_bounded(self) -> None:
         # The first step is 1 mm (a surface 1 cm past gear is cast, not jumped);
-        # it doubles to 0.25 m, so 32 recasts cross a 1 m weapon even at 1 mm of
-        # engine progress per cast. players_los_cone casts at most 32 rays (4
-        # observers x 8), each at most SKIP_MAX + 2 engine casts (forward casts
-        # and one reverse): 1088, against 2080 with 64 and 16,416 with 512.
+        # it doubles to 0.25 m, so 32 recasts reach past a 1 m weapon even at 1 mm
+        # of engine progress per cast (what they jump is walked, or unverified). players_los_cone casts at most 32 rays (4
+        # observers x 8), each at most SKIP_MAX + 1 engine casts (the walk shares
+        # the recast limit): 1056, against 2080 with 64 and 16,416 with 512.
         constants = _constants()
         self.assertEqual(constants["RAYCAST_SELF_STEP_M"], 0.001)
         self.assertEqual(constants["RAYCAST_SELF_STEP_MAX_M"], 0.25)
         self.assertLessEqual(constants["RAYCAST_SELF_SKIP_MAX"], 32)
         self.assertGreaterEqual(constants["RAYCAST_SELF_SKIP_MAX"], 16)
-        self.assertLessEqual(32 * (constants["RAYCAST_SELF_SKIP_MAX"] + 2), 1088)
+        self.assertLessEqual(32 * (constants["RAYCAST_SELF_SKIP_MAX"] + 1), 1056)
+        self.assertEqual(constants["RAYCAST_SELF_HOLE_OK_M"], 0.004)
+        self.assertLessEqual(constants["RAYCAST_SELF_WALK_MAX"], constants["RAYCAST_SELF_SKIP_MAX"])
 
     def test_dispatch_answers_an_exhausted_ray_as_an_error_not_a_miss(self) -> None:
         body = method_body(SOURCE, SIG_DISPATCH)
@@ -1219,7 +1339,7 @@ class SourceShapeTest(unittest.TestCase):
         self.assertIn("origin = validation.from + (axisDir * originAlong);", body)
         self.assertNotIn("origin = selfHit.pos", body)
         self.assertIn("if (skipped == 0 || along >= originAlong)", body)
-        self.assertIn("FillRaycastRVHit(validation, rayHit, hit);", body)
+        self.assertIn("FillRaycastRVHit(validation, answer, hit);", body)
         self.assertIn("hit.distance = vector.Distance(validation.from, rayHit.pos);", method_body(SOURCE, SIG_FILL))
 
 

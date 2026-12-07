@@ -229,7 +229,7 @@ class SceneRaycastSurfaceTextTest(unittest.IsolatedAsyncioTestCase):
         text = self.tools["scene_raycast"].description
         self.assertIn("it is not the cones' gap_kind=ray_budget_exceeded", text)
         self.assertIn("raycast.gap_hit", text)
-        self.assertIn("raycast.reverse_check", text)
+        self.assertIn("raycast.gap_unverified", text)
         self.assertIn("at most 32 recasts", text)
 
 if __name__ == "__main__":
