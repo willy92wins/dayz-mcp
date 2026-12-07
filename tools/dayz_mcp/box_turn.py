@@ -9,9 +9,12 @@ Probes, in production:
 - DayZ by image name: ``orphan_guard.snapshot_retail_processes`` and
   ``orphan_guard.snapshot_processes_by_name`` (diag and dedicated server).
 - DayZ by UDP holder: ``orphan_guard.snapshot_udp_port_holders``. A name in
-  the DayZ image set occupies the box. A holder with no image name is a read
-  that failed: ``status`` calls it ``scan_unknown`` and still occupies, and
-  the wait keeps its place and looks again. TCP listeners are not consulted.
+  the DayZ image set occupies the box. A holder with no image name whose pid
+  is alive (or unknown) is a read that failed: ``status`` calls it
+  ``scan_unknown`` and still occupies, and the wait keeps its place and looks
+  again. A holder with no image name and a dead pid is stale: the socket table
+  kept an endpoint nobody owns, and it is ignored (CAJA-INFRA 2026-12-07).
+  TCP listeners are not consulted.
 - ``box_reservation.current_reservation`` (``m1.espera``).
 - The shared queue (``shared_box_queue.read_view``).
 
@@ -131,6 +134,13 @@ def _name_reason(snapshot: dict) -> str | None:
     return None
 
 
+def _pid_alive(pid: int) -> bool:
+    """Whether the pid of a nameless UDP holder still exists. Fail-closed: an
+    access error reads as alive, so an unknown holder keeps occupying."""
+
+    return orphan_guard.is_pid_alive(pid)
+
+
 def _udp_scan(snapshot: dict) -> tuple[bool, str | None]:
     """What the UDP table shows: a DayZ image, and the read that failed, if any."""
 
@@ -146,6 +156,16 @@ def _udp_scan(snapshot: dict) -> tuple[bool, str | None]:
         if isinstance(name, str) and name.casefold() in _DAYZ_IMAGES:
             dayz = True
         elif name is None:
+            pid = row.get("pid")
+            if (
+                isinstance(pid, int)
+                and not isinstance(pid, bool)
+                and not _pid_alive(pid)
+            ):
+                # A dead pid cannot be an engine: the socket table still lists
+                # the endpoint, the process behind it is gone. This row used to
+                # hold the whole box for ever (CAJA-INFRA 2026-12-07).
+                continue
             unnamed = True
     return dayz, "udp_holder" if unnamed else None
 
