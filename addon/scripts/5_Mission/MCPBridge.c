@@ -35,10 +35,13 @@ class MCPBridge : Managed
 	// scene_raycast answers raycast_budget_exhausted. One ray costs at most
 	// RAYCAST_SELF_SKIP_MAX + 1 engine casts. A sweep never reports what already
 	// overlaps its starting sphere (around from), on main too. With radius > 0, a
-	// ray that met that player's objects is clear only after one more cast of the
-	// axis with radius 0 and the same exclusions, which sees the axis inside that
-	// sphere. Off the axis inside the starting sphere stays unseen: the guarantee
-	// excludes it (main stopped on the gear there for an armed observer).
+	// ray that met that player's objects is clear, or answers a contact past
+	// them, only after one more cast of the axis with radius 0 and the same
+	// exclusions, which sees the axis inside that sphere; the nearer contact is
+	// the answer. Off the axis inside the starting sphere stays unseen: the
+	// guarantee excludes it (main stopped on the gear there for an armed
+	// observer). Nor is an object that contains from reported, by any cast, as on
+	// main.
 	protected const int RAYCAST_SELF_SKIP_MAX = 32;
 	protected const float TELEMETRY_OBJECT_AT_MAX_RADIUS = 50.0;
 	protected const int TELEMETRY_MOD_MAX_CLASSES = 8;
@@ -8390,6 +8393,8 @@ class MCPBridge : Managed
 		int casts = 0;
 		bool settled = false;
 		RaycastRVResult answer = null;
+		RaycastRVResult candidate = null;
+		float candidateDistanceSq = float.MAX;
 		hit.hit = false;
 		hit.budget_exhausted = false;
 		hit.gap_unverified = false;
@@ -8453,9 +8458,24 @@ class MCPBridge : Managed
 					i = i + 1;
 				}
 
-				if (ok && bestIndex >= 0)
+				if (ok && bestIndex >= 0 && castRadius > 0.0 && excluded.Count() > 0)
+				{
+					// A contact past the player's excluded objects, with radius: the
+					// sweep never reports what already overlaps its starting sphere, and
+					// main stopped on the player's object there. Keep the contact and
+					// cast the axis with radius 0, same exclusions, before answering:
+					// the nearer of the two is the answer (Sol 6.2 06:10).
+					candidate = results.Get(bestIndex);
+					candidateDistanceSq = bestDistanceSq;
+					castRadius = 0.0;
+				}
+				else if (ok && bestIndex >= 0)
 				{
 					answer = results.Get(bestIndex);
+					if (candidate && candidateDistanceSq <= bestDistanceSq)
+					{
+						answer = candidate;
+					}
 					settled = true;
 				}
 				else if (ok && selfSeen)
@@ -8480,14 +8500,17 @@ class MCPBridge : Managed
 				}
 				else
 				{
-					// No contact: [from, to] is clear of everything not excluded.
+					// No contact: [from, to] is clear of everything not excluded, past
+					// the sweep's contact if one is kept.
+					answer = candidate;
 					settled = true;
 				}
 			}
 		}
 
 		hit.recasts = casts - 1;
-		// An answer ends the loop, so an unverified ray never carries hit fields.
+		// Only a settled answer is filled: an unverified or exhausted ray never
+		// carries hit fields, even with a kept sweep contact.
 		if (answer)
 		{
 			FillRaycastRVHit(validation, answer, hit);
