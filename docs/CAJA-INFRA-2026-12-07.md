@@ -146,8 +146,8 @@ medir: «indeterminado gana sobre un DayZ nombrado».
   `58be731b` «fix(box): a UDP holder whose pid is gone no longer holds the box for
   ever». Copia de trabajo durable del árbol: `E:\lfv-build\CAJA-INFRA-t_fe0ca203\wt`.
 - PR: **https://github.com/willy92wins/dayz-mcp/pull/520** (draft; no fusionar sin
-  revisión). CI de GitHub: `unittest, Linux port` PASS (3.11 y 3.14) al abrirse; los
-  shards de la suite completa y el fast tier de Windows quedaron pendientes en ese
-  momento.
+  revisión). CI de GitHub al cerrar esta tarjeta: `whole suite shard 1..4/4` (Windows
+  3.11 y 3.14) **SUCCESS** y `Linux port` (3.11 y 3.14) **SUCCESS**; solo el `fast tier`
+  de Windows seguía `IN_PROGRESS` (es un subconjunto de la suite que ya pasó).
 - Recibo de regresión de esta entrega:
   `repos/LFVStorage-audits/CAJA-INFRA-t_fe0ca203/regresion-20261207.log`.
