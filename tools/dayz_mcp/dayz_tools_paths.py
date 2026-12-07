@@ -113,6 +113,13 @@ def tools_relative_files(
 TOOLS_RELATIVE_FILES: tuple[tuple[str, ...], ...] = tools_relative_files()
 
 
+_DOS_DEVICE_STEMS = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{digit}" for digit in range(1, 10)}
+    | {f"lpt{digit}" for digit in range(1, 10)}
+)
+
+
 def parse_addon_builder_dir(raw: object) -> tuple[str, ...]:
     """Parse a Tools-relative AddonBuilder directory, fail-closed.
 
@@ -140,6 +147,16 @@ def parse_addon_builder_dir(raw: object) -> tuple[str, ...]:
     parts = tuple(value.replace("\\", "/").split("/"))
     if not parts or any(part in {"", ".", ".."} for part in parts):
         raise ValueError("addon_builder_dir_invalid")
+    # Checked on the raw segments: stripping the whole value first would
+    # hide a trailing dot or space on the last component.
+    for part in raw.replace("\\", "/").split("/"):
+        # Windows strips a trailing dot or space and resolves DOS device
+        # names (with or without an extension) to devices, not directories:
+        # either spelling would name something other than the sealed path.
+        if part.endswith((".", " ")):
+            raise ValueError("addon_builder_dir_invalid")
+        if part.strip().split(".", 1)[0].casefold() in _DOS_DEVICE_STEMS:
+            raise ValueError("addon_builder_dir_invalid")
     return parts
 
 
@@ -161,6 +178,40 @@ def _is_reparse_point(path: Path) -> bool:
     return bool(is_junction is not None and is_junction())
 
 
+def validate_addon_builder_dir(
+    parts: tuple[str, ...],
+    *,
+    tools_root: Path,
+    is_file: Callable[[Path], bool] | None = None,
+    is_reparse: Callable[[Path], bool] | None = None,
+) -> tuple[str, ...]:
+    """Filesystem-check an explicitly chosen AddonBuilder directory.
+
+    No directory component on the way to the chosen directory, and no
+    directory component below it on the way to any file of
+    ``ADDON_BUILDER_TREE_FILES`` (e.g. a junction in ``real\\en-US``), may be
+    a reparse point, and the directory must hold ``AddonBuilder.exe``.
+    """
+    check_reparse = _is_reparse_point if is_reparse is None else is_reparse
+    root = Path(tools_root)
+    current = root
+    for part in parts:
+        current = current / part
+        if check_reparse(current):
+            raise ValueError(f"addon_builder_dir_invalid:reparse:{current}")
+    chosen = current
+    for tree_parts in ADDON_BUILDER_TREE_FILES:
+        node = chosen
+        for part in tree_parts[:-1]:
+            node = node / part
+            if check_reparse(node):
+                raise ValueError(f"addon_builder_dir_invalid:reparse:{node}")
+    exists = Path.is_file if is_file is None else is_file
+    if not exists(chosen / ADDON_BUILDER_EXE_NAME):
+        raise ValueError(f"addon_builder_dir_invalid:missing_exe:{chosen}")
+    return parts
+
+
 def resolve_addon_builder_dir(
     environ: Mapping[str, str] | None = None,
     *,
@@ -170,26 +221,18 @@ def resolve_addon_builder_dir(
 ) -> tuple[str, ...]:
     """The seal-time AddonBuilder directory under ``tools_root``.
 
-    Only an explicitly set ``DAYZ_ADDON_BUILDER_DIR`` is filesystem-checked:
-    every directory on the way must not be a reparse point (symlink, junction
-    or mount point) and the directory must hold ``AddonBuilder.exe``. The
-    default needs no check here; ``require_dayz_layout`` already pins its
-    marker. Raises ``ValueError("addon_builder_dir_invalid...")``.
+    Only an explicitly set ``DAYZ_ADDON_BUILDER_DIR`` is filesystem-checked
+    (see ``validate_addon_builder_dir``). The default needs no check here;
+    ``require_dayz_layout`` already pins its marker. Raises
+    ``ValueError("addon_builder_dir_invalid...")``.
     """
     raw = _mapping(environ).get(ADDON_BUILDER_DIR_ENV)
     parts = parse_addon_builder_dir(raw)
     if raw is None or (type(raw) is str and not raw.strip()):
         return parts
-    check_reparse = _is_reparse_point if is_reparse is None else is_reparse
-    current = Path(tools_root)
-    for part in parts:
-        current = current / part
-        if check_reparse(current):
-            raise ValueError(f"addon_builder_dir_invalid:reparse:{current}")
-    exists = Path.is_file if is_file is None else is_file
-    if not exists(current / ADDON_BUILDER_EXE_NAME):
-        raise ValueError(f"addon_builder_dir_invalid:missing_exe:{current}")
-    return parts
+    return validate_addon_builder_dir(
+        parts, tools_root=tools_root, is_file=is_file, is_reparse=is_reparse
+    )
 # Steam's own client DLLs stay out of the launcher closure. Steam updates them on its own
 # schedule, so pinning them by hash makes the bundle verifier fail on a third party's release
 # calendar, and a red that cannot separate an update from tampering is a red nobody reads.
@@ -381,6 +424,7 @@ def resolved_layout(
     environ: Mapping[str, str] | None = None,
     is_file: Callable[[Path], bool] | None = None,
     registry: Callable[[str, str, str], str | None] | None = None,
+    addon_builder_dir: tuple[str, ...] = DEFAULT_ADDON_BUILDER_DIR,
 ) -> DayZLayout:
     """The layout the bundle builder seals: require_dayz_layout, else selected_layout.
 
@@ -388,9 +432,18 @@ def resolved_layout(
     A check that asked selected_layout instead compared a bundle sealed with DayZ Tools
     on another drive against C: and refused it (fb-20260927-170437-19b5). When nothing
     is found the builder cannot seal, and this falls back to the pure selection.
+
+    The marker is the AddonBuilder exe of ``addon_builder_dir``: at runtime
+    that directory comes from the sealed bundle, so a Tools root that only
+    carries the historical shim does not shadow the root the seal chose.
     """
     try:
-        return require_dayz_layout(environ=environ, is_file=is_file, registry=registry)
+        return require_dayz_layout(
+            environ=environ,
+            is_file=is_file,
+            registry=registry,
+            addon_builder_dir=addon_builder_dir,
+        )
     except ValueError:
         return selected_layout(environ)
 

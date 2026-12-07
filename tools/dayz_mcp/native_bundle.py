@@ -130,9 +130,13 @@ def _sealed_addon_builder_dir(manifest: object) -> tuple[str, ...]:
     """
     if type(manifest) is not dict:
         _invalid()
+    if "addon_builder_dir" not in manifest:
+        return DEFAULT_ADDON_BUILDER_DIR
     raw = manifest.get("addon_builder_dir")
     if raw is None:
-        return DEFAULT_ADDON_BUILDER_DIR
+        # The sealer never writes null; the loader rejects it too, instead
+        # of reading it as an absent key (fb-20261207-185020-d3ce r2).
+        _invalid()
     if type(raw) is not str:
         _invalid()
     try:
@@ -144,16 +148,24 @@ def _sealed_addon_builder_dir(manifest: object) -> tuple[str, ...]:
     return parts
 
 
+def _runtime_layout(addon_builder_dir: tuple[str, ...]):
+    """The Tools layout resolved with the sealed directory as its marker."""
+    return resolved_layout(addon_builder_dir=addon_builder_dir)
+
+
 def _addon_builder_path(
     addon_builder_dir: tuple[str, ...] = DEFAULT_ADDON_BUILDER_DIR,
+    layout: object = None,
 ) -> str:
-    return str(
-        resolved_layout().tools.joinpath(*addon_builder_relative(addon_builder_dir))
-    )
+    tools = (layout if layout is not None else _runtime_layout(addon_builder_dir)).tools  # type: ignore[attr-defined]
+    return str(tools.joinpath(*addon_builder_relative(addon_builder_dir)))
 
 
-def _addon_helper_paths() -> frozenset[str]:
-    tools = resolved_layout().tools
+def _addon_helper_paths(
+    addon_builder_dir: tuple[str, ...] = DEFAULT_ADDON_BUILDER_DIR,
+    layout: object = None,
+) -> frozenset[str]:
+    tools = (layout if layout is not None else _runtime_layout(addon_builder_dir)).tools  # type: ignore[attr-defined]
     return frozenset(
         ntpath.normcase(str(tools.joinpath(*parts))) for parts in ADDON_HELPER_RELATIVE
     )
@@ -161,13 +173,17 @@ def _addon_helper_paths() -> frozenset[str]:
 
 def _external_paths(
     addon_builder_dir: tuple[str, ...] = DEFAULT_ADDON_BUILDER_DIR,
+    layout: object = None,
 ) -> frozenset[str]:
     # The builder seals what require_dayz_layout finds, registry included; this check
     # has to resolve the same way (fb-20260927-170437-19b5). The AddonBuilder
-    # directory, however, comes from the sealed manifest, not the environment.
+    # directory, however, comes from the sealed manifest, not the environment,
+    # and it is also the marker the Tools root is resolved with, so one root
+    # serves the closure, the AddonBuilder descriptor and its helpers.
+    resolved = layout if layout is not None else _runtime_layout(addon_builder_dir)
     return frozenset(
         ntpath.normcase(str(path))
-        for path in external_file_paths(resolved_layout(), addon_builder_dir)
+        for path in external_file_paths(resolved, addon_builder_dir)  # type: ignore[arg-type]
     )
 
 if os.name == "nt":
@@ -1349,7 +1365,9 @@ def _open_verified_file(
         raise
 
 
-def _parse_manifest(value: object) -> tuple[list[dict[str, object]], dict[str, str]]:
+def _parse_manifest(
+    value: object, layout: object = None
+) -> tuple[list[dict[str, object]], dict[str, str]]:
     if (
         type(value) is not dict
         or set(value) not in (_MANIFEST_KEYS, _MANIFEST_KEYS | _MANIFEST_OPTIONAL_KEYS)
@@ -1358,7 +1376,7 @@ def _parse_manifest(value: object) -> tuple[list[dict[str, object]], dict[str, s
     ):
         _invalid()
     sealed_addon_dir = _sealed_addon_builder_dir(value)
-    expected_external = _external_paths(sealed_addon_dir)
+    expected_external = _external_paths(sealed_addon_dir, layout=layout)
     hashes = {
         key: value.get(key)  # type: ignore[dict-item]
         for key in (
@@ -1567,8 +1585,12 @@ def load_verified_bundle(opened_launcher: object) -> VerifiedNativeBundle:
         manifest_raw = _read_bounded(manifest_stream, _MAX_MANIFEST_BYTES)
         manifest_sha256 = hashlib.sha256(manifest_raw).hexdigest().upper()
         manifest = _canonical_json(manifest_raw, maximum=_MAX_MANIFEST_BYTES)
-        entries, declared_hashes = _parse_manifest(manifest)
         sealed_addon_builder_dir = _sealed_addon_builder_dir(manifest)
+        # One Tools root for this load, resolved with the sealed directory
+        # as marker: the closure, the AddonBuilder descriptor and the
+        # helpers below all hang from it.
+        runtime_layout = _runtime_layout(sealed_addon_builder_dir)
+        entries, declared_hashes = _parse_manifest(manifest, layout=runtime_layout)
         # Diagnose stale source seals before a missing/changed closure artifact can
         # mask the actionable pin name. Full closure verification still follows.
         source_bytes = _require_source_pins(declared_hashes)
@@ -1627,7 +1649,11 @@ def load_verified_bundle(opened_launcher: object) -> VerifiedNativeBundle:
                 elif (
                     item["kind"] == "external"
                     and ntpath.normcase(announced_path)
-                    == ntpath.normcase(_addon_builder_path(sealed_addon_builder_dir))
+                    == ntpath.normcase(
+                        _addon_builder_path(
+                            sealed_addon_builder_dir, layout=runtime_layout
+                        )
+                    )
                 ):
                     kinds = (BrokerKind.ADDON_BUILDER,)
                 for kind in kinds:
@@ -1644,7 +1670,10 @@ def load_verified_bundle(opened_launcher: object) -> VerifiedNativeBundle:
                     process_identities.add(identity)
                 elif (
                     item["kind"] == "external"
-                    and ntpath.normcase(announced_path) in _addon_helper_paths()
+                    and ntpath.normcase(announced_path)
+                    in _addon_helper_paths(
+                        sealed_addon_builder_dir, layout=runtime_layout
+                    )
                 ):
                     addon_helper_descriptors.append(
                         DebugAddonHelperDescriptor(

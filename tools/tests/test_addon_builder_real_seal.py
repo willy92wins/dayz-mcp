@@ -365,10 +365,213 @@ class SealRejectionTest(unittest.TestCase):
                 builder.external_files()
 
 
-class GateRejectionLogTest(unittest.TestCase):
-    """The gate detail lands in the local log; the wire stays opaque."""
+def _make_shim_only_tree(root: Path) -> Path:
+    """Installation A: the historical shim, steam and diag, but no real\\."""
+    steam = root
+    tools = steam / "steamapps" / "common" / "DayZ Tools"
+    dayz = steam / "steamapps" / "common" / "DayZ"
+    shim = tools.joinpath(*DEFAULT_ADDON_BUILDER_DIR, "AddonBuilder.exe")
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    shim.write_bytes(SHIM_EXE_BYTES)
+    (steam / "steamclient.dll").write_bytes(b"steam")
+    dayz.mkdir(parents=True, exist_ok=True)
+    (dayz / dayz_tools_paths.DIAG_NAME).write_bytes(b"diag")
+    return tools
 
-    def test_gate_rejection_detail_is_logged_locally_only(self) -> None:
+
+def _registry_for(tools: Path):
+    def registry(hive: str, subkey: str, value: str) -> str | None:
+        if (hive, subkey, value) == (
+            "HKEY_CURRENT_USER",
+            r"Software\Bohemia Interactive\DayZ Tools",
+            "path",
+        ):
+            return str(tools)
+        return None
+
+    return registry
+
+
+class TwoToolsRootsTest(unittest.TestCase):
+    """(r2-1) Runtime resolves the Tools root with the sealed marker."""
+
+    def test_runtime_follows_the_sealed_root_not_the_env_shim_root(self) -> None:
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            tools_a = _make_shim_only_tree(base / "a")
+            tools_b = _make_tools_tree(base / "b")
+            registry = _registry_for(tools_b)
+            env = _seal_env(tools_a, r"Bin\AddonBuilder\real")
+            with patch.dict(os.environ, env, clear=True), patch.object(
+                dayz_tools_paths, "read_registry_string", side_effect=registry
+            ):
+                sealed_files = builder.external_files()
+                # The seal chose B (A has no real\): every path is under B.
+                self.assertTrue(all(str(p).startswith(str(base / "b")) for p in sealed_files))
+                externals = native_bundle._external_paths(REAL_DIR)
+                self.assertIn(
+                    ntpath.normcase(str(tools_b.joinpath(*REAL_DIR, "AddonBuilder.exe"))),
+                    externals,
+                )
+                self.assertNotIn(
+                    ntpath.normcase(str(tools_a.joinpath(*DEFAULT_ADDON_BUILDER_DIR, "AddonBuilder.exe"))),
+                    externals,
+                )
+                self.assertEqual(
+                    ntpath.normcase(native_bundle._addon_builder_path(REAL_DIR)),
+                    ntpath.normcase(str(tools_b.joinpath(*REAL_DIR, "AddonBuilder.exe"))),
+                )
+                helpers = native_bundle._addon_helper_paths(REAL_DIR)
+                self.assertIn(
+                    ntpath.normcase(str(tools_b.joinpath("Bin", "Binarize", "binarize.exe"))),
+                    helpers,
+                )
+                entries = [
+                    {
+                        "identity": {"file_id": "00" * 16, "volume_serial_number": 7},
+                        "kind": "external",
+                        "path": path,
+                        "sha256": "AB" * 32,
+                        "size": 1,
+                    }
+                    for path in sorted(externals, key=str.casefold)
+                ]
+                manifest: dict[str, object] = {
+                    "addon_builder_dir": "Bin/AddonBuilder/real",
+                    "bundle_id": "dayz-test-v1",
+                    "entries": entries,
+                    "format_version": 1,
+                    **{key: "AB" * 32 for key in native_bundle._HASHED_MODULES},
+                    "request_policy_sha256": "AB" * 32,
+                    "worker_runtime_sha256": "AB" * 32,
+                }
+                # Without the fix this rejects: the runtime resolved A.
+                native_bundle._parse_manifest(manifest)
+
+
+class SingleSealReadTest(unittest.TestCase):
+    """(r2-3) One read of the variable; the manifest names the sealed tree."""
+
+    def test_manifest_reads_the_variable_once(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = _make_tools_tree(root / "steam")
+            staging = root / "staging"
+            staging.mkdir()
+            (staging / "request-policy.json").write_bytes(b"{}\n")
+            (staging / "worker-runtime.json").write_bytes(b"{}\n")
+            builder.write_addonbuilder_include(staging)
+            env = _seal_env(tools, r"Bin\AddonBuilder\real")
+
+            class CountingEnviron(dict):
+                def __init__(self, values: dict[str, str]) -> None:
+                    super().__init__(values)
+                    self.addon_reads = 0
+
+                def get(self, key: object, default: object = None):  # type: ignore[override]
+                    if key == ADDON_BUILDER_DIR_ENV:
+                        self.addon_reads += 1
+                    return super().get(key, default)  # type: ignore[arg-type]
+
+            counting = CountingEnviron(env)
+            with patch.object(os, "environ", counting), patch.object(
+                dayz_tools_paths, "read_registry_string", side_effect=_null_registry
+            ):
+                manifest = builder._manifest(staging)
+            self.assertEqual(counting.addon_reads, 1)
+            self.assertEqual(manifest["addon_builder_dir"], "Bin/AddonBuilder/real")
+            external_paths = [item["path"] for item in manifest["entries"] if item["kind"] == "external"]  # type: ignore[attr-defined]
+            real_prefix = str(tools.joinpath(*REAL_DIR)) + os.sep
+            tree_paths = [p for p in external_paths if "AddonBuilder" in str(p)]
+            self.assertTrue(tree_paths)
+            self.assertTrue(all(str(p).startswith(real_prefix) for p in tree_paths))
+
+    def test_verify_rejects_a_manifest_naming_real_but_sealing_the_shim(self) -> None:
+        with TemporaryDirectory() as directory:
+            bundle_dir = Path(directory)
+            tools = Path(r"C:\Steam\steamapps\common\DayZ Tools")
+            entries = []
+            for parts in tools_relative_files(DEFAULT_ADDON_BUILDER_DIR):
+                entries.append(
+                    {
+                        "identity": {"file_id": "00" * 16, "volume_serial_number": 7},
+                        "kind": "external",
+                        "path": str(tools.joinpath(*parts)),
+                        "sha256": "AB" * 32,
+                        "size": 1,
+                    }
+                )
+            manifest: dict[str, object] = {
+                "addon_builder_dir": "Bin/AddonBuilder/real",
+                "bundle_id": "dayz-test-v1",
+                "entries": entries,
+                "format_version": 1,
+                **{key: "AB" * 32 for key in ("dayz_test_readiness_sha256", "dayz_test_request_sha256", "dayz_test_worker_sha256", "native_broker_protocol_sha256")},
+                "request_policy_sha256": "AB" * 32,
+                "worker_runtime_sha256": "AB" * 32,
+            }
+            raw = builder.canonical_json_bytes(manifest)
+            (bundle_dir / "closure-manifest.json").write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "closure_addon_builder_tree_mismatch"):
+                builder.verify_bundle(bundle_dir, require_pe=False, require_receipt=False)
+
+
+class SealParsingHardeningTest(unittest.TestCase):
+    """(r2-4, r2-6) Trailing dot/space, DOS devices, tree reparse, null."""
+
+    def test_trailing_dot_space_and_dos_devices_are_rejected(self) -> None:
+        for raw in (
+            r"Bin\AddonBuilder.\real",
+            r"Bin\AddonBuilder \real",
+            r"Bin\AddonBuilder\real.",
+            "Bin/AddonBuilder/real ",
+            "CON",
+            r"Bin\con.txt\real",
+            r"Bin\NUL\real",
+            r"Bin\aux\real",
+            r"Bin\PRN\real",
+            r"Bin\COM1\real",
+            r"Bin\com9.txt\real",
+            r"Bin\LPT1\real",
+            r"Bin\lpt9.dat\real",
+        ):
+            with self.subTest(raw=raw), self.assertRaisesRegex(
+                ValueError, "addon_builder_dir_invalid"
+            ):
+                parse_addon_builder_dir(raw)
+        self.assertEqual(parse_addon_builder_dir(r"Bin\conifer\real"), ("Bin", "conifer", "real"))
+        self.assertEqual(parse_addon_builder_dir(r"Bin\AddonBuilder\real"), REAL_DIR)
+
+    def test_reparse_below_the_chosen_directory_is_rejected(self) -> None:
+        with TemporaryDirectory() as directory:
+            tools = Path(directory) / "DayZ Tools"
+            real = tools.joinpath(*REAL_DIR)
+            (real / "en-US").mkdir(parents=True)
+            (real / "AddonBuilder.exe").write_bytes(REAL_EXE_BYTES)
+            environ = {ADDON_BUILDER_DIR_ENV: r"Bin\AddonBuilder\real"}
+            self.assertEqual(resolve_addon_builder_dir(environ, tools_root=tools), REAL_DIR)
+            with self.assertRaisesRegex(ValueError, "addon_builder_dir_invalid"):
+                resolve_addon_builder_dir(
+                    environ,
+                    tools_root=tools,
+                    is_reparse=lambda path: path.name == "en-US",
+                )
+
+    def test_loader_rejects_a_null_addon_builder_dir(self) -> None:
+        with self.assertRaisesRegex(ValueError, "invalid_native_launcher_bundle"):
+            native_bundle._sealed_addon_builder_dir({"addon_builder_dir": None})
+        self.assertEqual(
+            native_bundle._sealed_addon_builder_dir({}), DEFAULT_ADDON_BUILDER_DIR
+        )
+
+
+class GateRejectionLogTest(unittest.TestCase):
+    """The gate detail stays on the error; nothing blocking is written."""
+
+    def test_gate_rejection_detail_is_local_only_and_writes_nothing(self) -> None:
+        import logging
+        import threading
+
         from dayz_mcp import native_launcher_backend as backend
         from dayz_mcp.native_debug_state import NativeDebugDecision, NativeDebugEvent
 
@@ -377,21 +580,52 @@ class GateRejectionLogTest(unittest.TestCase):
             failure_code="unapproved_debug_image",
         )
         event = NativeDebugEvent("CREATE_PROCESS", pid=4242, tid=43, file_handle=0)
-        with self.assertLogs("dayz_mcp.native_launcher_backend", level="WARNING") as logs:
-            error = backend._native_debug_gate_rejection(decision, event)
-        joined = "\n".join(logs.output)
-        self.assertIn("unapproved_debug_image", joined)
-        self.assertIn("kind=CREATE_PROCESS", joined)
-        self.assertIn("pid=4242", joined)
-        self.assertEqual(error.code, "native_debug_gate_rejected")
-        self.assertEqual(error.fine_code, "unapproved_debug_image")
+        # A handler that would block forever if the rejection path logged:
+        # close_job() runs right after this in the supervisor, so a blocking
+        # write there would stall the cleanup. No record may reach it.
+        entered: list[bool] = []
+        release = threading.Event()
+
+        class BlockingHandler(logging.Handler):
+            def emit(self, record: object) -> None:
+                entered.append(True)
+                release.wait(30)
+
+        handler = BlockingHandler(level=logging.WARNING)
+        root = logging.getLogger()
+        old_level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.WARNING)
+        result: dict[str, object] = {}
+        try:
+            worker = threading.Thread(
+                target=lambda: result.__setitem__(
+                    "error", backend._native_debug_gate_rejection(decision, event)
+                ),
+                daemon=True,
+            )
+            worker.start()
+            worker.join(5)
+            self.assertFalse(worker.is_alive(), "gate rejection blocked on a log write")
+        finally:
+            release.set()
+            root.removeHandler(handler)
+            root.setLevel(old_level)
+        self.assertEqual(entered, [])
+        error = result["error"]  # type: ignore[assignment]
+        self.assertIn("unapproved_debug_image", error.detail)  # type: ignore[attr-defined]
+        self.assertIn("kind=CREATE_PROCESS", error.detail)  # type: ignore[attr-defined]
+        self.assertIn("pid=4242", error.detail)  # type: ignore[attr-defined]
+        self.assertEqual(error.code, "native_debug_gate_rejected")  # type: ignore[attr-defined]
+        self.assertEqual(error.fine_code, "unapproved_debug_image")  # type: ignore[attr-defined]
+        self.assertFalse(hasattr(backend, "_LOG"))
         # Across the MCP wire only the opaque codes travel, never the detail.
         self.assertEqual(
-            _opaque_dayz_test_failure(error),
+            _opaque_dayz_test_failure(error),  # type: ignore[arg-type]
             "dayz_test_failed:NativeLauncherBackendError:"
             "native_debug_gate_rejected:unapproved_debug_image",
         )
-        self.assertNotIn("4242", _opaque_dayz_test_failure(error))
+        self.assertNotIn("4242", _opaque_dayz_test_failure(error))  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

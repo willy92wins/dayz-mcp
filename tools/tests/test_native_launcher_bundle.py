@@ -165,19 +165,33 @@ class NativeLauncherBundleTest(unittest.TestCase):
         payload = json.loads(raw)
         self.assertEqual(raw, _canonical_bytes(payload))
         self.builder.verify_bundle(BUNDLE_DIR)
-        self.assertEqual(
+        self.assertIn(
             set(payload),
-            {
-                "bundle_id",
-                "dayz_test_request_sha256",
-                "dayz_test_readiness_sha256",
-                "entries",
-                "format_version",
-                "native_broker_protocol_sha256",
-                "request_policy_sha256",
-                "dayz_test_worker_sha256",
-                "worker_runtime_sha256",
-            },
+            (
+                {
+                    "bundle_id",
+                    "dayz_test_request_sha256",
+                    "dayz_test_readiness_sha256",
+                    "entries",
+                    "format_version",
+                    "native_broker_protocol_sha256",
+                    "request_policy_sha256",
+                    "dayz_test_worker_sha256",
+                    "worker_runtime_sha256",
+                },
+                {
+                    "addon_builder_dir",
+                    "bundle_id",
+                    "dayz_test_request_sha256",
+                    "dayz_test_readiness_sha256",
+                    "entries",
+                    "format_version",
+                    "native_broker_protocol_sha256",
+                    "request_policy_sha256",
+                    "dayz_test_worker_sha256",
+                    "worker_runtime_sha256",
+                },
+            ),
         )
         self.assertEqual(payload["format_version"], 1)
         self.assertEqual(payload["bundle_id"], "dayz-test-v1")
@@ -212,12 +226,18 @@ class NativeLauncherBundleTest(unittest.TestCase):
         from dayz_mcp.dayz_tools_paths import (
             DIAG_NAME,
             STEAM_RELATIVE_FILES,
-            TOOLS_RELATIVE_FILES,
+            parse_addon_builder_dir,
+            tools_relative_files,
         )
 
+        # The closure follows the AddonBuilder directory the seal recorded
+        # (absent means the historical Bin\AddonBuilder).
+        sealed_dir = parse_addon_builder_dir(payload.get("addon_builder_dir"))
+        if "addon_builder_dir" in payload:
+            self.assertEqual(payload["addon_builder_dir"], "/".join(sealed_dir))
         external_paths = [path for kind, path in identities if kind == "external"]
         folded = [ntpath.normcase(path) for path in external_paths]
-        for parts in TOOLS_RELATIVE_FILES:
+        for parts in tools_relative_files(sealed_dir):
             tail = ntpath.normcase(ntpath.join(*parts))
             self.assertTrue(any(item.endswith(tail) for item in folded), parts)
         # STEAM_RELATIVE_FILES is empty, so a loop over it would assert nothing at all.

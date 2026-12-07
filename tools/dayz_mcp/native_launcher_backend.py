@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import ctypes
-import logging
 import tempfile
 import threading
 import time
@@ -27,13 +26,6 @@ from dayz_mcp.native_broker_protocol import (
     decode_request,
 )
 from dayz_mcp.native_child_announcement import ChildAnnouncement, ChildAnnouncementDecoder
-
-
-# Local-only trace channel, the same stdlib logging the rest of the daemon
-# uses for local diagnostics (e.g. process_lifecycle's native_launcher seal
-# warning). Gate-rejection detail (fine code, pid, image path) is written
-# here and never crosses the MCP wire: the client keeps the opaque code.
-_LOG = logging.getLogger(__name__)
 
 
 _CREATE_UNICODE_ENVIRONMENT = 0x00000400
@@ -955,14 +947,13 @@ def _native_debug_gate_rejection(
     parts = [fine_code, f"kind={event_kind}", f"pid={pid}"]
     if image_path is not None:
         parts.append(f"image={image_path}")
-    # The detail is local-only: write it to the daemon's local log so a
-    # rejection can be diagnosed (which image, which pid) without leaking a
-    # host path to the MCP client, which still gets only the opaque code.
-    # Guarded like the capture above it: observability never breaks cleanup.
-    try:
-        _LOG.warning("native_debug_gate_rejected %s", " ".join(parts))
-    except Exception:
-        pass
+    # The detail is local-only and stays on this error (detail, fine_code,
+    # event_kind, pid, image_path): nothing is written here. This runs
+    # before close_job() in the supervisor, and any write that can block
+    # (logging to an undrained stderr pipe, with no persistent local trace
+    # file in the client/launcher process to write to instead) would stall
+    # the cleanup and the cancellation waiting on it. The MCP client still
+    # gets only the opaque code.
     return NativeLauncherBackendError(
         "native_debug_gate_rejected",
         " ".join(parts),
