@@ -647,13 +647,16 @@ class Fb19b5ToolsLayoutTest(unittest.TestCase):
         source = (BUNDLE_DIR / "src" / "launcher.cpp").read_text(encoding="utf-8")
         self.assertNotIn("Program Files (x86)", source)
         literals = re.findall(r'L"([^"]*AddonBuilder\.exe)"', source)
-        self.assertEqual(literals, [r"\\Bin\\AddonBuilder\\AddonBuilder.exe"])
+        # The closure holds exactly one AddonBuilder.exe, in the directory the
+        # seal chose (Bin\AddonBuilder or e.g. Bin\AddonBuilder\real), so the
+        # lookup pins the basename and refuses more than one match.
+        self.assertEqual(literals, [r"\\AddonBuilder.exe"])
         lookup = source[
             source.index("const ClosureEntry* SealedAddonBuilderEntry") : source.index("bool BuildAddonCommand")
         ]
         self.assertIn("kClosureEntries[index]", lookup)
         self.assertIn("ClosureKind::EXTERNAL", lookup)
-        self.assertIn(r'L"\\Bin\\AddonBuilder\\AddonBuilder.exe"', lookup)
+        self.assertIn(r'L"\\AddonBuilder.exe"', lookup)
         self.assertIn("if (found != nullptr) return nullptr;", lookup)
         self.assertIn("return found;", lookup)
         command = source[source.index("bool BuildAddonCommand") : source.index("bool BuildPboPath")]

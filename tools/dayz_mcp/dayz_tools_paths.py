@@ -29,9 +29,10 @@ which is exactly what the caller would have got before this step existed.
 from __future__ import annotations
 
 import os
+import stat as _stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 TOOLS_ENV = "DAYZ_TOOLS_PATH"
@@ -50,23 +51,35 @@ DEFAULT_STEAM_ROOT = Path(r"C:\Program Files (x86)\Steam")
 DEFAULT_TOOLS_ROOT = DEFAULT_STEAM_ROOT / "steamapps" / "common" / "DayZ Tools"
 DEFAULT_DAYZ_ROOT = DEFAULT_STEAM_ROOT / "steamapps" / "common" / "DayZ"
 DIAG_NAME = "DayZDiag_x64.exe"
-ADDON_BUILDER_RELATIVE = ("Bin", "AddonBuilder", "AddonBuilder.exe")
 STEAM_CLIENT_DLL = "steamclient.dll"
 
-# Same files the builder used to pin as absolute paths under the default Tools root.
-TOOLS_RELATIVE_FILES: tuple[tuple[str, ...], ...] = (
-    ("Bin", "AddonBuilder", "AddonBuilder.exe"),
-    ("Bin", "AddonBuilder", "AddonBuilder.exe.config"),
-    ("Bin", "AddonBuilder", "log4net.dll"),
-    ("Bin", "AddonBuilder", "NDesk.Options.dll"),
-    ("Bin", "AddonBuilder", "SharedResources.dll"),
-    ("Bin", "AddonBuilder", "SteamHelper.dll"),
-    ("Bin", "AddonBuilder", "SteamLayerWrap.dll"),
-    ("Bin", "AddonBuilder", "steam_api.dll"),
-    ("Bin", "AddonBuilder", "Utils.dll"),
-    ("Bin", "AddonBuilder", "en-US", "SharedResources.resources.dll"),
-    ("Bin", "AddonBuilder", "logger.xml"),
-    ("Bin", "AddonBuilder", "steam_appid.txt"),
+# The AddonBuilder directory, relative to the DayZ Tools root. Sealing may
+# choose another one through DAYZ_ADDON_BUILDER_DIR (fb-20261207-185020-d3ce):
+# on this host Bin\AddonBuilder\AddonBuilder.exe is a shim whose python.exe
+# child the sealed debug gate cannot approve, while the real toolchain lives
+# in Bin\AddonBuilder\real. The choice is made only at seal time and recorded
+# in closure-manifest.json; runtime code reads it from the sealed bundle,
+# never from the environment.
+ADDON_BUILDER_DIR_ENV = "DAYZ_ADDON_BUILDER_DIR"
+DEFAULT_ADDON_BUILDER_DIR: tuple[str, ...] = ("Bin", "AddonBuilder")
+ADDON_BUILDER_EXE_NAME = "AddonBuilder.exe"
+ADDON_BUILDER_RELATIVE = (*DEFAULT_ADDON_BUILDER_DIR, ADDON_BUILDER_EXE_NAME)
+# Files of the AddonBuilder tree, relative to the AddonBuilder directory.
+ADDON_BUILDER_TREE_FILES: tuple[tuple[str, ...], ...] = (
+    ("AddonBuilder.exe",),
+    ("AddonBuilder.exe.config",),
+    ("log4net.dll",),
+    ("NDesk.Options.dll",),
+    ("SharedResources.dll",),
+    ("SteamHelper.dll",),
+    ("SteamLayerWrap.dll",),
+    ("steam_api.dll",),
+    ("Utils.dll",),
+    ("en-US", "SharedResources.resources.dll"),
+    ("logger.xml",),
+    ("steam_appid.txt",),
+)
+_TOOLS_OTHER_FILES: tuple[tuple[str, ...], ...] = (
     ("Bin", "Binarize", "binarize.exe"),
     ("Bin", "Binarize", "steam_api64.dll"),
     ("Bin", "Binarize", "bin.txt"),
@@ -78,6 +91,105 @@ TOOLS_RELATIVE_FILES: tuple[tuple[str, ...], ...] = (
     ("Bin", "PboUtils", "LibCommon.dll"),
     ("Bin", "PboUtils", "exclude.lst"),
 )
+
+
+def addon_builder_relative(
+    addon_builder_dir: tuple[str, ...] = DEFAULT_ADDON_BUILDER_DIR,
+) -> tuple[str, ...]:
+    return (*addon_builder_dir, ADDON_BUILDER_EXE_NAME)
+
+
+def tools_relative_files(
+    addon_builder_dir: tuple[str, ...] = DEFAULT_ADDON_BUILDER_DIR,
+) -> tuple[tuple[str, ...], ...]:
+    """Closure files under the Tools root, AddonBuilder tree first."""
+    tree = tuple(
+        (*addon_builder_dir, *parts) for parts in ADDON_BUILDER_TREE_FILES
+    )
+    return tree + _TOOLS_OTHER_FILES
+
+
+# Same files the builder used to pin as absolute paths under the default Tools root.
+TOOLS_RELATIVE_FILES: tuple[tuple[str, ...], ...] = tools_relative_files()
+
+
+def parse_addon_builder_dir(raw: object) -> tuple[str, ...]:
+    """Parse a Tools-relative AddonBuilder directory, fail-closed.
+
+    ``None`` and blank select the default. Absolute paths, drive/UNC
+    spellings, ``:`` and any empty, ``.`` or ``..`` segment are rejected, so a
+    parsed value can never leave the Tools root. Both separators are accepted
+    on input; the tuple is the canonical form.
+    """
+    if raw is None:
+        return DEFAULT_ADDON_BUILDER_DIR
+    if type(raw) is not str:
+        raise ValueError("addon_builder_dir_invalid")
+    value = raw.strip()
+    if not value:
+        return DEFAULT_ADDON_BUILDER_DIR
+    pure = PureWindowsPath(value)
+    if (
+        pure.is_absolute()
+        or pure.drive
+        or value.startswith(("\\\\", "//"))
+        or ":" in value
+        or "\0" in value
+    ):
+        raise ValueError("addon_builder_dir_invalid")
+    parts = tuple(value.replace("\\", "/").split("/"))
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("addon_builder_dir_invalid")
+    return parts
+
+
+def addon_builder_dir_posix(addon_builder_dir: tuple[str, ...]) -> str:
+    return "/".join(addon_builder_dir)
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    attributes = getattr(info, "st_file_attributes", 0)
+    if attributes & getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        return True
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction is not None and is_junction())
+
+
+def resolve_addon_builder_dir(
+    environ: Mapping[str, str] | None = None,
+    *,
+    tools_root: Path,
+    is_file: Callable[[Path], bool] | None = None,
+    is_reparse: Callable[[Path], bool] | None = None,
+) -> tuple[str, ...]:
+    """The seal-time AddonBuilder directory under ``tools_root``.
+
+    Only an explicitly set ``DAYZ_ADDON_BUILDER_DIR`` is filesystem-checked:
+    every directory on the way must not be a reparse point (symlink, junction
+    or mount point) and the directory must hold ``AddonBuilder.exe``. The
+    default needs no check here; ``require_dayz_layout`` already pins its
+    marker. Raises ``ValueError("addon_builder_dir_invalid...")``.
+    """
+    raw = _mapping(environ).get(ADDON_BUILDER_DIR_ENV)
+    parts = parse_addon_builder_dir(raw)
+    if raw is None or (type(raw) is str and not raw.strip()):
+        return parts
+    check_reparse = _is_reparse_point if is_reparse is None else is_reparse
+    current = Path(tools_root)
+    for part in parts:
+        current = current / part
+        if check_reparse(current):
+            raise ValueError(f"addon_builder_dir_invalid:reparse:{current}")
+    exists = Path.is_file if is_file is None else is_file
+    if not exists(current / ADDON_BUILDER_EXE_NAME):
+        raise ValueError(f"addon_builder_dir_invalid:missing_exe:{current}")
+    return parts
 # Steam's own client DLLs stay out of the launcher closure. Steam updates them on its own
 # schedule, so pinning them by hash makes the bundle verifier fail on a third party's release
 # calendar, and a red that cannot separate an update from tampering is a red nobody reads.
@@ -231,11 +343,14 @@ def require_dayz_layout(
     environ: Mapping[str, str] | None = None,
     is_file: Callable[[Path], bool] | None = None,
     registry: Callable[[str, str, str], str | None] | None = None,
+    addon_builder_dir: tuple[str, ...] = DEFAULT_ADDON_BUILDER_DIR,
 ) -> DayZLayout:
     """First candidate whose marker file exists; otherwise name every path tried."""
     exists = Path.is_file if is_file is None else is_file
     tools_tried = tools_root_candidates(environ, registry=registry)
-    tools = _first_file(tools_tried, Path(*ADDON_BUILDER_RELATIVE), exists)
+    tools = _first_file(
+        tools_tried, Path(*addon_builder_relative(addon_builder_dir)), exists
+    )
     if tools is None:
         raise ValueError(
             "dayz_tools_not_found: tried "
@@ -280,15 +395,30 @@ def resolved_layout(
         return selected_layout(environ)
 
 
-def external_file_paths(layout: DayZLayout) -> tuple[Path, ...]:
-    files = [layout.tools.joinpath(*parts) for parts in TOOLS_RELATIVE_FILES]
+def external_file_paths(
+    layout: DayZLayout,
+    addon_builder_dir: tuple[str, ...] = DEFAULT_ADDON_BUILDER_DIR,
+) -> tuple[Path, ...]:
+    files = [
+        layout.tools.joinpath(*parts)
+        for parts in tools_relative_files(addon_builder_dir)
+    ]
     files.extend(layout.steam / name for name in STEAM_RELATIVE_FILES)
     files.append(layout.dayz / DIAG_NAME)
     return tuple(files)
 
 
-def addon_builder_exe(environ: Mapping[str, str] | None = None) -> str:
-    return str(selected_layout(environ).tools.joinpath(*ADDON_BUILDER_RELATIVE))
+def addon_builder_exe(
+    environ: Mapping[str, str] | None = None,
+    addon_builder_dir: tuple[str, ...] = DEFAULT_ADDON_BUILDER_DIR,
+) -> str:
+    # The directory is an explicit argument, never read from
+    # DAYZ_ADDON_BUILDER_DIR here: at runtime it comes from the sealed bundle.
+    return str(
+        selected_layout(environ).tools.joinpath(
+            *addon_builder_relative(addon_builder_dir)
+        )
+    )
 
 
 def addon_helper_exes(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:

@@ -472,7 +472,22 @@ The builder reads a host-only intent file. It never loads the published example.
 8. Seed and install the registry:
    `python -m dayz_mcp.launcher_registry_update bootstrap`, then
    `python -m dayz_mcp.launcher_registry_update install-dayz-test-v1 --expected-sha256 <sha printed by bootstrap>`.
-9. Renew the registry after ANY rebuild. The registry pins the file identity of the bundle
+9. Renew the registry after ANY rebuild. The builder seals the AddonBuilder tree from
+   `Bin\AddonBuilder` under the DayZ Tools root by default. On a host where that
+   `AddonBuilder.exe` is not the real toolchain (for example a shim that starts another
+   interpreter, whose child the sealed debug gate cannot approve), seal the real one
+   instead: set `DAYZ_ADDON_BUILDER_DIR` to the Tools-relative directory that holds the
+   real `AddonBuilder.exe` (for example `Bin\AddonBuilder\real`) in the environment of the
+   build command only, e.g. `$env:DAYZ_ADDON_BUILDER_DIR = "Bin\AddonBuilder\real"` before
+   `python build_native_launcher.py --offline --verify-reproducible`. The value must be
+   relative to the DayZ Tools root: absolute paths, `..` escapes, reparse points
+   (symlinks/junctions) on the way and directories without `AddonBuilder.exe` are refused
+   at seal time. The chosen directory is recorded in `closure-manifest.json`
+   (`addon_builder_dir`, covered by the manifest hash the launcher embeds), and at
+   runtime the daemon and the native launcher read it from the sealed bundle only:
+   changing or deleting the variable after sealing changes nothing, so reseal (and renew
+   the registry, below) to change it. Leaving the variable unset seals exactly the
+   historical `Bin\AddonBuilder` closure. The registry pins the file identity of the bundle
    directory and `build_native_launcher.py` renews that directory with `os.replace`, so after
    `python build_native_launcher.py --offline --verify-reproducible` every `dayz_test_run` fails
    with `launcher_root_identity_drift` until the registry is renewed:

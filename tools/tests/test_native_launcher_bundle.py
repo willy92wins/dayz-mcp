@@ -494,7 +494,9 @@ class NativeLauncherBundleTest(unittest.TestCase):
         self.assertIn("ParseAddonRequest", source)
         self.assertIn("BuildAddonCommand", source)
         self.assertIn("AddonResponse", source)
-        self.assertIn("AddonBuilder\\\\AddonBuilder.exe", source)
+        # The one sealed AddonBuilder.exe (default or real\ directory) is
+        # found by basename in the closure, not by a hardcoded Tools path.
+        self.assertIn("\\\\AddonBuilder.exe", source)
         self.assertIn("AppendText(command, command_capacity, pbo_namespace)", source)
         self.assertIn("AppendText(destination, capacity, request.prefix)", source)
 

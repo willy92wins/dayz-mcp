@@ -28,7 +28,14 @@ from dayz_mcp.dayz_test_request import (
     _valid_string_list,
 )
 from dayz_mcp.dayz_test_worker import valid_extra_args, valid_retail_server_executable
-from dayz_mcp.dayz_tools_paths import external_file_paths, require_dayz_layout
+from dayz_mcp.dayz_tools_paths import (
+    ADDON_BUILDER_DIR_ENV,
+    addon_builder_dir_posix,
+    external_file_paths,
+    parse_addon_builder_dir,
+    require_dayz_layout,
+    resolve_addon_builder_dir,
+)
 
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -85,8 +92,24 @@ PACKAGED_MODULES = (
     "win32_fileinfo.py",
     "dayz_test_attestation.py",
 )
+def _sealed_addon_builder_dir() -> tuple[str, ...]:
+    """The seal-time AddonBuilder directory recorded in the manifest.
+
+    Syntactic parse only; ``external_files`` does the filesystem checks
+    (reparse points, AddonBuilder.exe present) against the resolved layout.
+    """
+    return parse_addon_builder_dir(os.environ.get(ADDON_BUILDER_DIR_ENV))
+
+
 def external_files() -> tuple[Path, ...]:
-    return external_file_paths(require_dayz_layout())
+    # Seal-time only: DAYZ_ADDON_BUILDER_DIR chooses the AddonBuilder tree
+    # here and nowhere else. The layout marker is that tree's exe, so a
+    # Tools root whose chosen directory has no exe is not found, and
+    # resolve_addon_builder_dir rejects reparse points on the way.
+    chosen = _sealed_addon_builder_dir()
+    layout = require_dayz_layout(addon_builder_dir=chosen)
+    resolved = resolve_addon_builder_dir(tools_root=layout.tools)
+    return external_file_paths(layout, addon_builder_dir=resolved)
 
 
 class _FILE_ATTRIBUTE_TAG_INFO(ctypes.Structure):
@@ -875,6 +898,10 @@ def _manifest(staging: Path) -> dict[str, object]:
     entries.sort(key=lambda item: (item["kind"], str(item["path"]).casefold()))
     hashes = {name: _sha256(TOOLS_DIR / "dayz_mcp" / name) for name in PACKAGED_MODULES}
     return {
+        # Recorded beside the entries and covered by the manifest hash the
+        # PE embeds: runtime reads the AddonBuilder directory from here,
+        # never from DAYZ_ADDON_BUILDER_DIR (fb-20261207-185020-d3ce).
+        "addon_builder_dir": addon_builder_dir_posix(_sealed_addon_builder_dir()),
         "bundle_id": BUNDLE_ID,
         "dayz_test_readiness_sha256": hashes["dayz_test_readiness.py"],
         "dayz_test_request_sha256": hashes["dayz_test_request.py"],
@@ -1044,8 +1071,16 @@ def verify_bundle(
         "native_broker_protocol_sha256", "request_policy_sha256",
         "worker_runtime_sha256",
     }
-    if set(manifest) != expected_keys or manifest["format_version"] != 1 or manifest["bundle_id"] != BUNDLE_ID:
+    if set(manifest) not in (expected_keys, expected_keys | {"addon_builder_dir"}) or manifest["format_version"] != 1 or manifest["bundle_id"] != BUNDLE_ID:
         raise ValueError("closure_schema")
+    if "addon_builder_dir" in manifest:
+        sealed_dir = manifest["addon_builder_dir"]
+        if (
+            type(sealed_dir) is not str
+            or addon_builder_dir_posix(parse_addon_builder_dir(sealed_dir))
+            != sealed_dir
+        ):
+            raise ValueError("closure_schema")
     expected_bundle: set[str] = set()
     identities: list[tuple[str, str]] = []
     for item in manifest["entries"]:
