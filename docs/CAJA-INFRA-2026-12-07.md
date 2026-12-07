@@ -139,3 +139,15 @@ medir: «indeterminado gana sobre un DayZ nombrado».
   tests que querían ejercitar «titular vivo sin nombre» usan ahora `os.getpid()`.
 - `box_turn_driver` acepta `udp_stale_reads` (fila con PID muerto garantizado) además de
   `udp_unnamed_reads` (fila con PID vivo), que antes usaba el PID fijo 4242.
+
+## 4. Entrega
+
+- Rama: `caja-infra-udp-7067281` (rebasada sobre `origin/main 70672814`), commit
+  `58be731b` «fix(box): a UDP holder whose pid is gone no longer holds the box for
+  ever». Copia de trabajo durable del árbol: `E:\lfv-build\CAJA-INFRA-t_fe0ca203\wt`.
+- PR: **https://github.com/willy92wins/dayz-mcp/pull/520** (draft; no fusionar sin
+  revisión). CI de GitHub: `unittest, Linux port` PASS (3.11 y 3.14) al abrirse; los
+  shards de la suite completa y el fast tier de Windows quedaron pendientes en ese
+  momento.
+- Recibo de regresión de esta entrega:
+  `repos/LFVStorage-audits/CAJA-INFRA-t_fe0ca203/regresion-20261207.log`.
