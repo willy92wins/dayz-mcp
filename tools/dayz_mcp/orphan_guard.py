@@ -720,6 +720,16 @@ def _label_other_users_sockets(rows: list[dict[str, object]]) -> None:
                 row["name"] = label
 
 
+def _psutil_process_name(pid: int) -> str | None:
+    """Image name from psutil: the retry when the bulk snapshot did not answer."""
+    if psutil is None:
+        return None
+    try:
+        return psutil.Process(int(pid)).name()
+    except Exception:
+        return None
+
+
 def snapshot_udp_port_holders() -> dict[str, object]:
     """Every bound UDP port with its holder PID and image name, from the OS table.
 
@@ -731,6 +741,11 @@ def snapshot_udp_port_holders() -> dict[str, object]:
     ToolHelp snapshot; a PID that snapshot does not list (exited between the
     two reads) keeps ``name`` None. ``known`` is False when no source answered:
     callers treat that as occupied, never as empty.
+
+    A row whose name stays None is only kept when its pid is alive or unknown:
+    an endpoint the table still lists after its owner exited is counted in
+    ``stale`` and dropped, because a dead pid cannot be a live engine. Keeping
+    it made the box read as occupied for ever (CAJA-INFRA, 2026-12-07).
     """
     holders = _udp_holders_via_psutil()
     if holders is None:
@@ -739,6 +754,10 @@ def snapshot_udp_port_holders() -> dict[str, object]:
         return {"known": False, "holders": []}
     entries = _snapshot_all_process_entries()
     names = {int(pid): name for pid, name in entries} if entries else {}
+    # A bulk snapshot that answered nothing is a failed read, not "no process
+    # has a name": ask psutil for this table's pids before calling any row
+    # indeterminate (WMI under load, CAJA-INFRA 2026-12-07).
+    retry_with_psutil = not names
     for _port, pid in holders:
         if isinstance(pid, int) and pid not in names:
             # The bulk snapshot and the socket table are two reads; a process
@@ -746,14 +765,28 @@ def snapshot_udp_port_holders() -> dict[str, object]:
             info = _toolhelp_lookup(pid)
             if info is not None:
                 names[pid] = info[1]
-    rows: list[dict[str, object]] = [
-        {
-            "port": int(port),
-            "pid": pid,
-            "name": names.get(pid) if isinstance(pid, int) else None,
-        }
-        for port, pid in holders
-    ]
+            elif retry_with_psutil:
+                name = _psutil_process_name(pid)
+                if name:
+                    names[pid] = name
+    rows: list[dict[str, object]] = []
+    stale = 0
+    for port, pid in holders:
+        name = names.get(pid) if isinstance(pid, int) else None
+        if name is None and isinstance(pid, int) and not is_pid_alive(pid):
+            # The socket table can still list an endpoint whose owner is gone,
+            # and a pid the snapshot missed may have exited since. A dead pid
+            # cannot be a live engine: counting its row as a holder makes the
+            # box read as occupied for ever (CAJA-INFRA: port 2994, pid 37548).
+            stale += 1
+            continue
+        rows.append(
+            {
+                "port": int(port),
+                "pid": pid,
+                "name": name,
+            }
+        )
     if not _IS_WINDOWS:
         _label_other_users_sockets(rows)
     rows.sort(
@@ -762,7 +795,7 @@ def snapshot_udp_port_holders() -> dict[str, object]:
             row["pid"] if isinstance(row["pid"], int) else -1,
         )
     )
-    return {"known": True, "holders": rows}
+    return {"known": True, "holders": rows, "stale": stale}
 
 
 def _native_listener_pid_for_port(port: int) -> int | None:

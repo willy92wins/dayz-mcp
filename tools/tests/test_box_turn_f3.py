@@ -526,7 +526,10 @@ class BoxTurnF3(unittest.TestCase):
                 "known": True,
                 "holders": [
                     {"port": 2302, "pid": 1, "name": "DayZ_x64.exe"},
-                    {"port": 2303, "pid": 2, "name": None},
+                    # A live pid nobody can name keeps the scan indeterminate and
+                    # wins over the DayZ image (CAJA-INFRA 2026-12-07: a dead pid
+                    # no longer does, it is a stale row of the socket table).
+                    {"port": 2303, "pid": os.getpid(), "name": None},
                 ],
             }
         )

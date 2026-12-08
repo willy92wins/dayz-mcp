@@ -4,13 +4,16 @@ Production ``python -m dayz_mcp.box_turn`` never reads this module and never
 reads probe settings from the environment. Tests pass a JSON spec as the
 first argument. The spec may set ``scan`` (``inject`` or ``unknown``),
 ``pidfile`` (live pids that count as DayZ), ``udp_unnamed_reads`` (how many
-of the first UDP reads show a port whose process has no name) and
+of the first UDP reads show a port whose live process has no name),
+``udp_stale_reads`` (how many show a port whose process is gone) and
 ``reservation`` (a path for ``reservation_at``).
 """
 
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -42,11 +45,24 @@ def _pids(path: str) -> list[int]:
     return found
 
 
+def _dead_pid() -> int:
+    """A pid this process knows is gone: a child that was waited for."""
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return int(proc.pid)
+
+
 def install(spec: dict) -> None:
     scan = spec.get("scan")
     pidfile = spec.get("pidfile") if isinstance(spec.get("pidfile"), str) else ""
     reservation = spec.get("reservation") if isinstance(spec.get("reservation"), str) else ""
     unnamed_left = int(spec.get("udp_unnamed_reads") or 0)
+    stale_left = int(spec.get("udp_stale_reads") or 0)
+    # A nameless row only occupies while its pid lives: this process is alive,
+    # and a waited-for child is not (CAJA-INFRA 2026-12-07).
+    live_pid = os.getpid()
+    stale_pid = _dead_pid() if stale_left > 0 else 0
 
     def names() -> list[dict]:
         if scan == "unknown":
@@ -57,12 +73,15 @@ def install(spec: dict) -> None:
         return [{"known": True, "processes": processes}]
 
     def udp() -> dict:
-        nonlocal unnamed_left
+        nonlocal unnamed_left, stale_left
         if scan == "unknown":
             return {"known": False, "holders": []}
+        if stale_left > 0:
+            stale_left -= 1
+            return {"known": True, "holders": [{"port": 2994, "pid": stale_pid, "name": None}]}
         if unnamed_left > 0:
             unnamed_left -= 1
-            return {"known": True, "holders": [{"port": 2302, "pid": 4242, "name": None}]}
+            return {"known": True, "holders": [{"port": 2302, "pid": live_pid, "name": None}]}
         return {"known": True, "holders": []}
 
     def reserved() -> dict | None:
