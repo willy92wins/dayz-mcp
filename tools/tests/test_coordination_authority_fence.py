@@ -290,6 +290,8 @@ class Bug046GrantAuthorityFenceTests(unittest.TestCase):
                 if boundary == "completed_transition":
                     self.assertEqual(marked, [], wal.events)
                     self.assertIn({"callback": "clear"}, wal.events)
+                    # The snapshot persisted last before the clear is the revoked one.
+                    self.assertIsNone(wal.snapshots[-1]["active"], wal.snapshots[-1])
                 else:
                     self.assertTrue(marked, wal.events)
 
@@ -349,6 +351,8 @@ class Bug046GrantAuthorityFenceTests(unittest.TestCase):
                 if boundary == "completed_transition":
                     self.assertEqual(marked, [], wal.events)
                     self.assertIn({"callback": "clear"}, wal.events)
+                    # The snapshot persisted last before the clear is the revoked one.
+                    self.assertIsNone(wal.snapshots[-1]["active"], wal.snapshots[-1])
                 else:
                     self.assertTrue(marked, wal.events)
 
