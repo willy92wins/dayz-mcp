@@ -182,6 +182,7 @@ from dayz_mcp.mcp_supervisor import Supervisor
 # every dayz_mcp.server.<name> keeps resolving to the same object.
 from dayz_mcp.supervisor_entry import (
     MIN_IDLE_RETIREMENT_S,
+    WORKER_IDLE_RETIREMENT_S,
     run_supervisor,
     validate_server_argv,
 )

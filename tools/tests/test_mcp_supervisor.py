@@ -1356,15 +1356,17 @@ class SupervisedEntryTest(unittest.TestCase):
     def test_the_supervisor_gets_the_idle_timeout(self) -> None:
         # Never less than the lease lasts after the last call: a worker retired sooner
         # could leave one that still runs, and the next worker refuses the carrier it
-        # left (review F6 of #255).
+        # left (review F6 of #255). Never more than the worker cap either: a registered
+        # 1800 s --idle-timeout also governs the daemon, not just the worker.
         import io
         from unittest.mock import patch
 
         from dayz_mcp import server, session_handoff, supervisor_entry
 
         floor = server.SESSION_TTL_S + 5.0
+        cap = supervisor_entry.WORKER_IDLE_RETIREMENT_S
         self.assertGreaterEqual(floor - session_handoff.MAX_HANDOFF_AGE_S, 5.0)
-        for given, expected in ((60.0, floor), (floor, floor), (1800.0, 1800.0), (0.0, 0.0)):
+        for given, expected in ((60.0, floor), (floor, floor), (cap, cap), (1800.0, cap), (0.0, 0.0)):
             with self.subTest(idle_timeout_s=given):
                 # The runner's stdout can be a StringIO, which has no buffer (CI on #255).
                 stdio = {name: io.TextIOWrapper(io.BytesIO()) for name in ("stdin", "stdout")}
