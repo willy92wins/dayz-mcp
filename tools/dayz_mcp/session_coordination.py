@@ -25,6 +25,55 @@ MAX_PREF_RENEWALS = 1
 BOX_CLAIM_TTL_S = 600.0
 WAIT_MAX_S = 30.0
 MAX_SESSION_QUEUE = 64
+# A ticket asks for a turn either normally (FIFO) or, on the owner's word,
+# as a priority one. Priority tickets are still drawn FIFO among themselves;
+# they are simply seated ahead of every normal ticket that is already waiting
+# (fb-20261209-163229-a2fc). Nothing preempts a live lease or a run.
+PRIORITY_NORMAL = "normal"
+PRIORITY_HIGH = "high"
+TICKET_PRIORITIES = (PRIORITY_NORMAL, PRIORITY_HIGH)
+MAX_PRIORITY_REASON_CHARS = 200
+
+
+def _priority_rank(priority: str) -> int:
+    """0 sorts first. A level the code has never seen is treated as normal."""
+    return 0 if priority == PRIORITY_HIGH else 1
+
+
+def validate_ticket_priority(
+    priority: object = None,
+    priority_reason: object = None,
+    *,
+    allow_missing: bool = True,
+) -> tuple[str, str | None]:
+    """(priority, reason) for a queue request, or ValueError.
+
+    ``high`` without a short, non-empty reason is refused: the reason is what
+    the audit ledger keeps for a turn that overtook other waiters. ``None``
+    means "the caller did not name a level" to a client helper that defaults it
+    (``allow_missing``); a request that carries the field with a null value is
+    not a level, and the server entry points ask for it not to be read as one.
+    """
+    if priority is None:
+        if not allow_missing:
+            raise ValueError("bad_priority")
+        priority = PRIORITY_NORMAL
+    if not isinstance(priority, str) or priority not in TICKET_PRIORITIES:
+        raise ValueError("bad_priority")
+    if priority_reason is None:
+        reason: str | None = None
+    elif isinstance(priority_reason, str):
+        stripped = priority_reason.strip()
+        reason = stripped or None
+    else:
+        raise ValueError("bad_priority_reason")
+    if reason is not None and len(reason) > MAX_PRIORITY_REASON_CHARS:
+        raise ValueError("bad_priority_reason")
+    if priority == PRIORITY_HIGH and reason is None:
+        raise ValueError("priority_reason_required")
+    return priority, reason
+
+
 # Blocking POST /session/wait calls that may sit in Condition.wait.
 # loopback.MAX_HTTP_WORKERS is MAX_SESSION_QUEUE + 32 and counts one of
 # these per queued session. A second wait on the same ticket, or any
@@ -234,6 +283,8 @@ class _Ticket:
     created_at: float
     touched_at: float
     operation_id: str | None = None
+    priority: str = PRIORITY_NORMAL
+    priority_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -262,6 +313,9 @@ class _Lease:
     operation_pins: dict[int, float] = dataclasses.field(default_factory=dict)
     delivered_work: bool = False
     lease_end: dict | None = None
+    # The priority the request asked for, kept for the grant audit row.
+    priority: str = PRIORITY_NORMAL
+    priority_reason: str | None = None
 
     def pinned_until(self) -> float:
         deadlines = [
@@ -447,7 +501,16 @@ class SessionCoordinator:
         client: ClientIdentity,
         purpose: str,
         operation_id: str | None = None,
+        *,
+        priority: str = PRIORITY_NORMAL,
+        priority_reason: str | None = None,
     ) -> tuple[int, dict]:
+        try:
+            priority, priority_reason = validate_ticket_priority(
+                priority, priority_reason, allow_missing=False
+            )
+        except ValueError:
+            return 400, {"error": "bad_args"}
         if operation_id is not None and not self._valid_operation_id(operation_id):
             return 400, {"error": "bad_operation_id"}
         with self._condition:
@@ -624,7 +687,13 @@ class SessionCoordinator:
                 and self._lifecycle_recovery_fault is None
             )
             queue_empty = not self._queue and not self._queue_reservations
-            preferential = self._preferential_reacquire_locked(client)
+            # A preferential reacquire still waits behind a better-priority
+            # ticket, exactly as it does in ``wait()``: an ex-owner coming back
+            # as a normal one may not take the box ahead of a waiting high.
+            preferential = (
+                self._preferential_reacquire_locked(client)
+                and self._level_head_index_locked(priority) == 0
+            )
             if slot_idle and (
                 preferential
                 or (
@@ -637,6 +706,8 @@ class SessionCoordinator:
                     purpose,
                     source_ticket_id=None,
                     source_operation_id=operation_id,
+                    priority=priority,
+                    priority_reason=priority_reason,
                 )
                 grant = _GrantInFlight(lease, None)
                 self._grant_inflight = grant
@@ -842,7 +913,14 @@ class SessionCoordinator:
 
             now = self._time_fn()
             ticket = _Ticket(
-                self._id_fn(), client, purpose, now, now, operation_id
+                self._id_fn(),
+                client,
+                purpose,
+                now,
+                now,
+                operation_id,
+                priority,
+                priority_reason,
             )
             self._queue_reservations.append(ticket)
             if not self._write_audit_locked(
@@ -857,6 +935,8 @@ class SessionCoordinator:
                     if operation_id is not None
                     else {}
                 ),
+                priority=priority,
+                priority_reason=priority_reason,
             ):
                 if ticket in self._queue_reservations:
                     self._queue_reservations.remove(ticket)
@@ -884,13 +964,15 @@ class SessionCoordinator:
                 duration_s=0.0,
                 ticket=ticket.ticket_id,
                 purpose=purpose,
-                position=len(self._queue) + self._queue_reservations.index(ticket) + 1,
+                position=self._projected_position_locked(ticket),
                 decision="queued",
                 **(
                     {"operation_id": operation_id}
                     if operation_id is not None
                     else {}
                 ),
+                priority=priority,
+                priority_reason=priority_reason,
             ):
                 if ticket in self._queue_reservations:
                     self._queue_reservations.remove(ticket)
@@ -920,17 +1002,29 @@ class SessionCoordinator:
                     {"error": "queue_full", "capacity": MAX_SESSION_QUEUE}, degraded
                 )
             ticket.touched_at = self._time_fn()
-            self._queue.append(ticket)
+            position = self._seat_ticket_locked(ticket)
             self._bump_revision_locked()
             self._condition.notify_all()
-            payload = self._ticket_payload_locked(ticket, len(self._queue))
+            payload = self._ticket_payload_locked(ticket, position)
             if degraded:
                 payload = self._merge_cleanup_degraded(payload, degraded)
             return 202, payload
 
     def enqueue(
-        self, client: ClientIdentity, purpose: str, operation_id: str
+        self,
+        client: ClientIdentity,
+        purpose: str,
+        operation_id: str,
+        *,
+        priority: str = PRIORITY_NORMAL,
+        priority_reason: str | None = None,
     ) -> tuple[int, dict]:
+        try:
+            priority, priority_reason = validate_ticket_priority(
+                priority, priority_reason, allow_missing=False
+            )
+        except ValueError:
+            return 400, {"error": "bad_args"}
         if not isinstance(purpose, str) or not purpose.strip():
             return 400, {"error": "bad_purpose"}
         if not self._valid_operation_id(operation_id):
@@ -962,7 +1056,14 @@ class SessionCoordinator:
 
             now = self._time_fn()
             ticket = _Ticket(
-                self._id_fn(), client, purpose.strip(), now, now, operation_id
+                self._id_fn(),
+                client,
+                purpose.strip(),
+                now,
+                now,
+                operation_id,
+                priority,
+                priority_reason,
             )
             self._queue_reservations.append(ticket)
             if not self._write_audit_locked(
@@ -973,6 +1074,8 @@ class SessionCoordinator:
                 ticket=ticket.ticket_id,
                 operation_id=operation_id,
                 decision="queue",
+                priority=priority,
+                priority_reason=priority_reason,
             ):
                 if ticket in self._queue_reservations:
                     self._queue_reservations.remove(ticket)
@@ -991,8 +1094,10 @@ class SessionCoordinator:
                 ticket=ticket.ticket_id,
                 operation_id=operation_id,
                 purpose=purpose.strip(),
-                position=len(self._queue) + self._queue_reservations.index(ticket) + 1,
+                position=self._projected_position_locked(ticket),
                 decision="queued",
+                priority=priority,
+                priority_reason=priority_reason,
             ):
                 if ticket in self._queue_reservations:
                     self._queue_reservations.remove(ticket)
@@ -1011,11 +1116,11 @@ class SessionCoordinator:
                     self._condition.notify_all()
                 return 409, {"error": "operation_cancelled"}
             self._queue_reservations.remove(ticket)
-            self._queue.append(ticket)
+            position = self._seat_ticket_locked(ticket)
             self._bump_revision_locked()
             self._condition.notify_all()
             return 202, self._payload_with_degradation(
-                self._ticket_payload_locked(ticket, len(self._queue)), degraded
+                self._ticket_payload_locked(ticket, position), degraded
             )
 
     def cancel_operation(
@@ -1275,9 +1380,12 @@ class SessionCoordinator:
                         and self._lifecycle_recovery_fault is None
                     )
                     at_head = bool(self._queue) and self._queue[0] is ticket
+                    # A preferential reacquire still waits behind a better-priority
+                    # ticket: it can only reach the head of its own level.
                     preferential = (
                         ticket in self._queue
                         and self._preferential_reacquire_locked(ticket.client)
+                        and self._level_head_index_locked(ticket.priority) == 0
                     )
                     can_claim = slot_idle and (
                         (
@@ -1288,8 +1396,9 @@ class SessionCoordinator:
                     )
                     if can_claim:
                         if self._queue[0] is not ticket:
+                            level_head = self._level_head_index_locked(ticket.priority)
                             self._queue.remove(ticket)
-                            self._queue.insert(0, ticket)
+                            self._queue.insert(level_head, ticket)
                             self._bump_revision_locked()
                         claim_outcome, claim_payload = self._claim_head_from_wait_locked(
                             ticket
@@ -2558,6 +2667,7 @@ class SessionCoordinator:
                     "ticket": ticket.ticket_id,
                     "purpose": ticket.purpose,
                     "position": position,
+                    "priority": ticket.priority,
                     "client": ticket.client.public_payload(),
                     "age_s": max(0.0, self._time_fn() - ticket.created_at),
                 }
@@ -2567,6 +2677,7 @@ class SessionCoordinator:
                         "state": "queued",
                         "ticket": ticket.ticket_id,
                         "position": position,
+                        "priority": ticket.priority,
                     }
 
             if (
@@ -2580,6 +2691,7 @@ class SessionCoordinator:
                 }
                 if self._grant_inflight.ticket is not None:
                     self_payload["ticket"] = self._grant_inflight.ticket.ticket_id
+                    self_payload["priority"] = self._grant_inflight.ticket.priority
             elif visible_active is not None and visible_active.client == client:
                 self_payload = {
                     "state": "active",
@@ -2855,15 +2967,32 @@ class SessionCoordinator:
         kind: str = "mcp",
         holder: str | None = None,
         instance: str | None = None,
+        priority: str = PRIORITY_NORMAL,
+        priority_reason: str | None = None,
     ) -> dict[str, object]:
         """Join, refresh, claim, or leave the shared box FIFO.
 
         RAM keeps tombstones for this daemon. The queue itself is the shared
         document. Tickets are not written into the durable coordination snapshot.
+        A join may ask for a priority turn (fb-a2fc): it is seated ahead of the
+        waiting normal turns of the shared FIFO, never of a claimed head. The
+        join's ``priority_reason`` is what the turn's audit keeps.
         """
 
         from dayz_mcp import shared_box_queue
         from dayz_mcp.box_holder import own_name
+
+        try:
+            priority, priority_reason = validate_ticket_priority(
+                priority, priority_reason, allow_missing=False
+            )
+        except ValueError:
+            return {
+                "box_ticket": None,
+                "box_claimed": False,
+                "box_wait_error": "bad_args",
+            }
+        joined_priority_turn = False
 
         with self._condition:
             self._purge_box_tombstones_locked()
@@ -2900,6 +3029,7 @@ class SessionCoordinator:
                 done=done,
                 claim=claim,
                 kind=kind,
+                priority=priority,
                 capacity=MAX_SESSION_QUEUE,
                 root=self._box_io_root(),
                 run_active=getattr(self, "_box_run_active", None),
@@ -2925,7 +3055,48 @@ class SessionCoordinator:
                         self._forget_bound_locked(client.session_id, supplied)
             elif response.get("box_claimed") is True and isinstance(bound, str):
                 self._box_bound_ticket[client.session_id] = bound
-            return response
+            joined_priority_turn = (
+                minted is not None
+                and priority == PRIORITY_HIGH
+                and isinstance(bound, str)
+                and bound == minted
+            )
+        if joined_priority_turn:
+            self._audit_box_priority_turn(
+                client, str(minted), priority_reason, response
+            )
+        return response
+
+    def _audit_box_priority_turn(
+        self,
+        client: ClientIdentity,
+        ticket: str,
+        priority_reason: str | None,
+        response: dict[str, object],
+    ) -> None:
+        """Keep who took a priority turn, and why, in the audit ledger.
+
+        Best effort: the turn is already in the shared queue, and the audit
+        sink failing must not turn a join into an error.
+        """
+
+        try:
+            self._audit(
+                {
+                    "event": "box_priority_turn",
+                    "timestamp_monotonic": self._time_fn(),
+                    "client": client.public_payload(),
+                    "ticket": ticket,
+                    "priority": PRIORITY_HIGH,
+                    "priority_reason": priority_reason,
+                    "position": response.get("box_position"),
+                    "decision": "queued",
+                    "reason": "priority_turn",
+                    "duration_s": 0.0,
+                }
+            )
+        except Exception:
+            pass
 
     def durable_revision(self) -> int:
         with self._condition:
@@ -3772,6 +3943,8 @@ class SessionCoordinator:
             ticket.purpose,
             source_ticket_id=ticket.ticket_id,
             source_operation_id=ticket.operation_id,
+            priority=ticket.priority,
+            priority_reason=ticket.priority_reason,
         )
         grant = _GrantInFlight(lease, ticket)
         self._grant_inflight = grant
@@ -3813,6 +3986,8 @@ class SessionCoordinator:
                 "purpose": ticket.purpose,
                 "source": "live_wait",
                 "decision": decision,
+                "priority": ticket.priority,
+                "priority_reason": ticket.priority_reason,
             }
             if ticket.operation_id is not None:
                 payload["operation_id"] = ticket.operation_id
@@ -3979,7 +4154,7 @@ class SessionCoordinator:
                         self._active = None
                         self._remember_invalid_token_locked(lease, "lease_invalid")
                         if ticket not in self._queue:
-                            self._queue.insert(0, ticket)
+                            self._requeue_ticket_at_level_head_locked(ticket)
                         if self._grant_inflight is grant:
                             self._grant_inflight = None
                         self._bump_revision_locked()
@@ -4043,6 +4218,8 @@ class SessionCoordinator:
         *,
         source_ticket_id: str | None,
         source_operation_id: str | None = None,
+        priority: str = PRIORITY_NORMAL,
+        priority_reason: str | None = None,
     ) -> _Lease:
         now = self._time_fn()
         token = self._token_fn()
@@ -4057,6 +4234,8 @@ class SessionCoordinator:
             last_work_at=now,
             source_ticket_id=source_ticket_id,
             source_operation_id=source_operation_id,
+            priority=priority,
+            priority_reason=priority_reason,
         )
         lease.lease_end = self._lease_end_photo_locked()
         return lease
@@ -4234,6 +4413,92 @@ class SessionCoordinator:
     def _queue_capacity_locked(self) -> int:
         return len(self._queue) + len(self._queue_reservations)
 
+    def _head_committed_locked(self) -> bool:
+        """True when ``self._queue[0]`` is the ticket a live claim already named.
+
+        A claim sets ``_grant_inflight`` (and arms the WAL marker) before it
+        releases the condition for its audit and WAL I/O. Until the grant
+        publishes and pops the head, that head must not move: a seat that put
+        another ticket in index 0 would make ``state_is_exact()`` fail and
+        revoke a grant already in flight.
+        """
+
+        if not self._queue:
+            return False
+        head = self._queue[0]
+        inflight = self._grant_inflight
+        if inflight is not None and inflight.ticket is head:
+            return True
+        marker = self._wal_marker
+        if isinstance(marker, dict) and marker.get("ticket_id") == head.ticket_id:
+            return True
+        return False
+
+    def _level_head_index_locked(self, priority: str) -> int:
+        """Where the first ticket of ``priority`` (or a better one) sits.
+
+        The queue is kept sorted by level: every ``high`` before every
+        ``normal``, FIFO inside each. The head of a level is therefore the
+        first index whose ticket is not better than it. The head of the box
+        that is already claiming is never a seat: the index starts at 1 then,
+        whichever level is being seated.
+        """
+
+        rank = _priority_rank(priority)
+        index = 1 if self._head_committed_locked() else 0
+        while index < len(self._queue) and _priority_rank(
+            self._queue[index].priority
+        ) < rank:
+            index += 1
+        return index
+
+    def _seat_ticket_locked(self, ticket: _Ticket) -> int:
+        """Seat a newly arrived ticket by its priority; return its position.
+
+        ``high`` goes behind the last ``high`` and before the first
+        ``normal``; ``normal`` goes to the end. Arrival order decides between
+        two tickets of the same level. A head that is already claiming is never
+        displaced (see ``_head_committed_locked``).
+        """
+        if ticket.priority == PRIORITY_HIGH:
+            index = self._level_head_index_locked(PRIORITY_NORMAL)
+        else:
+            index = len(self._queue)
+        self._queue.insert(index, ticket)
+        return index + 1
+
+    def _projected_position_locked(self, ticket: _Ticket) -> int:
+        """Where ``ticket`` sits once seated, as ``session_queued`` audited it.
+
+        The audit is written before the seat (a failed audit never leaves the
+        ticket in the queue), so it records the place the queue gives the
+        ticket now. A ``high`` lands at the head of its level, behind every
+        ``high`` already ahead of it in the reservation FIFO; a ``normal`` lands
+        behind the queue and the reservations ahead of it.
+        """
+
+        if ticket.priority == PRIORITY_HIGH:
+            index = self._level_head_index_locked(PRIORITY_NORMAL)
+            if ticket in self._queue_reservations:
+                ahead = self._queue_reservations[: self._queue_reservations.index(ticket)]
+            else:
+                ahead = list(self._queue_reservations)
+            index += sum(1 for other in ahead if other.priority == PRIORITY_HIGH)
+            return index + 1
+        position = len(self._queue_reservations)
+        if ticket in self._queue_reservations:
+            position = self._queue_reservations.index(ticket)
+        return len(self._queue) + position + 1
+
+    def _requeue_ticket_at_level_head_locked(self, ticket: _Ticket) -> None:
+        """Put a requeued ticket back at the head of ITS level, not of the box.
+
+        A ``normal`` requeued by compensation never overtakes a ``high`` that
+        is already waiting.
+        """
+        index = self._level_head_index_locked(ticket.priority)
+        self._queue.insert(index, ticket)
+
     def _queued_grant_audit_stage_locked(self, degraded: list[str]) -> str | None:
         """The audit_stage of the failure that fences a queued grant, or None.
 
@@ -4410,6 +4675,13 @@ class SessionCoordinator:
             "expected_snapshot_revision": self._revision + 1,
             "repair_phase": "none",
         }
+        if ticket is not None and ticket.priority == PRIORITY_HIGH:
+            # The turn this marker publishes waited with a priority turn
+            # (fb-a2fc). Written only for ``high``: a normal marker keeps
+            # exactly the keys a build without priority turns validates, so a
+            # rollback reads it. A ``high`` marker is refused by that build
+            # (see REPORT-R2.md, §4).
+            marker["ticket_priority"] = ticket.priority
         self._condition.release()
         try:
             try:
@@ -4589,7 +4861,7 @@ class SessionCoordinator:
                 ticket.client, ticket.operation_id
             )
         ):
-            self._queue.insert(0, ticket)
+            self._requeue_ticket_at_level_head_locked(ticket)
             changed = True
         if changed:
             self._bump_revision_locked()
@@ -4748,7 +5020,7 @@ class SessionCoordinator:
 
     def _write_initial_grant_audits_locked(self, lease: _Lease) -> str:
         """Return "ok", "busy", or the audit_stage that failed ("wal_arm", "write")."""
-        events = (
+        events: tuple[dict[str, object], ...] = (
             {
                 "event": "session_acquire",
                 "timestamp_monotonic": self._time_fn(),
@@ -4757,6 +5029,8 @@ class SessionCoordinator:
                 "duration_s": 0.0,
                 "lease_id": lease.lease_id,
                 "decision": "grant",
+                "priority": lease.priority,
+                "priority_reason": lease.priority_reason,
             },
             {
                 "event": "session_granted",
@@ -4767,6 +5041,8 @@ class SessionCoordinator:
                 "lease_id": lease.lease_id,
                 "purpose": lease.purpose,
                 "decision": "allowed",
+                "priority": lease.priority,
+                "priority_reason": lease.priority_reason,
             },
         )
         if lease.source_operation_id is not None:
@@ -4940,6 +5216,7 @@ class SessionCoordinator:
             "status": "queued",
             "ticket": ticket.ticket_id,
             "position": position,
+            "priority": ticket.priority,
             "expires_in_s": self._capped_remaining_locked(
                 ticket.touched_at + SESSION_TTL_S, SESSION_TTL_S
             ),
@@ -4981,6 +5258,10 @@ class SessionCoordinator:
             "created_at_monotonic": ticket.created_at,
             "touched_at_monotonic": ticket.touched_at,
         }
+        # A normal turn adds no key: the ticket goes to disk exactly as a
+        # build without priority turns writes it (fb-a2fc R2).
+        if ticket.priority == PRIORITY_HIGH:
+            payload["priority"] = ticket.priority
         if ticket.operation_id is not None:
             payload["operation_id"] = ticket.operation_id
         return payload

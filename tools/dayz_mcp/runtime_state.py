@@ -107,6 +107,11 @@ _FAULT_KEYS = frozenset(
 _FAULT_CLIENT_KEYS = frozenset(
     {"platform", "session", "started_at_utc", "task_label"}
 )
+# Marker keys a build may add to the v1 format. A marker written by an older
+# build has none of them and stays valid (fb-a2fc: the priority of the ticket
+# whose turn the WAL publishes, written only when that turn is ``high``).
+_FAULT_OPTIONAL_KEYS = frozenset({"ticket_priority"})
+_FAULT_TICKET_PRIORITIES = frozenset({"normal", "high"})
 _UNSET = object()
 _COORDINATION_FAULT_PROCESS_LOCK = threading.Lock()
 
@@ -449,7 +454,15 @@ class CoordinationFaultStore:
 
     @staticmethod
     def validate(payload: object) -> dict[str, object]:
-        if not isinstance(payload, dict) or set(payload) != _FAULT_KEYS:
+        if not isinstance(payload, dict):
+            raise ValueError("invalid_coordination_fault")
+        keys = set(payload)
+        if keys != _FAULT_KEYS and not (
+            _FAULT_KEYS.issubset(keys)
+            and keys - _FAULT_KEYS <= _FAULT_OPTIONAL_KEYS
+        ):
+            raise ValueError("invalid_coordination_fault")
+        if "ticket_priority" in payload and payload["ticket_priority"] not in _FAULT_TICKET_PRIORITIES:
             raise ValueError("invalid_coordination_fault")
         client = payload.get("client")
         if not isinstance(client, dict) or set(client) != _FAULT_CLIENT_KEYS:
@@ -1778,7 +1791,7 @@ def _public_lease(value: object) -> dict[str, object] | None:
 
 
 def _public_ticket(value: dict[object, object]) -> dict[str, object]:
-    return _copy_public_fields(
+    result = _copy_public_fields(
         value,
         (
             "ticket",
@@ -1787,6 +1800,12 @@ def _public_ticket(value: dict[object, object]) -> dict[str, object]:
             "touched_at_monotonic",
         ),
     )
+    # Only a priority turn carries the key: a normal one is written exactly as
+    # a build without priority turns writes it (fb-a2fc R2). A ticket from
+    # such a build has no priority and reads as a normal turn.
+    if value.get("priority") == "high":
+        result["priority"] = "high"
+    return result
 
 
 def _copy_public_fields(
