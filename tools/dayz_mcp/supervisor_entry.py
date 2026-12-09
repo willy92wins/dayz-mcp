@@ -44,6 +44,14 @@ from dayz_mcp.session_coordination import SESSION_TTL_S
 # reviews F1 and F6 of #255).
 MIN_IDLE_RETIREMENT_S = SESSION_TTL_S + 5.0
 
+# A worker is retired this long after its last call, long before the daemon's own
+# --idle-timeout runs out. That flag still governs the daemon's shutdown and has to
+# match across hosts, so it cannot be lowered to park idle workers sooner: with the
+# registered 1800 s, ~20 idle supervisors would each keep a ~97 MB worker alive for
+# half an hour. When the registered timeout is shorter than this cap, it still wins;
+# the floor above applies to both.
+WORKER_IDLE_RETIREMENT_S = 300.0
+
 
 @dataclass(frozen=True)
 class ServerArgv:
@@ -107,8 +115,10 @@ def run_supervisor(argv: list[str], *, idle_timeout_s: float = 0.0) -> int:
     The worker is this same module with --supervised removed, so it keeps the mode and
     every other flag the host registered. The lease crosses each replacement through a
     carrier file whose PATH -- never the token -- travels in the child's environment.
-    A worker idle for idle_timeout_s, and never less than MIN_IDLE_RETIREMENT_S, is
-    retired until the next host line (0 never).
+    A worker idle for min(idle_timeout_s, WORKER_IDLE_RETIREMENT_S) -- and never less
+    than MIN_IDLE_RETIREMENT_S -- is retired until the next host line (0 never). The
+    cap keeps a registered --idle-timeout, which also governs the daemon, from holding
+    an unused worker alive that long.
     """
 
     child_argv = [value for value in argv if value != "--supervised"]
@@ -136,7 +146,12 @@ def run_supervisor(argv: list[str], *, idle_timeout_s: float = 0.0) -> int:
         out_stream=sys.stdout.buffer,
         log=log,
         idle_timeout_s=(
-            max(idle_timeout_s, MIN_IDLE_RETIREMENT_S) if idle_timeout_s > 0 else 0.0
+            0.0
+            if idle_timeout_s <= 0
+            else max(
+                min(idle_timeout_s, WORKER_IDLE_RETIREMENT_S),
+                MIN_IDLE_RETIREMENT_S,
+            )
         ),
     )
     try:

@@ -58,9 +58,10 @@ from dayz_mcp.control_client import (
     ControlClientError,
     ControlIdentity,
     VerifiedErrorBody,
+    _revalidate_with_sharing_retry,
 )
 from dayz_mcp.accredited_daemon_transport import AccreditedTransportError
-from dayz_mcp.daemon_policy import load_normal_daemon_policy
+from dayz_mcp.daemon_policy import AccreditedDaemonPolicy, load_normal_daemon_policy
 from dayz_mcp.camera_restore import (
     RESTORE_CAMERA_PROBE_CMD,
     RESTORE_NOT_VERIFIED,
@@ -182,6 +183,7 @@ from dayz_mcp.mcp_supervisor import Supervisor
 # every dayz_mcp.server.<name> keeps resolving to the same object.
 from dayz_mcp.supervisor_entry import (
     MIN_IDLE_RETIREMENT_S,
+    WORKER_IDLE_RETIREMENT_S,
     run_supervisor,
     validate_server_argv,
 )
@@ -2199,13 +2201,26 @@ class ClientRuntime:
         self._box_join_lock = asyncio.Lock()
         self._allow_stale_policy = False
         selected_registration = registration_name(config.instance_token)
-        daemon_policy = load_normal_daemon_policy(selected_registration)
-        if selected_registration == "dayz-mcp":
-            provenance = host_config.resolve_daemon_provenance()
-        else:
-            provenance = host_config.resolve_daemon_provenance(
-                server_name=selected_registration
-            )
+        daemon_policy: AccreditedDaemonPolicy
+        provenance: host_config.DaemonProvenance
+
+        def _read_host_config() -> None:
+            nonlocal daemon_policy, provenance
+            daemon_policy = load_normal_daemon_policy(selected_registration)
+            if selected_registration == "dayz-mcp":
+                provenance = host_config.resolve_daemon_provenance()
+            else:
+                provenance = host_config.resolve_daemon_provenance(
+                    server_name=selected_registration
+                )
+
+        # A pinned host config is opened with FILE_SHARE_READ only, so a host tool
+        # rewriting its own config fails the first read with ERROR_SHARING_VIOLATION
+        # (32) for a moment. A worker woken after the idle retirement would otherwise
+        # die at startup and leave the session answering worker_died; the retry is the
+        # one ControlClient._request_once already uses, and every other failure still
+        # fails fast (review R1 of 8986).
+        _revalidate_with_sharing_retry(_read_host_config)
         if (
             type(provenance.port) is not int
             or type(config.port) is not int

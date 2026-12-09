@@ -304,8 +304,26 @@ class IdleFloorTest(unittest.TestCase):
     def test_a_short_idle_timeout_gets_the_retirement_floor(self) -> None:
         self.assertEqual(self._supervised("--client", "10"), 125.0)
 
-    def test_a_long_idle_timeout_is_kept(self) -> None:
-        self.assertEqual(self._supervised("--client", "1800"), 1800.0)
+    def test_the_registered_idle_timeout_is_capped_for_the_worker(self) -> None:
+        # The registered --idle-timeout also governs the daemon's own shutdown and
+        # has to match across hosts, so it cannot be lowered to retire workers
+        # sooner: the worker gets its own cap, far below the daemon's timeout.
+        for mode, given, expected in (
+            ("--client", "1800", 300.0),
+            ("--client", "600", 300.0),
+            ("--client", "200", 200.0),
+            ("--client", "60", 125.0),
+            ("--client", "0", 0.0),
+            ("--embedded", "1800", 0.0),
+        ):
+            with self.subTest(mode=mode, idle_timeout=given):
+                self.assertEqual(self._supervised(mode, given), expected)
+        self.assertEqual(self.supervisor_entry.WORKER_IDLE_RETIREMENT_S, 300.0)
+
+    def test_a_long_idle_timeout_is_capped_for_the_worker(self) -> None:
+        # The registered 1800 s also governs the daemon; the worker is parked at the
+        # cap instead of staying alive that long.
+        self.assertEqual(self._supervised("--client", "1800"), 300.0)
 
     def test_zero_never_retires(self) -> None:
         self.assertEqual(self._supervised("--client", "0"), 0.0)
