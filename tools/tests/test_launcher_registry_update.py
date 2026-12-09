@@ -1138,5 +1138,115 @@ def _run_checker_against_fixture(
     return code, stdout.getvalue()
 
 
+class ReplaceTransitionLockedTest(unittest.TestCase):
+    """The renewal composes the replace body with a lock it already holds."""
+
+    def test_the_locked_variant_keeps_the_receipts_and_rolls_back(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry, lock, receipts = ReplaceTransitionTest()._paths(root)
+            with patch.object(updater, "_validated_entry", return_value=_entry()):
+                installed_sha = updater._install_transition(
+                    registry_path=registry,
+                    lock_path=lock,
+                    receipts_path=receipts,
+                    bundle=root,
+                    expected_sha256=updater._sha256(BASELINE),
+                )
+            self.assertEqual(installed_sha, updater._sha256(registry.read_bytes()))
+            before_raw = registry.read_bytes()
+
+            replacement = _entry_with_sha("B" * 64)
+            from dayz_mcp.registry_lock import acquire_registry_lock
+
+            with patch.object(updater, "_validated_entry", return_value=replacement):
+                with acquire_registry_lock(exclusive=True, path=lock):
+                    target_sha = updater._replace_transition_locked(
+                        registry_path=registry,
+                        receipts_path=receipts,
+                        bundle=root,
+                        expected_sha256=updater._sha256(before_raw),
+                    )
+            self.assertEqual(target_sha, updater._sha256(registry.read_bytes()))
+            self.assertTrue(_has_dayz_test_v1(registry))
+            committed = sorted(receipts.glob("*/committed.json"))
+            self.assertEqual(len(committed), 2)
+            documents = [
+                json.loads(path.read_text(encoding="utf-8")) for path in committed
+            ]
+            matching = [
+                item for item in documents if item["to_sha256"] == target_sha
+            ]
+            self.assertEqual(len(matching), 1)
+            document = matching[0]
+            self.assertEqual(document["from_sha256"], updater._sha256(before_raw))
+            self.assertEqual(document["to_sha256"], target_sha)
+
+            # The rollback chain is the same one the locking variant leaves.
+            self.assertEqual(
+                updater._rollback_transition(
+                    registry_path=registry, lock_path=lock, receipts_path=receipts
+                ),
+                updater._sha256(before_raw),
+            )
+            self.assertEqual(registry.read_bytes(), before_raw)
+
+    def test_the_locked_variant_refuses_a_stale_cas(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry, lock, receipts = ReplaceTransitionTest()._paths(root)
+            with patch.object(updater, "_validated_entry", return_value=_entry()):
+                with self.assertRaisesRegex(RuntimeError, "cas_mismatch"):
+                    updater._replace_transition_locked(
+                        registry_path=registry,
+                        receipts_path=receipts,
+                        bundle=root,
+                        expected_sha256="0" * 64,
+                    )
+            self.assertEqual(registry.read_bytes(), BASELINE)
+            self.assertFalse(receipts.exists())
+
+
+class RenewNativeCliTest(unittest.TestCase):
+    def test_a_dry_run_prints_the_verdict_and_leaves_the_registry_alone(self) -> None:
+        stdout = io.StringIO()
+        seen: dict[str, object] = {}
+
+        def fake_renew(**kwargs: object) -> dict[str, object]:
+            seen.update(kwargs)
+            return {
+                "status": "renewable",
+                "reason": None,
+                "drifted_count": 1,
+                "drifted": ["DayZDiag_x64.exe"],
+                "dry_run": True,
+            }
+
+        with patch(
+            "dayz_mcp.native_bundle_renewal.renew", side_effect=fake_renew
+        ), redirect_stdout(stdout):
+            code = updater.main(["renew-native", "--dry-run", "--json", "--reason", "test"])
+        self.assertEqual(code, 0)
+        self.assertTrue(seen["dry_run"])
+        self.assertEqual(seen["reason"], "test")
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["status"], "renewable")
+        self.assertEqual(payload["drifted"], ["DayZDiag_x64.exe"])
+
+    def test_a_refusal_is_a_non_zero_exit(self) -> None:
+        from dayz_mcp import native_bundle_renewal as renewal
+
+        stdout = io.StringIO()
+        with patch(
+            "dayz_mcp.native_bundle_renewal.renew",
+            side_effect=renewal.RenewalRefused("no_signer_baseline"),
+        ), redirect_stdout(stdout):
+            code = updater.main(["renew-native", "--dry-run"])
+        # 3, as the parser comment and REPORT-IMPL.md document: a script can
+        # branch on it without parsing prose (review ea80 H9).
+        self.assertEqual(code, 3)
+        self.assertIn("no_signer_baseline", stdout.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

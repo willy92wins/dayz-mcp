@@ -1,0 +1,1219 @@
+"""Renew the sealed dayz-test-v1 bundle after a Steam update.
+
+The only trigger is ``invalid_native_launcher_bundle__external_drift``: by the
+time the loader raises it, the source pins are fresh, every ``bundle`` entry
+verified and the Tools root is the sealed one, so the only open question is
+*which* externals changed and *who* signs them now. This module answers that,
+rebuilds offline and reproducibly, and replaces the registry entry under the
+same exclusive lock with a CAS read before the build.
+
+Everything else fails closed: a changed source module, builder, dependency lock,
+policy or AddLonBuilder directory is a deliberate deploy and still needs a
+human. A run in flight or another session's lease also refuses, because the
+shared registry lock a live run holds is what the replace would wait for.
+
+This module is deliberately outside the packaged app: no module of
+``native_bundle._APP_PACKAGED_MODULES`` may import it, or app.pyz would need a
+rebuild (tests/test_native_launcher_bundle.py keeps that closure).
+
+Surfaces, in order of who can use them:
+- the daemon endpoint ``POST /admin/renew-native-launcher`` (what an agent uses:
+  its own process sees a private %LOCALAPPDATA% the daemon does not);
+- ``python -m dayz_mcp.launcher_registry_update renew-native`` for a human
+  outside the app;
+- ``dayz_test_run`` retries itself once through the endpoint.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import ntpath
+import os
+import stat
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager
+from pathlib import Path, PureWindowsPath
+from typing import cast
+
+from dayz_mcp import authenticode, native_bundle
+from dayz_mcp import launcher_registry_update as _updater
+from dayz_mcp.registry_lock import _CANONICAL_LOCK, acquire_registry_lock_with_retry
+
+EXTERNAL_DRIFT = "invalid_native_launcher_bundle__external_drift"
+# What the endpoint and the CLI accept as an explicit human confirmation.
+CONFIRMATION = "RENEW dayz-test-v1"
+
+# Steam may still be writing when the load fails; two observations this far
+# apart must agree before anything is sealed.
+STABILITY_INTERVAL_S = 1.5
+# A failed attempt for the same manifest costs this much before another one is
+# even classified. A success changes the manifest, so it never cools down.
+COOLDOWN_S = 120.0
+BUILD_TIMEOUT_S = 600.0
+LOCK_DEADLINE_S = 120.0
+
+_PE_SUFFIXES = native_bundle._SIGNER_JOURNAL_PE_SUFFIXES
+_MAX_BUILD_CONTRACT = 65_536
+_MAX_APP_PYZ_BYTES = 192 * 1024 * 1024
+_DEFAULT_ADDON_BUILDER_DIR = "Bin/AddonBuilder"
+_POLICY_ENV = "DAYZ_MCP_LAUNCHER_POLICY"
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+_MISSING = object()
+_AUDIT_LOCK = threading.Lock()
+_FAILURE_COOLDOWN: dict[str, float] = {}
+
+
+class RenewalRefused(RuntimeError):
+    """The bundle was not renewed, and nothing was built.
+
+    ``reason`` is a bare identifier: it crosses the MCP wire and the HTTP body,
+    so it can never carry a host path. ``drifted`` is the local detail the
+    audit keeps.
+    """
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        drifted: Iterable[dict[str, object]] = (),
+        detail: str | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.drifted = list(drifted)
+        self.detail = detail
+
+
+class RenewalIncomplete(RuntimeError):
+    """The bundle was rebuilt but the registry did not take it.
+
+    The one state that needs intervention: the bundle on disk is the new one and
+    the registry still describes the old row. ``before`` is the registry sha the
+    CAS expected, ``after`` the sha actually found.
+    """
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        phase: str,
+        before: str | None,
+        after: str | None,
+        drifted: Iterable[dict[str, object]] = (),
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.phase = phase
+        self.before = before
+        self.after = after
+        self.drifted = list(drifted)
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+
+
+def tools_dir() -> Path:
+    """The installed tools tree this process runs from."""
+    return Path(native_bundle.__file__).resolve().parents[1]
+
+
+def _sha256(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest().upper()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest().upper()
+
+
+def _read_manifest(root: Path) -> tuple[dict[str, object], str]:
+    path = root / "closure-manifest.json"
+    try:
+        stream = native_bundle._open_pinned_read(path)
+    except OSError as error:
+        raise RenewalRefused("manifest_unreadable") from error
+    try:
+        raw = native_bundle._read_bounded(stream, native_bundle._MAX_MANIFEST_BYTES)
+    finally:
+        stream.close()
+    try:
+        parsed = native_bundle._canonical_json(
+            raw, maximum=native_bundle._MAX_MANIFEST_BYTES
+        )
+    except ValueError as error:
+        raise RenewalRefused("manifest_invalid") from error
+    return parsed, _sha256(raw)
+
+
+def _read_build_contract(root: Path) -> dict[str, object]:
+    path = root / "build-contract.json"
+    try:
+        stream = native_bundle._open_pinned_read(path)
+    except OSError as error:
+        raise RenewalRefused("build_contract_invalid") from error
+    try:
+        raw = native_bundle._read_bounded(stream, _MAX_BUILD_CONTRACT)
+    finally:
+        stream.close()
+    try:
+        contract = native_bundle._canonical_json(raw, maximum=_MAX_BUILD_CONTRACT)
+    except ValueError as error:
+        raise RenewalRefused("build_contract_invalid") from error
+    if (
+        type(contract.get("builder_sha256")) is not str
+        or type(contract.get("dependency_lock_sha256")) is not str
+        or type(contract.get("sources")) is not dict
+    ):
+        raise RenewalRefused("build_contract_invalid")
+    return contract
+
+
+def _manifest_external_paths(manifest: dict[str, object]) -> frozenset[str]:
+    entries = manifest.get("entries")
+    if type(entries) is not list:
+        raise RenewalRefused("manifest_invalid")
+    paths: set[str] = set()
+    for item in entries:
+        if type(item) is not dict:
+            raise RenewalRefused("manifest_invalid")
+        if item.get("kind") == "external":
+            raw = item.get("path")
+            if type(raw) is not str:
+                raise RenewalRefused("manifest_invalid")
+            paths.add(ntpath.normcase(raw))
+    return frozenset(paths)
+
+
+def _rel(path: str, tools_root: Path) -> str:
+    try:
+        return PureWindowsPath(path).relative_to(PureWindowsPath(str(tools_root))).as_posix()
+    except ValueError:
+        return PureWindowsPath(path).name
+
+
+def _stat_key(info: os.stat_result) -> tuple[int, int, int]:
+    return (int(info.st_size), int(getattr(info, "st_mtime_ns", 0)), int(info.st_ino))
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _drifted_of(verdict: dict[str, object]) -> list[dict[str, object]]:
+    value = verdict.get("drifted")
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _not_a_sealed_file(path: Path) -> bool:
+    """True when the file or any directory above it is a link or a junction.
+
+    Design condition 3 asks for a regular file with ``st_nlink == 1`` and no
+    reparse point. The file itself is checked again here because
+    ``_open_verified_file`` failed on it for some other reason; the ancestors
+    are what turns a directory into a different tree without touching a byte.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return True
+    if _is_reparse(info) or not stat.S_ISREG(info.st_mode):
+        return True
+    if int(info.st_nlink) != 1:
+        return True
+    parent = path.parent
+    for _ in range(64):
+        try:
+            directory = os.lstat(parent)
+        except OSError:
+            return True
+        if _is_reparse(directory) or not stat.S_ISDIR(directory.st_mode):
+            return True
+        if parent == parent.parent:
+            return False
+        parent = parent.parent
+    return True
+
+
+def _is_reparse(info: os.stat_result) -> bool:
+    return bool(int(getattr(info, "st_file_attributes", 0)) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _reasons_of(verdict: dict[str, object]) -> list[str]:
+    value = verdict.get("reasons")
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+# --------------------------------------------------------------------------
+# Guards: what must still be true about everything that is NOT an external
+
+
+def _default_environment(tools_root: Path) -> None:
+    """The offline build's own prerequisites, verified without building.
+
+    Never downloads. A cache whose hash drifted and a toolchain path that moved
+    are both refusals: the renewal contract is ``--offline``.
+    """
+    try:
+        import build_native_launcher as builder
+    except ImportError as error:
+        raise RenewalRefused("toolchain_unavailable") from error
+    try:
+        lock = cast(dict[str, object], builder._load_verified_lock())
+    except (ValueError, OSError) as error:
+        raise RenewalRefused("toolchain_unavailable") from error
+    try:
+        artifacts = cast(dict[str, object], lock["remote_artifacts"])
+        expected = cast(dict[str, object], artifacts["cpython_embed"])
+        cache = builder._cache_path()
+    except (KeyError, TypeError, ValueError, OSError) as error:
+        raise RenewalRefused("cpython_cache_missing_or_drifted") from error
+    try:
+        if (
+            not cache.is_file()
+            or cache.stat().st_size != expected["size"]
+            or _sha256_file(cache) != expected["sha256"]
+        ):
+            raise RenewalRefused("cpython_cache_missing_or_drifted")
+    except OSError as error:
+        raise RenewalRefused("cpython_cache_missing_or_drifted") from error
+
+
+def _default_build_contract(
+    contract: dict[str, object], tools_root: Path
+) -> str | None:
+    """A rebuild only reproduces the same artifact if these bytes are identical."""
+    root = Path(tools_root)
+    try:
+        if _sha256_file(root / "build_native_launcher.py") != str(
+            contract["builder_sha256"]
+        ).upper():
+            return "builder_changed"
+        if _sha256_file(root / "dependency-lock.json") != str(
+            contract["dependency_lock_sha256"]
+        ).upper():
+            return "dependency_lock_changed"
+        sources = contract["sources"]
+        if type(sources) is not dict:
+            return "sources_changed"
+        src = root / "native-launchers" / "dayz-test-v1" / "src"
+        for name in ("app_main.py", "launcher.cpp"):
+            expected = sources.get(name)
+            if type(expected) is not str or _sha256_file(src / name) != expected.upper():
+                return "sources_changed"
+    except OSError:
+        return "sources_changed"
+    return None
+
+
+def _default_policy(manifest: dict[str, object], tools_root: Path) -> str | None:
+    """The host policy must still seal exactly this bundle's documents.
+
+    Both documents: ``request-policy.json`` and ``worker-runtime.json``. The
+    worker runtime holds ``diag_executable``, ``game_directory``, the mission
+    aliases and the extra arguments, which the request policy does not, and
+    ``mod``/``mods_root``/``build_temp_root``, which are what ``addon_roots.h``
+    embeds in the PE. The manifest seals no hash of that header, so comparing
+    the document it derives from is the faithful check.
+    """
+    try:
+        import build_native_launcher as builder
+    except ImportError:
+        return "policy_changed"
+    try:
+        source = builder.load_launcher_policy_source(
+            builder.resolve_launcher_policy_path(None)
+        )
+        policy_bytes, runtime_bytes = builder._emit_policy_documents(source)
+    except Exception:
+        return "policy_changed"
+    if _sha256(policy_bytes) != manifest.get("request_policy_sha256"):
+        return "policy_changed"
+    if _sha256(runtime_bytes) != manifest.get("worker_runtime_sha256"):
+        return "policy_changed"
+    return None
+
+
+def _packaged_members(tools_root: Path) -> dict[str, Path]:
+    """Every member app.pyz packs, mapped to the file a build would read."""
+    tools = Path(tools_root)
+    members: dict[str, Path] = {}
+    for name in native_bundle._APP_MEMBERS:
+        if name == "__main__.py":
+            members[name] = (
+                tools / "native-launchers" / "dayz-test-v1" / "src" / "app_main.py"
+            )
+        elif name.startswith("dayz_mcp/"):
+            relative = name.split("/", 1)[1]
+            if not relative or "/" in relative or "\\" in relative or relative.startswith("."):
+                raise RenewalRefused("source_changed")
+            members[name] = tools / "dayz_mcp" / relative
+        else:
+            raise RenewalRefused("source_changed")
+    return members
+
+
+def _manifest_bundle_entry(
+    manifest: dict[str, object], relative: str
+) -> dict[str, object] | None:
+    entries = manifest.get("entries")
+    if type(entries) is not list:
+        return None
+    wanted = relative.casefold()
+    for item in entries:
+        if type(item) is not dict or item.get("kind") != "bundle":
+            continue
+        path = item.get("path")
+        if type(path) is str and PureWindowsPath(path).as_posix().casefold() == wanted:
+            return item
+    return None
+
+
+def _default_packaged_modules(
+    manifest: dict[str, object], root: Path, tools_root: Path
+) -> str | None:
+    """The whole set a build today would pack must be the one app.pyz holds.
+
+    ``source_pin_status`` covers four modules. The builder packs eighteen, plus
+    ``__init__.py`` and ``__main__.py``; anything else that changed on disk is
+    code the approved launcher never sealed, so a renewal would deploy it.
+    The installed ``app.pyz`` is the faithful reference: it is what that
+    launcher was built from (a regenerated ``packaged-modules.lock.json`` would
+    bless the change instead of refusing it).
+    """
+    try:
+        members = _packaged_members(Path(tools_root))
+        entry = _manifest_bundle_entry(manifest, "app.pyz")
+        if entry is None:
+            return "source_changed"
+        stream = native_bundle._open_pinned_read(Path(root) / "app.pyz")
+    except (OSError, ValueError, RenewalRefused):
+        return "source_changed"
+    try:
+        raw = native_bundle._read_bounded(stream, _MAX_APP_PYZ_BYTES)
+    except (OSError, ValueError):
+        return "source_changed"
+    finally:
+        stream.close()
+    if int(entry.get("size") or -1) != len(raw):
+        return "source_changed"
+    if str(entry.get("sha256")).upper() != _sha256(raw):
+        return "source_changed"
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            if set(archive.namelist()) != set(members):
+                return "source_changed"
+            for name, path in members.items():
+                if archive.read(name) != path.read_bytes():
+                    return "source_changed"
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return "source_changed"
+    return None
+
+
+# --------------------------------------------------------------------------
+# Classification (read-only)
+
+
+def classify(
+    target: object,
+    *,
+    manifest: dict[str, object] | None = None,
+    manifest_sha256: str | None = None,
+    journal: dict[str, dict[str, object]] | None = None,
+    layout: object = None,
+    signer: Callable[[str], str | None] | None = None,
+    stat_fn: Callable[[Path], os.stat_result] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    environment: Callable[[], None] | None = None,
+    build_contract: Callable[[dict[str, object], Path], str | None] | None = None,
+    policy: Callable[[dict[str, object], Path], str | None] | None = None,
+    session: Callable[[], str | None] | None = None,
+    stability_interval_s: float | None = None,
+    tools_root: Path | None = None,
+    registry_sha256: str | None = None,
+) -> dict[str, object]:
+    """Decide whether this bundle may be renewed, and what changed.
+
+    Read-only: it never opens the PE, never builds and never writes. ``target``
+    is a bundle directory or anything with a ``.root`` (an opened launcher).
+
+    Seams (all optional, production defaults): ``environment`` raises
+    ``RenewalRefused`` when the offline build cannot run; ``build_contract`` and
+    ``policy`` return a refusal token or None; ``session`` returns a refusal
+    token when a run or another session's lease is live.
+    """
+    # A pathlib.Path also has a ``.root`` attribute (its anchor), so the
+    # "anything with .root" test must come after the path test.
+    if isinstance(target, (str, os.PathLike)):
+        root = Path(target)
+    else:
+        root = Path(cast(str, getattr(target, "root")))
+    tools = Path(tools_root) if tools_root is not None else tools_dir()
+    probe_signer = signer or authenticode.signer_subject
+    stat_of = stat_fn or os.stat
+    sleep_for = sleep_fn or time.sleep
+    interval = (
+        STABILITY_INTERVAL_S if stability_interval_s is None else stability_interval_s
+    )
+    if manifest is None:
+        manifest, manifest_sha256 = _read_manifest(root)
+    elif manifest_sha256 is None:
+        raise RenewalRefused("manifest_invalid")
+    assert manifest_sha256 is not None
+
+    reasons: list[str] = []
+    try:
+        sealed_dir = native_bundle._sealed_addon_builder_dir(manifest)
+    except ValueError as error:
+        raise RenewalRefused("manifest_invalid") from error
+    if layout is None:
+        try:
+            layout = native_bundle._runtime_layout(sealed_dir)
+        except ValueError as error:
+            raise RenewalRefused("addon_builder_dir_invalid") from error
+    try:
+        expected = native_bundle._external_paths(sealed_dir, layout=layout)
+    except Exception as error:  # pragma: no cover - resolution already failed
+        raise RenewalRefused("addon_builder_dir_invalid") from error
+    if _manifest_external_paths(manifest) != expected:
+        # The sealed set no longer matches the Tools tree on disk: a different
+        # AddonBuilder directory, or an entry that is not a sealed external.
+        raise RenewalRefused("external_set_changed")
+    try:
+        entries, _declared = native_bundle._parse_manifest(manifest, layout=layout)
+    except ValueError as error:
+        raise RenewalRefused("manifest_invalid") from error
+
+    # Guards: never build to "fix" a deliberate change.
+    if native_bundle.source_pin_status(manifest)["status"] != "fresh":
+        reasons.append("source_pins_stale")
+    packaged_reason = _default_packaged_modules(manifest, root, tools)
+    if packaged_reason:
+        # Every module the builder packs, not just the four source pins.
+        reasons.append(packaged_reason)
+    contract = _read_build_contract(root)
+    contract_reason = (build_contract or _default_build_contract)(contract, tools)
+    if contract_reason:
+        reasons.append(contract_reason)
+    policy_reason = (policy or _default_policy)(manifest, tools)
+    if policy_reason:
+        reasons.append(policy_reason)
+    # Guard 8 of the design, always: the offline build's own prerequisites.
+    # ``environment`` narrows or widens it for callers that already know (tests,
+    # and any admin path that has verified the cache elsewhere).
+    check_environment = environment or (lambda: _default_environment(tools))
+    try:
+        check_environment()
+    except RenewalRefused as refused:
+        reasons.append(refused.reason)
+    if session is not None:
+        session_reason = session()
+        if session_reason:
+            reasons.append(session_reason)
+
+    if journal is None:
+        journal = native_bundle.read_signer_journal()
+    has_baseline = bool(journal)
+
+    drifted: list[dict[str, object]] = []
+    unstable: list[str] = []
+    for item in entries:
+        if item["kind"] != "external":
+            continue
+        path = Path(str(item["path"]))
+        try:
+            stream = native_bundle._open_verified_file(
+                path,
+                expected_size=int(cast(int, item["size"])),
+                expected_sha256=str(item["sha256"]),
+                root=None,
+                identity=item["identity"],
+            )
+        except (ValueError, FileNotFoundError, OSError):
+            pass
+        else:
+            stream.close()
+            continue
+        if _not_a_sealed_file(path):
+            # Design condition 3: a regular file, no reparse point, one link,
+            # and no junction anywhere above it. _open_verified_file already
+            # enforces the first three on the file itself; a parent converted
+            # into a junction would otherwise reach the build and only fail
+            # after it had published the new bundle.
+            reasons.append("external_not_regular")
+            continue
+        try:
+            first = _stat_key(stat_of(path))
+            sleep_for(interval)
+            second = _stat_key(stat_of(path))
+        except OSError:
+            unstable.append(str(path))
+            continue
+        if first != second:
+            unstable.append(str(path))
+            continue
+        drift_kind, observed_size, observed_sha = _observed(path, item)
+        entry: dict[str, object] = {
+            "path": str(path),
+            "rel": _rel(str(path), tools),
+            "kind": "external",
+            "drift": drift_kind,
+            "sealed_sha256": str(item["sha256"]),
+            "observed_sha256": observed_sha,
+            "observed_size": observed_size,
+            "was_signed": None,
+            "now_signed": None,
+        }
+        suffix = PureWindowsPath(str(path)).suffix.lower()
+        row = journal.get(ntpath.normcase(str(path)))
+        if isinstance(row, dict) and row.get("sealed_sha256") == manifest_sha256:
+            was_subject: object = row.get("subject")
+        else:
+            was_subject = _MISSING
+        now_subject: object = None
+        probe_failed = False
+        if suffix in _PE_SUFFIXES:
+            try:
+                now_subject = probe_signer(str(path))
+            except Exception:
+                # A probe that failed is not "unsigned": treating it as one
+                # would let a signed file pass against an unsigned baseline.
+                probe_failed = True
+        entry["was_signed"] = was_subject is not _MISSING and was_subject is not None
+        entry["now_signed"] = now_subject is not None
+        drifted.append(entry)
+        if probe_failed:
+            reasons.append("signer_probe_failed")
+        elif was_subject is _MISSING:
+            reasons.append("no_signer_baseline" if not has_baseline else "signer_unknown")
+        elif suffix in _PE_SUFFIXES:
+            if was_subject is None and now_subject is not None:
+                reasons.append("signature_appeared")
+            elif was_subject is not None and now_subject is None:
+                reasons.append("signature_missing")
+            elif was_subject is not None and now_subject != was_subject:
+                reasons.append("signer_changed")
+        elif was_subject is not None:
+            # A non-PE entry only ever recorded "no signer"; anything else
+            # means the baseline row or the file changed shape.
+            reasons.append("signer_changed")
+
+    if unstable:
+        reasons.append("file_volatile")
+
+    unique: list[str] = []
+    for reason in reasons:
+        if reason not in unique:
+            unique.append(reason)
+    if not drifted and not unstable and not unique:
+        verdict = "already_fresh"
+    else:
+        verdict = unique[0] if unique else None
+    return {
+        "renewable": not unique and bool(drifted) and not unstable,
+        "reason": verdict,
+        "reasons": unique,
+        "drifted": drifted,
+        "drifted_count": len(drifted),
+        "unstable": unstable,
+        "manifest_sha256": manifest_sha256,
+        "registry_sha256": registry_sha256,
+    }
+
+
+def _observed(path: Path, item: dict[str, object]) -> tuple[str, int | None, str | None]:
+    """``content`` when the bytes moved, ``identity`` when only the file id did.
+
+    Also returns what was observed, so the audit keeps the old and the new hash
+    of the file that drifted, not just the sealed one.
+    """
+    try:
+        size = int(path.stat().st_size)
+        sha = _sha256_file(path)
+    except OSError:
+        return "content", None, None
+    if size != item["size"] or sha != str(item["sha256"]).upper():
+        return "content", size, sha
+    return "identity", size, sha
+
+
+# --------------------------------------------------------------------------
+# The build and the replace
+
+
+def _build_policy_path() -> str | None:
+    """The host policy the parent compared the manifest with, made explicit.
+
+    ``--policy`` wins over the environment in the builder, so the child seals
+    the same document ``_default_policy`` just verified.
+    """
+    try:
+        import build_native_launcher as builder
+
+        return str(builder.resolve_launcher_policy_path(None))
+    except Exception:
+        return None
+
+
+def _run_build(
+    tools_root: Path,
+    *,
+    manifest: dict[str, object] | None = None,
+    timeout_s: float = BUILD_TIMEOUT_S,
+    python: str | None = None,
+) -> int:
+    """Run the real builder offline and reproducibly, in a subprocess.
+
+    Same order the README documents for a human, with isolation and a timeout.
+    The output it publishes is the canonical bundle of that tools tree, and a
+    failed build leaves the previous bundle intact (_publish_bundle).
+    """
+    tools = Path(tools_root)
+    entry = tools / "build_native_launcher.py"
+    sealed_dir = (
+        manifest.get("addon_builder_dir") if isinstance(manifest, dict) else None
+    )
+    if not isinstance(sealed_dir, str) or not sealed_dir:
+        sealed_dir = _DEFAULT_ADDON_BUILDER_DIR
+    environment = dict(os.environ)
+    # The builder seals what its environment names: one explicit directory --
+    # the default included, or an inherited DAYZ_ADDON_BUILDER_DIR would seal a
+    # tree classify() never inspected -- and one explicit policy document.
+    environment["DAYZ_ADDON_BUILDER_DIR"] = sealed_dir
+    environment.pop(_POLICY_ENV, None)
+    command = [
+        python or sys.executable,
+        str(entry),
+        "--offline",
+        "--verify-reproducible",
+    ]
+    policy_path = _build_policy_path()
+    if policy_path is not None:
+        command.extend(["--policy", policy_path])
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(tools),
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RenewalRefused("build_timeout") from error
+    except OSError as error:
+        raise RenewalRefused("build_failed", detail=type(error).__name__) from error
+    if completed.returncode != 0:
+        stderr = completed.stderr or ""
+        if "BundleInUseError" in stderr:
+            if "the new bundle is already published in" in stderr:
+                # The swap happened and only the old tree could not be removed
+                # (its own note says so). The new bundle is complete and
+                # verified; the replace is what decides, so do not report the
+                # misleading "bundle in use" refusal.
+                return 0
+            # The builder names the processes holding the bundle. Nothing is
+            # killed: the caller reports and the next attempt can win.
+            raise _bundle_in_use(stderr)
+        raise RenewalRefused(
+            "build_failed", detail=f"exit={completed.returncode}"
+        )
+    return int(completed.returncode)
+
+
+class BundleInUseError(PermissionError):
+    """The publish could not move the bundle: another process holds it.
+
+    Same name as the builder's error, because that is how a build in a
+    subprocess reports it (its traceback reaches stderr, not this process).
+    """
+
+
+def _bundle_in_use(detail: str) -> BaseException:
+    return BundleInUseError(detail)
+
+
+def _is_bundle_in_use(error: BaseException) -> bool:
+    return type(error).__name__ == "BundleInUseError"
+
+
+# --------------------------------------------------------------------------
+# Cooldown
+
+
+def _note_failure(manifest_sha256: str, at: float) -> None:
+    with _AUDIT_LOCK:
+        _FAILURE_COOLDOWN[manifest_sha256] = at
+
+
+def _note_success(manifest_sha256: str) -> None:
+    with _AUDIT_LOCK:
+        _FAILURE_COOLDOWN.pop(manifest_sha256, None)
+
+
+def _cooling_down(manifest_sha256: str, now: float) -> bool:
+    with _AUDIT_LOCK:
+        last = _FAILURE_COOLDOWN.get(manifest_sha256)
+    return last is not None and now - last < COOLDOWN_S
+
+
+def _reset_cooldown() -> None:
+    """Test hook: the cooldown is process state, not repository state."""
+    with _AUDIT_LOCK:
+        _FAILURE_COOLDOWN.clear()
+
+
+# --------------------------------------------------------------------------
+# renew()
+
+
+def _audit_event(
+    outcome: str,
+    *,
+    reason: str | None = None,
+    detail: str | None = None,
+    verdict: dict[str, object] | None = None,
+    manifest_before: str | None = None,
+    manifest_after: str | None = None,
+    registry_before: str | None = None,
+    registry_after: str | None = None,
+    duration_s: float | None = None,
+    build_exit: int | None = None,
+    phase: str | None = None,
+) -> dict[str, object]:
+    drifted = list(verdict.get("drifted") or ()) if verdict else []
+    event: dict[str, object] = {
+        "event": "native_launcher_renewal",
+        "outcome": outcome,
+        "reason": reason,
+        "manifest_sha256_before": manifest_before,
+        "manifest_sha256_after": manifest_after,
+        "registry_sha256_before": registry_before,
+        "registry_sha256_after": registry_after,
+        "drifted_count": len(drifted),
+        "drifted": drifted,
+        "duration_s": duration_s,
+        "build_exit": build_exit,
+        "recorded_at": _now_iso(),
+    }
+    if detail:
+        event["detail"] = detail
+    if phase:
+        event["phase"] = phase
+    return event
+
+
+def _noop_audit(_event: dict[str, object]) -> None:
+    return None
+
+
+def _external_digests(manifest: dict[str, object]) -> dict[str, tuple[int, str]]:
+    """``{normcase path: (size, sha256)}`` of every sealed external."""
+    entries = manifest.get("entries")
+    if type(entries) is not list:
+        raise RenewalRefused("manifest_invalid")
+    digests: dict[str, tuple[int, str]] = {}
+    for item in entries:
+        if type(item) is not dict:
+            raise RenewalRefused("manifest_invalid")
+        if item.get("kind") != "external":
+            continue
+        path, size, sha = item.get("path"), item.get("size"), item.get("sha256")
+        if type(path) is not str or type(size) is not int or type(sha) is not str:
+            raise RenewalRefused("manifest_invalid")
+        digests[ntpath.normcase(path)] = (size, sha.upper())
+    return digests
+
+
+def _approved_digests(
+    manifest: dict[str, object], drifted: list[dict[str, object]]
+) -> dict[str, tuple[int, str]] | None:
+    """What classify() approved for every external: sealed or observed bytes."""
+    approved = _external_digests(manifest)
+    for item in drifted:
+        size, sha = item.get("observed_size"), item.get("observed_sha256")
+        if type(size) is not int or type(sha) is not str:
+            return None
+        approved[ntpath.normcase(str(item["path"]))] = (size, sha.upper())
+    return approved
+
+
+def _verify_published_closure(
+    bundle: Path,
+    approved: dict[str, tuple[int, str]] | None,
+    *,
+    manifest_sha256: str,
+    drifted: list[dict[str, object]],
+    journal: dict[str, dict[str, object]],
+    signer: Callable[[str], str | None],
+) -> str | None:
+    """What the build sealed must be exactly what classify() approved.
+
+    The build takes 15-60 s and seals whatever is on disk when it reads it, so
+    the window between classify() and the build is real. A refusal token here
+    aborts before the replace and before the signer journal is refreshed: the
+    registry keeps the old row and nothing is installed.
+    """
+    token = "build_sealed_unapproved_externals"
+    if approved is None:
+        return token
+    try:
+        published, _published_sha = _read_manifest(bundle)
+        published_digests = _external_digests(published)
+    except RenewalRefused:
+        return token
+    if published_digests != approved:
+        return token
+    for item in drifted:
+        path = str(item["path"])
+        if PureWindowsPath(path).suffix.lower() not in _PE_SUFFIXES:
+            continue
+        row = journal.get(ntpath.normcase(path))
+        if not isinstance(row, dict) or row.get("sealed_sha256") != manifest_sha256:
+            return token
+        try:
+            now = signer(path)
+        except Exception:
+            return token
+        if now != row.get("subject"):
+            return token
+    return None
+
+
+def _error_token(error: BaseException) -> str:
+    """A bare identifier for the wire; the local text stays in the audit."""
+    text = str(error)
+    return text if text and text.isascii() and text.isidentifier() else "replace_failed"
+
+
+def renew(
+    *,
+    reason: str,
+    dry_run: bool = False,
+    bundle_root: Path | None = None,
+    registry_path: Path | None = None,
+    receipts_path: Path | None = None,
+    lock_path: Path | None = None,
+    tools_root: Path | None = None,
+    journal: dict[str, dict[str, object]] | None = None,
+    signer: Callable[[str], str | None] | None = None,
+    environment: Callable[[], None] | None = None,
+    build_contract: Callable[[dict[str, object], Path], str | None] | None = None,
+    policy: Callable[[dict[str, object], Path], str | None] | None = None,
+    session: Callable[[], str | None] | None = None,
+    now: Callable[[], float] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    run_build: Callable[..., int] | None = None,
+    replace: Callable[..., str] | None = None,
+    audit: Callable[[dict[str, object]], object] | None = None,
+    stability_interval_s: float | None = None,
+    lock_factory: Callable[..., object] | None = None,
+) -> dict[str, object]:
+    """Classify, build offline, and replace the registry row under one lock.
+
+    Order, and why: the exclusive registry lock is taken BEFORE the build, so no
+    run can start on a half-published bundle and no other writer can move the
+    registry; the CAS sha is read under that lock, so a mismatch means someone
+    ignored it. A build failure leaves the previous bundle in place. A CAS
+    mismatch retries the replace once with the sha actually on disk; a second
+    failure raises ``RenewalIncomplete`` (bundle new, registry old) with both
+    hashes in the exception and in the audit log.
+    """
+    tools = Path(tools_root) if tools_root is not None else tools_dir()
+    bundle = Path(bundle_root) if bundle_root is not None else _updater._CANONICAL_BUNDLE
+    registry = (
+        Path(registry_path) if registry_path is not None else _updater._CANONICAL_REGISTRY
+    )
+    receipts = (
+        Path(receipts_path) if receipts_path is not None else _updater._CANONICAL_RECEIPTS
+    )
+    lock = Path(lock_path) if lock_path is not None else _CANONICAL_LOCK
+    clock = now or time.monotonic
+    build_fn = run_build or _run_build
+    replace_fn = replace or _updater._replace_transition_locked
+    audit_fn = audit or _noop_audit
+    acquire = lock_factory or acquire_registry_lock_with_retry
+    probe_signer = signer or authenticode.signer_subject
+    if journal is None:
+        # One read for the whole run: the post-build check compares the
+        # signers of the changed externals against the same rows classify saw.
+        journal = native_bundle.read_signer_journal()
+
+    def classify_now(registry_sha: str | None) -> dict[str, object]:
+        return classify(
+            bundle,
+            journal=journal,
+            signer=signer,
+            environment=environment,
+            build_contract=build_contract,
+            policy=policy,
+            session=session,
+            sleep_fn=sleep_fn,
+            stability_interval_s=stability_interval_s,
+            tools_root=tools,
+            registry_sha256=registry_sha,
+        )
+
+    with cast(
+        AbstractContextManager[object],
+        acquire(exclusive=True, path=lock, deadline_s=LOCK_DEADLINE_S),
+    ):
+        before_raw, _before_identity = _updater._read_pinned(registry)
+        registry_before = _updater._sha256(before_raw)
+        verdict = classify_now(registry_before)
+        manifest_before = str(verdict["manifest_sha256"])
+        drifted = _drifted_of(verdict)
+
+        if not verdict["renewable"]:
+            refused_reason = str(verdict["reason"])
+            if refused_reason == "already_fresh":
+                return {
+                    "status": "already_fresh",
+                    "reason": "already_fresh",
+                    "drifted_count": 0,
+                    "manifest_sha256_before": manifest_before,
+                    "manifest_sha256_after": manifest_before,
+                    "registry_sha256_before": registry_before,
+                    "registry_sha256_after": registry_before,
+                    "duration_s": 0.0,
+                    "build": "offline+reproducible",
+                }
+            audit_fn(
+                _audit_event(
+                    "refused",
+                    reason=refused_reason,
+                    verdict=verdict,
+                    manifest_before=manifest_before,
+                    registry_before=registry_before,
+                )
+            )
+            raise RenewalRefused(
+                refused_reason,
+                drifted=drifted,
+                detail=";".join(_reasons_of(verdict)),
+            )
+
+        if dry_run:
+            return {
+                "status": "renewable",
+                "reason": None,
+                "drifted_count": len(drifted),
+                "drifted": [str(item["rel"]) for item in drifted],
+                "manifest_sha256_before": manifest_before,
+                "registry_sha256_before": registry_before,
+                "dry_run": True,
+            }
+
+        if _cooling_down(manifest_before, clock()):
+            audit_fn(
+                _audit_event(
+                    "refused",
+                    reason="cooling_down",
+                    verdict=verdict,
+                    manifest_before=manifest_before,
+                    registry_before=registry_before,
+                )
+            )
+            raise RenewalRefused("cooling_down", drifted=drifted)  # type: ignore[arg-type]
+
+        manifest = _read_manifest(bundle)[0]
+        started = clock()
+        build_exit: int | None = None
+        try:
+            build_exit = int(build_fn(tools, manifest=manifest))
+        except Exception as error:
+            duration = clock() - started
+            if _is_bundle_in_use(error):
+                _note_failure(manifest_before, clock())
+                audit_fn(
+                    _audit_event(
+                        "refused",
+                        reason="bundle_in_use",
+                        detail=str(error)[:512],
+                        verdict=verdict,
+                        manifest_before=manifest_before,
+                        registry_before=registry_before,
+                        duration_s=duration,
+                    )
+                )
+                raise RenewalRefused(
+                    "bundle_in_use", drifted=drifted, detail=str(error)[:512]  # type: ignore[arg-type]
+                ) from error
+            if isinstance(error, RenewalRefused):
+                _note_failure(manifest_before, clock())
+                audit_fn(
+                    _audit_event(
+                        "failed",
+                        reason=error.reason,
+                        detail=error.detail,
+                        verdict=verdict,
+                        manifest_before=manifest_before,
+                        registry_before=registry_before,
+                        duration_s=duration,
+                    )
+                )
+                raise
+            _note_failure(manifest_before, clock())
+            audit_fn(
+                _audit_event(
+                    "failed",
+                    reason="build_failed",
+                    detail=type(error).__name__,
+                    verdict=verdict,
+                    manifest_before=manifest_before,
+                    registry_before=registry_before,
+                    duration_s=duration,
+                )
+            )
+            raise RenewalRefused(
+                "build_failed", drifted=drifted, detail=type(error).__name__  # type: ignore[arg-type]
+            ) from error
+
+        verify_reason = _verify_published_closure(
+            bundle,
+            _approved_digests(manifest, drifted),
+            manifest_sha256=manifest_before,
+            drifted=drifted,
+            journal=journal,
+            signer=probe_signer,
+        )
+        if verify_reason is not None:
+            # The build seals what it finds on disk; a byte or a signer that
+            # moved in between aborts here, before the replace refreshes the
+            # journal. Registry untouched, nothing installed.
+            audit_fn(
+                _audit_event(
+                    "incomplete",
+                    reason=verify_reason,
+                    phase="verify",
+                    detail="the published closure is not the approved one",
+                    verdict=verdict,
+                    manifest_before=manifest_before,
+                    registry_before=registry_before,
+                    duration_s=clock() - started,
+                    build_exit=build_exit,
+                )
+            )
+            raise RenewalIncomplete(
+                verify_reason,
+                phase="verify",
+                before=registry_before,
+                after=registry_before,
+                drifted=drifted,  # type: ignore[arg-type]
+            )
+
+        def do_replace(expected_sha: str) -> str:
+            return str(
+                replace_fn(
+                    registry_path=registry,
+                    receipts_path=receipts,
+                    bundle=bundle,
+                    expected_sha256=expected_sha,
+                )
+            )
+
+        try:
+            registry_after = do_replace(registry_before)
+        except Exception as error:
+            token = _error_token(error)
+            if token != "launcher_registry_cas_mismatch":
+                audit_fn(
+                    _audit_event(
+                        "incomplete",
+                        reason=token,
+                        detail=str(error)[:512],
+                        phase="replace",
+                        verdict=verdict,
+                        manifest_before=manifest_before,
+                        registry_before=registry_before,
+                        duration_s=clock() - started,
+                        build_exit=build_exit,
+                    )
+                )
+                raise RenewalIncomplete(
+                    token,
+                    phase="replace",
+                    before=registry_before,
+                    after=None,
+                    drifted=drifted,  # type: ignore[arg-type]
+                ) from error
+            try:
+                retry_raw, _retry_identity = _updater._read_pinned(registry)
+            except Exception as read_error:  # pragma: no cover - unreadable
+                raise RenewalIncomplete(
+                    "launcher_registry_cas_mismatch",
+                    phase="cas",
+                    before=registry_before,
+                    after=None,
+                    drifted=drifted,  # type: ignore[arg-type]
+                ) from read_error
+            retry_sha = _updater._sha256(retry_raw)
+            try:
+                registry_after = do_replace(retry_sha)
+            except Exception as second:
+                # No cooldown: this state (new bundle, old registry row) is the
+                # one that needs a human *now*, not a two-minute hold-off.
+                audit_fn(
+                    _audit_event(
+                        "incomplete",
+                        reason=_error_token(second),
+                        phase="cas",
+                        detail="second replace failed",
+                        verdict=verdict,
+                        manifest_before=manifest_before,
+                        registry_before=registry_before,
+                        registry_after=retry_sha,
+                        duration_s=clock() - started,
+                        build_exit=build_exit,
+                    )
+                )
+                raise RenewalIncomplete(
+                    "launcher_registry_cas_mismatch",
+                    phase="cas",
+                    before=registry_before,
+                    after=retry_sha,
+                    drifted=drifted,  # type: ignore[arg-type]
+                ) from second
+
+        manifest_after = _read_manifest(bundle)[1]
+        duration = clock() - started
+        _note_success(manifest_before)
+        audit_fn(
+            _audit_event(
+                "renewed",
+                verdict=verdict,
+                manifest_before=manifest_before,
+                manifest_after=manifest_after,
+                registry_before=registry_before,
+                registry_after=registry_after,
+                duration_s=duration,
+                build_exit=build_exit,
+            )
+        )
+        return {
+            "status": "renewed",
+            "reason": None,
+            "manifest_sha256_before": manifest_before,
+            "manifest_sha256_after": manifest_after,
+            "registry_sha256_before": registry_before,
+            "registry_sha256_after": registry_after,
+            "drifted_count": int(verdict["drifted_count"]),
+            "drifted": [str(item["rel"]) for item in drifted],  # type: ignore[index]
+            "duration_s": duration,
+            "build": "offline+reproducible",
+        }

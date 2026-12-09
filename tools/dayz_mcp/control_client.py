@@ -21,6 +21,10 @@ from dayz_mcp.session_coordination import public_audit_stage
 
 _monotonic = time.monotonic
 
+# The confirmation the daemon's /admin/renew-native-launcher demands; the same
+# literal is checked in loopback and in native_bundle_renewal.CONFIRMATION.
+RENEW_CONFIRMATION = "RENEW dayz-test-v1"
+
 
 def _revalidation_sleep(seconds: float) -> None:
     time.sleep(seconds)
@@ -358,6 +362,8 @@ class ControlClient:
         path: str,
         payload: dict[str, object],
         timeout_s: float,
+        *,
+        accept_status: frozenset[int] | None = None,
     ) -> dict[str, object]:
         allow_stale_policy = self._h14_stale_allowed(path)
         try:
@@ -476,7 +482,9 @@ class ControlClient:
                 http_bytes_sent=1,
             ) from None
         response = _decode_body(response_body)
-        if status not in (200, 202):
+        if status not in (200, 202) and not (
+            accept_status is not None and status in accept_status
+        ):
             hint = response.get("hint")
             verified = (
                 _verified_error_body(response)
@@ -632,6 +640,37 @@ class ControlClient:
         if isinstance(token, str) and token:
             payload["lease_token"] = token
         return await self._session_call("/lifecycle/reap", payload)
+
+    async def renew_native_launcher(
+        self,
+        *,
+        reason: str,
+        dry_run: bool = False,
+        timeout_s: float = 900.0,
+    ) -> dict[str, object]:
+        """Ask the daemon to rebuild and re-seal the launcher bundle.
+
+        The long timeout is deliberate: a reproducible offline build takes tens
+        of seconds, far past the normal control budget. A refusal (409) and an
+        incomplete transition (503) are answers, not transport errors, so their
+        bodies are returned like a 200 -- the caller decides from ``status``.
+        """
+        payload = {
+            "identity": self.identity.to_payload(),
+            "reason": reason,
+            "confirmation": RENEW_CONFIRMATION,
+            "dry_run": bool(dry_run),
+        }
+        return await asyncio.to_thread(
+            self._request_once,
+            "/admin/renew-native-launcher",
+            payload,
+            timeout_s,
+            # 500 too: the handler answers every unexpected failure with a JSON
+            # token instead of dropping the connection, and that reason is more
+            # useful to the caller than a transport error.
+            accept_status=frozenset({200, 409, 500, 503}),
+        )
 
     def _bad_session_response(self) -> None:
         raise ControlClientError(

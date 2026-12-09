@@ -7,14 +7,17 @@ import json
 import ntpath
 import os
 import stat
+import time
+import uuid
 import zipfile
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+from collections.abc import Callable, Iterable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import BinaryIO
 
-from dayz_mcp.authenticode import is_valve_signed, is_valve_signed_handle
+from dayz_mcp.authenticode import is_valve_signed, is_valve_signed_handle, signer_subject
 from dayz_mcp.dayz_test_attestation import parse_attestation
 from dayz_mcp.dayz_test_request import RequestProjectPolicy
 from dayz_mcp.native_broker_protocol import BrokerKind
@@ -1211,6 +1214,151 @@ def installed_source_pin_status(launcher_id: str = "dayz-test-v1") -> dict[str, 
         return {"status": "unavailable", "failures": [], "reason": "manifest_unreadable"}
 
 
+_SIGNER_JOURNAL_FORMAT_VERSION = 1
+# Only a PE has an Authenticode signer to compare. Everything else in the
+# closure (.config/.xml/.txt/.cpp/.lst) is expected to stay unsigned.
+_SIGNER_JOURNAL_PE_SUFFIXES = frozenset(
+    {".exe", ".dll", ".pyd", ".sys", ".ocx", ".cpl", ".drv"}
+)
+
+
+def signer_journal_path() -> Path:
+    """Where the observed signer baseline for this profile lives.
+
+    The closure manifest's key set is frozen, so "the signer this file had when
+    the bundle was sealed" cannot be sealed with it. It is observed on the first
+    successful load of a manifest and kept here, outside the repo.
+    """
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        raise OSError("localappdata_unavailable")
+    return Path(local) / "DayZ_MCP" / "launcher-signers.json"
+
+
+def read_signer_journal(
+    path: str | os.PathLike[str] | None = None,
+) -> dict[str, dict[str, object]]:
+    """Rows ``{normcase path: {sealed_sha256, subject, observed_at}}`` or ``{}``.
+
+    Never raises: a missing, unreadable or malformed journal is "no baseline",
+    and every caller treats that as a refusal, not as trust.
+    """
+    journal = Path(path) if path is not None else None
+    if journal is None:
+        try:
+            journal = signer_journal_path()
+        except OSError:
+            # No %LOCALAPPDATA%: no journal this process can read. That is
+            # "no baseline" (every caller refuses), never an exception.
+            return {}
+    try:
+        raw = journal.read_bytes()
+    except OSError:
+        return {}
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return {}
+    if (
+        type(document) is not dict
+        or document.get("format_version") != _SIGNER_JOURNAL_FORMAT_VERSION
+        or type(document.get("entries")) is not dict
+    ):
+        return {}
+    entries: dict[str, dict[str, object]] = {}
+    for key, row in document["entries"].items():
+        if (
+            type(key) is not str
+            or not key
+            or type(row) is not dict
+            or set(row) != {"sealed_sha256", "subject", "observed_at"}
+            or not _valid_hash(row.get("sealed_sha256"))
+            or not (row.get("subject") is None or type(row.get("subject")) is str)
+            or type(row.get("observed_at")) is not str
+        ):
+            continue
+        entries[key] = {
+            "sealed_sha256": row["sealed_sha256"],
+            "subject": row["subject"],
+            "observed_at": row["observed_at"],
+        }
+    return entries
+
+
+def refresh_signer_journal(
+    manifest_sha256: str,
+    external_paths: Iterable[str | os.PathLike[str]],
+    *,
+    subject_of: Callable[[str], str | None] | None = None,
+    path: str | os.PathLike[str] | None = None,
+) -> bool:
+    """Record every external's signer for this manifest; True only when it wrote.
+
+    Called at the end of a successful ``load_verified_bundle``, so the baseline
+    exists before the next Steam update. Rows are bound to the manifest's
+    sha256, so a row can never be reused for a different seal. A PE whose
+    signer cannot be probed is left out on purpose: recording ``null`` for it
+    would let a later signed file pass as "was unsigned".
+    """
+    if not _valid_hash(manifest_sha256):
+        raise ValueError("invalid_signer_journal")
+    listed = [str(item) for item in external_paths]  # type: ignore[union-attr]
+    keys = {ntpath.normcase(item) for item in listed}
+    current = read_signer_journal(path)
+    if set(current) == keys and all(
+        current[key]["sealed_sha256"] == manifest_sha256 for key in keys
+    ):
+        # Same manifest, same files: nothing new to observe. This is the
+        # common case and keeps every later load free of signer probes.
+        return False
+    probe = signer_subject if subject_of is None else subject_of
+    observed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    entries: dict[str, dict[str, object]] = {}
+    for item in listed:
+        subject: object = None
+        if PureWindowsPath(item).suffix.lower() in _SIGNER_JOURNAL_PE_SUFFIXES:
+            try:
+                subject = probe(item)  # type: ignore[operator]
+            except Exception:
+                continue
+            if subject is not None and type(subject) is not str:
+                continue
+        entries[ntpath.normcase(item)] = {
+            "sealed_sha256": manifest_sha256,
+            "subject": subject,
+            "observed_at": observed_at,
+        }
+    payload = (
+        json.dumps(
+            {
+                "format_version": _SIGNER_JOURNAL_FORMAT_VERSION,
+                "entries": entries,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+    target = Path(path) if path is not None else signer_journal_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # One name per writer: two threads of this process share the pid, and a
+    # shared temp name would let one replace the other's file mid-write.
+    temporary = target.with_name(f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    try:
+        with temporary.open("wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+    return True
+
+
 def _require_source_pins(declared: dict[str, object]) -> dict[str, bytes]:
     sources, failures = _read_source_pins(declared, Path(__file__).resolve().parent)
     if failures:
@@ -1817,6 +1965,17 @@ def load_verified_bundle(opened_launcher: object) -> VerifiedNativeBundle:
             steam_client_dll_names=steam_client_dll_names,
             steam_install_identity=steam_install_identity,
         )
+        # The first load of a manifest records who signs each external, so the
+        # renewal can tell a Steam update (same signer, new bytes) from a third
+        # party writing in the Steam tree (different or new signer). Best
+        # effort by contract: the journal never decides whether a bundle loads.
+        try:
+            refresh_signer_journal(
+                manifest_sha256,
+                [str(item["path"]) for item in entries if item["kind"] == "external"],
+            )
+        except Exception:
+            pass
         return VerifiedNativeBundle(
             sealed_policies,
             manifest_sha256,
