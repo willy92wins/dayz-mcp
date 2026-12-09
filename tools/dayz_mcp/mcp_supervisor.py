@@ -674,13 +674,20 @@ class Supervisor:
         answered every later line worker_died for the session's life, and a live one
         whose replay timed out took the host's tools/call without having received
         notifications/initialized (review R1 of 8986).
+
+        A failed replacement is retired too: its stdout may have closed while the
+        process (or a child behind the venv launcher) lives on, and nothing else would
+        close it. Only the generation still current parks the supervisor again: a
+        recycle that started meanwhile may already serve a healthy worker, which a
+        stale park would orphan (review R2 of 8986).
         """
         with self._state:
-            discard = not (generation.failed or generation.retired)
+            discard = not generation.retired
         if discard:
             self._retire(generation)
         with self._state:
-            self._parked = True
+            if self._current is generation:
+                self._parked = True
 
     def _watch_idle(self, poll_s: float) -> None:
         while not self._stopped.wait(poll_s):
@@ -825,7 +832,10 @@ class Supervisor:
             self._last_activity_s = self._monotonic()
             while self._parking:
                 self._state.wait()
-            parked = self._parked
+            # A recycle in progress brings its own worker up: a line that comes
+            # meanwhile is answered by the routing below, never by a competing wake
+            # (review R2 of 8986).
+            parked = self._parked and not self._draining
             self._routing += 1
         try:
             if parked:
