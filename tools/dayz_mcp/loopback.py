@@ -1776,6 +1776,12 @@ def _requires_capability_admission(cmd: str, args: object) -> bool:
         return "scene_id" in args
     if cmd == "inventory_give":
         return "ammo" in args or "ammo_set" in args
+    # A scene_raycast that excludes a player by uid (#519): an older PBO reads
+    # ignore="player" without uid and excludes the first player it finds, or
+    # answers ok for a uid that is not connected. Only the arg-contract hash
+    # tells it from this bridge. ignore="" excludes no one on either bridge.
+    if cmd == "scene_raycast":
+        return args.get("ignore") == "player"
     return False
 
 
@@ -2820,15 +2826,29 @@ _COMMAND_ARG_SCHEMAS: dict[str, _CommandSchema] = {
     "scene_raycast": _command_schema(
         _schema_variant(
             required=("from", "to", "method", "ignore", "radius", "intersect"),
+            optional=("uid",),
             validators={
                 "from": _is_real_vector3,
                 "to": _is_real_vector3,
                 "method": _one_of("rvproxy", "bullet"),
-                "ignore": _one_of("", "player"),
+                "ignore": _one_of(""),
                 "radius": _SAFE_NON_NEGATIVE_REAL,
                 "intersect": _one_of("view", "fire", "geom", "ifire"),
+                "uid": _is_uid,
             },
-        )
+        ),
+        _schema_variant(
+            required=("from", "to", "method", "ignore", "radius", "intersect", "uid"),
+            validators={
+                "from": _is_real_vector3,
+                "to": _is_real_vector3,
+                "method": _one_of("rvproxy", "bullet"),
+                "ignore": _one_of("player"),
+                "radius": _SAFE_NON_NEGATIVE_REAL,
+                "intersect": _one_of("view", "fire", "geom", "ifire"),
+                "uid": _is_uid,
+            },
+        ),
     ),
     # object_at also carries wait_for(entity_state)'s probe (_entity_wait_request).
     # The variants stay closed. _validate_telemetry_read_args applies them first,
@@ -6050,8 +6070,8 @@ class ServerState:
         A missing, stale, aged or foreign-binding census is
         bridge_capability_missing. An announced census with a missing or
         different arg-contract hash is arg_contract_mismatch, and that wins
-        over a missing command name. args matter only to world_spawn and
-        inventory_give (_requires_capability_admission).
+        over a missing command name. args matter only to world_spawn,
+        inventory_give and scene_raycast (_requires_capability_admission).
         """
         if not _requires_capability_admission(cmd, args):
             return None

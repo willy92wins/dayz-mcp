@@ -10717,6 +10717,44 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "semantics are established (vanilla names it a collision position). "
             "With method='bullet', the implementation performs a raycast and "
             "does not use radius. "
+            "The ray excludes a player only when ignore='player' and uid "
+            "names that player (PlayerIdentity.GetPlainId()): that player, "
+            "and anything it wears, carries or holds, is skipped and the "
+            "first other hit is the answer, with every distance measured "
+            "from the original from. The default empty ignore is the "
+            "opt-out and excludes no one, so a nearby player stays a hit. "
+            "ignore='player' without uid, or a blank uid, is refused "
+            "(bad_args); a uid that is not connected is player_not_found. "
+            "Past the excluded player's contacts the ray casts the whole "
+            "from->to again with those objects excluded (rvproxy: all met so "
+            "far; bullet: the last one), never skipping a stretch and never "
+            "moving the origin, at most 32 recasts; any other contact a cast "
+            "returns is the hit, the nearest by distance from from. A sweep "
+            "never reports what already overlaps its starting sphere (around "
+            "from; main neither): with radius > 0, a ray that met the excluded "
+            "player's objects is clear, or answers a contact past them, only "
+            "after one more cast of the axis with radius 0 and the same "
+            "exclusions (the nearer contact is the answer); off the axis inside "
+            "the starting sphere is not covered, nor an object that contains "
+            "from, nor a foreign object just off the axis (within the radius) "
+            "that the sweep passes before a nearer-on-axis target: the answer "
+            "is then the target, as for an unarmed observer on main. Bullet "
+            "passes one object of that "
+            "player's; a second one on the ray is gap_unverified. When the "
+            "recasts run out, or a cast returns only objects of the excluded "
+            "player it already excluded (bullet: met before), as with a second "
+            "object of that player on a bullet ray "
+            "(raycast.gap_unverified=true: it proved nothing), the reply is "
+            "ok=false with raycast_budget_exhausted "
+            "(raycast.budget_exhausted=true, no hit fields): not a clear line; raycast.recasts "
+            "counts every engine cast after the first. raycast_budget_exhausted is this one "
+            "ray's recast limit; it is not the cones' gap_kind="
+            "ray_budget_exceeded, which is the per-observer ray count (a cone "
+            "row whose ray ran out of recasts is published with that gap kind "
+            "too, as no ray result). A bridge "
+            "that does not announce this argument contract is refused "
+            "ignore='player' (arg_contract_mismatch, or "
+            "bridge_capability_missing without a fresh census). "
             "A reported floor experiment suggested a sweep-centre offset for "
             "that geometry; that interpretation is not promised for all "
             "surfaces, and engine measurements are required before any "
@@ -10731,6 +10769,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         radius: StrictFloat = 0.05,
         intersect: str = "view",
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
+        # Last, so the positional order of the earlier arguments is unchanged.
+        uid: str = "",
     ) -> dict[str, Any]:
         radius_error = _bad_args(
             "radius", radius, "be a non-negative finite number"
@@ -10753,6 +10793,23 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             raise ToolError(
                 _bad_args("ignore", ignore, "be empty or 'player'")
             )
+        if not isinstance(uid, str):
+            raise ToolError(_bad_args("uid", uid, "be a string"))
+        if uid != "" and not uid.strip():
+            raise ToolError(_bad_args("uid", uid, "be a player uid, not blank"))
+        if ignore == "player" and not uid:
+            raise ToolError(
+                _bad_args(
+                    "uid",
+                    uid,
+                    "name the player to exclude when ignore is 'player' "
+                    "(migration: ignore='player' no longer means the first "
+                    "player; pass uid=<PlayerIdentity plain id, as listed by "
+                    "query_all_players>, or ignore='' to exclude no one)",
+                )
+            )
+        if uid != "":
+            args["uid"] = uid
         if intersect not in {"view", "fire", "geom", "ifire"}:
             raise ToolError(
                 _bad_args(
@@ -10910,7 +10967,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             return await runtime.call_bridge("surface_query", args, "server", _timeout(timeout_s))
 
     # Mutating teleport of a connected player.
-    async def _surface_clearance(pos: list[float], timeout: float) -> dict[str, Any] | None:
+    async def _surface_clearance(pos: list[float], timeout: float, uid: str) -> dict[str, Any] | None:
         """Covered-column check for a surface landing; None means clear to land.
 
         Mirrors the certified site gate probe (g0_site_gate.canopy_gate): surface Y
@@ -10941,25 +10998,51 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             # Explicit above-surface target (roof, platform): not a surface
             # landing, so the covered-column predicate does not apply.
             return None
-        ray = await runtime.call_bridge(
-            "scene_raycast",
-            {
-                "from": [x, surface_y + CLEARANCE_PROBE_UP_M, z],
-                "to": [x, surface_y - CLEARANCE_PROBE_DOWN_M, z],
-                "method": "rvproxy",
-                # The probe must ignore players: the column often contains the
-                # very player being teleported, and the ray hits their head at
-                # dy ~1.67 m (measured, multi-agent run 2026-08-24).
-                "ignore": "player",
-                "radius": 0.05,
-                "intersect": "geom",
-            },
-            "server",
-            timeout,
-        )
+        try:
+            ray = await runtime.call_bridge(
+                "scene_raycast",
+                {
+                    "from": [x, surface_y + CLEARANCE_PROBE_UP_M, z],
+                    "to": [x, surface_y - CLEARANCE_PROBE_DOWN_M, z],
+                    "method": "rvproxy",
+                    # The probe must ignore the teleported player (the column
+                    # often contains them, and the ray hits their head at
+                    # dy ~1.67 m, measured 2026-08-24). Name that player by uid;
+                    # a nearer other player in the column must still be a hit.
+                    "ignore": "player",
+                    "uid": uid,
+                    "radius": 0.05,
+                    "intersect": "geom",
+                },
+                "server",
+                timeout,
+            )
+        except ToolError as exc:
+            # Refused before the bridge answers (arg_contract_mismatch,
+            # bridge_capability_missing, a 409 at enqueue): name it the same way.
+            refused = str(exc) or "no reply"
+            return {
+                "ok": False,
+                "error": "clearance_unverified",
+                "detail": "clearance ray refused: " + refused,
+                "ray_error": refused,
+                "surface_y": surface_y,
+            }
         raycast: dict[str, Any] = {}
         if isinstance(ray, dict) and isinstance(ray.get("raycast"), dict):
             raycast = ray["raycast"]
+        if not (isinstance(ray, dict) and ray.get("ok")):
+            # Name the cause (player_not_found, raycast_budget_exhausted,
+            # arg_contract_mismatch, ...): unverified is not clear.
+            ray_error = ray.get("error") if isinstance(ray, dict) else None
+            return {
+                "ok": False,
+                "error": "clearance_unverified",
+                "detail": "clearance ray refused: "
+                + (ray_error if isinstance(ray_error, str) and ray_error else "no reply"),
+                "ray_error": ray_error if isinstance(ray_error, str) else "",
+                "surface_y": surface_y,
+            }
         hit_pos = raycast.get("pos")
         if not (raycast.get("hit") and isinstance(hit_pos, list) and len(hit_pos) == 3):
             return {
@@ -11060,7 +11143,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         ),
                     }
             if not skip_clearance_check:
-                refusal = await _surface_clearance(args["pos"], _timeout(timeout_s))
+                refusal = await _surface_clearance(args["pos"], _timeout(timeout_s), uid)
                 if refusal is not None:
                     return refusal
             return await runtime.call_bridge("player_teleport", args, "server", _timeout(timeout_s))
@@ -12954,10 +13037,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "does not follow a free-looking player's view and can miss what "
             "that player sees. "
             "line_of_sight is scene_raycast's default "
-            "ray (rvproxy, view geometry) from the head to pos only, ignoring "
-            "the player's own entity (whether it also skips what the player "
-            "wears is not checked): true when nothing is hit or the nearest "
-            "hit is within radius of pos. visible is in_fov and line_of_sight "
+            "ray (rvproxy, view geometry) from the head to pos only, excluding "
+            "the player and what it wears, carries or holds (recast past them "
+            "as in scene_raycast): true when nothing is hit or the nearest "
+            "hit is within radius of pos, and false when that ray runs out of "
+            "recasts (raycast_budget_exhausted is not a clear line). visible is in_fov and line_of_sight "
             "both. Since the ray goes to pos only, visible false is no "
             "guarantee that nobody sees part of a volume of that radius: only "
             "in_fov covers the volume. No player connected is ok with an empty "
@@ -14846,7 +14930,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "ray_hit (omitted with ray_budget_exceeded), and optional hit_pos, "
             "hit_distance_m, clearance_m, hit_type, hit_class (present only when "
             "a ray hit; hit_type and hit_class also omitted when empty, e.g. "
-            "terrain hits). "
+            "terrain hits). A row whose ray ran out of recasts past the "
+            "observer's own gear (scene_raycast's raycast_budget_exhausted, a "
+            "per-ray limit) is a gap row too: gap_kind=ray_budget_exceeded, no "
+            "ray_hit, no hit fields, not counted in rays; no ray result, never a "
+            "clear line. "
             f"Budget: up to {players_los_cone_contract.OBSERVERS_MAX} observers "
             f"per call (uids: 1..{players_los_cone_contract.OBSERVERS_MAX} unique "
             f"non-blank plain ids, each at most "
@@ -14958,6 +15046,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "ray_budget_exceeded), and optional hit_pos, hit_distance_m, "
             "clearance_m, hit_type, hit_class (present only when a ray hit; "
             "hit_type and hit_class also omitted when empty, e.g. terrain hits). "
+            "A row whose ray ran out of recasts past the observer's own gear "
+            "(scene_raycast's raycast_budget_exhausted, a per-ray limit) is a "
+            "gap row too: gap_kind=ray_budget_exceeded, no ray_hit, no hit "
+            "fields, not counted in rays; no ray result, never a clear line. "
             f"Budget: up to {loot_los_cone_contract.OBSERVERS_MAX} observers per "
             f"call (uids: 1..{loot_los_cone_contract.OBSERVERS_MAX} unique "
             f"non-blank plain ids, each at most "

@@ -21,6 +21,28 @@ class MCPBridge : Managed
 	protected const int TELEMETRY_JSONL_DEFAULT_MAX_LINES = 64;
 	protected const int MAX_JSONL_LINE_CHARS = 4096;
 	protected const float RAYCAST_MAX_RADIUS = 5.0;
+	// scene_raycast excludes a player only when ignore="player" and uid names that
+	// player (PlayerIdentity.GetPlainId()). The default empty ignore excludes no
+	// one, so a nearby player stays a hit. Attachments and the item in hands follow
+	// that player. Every cast is the whole [from, to]: nothing is skipped and no
+	// origin moves. A contact of that player is excluded from the next cast
+	// (rvproxy: the excluded list, all of them; bullet: the one ignore slot), and
+	// the cast is repeated. Any other contact any cast returns is the answer (the
+	// nearest by distance from from, the distance published). A cast that returns
+	// only objects already excluded (bullet: one already met) proves nothing:
+	// gap_unverified. That, or RAYCAST_SELF_SKIP_MAX recasts still meeting that
+	// player, is hit=false with budget_exhausted=true: not a clear line, and
+	// scene_raycast answers raycast_budget_exhausted. One ray costs at most
+	// RAYCAST_SELF_SKIP_MAX + 1 engine casts. A sweep never reports what already
+	// overlaps its starting sphere (around from), on main too. With radius > 0, a
+	// ray that met that player's objects is clear, or answers a contact past
+	// them, only after one more cast of the axis with radius 0 and the same
+	// exclusions, which sees the axis inside that sphere; the nearer contact is
+	// the answer. Off the axis inside the starting sphere stays unseen: the
+	// guarantee excludes it (main stopped on the gear there for an armed
+	// observer). Nor is an object that contains from reported, by any cast, as on
+	// main.
+	protected const int RAYCAST_SELF_SKIP_MAX = 32;
 	protected const float TELEMETRY_OBJECT_AT_MAX_RADIUS = 50.0;
 	protected const int TELEMETRY_MOD_MAX_CLASSES = 8;
 	protected const int TELEMETRY_MOD_MAX_FIELDS = 32;
@@ -108,7 +130,7 @@ class MCPBridge : Managed
 	// canonical server arg contract; must equal EXPECTED_SERVER_ARG_CONTRACT_HASH
 	// in tools/dayz_mcp/server.py. Announced as poll ach= so a stale PBO that
 	// still lists the same command names fails the version/capability gate.
-	protected const string SERVER_ARG_CONTRACT_HASH = "49cc1290c4293fcb";
+	protected const string SERVER_ARG_CONTRACT_HASH = "359ffbbe4f75e398";
 
 	// Extension hooks (expansion-ai-adapter plan 2.1): no Expansion types and
 	// no ifdef here, so the base PBO compiles and polls byte-identically
@@ -3707,6 +3729,12 @@ class MCPBridge : Managed
 		}
 
 		Object ignore = ResolveRaycastIgnore(command.args);
+		if (command.args.ignore == "player" && !ignore)
+		{
+			result.ok = false;
+			result.error = "player_not_found";
+			return true;
+		}
 		MCPRaycastHit hit = new MCPRaycastHit();
 		hit.method = method;
 
@@ -3719,8 +3747,16 @@ class MCPBridge : Managed
 			PopulateRaycastBullet(validation, ignore, hit);
 		}
 
-		result.ok = true;
 		result.raycast = hit;
+		if (hit.budget_exhausted)
+		{
+			// Indeterminate, not clear: the excluded player's contacts used every recast.
+			result.ok = false;
+			result.error = "raycast_budget_exhausted";
+			return true;
+		}
+
+		result.ok = true;
 		return true;
 	}
 
@@ -6963,8 +6999,9 @@ class MCPBridge : Managed
 	}
 
 	// scene_raycast's default ray (rvproxy, view geometry, VISIBILITY_RAY_RADIUS)
-	// from the head to pos, ignoring the player's own entity. Clear when
-	// nothing is hit or the nearest hit is within radius of pos. The ray goes
+	// from the head to pos, excluding the player and what it wears, carries or
+	// holds. Clear when nothing is hit or the nearest hit is within radius of
+	// pos; a ray out of recasts (budget_exhausted) is not clear. The ray goes
 	// to pos only, so a volume of radius around pos can be partly seen while
 	// this is false: only IsInApproxFov covers the whole volume.
 	protected bool HasLineOfSight(PlayerBase player, vector head, vector target, float radius)
@@ -6978,6 +7015,11 @@ class MCPBridge : Managed
 		ray.radius = VISIBILITY_RAY_RADIUS;
 		ray.intersect_type = ObjIntersectView;
 		PopulateRaycastRVProxy(ray, player, hit);
+		if (hit.budget_exhausted)
+		{
+			// Fail closed: a ray that ran out of recasts is not a clear line.
+			return false;
+		}
 		if (!hit.hit)
 		{
 			return true;
@@ -7047,6 +7089,7 @@ class MCPBridge : Managed
 	}
 
 	// Empty string while position is within the ray budget; ray_budget_exceeded past it.
+	// A row whose ray ran out of recasts (budget_exhausted) gets the same gap kind.
 	protected string LosConeGapKind(int position, int raysMax)
 	{
 		if (position < raysMax)
@@ -7297,8 +7340,17 @@ class MCPBridge : Managed
 						{
 							hit = new MCPRaycastHit();
 							LosConeCastRay(obsHead, rowTargetHead, obsPlayer, hit);
-							obsSummary.rays = obsSummary.rays + 1;
-							row.ray_hit = hit.hit;
+							if (hit.budget_exhausted)
+							{
+								// A ray out of recasts (or unverified) has no result: a gap row,
+								// with no ray_hit and no hit fields, never a clear line.
+								row.gap_kind = "ray_budget_exceeded";
+							}
+							else
+							{
+								obsSummary.rays = obsSummary.rays + 1;
+								row.ray_hit = hit.hit;
+							}
 							if (hit.hit)
 							{
 								hitPos = Vector(hit.pos.Get(0), hit.pos.Get(1), hit.pos.Get(2));
@@ -7623,8 +7675,17 @@ class MCPBridge : Managed
 						{
 							hit = new MCPRaycastHit();
 							LosConeCastRay(obsHead, rowItemPos, obsPlayer, hit);
-							obsSummary.rays = obsSummary.rays + 1;
-							row.ray_hit = hit.hit;
+							if (hit.budget_exhausted)
+							{
+								// A ray out of recasts (or unverified) has no result: a gap row,
+								// with no ray_hit and no hit fields, never a clear line.
+								row.gap_kind = "ray_budget_exceeded";
+							}
+							else
+							{
+								obsSummary.rays = obsSummary.rays + 1;
+								row.ray_hit = hit.hit;
+							}
 							if (hit.hit)
 							{
 								hitPos = Vector(hit.pos.Get(0), hit.pos.Get(1), hit.pos.Get(2));
@@ -7823,6 +7884,19 @@ class MCPBridge : Managed
 		}
 
 		if (args.ignore != "" && args.ignore != "player")
+		{
+			validation.error = "bad_args";
+			return validation;
+		}
+		// A blank uid is never an identity: bad_args, as in the MCP tool and the
+		// daemon schema, whatever ignore says.
+		string uidTrimmed = args.uid.Trim();
+		if (args.uid != "" && uidTrimmed == "")
+		{
+			validation.error = "bad_args";
+			return validation;
+		}
+		if (args.ignore == "player" && args.uid == "")
 		{
 			validation.error = "bad_args";
 			return validation;
@@ -8218,62 +8292,62 @@ class MCPBridge : Managed
 		return encoded;
 	}
 
+	// The player to exclude, only when the caller asked: ignore="player" and uid
+	// is that player's PlayerIdentity.GetPlainId(). An empty ignore excludes no
+	// one, even when the ray starts on a player. Nearby players stay hits. In MP
+	// the old nearest-chest heuristic could name someone else; identity does not.
 	protected Object ResolveRaycastIgnore(MCPArgs args)
 	{
-		if (!args || args.ignore != "player")
+		if (!args)
 		{
 			return null;
 		}
 
-		m_Players.Clear();
-		GetGame().GetPlayers(m_Players);
-		if (m_Players.Count() == 0)
+		if (args.ignore != "player")
 		{
 			return null;
 		}
 
-		return m_Players.Get(0);
+		if (args.uid == "")
+		{
+			return null;
+		}
+
+		return FindHumanByUid(args.uid);
 	}
 
-	protected void PopulateRaycastRVProxy(MCPRaycastValidation validation, Object ignore, MCPRaycastHit hit)
+	// True when obj is the player or anything on it: worn, in its inventory or in its
+	// hands (the hierarchy root player is the owner). A null owner matches nothing.
+	protected bool IsRaycastSelfHit(Object obj, Object owner)
 	{
-		RaycastRVParams rvParams = new RaycastRVParams(validation.from, validation.to, ignore, validation.radius);
-		rvParams.type = validation.intersect_type;
-
-		array<ref RaycastRVResult> results = new array<ref RaycastRVResult>();
-		bool ok = DayZPhysics.RaycastRVProxy(rvParams, results);
-		int bestIndex = -1;
-		float bestDistanceSq = float.MAX;
-		int i = 0;
-		while (i < results.Count())
+		if (!obj || !owner)
 		{
-			RaycastRVResult current = results.Get(i);
-			if (current)
-			{
-				float distanceSq = vector.DistanceSq(validation.from, current.pos);
-				if (distanceSq < bestDistanceSq)
-				{
-					bestDistanceSq = distanceSq;
-					bestIndex = i;
-				}
-			}
-
-			i = i + 1;
+			return false;
 		}
 
-		if (!ok || bestIndex < 0)
+		if (obj == owner)
 		{
-			hit.hit = false;
-			return;
+			return true;
 		}
 
-		RaycastRVResult rayHit = results.Get(bestIndex);
-		if (!rayHit)
+		EntityAI entity = EntityAI.Cast(obj);
+		if (!entity)
 		{
-			hit.hit = false;
-			return;
+			return false;
 		}
 
+		Man root = entity.GetHierarchyRootPlayer();
+		if (root && root == owner)
+		{
+			return true;
+		}
+
+		return false;
+	}
+
+	// The answer's fields; distance is from validation.from to the contact pos.
+	protected void FillRaycastRVHit(MCPRaycastValidation validation, RaycastRVResult rayHit, MCPRaycastHit hit)
+	{
 		hit.hit = true;
 		VectorToArray(rayHit.pos, hit.pos);
 		VectorToArray(rayHit.dir, hit.normal);
@@ -8282,6 +8356,11 @@ class MCPBridge : Managed
 		hit.hier_level = rayHit.hierLevel;
 		hit.entry = rayHit.entry;
 		hit.exit = rayHit.exit;
+		hit.object_type = "";
+		hit.object_class = "";
+		hit.parent_type = "";
+		hit.surface_name = "";
+		hit.surface_type = "";
 
 		if (rayHit.obj)
 		{
@@ -8301,14 +8380,197 @@ class MCPBridge : Managed
 		}
 	}
 
+	protected void PopulateRaycastRVProxy(MCPRaycastValidation validation, Object ignore, MCPRaycastHit hit)
+	{
+		// Invariant: every cast is the whole [from, to] with the same radius, and
+		// only the excluded player's own objects are ever excluded. A cast that
+		// returns no contact proves [from, to] free of everything not excluded;
+		// a cast that returns any other contact answers it. Each recast excludes
+		// at least one more object of that player than the last (all its contacts
+		// in a cast), else the engine did not exclude them: gap_unverified.
+		array<Object> excluded = new array<Object>();
+		float castRadius = validation.radius;
+		int casts = 0;
+		bool settled = false;
+		RaycastRVResult answer = null;
+		RaycastRVResult candidate = null;
+		float candidateDistanceSq = float.MAX;
+		hit.hit = false;
+		hit.budget_exhausted = false;
+		hit.gap_unverified = false;
+		hit.recasts = 0;
+
+		while (!settled)
+		{
+			if (casts > RAYCAST_SELF_SKIP_MAX)
+			{
+				// Every recast used and still a contact of that player: not a clear line.
+				hit.budget_exhausted = true;
+				settled = true;
+			}
+			else
+			{
+				casts = casts + 1;
+				RaycastRVParams rvParams = new RaycastRVParams(validation.from, validation.to, ignore, castRadius);
+				rvParams.type = validation.intersect_type;
+
+				array<ref RaycastRVResult> results = new array<ref RaycastRVResult>();
+				bool ok = DayZPhysics.RaycastRVProxy(rvParams, results, excluded);
+				int bestIndex = -1;
+				float bestDistanceSq = float.MAX;
+				bool selfSeen = false;
+				bool selfNew = false;
+				int i = 0;
+				while (i < results.Count())
+				{
+					RaycastRVResult current = results.Get(i);
+					if (current)
+					{
+						bool isSelf = IsRaycastSelfHit(current.obj, ignore) || (current.hierLevel > 0 && IsRaycastSelfHit(current.parent, ignore));
+						if (isSelf)
+						{
+							selfSeen = true;
+							Object selfObject = current.obj;
+							if (!selfObject)
+							{
+								selfObject = current.parent;
+							}
+
+							if (excluded.Find(selfObject) < 0)
+							{
+								excluded.Insert(selfObject);
+								selfNew = true;
+							}
+						}
+						else
+						{
+							// Any other contact is a candidate; the nearest by distance
+							// from from, the distance that is published.
+							float distanceSq = vector.DistanceSq(validation.from, current.pos);
+							if (distanceSq < bestDistanceSq)
+							{
+								bestDistanceSq = distanceSq;
+								bestIndex = i;
+							}
+						}
+					}
+
+					i = i + 1;
+				}
+
+				if (ok && bestIndex >= 0 && castRadius > 0.0 && excluded.Count() > 0)
+				{
+					// A contact past the player's excluded objects, with radius: the
+					// sweep never reports what already overlaps its starting sphere, and
+					// main stopped on the player's object there. Keep the contact and
+					// cast the axis with radius 0, same exclusions, before answering:
+					// the nearer of the two is the answer (Sol 6.2 06:10).
+					candidate = results.Get(bestIndex);
+					candidateDistanceSq = bestDistanceSq;
+					castRadius = 0.0;
+				}
+				else if (ok && bestIndex >= 0)
+				{
+					answer = results.Get(bestIndex);
+					if (candidate && candidateDistanceSq <= bestDistanceSq)
+					{
+						answer = candidate;
+					}
+					settled = true;
+				}
+				else if (ok && selfSeen)
+				{
+					if (!selfNew)
+					{
+						// Only objects this ray already excludes: the engine did not
+						// exclude them, and nothing says the line past them is clear.
+						hit.budget_exhausted = true;
+						hit.gap_unverified = true;
+						settled = true;
+					}
+				}
+				else if (castRadius > 0.0 && excluded.Count() > 0)
+				{
+					// No contact with radius. The sweep never reports what already overlaps
+					// its starting sphere (main's blind zone too), and here main would have
+					// stopped on the player's own object. Cast the axis once more with
+					// radius 0, same exclusions: it sees what lies on the axis inside that
+					// sphere. Off the axis inside it stays unseen, as on main.
+					castRadius = 0.0;
+				}
+				else
+				{
+					// No contact: [from, to] is clear of everything not excluded, past
+					// the sweep's contact if one is kept.
+					answer = candidate;
+					settled = true;
+				}
+			}
+		}
+
+		hit.recasts = casts - 1;
+		// Only a settled answer is filled: an unverified or exhausted ray never
+		// carries hit fields, even with a kept sweep contact.
+		if (answer)
+		{
+			FillRaycastRVHit(validation, answer, hit);
+		}
+	}
+
 	protected void PopulateRaycastBullet(MCPRaycastValidation validation, Object ignore, MCPRaycastHit hit)
 	{
 		PhxInteractionLayers collisionLayerMask = PhxInteractionLayers.BUILDING|PhxInteractionLayers.DOOR|PhxInteractionLayers.VEHICLE|PhxInteractionLayers.ROADWAY|PhxInteractionLayers.TERRAIN|PhxInteractionLayers.ITEM_SMALL|PhxInteractionLayers.ITEM_LARGE|PhxInteractionLayers.FENCE;
+		// The rvproxy invariant with one ignore slot: every cast is the whole
+		// [from, to] and ignores the last object of that player the bullet hit. A
+		// second object of the player's on the ray brings back one already met:
+		// gap_unverified (a block, never a clear line).
+		Object castIgnore = ignore;
+		array<Object> seen = new array<Object>();
 		Object hitObject = null;
 		vector hitPosition;
 		vector hitNormal;
 		float hitFraction;
-		bool ok = DayZPhysics.RayCastBullet(validation.from, validation.to, collisionLayerMask, ignore, hitObject, hitPosition, hitNormal, hitFraction);
+		bool ok = false;
+		bool settled = false;
+		int casts = 0;
+		hit.budget_exhausted = false;
+		hit.gap_unverified = false;
+		hit.recasts = 0;
+		while (!settled)
+		{
+			if (casts > RAYCAST_SELF_SKIP_MAX)
+			{
+				ok = false;
+				hit.budget_exhausted = true;
+				settled = true;
+			}
+			else
+			{
+				casts = casts + 1;
+				hitObject = null;
+				ok = DayZPhysics.RayCastBullet(validation.from, validation.to, collisionLayerMask, castIgnore, hitObject, hitPosition, hitNormal, hitFraction);
+				settled = true;
+				if (ok && IsRaycastSelfHit(hitObject, ignore))
+				{
+					// RayCastBullet skips one object. What the player wears, carries or
+					// holds is still hit.
+					ok = false;
+					if (seen.Find(hitObject) < 0)
+					{
+						seen.Insert(hitObject);
+						castIgnore = hitObject;
+						settled = false;
+					}
+					else
+					{
+						hit.budget_exhausted = true;
+						hit.gap_unverified = true;
+					}
+				}
+			}
+		}
+
+		hit.recasts = casts - 1;
 		hit.hit = ok;
 		if (!ok)
 		{
@@ -8317,7 +8579,7 @@ class MCPBridge : Managed
 
 		VectorToArray(hitPosition, hit.pos);
 		VectorToArray(hitNormal, hit.normal);
-		hit.distance = hitFraction * vector.Distance(validation.from, validation.to);
+		hit.distance = vector.Distance(validation.from, hitPosition);
 		if (hitObject)
 		{
 			hit.object_type = hitObject.GetType();

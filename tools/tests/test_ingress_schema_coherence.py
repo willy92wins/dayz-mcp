@@ -51,6 +51,7 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
             "to": [0.0, -5.0, 0.0],
             "method": "bullet",
             "ignore": "player",
+            "uid": "76561198000000000",
             "radius": 0.0,
             "intersect": "ifire",
         },
