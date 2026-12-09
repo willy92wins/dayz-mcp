@@ -188,11 +188,13 @@ from dayz_mcp.supervisor_entry import (
     validate_server_argv,
 )
 from dayz_mcp.session_coordination import (
+    MAX_PRIORITY_REASON_CHARS,
     READ_ONLY_COMMANDS,
     SESSION_TTL_S,
     ClientIdentity,
     command_requires_lease,
     public_audit_stage,
+    validate_ticket_priority,
 )
 from dayz_mcp.steam_preflight import STEAM_APP_VIEW_STALE, observe_app_steam_view
 from dayz_mcp.steam_update_pending import (
@@ -2773,9 +2775,22 @@ class ClientRuntime:
             self._control._clear_matching_lease(held_token)
             await self._finish_carrier_io()
 
-    async def session_acquire(self, purpose: str) -> dict[str, Any]:
+    async def session_acquire(
+        self,
+        purpose: str,
+        *,
+        priority: str = "normal",
+        priority_reason: str | None = None,
+    ) -> dict[str, Any]:
+        if priority == "normal" and priority_reason is None:
+            return await self._control_with_lazy_spawn(
+                self._control.session_acquire, purpose
+            )
         return await self._control_with_lazy_spawn(
-            self._control.session_acquire, purpose
+            self._control.session_acquire,
+            purpose,
+            priority=priority,
+            priority_reason=priority_reason,
         )
 
     async def session_wait(
@@ -2796,12 +2811,19 @@ class ClientRuntime:
         max_wait_s: float | None = None,
         progress_cb: Callable[[float, float | None, str | None], Awaitable[None]]
         | None = None,
+        *,
+        priority: str = "normal",
+        priority_reason: str | None = None,
     ) -> dict[str, Any]:
+        extra: dict[str, Any] = {}
+        if priority != "normal" or priority_reason is not None:
+            extra = {"priority": priority, "priority_reason": priority_reason}
         payload = await self._control_with_lazy_spawn(
             self._control.session_acquire_wait,
             purpose,
             max_wait_s=max_wait_s,
             progress_cb=progress_cb,
+            **extra,
         )
         return await self._release_protected_grant(payload)
 
@@ -2952,13 +2974,17 @@ class ClientRuntime:
         done: bool = False,
         claim: bool = False,
         start_ticket: str | None = None,
+        priority: str = "normal",
+        priority_reason: str | None = None,
     ) -> dict[str, Any]:
         """Ask about the box and the place of this session in its queue.
 
         A leave without a ticket takes out the only place of the session. It is
         for a join whose answer was lost, so it is not sent while another call
         has a place, and it never crosses with a join. The place of the lost
-        join then expires by itself.
+        join then expires by itself. ``priority`` is only read on a join: a
+        priority turn is seated ahead of the waiting normal turns (fb-a2fc),
+        and ``priority_reason`` is what its audit keeps.
         """
 
         place = ticket if isinstance(ticket, str) and ticket else None
@@ -2973,6 +2999,10 @@ class ClientRuntime:
             payload["box_wait_claim"] = True
         if isinstance(start_ticket, str) and start_ticket:
             payload["box_start_ticket"] = start_ticket
+        if wait and place is None and priority == "high":
+            payload["box_priority"] = "high"
+            if isinstance(priority_reason, str) and priority_reason:
+                payload["box_priority_reason"] = priority_reason
         join = wait and place is None
         sweep = done and place is None
         try:
@@ -7204,6 +7234,32 @@ def _parse_on_busy(value: object) -> str:
     return str(value)
 
 
+def _parse_ticket_priority(
+    priority: object, priority_reason: object
+) -> tuple[str, str | None]:
+    """(priority, reason) for a queue request, or bad_args.
+
+    A ``high`` request without a short, non-empty reason never reaches the
+    queue: the reason is what the audit ledger keeps for a turn that overtook
+    other waiters (fb-a2fc).
+    """
+    try:
+        return validate_ticket_priority(priority, priority_reason)
+    except ValueError as error:
+        if str(error) == "priority_reason_required":
+            raise ToolError(
+                "bad_args: priority='high' needs a non-empty priority_reason"
+            ) from None
+        if str(error) == "bad_priority_reason":
+            raise ToolError(
+                "bad_args: priority_reason must be a string of at most "
+                f"{MAX_PRIORITY_REASON_CHARS} characters"
+            ) from None
+        raise ToolError(
+            "bad_args: priority must be 'normal' or 'high'"
+        ) from None
+
+
 def _parse_client_start_budget_s(value: object) -> float | None:
     """Validate the startup budget at the WIRE, which is where the frontier is.
 
@@ -7640,8 +7696,15 @@ async def execute_wait_for_box(
     poll_interval_s: float | None = None,
     abort_if: Callable[[dict[str, Any]], object] | None = None,
     until: float | None = None,
+    priority: str = "normal",
+    priority_reason: str | None = None,
 ) -> dict[str, Any]:
     """Wait until the box is free and this waiter is FIFO head.
+
+    ``priority="high"`` joins the shared FIFO ahead of its waiting normal
+    turns (never of a claimed head): the ticket is seated there, and every
+    retry of this wait reuses it. ``priority_reason`` travels with the join and
+    is what the daemon's audit keeps for the turn. It changes nothing else.
 
     Probes under ``tool_lock`` and sleeps outside it, same rule as
     ``wait_for`` / ``ui_dialog``. Does not take a lease and does not
@@ -7745,8 +7808,15 @@ async def execute_wait_for_box(
                     # The lock was held past the end: no join out of budget.
                     return out_of_time()
                 unseen = ticket is None
+                join_kwargs: dict[str, Any] = {"wait": True, "ticket": ticket}
+                if priority == "high":
+                    # Only a priority join names the new keys: a double without
+                    # them keeps working for the default turn.
+                    join_kwargs["priority"] = "high"
+                    if priority_reason is not None:
+                        join_kwargs["priority_reason"] = priority_reason
                 join_task = asyncio.create_task(
-                    client.session_box_status(wait=True, ticket=ticket)
+                    client.session_box_status(**join_kwargs)
                 )
                 try:
                     status = await asyncio.shield(join_task)
@@ -8224,9 +8294,16 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             _registered_tool_names.update(tool.name for tool in await app.list_tools())
         return frozenset(_registered_tool_names)
 
-    async def _session_ticket_open(purpose: str) -> dict[str, Any]:
+    async def _session_ticket_open(
+        purpose: str,
+        priority: str = "normal",
+        priority_reason: str | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(purpose, str) or not purpose.strip():
             raise ToolError("bad_purpose")
+        priority, priority_reason = _parse_ticket_priority(
+            priority, priority_reason
+        )
         client = _client_runtime()
         steam_view = await _observe_steam_app_view()
         steam_update = await _observe_steam_update_pending()
@@ -8234,7 +8311,12 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             return _profile_ok_next_step(
                 _annotate_steam_app_view(
                     _annotate_steam_update_pending(
-                        await client.session_acquire(purpose.strip()), steam_update
+                        await client.session_acquire(
+                            purpose.strip(),
+                            priority=priority,
+                            priority_reason=priority_reason,
+                        ),
+                        steam_update,
                     ),
                     steam_view,
                 ),
@@ -8277,7 +8359,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "Neither holds an HTTP worker. Wait up to retry_after_s before "
             "calling again; about once a second is enough, and do not retry "
             "immediately. op=cancel: cancel this client's exact queued FIFO "
-            "ticket."
+            "ticket. op=open takes priority='high' (default 'normal') to be "
+            "seated ahead of the waiting normal tickets, FIFO among priority "
+            "ones; high needs a short priority_reason, which the audit keeps. "
+            "Nothing is preempted: a live lease or run always ends on its own."
         )
     )
     async def session_ticket(
@@ -8285,6 +8370,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         purpose: str = "",
         ticket: str = "",
         timeout_s: StrictFloat = 30.0,
+        priority: StrictStr = "normal",
+        priority_reason: StrictStr | None = None,
     ) -> dict[str, Any]:
         if op == "open":
             if ticket != "":
@@ -8293,16 +8380,20 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 )
             if timeout_s != 30.0:
                 raise ToolError("bad_args: timeout_s only applies to op=wait")
-            return await _session_ticket_open(purpose)
+            return await _session_ticket_open(purpose, priority, priority_reason)
         if op == "wait":
             if purpose != "":
                 raise ToolError("bad_args: purpose only applies to op=open")
+            if priority != "normal" or priority_reason is not None:
+                raise ToolError("bad_args: priority only applies to op=open")
             return await _session_ticket_wait(ticket, timeout_s)
         if op == "cancel":
             if purpose != "":
                 raise ToolError("bad_args: purpose only applies to op=open")
             if timeout_s != 30.0:
                 raise ToolError("bad_args: timeout_s only applies to op=wait")
+            if priority != "normal" or priority_reason is not None:
+                raise ToolError("bad_args: priority only applies to op=open")
             return await _session_ticket_cancel(ticket)
         raise ToolError(_bad_args("op", op, "be one of open, wait or cancel"))
 
@@ -8311,16 +8402,24 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "Preferred: use this, not session_ticket(op=open). Wait in the FIFO until "
             "this request acquires the lease or its maximum wait expires; "
             "never returns a queued result. "
+            "priority='high' (default 'normal') seats the request ahead of the "
+            "waiting normal tickets, FIFO among priority ones, and needs a short "
+            "priority_reason for the audit; it preempts no lease or run. "
             f"{_lease_renewal_contract(config.session_ttl_s)}"
         )
     )
     async def session_acquire_wait(
         purpose: str,
         max_wait_s: StrictFloat | None = None,
+        priority: StrictStr = "normal",
+        priority_reason: StrictStr | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         if not isinstance(purpose, str) or not purpose.strip():
             raise ToolError("bad_purpose")
+        priority, priority_reason = _parse_ticket_priority(
+            priority, priority_reason
+        )
         if max_wait_s is None:
             validated_wait = None
         else:
@@ -8344,7 +8443,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         steam_update = await _observe_steam_update_pending()
         async with client.tool_lock:
             payload = await client.session_acquire_wait(
-                purpose.strip(), validated_wait, report
+                purpose.strip(),
+                validated_wait,
+                report,
+                priority=priority,
+                priority_reason=priority_reason,
             )
         # tools/list_changed for the revealed catalog is sent by
         # _install_catalog_change_notice once this call returns.
@@ -8612,6 +8715,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "sleeping). on_busy=\"queue\" waits in that FIFO (wait_for_box_s "
             "when >0, else the 600s cap) instead of failing at once; busy "
             "rejections include queue_offer, or null when waiting cannot help. "
+            "priority=\"high\" (default \"normal\") joins that FIFO ahead of its "
+            "waiting normal turns, FIFO among priority ones, and needs a short "
+            "priority_reason for the audit; it evicts nothing and interrupts no "
+            "live run. "
             "A refusal over a DayZ another MCP instance launched, and its "
             "queue_offer, carry foreign_holder {instance, holder, purpose, "
             "run_id, since} when that instance's record matches it; holder and "
@@ -8779,6 +8886,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         client_start_budget_s: StrictFloat | StrictInt | None = None,
         on_busy: StrictStr = "fail",
         focus: StrictStr = "keep",
+        priority: StrictStr = "normal",
+        priority_reason: StrictStr | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         caller_stale = await _observe_caller_tool_registry_stale(
@@ -8796,6 +8905,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         budget_s = _parse_client_start_budget_s(client_start_budget_s)
         wait_s = _parse_wait_for_box_s(wait_for_box_s)
         on_busy = _parse_on_busy(on_busy)
+        priority, priority_reason = _parse_ticket_priority(
+            priority, priority_reason
+        )
         # Refuse before queue admission or takeover. The sealed request parser
         # also enforces this restriction for non-MCP callers and the worker.
         if navmesh_data_server and (mode != "server" or pack_only):
@@ -9075,7 +9187,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
 
                 box_wait_deadline = clock() + wait_budget
                 waited = await execute_wait_for_box(
-                    client, wait_budget, abort_if=abort
+                    client,
+                    wait_budget,
+                    abort_if=abort,
+                    priority=priority,
+                    priority_reason=priority_reason,
                 )
                 ticket = waited.get("ticket")
                 box_ticket = ticket if isinstance(ticket, str) else None
@@ -9382,6 +9498,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     abort_if=abort,
                     time_fn=clock,
                     until=box_wait_deadline,
+                    priority=priority,
+                    priority_reason=priority_reason,
                 )
                 ticket = waited.get("ticket")
                 box_ticket = ticket if isinstance(ticket, str) else None

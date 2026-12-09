@@ -513,6 +513,8 @@ class RuntimeStateTest(unittest.TestCase):
                             "session": "public-b",
                             "created_at_monotonic": 2.0,
                             "touched_at_monotonic": 3.0,
+                            # fb-a2fc R2: a normal turn carries no priority key,
+                            # so the ticket is what an older build writes.
                         }
                     ],
                 },

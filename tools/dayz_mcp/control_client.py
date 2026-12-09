@@ -16,7 +16,7 @@ from typing import Awaitable, Callable, Iterator
 from dayz_mcp import accredited_daemon_transport as transport
 from dayz_mcp import daemon_credential, host_config, window_foreground
 from dayz_mcp.daemon_policy_contract import AccreditedDaemonPolicy
-from dayz_mcp.session_coordination import public_audit_stage
+from dayz_mcp.session_coordination import public_audit_stage, validate_ticket_priority
 
 
 _monotonic = time.monotonic
@@ -782,9 +782,20 @@ class ControlClient:
             self.active_operation_id = operation_id
             self.state = "NEW"
 
-    async def session_acquire(self, purpose: str) -> dict[str, object]:
+    async def session_acquire(
+        self,
+        purpose: str,
+        priority: str | None = None,
+        priority_reason: str | None = None,
+    ) -> dict[str, object]:
         if not isinstance(purpose, str) or not purpose:
             raise ValueError("invalid_session_purpose")
+        try:
+            priority, priority_reason = validate_ticket_priority(
+                priority, priority_reason
+            )
+        except ValueError as error:
+            raise ValueError(str(error)) from error
         returned = False
         primary: BaseException | None = None
         async with self._transition_lock:
@@ -839,9 +850,16 @@ class ControlClient:
                 operation_id = str(uuid.uuid4())
                 self._begin_operation(operation_id)
             try:
+                acquire_payload: dict[str, object] = {
+                    "purpose": purpose,
+                    "operation_id": operation_id,
+                    "priority": priority,
+                }
+                if priority_reason is not None:
+                    acquire_payload["priority_reason"] = priority_reason
                 response = await self._session_call(
                     "/session/acquire",
-                    {"purpose": purpose, "operation_id": operation_id},
+                    acquire_payload,
                 )
                 if has_existing_session:
                     with self._state_lock:
@@ -1163,9 +1181,18 @@ class ControlClient:
         max_wait_s: float | None = None,
         progress_cb: Callable[[float, float | None, str | None], Awaitable[None]]
         | None = None,
+        *,
+        priority: str | None = None,
+        priority_reason: str | None = None,
     ) -> dict[str, object]:
         if not isinstance(purpose, str) or not purpose:
             raise ValueError("invalid_session_purpose")
+        try:
+            priority, priority_reason = validate_ticket_priority(
+                priority, priority_reason
+            )
+        except ValueError as error:
+            raise ValueError(str(error)) from error
         if max_wait_s is not None and (
             not isinstance(max_wait_s, (int, float))
             or isinstance(max_wait_s, bool)
@@ -1181,9 +1208,16 @@ class ControlClient:
             await self._reconcile_idle_session_locked()
             self._begin_operation(operation_id)
             try:
+                enqueue_payload: dict[str, object] = {
+                    "purpose": purpose,
+                    "operation_id": operation_id,
+                    "priority": priority,
+                }
+                if priority_reason is not None:
+                    enqueue_payload["priority_reason"] = priority_reason
                 response = await self._session_call(
                     "/session/enqueue",
-                    {"purpose": purpose, "operation_id": operation_id},
+                    enqueue_payload,
                 )
                 ticket = response.get("ticket")
                 if (

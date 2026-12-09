@@ -78,6 +78,7 @@ from dayz_mcp.session_coordination import (
     SessionCoordinator,
     command_requires_lease,
     public_audit_stage,
+    validate_ticket_priority,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -10788,7 +10789,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "bad_operation_id"})
                 return
             status, payload = coordination.acquire(
-                client, purpose.strip(), operation_id
+                client,
+                purpose.strip(),
+                operation_id,
+                priority=body.get("priority", "normal"),
+                priority_reason=body.get("priority_reason"),
             )
         elif action == "enqueue":
             purpose = body.get("purpose")
@@ -10796,7 +10801,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "bad_purpose"})
                 return
             status, payload = coordination.enqueue(
-                client, purpose.strip(), body.get("operation_id")
+                client,
+                purpose.strip(),
+                body.get("operation_id"),
+                priority=body.get("priority", "normal"),
+                priority_reason=body.get("priority_reason"),
             )
         elif action == "wait":
             timeout_s = body.get("timeout_s", 30.0)
@@ -10851,6 +10860,19 @@ class Handler(BaseHTTPRequestHandler):
                     client, start_ticket, operation_id=lease_id
                 )
             if wait_flag or done_flag or claim_flag or ticket:
+                # The level is validated like every other queue entry: a
+                # non-string (a list, a dict), a level this build does not know,
+                # or a ``high`` without its reason is ``bad_args``, never a
+                # silent normal turn.
+                try:
+                    box_priority, box_priority_reason = validate_ticket_priority(
+                        body.get("box_priority", "normal"),
+                        body.get("box_priority_reason"),
+                        allow_missing=False,
+                    )
+                except ValueError:
+                    self._json(400, {"error": "bad_args"})
+                    return
                 try:
                     payload.update(
                         coordination.box_wait_touch(
@@ -10858,6 +10880,8 @@ class Handler(BaseHTTPRequestHandler):
                             ticket,
                             done=done_flag,
                             claim=claim_flag,
+                            priority=box_priority,
+                            priority_reason=box_priority_reason,
                         )
                     )
                 except OSError:
