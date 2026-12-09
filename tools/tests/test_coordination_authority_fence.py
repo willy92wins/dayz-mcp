@@ -275,15 +275,25 @@ class Bug046GrantAuthorityFenceTests(unittest.TestCase):
                     if event.get("event") == "session_grant_revoked"
                 ]
                 self.assertEqual(len(revoked), 1, events)
-                self.assertTrue(
-                    any(
-                        event.get("failure") == "coordination_changed"
-                        for event in wal.events
-                        if event.get("callback")
-                        in {"revision_transition", "completed_transition"}
-                    ),
-                    wal.events,
-                )
+                # fb-8081: a drift that lands on the "completed" transition
+                # finds the marker already published, and the closed store
+                # table forbids marking it (completed -> completed keeps phase
+                # and failure unchanged). The drift is then carried by the
+                # revocation event and the cleared marker, not by a transition.
+                marked = [
+                    event
+                    for event in wal.events
+                    if event.get("callback")
+                    in {"revision_transition", "completed_transition"}
+                    and event.get("failure") == "coordination_changed"
+                ]
+                if boundary == "completed_transition":
+                    self.assertEqual(marked, [], wal.events)
+                    self.assertIn({"callback": "clear"}, wal.events)
+                    # The snapshot persisted last before the clear is the revoked one.
+                    self.assertIsNone(wal.snapshots[-1]["active"], wal.snapshots[-1])
+                else:
+                    self.assertTrue(marked, wal.events)
 
     def test_cancel_at_any_wal_boundary_is_revisioned_and_durably_revoked(self) -> None:
         for boundary in self._BOUNDARIES:
@@ -326,15 +336,25 @@ class Bug046GrantAuthorityFenceTests(unittest.TestCase):
                     if event.get("event") == "session_grant_revoked"
                 ]
                 self.assertEqual(len(revoked), 1, events)
-                self.assertTrue(
-                    any(
-                        event.get("failure") == "coordination_changed"
-                        for event in wal.events
-                        if event.get("callback")
-                        in {"revision_transition", "completed_transition"}
-                    ),
-                    wal.events,
-                )
+                # fb-8081: a drift that lands on the "completed" transition
+                # finds the marker already published, and the closed store
+                # table forbids marking it (completed -> completed keeps phase
+                # and failure unchanged). The drift is then carried by the
+                # revocation event and the cleared marker, not by a transition.
+                marked = [
+                    event
+                    for event in wal.events
+                    if event.get("callback")
+                    in {"revision_transition", "completed_transition"}
+                    and event.get("failure") == "coordination_changed"
+                ]
+                if boundary == "completed_transition":
+                    self.assertEqual(marked, [], wal.events)
+                    self.assertIn({"callback": "clear"}, wal.events)
+                    # The snapshot persisted last before the clear is the revoked one.
+                    self.assertIsNone(wal.snapshots[-1]["active"], wal.snapshots[-1])
+                else:
+                    self.assertTrue(marked, wal.events)
 
     def test_pending_wal_is_not_claimable_while_next_acquire_queues(self) -> None:
         wal = _BlockingWalBoundary()

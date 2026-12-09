@@ -4549,11 +4549,27 @@ class SessionCoordinator:
             )
         compensation_marked = compensation_armed
         if self._fault_arm is not None and self._wal_marker is not None:
-            compensation_marked = self._transition_wal_locked(
-                state=str(self._wal_marker["state"]),
-                phase="coordination_changed",
-                failure="coordination_changed",
-            )
+            marker_state = str(self._wal_marker["state"])
+            if marker_state == "completed":
+                # The WAL already published its snapshot (fb-8081): the bump
+                # that made _finish_wal_after_publish_locked answer
+                # "coordination_changed" (a reaper's note_run_reaped, any
+                # _bump_revision_locked in the window) landed after the marker
+                # reached "completed". The closed store table only allows
+                # "completed" -> "completed" with phase/failure unchanged, so
+                # there is no "coordination_changed" left to mark here; asking
+                # for it would latch compensation_failed and block the box.
+                # Nothing is skipped: the revocation below, the requeue and the
+                # _finish_wal_after_publish_locked call after them still run,
+                # and that finish re-fences, persists the revoked snapshot and
+                # clears the marker.
+                compensation_marked = True
+            else:
+                compensation_marked = self._transition_wal_locked(
+                    state=marker_state,
+                    phase="coordination_changed",
+                    failure="coordination_changed",
+                )
 
         revoked = write_revocation()
         changed = False
