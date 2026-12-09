@@ -298,6 +298,99 @@ def install_dayz_test_v1(*, expected_sha256: str) -> str:
     )
 
 
+def _replace_transition_locked(
+    *,
+    registry_path: Path,
+    receipts_path: Path,
+    bundle: Path,
+    expected_sha256: str,
+    fail_at: str | None = None,
+) -> str:
+    """CAS, receipts and ReplaceFileW for an already-held exclusive lock.
+
+    Renovation builds the new bundle while holding the registry lock, so it
+    cannot go through ``_replace_transition`` (which takes that lock itself,
+    and the shared lock a producer holds is what a new run would need). This is
+    the same body, unchanged: same validation of the bundle, same CAS, same
+    receipt chain, same single ReplaceFileW, same recovery of a prepared
+    receipt.
+    """
+    if not _valid_sha(expected_sha256) or fail_at not in {
+        None,
+        "before_apply",
+        "after_apply",
+    }:
+        _invalid("invalid_launcher_registry_update")
+    entry = _validated_entry(bundle)
+    current_raw, current_identity = _read_pinned(registry_path)
+    current_sha = _sha256(current_raw)
+    _recover_prepared(receipts_path, current_sha, current_identity)
+    if current_sha != expected_sha256:
+        _invalid("launcher_registry_cas_mismatch")
+    current_entries = launcher_registry._parse_launcher_registry(
+        current_raw.decode("utf-8")
+    )
+    retained = [item for item in current_entries if item["id"] != "dayz-test-v1"]
+    if len(retained) == len(current_entries):
+        _invalid("launcher_registry_version_not_installed")
+    target_payload = {"format_version": 1, "launchers": [*retained, entry]}
+    launcher_registry._validate_launcher_registry_payload(target_payload)
+    target_raw = _canonical(target_payload)
+    target_sha = _sha256(target_raw)
+    if target_sha == current_sha:
+        _invalid("launcher_registry_replace_unchanged")
+
+    receipts_path.mkdir(parents=True, exist_ok=True)
+    launcher_registry._reject_path_name_surrogates(
+        receipts_path, error_code="invalid_launcher_registry_receipts"
+    )
+    transaction = receipts_path / str(uuid.uuid4())
+    transaction.mkdir()
+    backup_path = transaction / "from-registry.json"
+    _write_create_only(backup_path, current_raw)
+    temporary = registry_path.with_name(
+        f".{registry_path.name}.tmp.{uuid.uuid4()}"
+    )
+    try:
+        to_identity = _write_create_only(temporary, target_raw)
+        prepared: dict[str, object] = {
+            "format_version": 1,
+            "from_identity": current_identity,
+            "from_sha256": current_sha,
+            "outcome": "prepared",
+            "to_identity": to_identity,
+            "to_sha256": target_sha,
+        }
+        _write_create_only(transaction / "prepared.json", _receipt_bytes(prepared))
+        before_replace_raw, before_replace_identity = _read_pinned(registry_path)
+        if (
+            before_replace_raw != current_raw
+            or before_replace_identity != current_identity
+        ):
+            _invalid("launcher_registry_cas_mismatch")
+        if fail_at == "before_apply":
+            _invalid("launcher_registry_injected_failure")
+        _replace(registry_path, temporary)
+        installed_raw, installed_identity = _read_pinned(registry_path)
+        if (
+            installed_raw != target_raw
+            or _sha256(installed_raw) != target_sha
+            or installed_identity != to_identity
+        ):
+            _invalid("launcher_registry_install_verification_failed")
+        if fail_at == "after_apply":
+            _invalid("launcher_registry_injected_failure")
+        committed: dict[str, object] = {
+            **prepared,
+            "outcome": "committed",
+            "prepared_sha256": _sha256(_receipt_bytes(prepared)),
+        }
+        _write_create_only(transaction / "committed.json", _receipt_bytes(committed))
+        return target_sha
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _replace_transition(
     *,
     registry_path: Path,
@@ -317,75 +410,14 @@ def _replace_transition(
         "after_apply",
     }:
         _invalid("invalid_launcher_registry_update")
-    entry = _validated_entry(bundle)
     with acquire_registry_lock_with_retry(exclusive=True, path=lock_path):
-        current_raw, current_identity = _read_pinned(registry_path)
-        current_sha = _sha256(current_raw)
-        _recover_prepared(receipts_path, current_sha, current_identity)
-        if current_sha != expected_sha256:
-            _invalid("launcher_registry_cas_mismatch")
-        current_entries = launcher_registry._parse_launcher_registry(
-            current_raw.decode("utf-8")
+        return _replace_transition_locked(
+            registry_path=registry_path,
+            receipts_path=receipts_path,
+            bundle=bundle,
+            expected_sha256=expected_sha256,
+            fail_at=fail_at,
         )
-        retained = [item for item in current_entries if item["id"] != "dayz-test-v1"]
-        if len(retained) == len(current_entries):
-            _invalid("launcher_registry_version_not_installed")
-        target_payload = {"format_version": 1, "launchers": [*retained, entry]}
-        launcher_registry._validate_launcher_registry_payload(target_payload)
-        target_raw = _canonical(target_payload)
-        target_sha = _sha256(target_raw)
-        if target_sha == current_sha:
-            _invalid("launcher_registry_replace_unchanged")
-
-        receipts_path.mkdir(parents=True, exist_ok=True)
-        launcher_registry._reject_path_name_surrogates(
-            receipts_path, error_code="invalid_launcher_registry_receipts"
-        )
-        transaction = receipts_path / str(uuid.uuid4())
-        transaction.mkdir()
-        backup_path = transaction / "from-registry.json"
-        _write_create_only(backup_path, current_raw)
-        temporary = registry_path.with_name(
-            f".{registry_path.name}.tmp.{uuid.uuid4()}"
-        )
-        try:
-            to_identity = _write_create_only(temporary, target_raw)
-            prepared = {
-                "format_version": 1,
-                "from_identity": current_identity,
-                "from_sha256": current_sha,
-                "outcome": "prepared",
-                "to_identity": to_identity,
-                "to_sha256": target_sha,
-            }
-            _write_create_only(transaction / "prepared.json", _receipt_bytes(prepared))
-            before_replace_raw, before_replace_identity = _read_pinned(registry_path)
-            if (
-                before_replace_raw != current_raw
-                or before_replace_identity != current_identity
-            ):
-                _invalid("launcher_registry_cas_mismatch")
-            if fail_at == "before_apply":
-                _invalid("launcher_registry_injected_failure")
-            _replace(registry_path, temporary)
-            installed_raw, installed_identity = _read_pinned(registry_path)
-            if (
-                installed_raw != target_raw
-                or _sha256(installed_raw) != target_sha
-                or installed_identity != to_identity
-            ):
-                _invalid("launcher_registry_install_verification_failed")
-            if fail_at == "after_apply":
-                _invalid("launcher_registry_injected_failure")
-            committed = {
-                **prepared,
-                "outcome": "committed",
-                "prepared_sha256": _sha256(_receipt_bytes(prepared)),
-            }
-            _write_create_only(transaction / "committed.json", _receipt_bytes(committed))
-            return target_sha
-        finally:
-            temporary.unlink(missing_ok=True)
 
 
 def replace_dayz_test_v1(*, expected_sha256: str) -> str:
@@ -798,6 +830,20 @@ def _parser() -> argparse.ArgumentParser:
     install.add_argument("--expected-sha256", required=True)
     replace = commands.add_parser("replace-dayz-test-v1")
     replace.add_argument("--expected-sha256", required=True)
+    renew = commands.add_parser(
+        "renew-native",
+        help=(
+            "Rebuild and re-seal the bundle after a Steam update that only "
+            "changed the signed externals (human path, outside the app)"
+        ),
+    )
+    renew.add_argument("--dry-run", action="store_true")
+    renew.add_argument("--json", action="store_true")
+    renew.add_argument(
+        "--reason",
+        default="operator renew-native",
+        help="Recorded in the audit event",
+    )
     commands.add_parser("rollback-last")
     commands.add_parser("bootstrap")
     return parser
@@ -814,6 +860,28 @@ def _cas_hash_argument(value: str) -> str:
     return stripped.upper() if stripped.isascii() else stripped
 
 
+def _print_renewal_negative(
+    body: dict[str, object], *, json_output: bool, code: int = 3
+) -> int:
+    """Print a refused/incomplete renewal and return the exit code for it.
+
+    ``--json`` prints the same body the endpoint would answer, so a script can
+    branch on ``status``/``reason`` without parsing prose.
+    """
+    if json_output:
+        print(json.dumps(body, separators=(",", ":"), sort_keys=True))
+    else:
+        print(
+            "status={status} reason={reason} phase={phase} next_step={next_step}".format(
+                status=body.get("status"),
+                reason=body.get("reason"),
+                phase=body.get("phase"),
+                next_step=body.get("next_step"),
+            )
+        )
+    return code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
@@ -825,6 +893,56 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = replace_dayz_test_v1(
                 expected_sha256=_cas_hash_argument(args.expected_sha256)
             )
+        elif args.command == "renew-native":
+            # Lazy import: the renewal module composes this one, so importing it
+            # at module scope would close the cycle.
+            from dayz_mcp import native_bundle_renewal
+
+            try:
+                outcome = native_bundle_renewal.renew(
+                    reason=args.reason, dry_run=bool(args.dry_run)
+                )
+            except native_bundle_renewal.RenewalRefused as refused:
+                return _print_renewal_negative(
+                    {
+                        "status": "refused",
+                        "reason": refused.reason,
+                        "drifted_count": len(refused.drifted),
+                        "drifted": [str(item.get("rel")) for item in refused.drifted],
+                        "next_step": "See tools/README-mcp.md step 9 (manual recipe).",
+                    },
+                    json_output=bool(args.json),
+                )
+            except native_bundle_renewal.RenewalIncomplete as incomplete:
+                return _print_renewal_negative(
+                    {
+                        "status": "incomplete",
+                        "reason": incomplete.reason,
+                        "phase": incomplete.phase,
+                        "before": incomplete.before,
+                        "after": incomplete.after,
+                        "next_step": (
+                            "The bundle is new and the registry still names the "
+                            "old one: rerun replace-dayz-test-v1 "
+                            "--expected-sha256 "
+                            f"{incomplete.after or incomplete.before}."
+                        ),
+                    },
+                    json_output=bool(args.json),
+                )
+            if args.json:
+                print(json.dumps(outcome, separators=(",", ":"), sort_keys=True))
+            else:
+                print(
+                    "status={status} reason={reason} drifted={drifted}".format(
+                        status=outcome.get("status"),
+                        reason=outcome.get("reason"),
+                        drifted=outcome.get("drifted_count", 0),
+                    )
+                )
+            # Refused/incomplete is an honest non-zero: a script can branch on
+            # it without parsing prose. dry-run never builds, so its verdict is 0.
+            return 0 if outcome.get("status") in {"renewed", "already_fresh", "renewable"} else 3
         elif args.command == "bootstrap":
             result = bootstrap_registry()
             print(
@@ -833,7 +951,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             result = rollback_last_registry_transition()
-    except BaseException as error:
+    except Exception as error:
+        if getattr(args, "json", False) and args.command == "renew-native":
+            # Same shape as the other negatives: the report said --json always
+            # answers JSON.
+            return _print_renewal_negative(
+                {
+                    "status": "failed",
+                    "reason": type(error).__name__,
+                    "next_step": "launcher registry update failed; see the traceback above.",
+                },
+                json_output=True,
+                code=1,
+            )
         print(f"launcher registry update failed: {type(error).__name__}: {error}")
         return 1
     print(result)

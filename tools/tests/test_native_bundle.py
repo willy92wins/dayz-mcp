@@ -1700,5 +1700,87 @@ class AddonTreeSteamDllTest(unittest.TestCase):
             self.assertFalse(authenticode.is_valve_signed(str(module)))
 
 
+class SignerJournalTest(unittest.TestCase):
+    """The observed-signer baseline the renewal compares against."""
+
+    def _load(self, root: Path, externals, journal: Path, *, drift: str | None = None):
+        entry = launcher_registry._create_registry_entry_for_test(
+            "dayz-test-v1", root, "dayz-test-launcher.exe"
+        )
+        with patch.object(
+            native_bundle,
+            "_external_paths",
+            return_value=frozenset(
+                ntpath.normcase(str(path)) for path in externals
+            ),
+        ), patch.object(
+            native_bundle, "signer_journal_path", return_value=journal
+        ), patch.object(
+            native_bundle, "signer_subject", side_effect=lambda path: None
+        ):
+            with launcher_registry._open_registry_entry_for_test(entry) as opened:
+                if drift is not None:
+                    Path(drift).write_bytes(b"tampered-after-seal")
+                with native_bundle.load_verified_bundle(opened) as verified:
+                    return verified.manifest_sha256
+
+    def test_a_successful_load_records_every_external_bound_to_the_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "bundle"
+            externals = _write_loadable_bundle(root, base / "externals")
+            journal = base / "launcher-signers.json"
+            manifest_sha = self._load(root, externals, journal)
+            document = json.loads(journal.read_text(encoding="utf-8"))
+            self.assertEqual(document["format_version"], 1)
+            self.assertEqual(
+                set(document["entries"]),
+                {ntpath.normcase(str(path)) for path in externals},
+            )
+            for row in document["entries"].values():
+                self.assertEqual(row["sealed_sha256"], manifest_sha)
+                self.assertIsNone(row["subject"])
+                self.assertIn("T", row["observed_at"])
+
+    def test_a_failed_load_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "bundle"
+            externals = _write_loadable_bundle(root, base / "externals")
+            journal = base / "launcher-signers.json"
+            with self.assertRaises(ValueError):
+                self._load(root, externals, journal, drift=str(externals[0]))
+            self.assertFalse(journal.exists())
+
+    def test_a_second_load_of_the_same_manifest_does_not_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "bundle"
+            externals = _write_loadable_bundle(root, base / "externals")
+            journal = base / "launcher-signers.json"
+            self._load(root, externals, journal)
+            first = journal.stat().st_mtime_ns
+            probe = []
+            with patch.object(
+                native_bundle,
+                "signer_subject",
+                side_effect=lambda path: probe.append(path) or None,
+            ):
+                self._load(root, externals, journal)
+            self.assertEqual(journal.stat().st_mtime_ns, first)
+            self.assertEqual(probe, [])
+
+    def test_a_malformed_journal_reads_as_no_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            journal = Path(temporary) / "launcher-signers.json"
+            journal.write_bytes(b"{not json")
+            self.assertEqual(native_bundle.read_signer_journal(journal), {})
+            journal.write_text(
+                json.dumps({"format_version": 1, "entries": {"x": {"subject": 5}}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(native_bundle.read_signer_journal(journal), {})
+
+
 if __name__ == "__main__":
     unittest.main()

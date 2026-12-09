@@ -37,6 +37,7 @@ from dayz_mcp import (
     loadout,
     loot_los_cone,
     mod_adapters,
+    native_bundle_renewal,
     orphan_guard,
     pinned_keyfile,
     player_move,
@@ -408,7 +409,13 @@ ADMIN_ROUTES = {
     "/admin/reconcile": "reconcile",
     "/admin/audit-repair": "audit-repair",
     "/admin/lifecycle-recovery-repair": "lifecycle-recovery-repair",
+    # Renewal after a Steam update is an ordinary repair, not a launch: it is
+    # allowed under the live profile (that is exactly the host that needs it).
+    "/admin/renew-native-launcher": "renew-native-launcher",
 }
+# Must match native_bundle_renewal.CONFIRMATION; kept as a literal so the
+# handler can reject a bad confirmation without importing the renewal module.
+_RENEW_CONFIRMATION = "RENEW dayz-test-v1"
 MAX_QUEUE = 64
 # Unconsumed /result rows. /await defaults to remove=0, so COMMAND_TTL_S
 # (pending commands) does not bound this dict. 4x MAX_QUEUE holds four full
@@ -11179,6 +11186,106 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._json(400, {"error": "bad_args"})
 
+    def _handle_renew_native_launcher(
+        self, body: dict[str, object], reason: str
+    ) -> None:
+        """POST /admin/renew-native-launcher: rebuild and replace under a lock.
+
+        Runs on this handler's thread. The daemon is a ThreadingHTTPServer and
+        one renewal at a time is exactly what the registry lock enforces; a
+        second request waits on that lock and finds the bundle already fresh.
+        """
+        if body.get("confirmation") != _RENEW_CONFIRMATION:
+            self._json(403, {"error": "confirmation_required"})
+            return
+        dry_run = body.get("dry_run", False)
+        if not isinstance(dry_run, bool):
+            self._json(400, {"error": "invalid_dry_run"})
+            return
+
+        generation = getattr(self.state, "daemon_generation", None)
+
+        def audit(event: dict[str, object]) -> None:
+            record = dict(event)
+            if isinstance(generation, str) and generation:
+                record["daemon_generation"] = generation
+            writer = getattr(self.state, "audit_writer", None)
+            write = getattr(writer, "write", None)
+            if not callable(write):
+                return
+            try:
+                write(record)
+            except Exception:
+                # Best effort by contract: audit never decides a renewal.
+                pass
+
+        try:
+            result = native_bundle_renewal.renew(
+                reason=reason.strip(),
+                dry_run=dry_run,
+                session=lambda: _renewal_session_blocker(
+                    self.state, body.get("identity")
+                ),
+                audit=audit,
+            )
+        except native_bundle_renewal.RenewalRefused as refused:
+            reason = _renewal_wire_token(refused.reason, "renewal_refused")
+            self._json(
+                409,
+                {
+                    "status": "refused",
+                    "reason": reason,
+                    "drifted_count": len(refused.drifted),
+                    # Basenames only: the body crosses the wire.
+                    "drifted": [
+                        str(item.get("rel")) for item in refused.drifted
+                    ],
+                    "next_step": _renewal_next_step(reason),
+                },
+            )
+            return
+        except native_bundle_renewal.RenewalIncomplete as incomplete:
+            reason = _renewal_wire_token(incomplete.reason, "replace_incomplete")
+            self._json(
+                503,
+                {
+                    "status": "incomplete",
+                    "reason": reason,
+                    "phase": incomplete.phase,
+                    "before": incomplete.before,
+                    "after": incomplete.after,
+                    "next_step": (
+                        "The bundle is new and the registry still names the old "
+                        "one. Rerun replace-dayz-test-v1 --expected-sha256 "
+                        f"{incomplete.after or incomplete.before} with the "
+                        "exclusive lock free (no live run)."
+                    ),
+                },
+            )
+            return
+        except Exception as error:
+            # A lock timeout, an unreadable registry or anything else this
+            # handler did not foresee: answer with a token, never drop the
+            # connection. The local text stays in the daemon log.
+            self._log(
+                f"HTTP_ADMIN renew-native-launcher error "
+                f"type={type(error).__name__}"
+            )
+            self._json(
+                500,
+                {
+                    "status": "failed",
+                    "reason": "renewal_failed",
+                    "next_step": (
+                        "Read the daemon log for the local detail, then retry "
+                        "launcher_renew or the manual recipe in "
+                        "tools/README-mcp.md step 9."
+                    ),
+                },
+            )
+            return
+        self._json(200, result)
+
     def _handle_admin(self, action: str) -> None:
         # B4 round 2: /admin/reconcile and
         # /admin/lifecycle-recovery-repair are external HTTP entry points
@@ -11198,6 +11305,9 @@ class Handler(BaseHTTPRequestHandler):
         reason = body.get("reason")
         if not isinstance(reason, str) or not reason.strip():
             self._json(400, {"error": "invalid_reason"})
+            return
+        if action == "renew-native-launcher":
+            self._handle_renew_native_launcher(body, reason)
             return
         if action == "audit-repair":
             fault_id = body.get("fault_id")
@@ -11606,6 +11716,131 @@ def _repair_lifecycle_recovery_fault(
     if not coordinator.complete_lifecycle_recovery_fault(fault_id):
         return 409, {"error": "lifecycle_recovery_cas_conflict"}
     return 200, {"repaired": True, "fault_id": fault_id}
+
+
+_RENEWAL_NEXT_STEPS = {
+    "already_fresh": "Nothing to renew: every sealed external matches. Retry dayz_test_run.",
+    "no_signer_baseline": (
+        "No signer baseline exists for this bundle yet. Run dayz_test_run once "
+        "against the current installed bundle: a successful load records every "
+        "external's signer, so the next Steam update can be renewed automatically."
+    ),
+    "signer_unknown": (
+        "The drifted file has no baseline row (a bundle installed before this "
+        "feature, or a file added to the closure). Use the manual recipe in "
+        "tools/README-mcp.md step 9: build_native_launcher.py --offline "
+        "--verify-reproducible, then replace-dayz-test-v1 --expected-sha256 <sha>."
+    ),
+    "signer_changed": (
+        "The file is signed by someone else than when it was sealed. Treat it as "
+        "a third-party change in the Steam tree: inspect the file, then rebuild "
+        "and replace by hand if it is legitimate."
+    ),
+    "signature_appeared": "A previously unsigned file is now signed; inspect it and renew by hand.",
+    "signature_missing": "A previously signed file is now unsigned; inspect it and renew by hand.",
+    "file_volatile": "The file changed between two reads (Steam is writing). Retry once the update finished.",
+    "external_not_regular": (
+        "An external (or a directory above it) is a link, a junction or a "
+        "hardlink: that is not the sealed closure. Restore the Tools tree and "
+        "rebuild by hand."
+    ),
+    "signer_probe_failed": (
+        "The signature of a drifted file could not be read (locked, corrupt or "
+        "WinVerifyTrust failed). Close whatever holds it and retry; if it "
+        "persists, rebuild and replace by hand."
+    ),
+    "source_changed": (
+        "A module the launcher packages changed on disk (not just the four "
+        "source pins): this is a deploy, rebuild and replace by hand."
+    ),
+    "source_pins_stale": "A sealed source module changed: this is a deploy, rebuild and replace by hand.",
+    "builder_changed": "build_native_launcher.py changed: rebuild and replace by hand.",
+    "dependency_lock_changed": "dependency-lock.json changed: rebuild and replace by hand.",
+    "sources_changed": "src/app_main.py or src/launcher.cpp changed: rebuild and replace by hand.",
+    "policy_changed": "The host launcher policy no longer seals this bundle's request policy: review launcher-policy.json and redeploy by hand.",
+    "external_set_changed": "The sealed external set no longer matches the Tools tree (AddonBuilder directory moved?). Re-seal with the builder by hand.",
+    "addon_builder_dir_invalid": "The sealed AddonBuilder directory cannot be resolved; fix DayZ Tools and rebuild by hand.",
+    "cpython_cache_missing_or_drifted": "The embedded CPython cache is missing or drifted and renewal never downloads: restore the cache, then retry.",
+    "toolchain_unavailable": "The MSVC/SDK toolchain in dependency-lock.json is missing: relock the toolchain on this machine, then retry.",
+    "session_active": "A run is live: stop it (dayz_test_stop) and retry.",
+    "lease_held_by_other_session": "Another session holds the lease: wait for it to release, then retry.",
+    "bundle_in_use": "Another process holds the installed bundle: close it and retry.",
+    "cooling_down": "A renewal attempt failed moments ago: wait two minutes and retry.",
+    "build_failed": "The offline build failed; the previous bundle and registry are untouched. Check the builder output, then retry.",
+    "build_timeout": "The build exceeded its time budget; the previous bundle and registry are untouched. Retry.",
+    "manifest_unreadable": "The installed closure manifest cannot be read: restore the bundle from a known-good build.",
+    "manifest_invalid": "The installed closure manifest is not one this loader accepts: restore the bundle from a known-good build.",
+    "build_contract_invalid": "The installed build-contract.json is unreadable: restore the bundle from a known-good build.",
+}
+_RENEWAL_DEFAULT_NEXT_STEP = (
+    "Renewal refused; nothing was built. Use the manual recipe in "
+    "tools/README-mcp.md step 9."
+)
+
+
+def _renewal_wire_token(value: object, fallback: str) -> str:
+    """A bare identifier for the HTTP body; anything else becomes ``fallback``.
+
+    The bodies cross the wire, so a reason that could hold a host path (an
+    ``OSError`` text, for instance) is never serialized as it is.
+    """
+    if isinstance(value, str) and value.isascii() and value.isidentifier():
+        return value
+    return fallback
+
+
+def _renewal_next_step(reason: str) -> str:
+    return _RENEWAL_NEXT_STEPS.get(reason, _RENEWAL_DEFAULT_NEXT_STEP)
+
+
+def _renewal_session_blocker(
+    state: ServerState, identity: object
+) -> str | None:
+    """``session_active``/``lease_held_by_other_session`` or None.
+
+    A live run blocks unconditionally: the tool holds the shared registry lock
+    for the whole run, and the replace needs the exclusive one. A lease with no
+    run only blocks when it belongs to a different session -- the caller's own
+    lease is what a dayz_test_run between acquire and launch looks like, and
+    refusing it would make the retry inside that same call impossible.
+    """
+    session_id = None
+    if isinstance(identity, dict):
+        raw = identity.get("session_id")
+        if isinstance(raw, str) and raw:
+            session_id = raw[:12]
+    lifecycle = getattr(state, "lifecycle", None)
+    if lifecycle is not None:
+        try:
+            public = lifecycle.public_status()
+        except Exception:
+            return "session_active"
+        runs = public.get("runs") if isinstance(public, dict) else None
+        if runs:
+            return "session_active"
+    coordination = getattr(state, "coordination", None)
+    if coordination is not None:
+        try:
+            snapshot = coordination.snapshot_payload()
+        except Exception:
+            return "lease_held_by_other_session"
+        if not isinstance(snapshot, dict):
+            return "lease_held_by_other_session"
+        # Every slot a lease can sit in: during a provisional grant the active
+        # slot is empty and the lease lives in "granting", and a releasing lease
+        # is still the previous session's.
+        for slot in ("active", "granting", "releasing"):
+            lease = snapshot.get(slot)
+            if not isinstance(lease, dict) or not lease.get("lease_id"):
+                continue
+            owner = lease.get("session")
+            if not session_id or owner != session_id:
+                return "lease_held_by_other_session"
+        if snapshot.get("handoff_pending"):
+            # The lease is mid-handoff and the snapshot cannot say whose: the
+            # replace needs the registry to itself, so refuse.
+            return "lease_held_by_other_session"
+    return None
 
 
 def _repair_coordination_audit_fault(

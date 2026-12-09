@@ -596,6 +596,9 @@ def check_native_bundle_externals(
     *,
     stat: Callable[[str], tuple[int, str] | None],
     approved_sha256: str | None = None,
+    renewable: bool | None = None,
+    reasons: tuple[str, ...] = (),
+    next_step: str | None = None,
 ) -> list[dict[str, object]]:
     externals = [item for item in entries if item.get("kind") == "external"]
     drifted: list[str] = []
@@ -633,7 +636,10 @@ def check_native_bundle_externals(
             "NATIVE_BUNDLE_EXTERNAL_DRIFT",
             severity="FAIL",
             drifted=drifted,
+            renewable=renewable,
+            renewal_reasons=list(reasons),
             remediation=remediation,
+            **({"next_step": next_step} if next_step else {}),
         )
     ]
 
@@ -647,6 +653,52 @@ def _stat_external_file(path: str) -> tuple[int, str] | None:
     except OSError:
         return None
     return len(data), hashlib.sha256(data).hexdigest()
+
+
+def _renewal_diagnosis(root: Path) -> dict[str, object]:
+    """Advisory, read-only: could the daemon renew this bundle?
+
+    Not a promise. Doctor runs in whatever process it was started in and does
+    not see the daemon's live runs or the caller's lease, so ``renewable`` here
+    means "no reason found in the closure itself". It never builds or writes.
+    """
+    try:
+        from dayz_mcp import native_bundle_renewal
+
+        verdict = native_bundle_renewal.classify(
+            root, stability_interval_s=0.0
+        )
+    except Exception as error:
+        return {
+            "renewable": None,
+            "renewal_reasons": ["diagnosis_unavailable"],
+            "next_step": (
+                "Run the renewal by hand: "
+                "python -m dayz_mcp.launcher_registry_update renew-native --dry-run"
+            ),
+        }
+    reasons = verdict.get("reasons")
+    reason_list = (
+        [item for item in reasons if isinstance(item, str)]
+        if isinstance(reasons, list)
+        else []
+    )
+    if verdict.get("renewable"):
+        next_step = (
+            "Call dayz_test_run again (it renews by itself) or launcher_renew."
+        )
+    elif reason_list:
+        next_step = "Renewal refuses: " + ", ".join(reason_list)
+    else:
+        next_step = (
+            "Run it by hand: "
+            "python -m dayz_mcp.launcher_registry_update renew-native --dry-run"
+        )
+    return {
+        "renewable": verdict.get("renewable"),
+        "renewal_reasons": reason_list,
+        "next_step": next_step,
+    }
 
 
 def _check_native_bundle_closure(
@@ -680,6 +732,17 @@ def _check_native_bundle_closure(
                     stat=_stat_external_file,
                 )
             )
+            drift_findings = [
+                item
+                for item in findings
+                if item.get("code") == "NATIVE_BUNDLE_EXTERNAL_DRIFT"
+            ]
+            if drift_findings:
+                # Advisory only, and after the plain drift report: doctor must
+                # stay read-only, so this classifies and never builds.
+                diagnosis = _renewal_diagnosis(opened.root)
+                for item in drift_findings:
+                    item.update(diagnosis)
     except Exception:
         findings.append(
             # A launcher that cannot be opened or a manifest that cannot be read is not

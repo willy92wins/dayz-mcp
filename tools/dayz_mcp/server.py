@@ -2891,6 +2891,25 @@ class ClientRuntime:
     async def client_dumps_get(self, run_ids: list[str]) -> dict[str, Any]:
         return await self._control.client_dumps_get(run_ids)
 
+    async def renew_native_launcher(
+        self, *, reason: str, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """Ask the serving daemon to rebuild and re-seal the bundle.
+
+        Deliberately not through ``_control_with_lazy_spawn``: that helper maps
+        every unknown daemon code to ``remote_error``, and a renewal refusal is
+        a named answer (``refused``/``incomplete``) the caller must be able to
+        branch on. The daemon endpoint is the only path: an agent's own process
+        does not share the daemon's registry or %LOCALAPPDATA% tree.
+        """
+        method = getattr(self._control, "renew_native_launcher", None)
+        if not callable(method):
+            raise ToolError("renew_native_launcher_unavailable")
+        try:
+            return await method(reason=reason, dry_run=dry_run)
+        except ControlClientError as error:
+            raise ToolError(error.code) from None
+
     async def http_capture_start(
         self,
         *,
@@ -8467,6 +8486,35 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         if not isinstance(status, dict):
             raise ToolError("daemon_unavailable")
         return status
+
+    @app.tool(
+        description=(
+            "Rebuild and re-seal the approved native launcher bundle after a "
+            "Steam update changed a sealed external (the drift dayz_test_run "
+            "already retries by itself). The daemon does it: offline and "
+            "reproducible build, then a CAS replace under the registry lock, so "
+            "the previous bundle and registry stay intact if anything fails. "
+            "Refused unless every drifted file is a Steam/DayZ Tools external "
+            "signed by the same signer it had when the bundle was sealed, and "
+            "unless source pins, builder, dependency lock, PE sources and host "
+            "policy are unchanged -- those are deploys and need a human. "
+            "dry_run=true only classifies: it builds nothing and writes nothing. "
+            "Answers status renewed with the manifest/registry hashes before and "
+            "after, or status refused with reason and next_step."
+        )
+    )
+    async def launcher_renew(
+        dry_run: StrictBool = False,
+        reason: StrictStr = "launcher_renew tool",
+    ) -> dict[str, Any]:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ToolError("invalid_reason")
+        client = _client_runtime()
+        # No tool_lock: the registry lock is the one that serializes renewals,
+        # and a build of tens of seconds must not block the whole session.
+        return await client.renew_native_launcher(
+            reason=reason.strip()[:160], dry_run=bool(dry_run)
+        )
 
     @app.tool(
         name=LEASE_LOCAL_TOOL,
