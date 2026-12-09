@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -748,6 +749,124 @@ class ClientRuntimeControlCompositionTests(unittest.IsolatedAsyncioTestCase):
                     host_config.HostConfigError, "daemon_provenance_conflict"
                 ):
                     server.ClientRuntime(config)
+
+
+class ClientRuntimeHostConfigSharingRetryTests(unittest.TestCase):
+    """The host-config reads a worker does at startup retry a brief sharing violation.
+
+    A pinned host config is opened with FILE_SHARE_READ only, so a host tool rewriting
+    it fails the open with ERROR_SHARING_VIOLATION (32) for a moment. A worker woken
+    after the idle retirement must ride that out exactly as ControlClient._request_once
+    does (review R1 of #8986); every other failure stays fail-fast.
+    """
+
+    def _policy_and_provenance(self, keyfile: Path):
+        from tests.test_control_client import _policy
+
+        policy = _policy(keyfile)
+        provenance = SimpleNamespace(
+            port=policy.port,
+            argv=policy.argv,
+            keyfile=policy.keyfile,
+            cwd=policy.cwd,
+            native_executable=policy.native_executable,
+            launch_executable=policy.native_executable,
+            auto_spawn_daemon=False,
+        )
+        return policy, provenance
+
+    def _config(self, server, keyfile: Path, policy):
+        return server.ServerConfig(
+            mode="client",
+            port=policy.port,
+            keyfile=str(keyfile),
+            auto_spawn_daemon=False,
+            log_sink=lambda _message: None,
+        )
+
+    def test_a_sharing_violation_on_the_first_read_is_retried(self) -> None:
+        server = importlib.import_module("dayz_mcp.server")
+        with tempfile.TemporaryDirectory() as temporary:
+            keyfile = Path(temporary) / "daemon.key"
+            keyfile.write_text("test-key\n", encoding="utf-8")
+            keyfile.chmod(0o600)
+            policy, provenance = self._policy_and_provenance(keyfile)
+            for flaky in ("load_normal_daemon_policy", "resolve_daemon_provenance"):
+                with self.subTest(read=flaky):
+                    attempts: list[int] = []
+
+                    def read_policy(_registration, _attempts=attempts, _flaky=flaky):
+                        if _flaky == "load_normal_daemon_policy":
+                            _attempts.append(1)
+                            if len(_attempts) == 1:
+                                raise server.host_config.HostConfigError(
+                                    "daemon_provenance_conflict", winerror=32
+                                )
+                        return policy
+
+                    def read_provenance(*_args, **_kwargs):
+                        if flaky == "resolve_daemon_provenance":
+                            attempts.append(1)
+                            if len(attempts) == 1:
+                                raise server.host_config.HostConfigError(
+                                    "daemon_provenance_conflict", winerror=32
+                                )
+                        return provenance
+
+                    with (
+                        patch.object(
+                            server, "load_normal_daemon_policy", side_effect=read_policy
+                        ),
+                        patch.object(
+                            server.host_config,
+                            "resolve_daemon_provenance",
+                            side_effect=read_provenance,
+                        ),
+                        patch.object(
+                            server.host_config,
+                            "_local_launch_executable",
+                            return_value=policy.native_executable,
+                        ),
+                        patch.object(
+                            server.host_config,
+                            "_local_native_executable",
+                            return_value=policy.native_executable,
+                        ),
+                    ):
+                        runtime = server.ClientRuntime(
+                            self._config(server, keyfile, policy)
+                        )
+                    self.assertEqual(len(attempts), 2)
+                    self.assertIs(runtime.daemon_policy, policy)
+
+    def test_another_error_still_fails_on_the_first_read(self) -> None:
+        server = importlib.import_module("dayz_mcp.server")
+        with tempfile.TemporaryDirectory() as temporary:
+            keyfile = Path(temporary) / "daemon.key"
+            keyfile.write_text("test-key\n", encoding="utf-8")
+            keyfile.chmod(0o600)
+            policy, provenance = self._policy_and_provenance(keyfile)
+            attempts: list[int] = []
+
+            def failing_policy(_registration):
+                attempts.append(1)
+                raise server.host_config.HostConfigError(
+                    "daemon_provenance_conflict", winerror=5
+                )
+
+            with (
+                patch.object(
+                    server, "load_normal_daemon_policy", side_effect=failing_policy
+                ),
+                patch.object(
+                    server.host_config,
+                    "resolve_daemon_provenance",
+                    return_value=provenance,
+                ),
+                self.assertRaises(server.host_config.HostConfigError),
+            ):
+                server.ClientRuntime(self._config(server, keyfile, policy))
+            self.assertEqual(len(attempts), 1)
 
 
 if __name__ == "__main__":

@@ -660,9 +660,27 @@ class Supervisor:
             return
         if not self._replay_handshake(replacement):
             self._log("the worker started after the idle retirement did not take the handshake")
+            self._park_after_failed_wake(replacement)
             return
         # It serves the sources on disk now, as a recycle does.
         self._send_host({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+
+    def _park_after_failed_wake(self, generation: _Generation) -> None:
+        """Give up on a replacement that did not take the handshake, and park again.
+
+        The line being routed meets this worker, which answers it as a dead one does;
+        the next line finds the supervisor parked and wakes a new worker, exactly as
+        when no worker could be started at all. Left as it was, a dead replacement
+        answered every later line worker_died for the session's life, and a live one
+        whose replay timed out took the host's tools/call without having received
+        notifications/initialized (review R1 of 8986).
+        """
+        with self._state:
+            discard = not (generation.failed or generation.retired)
+        if discard:
+            self._retire(generation)
+        with self._state:
+            self._parked = True
 
     def _watch_idle(self, poll_s: float) -> None:
         while not self._stopped.wait(poll_s):

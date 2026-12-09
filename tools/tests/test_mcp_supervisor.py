@@ -1304,6 +1304,73 @@ class IdleRetirementTest(SupervisorTestBase):
         )
         self.assertFalse(any(m.get("id") == 9 for m in self.workers[-1].sent))
 
+    def test_a_line_after_a_wake_whose_worker_died_in_the_replay_tries_again(self) -> None:
+        # Review R1 (P1): the wake left the supervisor unparked and pointed at the dead
+        # generation, so every later line answered worker_died for the session's life.
+        self.start()
+        self._handshake()
+        self.ahead_s += 60.0
+        self.assertTrue(self.supervisor.park_if_idle())
+
+        dying = [True]
+
+        def flaky_spawn() -> FakeWorker:
+            replacement = self._spawn()
+            if dying[0]:
+                replacement.stdout.close()
+            return replacement
+
+        self.supervisor._spawn = flaky_spawn  # type: ignore[method-assign]
+        self.supervisor.handle_host_line(self._call(9))
+        answer = result_text(self.host.wait_for(lambda m: m.get("id") == 9))
+        self.assertEqual((answer["error"], answer["generation"]), ("worker_died", 2))
+
+        # The failure was transient: the next line must start a worker, not meet the
+        # dead one again.
+        dying[0] = False
+        self.supervisor.handle_host_line(self._call(10))
+        self.assertEqual(len(self.workers), 3)
+        third = self.workers[2]
+        third.wait_for_sent(lambda m: m.get("id") == 10)
+        third.answer(10, {"ok": True})
+        self.assertEqual(self.host.wait_for(lambda m: m.get("id") == 10)["result"], {"ok": True})
+
+    def test_a_wake_whose_replay_times_out_retires_that_worker_and_parks_again(self) -> None:
+        # Review R1 (P1): a replay that timed out left a live worker without
+        # notifications/initialized, and the line's tools/call was written into it.
+        self.start()
+        self._handshake()
+        self.ahead_s += 60.0
+        self.assertTrue(self.supervisor.park_if_idle())
+        self.supervisor._replay_timeout_s = 0.05
+
+        silent = [True]
+
+        def quiet_spawn() -> FakeWorker:
+            replacement = FakeWorker(
+                2000 + len(self.workers), auto_answer=self.auto_answer and not silent[0]
+            )
+            self.workers.append(replacement)
+            return replacement
+
+        self.supervisor._spawn = quiet_spawn  # type: ignore[method-assign]
+        self.supervisor.handle_host_line(self._call(9))
+        answer = result_text(self.host.wait_for(lambda m: m.get("id") == 9))
+        self.assertEqual(answer["error"], "worker_died")
+        woken = self.workers[-1]
+        self.assertTrue(woken.stdin_closed.is_set(), "the uninitialized worker must be retired")
+        self.assertNotIn(9, [m.get("id") for m in woken.sent])
+        self.assertTrue(self.supervisor._parked)
+
+        # Parked again: the next line tries a wake of its own and is served.
+        silent[0] = False
+        self.supervisor.handle_host_line(self._call(10))
+        self.assertEqual(len(self.workers), 3)
+        second = self.workers[2]
+        second.wait_for_sent(lambda m: m.get("id") == 10)
+        second.answer(10, {"ok": True})
+        self.assertEqual(self.host.wait_for(lambda m: m.get("id") == 10)["result"], {"ok": True})
+
     def test_run_watches_for_idleness_only_with_a_timeout(self) -> None:
         for idle_timeout_s, polls in ((0.0, []), (8.0, [5.0]), (60.0, [15.0]), (3600.0, [60.0])):
             with self.subTest(idle_timeout_s=idle_timeout_s):
