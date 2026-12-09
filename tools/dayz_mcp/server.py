@@ -177,6 +177,14 @@ from dayz_mcp.process_lifecycle import (
 )
 from dayz_mcp import session_handoff
 from dayz_mcp.mcp_supervisor import Supervisor
+# Moved out of this module unchanged so the supervised entry can decide the flag
+# before anything heavy is imported (fb-20261209-002217-8986). Imported back so
+# every dayz_mcp.server.<name> keeps resolving to the same object.
+from dayz_mcp.supervisor_entry import (
+    MIN_IDLE_RETIREMENT_S,
+    run_supervisor,
+    validate_server_argv,
+)
 from dayz_mcp.session_coordination import (
     READ_ONLY_COMMANDS,
     SESSION_TTL_S,
@@ -750,13 +758,6 @@ LIVENESS_STATUS_TIMEOUT_S = 1.0
 # (ClientRuntime._refresh_lease_carrier). Heartbeats and commands the daemon
 # just renewed share it, so a burst does not fsync once per call.
 _CARRIER_REFRESH_S = 5.0
-# A supervised client worker is never retired for idleness sooner than this. Only a
-# call renews the lease (SESSION_TTL_S), so by then it has run out and none has to
-# cross the gap: the next worker finds the carrier older than the lease and refuses
-# it. The 5 s are for a renewal or a carrier write that lands after the answer idle
-# time counts from, as for a call the host cancelled while it ran (inbox d345,
-# reviews F1 and F6 of #255).
-MIN_IDLE_RETIREMENT_S = SESSION_TTL_S + 5.0
 POLL_INTERVAL_S = 0.05
 # Do not long-poll in the last stretch of the caller's budget. wait_ms is
 # chosen on the worker thread from that deadline at the instant the request
@@ -16216,39 +16217,11 @@ def _patch_strict_bool_bad_args(app: FastMCP, tool_name: str, field: str) -> Non
 
 
 def parse_args(argv: list[str] | None = None) -> ServerConfig:
-    parser = build_server_parser()
-    parser.allow_abbrev = False
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    try:
-        reject_glued_selector_flags(raw_argv)
-    except InstanceSelectionError as exc:
-        parser.error(exc.code)
-    args = parser.parse_args(raw_argv)
-    from dayz_mcp.instance_context import (
-        reject_conflicting_environment,
-        validate_game_path,
-        validate_instance_token,
-    )
-
-    try:
-        instance_token = validate_instance_token(args.instance)
-        game_path = validate_game_path(args.game_path)
-        bind_instance_context(instance_token, game_path, replace=True)
-        reject_conflicting_environment(instance_token, int(args.port), game_path)
-    except InstanceSelectionError as exc:
-        parser.error(exc.code)
-    tool_pack = args.tool_pack
-    tool_pack_was_explicit = "--tool-pack" in raw_argv or any(
-        token.startswith("--tool-pack=") for token in raw_argv
-    )
-    if not tool_pack_was_explicit:
-        environment_tool_pack = os.environ.get("DAYZ_MCP_TOOL_PACK", "").strip()
-        if environment_tool_pack:
-            tool_pack = environment_tool_pack
-    try:
-        tool_pack_mod.tool_names(tool_pack)
-    except ValueError as exc:
-        parser.error(str(exc))
+    parsed = validate_server_argv(argv)
+    args = parsed.namespace
+    instance_token = parsed.instance_token
+    game_path = parsed.game_path
+    tool_pack = parsed.tool_pack
     client_platform_raw = (
         args.client_platform if args.client_platform in CLIENT_PLATFORM_ALIASES else ""
     )
@@ -16285,59 +16258,6 @@ def _release_and_exit(runtime: Runtime) -> None:
     except Exception:
         pass
     os._exit(0)
-
-
-def run_supervisor(argv: list[str], *, idle_timeout_s: float = 0.0) -> int:
-    """Own stdio and serve the host from a worker this process can replace.
-
-    The worker is this same module with --supervised removed, so it keeps the mode and
-    every other flag the host registered. The lease crosses each replacement through a
-    carrier file whose PATH -- never the token -- travels in the child's environment.
-    A worker idle for idle_timeout_s, and never less than MIN_IDLE_RETIREMENT_S, is
-    retired until the next host line (0 never).
-    """
-    import tempfile
-
-    child_argv = [value for value in argv if value != "--supervised"]
-    command = [sys.executable, "-u", "-m", "dayz_mcp", *child_argv]
-    carrier = session_handoff.carrier_path(
-        tempfile.mkdtemp(prefix="dayz-mcp-handoff-")
-    )
-    child_env = dict(os.environ)
-    child_env[session_handoff.HANDOFF_ENV] = str(carrier)
-
-    def log(message: str) -> None:
-        print(f"[supervisor] {message}", file=sys.stderr, flush=True)
-
-    def spawn() -> subprocess.Popen:
-        return subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=None,
-            env=child_env,
-        )
-
-    supervisor = Supervisor(
-        spawn=spawn,
-        out_stream=sys.stdout.buffer,
-        log=log,
-        idle_timeout_s=(
-            max(idle_timeout_s, MIN_IDLE_RETIREMENT_S) if idle_timeout_s > 0 else 0.0
-        ),
-    )
-    try:
-        supervisor.run(sys.stdin.buffer)
-    finally:
-        session_handoff.clear_handoff(carrier)
-        session_handoff.clear_supervisor_identity(
-            session_handoff.supervisor_identity_path(carrier)
-        )
-        try:
-            os.rmdir(carrier.parent)
-        except OSError:
-            pass
-    return 0
 
 
 def _run_daemon(config: ServerConfig) -> int:

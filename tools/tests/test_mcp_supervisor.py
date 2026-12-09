@@ -1360,7 +1360,7 @@ class SupervisedEntryTest(unittest.TestCase):
         import io
         from unittest.mock import patch
 
-        from dayz_mcp import server, session_handoff
+        from dayz_mcp import server, session_handoff, supervisor_entry
 
         floor = server.SESSION_TTL_S + 5.0
         self.assertGreaterEqual(floor - session_handoff.MAX_HANDOFF_AGE_S, 5.0)
@@ -1368,7 +1368,8 @@ class SupervisedEntryTest(unittest.TestCase):
             with self.subTest(idle_timeout_s=given):
                 # The runner's stdout can be a StringIO, which has no buffer (CI on #255).
                 stdio = {name: io.TextIOWrapper(io.BytesIO()) for name in ("stdin", "stdout")}
-                with patch.object(server, "Supervisor") as supervisor, patch.multiple(server.sys, **stdio):
+                # Supervisor lives in supervisor_entry now; server re-exports it.
+                with patch.object(supervisor_entry, "Supervisor") as supervisor, patch.multiple(server.sys, **stdio):
                     self.assertEqual(server.run_supervisor(["--client"], idle_timeout_s=given), 0)
                 self.assertEqual(supervisor.call_args.kwargs["idle_timeout_s"], expected)
 
