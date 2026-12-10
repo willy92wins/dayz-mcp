@@ -1247,6 +1247,13 @@ class ControlClient:
                     if max_wait_s is None
                     else started + float(max_wait_s)
                 )
+                # d364: one, and only one, client-side retry for the 409 a
+                # grant compensation answers. The compensation requeued this
+                # same ticket at the head of its level, so the retry is another
+                # wait on the same ticket; a second conflict raises and the
+                # finally path cancels the operation as before.
+                retried_coordination_changed = False
+                first_error: ControlClientError | None = None
                 while True:
                     if deadline is None:
                         wait_slice = 30.0
@@ -1259,11 +1266,31 @@ class ControlClient:
                                 http_bytes_sent=1,
                             )
                         wait_slice = min(30.0, remaining)
-                    response = await self._session_call(
-                        "/session/wait",
-                        {"ticket": ticket, "timeout_s": wait_slice},
-                        timeout_s=max(5.0, wait_slice + 1.0),
-                    )
+                    try:
+                        response = await self._session_call(
+                            "/session/wait",
+                            {"ticket": ticket, "timeout_s": wait_slice},
+                            timeout_s=max(5.0, wait_slice + 1.0),
+                        )
+                    except ControlClientError as error:
+                        # P3-2: the ticket was already consumed (the first 409
+                        # came from a wait that had the lease in `active`), so
+                        # the retry answers `ticket_invalid`. Do not let that
+                        # mask the original conflict: the first error is the
+                        # one the caller sees, as before the retry.
+                        if (
+                            error.code == "ticket_invalid"
+                            and retried_coordination_changed
+                            and first_error is not None
+                        ):
+                            raise first_error
+                        if error.code != "coordination_changed":
+                            raise
+                        if retried_coordination_changed:
+                            raise
+                        first_error = error
+                        retried_coordination_changed = True
+                        continue
                     self._validate_request_bound_wait_response(
                         response,
                         ticket=ticket,

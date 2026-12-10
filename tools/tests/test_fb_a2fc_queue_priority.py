@@ -71,24 +71,30 @@ from tests.lease_helpers import (
 
 _MAIN_MODULES: dict[str, object] = {}
 
+# The build a rollback lands on: the last one BEFORE priority turns (a2fc,
+# merged as 6e83fbf). `origin/main` itself already carries `ticket_priority`
+# in its fault marker, so reading `origin/main` stopped testing "the previous
+# build" the day a2fc merged: validate() accepts the high marker there.
+_ROLLBACK_REF = "6e83fbf~1"
+
 
 def _main_source(relative_path: str) -> str:
-    """The file as it is on ``origin/main``, from the local repository only."""
+    """The file as it is on the build before a2fc, from the local repository."""
 
     root = _TOOLS_DIR.parent
     try:
         shown = subprocess.run(
-            ["git", "show", f"origin/main:{relative_path}"],
+            ["git", "show", f"{_ROLLBACK_REF}:{relative_path}"],
             cwd=str(root),
             capture_output=True,
             text=True,
             check=False,
         )
     except OSError as error:
-        raise unittest.SkipTest(f"no git to read origin/main: {error}") from error
+        raise unittest.SkipTest(f"no git to read {_ROLLBACK_REF}: {error}") from error
     if shown.returncode != 0:
         raise unittest.SkipTest(
-            f"origin/main:{relative_path} not readable: {shown.stderr.strip()[:120]}"
+            f"{_ROLLBACK_REF}:{relative_path} not readable: {shown.stderr.strip()[:120]}"
         )
     return shown.stdout
 

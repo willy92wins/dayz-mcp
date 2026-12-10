@@ -1278,6 +1278,7 @@ def install_run_reaper(
     interval_s: float = REAP_INTERVAL_S,
     log: Callable[[str], None] = _noop,
     stop: "threading.Event | None" = None,
+    on_tick: Callable[[], None] | None = None,
 ) -> threading.Thread:
     """Arm a daemon thread that periodically retires runs whose processes are all
     confirmed dead (ProcessLifecycle.reap_dead_runs). Reaps first, then waits, so the
@@ -1286,7 +1287,9 @@ def install_run_reaper(
     admin reconcile. The reaper never terminates a process itself; it only retires runs
     with zero live processes. After a pass that retired runs, with its lock let go, it
     ends a lease whose time is up (_expire_ended_leases), as the note of those runs did
-    before with that lock taken.
+    before with that lock taken. ``on_tick`` (b01b) is the daemon's unattended audit
+    fault repair: it rides this same thread instead of adding one, and a failure in it
+    never kills the reaper.
     ``stop`` and ``interval_s`` are injectable for deterministic tests."""
 
     def _loop() -> None:
@@ -1309,6 +1312,11 @@ def install_run_reaper(
             if took:
                 # Out of the try: what fails after the reap does not keep the lease.
                 _expire_ended_leases(lifecycle, log)
+            if on_tick is not None:
+                try:
+                    on_tick()
+                except Exception as exc:  # b01b: a repair tick never kills the reaper
+                    log(f"REAPER: repair tick failed: {exc}")
             if stop is not None:
                 if stop.wait(interval_s):
                     return
@@ -2191,7 +2199,20 @@ def _run_daemon_body(
 
             linux_windows.install()
         input_fns = input_activity.real_win32()
-        install_run_reaper(state.lifecycle, log=log, stop=stop)
+        from dayz_mcp import coordination_auto_repair
+
+        # b01b: the same thread that retires dead runs also repairs, by itself,
+        # the audited grant fault that has nobody left on the box. The tick
+        # only acts when every condition of coordination_auto_repair holds.
+        def _auto_repair_tick() -> None:
+            coordination_auto_repair.maybe_repair(state, log=log)
+
+        install_run_reaper(
+            state.lifecycle,
+            log=log,
+            stop=stop,
+            on_tick=_auto_repair_tick,
+        )
         install_input_sampler(
             state.lifecycle, input_fns, log=log, stop=stop
         )

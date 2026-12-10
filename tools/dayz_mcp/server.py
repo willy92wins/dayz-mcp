@@ -608,6 +608,47 @@ def _effective_next_tools(
     )
 
 
+def _audit_fault_next_step(status: dict[str, Any]) -> str | None:
+    """b01b: what to do about a coordination audit_fault, or None.
+
+    A fault the daemon repairs by itself must not send anyone to `admin_cli`;
+    everything else names the exact command (TTY, `--reason`, and the
+    ``REPAIR <fault_id>`` it will ask for) instead of stopping at
+    ``audit_failed``.
+    """
+
+    fault = status.get("audit_fault")
+    if not isinstance(fault, dict):
+        return None
+    fault_id = fault.get("fault_id")
+    name = fault_id if isinstance(fault_id, str) and fault_id else "unknown"
+    verdict = status.get("audit_fault_auto_repair")
+    if isinstance(verdict, dict):
+        if verdict.get("eligible") is True:
+            return (
+                f"Coordination audit fault {name} (operation=grant, box empty): the "
+                "daemon repairs it by itself on the next daemon tick; keep polling "
+                "session_status and do not run admin_cli."
+            )
+        in_s = verdict.get("in_s")
+        if (
+            verdict.get("reason") == "ttl_not_elapsed"
+            and isinstance(in_s, int)
+            and not isinstance(in_s, bool)
+        ):
+            return (
+                f"Coordination audit fault {name} is repaired by itself in {in_s} s "
+                "(the grant's TTL plus the daemon's margin); keep polling "
+                "session_status and do not run admin_cli."
+            )
+    return (
+        f"Coordination audit fault {name} needs a human: no automatic repair applies. "
+        "From tools/, in an interactive console (admin_cli refuses without a TTY), run "
+        'python -m dayz_mcp.admin_cli --daemon-policy normal audit-repair --reason '
+        f'"audit fault repair" and type REPAIR {name} when asked.'
+    )
+
+
 def _profile_ok_next_step(
     result: dict[str, Any],
     cmd: str,
@@ -8559,13 +8600,19 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 status, caller_session or None
             )
             await _attach_revalidated_runs_retired_recently(client, status)
-            return _profile_ok_next_step(
+            result = _profile_ok_next_step(
                 _annotate_steam_app_view(
                     _annotate_steam_update_pending(status, steam_update), steam_view
                 ),
                 "session_status",
                 allowed=_effective_next_tools(config, runtime=runtime),
             )
+            # b01b: after the profile filter, because this next_step is a
+            # sentence, not a public tool name.
+            fault_hint = _audit_fault_next_step(result)
+            if fault_hint is not None:
+                result["next_step"] = fault_hint
+            return result
 
     @app.tool(
         name=LEASE_TTL_OBSERVE_TOOL,
