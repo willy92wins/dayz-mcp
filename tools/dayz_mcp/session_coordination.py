@@ -2812,6 +2812,31 @@ class SessionCoordinator:
         with self._condition:
             return self._box_view_locked(session_id)
 
+    def box_claim_readonly(self) -> bool | None:
+        """Is the shared box claimed? None when it cannot be read.
+
+        b01b: the automatic repair runs inside the reaper, between two checks
+        that both look at the coordination revision. `box_status_snapshot`
+        records the tombstones of whatever the read purged and bumps the
+        revision; a mere check must not move the revision it is checking, so
+        this read only looks (`write_purge=False`) and leaves the bookkeeping
+        to the next real status call.
+        """
+
+        from dayz_mcp import shared_box_queue
+
+        try:
+            view = shared_box_queue.read_view(
+                now=self._wall_time_fn(),
+                root=self._box_io_root(),
+                write_purge=False,
+            )
+        except Exception:
+            return None
+        if not isinstance(view, dict) or view.get("unreadable"):
+            return None
+        return view.get("claimed") is True
+
     def _forget_bound_locked(self, session_id: str, ticket: str) -> None:
         if self._box_bound_ticket.get(session_id) == ticket:
             self._box_bound_ticket.pop(session_id, None)
@@ -3283,10 +3308,87 @@ class SessionCoordinator:
                 return None
             return self._revision + 1
 
+    def auto_repair_blocker(
+        self, fault_id: str, persisted_revision: int | None
+    ) -> str | None:
+        """Why this fault may not be repaired without a human, or None.
+
+        b01b: the daemon-side subset of the automatic-repair conditions, read
+        under the coordination lock so it cannot move between the check and
+        `finalize_audit_repair`. Fail-closed: anything unknown is a blocker.
+        ``persisted_revision`` is the revision the snapshot store last wrote
+        (see ``auto_repair_verdict``); the repair's one bump must land exactly
+        on ``expected_repair_snapshot_revision(fault_id)``.
+        """
+
+        with self._condition:
+            fault = self._audit_fault
+            if fault is None or fault.get("fault_id") != fault_id:
+                return "fault_changed"
+            if fault.get("operation") != "grant":
+                return "operation_not_grant"
+            # P1-2: the same allowlist/identity the verdict uses, read again
+            # here so a direct caller cannot repair a synthetic or lost-WAL
+            # fault either.
+            from dayz_mcp.coordination_auto_repair import _identity_blocker
+
+            identity = _identity_blocker(fault)
+            if identity is not None:
+                return identity
+            if (
+                self._active is not None
+                or self._releasing is not None
+                or self._grant_inflight is not None
+            ):
+                return "lease_active"
+            if self._handoff_pending:
+                return "handoff_pending"
+            expected = self._revision + 1
+            if persisted_revision is None or persisted_revision != expected - 1:
+                return "snapshot_revision_mismatch"
+            return None
+
+    def catch_up_snapshot(self) -> bool:
+        """Persist the current state unchanged so the durable revision keeps up.
+
+        Used after an automatic repair aborts inside `finalize_audit_repair`:
+        the fault stays latched, but a foreign ``_bump_revision_locked`` may
+        have moved the in-memory revision past the last snapshot, and the next
+        tick must see both at the same revision.
+
+        A fault latched live (``_latch_wal_fault_locked`` keeps `_wal_marker`)
+        is resumable too: the WAL is already in `fault`/`repairing` and there
+        is no operation in flight. Refusing those kept every hot fault stuck on
+        `snapshot_revision_mismatch` until a restart or a human.
+        """
+
+        with self._condition:
+            fault = self._audit_fault
+            if fault is None:
+                return False
+            if fault.get("operation") != "grant":
+                return False
+            if (
+                self._active is not None
+                or self._releasing is not None
+                or self._grant_inflight is not None
+                or self._handoff_pending
+            ):
+                return False
+            marker = self._wal_marker
+            if marker is not None:
+                if marker.get("state") not in {"fault", "repairing"}:
+                    return False
+                if marker.get("fault_id") != fault.get("fault_id"):
+                    return False
+            return self._persist_snapshot_locked()
+
     def finalize_audit_repair(
         self,
         marker: dict[str, object],
         marker_sha256: str,
+        *,
+        precondition: Callable[[], str | None] | None = None,
     ) -> bool:
         with self._condition:
             fault_id = marker.get("fault_id")
@@ -3297,10 +3399,18 @@ class SessionCoordinator:
                 or self._audit_fault.get("fault_id") != fault_id
             ):
                 return False
+            if precondition is not None:
+                # b01b: re-check under the lock, before any mutation, so a
+                # lease, a revision or a fault that appeared after the last
+                # condition pass aborts the repair with the marker untouched.
+                if precondition() is not None:
+                    return False
             previous_fault = copy.deepcopy(self._audit_fault)
             previous_handoff = self._handoff_pending
             previous_handoff_failed = self._handoff_audit_failed
             previous_grant_failed = self._grant_audit_failed
+            previous_wal_marker = self._wal_marker
+            previous_wal_sha = self._wal_sha256
             self._wal_marker = copy.deepcopy(marker)
             self._wal_sha256 = marker_sha256
             self._repair_fence = True
@@ -3314,6 +3424,11 @@ class SessionCoordinator:
                 self._handoff_pending = previous_handoff
                 self._handoff_audit_failed = previous_handoff_failed
                 self._grant_audit_failed = previous_grant_failed
+                # A hot fault arrives with its WAL already latched; restoring
+                # `None` here left `_wal_marker` set forever on a failed
+                # persist, and `catch_up_snapshot` then refused for good.
+                self._wal_marker = previous_wal_marker
+                self._wal_sha256 = previous_wal_sha
                 self._repair_fence = False
                 self._bump_revision_locked()
                 self._condition.notify_all()
@@ -4558,11 +4673,14 @@ class SessionCoordinator:
         if operation is None and self._wal_marker is not None:
             operation = str(self._wal_marker.get("operation"))
         if operation == "release":
-            # A release WAL owns only the retiring lease. Queue liveness and
-            # cancellation remain valid while its filesystem transitions run;
-            # the terminal snapshots capture their latest public state.
+            # A release WAL owns only the retiring lease. The finish publishes
+            # a state that is already revoked, so neither the coordination
+            # revision nor the queue identity can change what that snapshot
+            # says: another `_bump_revision_locked` in the window is not a
+            # reason to latch a fault. A new lease, a new grant, a handoff or a
+            # fault that appears during those writes still fails the fence.
             return (
-                "release",
+                operation,
                 id(self._active),
                 id(self._releasing),
                 id(self._grant_inflight),
@@ -4571,6 +4689,46 @@ class SessionCoordinator:
                 self._grant_audit_failed,
                 self._repair_fence,
                 copy.deepcopy(self._audit_fault),
+            )
+        if operation == "compensation":
+            # P3-1: the compensation publishes a revoked state too, so a bare
+            # revision bump (a reaper's `note_run_reaped`) must not fault it
+            # (d364). But a real change of the persisted state must be caught:
+            # a cancelled ticket moves the queue and the tombstones, and arming
+            # a lifecycle recovery fault flips the persisted `claimable` to
+            # False. Including those here detects exactly what the snapshot
+            # would publish differently, without re-introducing the d364
+            # double-bump fault.
+            return (
+                operation,
+                id(self._active),
+                id(self._releasing),
+                id(self._grant_inflight),
+                tuple(id(ticket) for ticket in self._queue),
+                tuple(id(ticket) for ticket in self._queue_reservations),
+                id(self._lifecycle_recovery_fault),
+                self._handoff_pending,
+                self._handoff_audit_failed,
+                self._grant_audit_failed,
+                self._repair_fence,
+                copy.deepcopy(self._audit_fault),
+                tuple(
+                    sorted(
+                        (
+                            client.platform,
+                            client.pid,
+                            client.ppid,
+                            client.started_at_utc,
+                            client.session_id,
+                            operation_id,
+                            expires_at,
+                        )
+                        for (
+                            client,
+                            operation_id,
+                        ), expires_at in self._operation_tombstones.items()
+                    )
+                ),
             )
         return (
             "grant",
@@ -4871,7 +5029,7 @@ class SessionCoordinator:
             failure = "compensation_failed"
             self._latch_wal_fault_locked(failure, failure)
             return False
-        wal_outcome = self._finish_wal_after_publish_locked()
+        wal_outcome = self._finish_wal_after_publish_locked("compensation")
         if wal_outcome != "ok":
             failure = (
                 "terminal_transition_failed"
@@ -4882,11 +5040,13 @@ class SessionCoordinator:
             return False
         return True
 
-    def _finish_wal_after_publish_locked(self) -> str:
+    def _finish_wal_after_publish_locked(
+        self, fence_operation: str | None = None
+    ) -> str:
         if self._fault_arm is None:
             return "ok"
         self._purge_operation_tombstones_locked()
-        finish_fence = self._wal_finish_fence_locked()
+        finish_fence = self._wal_finish_fence_locked(fence_operation)
         marker = self._wal_marker
         if marker is None or not self._transition_wal_locked(
             state=str(marker["state"]),

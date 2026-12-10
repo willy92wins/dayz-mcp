@@ -3810,6 +3810,10 @@ class ServerState:
         self._install_release_registry(release_registry)
         self.instance_token: str | None = None
         self._lock = threading.RLock()
+        # P2-1: serializes the automatic reaper repair and the manual
+        # `admin_cli audit-repair` path. Both drive the same marker
+        # transitions and the same finalize; they must not interleave.
+        self._repair_lock = threading.Lock()
         # Same lock as every _results write, so notify cannot be lost between
         # the emptiness check and Condition.wait.
         self._result_cv = threading.Condition(self._lock)
@@ -10839,6 +10843,24 @@ class Handler(BaseHTTPRequestHandler):
             payload["pending_commands"] = self.state.pending_for_owner(
                 client.session_id
             )
+            if payload.get("audit_fault") is not None:
+                # b01b: tell the client whether this fault is one the daemon
+                # repairs by itself, and when. Unknown reads fail closed.
+                from dayz_mcp import coordination_auto_repair
+
+                try:
+                    payload["audit_fault_auto_repair"] = (
+                        coordination_auto_repair.auto_repair_verdict(
+                            self.state, fresh=True
+                        )
+                    )
+                except Exception:
+                    payload["audit_fault_auto_repair"] = {
+                        "eligible": False,
+                        "reason": "verdict_failed",
+                        "in_s": None,
+                        "fault_id": None,
+                    }
             wait_flag = body.get("box_wait") is True
             done_flag = body.get("box_wait_done") is True
             claim_flag = body.get("box_wait_claim") is True
@@ -11867,9 +11889,101 @@ def _renewal_session_blocker(
     return None
 
 
+def _catch_up_coordination_snapshot(coordinator: object) -> None:
+    """Persist the current (still faulted) state so revisions agree again.
+
+    An unattended repair that aborts leaves the fault latched. If the reason
+    was a foreign `_bump_revision_locked`, the durable snapshot lags and
+    condition 6 would refuse forever; writing the unchanged state once makes
+    the next tick eligible. Best effort, never raises.
+    """
+
+    catch_up = getattr(coordinator, "catch_up_snapshot", None)
+    if not callable(catch_up):
+        return
+    try:
+        catch_up()
+    except Exception:
+        return
+
+
+def _previous_fault_evidence(marker: dict[str, object]) -> dict[str, object]:
+    """The invariant part of the fault, for the automatic repair's audit row.
+
+    Deliberately not the whole marker: a resumed repair loads it in another
+    state (`fault` -> `repairing`), and `JsonlAuditWriter.write_once` fails
+    closed when the same event id carries a different core. These fields do
+    not change across attempts.
+
+    P1-4: `failure` is NOT here. `recover_coordination_startup` rewrites it to
+    `repair_failed` when the daemon died with a `repaired` marker, so a crashed
+    repair would retry `:auto` with a different core and fail forever with
+    `audit_event_id_conflict`. The reason and conditions of the attempt still
+    identify who/why; the mutable failure does not belong in the core.
+    """
+
+    client = marker.get("client")
+    return {
+        "fault_id": marker.get("fault_id"),
+        "operation": marker.get("operation"),
+        "lease_id": marker.get("lease_id"),
+        "ticket_id": marker.get("ticket_id"),
+        "session": client.get("session") if isinstance(client, dict) else None,
+        "armed_at_utc": marker.get("armed_at_utc"),
+    }
+
+
 def _repair_coordination_audit_fault(
-    state: ServerState, fault_id: str
+    state: ServerState,
+    fault_id: str,
+    *,
+    auto_check: Callable[[], dict[str, object]] | None = None,
+    auto_evidence: dict[str, object] | None = None,
+    rearm: Callable[[object, str, str], None] | None = None,
 ) -> tuple[int, dict[str, object]]:
+    """P2-1: the automatic tick and the manual CLI share one serialization.
+
+    Both paths drive the same marker transitions and the same finalize. Without
+    this lock an automatic re-arm could undo a manual `state="repaired"` in the
+    window between its persist and its clear.
+    """
+
+    lock = getattr(state, "_repair_lock", None)
+    if lock is None:
+        return _repair_coordination_audit_fault_locked(
+            state,
+            fault_id,
+            auto_check=auto_check,
+            auto_evidence=auto_evidence,
+            rearm=rearm,
+        )
+    with lock:
+        return _repair_coordination_audit_fault_locked(
+            state,
+            fault_id,
+            auto_check=auto_check,
+            auto_evidence=auto_evidence,
+            rearm=rearm,
+        )
+
+
+def _repair_coordination_audit_fault_locked(
+    state: ServerState,
+    fault_id: str,
+    *,
+    auto_check: Callable[[], dict[str, object]] | None = None,
+    auto_evidence: dict[str, object] | None = None,
+    rearm: Callable[[object, str, str], None] | None = None,
+) -> tuple[int, dict[str, object]]:
+    """Repair a latched coordination audit fault.
+
+    ``auto_check`` is set only by the daemon's unattended repair (b01b): it
+    re-runs the whole condition verdict before the marker moves and again
+    before the terminal CAS, so a lease, a run or a revision that appears in
+    between aborts the attempt. Otherwise this is the manual `admin_cli`
+    path, unchanged.
+    """
+
     coordinator = state.coordination
     store = state.coordination_fault_store
     writer = state.audit_writer
@@ -11881,6 +11995,28 @@ def _repair_coordination_audit_fault(
     expected_revision = coordinator.expected_repair_snapshot_revision(fault_id)
     if expected_revision is None:
         return 409, {"error": "audit_fault_mismatch"}
+
+    def auto_refusal() -> tuple[int, dict[str, object]] | None:
+        """Re-run the unattended verdict, or None when there is no auto path."""
+
+        if auto_check is None:
+            return None
+        try:
+            verdict = auto_check()
+        except Exception:
+            verdict = {"eligible": False, "reason": "verdict_failed"}
+        if verdict.get("eligible") is True:
+            return None
+        reason = verdict.get("reason")
+        return 409, {
+            "error": "auto_repair_refused",
+            "reason": reason if isinstance(reason, str) and reason else "refused",
+            "fault_id": fault_id,
+        }
+
+    refused = auto_refusal()
+    if refused is not None:
+        return refused
     try:
         marker, marker_sha = store.load_with_sha()
         if (
@@ -11930,6 +12066,28 @@ def _repair_coordination_audit_fault(
                     expected_snapshot_revision=expected_revision,
                 )
                 marker, marker_sha = store.load_with_sha()
+            # b01b: the second pass, after the compensation audit and its CAS.
+            # A run, a lease, a claim or a revision can appear between this
+            # point and the terminal CAS; the finalize re-checks once more
+            # under the coordination lock.
+            refused = auto_refusal()
+            if refused is not None:
+                _catch_up_coordination_snapshot(coordinator)
+                return refused
+            if auto_evidence is not None:
+                writer.write_once(
+                    f"{fault_id}:auto",
+                    {
+                        "event": "coordination_audit_auto_repair",
+                        "reason": "auto_audit_repair",
+                        "duration_s": 0.0,
+                        "decision": "eligible",
+                        "fault_id": fault_id,
+                        "actor": "auto",
+                        "conditions": list(auto_evidence.get("conditions") or ()),
+                        "previous_fault": _previous_fault_evidence(marker),
+                    },
+                )
             writer.write_once(
                 f"{fault_id}:repaired",
                 {
@@ -11967,8 +12125,42 @@ def _repair_coordination_audit_fault(
                     expected_snapshot_revision=current_expected,
                 )
                 marker, marker_sha = store.load_with_sha()
-            if coordinator.finalize_audit_repair(marker, marker_sha):
+            precondition = None
+            if auto_check is not None:
+
+                def precondition() -> str | None:
+                    # P1-1: re-run the whole verdict inside the coordination
+                    # lock, immediately before mutating. It re-reads the box
+                    # without the 1.5 s cache, the shared claim, the manifest
+                    # rows, the pending commands and the coordinator-side
+                    # conditions (lease, handoff, revision). Anything that
+                    # appeared after the last out-of-lock pass aborts here,
+                    # with the marker untouched.
+                    try:
+                        verdict = auto_check()
+                    except Exception:
+                        return "verdict_failed"
+                    if verdict.get("eligible") is True:
+                        return None
+                    reason = verdict.get("reason")
+                    return reason if isinstance(reason, str) and reason else "refused"
+
+            if coordinator.finalize_audit_repair(
+                marker, marker_sha, precondition=precondition
+            ):
                 return 200, {"repaired": True, "fault_id": fault_id}
+            if auto_check is not None:
+                # The terminal CAS happened but the snapshot was not written.
+                # `fault` (not `repaired`) is the state the next tick resumes.
+                if rearm is not None:
+                    # P2-1: only our own attempt's SHA is re-armed.
+                    rearm(store, fault_id, marker_sha)
+                blocked = auto_refusal()
+                # Now the durable snapshot catches up with the still-latched
+                # fault, so the next tick is eligible again instead of stuck.
+                _catch_up_coordination_snapshot(coordinator)
+                if blocked is not None:
+                    return blocked
             return 503, {
                 "error": "audit_repair_cleanup_pending",
                 "fault_id": fault_id,
