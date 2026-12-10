@@ -2765,6 +2765,9 @@ class ProcessLifecycle:
         self.focus_fns = focus_fns
         self.focus_start = None
         self.focus_clock = time.monotonic
+        # The margin before the one look at the clip a run's client may have
+        # left confined (62f0); tests swap it so no test really waits.
+        self.exit_clip_sleep: Callable[[float], None] = time.sleep
         self._activity_lock = threading.Lock()
         self._last_activity: dict[tuple[str, str], float] = {}
         self._activity_unknown: set[tuple[str, str]] = set()
@@ -5960,6 +5963,82 @@ class ProcessLifecycle:
                 self._focus_guards_retired.pop(run_id, None)
         return idle
 
+    def _other_run_windows(self, run_id: str) -> tuple[int, ...]:
+        """Visible top-level windows of every other managed run still active."""
+        pids: set[int] = set()
+        for run in self.manifest.list_runs():
+            if run.run_id == run_id or run.state not in _ACTIVE_STATES:
+                continue
+            pids.update(
+                record.pid
+                for record in run.processes
+                if record.role in _RESTART_DEBT_ROLES
+            )
+        if not pids:
+            return ()
+        return tuple(
+            hwnd
+            for hwnd, _pid in window_close.list_visible_top_level_windows(
+                pids, fns=getattr(self, "window_fns", None)
+            )
+        )
+
+    def _note_pointer_after_exit(
+        self, client: ClientIdentity | None, run_id: str
+    ) -> None:
+        """One look at the cursor clip a run's client may have left confined.
+
+        Inbox 62f0: a run's client can leave the cursor confined after it ends
+        (measured with no DayZ open: GetClipCursor on the primary monitor
+        against a virtual screen with one more monitor to the left), and the
+        launch guard's pointer rule only acts while the run lives. The look and
+        the release run in a short thread of their own, and they take no
+        lifecycle lock, so a stop never waits for them.
+        """
+        fns = self._focus_fns()
+        if fns is None:
+            return
+        sleep = self.exit_clip_sleep
+
+        def check() -> None:
+            try:
+                report = launch_focus.release_clip_after_exit(
+                    fns,
+                    other_run_windows=lambda: self._other_run_windows(run_id),
+                    sleep=sleep,
+                )
+            except Exception:
+                return
+            released = report.get("released")
+            decision = (
+                "released"
+                if released is True
+                else "not_needed"
+                if released == "not_needed"
+                else "kept"
+            )
+            try:
+                self._audit(
+                    "lifecycle_pointer_after_exit",
+                    client,
+                    "client_exited",
+                    decision,
+                    run_id=run_id,
+                    clip=report.get("clip"),
+                    front_covers_clip=report.get("front_covers_clip"),
+                    other_run_windows=report.get("other_run_windows"),
+                    released=released,
+                    release_rule=report.get("release_rule"),
+                )
+            except Exception:
+                pass
+
+        starter = self.focus_start or _start_focus_thread
+        try:
+            starter(check)
+        except Exception:
+            pass
+
     def _steam_mutation_allowed(self) -> bool | str:
         """Probe outside the lifecycle lock, then compare the captured run state."""
         if not self._operation_lock.acquire(timeout=0.1):
@@ -9062,6 +9141,9 @@ class ProcessLifecycle:
                         state="UNRECONCILED",
                         terminated=len(acted_pids),
                     )
+                client_ended = any(
+                    record.role in _PLAYER_ROLES for record in run.processes
+                )
                 run.state = "EXITED"
                 run.owner_session_id = None
                 run.owner_lease_id = None
@@ -9101,6 +9183,10 @@ class ProcessLifecycle:
                     )
                 if idle_decision:
                     self._take_idle_retirement(run_id)
+                if client_ended:
+                    # The run is EXITED and the client is gone: one look at the
+                    # clip it may have left confined, in its own thread (62f0).
+                    self._note_pointer_after_exit(client, run_id)
                 # fb-20260908-202102-2edd (2edd-2): stop_run terminates via
                 # guard.kill, not orderly mission teardown. Callers that read
                 # RPT Leaked/Destroying-game lines after a "succeeded" stop
@@ -11600,6 +11686,9 @@ class ProcessLifecycle:
         owner_session_id = run.owner_session_id
         owner_lease_id = run.owner_lease_id
         reaped_records = tuple(run.processes)
+        client_ended = any(
+            record.role in _PLAYER_ROLES for record in reaped_records
+        )
         run.owner_session_id = None
         run.owner_lease_id = None
         run.processes = []
@@ -11611,6 +11700,10 @@ class ProcessLifecycle:
             run.run_id, owner_session_id, owner_lease_id, reaped_records
         )
         self.coordinator.note_run_reaped(owner_session_id, expire=False)
+        if client_ended:
+            # A closed or crashed client leaves no stop behind: the reaper is
+            # where the lifecycle learns it ended (62f0).
+            self._note_pointer_after_exit(client, run.run_id)
         return ""
 
     def _remember_reaped_owner(
