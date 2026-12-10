@@ -416,6 +416,7 @@ from dayz_mcp.box_occupancy import (
 
 # Import the production lazy closures before freezing their source baseline.
 # These imports bind definitions only; they do not launch or acquire anything.
+from dayz_mcp import coordination_auto_repair  # noqa: F401
 if os.name == "nt":
     from dayz_mcp import native_bundle, native_launcher_backend
 else:
