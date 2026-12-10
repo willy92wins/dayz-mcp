@@ -1410,8 +1410,9 @@ def install_input_sampler(
 ) -> threading.Thread | None:
     """Arm the 250f input sampler (plan v2.1 §3.1).
 
-    Every ``interval_s`` it reads the session's last-input tick and the pid of
-    the foreground window, and hands the sample to the lifecycle, which
+    Every ``interval_s`` it reads the session's last-input tick, the pid of
+    the foreground window and — where XInput is there — the pads' packet
+    numbers (ficha 56f8), and hands the sample to the lifecycle, which
     attributes new input to the run whose window has the focus. It never
     touches a process and never reads window titles or input content. Without
     Win32 reads (``fns`` None) nothing is armed and every run with a live
