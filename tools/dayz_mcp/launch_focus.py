@@ -71,6 +71,19 @@ the POINTER_BASELINE_S (5 s) before the steal: a game of the person's own that
 keeps its clip in front does not pass that reference. pointer.release_rule
 says which rule released, "run_window" or "baseline", or null when none did;
 "released" is true only when the clip reads "none" again after the call.
+
+That rule only acts while the guard runs, and the guard ends with the run. A
+clip that outlives the client is left by release_clip_after_exit (inbox 62f0):
+the lifecycle calls it once, about EXIT_CLIP_DELAY_S after the client of a
+managed run ends -- the stop that reaches EXITED or the reaper -- in a short
+thread of its own, outside its locks. It reads the clip, the virtual screen,
+the foreground window and that window's rectangle in the same per-monitor-DPI
+context, and releases a confined clip ("none" and "unknown" are not) only when
+no live window of another managed run is left and the window in front does not
+cover the clip rectangle. Its report carries the clip class, whether the front
+covers the clip, how many windows of other runs live, and "released": true
+only when a re-read says "none", false, or "not_needed"; release_rule is
+"after_exit". No handle, title or path reaches it.
 """
 
 from __future__ import annotations
@@ -94,6 +107,9 @@ UNRESOLVED_S = 10.0
 POINTER_LATER_S = 1.0
 POINTER_BASELINE_S = 5.0
 POINTER_BASELINE_POLL_S = 0.5
+# The margin between the end of a run's client and the one look at the clip it
+# may have left behind (inbox 62f0, after_exit): DayZ may still release it.
+EXIT_CLIP_DELAY_S = 1.0
 SW_MINIMIZE = 6
 SW_SHOWNOACTIVATE = 4
 GA_ROOT = 2
@@ -411,6 +427,113 @@ def _contains(outer: tuple[int, int, int, int], inner: tuple[int, int, int, int]
         and outer[2] >= inner[2]
         and outer[3] >= inner[3]
     )
+
+
+def _read_rect(
+    reader: Callable[..., object] | None, hwnd: int | None = None
+) -> tuple[int, int, int, int] | None:
+    if reader is None:
+        return None
+    try:
+        value = reader() if hwnd is None else reader(hwnd)
+    except Exception:
+        return None
+    return _normalize_rect(value)
+
+
+def _clip_kind(
+    clip: tuple[int, int, int, int] | None,
+    screen: tuple[int, int, int, int] | None,
+) -> str:
+    """The clip classes the guard logs, for a desktop with no run window left."""
+    if clip is None or screen is None:
+        return "unknown"
+    if _covers(clip, screen):
+        return "none"
+    return "other"
+
+
+def release_clip_after_exit(
+    fns: FocusFns,
+    *,
+    other_run_windows: Callable[[], Iterable[int]] = tuple,
+    sleep: Callable[[float], None] = time.sleep,
+    delay_s: float = EXIT_CLIP_DELAY_S,
+) -> dict[str, object]:
+    """One look at the cursor clip a run's client may have left confined (62f0).
+
+    Called once when the client of a managed run ends (a stop, a close or a
+    crash), after a short margin. It reads the clip, the virtual screen, the
+    foreground window and that window's rectangle -- the clip and the rectangle
+    come from the same per-monitor-DPI context in the real binding -- and it
+    releases the clip with ClipCursor(NULL) only when all of this holds:
+
+    * the clip is confined: "none" (it spans the virtual screen) and "unknown"
+      are not;
+    * no live window of another managed run is left (``other_run_windows``
+      returns their handles; one that is gone does not count);
+    * the window in front does not cover the clip rectangle: a full-screen
+      game of the person's own that keeps its clip is left alone.
+
+    ``released`` is "not_needed" when one of those failed, False when the
+    release was missing or raised or a re-read did not say "none", and True
+    only when the clip reads "none" again. The report holds no handle, title or
+    path, so the caller can log it as it stands.
+    """
+    try:
+        sleep(max(0.0, float(delay_s)))
+    except Exception:
+        pass
+    clip = _read_rect(fns.clip_rect)
+    screen = _read_rect(fns.virtual_screen_rect)
+    kind = _clip_kind(clip, screen)
+    other: int | None
+    try:
+        handles = tuple(other_run_windows())
+    except Exception:
+        other = None
+    else:
+        other = 0
+        for hwnd in handles:
+            try:
+                alive = bool(fns.is_window(hwnd))
+            except Exception:
+                alive = True
+            if alive:
+                other += 1
+    covers: bool | None
+    try:
+        front = int(fns.foreground())
+    except Exception:
+        front = None
+    if front is None:
+        covers = None
+    elif front == 0:
+        covers = False
+    else:
+        rect = _read_rect(fns.window_rect, front)
+        covers = None if rect is None else (clip is not None and _contains(rect, clip))
+    released: object = "not_needed"
+    if kind == "other" and other == 0 and covers is False:
+        release = fns.release_clip
+        if release is None:
+            released = False
+        else:
+            try:
+                release()
+            except Exception:
+                released = False
+            else:
+                again = _read_rect(fns.clip_rect)
+                again_screen = _read_rect(fns.virtual_screen_rect)
+                released = _clip_kind(again, again_screen) == "none"
+    return {
+        "clip": kind,
+        "front_covers_clip": covers,
+        "other_run_windows": other,
+        "released": released,
+        "release_rule": "after_exit",
+    }
 
 
 class FocusGuard:
@@ -899,13 +1022,7 @@ class FocusGuard:
     def _read_rect(
         self, reader: Callable[..., object] | None, hwnd: int | None = None
     ) -> tuple[int, int, int, int] | None:
-        if reader is None:
-            return None
-        try:
-            value = reader() if hwnd is None else reader(hwnd)
-        except Exception:
-            return None
-        return _normalize_rect(value)
+        return _read_rect(reader, hwnd)
 
     def _read_clip(self) -> tuple[int, int, int, int] | None:
         return self._read_rect(self.fns.clip_rect)
