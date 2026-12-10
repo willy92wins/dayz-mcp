@@ -212,38 +212,96 @@ def _offset_before_last_lines(data: bytes, lookback_lines: int) -> int:
     return min(offset, len(data))
 
 
+def _window_lookback(
+    window: bytes, window_start: int, lookback_lines: int
+) -> tuple[int, bool]:
+    """Return the rewind offset and whether clipping lost requested lines."""
+    size = len(window)
+    if lookback_lines <= 0:
+        return window_start + size, False
+    if not size:
+        return window_start, window_start > 0
+
+    # A clipped window starts in a fragment, not a complete first line.
+    first_lf = window.find(b"\n") if window_start > 0 else -1
+    if window_start > 0 and first_lf < 0:
+        # Keep the legacy offset when there is no complete line to return.
+        return window_start + size + 1, True
+    base = first_lf + 1
+    ends_with_lf = window.endswith(b"\n")
+    line_count = window.count(b"\n", base) + int(base < size and not ends_with_lf)
+    skip = line_count - lookback_lines
+    truncated = window_start > 0 and line_count < lookback_lines
+    if skip <= 0:
+        return window_start + base, truncated
+
+    # Search from the nearer end; a trailing LF is not another line.
+    if skip <= lookback_lines:
+        separator = base - 1
+        for _ in range(skip):
+            separator = window.find(b"\n", separator + 1)
+    else:
+        separator = size - int(ends_with_lf)
+        for _ in range(lookback_lines):
+            separator = window.rfind(b"\n", base, separator)
+    return window_start + separator + 1, truncated
+
+
 def _offset_before_last_lines_in_window(
     window: bytes, window_start: int, lookback_lines: int
 ) -> int:
-    """Absolute offset of the start of the last ``lookback_lines`` lines.
+    """Byte offset of the rewind; preserve the clipped-fragment contract.
 
-    ``window`` is the tail of the file starting at ``window_start``, not the whole
-    file, and that is what makes this fiddly in two places:
-
-    * unless the window starts at byte 0 its first line is a fragment cut by the
-      window boundary. It is not a line, so it is neither counted nor returned --
-      but its bytes still have to be added to the offset, or the result lands
-      mid-line and the reader gets half a line as though it were whole;
-    * when the window holds fewer complete lines than were asked for, the honest
-      answer is the first complete line IN THE WINDOW. Returning 0 would point at
-      the start of a file that may be hundreds of MB, which is the read this
-      function exists to avoid.
+    Offset-only entry. A bounded forward probe (at most 8 ``find`` calls, no
+    slicing) gets every separator of a sparse window and answers from them.
+    Dense windows walk separators backward and stop after ``lookback_lines``
+    hits (R8). Raw, negative, or >200 arguments keep the R7 path unchanged.
     """
-    if lookback_lines <= 0 or not window:
-        return window_start + len(window)
-    parts = window.split(b"\n")
-    base = window_start
-    if window_start > 0:
-        base += len(parts[0]) + 1      # skip the boundary fragment, bytes included
-        parts = parts[1:]
-    if not parts:
-        return base
-    line_count = len(parts) - 1 if parts[-1] == b"" else len(parts)
-    skip = max(0, line_count - lookback_lines)
-    offset = base
-    for part in parts[:skip]:
-        offset += len(part) + 1
-    return min(offset, window_start + len(window))
+    size = len(window)
+    if lookback_lines <= 0:
+        return window_start + size
+    if not size:
+        return window_start
+    if (
+        type(lookback_lines) is not int
+        or type(window_start) is not int
+        or window_start < 0
+        or lookback_lines > 200
+    ):
+        return _window_lookback(window, window_start, lookback_lines)[0]
+
+    find = window.find
+    pos = find(b"\n")
+    if pos < 0:
+        # Clipped with no LF: legacy end+1. Unclipped: one line, so rewind to 0.
+        return window_start + size + 1 if window_start else 0
+    seps = [pos]
+    for _ in range(7):
+        pos = find(b"\n", pos + 1)
+        if pos < 0:
+            break
+        seps.append(pos)
+    else:
+        # Dense (8 or more LFs): R8 backward walk. A trailing LF ends the last
+        # line; it is not a separator before it.
+        limit = size - int(window.endswith(b"\n"))
+        for _ in range(lookback_lines):
+            separator = window.rfind(b"\n", 0, limit)
+            if separator < 0:
+                if not window_start:
+                    return 0  # unclipped: rewind to the file start
+                break  # clipped: limit is the first LF, so the result is base
+            limit = separator
+        return window_start + limit + 1
+
+    # Sparse: seps holds every LF. Use the ones in [base, size - trailing LF).
+    lo = 1 if window_start else 0  # the clipped first LF only marks base
+    hi = len(seps) - (seps[-1] == size - 1)
+    i = hi - lookback_lines
+    if i >= lo:
+        return window_start + seps[i] + 1  # the separator R7 would pick
+    # Too few lines: rewind to base. With only a trailing LF that is size.
+    return window_start + seps[0] + 1 if window_start else 0
 
 
 def _marker_rewound_handle(
@@ -295,8 +353,7 @@ def _rewound_marker(
         window_start = size - read_size
         handle.seek(window_start)
         window = log_tail.read_window(handle, read_size, stop)
-    offset = _offset_before_last_lines_in_window(window, window_start, lookback_lines)
-    truncated = _window_lost_lookback_lines(window, window_start, lookback_lines)
+    offset, truncated = _window_lookback(window, window_start, lookback_lines)
     return (
         log_tail.TailMarker(
             path=str(file_path), offset=offset, size=size, identity=identity
