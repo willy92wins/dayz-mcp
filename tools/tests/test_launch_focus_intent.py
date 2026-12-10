@@ -79,6 +79,10 @@ KEY_EVIDENCE_KEYS = {
     "prev_front_s",
 }
 STEAL_KEYS |= KEY_EVIDENCE_KEYS
+# The 62f0 pointer measurement adds this to a steal entry.
+# test_launch_focus_pointer.py pins what it holds.
+POINTER_KEYS = {"pointer"}
+STEAL_KEYS |= POINTER_KEYS
 CATEGORIES = {"run", "person", "other", "none"}
 OUTCOMES = {
     "pending",
@@ -146,7 +150,9 @@ class _GuardCase(unittest.TestCase):
         return at
 
     def assert_entry(self, entry: dict, expected: dict) -> None:
-        self.assertEqual(set(entry) - KEY_EVIDENCE_KEYS, set(expected))
+        self.assertEqual(
+            set(entry) - KEY_EVIDENCE_KEYS - POINTER_KEYS, set(expected)
+        )
         for key, want in expected.items():
             got = entry[key]
             if isinstance(want, float):

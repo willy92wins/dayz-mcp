@@ -753,6 +753,13 @@ class RealReadersTest(unittest.TestCase):
             GetAncestor=_Call(0),
             GetShellWindow=_Call(lambda: self.shell),
             GetClassNameW=_Call(class_name),
+            # Bound, never needed by these readers: the pointer measurement of
+            # inbox 62f0 reads the clip and never sets it here.
+            GetClipCursor=_Call(1),
+            ClipCursor=_Call(1),
+            GetSystemMetrics=_Call(lambda index: {76: 0, 77: 0, 78: 1920, 79: 1080}.get(index, 0)),
+            GetWindowRect=_Call(1),
+            GetCursorInfo=_Call(1),
         )
         libraries = {
             "user32": self.user32,
@@ -807,6 +814,7 @@ class RealReadersTest(unittest.TestCase):
         self.bound.switch_key_names()
         self.bound.window_kind(self.TASKBAR)
         self.assertEqual(self.user32.ShowWindowAsync.args, [])
+        self.assertEqual(self.user32.ClipCursor.args, [])
 
 
 class ShapeTest(_Case):
