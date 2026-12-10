@@ -35,6 +35,42 @@ presence are heuristics: PRESENT_S is a presence heuristic, not a promise that
 Windows grants the foreground.
 
 Win32 callables are injectable so tests never touch the desktop.
+
+The pointer (inbox 62f0): after the guard takes the foreground back from a run
+window, the person is left without a usable pointer until they Alt+Tab into
+DayZ and out again. So every steal entry carries a "pointer" block with three
+readings: "at_steal", at the poll that saw the steal; "after_return", right
+after the give-back (or right after the decision when there was no give-back);
+and "later", about POINTER_LATER_S after that reading, taken by a later poll so
+no reading makes the guard wait. A reading holds "clip": "none" when the clip
+spans the whole virtual screen, "run_window" when it falls inside the
+rectangle of one of the run's windows, "other" otherwise, and "unknown" when a
+reader is missing, fails or leaves the answer undecidable; and "showing" and
+"suppressed" from GetCursorInfo, booleans or "unknown". No title, class or
+coordinate reaches the log. Once a give-back has left no run window in front
+and that reading says "run_window", the guard releases the clip with
+ClipCursor(NULL) through release_clip() and reads it again: "released" is true
+when the clip is gone, false when it stayed confined or could not be read
+again, and "not_needed" when there was no give-back, the clip was not one of
+the run's, or a run window still had the front. A clip the guard cannot
+recognise as the run's own is never released: another program may hold its
+own. A cursor DayZ hid or a raw-input capture it kept (H2) is only measured.
+
+The give-back minimizes the run window, and a minimized window answers
+GetWindowRect with (-32000, -32000, ...), so on a multi-monitor desktop the
+clip it left on the primary monitor falls inside none of the run's windows and
+that rule alone would never release it. So the guard also keeps a reference
+reading: while a window that is not one of the run's has the front, the readers
+phase -- no fence, outside the lock, at most every POINTER_BASELINE_POLL_S
+(0.5 s) -- reads the clip and remembers when it last read "none", with the
+handle of the window that had the front then, in memory only, never in the
+log. After a give-back with no run window in front, a confined clip ("none"
+and "unknown" are not confined) is released when the window in front is the
+one the person had before the steal and that same window read "none" inside
+the POINTER_BASELINE_S (5 s) before the steal: a game of the person's own that
+keeps its clip in front does not pass that reference. pointer.release_rule
+says which rule released, "run_window" or "baseline", or null when none did;
+"released" is true only when the clip reads "none" again after the call.
 """
 
 from __future__ import annotations
@@ -44,7 +80,7 @@ import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable, cast
 
 FOCUS_MODES = ("keep", "take")
 DEFAULT_FOCUS = "keep"
@@ -55,9 +91,20 @@ INTENT_S = 0.75
 MAX_RETURNS = 3
 SETTLE_S = 1.0
 UNRESOLVED_S = 10.0
+POINTER_LATER_S = 1.0
+POINTER_BASELINE_S = 5.0
+POINTER_BASELINE_POLL_S = 0.5
 SW_MINIMIZE = 6
 SW_SHOWNOACTIVATE = 4
 GA_ROOT = 2
+# Per-monitor-aware v2, for the pointer rects (inbox 62f0).
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+CURSOR_SHOWING = 0x0001
+CURSOR_SUPPRESSED = 0x0002
 MOUSE_BUTTONS = (0x01, 0x02, 0x04, 0x05, 0x06)
 SWITCH_KEYS = (0x12, 0x5B, 0x5C)
 SWITCH_KEY_NAMES = ("alt", "win", "tab")
@@ -70,6 +117,24 @@ class LASTINPUTINFO(ctypes.Structure):
     _fields_ = [
         ("cbSize", wintypes.UINT),
         ("dwTime", wintypes.DWORD),
+    ]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", wintypes.LONG),
+        ("top", wintypes.LONG),
+        ("right", wintypes.LONG),
+        ("bottom", wintypes.LONG),
+    ]
+
+
+class CURSORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hCursor", wintypes.HANDLE),
+        ("ptScreenPos", wintypes.POINT),
     ]
 
 
@@ -87,6 +152,11 @@ class FocusFns:
     cursor_window: Callable[[], int]
     switch_key_names: Callable[[], Iterable[str]] | None = None
     window_kind: Callable[[int], str] | None = None
+    clip_rect: Callable[[], tuple[int, int, int, int] | None] | None = None
+    virtual_screen_rect: Callable[[], tuple[int, int, int, int] | None] | None = None
+    window_rect: Callable[[int], tuple[int, int, int, int] | None] | None = None
+    cursor_flags: Callable[[], int | None] | None = None
+    release_clip: Callable[[], bool] | None = None
 
 
 _REAL: FocusFns | None = None
@@ -123,6 +193,16 @@ def bind_real_win32() -> FocusFns:
     user32.GetShellWindow.restype = wintypes.HWND
     user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetClipCursor.argtypes = [ctypes.POINTER(RECT)]
+    user32.GetClipCursor.restype = wintypes.BOOL
+    user32.ClipCursor.argtypes = [ctypes.POINTER(RECT)]
+    user32.ClipCursor.restype = wintypes.BOOL
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
+    user32.GetCursorInfo.restype = wintypes.BOOL
     kernel32.GetTickCount.argtypes = []
     kernel32.GetTickCount.restype = wintypes.DWORD
 
@@ -193,6 +273,68 @@ def bind_real_win32() -> FocusFns:
                 class_name = buffer.value
         return classify_window(shell_pid, pid, class_name)
 
+    # The daemon is DPI-unaware, and Windows scales the rects it hands such a
+    # process inconsistently across monitors of different scale: measured on
+    # 2026-12-10 (inbox 62f0), a free cursor read (-2293, 0, 2560, 1440) against a
+    # virtual screen of (-3440, 0, 2560, 1447), so "none" could never be read.
+    # Per-monitor-aware reads, both read the same (-3440, 0, 3840, 2160). The
+    # rects are therefore read with this thread switched to per-monitor
+    # awareness for the call only; the process keeps its own awareness.
+    set_thread_dpi = getattr(user32, "SetThreadDpiAwarenessContext", None)
+    if set_thread_dpi is not None:
+        set_thread_dpi.argtypes = [ctypes.c_void_p]
+        set_thread_dpi.restype = ctypes.c_void_p
+
+    def physical(call: Callable[[], Any]) -> Any:
+        if set_thread_dpi is None:
+            return call()
+        previous = set_thread_dpi(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+        try:
+            return call()
+        finally:
+            if previous:
+                set_thread_dpi(ctypes.c_void_p(previous))
+
+    def _clip_rect() -> tuple[int, int, int, int] | None:
+        rect = RECT()
+        if not user32.GetClipCursor(ctypes.byref(rect)):
+            return None
+        return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+
+    def _virtual_screen_rect() -> tuple[int, int, int, int] | None:
+        left = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        top = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        width = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        height = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        if width <= 0 or height <= 0:
+            return None
+        return (left, top, left + width, top + height)
+
+    def _window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+        rect = RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+
+    def clip_rect() -> tuple[int, int, int, int] | None:
+        return physical(_clip_rect)
+
+    def virtual_screen_rect() -> tuple[int, int, int, int] | None:
+        return physical(_virtual_screen_rect)
+
+    def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+        return physical(lambda: _window_rect(hwnd))
+
+    def cursor_flags() -> int | None:
+        info = CURSORINFO()
+        info.cbSize = ctypes.sizeof(CURSORINFO)
+        if not user32.GetCursorInfo(ctypes.byref(info)):
+            return None
+        return int(info.flags)
+
+    def release_clip() -> bool:
+        return bool(user32.ClipCursor(None))
+
     return FocusFns(
         foreground=foreground,
         window_pid=window_pid,
@@ -206,6 +348,11 @@ def bind_real_win32() -> FocusFns:
         cursor_window=cursor_window,
         switch_key_names=switch_key_names,
         window_kind=window_kind,
+        clip_rect=clip_rect,
+        virtual_screen_rect=virtual_screen_rect,
+        window_rect=window_rect,
+        cursor_flags=cursor_flags,
+        release_clip=release_clip,
     )
 
 
@@ -226,6 +373,44 @@ def classify_window(shell_pid: int, pid: int, class_name: str) -> str:
     if class_name in SHELL_APP_CLASSES:
         return "app"
     return "shell"
+
+
+def _normalize_rect(value: object) -> tuple[int, int, int, int] | None:
+    """A (left, top, right, bottom) of four plain ints, or None for anything else."""
+    if value is None:
+        return None
+    try:
+        corners = list(cast(Iterable[object], value))
+    except TypeError:
+        return None
+    if len(corners) != 4:
+        return None
+    for corner in corners:
+        if type(corner) is not int:
+            return None
+    left, top, right, bottom = cast(tuple[int, int, int, int], tuple(corners))
+    if right < left or bottom < top:
+        return None
+    return (left, top, right, bottom)
+
+
+def _covers(rect: tuple[int, int, int, int], screen: tuple[int, int, int, int]) -> bool:
+    """True when the rectangle spans the whole screen: nothing is clipped away."""
+    return (
+        rect[0] <= screen[0]
+        and rect[1] <= screen[1]
+        and rect[2] >= screen[2]
+        and rect[3] >= screen[3]
+    )
+
+
+def _contains(outer: tuple[int, int, int, int], inner: tuple[int, int, int, int]) -> bool:
+    return (
+        outer[0] <= inner[0]
+        and outer[1] <= inner[1]
+        and outer[2] >= inner[2]
+        and outer[3] >= inner[3]
+    )
 
 
 class FocusGuard:
@@ -284,6 +469,12 @@ class FocusGuard:
         self._kind_pending: tuple[dict, int] | None = None
         self._names_pending = False
         self._names_entry: dict | None = None
+        self._run_windows: set[int] = set()
+        self._pointer_after: list[tuple[dict, dict]] = []
+        self._pointer_later: list[tuple[float, dict]] = []
+        self._pointer_baseline_at: float | None = None
+        self._pointer_none_at: float | None = None
+        self._pointer_none_front: int | None = None
         self._log: list[dict] = []
         self._dropped = 0
         self._in_steal = False
@@ -439,6 +630,8 @@ class FocusGuard:
         try:
             self._poll()
         finally:
+            self._read_pointer_pending()
+            self._read_pointer_baseline()
             self._read_pending()
 
     def _poll(self) -> None:
@@ -583,6 +776,10 @@ class FocusGuard:
                 "window_n": self._window_number(fg),
                 "prev_window": prev_kind,
                 "prev_front_s": prev_front,
+                "pointer": {
+                    "at_steal": self._read_pointer((fg,)),
+                    "release_rule": None,
+                },
             }
             self._append_log(steal_entry)
             self._names_entry = steal_entry
@@ -590,6 +787,15 @@ class FocusGuard:
                 self._kind_pending = (steal_entry, prev)
             self._front_entry = steal_entry
             self._front_at = now
+            self._run_windows.add(fg)
+            pointer_state = {
+                "gave_back": False,
+                "steal_at": now,
+                "prev": prev,
+                "none_at": self._pointer_none_at,
+                "none_front": self._pointer_none_front,
+            }
+            self._pointer_after.append((steal_entry, pointer_state))
             if switched:
                 steal_entry["outcome"] = "user_switched"
                 self._counters["user_switched"] += 1
@@ -629,6 +835,7 @@ class FocusGuard:
                 for window, info in fenced.items():
                     self._fence[window] = info
                 self._give_back_running = False
+                pointer_state["gave_back"] = True
                 steal_entry["outcome"] = outcome
                 self._counters[outcome] += 1
                 if departed:
@@ -688,6 +895,189 @@ class FocusGuard:
         except Exception:
             return "unknown"
         return "unknown"
+
+    def _read_rect(
+        self, reader: Callable[..., object] | None, hwnd: int | None = None
+    ) -> tuple[int, int, int, int] | None:
+        if reader is None:
+            return None
+        try:
+            value = reader() if hwnd is None else reader(hwnd)
+        except Exception:
+            return None
+        return _normalize_rect(value)
+
+    def _read_clip(self) -> tuple[int, int, int, int] | None:
+        return self._read_rect(self.fns.clip_rect)
+
+    def _read_cursor_flags(self) -> int | None:
+        reader = self.fns.cursor_flags
+        if reader is None:
+            return None
+        try:
+            flags = reader()
+        except Exception:
+            return None
+        if type(flags) is not int or flags < 0:
+            return None
+        return flags
+
+    def _window_alive(self, hwnd: int) -> bool:
+        try:
+            return bool(self.fns.is_window(hwnd))
+        except Exception:
+            return True
+
+    def _is_run_window(self, hwnd: int) -> bool:
+        # A handle can be recycled: only a live window whose process is still
+        # in the watch counts as one of the run's.
+        if not self._window_alive(hwnd):
+            return False
+        return self._read_pid(hwnd) in self._pids
+
+    def _clip_class(
+        self, clip: tuple[int, int, int, int] | None, windows: Iterable[int]
+    ) -> str:
+        if clip is None:
+            return "unknown"
+        screen = self._read_rect(self.fns.virtual_screen_rect)
+        if screen is not None and _covers(clip, screen):
+            return "none"
+        uncertain = False
+        for hwnd in windows:
+            if not self._is_run_window(hwnd):
+                continue
+            rect = self._read_rect(self.fns.window_rect, hwnd)
+            if rect is None:
+                uncertain = True
+                continue
+            if _contains(rect, clip):
+                return "run_window"
+        if screen is None or uncertain:
+            return "unknown"
+        return "other"
+
+    def _read_pointer(self, windows: Iterable[int]) -> dict:
+        clip = self._read_clip()
+        flags = self._read_cursor_flags()
+        return {
+            "clip": self._clip_class(clip, windows),
+            "showing": "unknown" if flags is None else bool(flags & CURSOR_SHOWING),
+            "suppressed": (
+                "unknown" if flags is None else bool(flags & CURSOR_SUPPRESSED)
+            ),
+        }
+
+    def _read_pointer_pending(self) -> None:
+        # Same rule as the other evidence readers: nothing is asked while a
+        # window waits to be shown again, and the read waits for a later poll.
+        with self._lock:
+            if self._fence:
+                return
+            after = self._pointer_after
+            self._pointer_after = []
+            now = self.clock()
+            later = [item for item in self._pointer_later if item[0] <= now]
+            if later:
+                self._pointer_later = [
+                    item for item in self._pointer_later if item[0] > now
+                ]
+            windows = tuple(self._run_windows)
+            pids = frozenset(self._pids)
+        for entry, state in after:
+            reading = self._read_pointer(windows)
+            released, rule = self._release_pointer_clip(state, reading, windows, pids)
+            entry["pointer"]["after_return"] = reading
+            entry["pointer"]["released"] = released
+            entry["pointer"]["release_rule"] = rule
+            # The third reading is scheduled now, a second after this one, and
+            # is taken by the first poll whose clock has passed it.
+            with self._lock:
+                self._pointer_later.append(
+                    (self.clock() + POINTER_LATER_S, entry)
+                )
+        for _deadline, entry in later:
+            entry["pointer"]["later"] = self._read_pointer(windows)
+
+    def _release_pointer_clip(
+        self,
+        state: dict,
+        reading: dict,
+        windows: tuple[int, ...],
+        pids: frozenset[int],
+    ) -> tuple[object, str | None]:
+        # Only a clip that belongs to the run is released, and only once no
+        # window of the run has the front: another program may hold its own.
+        # A clip the run confined is the run's own either because it falls
+        # inside one of its windows, or because the window the person had in
+        # front read a free cursor just before the steal and reads a confined
+        # one when it comes back: a minimized run window answers GetWindowRect
+        # with (-32000, -32000, ...) and its clip belongs to no window then.
+        if not state["gave_back"]:
+            return "not_needed", None
+        front = self._read_foreground()
+        if front != 0 and self._read_pid(front) in pids:
+            return "not_needed", None
+        if reading["clip"] == "run_window":
+            rule: str | None = "run_window"
+        elif reading["clip"] in ("none", "unknown"):
+            rule = None
+        elif (
+            state["prev"] is not None
+            and front == state["prev"]
+            and self._baseline_holds(state)
+        ):
+            rule = "baseline"
+        else:
+            rule = None
+        if rule is None:
+            return "not_needed", None
+        release = self.fns.release_clip
+        if release is None:
+            return False, rule
+        try:
+            release()
+        except Exception:
+            return False, rule
+        return self._clip_class(self._read_clip(), windows) == "none", rule
+
+    def _baseline_holds(self, state: dict) -> bool:
+        # The reference: the very window the person had in front read a free
+        # cursor inside POINTER_BASELINE_S before the steal. A person's own
+        # game holding its clip does not pass it.
+        none_at = state["none_at"]
+        front = state["none_front"]
+        if none_at is None or front is None or front != state["prev"]:
+            return False
+        age = state["steal_at"] - none_at
+        return 0.0 <= age <= POINTER_BASELINE_S
+
+    def _read_pointer_baseline(self) -> None:
+        # The reference reading. While a window that is not one of the run's
+        # has the front, the readers phase reads the clip -- no fence, outside
+        # the lock, at most every POINTER_BASELINE_POLL_S -- and remembers when
+        # it last read a free cursor, with the handle that had the front then.
+        # In memory only: none of this goes to the log.
+        with self._lock:
+            if self._fence:
+                return
+            now = self.clock()
+            if (
+                self._pointer_baseline_at is not None
+                and now - self._pointer_baseline_at < POINTER_BASELINE_POLL_S
+            ):
+                return
+            self._pointer_baseline_at = now
+            windows = tuple(self._run_windows)
+            pids = frozenset(self._pids)
+        front = self._read_foreground()
+        if front == 0 or self._read_pid(front) in pids:
+            return
+        if self._clip_class(self._read_clip(), windows) != "none":
+            return
+        with self._lock:
+            self._pointer_none_at = now
+            self._pointer_none_front = front
 
     def _read_pending(self) -> None:
         with self._lock:
@@ -875,6 +1265,7 @@ class FocusGuard:
                 except Exception:
                     owner = 0
                 if owner == target_pid and owner in pids:
+                    self._run_windows.add(target)
                     with self._disarm_lock:
                         if self._reason is None:
                             try:

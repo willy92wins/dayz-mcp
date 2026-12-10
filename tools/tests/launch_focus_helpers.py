@@ -49,6 +49,25 @@ class FakeDesktop:
         self.mouse = False
         self.keys = False
         self.cursor = PERSON
+        # The pointer the 62f0 measurement reads: the clip rectangle Windows
+        # imposes on the cursor, the virtual screen, the rectangles of the
+        # windows and the GetCursorInfo flags. By default nothing is clipped.
+        self.screen = (0, 0, 1920, 1080)
+        self.clip = self.screen
+        self.rects = {
+            PERSON: (100, 100, 900, 700),
+            OTHER: (900, 100, 1800, 700),
+            CLIENT: (200, 120, 1000, 720),
+            SERVER: (300, 300, 700, 600),
+        }
+        self.flags = 1  # CURSOR_SHOWING
+        # release_clip: how many times it was asked, whether the clip stays,
+        # and what the clip is left at (None: the whole virtual screen).
+        self.releases = 0
+        self.release_keeps = False
+        self.release_raises = False
+        self.release_sets = None
+        self.pointer_raises = False
         self.activates_next = True
         # A minimize that has not taken effect yet (ShowWindowAsync only posts it).
         self.minimize_pending = False
@@ -123,6 +142,34 @@ class FakeDesktop:
     def cursor_window(self) -> int:
         return self.cursor
 
+    def clip_rect(self) -> tuple[int, int, int, int]:
+        if self.pointer_raises:
+            raise OSError("GetClipCursor failed")
+        return self.clip
+
+    def virtual_screen_rect(self) -> tuple[int, int, int, int]:
+        if self.pointer_raises:
+            raise OSError("GetSystemMetrics failed")
+        return self.screen
+
+    def window_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        if self.pointer_raises:
+            raise OSError("GetWindowRect failed")
+        return self.rects.get(hwnd)
+
+    def cursor_flags(self) -> int:
+        if self.pointer_raises:
+            raise OSError("GetCursorInfo failed")
+        return self.flags
+
+    def release_clip(self) -> bool:
+        self.releases += 1
+        if self.release_raises:
+            raise OSError("ClipCursor failed")
+        if not self.release_keeps:
+            self.clip = self.screen if self.release_sets is None else self.release_sets
+        return True
+
     def fns(self) -> FocusFns:
         return FocusFns(
             foreground=self.foreground,
@@ -135,6 +182,11 @@ class FakeDesktop:
             mouse_down=self.mouse_down,
             switch_keys_down=self.switch_keys_down,
             cursor_window=self.cursor_window,
+            clip_rect=self.clip_rect,
+            virtual_screen_rect=self.virtual_screen_rect,
+            window_rect=self.window_rect,
+            cursor_flags=self.cursor_flags,
+            release_clip=self.release_clip,
         )
 
     def minimizes(self) -> list[int]:
