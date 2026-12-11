@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -77,9 +78,11 @@ class ProbeDeadlineTest(unittest.IsolatedAsyncioTestCase):
                 **extra,
             )
 
-    async def test_last_probe_at_global_deadline_returns_json(self) -> None:
+    async def test_last_probe_at_global_deadline_is_a_wait_for_timeout(self) -> None:
         # players_at_least(value=2, timeout_s=20, poll_interval_s=5): one player,
-        # then the last probe budget ends on the global deadline.
+        # then the last probe budget ends on the global deadline. That is the
+        # spend of the budget, so it is a wait_for_timeout error now (3eef),
+        # carrying the same fields the unsatisfied answer used to (9983).
         for condition, cmd in (
             ("players_at_least", "query_all_players"),
             ("players_at_most", "query_all_players"),
@@ -89,18 +92,38 @@ class ProbeDeadlineTest(unittest.IsolatedAsyncioTestCase):
                 clock = _ExactWaitClock()
                 message = f"timeout waiting for {cmd} id=7; server peer idle"
                 runtime = _ClockRuntime(clock, server.ToolError(message), jump_s=15.0)
-                result = await self._run(runtime, condition)
+                with self.assertRaises(server.ToolError) as caught:
+                    await self._run(runtime, condition)
+                text = str(caught.exception)
+                self.assertTrue(text.startswith("wait_for_timeout: "), text)
+                payload = json.loads(text.split(": ", 1)[1])
                 self.assertEqual(runtime.calls, 2)
                 self.assertEqual(clock.now, 20.0)
+                self.assertIs(payload["satisfied"], False)
+                self.assertIs(payload["timed_out"], True)
+                self.assertEqual(payload["last_error"], "probe_timeout")
+                self.assertEqual(payload["condition"], condition)
+                self.assertEqual(payload["probes"], 2)
+                if condition != "entity_state":
+                    self.assertEqual(payload["observed"], 1)
+
+    async def test_the_return_mode_keeps_the_old_json_answer(self) -> None:
+        """The 9983 answer survives behind on_timeout="return", unchanged."""
+
+        for condition, cmd in (
+            ("players_at_least", "query_all_players"),
+            ("entity_state", "telemetry_read"),
+        ):
+            with self.subTest(condition=condition):
+                clock = _ExactWaitClock()
+                message = f"timeout waiting for {cmd} id=7; server peer idle"
+                runtime = _ClockRuntime(clock, server.ToolError(message), jump_s=15.0)
+                result = await self._run(runtime, condition, on_timeout="return")
                 self.assertTrue(result["ok"])
                 self.assertFalse(result["satisfied"])
                 self.assertTrue(result["timed_out"])
                 self.assertEqual(result["last_error"], "probe_timeout")
                 self.assertEqual(result["tool"], "wait_for")
-                self.assertEqual(result["condition"], condition)
-                self.assertEqual(result["probes"], 2)
-                if condition != "entity_state":
-                    self.assertEqual(result["observed"], 1)
 
     async def test_probe_timeout_before_deadline_stays_an_error(self) -> None:
         for condition, cmd in (

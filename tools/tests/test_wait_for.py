@@ -137,10 +137,17 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["timed_out"])
 
     @slow_test
-    async def test_timeout_returns_unsatisfied_without_raising(self) -> None:
+    async def test_on_timeout_return_answers_unsatisfied_without_raising(self) -> None:
+        """The opt-out keeps the pre-3eef answer; the default now raises (3eef)."""
+
         runtime = _FakeRuntime(fallback=0)
         result = await server.execute_wait_for(
-            runtime, "players_at_least", value=1, timeout_s=0.6, poll_interval_s=0.5
+            runtime,
+            "players_at_least",
+            value=1,
+            timeout_s=0.6,
+            poll_interval_s=0.5,
+            on_timeout="return",
         )
         self.assertTrue(result["ok"])
         self.assertFalse(result["satisfied"])
@@ -206,7 +213,8 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
         stale = "game_not_ready:reason=server_poll_stale"
         runtime = _FakeRuntime(fallback=stale)
         result = await server.execute_wait_for(
-            runtime, "players_at_least", value=1, timeout_s=1.2, poll_interval_s=0.3
+            runtime, "players_at_least", value=1, timeout_s=1.2, poll_interval_s=0.3,
+            on_timeout="return",
         )
         self.assertTrue(result["ok"])
         self.assertFalse(result["satisfied"])
@@ -233,7 +241,8 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
         not_ready = "game_not_ready:reason=client_not_polling"
         runtime = _FakeRuntime(fallback=not_ready)
         result = await server.execute_wait_for(
-            runtime, "players_at_least", value=1, timeout_s=1.2, poll_interval_s=0.3
+            runtime, "players_at_least", value=1, timeout_s=1.2, poll_interval_s=0.3,
+            on_timeout="return",
         )
         self.assertTrue(result["ok"])
         self.assertFalse(result["satisfied"])
@@ -258,7 +267,8 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
             patch("dayz_mcp.server.asyncio.sleep", clock.sleep),
         ):
             result = await server.execute_wait_for(
-                runtime, "players_at_least", value=1, timeout_s=0.1, poll_interval_s=0.5
+                runtime, "players_at_least", value=1, timeout_s=0.1, poll_interval_s=0.5,
+                on_timeout="return",
             )
         wall = time.perf_counter() - started
         self.assertFalse(result["satisfied"])
@@ -372,7 +382,8 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
             patch("dayz_mcp.server.asyncio.sleep", clock.sleep),
         ):
             result = await server.execute_wait_for(
-                runtime, "players_at_least", value=1, timeout_s=0.1, poll_interval_s=0.5
+                runtime, "players_at_least", value=1, timeout_s=0.1, poll_interval_s=0.5,
+                on_timeout="return",
             )
         self.assertTrue(result["ok"])
         self.assertFalse(result["satisfied"])
@@ -436,7 +447,8 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
             patch("dayz_mcp.server.asyncio.sleep", clock.sleep),
         ):
             result = await server.execute_wait_for(
-                runtime, "players_at_least", value=1, timeout_s=0.1, poll_interval_s=0.5
+                runtime, "players_at_least", value=1, timeout_s=0.1, poll_interval_s=0.5,
+                on_timeout="return",
             )
         wall = time.perf_counter() - started
         self.assertFalse(result["satisfied"])
@@ -499,6 +511,7 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
                 timeout_s=0.6,
                 poll_interval_s=0.5,
                 lookback_lines=0,
+                on_timeout="return",
             )
 
         self.assertTrue(result["ok"])
@@ -555,6 +568,7 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
                 timeout_s=0.6,
                 poll_interval_s=0.5,
                 lookback_lines=5,
+                on_timeout="return",
             )
 
         self.assertTrue(result["ok"])
@@ -581,6 +595,7 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
                 timeout_s=0.6,
                 poll_interval_s=0.5,
                 lookback_lines=0,
+                on_timeout="return",
             )
 
         self.assertTrue(result["ok"])
@@ -676,6 +691,7 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
                                 condition,
                                 timeout_s=timeout_s,
                                 poll_interval_s=0.5,
+                                on_timeout="return",
                                 **kwargs,
                             )
                 else:
@@ -685,6 +701,7 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
                             condition,
                             timeout_s=timeout_s,
                             poll_interval_s=0.5,
+                            on_timeout="return",
                             **kwargs,
                         )
                 self.assertTrue(result["ok"])
@@ -746,6 +763,7 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
                     pattern="NEEDLE",
                     timeout_s=timeout_s,
                     lookback_from="launch",
+                    on_timeout="return",
                 )
 
         self.assertEqual(scans, [])
@@ -927,6 +945,7 @@ class WaitForBug086EvidenceTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestC
                 poll_interval_s=0.5,
                 lookback_from="lines",
                 lookback_lines=0,
+                on_timeout="return",
             )
 
         self.assertTrue(result["ok"])
@@ -980,6 +999,7 @@ class WaitForBug086EvidenceTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestC
                 poll_interval_s=0.5,
                 lookback_from="lines",
                 lookback_lines=0,
+                on_timeout="return",
             )
             digest_after = hashlib.sha256(log.read_bytes()).hexdigest()
 
@@ -1021,6 +1041,7 @@ class WaitForBug086EvidenceTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestC
                         poll_interval_s=0.5,
                         lookback_from="lines",
                         lookback_lines=200,
+                        on_timeout="return",
                     )
 
                 self.assertTrue(result["ok"])

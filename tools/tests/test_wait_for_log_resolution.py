@@ -124,6 +124,20 @@ _SHA256 = "0123456789abcdef" * 4
 _GENERATION = "gen-live"
 
 
+async def _wait_for_result(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """execute_wait_for asking for the unsatisfied answer on purpose.
+
+    Every case here reads the answer its wait leaves -- the resolution inside
+    the deadline, the scan report, the deadline itself -- so it asks for the
+    pre-3eef result. The default is now a `wait_for_timeout` error (ficha 3eef);
+    the error's own shape has its own tests in
+    ``tests/test_wait_for_timeout_is_an_error.py``.
+    """
+
+    kwargs.setdefault("on_timeout", "return")
+    return await server.execute_wait_for(*args, **kwargs)
+
+
 def _leaf() -> str:
     """The profiles leaf the bound instance admits (``profiles`` when unbound)."""
 
@@ -549,7 +563,7 @@ class SlowResolutionKeepsTheDeadlineTest(
         store = _SealedPolicyStore(self.project.policy)
         started = time.monotonic()
         with store.installed():
-            result = await server.execute_wait_for(
+            result = await _wait_for_result(
                 runtime, "log_matches", pattern=NEEDLE, **kwargs
             )
         return time.monotonic() - started, result
@@ -645,7 +659,7 @@ class SlowResolutionKeepsTheDeadlineTest(
         started = time.monotonic()
         with store.installed():
             try:
-                result = await server.execute_wait_for(
+                result = await _wait_for_result(
                     runtime, "log_matches", pattern=NEEDLE, **kwargs
                 )
             finally:
@@ -704,7 +718,7 @@ class SlowResolutionKeepsTheDeadlineTest(
             started = time.monotonic()
             listing.started_at = started
             try:
-                result = await server.execute_wait_for(
+                result = await _wait_for_result(
                     runtime, "log_matches", pattern=NEEDLE, **kwargs
                 )
             finally:
@@ -793,7 +807,7 @@ class FirstProbeOnTheStoreShapeTest(_ProjectCase, unittest.IsolatedAsyncioTestCa
                     )
                     runtime = _StatusRuntime(_status_rows(exited + [live]), clock=clock)
                     with store.installed(), clock.installed():
-                        result = await server.execute_wait_for(
+                        result = await _wait_for_result(
                             runtime,
                             "log_matches",
                             pattern=NEEDLE,
@@ -828,7 +842,7 @@ class ProbeCostTest(_ProjectCase, unittest.IsolatedAsyncioTestCase):
     async def _wait(self, clock: _PollClock, runtime: _StatusRuntime) -> dict[str, Any]:
         store = _SealedPolicyStore(self.project.policy)
         with store.installed(), clock.installed():
-            return await server.execute_wait_for(
+            return await _wait_for_result(
                 runtime,
                 "log_matches",
                 pattern=NEEDLE,
@@ -899,7 +913,7 @@ class NoGapBetweenProbesTest(_ProjectCase, unittest.IsolatedAsyncioTestCase):
         runtime = _StatusRuntime(rows, clock=clock)
         store = _SealedPolicyStore(self.project.policy)
         with store.installed(), clock.installed():
-            return await server.execute_wait_for(
+            return await _wait_for_result(
                 runtime,
                 "log_matches",
                 pattern=NEEDLE,
@@ -954,7 +968,7 @@ class ReadoptedRunTest(_ProjectCase, unittest.IsolatedAsyncioTestCase):
         for kind, live in (("launched", launched), ("readopted", _readopted(launched))):
             runtime = _StatusRuntime(_status_rows(exited + [live]))
             with store.installed():
-                results[kind] = await server.execute_wait_for(
+                results[kind] = await _wait_for_result(
                     runtime,
                     "log_matches",
                     pattern=NEEDLE,
@@ -1265,7 +1279,7 @@ class AbandonedResolutionsTest(_ProjectCase, unittest.IsolatedAsyncioTestCase):
             try:
                 for _ in range(self.CALLS):
                     started = time.monotonic()
-                    result = await server.execute_wait_for(
+                    result = await _wait_for_result(
                         runtime,
                         "log_matches",
                         pattern=NEEDLE,
@@ -1286,7 +1300,7 @@ class AbandonedResolutionsTest(_ProjectCase, unittest.IsolatedAsyncioTestCase):
                 store.release.set()
                 drained = await store.drained(10.0)
             store.block_s = 0.0
-            recovered = await server.execute_wait_for(
+            recovered = await _wait_for_result(
                 runtime,
                 "log_matches",
                 pattern=NEEDLE,
@@ -1365,7 +1379,7 @@ class ProfileFolderCreatedDuringTheWaitTest(unittest.IsolatedAsyncioTestCase):
 
         clock.between_probes.extend([lambda: None, client_starts])
         with store.installed(), clock.installed():
-            result = await server.execute_wait_for(
+            result = await _wait_for_result(
                 runtime,
                 "log_matches",
                 pattern=NEEDLE,
@@ -1414,7 +1428,7 @@ class TruncatedSaysWhetherLinesWereLostTest(
         rows = _status_rows([_launched_run(self.project)])
         runtime = _StatusRuntime(rows, clock=clock)
         with store.installed(), clock.installed():
-            return await server.execute_wait_for(
+            return await _wait_for_result(
                 runtime,
                 "log_matches",
                 pattern=pattern,
@@ -1535,7 +1549,7 @@ class FileMatchesScanReportTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(case=label):
                 clock = _PollClock()
                 with clock.installed():
-                    result = await server.execute_wait_for(
+                    result = await _wait_for_result(
                         _LeaseRuntime(self.run),
                         "file_matches",
                         pattern=pattern,
@@ -1645,7 +1659,7 @@ class AbandonedStatusRequestsTest(_ProjectCase, unittest.IsolatedAsyncioTestCase
             try:
                 for _ in range(self.CALLS):
                     started = time.monotonic()
-                    result = await server.execute_wait_for(
+                    result = await _wait_for_result(
                         runtime,
                         "log_matches",
                         pattern=NEEDLE,
@@ -1667,7 +1681,7 @@ class AbandonedStatusRequestsTest(_ProjectCase, unittest.IsolatedAsyncioTestCase
                 runtime.release.set()
                 drained = await runtime.drained(10.0)
             runtime.block_s = 0.0
-            recovered = await server.execute_wait_for(
+            recovered = await _wait_for_result(
                 runtime,
                 "log_matches",
                 pattern=NEEDLE,
@@ -1782,7 +1796,7 @@ class RunChangeDuringTheWaitTest(unittest.IsolatedAsyncioTestCase):
         )
         store = _SealedPolicyStore(self.first.policy, self.second.policy)
         with store.installed(), clock.installed():
-            result = await server.execute_wait_for(
+            result = await _wait_for_result(
                 runtime,
                 "log_matches",
                 pattern=NEEDLE,

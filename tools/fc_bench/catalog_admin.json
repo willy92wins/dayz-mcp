@@ -492,6 +492,13 @@
               "client",
               "offline"
             ]
+          },
+          "on_timeout": {
+            "type": "string",
+            "enum": [
+              "error",
+              "return"
+            ]
           }
         },
         "required": [

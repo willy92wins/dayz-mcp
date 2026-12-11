@@ -118,6 +118,10 @@ def _server_rpt(
 
 class WaitForSteamAuthTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
     async def _wait(self, runtime: _Runtime, condition: str, **kwargs) -> dict:
+        # Every case here reads the unsatisfied answer (or the steam_auth
+        # abort), so it asks for the pre-3eef result on purpose: the default is
+        # now a wait_for_timeout error (3eef).
+        kwargs.setdefault("on_timeout", "return")
         clock = _ExactWaitClock()
         self.clock = clock
         with (

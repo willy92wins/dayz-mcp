@@ -15,6 +15,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
@@ -35,6 +36,19 @@ from tests.lease_helpers import FakeClock, _coord, _identity
 
 SESSION = "session-584e-owner-0001"
 LEASE = "lease-584e"
+
+
+async def _wait_for_result(*args: Any, **kwargs: Any) -> dict:
+    """execute_wait_for asking for the unsatisfied answer on purpose.
+
+    The cases in this module read the answer a wait leaves -- the scan report,
+    the cursor, the deadline, the cancelled reader -- so they ask for the
+    pre-3eef result. The default is now a `wait_for_timeout` error (ficha 3eef);
+    the error has its own tests in ``tests/test_wait_for_timeout_is_an_error.py``.
+    """
+
+    kwargs.setdefault("on_timeout", "return")
+    return await execute_wait_for(*args, **kwargs)
 
 
 def _profiles(root: Path, side: str) -> Path:
@@ -560,7 +574,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
             return {"ok": True}
 
         self.runtime.session_heartbeat = beat
-        result = await execute_wait_for(
+        result = await _wait_for_result(
             self.runtime, "file_matches", pattern="MARKER", profile_file="mission.log",
             timeout_s=5.0, poll_interval_s=0.5, lookback_lines=0,
         )
@@ -579,7 +593,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
             return {"ok": True}
 
         self.runtime.session_heartbeat = beat
-        result = await execute_wait_for(
+        result = await _wait_for_result(
             self.runtime, "file_matches", pattern="MARKER", profile_file="mission.log",
             timeout_s=5.0, poll_interval_s=0.5, lookback_lines=50,
         )
@@ -590,7 +604,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         self.server_file.write_text("SECRET\n", encoding="utf-8")
         self.runtime._control.active_lease_token = None
         with self.assertRaises(ToolError) as raised:
-            await execute_wait_for(
+            await _wait_for_result(
                 self.runtime, "file_matches", pattern="SECRET", profile_file="mission.log",
                 timeout_s=2.0, poll_interval_s=0.5,
             )
@@ -599,7 +613,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         bare = _Runtime(self.run, token="tok", lease_id=LEASE)
         bare.runs = [dict(self.run, owner_session="other-session")]
         with self.assertRaises(ToolError) as raised:
-            await execute_wait_for(
+            await _wait_for_result(
                 bare, "file_matches", pattern="SECRET", profile_file="mission.log",
                 timeout_s=2.0, poll_interval_s=0.5,
             )
@@ -611,7 +625,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         outside.write_text("OUTSIDE-SECRET\n", encoding="utf-8")
         for relative in ("../outside.txt", "C:\\outside.txt", "notes.txt:stream", "NUL", "\\\\?\\C:\\outside.txt"):
             with self.assertRaises(ToolError):
-                await execute_wait_for(
+                await _wait_for_result(
                     self.runtime, "file_matches", pattern="OUTSIDE", profile_file=relative,
                     timeout_s=1.0, poll_interval_s=0.5,
                 )
@@ -621,7 +635,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         with self.assertRaises(ToolError):
-            await execute_wait_for(
+            await _wait_for_result(
                 self.runtime, "file_matches", pattern="OUTSIDE", profile_file="jump/outside.txt",
                 timeout_s=2.0, poll_interval_s=0.5,
             )
@@ -631,7 +645,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
             pass
         else:
             with self.assertRaises(ToolError):
-                await execute_wait_for(
+                await _wait_for_result(
                     self.runtime, "file_matches", pattern="OUTSIDE", profile_file="linked.txt",
                     timeout_s=2.0, poll_interval_s=0.5,
                 )
@@ -640,7 +654,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         })
         self.server_file.write_text("inside\n", encoding="utf-8")
         with self.assertRaises(ToolError) as raised:
-            await execute_wait_for(
+            await _wait_for_result(
                 self.runtime, "file_matches", pattern="OUTSIDE", profile_file="mission.log",
                 marker=forged, timeout_s=2.0, poll_interval_s=0.5,
             )
@@ -658,7 +672,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
 
         self.runtime.session_heartbeat = beat
         with self.assertRaises(ToolError) as raised:
-            await execute_wait_for(
+            await _wait_for_result(
                 self.runtime, "file_matches", pattern="MARKER", profile_file="mission.log",
                 timeout_s=5.0, poll_interval_s=0.5, lookback_lines=0,
             )
@@ -668,20 +682,20 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_d17cb_marker_excludes_old_result(self) -> None:
         self.server_file.write_text("old MARKER\n", encoding="utf-8")
-        missed = await execute_wait_for(
+        missed = await _wait_for_result(
             self.runtime, "file_matches", pattern="NOPE", profile_file="mission.log",
             timeout_s=0.6, poll_interval_s=0.5, lookback_lines=0,
         )
         self.assertFalse(missed["satisfied"])
         self.assertIsNotNone(missed["cursor"])
-        stale = await execute_wait_for(
+        stale = await _wait_for_result(
             self.runtime, "file_matches", pattern="MARKER", profile_file="mission.log",
             marker=missed["cursor"], timeout_s=0.6, poll_interval_s=0.5,
         )
         self.assertFalse(stale["satisfied"])
         with self.server_file.open("a", encoding="utf-8") as handle:
             handle.write("new MARKER\n")
-        fresh = await execute_wait_for(
+        fresh = await _wait_for_result(
             self.runtime, "file_matches", pattern="MARKER", profile_file="mission.log",
             marker=missed["cursor"], timeout_s=2.0, poll_interval_s=0.5,
         )
@@ -691,19 +705,19 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
     async def test_d17cb_role_partial_truncation_cancel_deadline_and_lock(self) -> None:
         self.server_file.write_text("SERVER-ONLY\n", encoding="utf-8")
         self.client_file.write_text("CLIENT-ONLY\n", encoding="utf-8")
-        server_hit = await execute_wait_for(
+        server_hit = await _wait_for_result(
             self.runtime, "file_matches", pattern="CLIENT-ONLY", profile_file="mission.log",
             role="server", timeout_s=0.6, poll_interval_s=0.5, lookback_lines=20,
         )
         self.assertFalse(server_hit["satisfied"])
-        client_hit = await execute_wait_for(
+        client_hit = await _wait_for_result(
             self.runtime, "file_matches", pattern="CLIENT-ONLY", profile_file="mission.log",
             role="client", timeout_s=2.0, poll_interval_s=0.5, lookback_lines=20,
         )
         self.assertTrue(client_hit["satisfied"])
 
         self.server_file.write_bytes(b"nope\n" * 4000 + b"TAILMATCH\n")
-        capped = await execute_wait_for(
+        capped = await _wait_for_result(
             self.runtime, "file_matches", pattern="nope", profile_file="mission.log",
             timeout_s=0.6, poll_interval_s=0.5, lookback_lines=1,
         )
@@ -714,25 +728,25 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
 
         partial = Path(self.run["profiles"]) / "partial.log"
         partial.write_bytes(b"partial MARKER")
-        early = await execute_wait_for(
+        early = await _wait_for_result(
             self.runtime, "file_matches", pattern="MARKER", profile_file="partial.log",
             timeout_s=0.6, poll_interval_s=0.5, lookback_lines=5,
         )
         self.assertFalse(early["satisfied"])
         partial.write_bytes(b"partial MARKER\n")
-        later = await execute_wait_for(
+        later = await _wait_for_result(
             self.runtime, "file_matches", pattern="MARKER", profile_file="partial.log",
             timeout_s=2.0, poll_interval_s=0.5, lookback_lines=5,
         )
         self.assertTrue(later["satisfied"])
 
         self.server_file.write_text("old\n", encoding="utf-8")
-        first = await execute_wait_for(
+        first = await _wait_for_result(
             self.runtime, "file_matches", pattern="NOPE", profile_file="mission.log",
             timeout_s=0.6, poll_interval_s=0.5, lookback_lines=0,
         )
         self.server_file.write_text("replaced MARKER\n", encoding="utf-8")
-        replaced = await execute_wait_for(
+        replaced = await _wait_for_result(
             self.runtime, "file_matches", pattern="MARKER", profile_file="mission.log",
             marker=first["cursor"], timeout_s=2.0, poll_interval_s=0.5,
         )
@@ -746,7 +760,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
             held.set()
             self.runtime.tool_lock.release()
 
-        task = asyncio.create_task(execute_wait_for(
+        task = asyncio.create_task(_wait_for_result(
             self.runtime, "file_matches", pattern="NEVER", profile_file="mission.log",
             timeout_s=2.0, poll_interval_s=0.5, lookback_lines=0,
         ))
@@ -769,12 +783,12 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.runtime.beats), beats_at_cancel)
 
         with self.assertRaises(ToolError):
-            await execute_wait_for(
+            await _wait_for_result(
                 self.runtime, "file_matches", pattern="X", profile_file="mission.log",
                 lookback_from="launch", timeout_s=1.0, poll_interval_s=0.5,
             )
         with self.assertRaises(ToolError):
-            await execute_wait_for(
+            await _wait_for_result(
                 self.runtime, "file_matches", pattern="X", profile_file="mission.log",
                 timeout_s=1.0, poll_interval_s=121.0,
             )
@@ -795,7 +809,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(other())
         started = time.monotonic()
         with patch.object(server, "_profiles_dir_for_role", side_effect=slow):
-            result = await execute_wait_for(
+            result = await _wait_for_result(
                 self.runtime, "file_matches", pattern="READY", profile_file="mission.log",
                 timeout_s=0.05, poll_interval_s=0.5,
             )
@@ -858,7 +872,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
             patch.object(server, "_marker_rewound_handle", side_effect=boom),
             patch.object(server, "time", clock),
         ):
-            result = await execute_wait_for(
+            result = await _wait_for_result(
                 self.runtime, "file_matches", pattern="READY", profile_file="mission.log",
                 timeout_s=60.0, poll_interval_s=0.01, lookback_lines=5,
             )
@@ -887,7 +901,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         thief_task = asyncio.create_task(thief())
         with patch.object(server, "_read_contained_handle", side_effect=slow):
             with self.assertRaises(ToolError) as raised:
-                await execute_wait_for(
+                await _wait_for_result(
                     self.runtime, "file_matches", pattern="READY", profile_file="mission.log",
                     timeout_s=2.0, poll_interval_s=0.5, lookback_lines=0,
                 )
@@ -982,7 +996,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
             patch.object(server, "_THREAD_STOP_GRACE_S", 2.0),
             patch.object(asyncio, "to_thread", recording_to_thread),
         ):
-            result = await execute_wait_for(
+            result = await _wait_for_result(
                 self.runtime, "file_matches", pattern="READY", profile_file="mission.log",
                 timeout_s=2.0, poll_interval_s=0.5, lookback_lines=0,
             )
@@ -1070,7 +1084,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(server, "_read_contained_handle", side_effect=ignores_stop),
                 patch.object(asyncio, "to_thread", recording_to_thread),
             ):
-                result = await execute_wait_for(
+                result = await _wait_for_result(
                     self.runtime, "file_matches", pattern="READY", profile_file="mission.log",
                     timeout_s=2.0, poll_interval_s=0.5, lookback_lines=0,
                 )
@@ -1185,7 +1199,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(server, "_read_contained_handle", side_effect=match_and_arm):
             with self.assertRaises(ToolError) as raised:
-                await execute_wait_for(
+                await _wait_for_result(
                     self.runtime, "file_matches", pattern="READY", profile_file="mission.log",
                     timeout_s=2.0, poll_interval_s=0.5, lookback_lines=0,
                 )

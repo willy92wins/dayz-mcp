@@ -126,6 +126,7 @@ class WaitForMarkerTest(unittest.IsolatedAsyncioTestCase):
             marker=marker,
             lookback_lines=server.WAIT_FOR_LOOKBACK_MAX,
             lookback_from="launch",
+            on_timeout="return",
         )
 
         self.assertFalse(result["satisfied"])
