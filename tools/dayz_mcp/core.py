@@ -79,7 +79,7 @@ def _peer_status(
     expected_game_version: str | None,
     expected_bridge_version: str,
 ) -> dict[str, Any]:
-    peer_snapshot = snapshot["peers"][peer]
+    peer_snapshot = snapshot["peers"].get(peer) or {}
     version = peer_snapshot.get("version")
     last_poll_age_s = peer_snapshot.get("last_poll_age_s")
     observed_this_generation = last_poll_age_s is not None
@@ -210,13 +210,25 @@ def build_status(
         expected_game_version=expected_game_version,
         expected_bridge_version=expected_bridge_version,
     )
+    # 37da: the second connected player of a duo run. Its row is present even
+    # when no duo ever launched, so a caller can tell "no second player" from
+    # "the daemon does not know about one": same shape, never_polled.
+    client2_peer = _peer_status(
+        snapshot,
+        "client2",
+        require_version=require_version,
+        expected_game_version=expected_game_version,
+        expected_bridge_version=expected_bridge_version,
+    )
     payload = {
         "server_peer": server_peer,
         "client_peer": client_peer,
+        "client2_peer": client2_peer,
         "results_pending": snapshot["results_pending"],
         "version_state": {
             "server": server_peer["version_state"],
             "client": client_peer["version_state"],
+            "client2": client2_peer["version_state"],
         },
         "server_version": expected_bridge_version,
         "expected_game_version": expected_game_version,

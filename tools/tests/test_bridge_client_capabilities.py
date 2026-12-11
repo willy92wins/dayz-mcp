@@ -382,7 +382,7 @@ def verify_poll_wire(source: str) -> None:
     start_poll_masked = _blank_strings(start_poll)
     if "CLIENT_POLL_CAPS" in start_poll_masked:
         raise AssertionError("StartPoll must reuse cached m_PollCapabilities")
-    for needle in ('"poll?peer=client&key="', '"&ver="', ANNOUNCE_LINE, "m_PollCtx.GET(m_PollCallback, request);"):
+    for needle in ('"poll?peer="', "PeerName()", '"&key="', '"&ver="', ANNOUNCE_LINE, "m_PollCtx.GET(m_PollCallback, request);"):
         if needle not in start_poll:
             raise AssertionError(f"StartPoll missing {needle!r}")
     if start_poll.count(ANNOUNCE_LINE) != 1:

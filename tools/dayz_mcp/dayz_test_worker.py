@@ -680,14 +680,22 @@ def _start_core(
 ) -> dict[str, object]:
     _reject_override_alias(payload, runtime)
     mission = _mission(payload, runtime)
-    server_root = ntpath.join(runtime.dev_root, "_server")
-    client_root = ntpath.join(runtime.dev_root, "_client")
+    # 37da: the root follows the role, so the second client keeps its own
+    # profiles folder (its own RPT and script log) beside the first one.
+    from dayz_mcp.dayz_test_modes import role_profile_root, second_player_name
+
+    server_root = ntpath.join(runtime.dev_root, role_profile_root("server") or "_server")
+    client_root = ntpath.join(runtime.dev_root, role_profile_root("client") or "_client")
+    second_root = ntpath.join(
+        runtime.dev_root, role_profile_root("client2") or "_client2"
+    )
     from dayz_mcp.server_cli import profile_leaf_name
 
     # The sealed request carries the selector. The worker environment does not.
     profile_name = profile_leaf_name(_request_instance_token(payload))
     server_profiles = ntpath.join(server_root, profile_name)
     client_profiles = ntpath.join(client_root, profile_name)
+    second_profiles = ntpath.join(second_root, profile_name)
     mod_string = _mods(payload, runtime)
     port = int(payload["port"])
     retail_server = role == "server" and payload.get("server_executable") == "retail"
@@ -727,14 +735,26 @@ def _start_core(
             )
         argv.extend(runtime.server_extra_args)
         profiles = server_profiles
-    elif role == "client":
+    elif role in {"client", "client2"}:
+        # 37da: the second client is the same DayZDiag client on the same
+        # server, with its own profiles root and its own -name, so the two run
+        # as two connected players with two identities. It announces its own
+        # bridge peer (peer=client2, read from the dayz_mcp.json the daemon
+        # writes into <dev_root>\_client2\<leaf>), so the harness drives it
+        # with the same client verbs as the first player.
+        second = role == "client2"
+        name = (
+            second_player_name(str(payload["player_name"]))
+            if second
+            else str(payload["player_name"])
+        )
         argv = [
             runtime.diag_executable,
             "-mod=" + mod_string,
             "-connect=" + str(payload.get("connect_host") or "127.0.0.1"),
             f"-port={port}",
-            "-profiles=" + client_profiles,
-            "-name=" + str(payload["player_name"]),
+            "-profiles=" + (second_profiles if second else client_profiles),
+            "-name=" + name,
             "-window",
             f"-x={int(payload['width'])}",
             f"-y={int(payload['height'])}",
@@ -743,7 +763,7 @@ def _start_core(
         if not payload["no_file_patching"]:
             argv.append("-filePatching")
         argv.extend(runtime.client_extra_args)
-        profiles = client_profiles
+        profiles = second_profiles if second else client_profiles
     elif role == "offline":
         argv = [
             runtime.diag_executable,
@@ -774,7 +794,7 @@ def _start_core(
         "role": role,
         "window_style": "normal",
     }
-    if role in {"client", "offline"}:
+    if role in {"client", "client2", "offline"}:
         core["auto_remediate_steam"] = payload.get("auto_remediate_steam", False)
     if run_id is not None:
         core["run_id"] = run_id
@@ -839,7 +859,7 @@ def _effective_directories(
 ) -> tuple[str, ...]:
     """Directories the requested roles actually load, including -serverMod."""
     directories = list(_mod_entries(payload, runtime))
-    if payload.get("mode") in {"server", "all"}:
+    if payload.get("mode") in {"server", "all", "duo"}:
         directories.extend(
             _mod_path(value, runtime)
             for value in (
@@ -1235,6 +1255,46 @@ def _phase_envelope(
     return _canonical(body)
 
 
+def _second_player_profiles_folder(
+    core: dict[str, object], dev_root: str
+) -> str | None:
+    """Create `<dev_root>\\_client2\\<leaf>` before the second player starts.
+
+    37da: the second player runs a bridge instance of its own, and the daemon
+    writes its `dayz_mcp.json` (with `peer: "client2"`) into the folder the
+    process will use as `-profiles` -- but only if that folder's role root
+    already exists, which is the same precondition a first client meets with
+    `_client`. DayZDiag creates its profile tree, not the root above it, so
+    this is the one thing the launch has to provide.
+
+    Closed on purpose: only the folder `<dev_root>\\_client2`, where the root
+    is a sibling of `_server`/`_client` under the dev root this launch is
+    configured with, and only that folder. The leaf name is the request's
+    token (`profile_leaf_name`), the same one the daemon validates. Nothing
+    here writes the bridge config or a key.
+
+    Returns None when the folder is there, or the launch error code: a second
+    player whose folder cannot be created cannot be prepared either, and
+    saying so here is better than the daemon's instance_config_missing later.
+    """
+
+    profiles = core.get("profiles")
+    if not isinstance(profiles, str) or not profiles:
+        return "instance_config_missing"
+    root = ntpath.dirname(profiles)
+    if ntpath.basename(root).casefold() != "_client2":
+        return "instance_config_missing"
+    try:
+        if os.path.normcase(os.path.normpath(ntpath.dirname(root))) != os.path.normcase(
+            os.path.normpath(dev_root)
+        ):
+            return "instance_config_missing"
+        os.makedirs(profiles, exist_ok=True)
+    except OSError:
+        return "instance_config_missing"
+    return None
+
+
 async def _start(
     broker: Broker,
     payload: dict[str, object],
@@ -1247,6 +1307,12 @@ async def _start(
     remaining_out: list[object] | None = None,
 ) -> tuple[str, bool, str | None]:
     core = _start_core(payload, runtime, role=role, run_id=existing_run_id)
+    if role == "client2":
+        # 37da: the second player's profiles folder must exist before the
+        # daemon prepares its bridge instance in it (see the helper).
+        problem = _second_player_profiles_folder(core, runtime.dev_root)
+        if problem is not None:
+            raise _failed(problem)
     operation_id: str | None = None
     new_run_id: str | None = None
     if reserved is not None:
@@ -2038,7 +2104,7 @@ async def _execute_dayz_test_worker_body(
         remote_client = mode_now == "client" and run_id is None and _remote_client_without_run(payload)
         if (
             run_id is None
-            and (mode_now in {"server", "all", "offline"} or remote_client)
+            and (mode_now in {"server", "all", "duo", "offline"} or remote_client)
         ):
             if mode_now == "offline":
                 reserve_role = "offline"
@@ -2287,7 +2353,7 @@ async def _execute_dayz_test_worker_body(
             if supplied_run_id is None:
                 created_run_id = run_id
                 attempt_operation_id = operation
-        elif mode == "all":
+        elif mode in {"all", "duo"}:
             capture("server")
             commit_remaining: list[object] = []
             run_id, _acknowledged, attempt_operation_id = await _start(
@@ -2320,6 +2386,16 @@ async def _execute_dayz_test_worker_body(
             run_id, _acknowledged, _operation = await _start(
                 broker, payload, runtime, role="client", existing_run_id=run_id, id_fn=id_fn
             )
+            if mode == "duo":
+                # 37da: the second player. It joins the run the two stages
+                # above created; a failure here is this attempt's, and its
+                # cleanup already closes the whole run (created_run_id).
+                if cancelled():
+                    raise asyncio.CancelledError
+                capture("client2")
+                run_id, _acknowledged, _operation = await _start(
+                    broker, payload, runtime, role="client2", existing_run_id=run_id, id_fn=id_fn
+                )
         else:
             raise _failed("runtime_policy_invalid")
         if attestation is not None:

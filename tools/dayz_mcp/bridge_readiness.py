@@ -143,7 +143,9 @@ def _server_caps_not_ready(server: dict[str, Any]) -> str | None:
     return "capabilities_unknown"
 
 
-def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
+def compute_bridge_ready(
+    status: dict[str, Any], *, client_peer: str = "client"
+) -> dict[str, Any]:
     """Return {ready, reason} for a bridge_status snapshot. Additive field.
 
     Version reasons are used only when that peer has polled at least once.
@@ -152,11 +154,20 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
     A BOUND peer with no accredited poll this generation is binding_not_ready,
     not server_poll_stale: leftover last_poll_age_s from a dead pre-launch
     peer must not look like a failed live server (fb-20260917-100411-5edf).
+
+    37da: ``client_peer`` names the client row the verdict reads. The default
+    is the first player, so every existing caller (and every existing reason
+    string) is unchanged; a read aimed at the second player passes "client2"
+    and is judged on that player's own bridge plus the server.
     """
     if status.get("no_bridge") is True:
         return {"ready": False, "reason": "bridge_disabled"}
     server = status.get("server_peer") if isinstance(status.get("server_peer"), dict) else {}
-    client = status.get("client_peer") if isinstance(status.get("client_peer"), dict) else {}
+    client = (
+        status.get(peer_status_key(client_peer))
+        if isinstance(status.get(peer_status_key(client_peer)), dict)
+        else {}
+    )
     s_age = server.get("last_poll_age_s")
     c_age = client.get("last_poll_age_s")
     s_live = _peer_is_live(server)
@@ -190,7 +201,14 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
     if not s_live:
         return {"ready": False, "reason": "server_poll_stale"}
     if not c_live:
-        return {"ready": False, "reason": "client_not_polling"}
+        return {
+            "ready": False,
+            "reason": (
+                "client_not_polling"
+                if client_peer == "client"
+                else f"{client_peer}_not_polling"
+            ),
+        }
     if c_age is not None and c_state == "legacy_blocked":
         return {"ready": False, "reason": "client_legacy_blocked"}
     if (
@@ -251,9 +269,12 @@ def _world_read_not_ready(
     """
     if cmd not in _BRIDGE_WORLD_READ_COMMANDS:
         return None
-    verdict = (
-        _server_read_ready(status) if peer == "server" else compute_bridge_ready(status)
-    )
+    if peer == "server":
+        verdict = _server_read_ready(status)
+    else:
+        verdict = compute_bridge_ready(
+            status, client_peer="client" if peer == "client" else peer
+        )
     if verdict["ready"]:
         return None
     reason = str(verdict["reason"])
@@ -964,14 +985,27 @@ def _with_ready(status: dict[str, Any]) -> dict[str, Any]:
     return _front_key(payload, "ready")
 
 
+def peer_status_key(peer: str) -> str:
+    """Key of a peer row in the /status payload (server -> server_peer, ...).
+
+    37da: client2 is the second connected player of a duo run; its row is
+    published like the other two (core.build_status).
+    """
+    return f"{peer}_peer"
+
+
 def _game_not_ready_reason(
     status: dict[str, Any] | None,
     peer: str | None = None,
 ) -> str:
-    if isinstance(status, dict) and peer in {"server", "client"}:
-        key = "client_peer" if peer == "client" else "server_peer"
+    if isinstance(status, dict) and peer in {"server", "client", "client2"}:
+        key = peer_status_key(peer)
         if not _peer_is_live(status.get(key)):
-            return "client_not_polling" if peer == "client" else "server_poll_stale"
+            if peer == "client":
+                return "client_not_polling"
+            if peer == "server":
+                return "server_poll_stale"
+            return f"{peer}_not_polling"
     if not isinstance(status, dict):
         return "no_run"
     reason = compute_bridge_ready(status)["reason"]
@@ -987,8 +1021,8 @@ def _target_peer_down(
     """True when the command's target peer is not live (same rule as embedded)."""
     if not isinstance(status_snapshot, dict):
         return False
-    if peer in {"server", "client"}:
-        key = "client_peer" if peer == "client" else "server_peer"
+    if peer in {"server", "client", "client2"}:
+        key = peer_status_key(peer)
         return not _peer_is_live(status_snapshot.get(key))
     return not _peer_is_live(status_snapshot.get("server_peer")) and not _peer_is_live(
         status_snapshot.get("client_peer")

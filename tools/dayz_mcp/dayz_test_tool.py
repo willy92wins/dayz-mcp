@@ -1168,6 +1168,16 @@ def _planned_profile_leaf() -> str:
         _fail("invalid_instance_token")
 
 
+# Modes whose record starts a server process. duo is all plus the second
+# client (37da), so every check that means "this launch started a server"
+# names it too.
+_SERVER_MODES = frozenset({"server", "all", "duo"})
+
+
+def _mode_starts_server(mode: object) -> bool:
+    return isinstance(mode, str) and mode in _SERVER_MODES
+
+
 def _paths_for_leaf(
     policy: dayz_test_request.RequestProjectPolicy, mode: str, leaf: str
 ) -> list[str]:
@@ -1252,7 +1262,7 @@ def _client_profile_roots(
     return [
         ntpath.join(policy.dev_root, step.root, leaf)
         for step in record.steps
-        if step.kind == "start" and step.role in {"client", "offline"} and step.root
+        if step.kind == "start" and step.role in {"client", "client2", "offline"} and step.root
     ]
 
 
@@ -1297,7 +1307,7 @@ def _server_profile_root(
     mode: str,
 ) -> str | None:
     """The profile root this mode starts a server in, or None."""
-    if mode not in {"server", "all"}:
+    if not _mode_starts_server(mode):
         return None
     record = _mode_record(mode)
     if record is None:
@@ -1558,7 +1568,7 @@ async def _collect_server_boot(
     runtime: _Runtime | None = None,
     run_id: str | None = None,
 ) -> dict[str, object] | None:
-    if preflight or floor_s is None or public_mode not in {"server", "all"}:
+    if preflight or floor_s is None or not _mode_starts_server(public_mode):
         return None
     try:
         request_doc = json.loads(raw_request)
@@ -1814,6 +1824,31 @@ def _liveness_from_status(
         elif role == "client":
             client_alive = alive
     return server_alive, client_alive
+
+
+def _second_player_alive_from_status(
+    status: object, run_id: str | None
+) -> bool | None:
+    """Liveness of the run's second player (37da), or None when it has none.
+
+    Same read as `_liveness_from_status`, for the role mode=duo adds. None is
+    "this run does not list a second player" or "there is no status to read",
+    and it never accuses anyone of dying.
+    """
+    if not isinstance(status, dict) or not run_id:
+        return None
+    runs = [item for item in (status.get("runs") or []) if isinstance(item, dict)]
+    match = next((item for item in runs if item.get("run_id") == run_id), None)
+    if match is None:
+        return None
+    alive: bool | None = None
+    for proc in match.get("processes") or []:
+        if not isinstance(proc, dict):
+            continue
+        if proc.get("role") != "client2":
+            continue
+        alive = _pid_alive(proc.get("pid"))
+    return alive
 
 
 def _run_is_over(status: object, run_id: str | None) -> bool:
@@ -2619,6 +2654,7 @@ def _compact_result(
     server_boot: dict[str, object] | None = None,
     project_mod_replaced: bool = False,
     client_exit: dict[str, object] | None = None,
+    second_player_alive: bool | None = None,
 ) -> dict[str, object]:
     projection = readiness or _NULL_READINESS
     startup = _steam_prep_token(steam_startup)
@@ -2710,6 +2746,12 @@ def _compact_result(
         "display_timeout_s": None,
         "server_boot": server_boot,
         "client_exit": client_exit,
+        # 37da: always present, null included. The liveness of a mode=duo
+        # run's second player as this call read it, or null when the run lists
+        # no second player / the status could not be read.
+        "second_player_alive": (
+            second_player_alive if type(second_player_alive) is bool else None
+        ),
         "build_completed": terminal.build_completed is True,
     }
     if terminal.attestation is not None:
@@ -2764,6 +2806,17 @@ def _stop_artifacts(
                 role = item.get("role")
                 if isinstance(role, str) and role:
                     roles.add(role)
+    # 37da: a second player keeps its profiles under a root the "all" record
+    # does not name. Its RPT belongs to this run's artifacts too, so the roots
+    # of the roles the run actually lists are added, in the same order, with
+    # no duplicate. A run of server+client only adds nothing.
+    for role in sorted(roles):
+        root = dayz_test_modes.role_profile_root(role)
+        if not root:
+            continue
+        candidate = ntpath.join(policy.dev_root, root, leaf)
+        if candidate not in candidates:
+            candidates.append(candidate)
     if len(roles) > 1:
         return list(candidates)
     # fb-20260904-200821-dae1 (dae1-3 / A4 MEDIO): a server-anchored run
@@ -3096,6 +3149,7 @@ async def _execute_request(
         storage_operation = None
     server_alive: bool | None = None
     client_alive: bool | None = None
+    second_player_alive: bool | None = None
     client_exit: dict[str, object] | None = None
     bridge_snapshot: object = None
     readiness: LaunchReadinessProjection | None = None
@@ -3117,6 +3171,20 @@ async def _execute_request(
         )
     if terminal.ok and not preflight and terminal.run_id:
         server_alive, client_alive = _liveness_from_status(status, terminal.run_id)
+        # 37da: a duo launch that lost its second player is not a successful
+        # duo launch, whatever the mode is called. Same read, same status.
+        second_player_alive = (
+            _second_player_alive_from_status(status, terminal.run_id)
+            if public_mode == "duo"
+            else None
+        )
+        if second_player_alive is False:
+            terminal = replace(
+                terminal,
+                ok=False,
+                error_code="second_player_dead_after_ack",
+                exit_code=1,
+            )
         if _mode_starts_client(public_mode):
             try:
                 bridge_snapshot = await runtime.bridge_status_payload()
@@ -3184,7 +3252,7 @@ async def _execute_request(
         compile_marker
         and compile_lines
         and not preflight
-        and public_mode in {"server", "all"}
+        and _mode_starts_server(public_mode)
     ):
         if not terminal.ok and terminal.error_code in _COMPILE_ERROR_FROM_CODES:
             terminal = replace(terminal, error_code="compile_error")
@@ -3202,6 +3270,16 @@ async def _execute_request(
             )
             if _run_is_over(closed_status, terminal.run_id):
                 server_alive = False
+            # 37da: this close ended the whole run, the second player too, so
+            # its liveness is read again on the same post-close status.
+            if public_mode == "duo":
+                closed_second = _second_player_alive_from_status(
+                    closed_status, terminal.run_id
+                )
+                if type(closed_second) is bool:
+                    second_player_alive = closed_second
+                elif _run_is_over(closed_status, terminal.run_id):
+                    second_player_alive = False
             # The projection read before the close still says the client is
             # up. Mode all republishes it from this post-close status. The
             # bridge snapshot is the one already read (M19: no second read).
@@ -3220,7 +3298,7 @@ async def _execute_request(
     if (
         (no_bridge or server_executable == "retail")
         and not preflight
-        and public_mode in {"server", "all"}
+        and _mode_starts_server(public_mode)
         and terminal.ok
         and isinstance(terminal.run_id, str)
         and terminal.run_id
@@ -3278,7 +3356,7 @@ async def _execute_request(
         and not preflight
         and terminal.run_id
         and _mode_starts_client(public_mode)
-        and public_mode in {"server", "all"}
+        and _mode_starts_server(public_mode)
         and client_alive is not False
     ):
         try:
@@ -3292,6 +3370,22 @@ async def _execute_request(
             client_alive = second_client
             # Same already-read snapshot: no second bridge read (M19).
             readiness = _project_launch_readiness(client_alive, bridge_snapshot)
+        if public_mode == "duo":
+            # 37da: the second player is read again too, on the same second
+            # snapshot. It can die between the two reads as well, and then this
+            # answer must not keep saying it was alive.
+            second_read = _second_player_alive_from_status(
+                second_status, terminal.run_id
+            )
+            if type(second_read) is bool:
+                second_player_alive = second_read
+            if second_player_alive is False and terminal.ok:
+                terminal = replace(
+                    terminal,
+                    ok=False,
+                    error_code="second_player_dead_after_ack",
+                    exit_code=1,
+                )
         if client_alive is False:
             terminal = replace(
                 terminal,
@@ -3345,6 +3439,7 @@ async def _execute_request(
         storage_reset_notice=storage_reset_notice,
         server_boot=server_boot_report,
         client_exit=client_exit,
+        second_player_alive=second_player_alive,
     )
     if retail_refusal is not None and terminal.error_code == _RETAIL_QUARANTINE:
         result["retail_reason"] = retail_refusal[0]
@@ -5203,7 +5298,7 @@ _PLAYER_STATE_NOT_SAVED = (
 )
 _TERMINATION_LINE_BYTES = _TERMINATION_LINE.encode("ascii")
 _RPT_OVERLAP = max(0, len(_TERMINATION_LINE_BYTES) - 1)
-_ROLE_CLOSE_ORDER = {"client": 0, "server": 1}
+_ROLE_CLOSE_ORDER = {"client": 0, "client2": 1, "server": 2}
 
 
 @dataclass(frozen=True, slots=True)
@@ -5325,13 +5420,33 @@ def _close_project_policy(
     return matches[0]
 
 
+def _known_artifact_roots() -> list[str]:
+    """Every profile root the mode authority declares, in its order, once.
+
+    37da: the candidates used to be the roots of the "all" record. A run that
+    also holds a client2 keeps its profiles under a root that record does not
+    name, and a role folder outside the candidates is never closed or
+    reported. The union is the honest allowlist; for server+client it is the
+    same two roots it always was.
+    """
+    roots: list[str] = []
+    for record in _mode_records():
+        for root in record.artifact_roots:
+            if root not in roots:
+                roots.append(root)
+    return roots
+
+
 def _artifact_candidates(
     policy: dayz_test_request.RequestProjectPolicy,
     leaf: str | None = None,
 ) -> list[str] | None:
     try:
         chosen = _planned_profile_leaf() if leaf is None else leaf
-        return _paths_for_leaf(policy, "all", chosen)
+        return [
+            ntpath.join(policy.dev_root, root, chosen)
+            for root in _known_artifact_roots()
+        ]
     except DayzTestToolError:
         return None
 
@@ -5974,8 +6089,21 @@ async def _wait_for_connected_logouts(
             return watch.rows(), _elapsed(), True
 
 
-def _split_client_then_server(roles: list[str]) -> bool:
-    return set(roles) == {"client", "server"}
+def _players_then_server(roles: list[str]) -> list[str] | None:
+    """The players to close before the server, or None for the plain path.
+
+    37da: with a second player, "client" is not the only one to close. Any run
+    that lists the server plus one or more players (client, client2) closes
+    every player first and waits for each logout, then the server. A run with
+    a single client answers ``["client"]``, which is the order this function
+    replaced; anything else (offline, an unknown role) keeps the plain close.
+    """
+    players = [role for role in roles if role in {"client", "client2"}]
+    if not players or "server" not in roles:
+        return None
+    if set(roles) != set(players) | {"server"}:
+        return None
+    return players
 
 
 def _close_error_token(value: object) -> str:
@@ -6079,7 +6207,10 @@ def _whitelist_close_result(payload: dict[str, object]) -> dict[str, object]:
     if (
         isinstance(order, list)
         and order
-        and all(isinstance(item, str) and item in {"client", "server"} for item in order)
+        and all(
+            isinstance(item, str) and item in {"client", "client2", "server"}
+            for item in order
+        )
     ):
         result["close_order"] = list(order)
     wait = payload.get("logout_wait_s")
@@ -6116,7 +6247,7 @@ def _whitelist_close_result(payload: dict[str, object]) -> dict[str, object]:
             close = item.get("close")
             process = item.get("process")
             if (
-                role not in {"client", "server"}
+                role not in {"client", "client2", "server"}
                 or close not in _SPLIT_CLOSE_TOKENS
                 or process not in _SPLIT_PROCESS_TOKENS
             ):
@@ -6159,14 +6290,15 @@ async def _partial_split_close(
     logout_wait_s: float,
     timed_out: bool,
     failure: _RoleCloseFailure,
-    client_close: object,
+    player_close: object,
+    player_roles: list[str],
 ) -> dict[str, object]:
-    """The server close did not land. The client state comes from its reply.
+    """The server close did not land. The players' state comes from their reply.
 
     The answer keeps the original error, says the stop is still required,
     and reports each role's process as running, absent, or unknown.
     """
-    client_process = "unknown"
+    player_process = {role: "unknown" for role in player_roles}
     server_process = "unknown"
     run_retired = False
     if failure.query_state and callable(status_fn):
@@ -6176,7 +6308,8 @@ async def _partial_split_close(
         except Exception:
             status = None
         if isinstance(status, dict) and not status.get("error"):
-            client_process = _role_process_state(status, run_id, "client")
+            for role in player_roles:
+                player_process[role] = _role_process_state(status, run_id, role)
             server_process = _role_process_state(status, run_id, "server")
             run_retired = _retired_event(status, run_id) is not None
     payload: dict[str, object] = {
@@ -6192,16 +6325,19 @@ async def _partial_split_close(
             {"role": role, "termination_line": False, "rpt_rotated": False}
             for role in published
         ],
-        "close_order": ["client", "server"],
+        "close_order": [*player_roles, "server"],
         "logout_wait_s": float(logout_wait_s),
         "logout_players": players,
         "error": failure.code,
         "close_roles": [
-            {
-                "role": "client",
-                "close": _reported_close_state(client_close, "client"),
-                "process": client_process,
-            },
+            *(
+                {
+                    "role": role,
+                    "close": _reported_close_state(player_close, role),
+                    "process": player_process[role],
+                }
+                for role in player_roles
+            ),
             {"role": "server", "close": "failed", "process": server_process},
         ],
     }
@@ -6269,18 +6405,24 @@ async def execute_dayz_test_close(
     if not callable(close_fn):
         _fail("lifecycle_close_unavailable")
     logout_report: dict[str, object] | None = None
-    if _split_client_then_server(process_roles):
+    player_roles = _players_then_server(process_roles)
+    if player_roles is not None:
         close_roles = getattr(runtime, "lifecycle_close_roles", None)
         server_watch = watches.get("server")
         server_rpt = None if server_watch is None else Path(server_watch.path)
         boundary = _logout_boundary(server_rpt)
-        client_close = await _checked_role_close(close_roles, run_id, ["client"])
-        client_row = _close_role_row(client_close, "client")
+        player_close = await _checked_role_close(close_roles, run_id, list(player_roles))
+        known = all(
+            _close_role_row(player_close, role) is not None for role in player_roles
+        )
+        posted = any(
+            _windows_posted(player_close, role) > 0 for role in player_roles
+        )
         players, logout_wait_s, timed_out = await _wait_for_connected_logouts(
             server_rpt,
             timeout_s,
             boundary,
-            wait=client_row is None or _windows_posted(client_close, "client") > 0,
+            wait=not known or posted,
         )
         server_close, server_failure = await _attempt_role_close(
             close_roles, run_id, ["server"]
@@ -6295,11 +6437,12 @@ async def execute_dayz_test_close(
                 timed_out,
                 server_failure
                 or _RoleCloseFailure("lifecycle_close_unavailable", False),
-                client_close,
+                player_close,
+                list(player_roles),
             )
-        close_result = _merge_role_close(run_id, [client_close, server_close])
+        close_result = _merge_role_close(run_id, [player_close, server_close])
         logout_report = {
-            "close_order": ["client", "server"],
+            "close_order": [*player_roles, "server"],
             "logout_wait_s": logout_wait_s,
             "logout_players": players,
             "timed_out": timed_out,

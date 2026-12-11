@@ -14,7 +14,7 @@ class DayzTestModesTests(unittest.TestCase):
 
         self.assertEqual(
             tuple(record.name for record in records),
-            ("all", "server", "client", "offline"),
+            ("all", "duo", "server", "client", "offline"),
         )
         expected = {
             "all": {
@@ -27,6 +27,20 @@ class DayzTestModesTests(unittest.TestCase):
                     ("start", "server", "_server", "new", None),
                     ("readiness", None, None, "current", None),
                     ("start", "client", "_client", "current", None),
+                ),
+            },
+            # 37da: the second connected player.
+            "duo": {
+                "public": True,
+                "request_visible": True,
+                "roots": ("_server", "_client", "_client2"),
+                "starts_client": True,
+                "default": False,
+                "steps": (
+                    ("start", "server", "_server", "new", None),
+                    ("readiness", None, None, "current", None),
+                    ("start", "client", "_client", "current", None),
+                    ("start", "client2", "_client2", "current", None),
                 ),
             },
             "server": {
@@ -81,10 +95,12 @@ class DayzTestModesTests(unittest.TestCase):
                 contract["steps"],
             )
 
-        self.assertEqual(self.modes.public_mode_names(), ("all", "server", "client"))
+        self.assertEqual(
+            self.modes.public_mode_names(), ("all", "duo", "server", "client")
+        )
         self.assertEqual(
             self.modes.request_mode_names(),
-            ("all", "server", "client", "offline"),
+            ("all", "duo", "server", "client", "offline"),
         )
         self.assertEqual(self.modes.resolve_default_mode().name, "all")
         self.assertTrue(dataclasses.is_dataclass(records[0]))
@@ -143,13 +159,18 @@ class DayzTestModesTests(unittest.TestCase):
         self.assertEqual(self.modes.resolve_default_mode(alternate).name, "server")
 
     def test_supplied_view_replaces_order_steps_roots_and_run_id_source(self) -> None:
-        records = self.modes.mode_records()
+        by_name = {record.name: record for record in self.modes.mode_records()}
         altered_all = dataclasses.replace(
-            records[0],
+            by_name["all"],
             steps=(self.modes.start("client", "_alternate", "supplied"),),
             artifact_roots=("_alternate",),
         )
-        alternate = (records[1], altered_all, records[2], records[3])
+        alternate = (
+            by_name["server"],
+            altered_all,
+            by_name["client"],
+            by_name["offline"],
+        )
 
         resolved = self.modes.resolve_mode("all", alternate)
         looked_up = self.modes.lookup_mode("all", alternate)

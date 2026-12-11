@@ -313,6 +313,11 @@ def _bridge_harness(name: str, *, source: str | None = None) -> dict:
             "protected int OutstandingWork()",
             "protected void EnsurePollCallback()",
             "protected void HoldPollCallback()",
+            # 37da: StartPoll announces PeerName(), which is the configured
+            # peer name when the config carries a known one and "client"
+            # otherwise. Translated from the source, like the rest.
+            "protected string ClientPeerName(string configured)",
+            "protected string PeerName()",
         ))
     else:
         # Extension hooks the poll now calls (expansion-ai-adapter plan 2.1).

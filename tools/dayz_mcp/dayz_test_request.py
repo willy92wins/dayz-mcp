@@ -783,9 +783,9 @@ def parse_dayz_test_request(
     effective_build = build
     if navmesh_data_server and (mode != "server" or kill or pack_only):
         _invalid("navmesh_data_server_requires_server_launch")
-    # -adminlog is a server process flag. mode=all starts that process;
-    # mode=client and mode=offline do not.
-    if server_adminlog and mode not in {"server", "all"}:
+    # -adminlog is a server process flag. mode=all and mode=duo start that
+    # process; mode=client and mode=offline do not.
+    if server_adminlog and mode not in {"server", "all", "duo"}:
         _invalid("server_adminlog_requires_server")
     if pack_only and not effective_build:
         _invalid("pack_only_requires_build")
@@ -809,7 +809,7 @@ def parse_dayz_test_request(
         _invalid("kill_conflicts_with_other_work")
     if kill and mode != "offline":
         _invalid("kill_requires_offline_mode")
-    if not kill and mode in {"server", "all"} and run_id is not None:
+    if not kill and mode in {"server", "all", "duo"} and run_id is not None:
         raise ValueError(_SERVER_ALL_FORBID_RUN_ID)
     if remote_connect and mode != "client":
         # Non-default -connect only belongs on a client-only launch.

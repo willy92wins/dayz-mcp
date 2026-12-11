@@ -490,6 +490,7 @@
             "enum": [
               "server",
               "client",
+              "client2",
               "offline"
             ]
           }
