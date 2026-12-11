@@ -84,16 +84,50 @@ cover the clip rectangle. Its report carries the clip class, whether the front
 covers the clip, how many windows of other runs live, and "released": true
 only when a re-read says "none", false, or "not_needed"; release_rule is
 "after_exit". No handle, title or path reaches it.
+
+The recenter (inbox 62f0, second round): the clip is not the cause, so every
+pointer reading also says whether the cursor sits within RUN_CENTER_TOLERANCE_PX
+of the centre of the client area of a run window ("at_run_center", a boolean or
+"unknown" when no run window is usable -- a minimized window answers no usable
+rectangle -- or a reader is missing), and whether the GUI thread of a run window
+holds the mouse capture ("capture", from GetGUIThreadInfo, a boolean or
+"unknown"). After a give-back the guard takes one cursor sample per readers
+phase for RECENTER_WINDOW_S, without waiting, and records in "recenter" how many
+samples it took and how many times the cursor came back within 2 px of that
+centre after a sample at least RECENTER_ESCAPE_PX away ("snaps"): a cursor DayZ
+recenters every frame snaps back; one the person left alone does not. Cursor and
+client rectangles are read in the same per-monitor-DPI context, and the centre
+must fall inside the virtual screen. No coordinate reaches the log.
+
+The candidate fix (inbox 62f0, second round) is behind an environment switch of
+the daemon, off by default: DAYZ_MCP_FOCUS_DEACTIVATE=1 (also true/yes/on) makes
+the guard tell a run window that it is no longer active after a give-back that
+leaves the front outside the run, but only when that reading says the cursor is
+at a run centre or a capture is held. It posts, with PostMessageW and never
+SendMessage, WM_CANCELMODE when a capture is held, then
+WM_ACTIVATE(WA_INACTIVE, 0), WM_ACTIVATEAPP(FALSE, 0) and WM_KILLFOCUS(0, 0) to
+the window that took the front; it never injects input and never asks for the
+foreground. The window it posts to is the one whose capture or centre produced
+the signal, else the one that took the front, and the front (readable, not the
+run's, with the run's live PIDs) is asked again before every message, with the
+disarm lock held for the whole sequence, so a DayZ that takes the front back or
+a disarm that would let foreground_verb activate it cannot interleave and gets
+no further message. The attempt lands in
+pointer.deactivate: sent, failed, skipped ("no_give_back", "front_unknown",
+"front_in_run", "not_needed", "no_window", "no_reader", "front_returned") and
+what the two readings say afterwards. The switch changes nothing else: with it
+off, no message is posted and no deactivate block is written.
 """
 
 from __future__ import annotations
 
 import ctypes
+import os
 import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, cast
+from typing import Any, Callable, Iterable, Mapping, cast
 
 FOCUS_MODES = ("keep", "take")
 DEFAULT_FOCUS = "keep"
@@ -107,6 +141,22 @@ UNRESOLVED_S = 10.0
 POINTER_LATER_S = 1.0
 POINTER_BASELINE_S = 5.0
 POINTER_BASELINE_POLL_S = 0.5
+# The recenter measurement of the second round (inbox 62f0): a cursor within
+# this many pixels of a run window's client centre; a sample this far away
+# counts as having left it; and how long the guard keeps sampling after a
+# give-back, one sample per readers phase.
+RUN_CENTER_TOLERANCE_PX = 2
+RECENTER_ESCAPE_PX = 8
+RECENTER_WINDOW_S = 2.0
+# The candidate fix: an environment switch of the daemon, off unless it says
+# otherwise. It never injects input and never asks for the foreground.
+FOCUS_DEACTIVATE_ENV = "DAYZ_MCP_FOCUS_DEACTIVATE"
+DEACTIVATE_ON = ("1", "true", "yes", "on")
+WM_ACTIVATE = 0x0006
+WM_KILLFOCUS = 0x0008
+WM_ACTIVATEAPP = 0x001C
+WM_CANCELMODE = 0x001F
+WA_INACTIVE = 0
 # The margin between the end of a run's client and the one look at the clip it
 # may have left behind (inbox 62f0, after_exit): DayZ may still release it.
 EXIT_CLIP_DELAY_S = 1.0
@@ -154,6 +204,20 @@ class CURSORINFO(ctypes.Structure):
     ]
 
 
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", RECT),
+    ]
+
+
 @dataclass(frozen=True)
 class FocusFns:
     foreground: Callable[[], int]
@@ -173,6 +237,12 @@ class FocusFns:
     window_rect: Callable[[int], tuple[int, int, int, int] | None] | None = None
     cursor_flags: Callable[[], int | None] | None = None
     release_clip: Callable[[], bool] | None = None
+    cursor_pos: Callable[[], tuple[int, int] | None] | None = None
+    client_rect: Callable[[int], tuple[int, int, int, int] | None] | None = None
+    thread_capture: Callable[[int], int | None] | None = None
+    post_deactivate: (
+        Callable[[int, bool, Callable[[], bool]], str] | None
+    ) = None
 
 
 _REAL: FocusFns | None = None
@@ -219,6 +289,22 @@ def bind_real_win32() -> FocusFns:
     user32.GetWindowRect.restype = wintypes.BOOL
     user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
     user32.GetCursorInfo.restype = wintypes.BOOL
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+    user32.GetClientRect.restype = wintypes.BOOL
+    user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    user32.ClientToScreen.restype = wintypes.BOOL
+    user32.GetGUIThreadInfo.argtypes = [
+        wintypes.DWORD,
+        ctypes.POINTER(GUITHREADINFO),
+    ]
+    user32.GetGUIThreadInfo.restype = wintypes.BOOL
+    user32.PostMessageW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.PostMessageW.restype = wintypes.BOOL
     kernel32.GetTickCount.argtypes = []
     kernel32.GetTickCount.restype = wintypes.DWORD
 
@@ -351,6 +437,56 @@ def bind_real_win32() -> FocusFns:
     def release_clip() -> bool:
         return bool(user32.ClipCursor(None))
 
+    def _cursor_pos() -> tuple[int, int] | None:
+        point = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(point)):
+            return None
+        return (int(point.x), int(point.y))
+
+    def cursor_pos() -> tuple[int, int] | None:
+        # The same per-monitor-aware context as the rects it is compared with.
+        return physical(_cursor_pos)
+
+    def _client_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+        rect = RECT()
+        if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+            return None
+        if rect.right <= rect.left or rect.bottom <= rect.top:
+            return None
+        origin = wintypes.POINT(0, 0)
+        corner = wintypes.POINT(int(rect.right), int(rect.bottom))
+        if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+            return None
+        if not user32.ClientToScreen(hwnd, ctypes.byref(corner)):
+            return None
+        left, right = sorted((int(origin.x), int(corner.x)))
+        top, bottom = sorted((int(origin.y), int(corner.y)))
+        return (left, top, right, bottom)
+
+    def client_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+        return physical(lambda: _client_rect(hwnd))
+
+    def thread_capture(hwnd: int) -> int | None:
+        pid = wintypes.DWORD(0)
+        thread = int(
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) or 0
+        )
+        if thread == 0:
+            return None
+        info = GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(GUITHREADINFO)
+        if not user32.GetGUIThreadInfo(thread, ctypes.byref(info)):
+            return None
+        return int(info.hwndCapture or 0)
+
+    def post_deactivate(
+        hwnd: int, capture: bool, still_outside: Callable[[], bool]
+    ) -> str:
+        # Posted, never sent: DayZ drains its own queue and a hung client never
+        # blocks the guard. The front is checked before every message, so a
+        # DayZ that takes it back mid-sequence gets no further messages.
+        return post_deactivation(user32.PostMessageW, hwnd, capture, still_outside)
+
     return FocusFns(
         foreground=foreground,
         window_pid=window_pid,
@@ -369,6 +505,10 @@ def bind_real_win32() -> FocusFns:
         window_rect=window_rect,
         cursor_flags=cursor_flags,
         release_clip=release_clip,
+        cursor_pos=cursor_pos,
+        client_rect=client_rect,
+        thread_capture=thread_capture,
+        post_deactivate=post_deactivate,
     )
 
 
@@ -377,6 +517,20 @@ def real_win32() -> FocusFns:
     if _REAL is None:
         _REAL = bind_real_win32()
     return _REAL
+
+
+def deactivate_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether the daemon's environment turns the deactivation on (62f0).
+
+    Off unless DAYZ_MCP_FOCUS_DEACTIVATE is 1, true, yes or on, ASCII case
+    folded. The guard asks once, when it is built.
+    """
+    values = os.environ if environ is None else environ
+    try:
+        raw = values.get(FOCUS_DEACTIVATE_ENV, "")
+    except AttributeError:
+        return False
+    return type(raw) is str and raw.strip().lower() in DEACTIVATE_ON
 
 
 def classify_window(shell_pid: int, pid: int, class_name: str) -> str:
@@ -427,6 +581,64 @@ def _contains(outer: tuple[int, int, int, int], inner: tuple[int, int, int, int]
         and outer[2] >= inner[2]
         and outer[3] >= inner[3]
     )
+
+
+def _centre_of(rect: tuple[int, int, int, int]) -> tuple[int, int]:
+    return ((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+
+
+def _within(point: tuple[int, int], centre: tuple[int, int], pixels: int) -> bool:
+    """True when the point is that many pixels or fewer from the centre."""
+    dx = point[0] - centre[0]
+    dy = point[1] - centre[1]
+    return dx * dx + dy * dy <= pixels * pixels
+
+
+def _outside(point: tuple[int, int], centre: tuple[int, int], pixels: int) -> bool:
+    """True when either coordinate is that far: the sample left the centre."""
+    return abs(point[0] - centre[0]) >= pixels or abs(point[1] - centre[1]) >= pixels
+
+
+def deactivation_messages(capture: bool) -> tuple[tuple[int, int, int], ...]:
+    """The messages a deactivation posts, in the order Windows itself uses."""
+    messages: list[tuple[int, int, int]] = []
+    if capture:
+        # DefWindowProc(WM_CANCELMODE) releases a capture held by that thread.
+        messages.append((WM_CANCELMODE, 0, 0))
+    messages.extend(
+        (
+            (WM_ACTIVATE, WA_INACTIVE, 0),
+            (WM_ACTIVATEAPP, 0, 0),
+            (WM_KILLFOCUS, 0, 0),
+        )
+    )
+    return tuple(messages)
+
+
+def post_deactivation(
+    post_message: Callable[..., object],
+    hwnd: int,
+    capture: bool,
+    still_outside: Callable[[], bool],
+) -> str:
+    """Post the deactivation one message at a time, or stop (inbox 62f0).
+
+    ``still_outside`` is asked before every message: the guard must still be
+    armed and the front must still be a window that is not one of the run's, or
+    the messages already queued could tell a DayZ that took the front back that
+    it is inactive. Returns "sent" when every message was accepted, "aborted"
+    when the predicate said no, and "failed" when a post was refused or raised.
+    """
+    for message, wparam, lparam in deactivation_messages(capture):
+        if not still_outside():
+            return "aborted"
+        try:
+            accepted = bool(post_message(hwnd, message, wparam, lparam))
+        except Exception:
+            return "failed"
+        if not accepted:
+            return "failed"
+    return "sent"
 
 
 def _read_rect(
@@ -551,6 +763,7 @@ class FocusGuard:
         max_returns: int = MAX_RETURNS,
         settle_s: float = SETTLE_S,
         unresolved_s: float = UNRESOLVED_S,
+        deactivate: bool | None = None,
     ) -> None:
         self.fns = fns
         self.clock = clock
@@ -563,6 +776,11 @@ class FocusGuard:
         self.max_returns = max_returns
         self.settle_s = settle_s
         self.unresolved_s = unresolved_s
+        # The candidate fix of 62f0: off unless the daemon's environment says
+        # otherwise, or the caller decides it for a test.
+        self.deactivate = (
+            deactivate_enabled() if deactivate is None else bool(deactivate)
+        )
         self._lock = threading.RLock()
         self._disarm_lock = threading.RLock()
         self._idle = threading.Event()
@@ -595,6 +813,7 @@ class FocusGuard:
         self._run_windows: set[int] = set()
         self._pointer_after: list[tuple[dict, dict]] = []
         self._pointer_later: list[tuple[float, dict]] = []
+        self._pointer_recenter: list[dict] = []
         self._pointer_baseline_at: float | None = None
         self._pointer_none_at: float | None = None
         self._pointer_none_front: int | None = None
@@ -915,6 +1134,7 @@ class FocusGuard:
                 "gave_back": False,
                 "steal_at": now,
                 "prev": prev,
+                "stolen": fg,
                 "none_at": self._pointer_none_at,
                 "none_front": self._pointer_none_front,
             }
@@ -1074,15 +1294,111 @@ class FocusGuard:
             return "unknown"
         return "other"
 
+    def _read_cursor_pos(self) -> tuple[int, int] | None:
+        reader = self.fns.cursor_pos
+        if reader is None:
+            return None
+        try:
+            value = reader()
+        except Exception:
+            return None
+        if value is None:
+            return None
+        try:
+            x, y = value
+        except (TypeError, ValueError):
+            return None
+        if type(x) is not int or type(y) is not int:
+            return None
+        return (x, y)
+
+    def _usable_centres(
+        self, windows: Iterable[int]
+    ) -> tuple[bool, list[tuple[int, tuple[int, int]]]]:
+        # A minimized window answers GetWindowRect with (-32000, ...) and its
+        # client area is no target DayZ recenters to, so it is skipped; a
+        # centre outside the virtual screen is skipped as well (a hidden window
+        # parked off-screen). With no usable window the answer is "unknown".
+        screen = self._read_rect(self.fns.virtual_screen_rect)
+        centres: list[tuple[int, tuple[int, int]]] = []
+        usable = False
+        for hwnd in windows:
+            if not self._is_run_window(hwnd):
+                continue
+            try:
+                if bool(self.fns.is_iconic(hwnd)):
+                    continue
+            except Exception:
+                continue
+            rect = self._read_rect(self.fns.client_rect, hwnd)
+            if rect is None or rect[2] <= rect[0] or rect[3] <= rect[1]:
+                continue
+            centre = _centre_of(rect)
+            if screen is not None and (
+                centre[0] < screen[0]
+                or centre[0] > screen[2]
+                or centre[1] < screen[1]
+                or centre[1] > screen[3]
+            ):
+                continue
+            usable = True
+            centres.append((hwnd, centre))
+        return usable, centres
+
+    def _run_center_hit(self, windows: Iterable[int]) -> tuple[object, int]:
+        point = self._read_cursor_pos()
+        if point is None:
+            return "unknown", 0
+        usable, centres = self._usable_centres(windows)
+        if not usable:
+            return "unknown", 0
+        for hwnd, centre in centres:
+            if _within(point, centre, RUN_CENTER_TOLERANCE_PX):
+                return True, hwnd
+        return False, 0
+
+    def _read_run_center(self, windows: Iterable[int]) -> object:
+        return self._run_center_hit(windows)[0]
+
+    def _capture_hit(self, windows: Iterable[int]) -> tuple[object, int]:
+        reader = self.fns.thread_capture
+        if reader is None:
+            return "unknown", 0
+        inspected = 0
+        unknown = False
+        for hwnd in windows:
+            if not self._is_run_window(hwnd):
+                continue
+            inspected += 1
+            try:
+                value = reader(hwnd)
+            except Exception:
+                unknown = True
+                continue
+            if type(value) is not int or value < 0:
+                unknown = True
+                continue
+            if value != 0:
+                return True, hwnd
+        if inspected == 0 or unknown:
+            return "unknown", 0
+        return False, 0
+
+    def _read_capture(self, windows: Iterable[int]) -> object:
+        return self._capture_hit(windows)[0]
+
     def _read_pointer(self, windows: Iterable[int]) -> dict:
         clip = self._read_clip()
         flags = self._read_cursor_flags()
+        handles = tuple(windows)
         return {
-            "clip": self._clip_class(clip, windows),
+            "clip": self._clip_class(clip, handles),
             "showing": "unknown" if flags is None else bool(flags & CURSOR_SHOWING),
             "suppressed": (
                 "unknown" if flags is None else bool(flags & CURSOR_SUPPRESSED)
             ),
+            "at_run_center": self._read_run_center(handles),
+            "capture": self._read_capture(handles),
         }
 
     def _read_pointer_pending(self) -> None:
@@ -1101,12 +1417,24 @@ class FocusGuard:
                 ]
             windows = tuple(self._run_windows)
             pids = frozenset(self._pids)
+        self._sample_recenter(windows)
         for entry, state in after:
             reading = self._read_pointer(windows)
             released, rule = self._release_pointer_clip(state, reading, windows, pids)
             entry["pointer"]["after_return"] = reading
             entry["pointer"]["released"] = released
             entry["pointer"]["release_rule"] = rule
+            if state["gave_back"]:
+                entry["pointer"]["recenter"] = {"snaps": 0, "samples": 0}
+                with self._lock:
+                    self._pointer_recenter.append(
+                        {
+                            "entry": entry,
+                            "deadline": self.clock() + RECENTER_WINDOW_S,
+                            "away": False,
+                        }
+                    )
+            self._deactivate_after_return(entry, state, reading, windows)
             # The third reading is scheduled now, a second after this one, and
             # is taken by the first poll whose clock has passed it.
             with self._lock:
@@ -1115,6 +1443,134 @@ class FocusGuard:
                 )
         for _deadline, entry in later:
             entry["pointer"]["later"] = self._read_pointer(windows)
+
+    def _sample_recenter(self, windows: tuple[int, ...]) -> None:
+        # One GetCursorPos sample per readers phase, no wait. A sample counted
+        # "away" is at least RECENTER_ESCAPE_PX from every usable centre, so
+        # the jitter of a hand near the centre is no snap; a sample back within
+        # RUN_CENTER_TOLERANCE_PX after one of those is DayZ recentering again.
+        now = self.clock()
+        with self._lock:
+            states = list(self._pointer_recenter)
+        keep: list[dict] = []
+        for state in states:
+            if now >= state["deadline"]:
+                continue
+            point = self._read_cursor_pos()
+            if point is not None:
+                usable, centres = self._usable_centres(windows)
+                if usable:
+                    state["entry"]["pointer"]["recenter"]["samples"] += 1
+                    # Away means far from every usable centre: with two run
+                    # windows, a point near one is a return to that centre, not
+                    # a departure from the other one.
+                    if all(
+                        _outside(point, centre, RECENTER_ESCAPE_PX)
+                        for _hwnd, centre in centres
+                    ):
+                        state["away"] = True
+                    elif any(
+                        _within(point, centre, RUN_CENTER_TOLERANCE_PX)
+                        for _hwnd, centre in centres
+                    ):
+                        if state["away"]:
+                            state["entry"]["pointer"]["recenter"]["snaps"] += 1
+                        state["away"] = False
+            keep.append(state)
+        with self._lock:
+            self._pointer_recenter = keep
+
+    def _deactivate_after_return(
+        self,
+        entry: dict,
+        state: dict,
+        reading: dict,
+        windows: tuple[int, ...],
+    ) -> None:
+        # The candidate fix of 62f0, behind FOCUS_DEACTIVATE_ENV. It only runs
+        # after a give-back whose front is outside the run -- the same condition
+        # the clip release uses -- and only when the reading says the cursor is
+        # at a run centre or a run thread holds the capture. The messages are
+        # posted, never sent: no input, no foreground request. The whole
+        # sequence runs under the disarm lock, so a disarm that would let
+        # another thread activate DayZ cannot interleave with it, and the PIDs
+        # of the run are read live, not from the phase's snapshot: an extend
+        # that adds a window mid-sequence waits for the lock too.
+        if not self.deactivate:
+            return
+        result: dict = {
+            "sent": False,
+            "failed": False,
+            "skipped": None,
+            "after": None,
+        }
+        entry["pointer"]["deactivate"] = result
+        if not state["gave_back"]:
+            result["skipped"] = "no_give_back"
+            return
+        front = self._read_foreground()
+        if front == 0:
+            # A front that cannot be read is not a front known to be outside.
+            result["skipped"] = "front_unknown"
+            return
+        front_pid = self._read_pid(front)
+        if front_pid == 0:
+            result["skipped"] = "front_unknown"
+            return
+        if front_pid in self._pids:
+            result["skipped"] = "front_in_run"
+            return
+        capture = reading["capture"] is True
+        if reading["at_run_center"] is not True and not capture:
+            result["skipped"] = "not_needed"
+            return
+        # The window that produced the signal, else the one that took the
+        # front: a capture held by another window of the run is that window's.
+        target = 0
+        if capture:
+            target = self._capture_hit(windows)[1]
+        if target == 0 and reading["at_run_center"] is True:
+            target = self._run_center_hit(windows)[1]
+        if target == 0:
+            target = int(state.get("stolen") or 0)
+        if target == 0 or not self._is_run_window(target):
+            result["skipped"] = "no_window"
+            return
+        post = self.fns.post_deactivate
+        if post is None:
+            result["skipped"] = "no_reader"
+            return
+
+        def still_outside() -> bool:
+            # Asked before every message, with the disarm lock held: a guard
+            # that disarmed, a give-back or a fence in flight, or a front that
+            # is unreadable or one of the run's again (its live PIDs) stops the
+            # sequence where it is.
+            if self._reason is not None:
+                return False
+            if self._give_back_running or self._fence:
+                return False
+            current = self._read_foreground()
+            if current == 0:
+                return False
+            pid = self._read_pid(current)
+            return pid != 0 and pid not in self._pids
+
+        with self._disarm_lock:
+            try:
+                outcome = post(target, capture, still_outside)
+            except Exception:
+                outcome = "failed"
+        if outcome == "sent":
+            result["sent"] = True
+        elif outcome == "aborted":
+            result["skipped"] = "front_returned"
+        else:
+            result["failed"] = True
+        result["after"] = {
+            "at_run_center": self._read_run_center(windows),
+            "capture": self._read_capture(windows),
+        }
 
     def _release_pointer_clip(
         self,

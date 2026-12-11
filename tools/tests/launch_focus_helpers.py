@@ -61,6 +61,17 @@ class FakeDesktop:
             SERVER: (300, 300, 700, 600),
         }
         self.flags = 1  # CURSOR_SHOWING
+        # The recenter measurement (inbox 62f0): the cursor position, the
+        # client rectangles (screen coordinates), the hwndCapture of each
+        # window's GUI thread and the deactivation posts.
+        self.pos = (0, 0)
+        self.client_rects: dict[int, tuple[int, int, int, int] | None] = {}
+        self.captures: dict[int, int] = {}
+        self.posts: list[tuple[int, bool]] = []
+        self.messages: list[tuple[int, int]] = []
+        self.post_answer = True
+        self.post_raises = False
+        self.on_post = None
         # release_clip: how many times it was asked, whether the clip stays,
         # and what the clip is left at (None: the whole virtual screen).
         self.releases = 0
@@ -170,6 +181,36 @@ class FakeDesktop:
             self.clip = self.screen if self.release_sets is None else self.release_sets
         return True
 
+    def cursor_pos(self) -> tuple[int, int]:
+        return self.pos
+
+    def client_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        if hwnd in self.client_rects:
+            return self.client_rects[hwnd]
+        return self.rects.get(hwnd)
+
+    def thread_capture(self, hwnd: int) -> int:
+        if self.pointer_raises:
+            raise OSError("GetGUIThreadInfo failed")
+        return self.captures.get(hwnd, 0)
+
+    def post_deactivate(
+        self, hwnd: int, capture: bool, still_outside=None
+    ) -> str:
+        self.posts.append((hwnd, capture))
+        if self.post_raises:
+            raise OSError("PostMessage failed")
+        if not self.post_answer:
+            return "failed"
+        count = 4 if capture else 3
+        for index in range(count):
+            if still_outside is not None and not still_outside():
+                return "aborted"
+            self.messages.append((hwnd, index))
+            if self.on_post is not None:
+                self.on_post(hwnd)
+        return "sent"
+
     def fns(self) -> FocusFns:
         return FocusFns(
             foreground=self.foreground,
@@ -187,6 +228,10 @@ class FakeDesktop:
             window_rect=self.window_rect,
             cursor_flags=self.cursor_flags,
             release_clip=self.release_clip,
+            cursor_pos=self.cursor_pos,
+            client_rect=self.client_rect,
+            thread_capture=self.thread_capture,
+            post_deactivate=self.post_deactivate,
         )
 
     def minimizes(self) -> list[int]:
