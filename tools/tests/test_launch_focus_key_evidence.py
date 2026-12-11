@@ -760,6 +760,10 @@ class RealReadersTest(unittest.TestCase):
             GetSystemMetrics=_Call(lambda index: {76: 0, 77: 0, 78: 1920, 79: 1080}.get(index, 0)),
             GetWindowRect=_Call(1),
             GetCursorInfo=_Call(1),
+            GetClientRect=_Call(1),
+            ClientToScreen=_Call(1),
+            GetGUIThreadInfo=_Call(1),
+            PostMessageW=_Call(1),
         )
         libraries = {
             "user32": self.user32,

@@ -48,7 +48,7 @@ from tests.launch_focus_helpers import (
     FakeDesktop,
 )
 
-READING_KEYS = {"clip", "showing", "suppressed"}
+READING_KEYS = {"clip", "showing", "suppressed", "at_run_center", "capture"}
 CLIP_KINDS = {"none", "run_window", "other", "unknown"}
 
 
@@ -107,7 +107,7 @@ class MeasurementTest(PointerCase):
         pointer = entry["pointer"]
         self.assertEqual(
             set(pointer) - {"later"},
-            {"at_steal", "after_return", "released", "release_rule"},
+            {"at_steal", "after_return", "released", "release_rule", "recenter"},
         )
         for name in ("at_steal", "after_return"):
             self.assertEqual(set(pointer[name]), READING_KEYS, name)
@@ -151,7 +151,15 @@ class MeasurementTest(PointerCase):
         self.tick(guard, 1.1)
         pointer = self.entry(guard)["pointer"]
         self.assertEqual(
-            set(pointer), {"at_steal", "after_return", "later", "released", "release_rule"}
+            set(pointer),
+            {
+                "at_steal",
+                "after_return",
+                "later",
+                "released",
+                "release_rule",
+                "recenter",
+            },
         )
         for name in ("at_steal", "after_return", "later"):
             for key, value in pointer[name].items():
@@ -176,7 +184,14 @@ class MeasurementTest(PointerCase):
         pointer = self.entry(guard)["pointer"]
         self.assertEqual(
             set(pointer),
-            {"at_steal", "after_return", "later", "released", "release_rule"},
+            {
+                "at_steal",
+                "after_return",
+                "later",
+                "released",
+                "release_rule",
+                "recenter",
+            },
         )
         self.assertEqual(pointer["at_steal"]["clip"], "run_window")
         self.assertEqual(pointer["later"]["clip"], "none")
@@ -441,7 +456,7 @@ class BaselineReadTest(PointerCase):
         pointer = self.entry(guard)["pointer"]
         self.assertEqual(
             set(pointer),
-            {"at_steal", "after_return", "released", "release_rule"},
+            {"at_steal", "after_return", "released", "release_rule", "recenter"},
         )
         # Only categories and flags: the handle that had the front is kept in
         # the guard, never written.
@@ -457,12 +472,22 @@ class UnknownReadersTest(PointerCase):
             virtual_screen_rect=None,
             window_rect=None,
             cursor_flags=None,
+            cursor_pos=None,
+            client_rect=None,
+            thread_capture=None,
         )
         guard = self.guard(fns=fns)
         self.give_back(guard)
         pointer = self.entry(guard)["pointer"]
         self.assertEqual(
-            pointer["at_steal"], {"clip": "unknown", "showing": "unknown", "suppressed": "unknown"}
+            pointer["at_steal"],
+            {
+                "clip": "unknown",
+                "showing": "unknown",
+                "suppressed": "unknown",
+                "at_run_center": "unknown",
+                "capture": "unknown",
+            },
         )
         self.assertEqual(pointer["released"], "not_needed")
         self.assertEqual(self.desk.releases, 0)
