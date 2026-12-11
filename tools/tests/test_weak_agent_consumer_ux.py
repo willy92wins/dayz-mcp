@@ -98,15 +98,26 @@ class WeakAgentCatalogTest(unittest.IsolatedAsyncioTestCase):
 
 
 class WeakAgentWaitForTest(unittest.IsolatedAsyncioTestCase):
-    def test_wait_for_timeout_ok_stays_true(self) -> None:
-        # Timeout is a normal result. Clients that treat ok:false as a tool
-        # error would convert a quiet wait into a failure.
+    def test_wait_for_timeout_is_an_error_and_the_opt_out_stays_ok(self) -> None:
+        # 3eef: a spent budget is a tool error, so a client that only reads
+        # whether the call failed cannot take it for a condition that held.
+        # on_timeout="return" is the old answer, and it still says ok: true.
+        with self.assertRaises(server.ToolError) as caught:
+            server._wait_for_response(
+                condition="players_at_least",
+                started=time.monotonic(),
+                probes=1,
+                observed=0,
+                satisfied=False,
+            )
+        self.assertTrue(str(caught.exception).startswith("wait_for_timeout: "))
         unsatisfied = server._wait_for_response(
             condition="players_at_least",
             started=time.monotonic(),
             probes=1,
             observed=0,
             satisfied=False,
+            on_timeout="return",
         )
         self.assertIs(unsatisfied["ok"], True)
         self.assertIs(unsatisfied["satisfied"], False)

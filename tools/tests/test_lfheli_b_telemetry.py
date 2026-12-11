@@ -380,11 +380,20 @@ def _with_mod(name: str, kind: str, value: object) -> dict:
 
 class EntityStateModTest(unittest.IsolatedAsyncioTestCase):
     async def wait(self, runtime: _Runtime, entity: dict, timeout_s: float = 2.0) -> dict:
+        # The miss cases here assert the unsatisfied answer itself, so they ask
+        # for it on purpose: the default is a wait_for_timeout error (3eef).
         clock = _Clock()
         with patch.object(server, "time", types.SimpleNamespace(monotonic=lambda: clock.now)), patch.object(
             server, "asyncio", types.SimpleNamespace(sleep=clock.sleep, timeout=asyncio.timeout)
         ):
-            return await execute_wait_for(runtime, "entity_state", entity=entity, timeout_s=timeout_s, poll_interval_s=0.5)
+            return await execute_wait_for(
+                runtime,
+                "entity_state",
+                entity=entity,
+                timeout_s=timeout_s,
+                poll_interval_s=0.5,
+                on_timeout="return",
+            )
 
     async def test_agl_thresholds(self) -> None:
         runtime = _Runtime([_reply(_telemetry(agl=1.0)), _reply(_telemetry(agl=5.0))])

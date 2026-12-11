@@ -42,6 +42,10 @@ async def _hold(runtime: _FakeRuntime, held: asyncio.Event, seconds: float) -> N
 
 class WaitForLockDeadlineTest(unittest.IsolatedAsyncioTestCase):
     async def _timed(self, runtime: _FakeRuntime, **kwargs: Any) -> tuple[float, dict[str, Any]]:
+        # These cases measure the deadline and the answer it leaves, so they
+        # ask for the unsatisfied result on purpose: the default is now a
+        # wait_for_timeout error (3eef).
+        kwargs.setdefault("on_timeout", "return")
         started = time.monotonic()
         result = await server.execute_wait_for(runtime, **kwargs)
         return time.monotonic() - started, result
