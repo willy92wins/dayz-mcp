@@ -385,6 +385,59 @@ class SupervisedFlagRegistrationTests(unittest.TestCase):
         )
         self.assertEqual(provenance.port, 18765)
 
+    # fb-20261211-213409-60e0: choosing "always approve" for a tool in the Codex app
+    # writes [mcp_servers.<name>.tools.<tool>] approval_mode = "...". That is a
+    # client-side approval and never reaches the daemon, so the entry must resolve.
+    def test_codex_tool_approval_written_by_the_app_resolves(self):
+        self._write_pair(codex_lines=(
+            "[mcp_servers.dayz-mcp.tools.bridge_status]", 'approval_mode = "approve"'))
+        self.assertEqual(self._resolve().port, 18765)
+
+    def test_codex_several_tool_approvals_and_enabled_resolve(self):
+        self._write_pair(codex_lines=(
+            "enabled = true",
+            "[mcp_servers.dayz-mcp.tools.bridge_status]", 'approval_mode = "approve"',
+            "[mcp_servers.dayz-mcp.tools.session_status]", 'approval_mode = "prompt"'))
+        self.assertEqual(self._resolve().port, 18765)
+
+    def test_codex_tool_approval_resolves_on_the_130_registration(self):
+        instance = ("--instance", "130")
+        self._write_pair(claude_extra=instance, codex_extra=instance, name="dayz-mcp-130",
+                         codex_lines=("[mcp_servers.dayz-mcp-130.tools.bridge_status]",
+                                      'approval_mode = "approve"'))
+        provenance = host_config.resolve_daemon_provenance(
+            claude_path=self.paths["claude"], codex_path=self.paths["codex"],
+            server_name="dayz-mcp-130",
+        )
+        self.assertEqual(provenance.port, 18765)
+
+    def test_codex_tools_other_shapes_still_conflict(self):
+        # Only {tool: {approval_mode: <string>}} is tolerated; anything else under
+        # `tools` could carry something the daemon contract does not know about.
+        for lines in (
+            ('tools = "approve"',),
+            ("tools = []",),
+            ('tools = { bridge_status = "approve" }',),
+            ("[mcp_servers.dayz-mcp.tools.bridge_status]", "approval_mode = true"),
+            ("[mcp_servers.dayz-mcp.tools.bridge_status]", 'approval_mode = "approve"',
+             'command = "other.exe"'),
+            ("[mcp_servers.dayz-mcp.tools.bridge_status]",),
+        ):
+            with self.subTest(lines=lines):
+                self._write_pair(codex_lines=lines)
+                with self.assertRaises(host_config.HostConfigError) as caught:
+                    self._resolve()
+                self.assertEqual(str(caught.exception), "daemon_provenance_conflict")
+
+    def test_claude_tools_key_still_conflicts(self):
+        self._write_pair()
+        claude = json.loads(self.paths["claude"].read_bytes())
+        claude["mcpServers"]["dayz-mcp"]["tools"] = {"bridge_status": {"approval_mode": "approve"}}
+        self.paths["claude"].write_bytes((json.dumps(claude) + chr(10)).encode())
+        with self.assertRaises(host_config.HostConfigError) as caught:
+            self._resolve()
+        self.assertEqual(str(caught.exception), "daemon_provenance_conflict")
+
     def test_a_second_unknown_codex_key_still_conflicts(self):
         self._write_pair(codex_lines=("enabled = true", 'untrusted = "extra"'))
         with self.assertRaises(host_config.HostConfigError) as caught:

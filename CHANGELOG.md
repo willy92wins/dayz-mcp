@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Choosing "always approve" for a dayz-mcp tool in the Codex app no longer stops every dayz-mcp client. Codex writes `[mcp_servers.<name>.tools.<tool>] approval_mode = "..."` into its entry; the registration check now accepts exactly that shape (a client-side approval that never reaches the daemon) and still refuses anything else under `tools` (fb-20261211-213409-60e0). `host_config.py` is sealed in the dayz-test-v1 launcher, so this ships with a rebuilt launcher and a new packaged-modules lock.
+
 ### Removed (breaking)
 
 The public surface drops from 123 to 101 tools. No aliases or shims; the homonymous bridge commands are unchanged protocol.
