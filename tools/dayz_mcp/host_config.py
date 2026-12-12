@@ -254,6 +254,22 @@ def _registration_from_entry(
         if entry["enabled"] is not True:
             raise HostConfigError("daemon_provenance_conflict")
         entry_keys.discard("enabled")
+    # Choosing "always approve" for a tool in the Codex app writes
+    # [mcp_servers.<name>.tools.<tool>] approval_mode = "..." into this entry
+    # (fb-20261211-213409-60e0). It is a client-side approval that never reaches the
+    # daemon, so only that exact shape is tolerated; anything else under `tools`
+    # is still a conflict.
+    if platform == "codex" and "tools" in entry:
+        tools = entry["tools"]
+        if not isinstance(tools, dict) or not all(
+            isinstance(name, str)
+            and isinstance(rule, dict)
+            and set(rule) == {"approval_mode"}
+            and isinstance(rule["approval_mode"], str)
+            for name, rule in tools.items()
+        ):
+            raise HostConfigError("daemon_provenance_conflict")
+        entry_keys.discard("tools")
     expected_keys = _ENTRY_KEYS[platform]
     claude_default_env = (
         platform == "claude"
