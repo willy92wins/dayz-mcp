@@ -5705,7 +5705,7 @@ class SessionCoordinator:
             applied = self._apply_owed_clean_locked(row, outcome)
         else:
             return False
-        if applied and peer == "client" and outcome.get("floor") is not None:
+        if applied and peer in {"client", "client2"} and outcome.get("floor") is not None:
             self._late_floor_check_locked(run_id, outcome.get("floor"))
         return applied
 
@@ -5931,7 +5931,10 @@ class SessionCoordinator:
 
     @staticmethod
     def _require_peer(value: object) -> str:
-        if value not in {"server", "client"}:
+        # 37da: client2 is the second connected player of a duo run. It is a
+        # peer of its own (its own binding, its own lease close), so the
+        # registry, the lease-end rows and their reports name it.
+        if value not in {"server", "client", "client2"}:
             raise ValueError("invalid_peer")
         return str(value)
 
@@ -5943,9 +5946,14 @@ class SessionCoordinator:
 
     @staticmethod
     def _peers_for_role(role: str | None) -> tuple[str, ...]:
-        if role is None or role == "offline":
+        # None means every process of the run is gone, which on a duo also
+        # takes the second player's registration. An offline run is a single
+        # client bridge and never has a client2.
+        if role is None:
+            return ("server", "client", "client2")
+        if role == "offline":
             return ("server", "client")
-        if role in {"server", "client"}:
+        if role in {"server", "client", "client2"}:
             return (role,)
         raise ValueError("invalid_role")
 

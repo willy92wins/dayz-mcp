@@ -8,6 +8,11 @@ class MCPConfig
 	string key;
 	float pollHz;
 	string instance;
+	// 37da: the peer this client announces on its polls. Absent (or anything
+	// but a name MCPClientBridge.ClientPeerName accepts) keeps "client", so a
+	// config written before this field existed behaves byte for byte as before.
+	// The daemon still lists the names it accepts (loopback.VALID_PEERS).
+	string peer;
 	// B1: "test" only when the harness wrote this config for a test run;
 	// anything else (or no config) keeps godmode and its refill off.
 	string profile;

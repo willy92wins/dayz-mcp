@@ -714,6 +714,12 @@ class LeaseCloseCensusTests(unittest.TestCase):
             "m_MCPPauseQueued": pause_queued_mark,
             "m_MCPPauseMenu": pause_menu_mark,
             "m_MCPMapMenu": map_menu_mark,
+            # 37da: the census names the peer the bridge announced. The method
+            # that decides it (MCPClientBridge.PeerName) is exercised in
+            # tests/test_duo_client2_peer.py against the real source; here the
+            # census builder only needs the name a first client announces,
+            # because this harness is about the entries and the floors.
+            "PeerName": lambda: _LogString.of("client"),
             "MENU_INGAME": 2,
             "MENU_MAP": 22,
         }
@@ -736,7 +742,7 @@ class LeaseCloseCensusTests(unittest.TestCase):
             translate(_wrap(sig, body), sig, ns, class_types=("MCPLeaseCloseCensus", "MCPLeaseCloseEntry", "PlayerBase", "ActionManagerClient", "EmoteManager", "MissionGameplay", "UIManager"),
                       members=("m_CameraPath", "m_ActiveCam", "m_CameraHandoffPending", "m_PlayerSimulationDisabled",
                                "m_ControlsSuppressed", "m_Dialog", "m_UiPreviewRoot", "m_JobRunner", "m_MCPEmoteStarted",
-                               "m_MCPPauseQueued", "m_MCPPauseMenu", "m_MCPMapMenu"))
+                               "m_MCPPauseQueued", "m_MCPPauseMenu", "m_MCPMapMenu", "m_Peer"))
         args = type("Args", (), {"close_generation": "g1", "close_lease_id": "l1"})()
         self._last_client_ns = ns
         return ns["BuildLeaseCloseCensus"](args)
@@ -3170,6 +3176,11 @@ class LeaseCloseDeliverable5Tests(unittest.TestCase):
                 "m_MCPPauseQueued": False,
                 "m_MCPPauseMenu": None,
                 "m_MCPMapMenu": None,
+                # 37da: the census names the peer the bridge announced. The
+                # method that decides it (MCPClientBridge.PeerName) is
+                # exercised in tests/test_duo_client2_peer.py; this harness is
+                # about the action-input entries.
+                "PeerName": lambda: EnforceString.of("client"),
                 "MENU_MAP": 22,
             }
             for sig in (

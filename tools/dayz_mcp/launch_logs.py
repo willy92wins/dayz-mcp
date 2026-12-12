@@ -12,7 +12,7 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from mcp.server.fastmcp.exceptions import ToolError
 
@@ -25,23 +25,39 @@ def _check_stop(stop: Any) -> None:
 
 
 def _sibling_profile_dirs(
-    profiles: list[str], *, stop: Any = None
+    profiles: list[str], *, roles: Iterable[str] | None = None, stop: Any = None
 ) -> list[str]:
-    """Add the _client/_server sibling when the run only recorded one side."""
+    """Add the sibling roots when the run only recorded one side.
+
+    37da: a duo run keeps a third root (`_client2`) for its second player, so a
+    recorded `_server` leaf also brings `_client` of the same leaf, and a
+    recorded `_client` leaf brings `_server`. The third root is added **only**
+    when `roles` says this launch started `client2`: an `_client2` folder left
+    on disk by an earlier duo is not this launch's log, and its residual files
+    fall inside the two second lookback tolerance, so admitting it by existence
+    alone makes an `all` run report a previous duo's line (`roles=None` means
+    "the caller does not know the roles", and then only the two always-present
+    roots are expanded).
+    """
     extra: list[str] = []
+    roots = ["_server", "_client"]
+    if roles is not None and "client2" in roles:
+        roots.append("_client2")
     for item in profiles:
         _check_stop(stop)
         path = Path(item)
         parent = path.parent.name.casefold()
         leaf = path.name
-        if parent == "_server":
-            sibling = str(path.parent.parent / "_client" / leaf)
-        elif parent == "_client":
-            sibling = str(path.parent.parent / "_server" / leaf)
-        else:
+        if parent not in {root.casefold() for root in roots}:
             continue
-        if log_tail.is_allowed_profiles_dir(sibling) and Path(sibling).is_dir():
-            extra.append(sibling)
+        siblings = tuple(
+            str(path.parent.parent / other / leaf)
+            for other in roots
+            if other.casefold() != parent
+        )
+        for sibling in siblings:
+            if log_tail.is_allowed_profiles_dir(sibling) and Path(sibling).is_dir():
+                extra.append(sibling)
     return sorted(set(profiles + extra))
 
 
@@ -173,6 +189,7 @@ def _profile_dirs_from_runs(
     from dayz_mcp.dayz_test_tool import _close_policy_memo_scope
 
     allowed: list[str] = []
+    roles: set[str] = set()
     with _close_policy_memo_scope():
         for item in runs:
             _check_stop(stop)
@@ -182,8 +199,12 @@ def _profile_dirs_from_runs(
             if not _recorded_anchor_in_sealed_project(item):
                 continue
             allowed.append(str(profiles))
+            for proc in item.get("processes") or []:
+                role_name = proc.get("role") if isinstance(proc, dict) else None
+                if isinstance(role_name, str) and role_name:
+                    roles.add(role_name)
     _check_stop(stop)
-    return _sibling_profile_dirs(sorted(set(allowed)), stop=stop)
+    return _sibling_profile_dirs(sorted(set(allowed)), roles=roles, stop=stop)
 
 
 def _offset_before_last_lines(data: bytes, lookback_lines: int) -> int:

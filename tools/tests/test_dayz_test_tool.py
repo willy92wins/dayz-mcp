@@ -1271,6 +1271,8 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "display_timeout_s",
                 "server_boot",
                 "client_exit",
+                # 37da: always present, null included (mode=duo's second player).
+                "second_player_alive",
                 "build_completed",
                 "focus",
             },
@@ -1434,6 +1436,8 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "display_timeout_s",
                 "server_boot",
                 "client_exit",
+                # 37da: always present, null included (mode=duo's second player).
+                "second_player_alive",
                 "build_completed",
                 "focus",
             },
@@ -1528,6 +1532,8 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "display_timeout_s",
                 "server_boot",
                 "client_exit",
+                # 37da: always present, null included (mode=duo's second player).
+                "second_player_alive",
                 "build_completed",
             },
         )
@@ -1612,6 +1618,8 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "display_timeout_s",
                 "server_boot",
                 "client_exit",
+                # 37da: always present, null included (mode=duo's second player).
+                "second_player_alive",
                 "build_completed",
             },
         )

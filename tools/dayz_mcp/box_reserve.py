@@ -322,6 +322,8 @@ def same_directory(left: str, right: str) -> bool:
 
 
 def udp_budget_s(envelope: dict, server_wait_s: float) -> float:
-    if envelope.get("launch_mode") == "all":
+    # 37da: duo starts a server too (all plus the second client), so it needs
+    # the same UDP bind budget as all.
+    if envelope.get("launch_mode") in {"all", "duo"}:
         return server_wait_s
     return 0.0

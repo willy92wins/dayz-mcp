@@ -257,7 +257,7 @@ def is_allowed_profiles_dir(value: object) -> bool:
         return False
     return (
         path.name.casefold() == leaf.casefold()
-        and path.parent.name.casefold() in {"_server", "_client"}
+        and path.parent.name.casefold() in {"_server", "_client", "_client2"}
     )
 
 

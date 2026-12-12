@@ -16,6 +16,8 @@ from dataclasses import dataclass
 
 import ntpath
 
+from . import dayz_test_modes
+
 
 _MAX_REQUIREMENTS = 8
 _MAX_ENTRIES = 32
@@ -29,7 +31,7 @@ _ROLE = re.compile(r"[a-z0-9_]{1,32}")
 _RECORD = struct.Struct("<5I")
 _TRAILER_SIZE = 21
 _MIME_PROPERTIES = 0x56657273
-_APPLICABLE_ROLES = frozenset({"server", "client", "offline"})
+_APPLICABLE_ROLES = frozenset({"server", "client", "client2", "offline"})
 _ARTIFACT_KEYS = frozenset({"entries", "id", "pbo"})
 _INIT_SCRIPT_KEYS = frozenset({"id", "pattern", "role", "source"})
 _INIT_FILE_KEYS = frozenset({"filename", "id", "pattern", "role", "source"})
@@ -188,6 +190,8 @@ def roles_for_mode(mode: object) -> frozenset[str]:
         return frozenset({"offline"})
     if mode == "all":
         return frozenset({"server", "client"})
+    if mode == "duo":
+        return frozenset({"server", "client", "client2"})
     return frozenset()
 
 
@@ -311,7 +315,7 @@ def verify_artifacts(
 def profile_directory(dev_root: str, role: str, token: str | None = None) -> str:
     from dayz_mcp.server_cli import profile_leaf_name
 
-    root = "_server" if role == "server" else "_client"
+    root = dayz_test_modes.role_profile_root(role) or "_client"
     return ntpath.join(dev_root, root, profile_leaf_name(token))
 
 

@@ -113,6 +113,25 @@ MODE_RECORDS: tuple[ModeRecord, ...] = (
         starts_client=True,
         default_when_omitted=True,
     ),
+    # 37da: a second connected player. Same server+client pair as "all", plus a
+    # second DayZDiag client in its own root (_client2). It announces no bridge
+    # peer (the mod hardcodes peer=client): the lifecycle manages its process,
+    # and the player-side verbs reach it through the server, which is the peer
+    # that carries a real identity per connected player.
+    ModeRecord(
+        name="duo",
+        public=True,
+        request_visible=True,
+        steps=(
+            start("server", "_server", "new"),
+            readiness("current"),
+            start("client", "_client", "current"),
+            start("client2", "_client2", "current"),
+        ),
+        artifact_roots=("_server", "_client", "_client2"),
+        starts_client=True,
+        default_when_omitted=False,
+    ),
     ModeRecord(
         name="server",
         public=True,
@@ -147,6 +166,44 @@ MODE_RECORDS: tuple[ModeRecord, ...] = (
         default_when_omitted=False,
     ),
 )
+
+
+# 37da: the profile root each role keeps under dev_root. dayz_test_worker
+# composes the same join for its argv, and this table is the one place both
+# clients of a duo run are told apart: client2 gets its own root, so its RPT,
+# its script log and its engine config never touch the first client's.
+ROLE_PROFILE_ROOTS: dict[str, str] = {
+    "server": "_server",
+    "client": "_client",
+    "client2": "_client2",
+    "offline": "_client",
+}
+
+
+def role_profile_root(role: object) -> str | None:
+    """The root under dev_root for this role, or None when it has none."""
+    if not isinstance(role, str):
+        return None
+    return ROLE_PROFILE_ROOTS.get(role)
+
+
+# 37da: the -name of the second client (mode=duo). One place for the worker
+# that launches it and for the selector that has to recognise it in the census.
+SECOND_PLAYER_SUFFIX = "2"
+
+
+def second_player_name(player_name: str) -> str:
+    """The name the second client is launched with.
+
+    The request bounds player_name to 64 characters, and the last one is dropped
+    when the name is that long, so the two names differ in the ordinary case. One
+    case cannot be told apart on the wire: a 64-character name that already ends
+    in "2" keeps its own spelling, and the census then shows two players with the
+    same name. Nothing picks a player by name (`query_all_players(name=...)`
+    answers `ambiguous_player_name`), so the pair stays addressable by uid.
+    """
+    name = player_name if isinstance(player_name, str) else ""
+    return (name[:63] if len(name) >= 64 else name) + SECOND_PLAYER_SUFFIX
 
 
 def _validated_view(records: Iterable[ModeRecord]) -> tuple[ModeRecord, ...]:
@@ -227,6 +284,8 @@ __all__ = (
     "ModeAuthorityError",
     "ModeRecord",
     "ModeStep",
+    "ROLE_PROFILE_ROOTS",
+    "SECOND_PLAYER_SUFFIX",
     "adopt_supplied",
     "get_mode_records",
     "lookup_mode",
@@ -236,5 +295,7 @@ __all__ = (
     "request_mode_names",
     "resolve_default_mode",
     "resolve_mode",
+    "role_profile_root",
+    "second_player_name",
     "start",
 )

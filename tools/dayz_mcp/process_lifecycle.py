@@ -63,9 +63,9 @@ _IDLE_GUARD: contextvars.ContextVar[Mapping[str, object] | None] = contextvars.C
 )
 # Roles a caller may name on close_run_roles. close_run(only_roles=None)
 # still closes every owned role.
-_CLOSE_ROLE_NAMES = frozenset({"client", "server"})
-# inbox 7417: CrashReporter.exe is a child of server/client/offline only.
-_CRASH_REPORTER_PARENT_ROLES = frozenset({"server", "client", "offline"})
+_CLOSE_ROLE_NAMES = frozenset({"client", "client2", "server"})
+# inbox 7417: CrashReporter.exe is a child of server/client/client2/offline only.
+_CRASH_REPORTER_PARENT_ROLES = frozenset({"server", "client", "client2", "offline"})
 
 
 @contextmanager
@@ -86,7 +86,17 @@ _ACTIVE_STATES = RUN_STATES - {"EXITED"}
 LIFECYCLE_CAPABILITIES = ["no_bridge", "retail_server", "storage_policy_keep"]
 # §2.12: the game processes that are peers. A crash_reporter is a child the
 # lifecycle tracks for ports, never a bridge peer, so it owes no close.
-_RESTART_DEBT_ROLES = frozenset({"server", "client", "offline"})
+# 37da: client2 is one of them now. The second player runs its own bridge
+# instance and announces its own peer (peer=client2 in its dayz_mcp.json), so
+# the coordinator knows how to open a lease-end row for it
+# (session_coordination._peers_for_role) and a restarted daemon owes the same
+# close for both players as for the first one.
+_RESTART_DEBT_ROLES = frozenset({"server", "client", "client2", "offline"})
+# 37da: every role a run can launch a game window for. The focus guard and the
+# "windows of other runs" scan need the processes the run actually owns.
+# Wider than the peer debt above: offline has no bridge peer, but its window is
+# part of the run (focus must give it back).
+_OWN_PROCESS_ROLES = frozenset({"server", "client", "client2", "offline"})
 
 
 def restart_debt_pairs(runs: Iterable[RunRecord]) -> list[tuple[str, str]]:
@@ -989,7 +999,39 @@ def _activity_from_snapshot(
 
 # 250f: the roles a person can play in. An offline run is a client with its
 # own mission (dayz_test_worker treats it as one), never a server alone.
-_PLAYER_ROLES = frozenset({"client", "offline"})
+# 37da: client2 is the second connected player of a duo run. It is a player
+# for liveness, close and attribution, and since the bridge takes its peer name
+# from the profile config it is also a bridge peer of its own (peer=client2).
+_PLAYER_ROLES = frozenset({"client", "client2", "offline"})
+# The player role whose launch/dayz_test bookkeeping is the "client" one, in
+# the order a run lists its players. Used where a single player is meant.
+_CLIENT_ROLE = "client"
+_PLAYER_ROLE_ORDER = ("client", "client2", "offline")
+# The player roles whose liveness the lifecycle publishes per run
+# (client_diagnostics). offline keeps its own shape: it is a run of its own,
+# never a second player beside a client.
+_DIAGNOSTIC_ROLES = frozenset({"client", "client2"})
+# 37da: roles that launch without a bridge instance. Empty: the second player
+# used to live here, when the mod could only announce peer=client and a second
+# binding under that peer would have left every client command of the run
+# without a single destination. Enforce now takes the name from the profile
+# config (MCPClientBridge.ClientPeerName, written by loopback prepare), so
+# client2 mints its own instance like any other bridge role. The hook stays for
+# a role that must launch without one (a server's no_bridge run has its own
+# flag).
+_NO_BRIDGE_INSTANCE_ROLES: frozenset[str] = frozenset()
+
+
+def _close_rank() -> dict[str, int]:
+    """Windows close order: players first, then the server.
+
+    37da: both players of a duo run go before the server; between the two the
+    first client is still first, so a single-client run closes exactly as it
+    did when this was the literal ``{"client": 0, "server": 1}``.
+    """
+    return {"client": 0, "client2": 0, "server": 1}
+
+
 # 250f: past this many remembered exclusions, the ones no active run holds any
 # more are pruned. Live ones are never dropped (review #125 R3).
 _EXCLUSION_PRUNE_AT = 256
@@ -3272,7 +3314,7 @@ class ProcessLifecycle:
             if run.state not in _ACTIVE_STATES:
                 continue
             for record in run.processes:
-                if record.role != "client":
+                if record.role not in _DIAGNOSTIC_ROLES:
                     continue
                 active.add(
                     (generation, run.run_id, record.pid, record.creation_time_utc)
@@ -3661,7 +3703,11 @@ class ProcessLifecycle:
     def _observe_client_record(
         self, run: RunRecord, record: ProcessRecord
     ) -> dict[str, object] | None:
-        """Identity-aware liveness of one registered client. Never terminates."""
+        """Identity-aware liveness of one registered player. Never terminates.
+
+        37da: the row names the record's own role, so a duo run publishes the
+        second player beside the first instead of merging both into one.
+        """
 
         generation = self._current_generation()
         key = (generation, run.run_id, record.pid, record.creation_time_utc)
@@ -3746,7 +3792,7 @@ class ProcessLifecycle:
                     exit_time_utc = observed_at
         first_dead = now if state == "dead" else None
         row: dict[str, object] = {
-            "role": "client",
+            "role": record.role,
             "state": state,
             "pid": record.pid,
             "creation_time_utc": record.creation_time_utc,
@@ -3776,10 +3822,10 @@ class ProcessLifecycle:
         current: list[dict[str, object]] = []
         current_keys: set[tuple[str, str, int, str]] = set()
         has_client_record = any(
-            record.role == "client" for record in run.processes
+            record.role == _CLIENT_ROLE for record in run.processes
         )
         for record in run.processes:
-            if record.role != "client":
+            if record.role not in _DIAGNOSTIC_ROLES:
                 continue
             current_keys.add(
                 (generation, run.run_id, record.pid, record.creation_time_utc)
@@ -5791,7 +5837,7 @@ class ProcessLifecycle:
         return {
             record.pid
             for record in run.processes
-            if record.role in _RESTART_DEBT_ROLES
+            if record.role in _OWN_PROCESS_ROLES
         }
 
     def _focus_pid_owned(self, run_id: str, pid: int) -> bool:
@@ -5799,7 +5845,7 @@ class ProcessLifecycle:
         if run is None:
             return False
         for record in run.processes:
-            if record.pid == pid and record.role in _RESTART_DEBT_ROLES:
+            if record.pid == pid and record.role in _OWN_PROCESS_ROLES:
                 kind, _reason = self._classify_registered_process(record)
                 return kind == "owned"
         return False
@@ -5972,7 +6018,7 @@ class ProcessLifecycle:
             pids.update(
                 record.pid
                 for record in run.processes
-                if record.role in _RESTART_DEBT_ROLES
+                if record.role in _OWN_PROCESS_ROLES
             )
         if not pids:
             return ()
@@ -6623,7 +6669,7 @@ class ProcessLifecycle:
                             hint = _REPLACE_WITNESS_HINTS[replace_error]
                             settled["hint"] = hint() if callable(hint) else hint
                         return settled
-                if provisional.no_bridge:
+                if provisional.no_bridge or launch_role in _NO_BRIDGE_INSTANCE_ROLES:
                     minted, prepare_error = None, None
                 else:
                     minted, prepare_error = self._prepare_instance(
@@ -6928,7 +6974,7 @@ class ProcessLifecycle:
                         confirmed_error="identity_unavailable",
                         attempt_started_at=attempt_started_at,
                     )
-                if launch_role == "client" and record is not None:
+                if launch_role in {"client", "client2"} and record is not None:
                     try:
                         folder = _launch_output_dir(parsed["argv"])
                     except Exception:
@@ -9334,7 +9380,7 @@ class ProcessLifecycle:
                     )
                 if self._quarantined():
                     return self._reject_reserved(authority, command, "retail_quarantine")
-                rank = {"client": 0, "server": 1}
+                rank = _close_rank()
                 owned = [
                     record
                     for _index, record in sorted(
@@ -9537,7 +9583,19 @@ class ProcessLifecycle:
                 ):
                     return self._reject_reserved(authority, command, "run_not_adopted")
                 player: ProcessRecord | None = None
-                for record in run.processes:
+                # 37da: a duo run has two player windows. The foreground verb
+                # asks for the player this run is about, and that is the first
+                # client; client2 is only reached when there is no client
+                # record at all. A single-client run keeps the same order it
+                # had before the second role existed.
+                for record in sorted(
+                    run.processes,
+                    key=lambda item: (
+                        _PLAYER_ROLE_ORDER.index(item.role)
+                        if item.role in _PLAYER_ROLE_ORDER
+                        else len(_PLAYER_ROLE_ORDER)
+                    ),
+                ):
                     if record.role not in _PLAYER_ROLES:
                         continue
                     kind, reason = self._classify_registered_process(record)
@@ -10260,7 +10318,7 @@ class ProcessLifecycle:
             return {"error": "anchor_changed", "run_id": run_id}
         if not self._idle_switch_on(guard):
             return {"error": "warden_disabled", "run_id": run_id}
-        rank = {"client": 0, "server": 1}
+        rank = _close_rank()
         ordered = [
             item
             for _index, item in sorted(
