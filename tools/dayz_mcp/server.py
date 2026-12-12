@@ -424,7 +424,7 @@ else:
     # secure_launcher imports as native_launcher_backend, the Steam gate and
     # the Proton client launcher.
     from dayz_mcp import linux_compat, linux_launcher, native_bundle  # noqa: F401
-    from dayz_mcp import linux_build, linux_windows, proton_client, steam_linux  # noqa: F401
+    from dayz_mcp import linux_build, linux_windows, podman_server, proton_client, steam_linux  # noqa: F401
 
     linux_launcher.install_linux_launcher_backend()
 playbook_tool_mod.load_runner()
