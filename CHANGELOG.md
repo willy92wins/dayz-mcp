@@ -46,6 +46,7 @@ The public surface drops from 123 to 101 tools. No aliases or shims; the homonym
 
 ### Added
 
+- `query_all_players` now answers the server's own clock and its session id in the same result as the presence census: `server_time_ms` is `GetGame().GetTime()` read on the server in that dispatch (ms since the engine started, not the daemon's Python clock) and `server_id` is an integer from 1 to 2^31-2, drawn once when the server's scripts load, constant for the life of that server and different after a restart, built from nothing a player owns (no uid, name or Steam id, and neither key is logged with a player). The name lookup keeps its `{ok, name, uid, candidates}` reply, and every other verb's result drops both keys (`result_prune.py`), so their presence names the answer that measured them. Needs a PBO built from this release; an older PBO omits both instead of sending `0`.
 - `dayz_test_run` renews the sealed native launcher bundle by itself after a Steam update: when
   the only failure is `invalid_native_launcher_bundle__external_drift` and every drifted file is
   a sealed DayZ Tools/DayZ external signed by the same signer it had at seal time, the tool asks

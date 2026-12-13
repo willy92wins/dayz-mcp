@@ -10076,6 +10076,18 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "call reads all players, so a non-success answer (such as "
             "game_not_ready when no game is running) is returned unchanged, "
             "not read as player_not_found. "
+            "The same result also carries the server's own clock and this "
+            "session's id, so presence and identity travel together: "
+            "server_time_ms is GetGame().GetTime() read on the server in that "
+            "dispatch (milliseconds since the engine started; it is not the "
+            "daemon's Python clock), and server_id is an integer from 1 to "
+            "2^31-2, drawn once when the server's scripts load, constant "
+            "while that server runs "
+            "and different after a restart. server_id is not derived from any "
+            "player, uid or name, and neither key is logged with a player. A "
+            "PBO older than this release omits both instead of sending a 0. "
+            "The name lookup keeps its {ok, name, uid, "
+            "candidates} reply. "
             f"{GODMODE_DEFAULT_LINE}"
         )
     )
