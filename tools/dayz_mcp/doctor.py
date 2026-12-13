@@ -672,6 +672,7 @@ def _renewal_diagnosis(root: Path) -> dict[str, object]:
         return {
             "renewable": None,
             "renewal_reasons": ["diagnosis_unavailable"],
+            "renewal_policy": None,
             "next_step": (
                 "Run the renewal by hand: "
                 "python -m dayz_mcp.launcher_registry_update renew-native --dry-run"
@@ -683,12 +684,24 @@ def _renewal_diagnosis(root: Path) -> dict[str, object]:
         if isinstance(reasons, list)
         else []
     )
+    # Which document, and which bytes of it, the policy check compared: the
+    # refusal names it, and a human can diff the two policies (1213).
+    policy = verdict.get("policy")
+    policy_report = policy if isinstance(policy, dict) else None
     if verdict.get("renewable"):
         next_step = (
             "Call dayz_test_run again (it renews by itself) or launcher_renew."
         )
     elif reason_list:
         next_step = "Renewal refuses: " + ", ".join(reason_list)
+        if "policy_changed" in reason_list and policy_report is not None:
+            next_step += (
+                ". Compared policy: {path} (sha256 {sha256}, source {source})".format(
+                    path=policy_report.get("path") or "unresolved",
+                    sha256=policy_report.get("sha256") or "unreadable",
+                    source=policy_report.get("source"),
+                )
+            )
     else:
         next_step = (
             "Run it by hand: "
@@ -697,6 +710,7 @@ def _renewal_diagnosis(root: Path) -> dict[str, object]:
     return {
         "renewable": verdict.get("renewable"),
         "renewal_reasons": reason_list,
+        "renewal_policy": policy_report,
         "next_step": next_step,
     }
 

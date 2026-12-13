@@ -259,6 +259,64 @@ def _reasons_of(verdict: dict[str, object]) -> list[str]:
 
 
 # --------------------------------------------------------------------------
+# The signer baseline: one journal per tools tree
+
+
+def _manifest_rows(
+    journal: dict[str, dict[str, object]], manifest_sha256: str | None
+) -> dict[str, dict[str, object]]:
+    """The rows bound to THIS seal. A row for another manifest is not a baseline.
+
+    Rows carry the manifest sha they were observed under, so a journal written
+    by another instance says nothing about this bundle: counting it turned
+    ``no_signer_baseline`` (nothing was ever observed here) into
+    ``signer_unknown`` (a baseline exists, this file is missing from it), and
+    the two refusals name different remedies (1213).
+    """
+    if not manifest_sha256:
+        return {}
+    return {
+        key: row
+        for key, row in journal.items()
+        if isinstance(row, dict) and row.get("sealed_sha256") == manifest_sha256
+    }
+
+
+def _read_signer_baseline(
+    tools_root: Path,
+    manifest_sha256: str | None,
+    external_paths: Iterable[str],
+) -> dict[str, dict[str, object]]:
+    """This tools tree's journal, plus a read-only fallback to the legacy one.
+
+    The per-tools-root journal is the source of truth. For an external of this
+    manifest with no row there, a row of the legacy global journal is used only
+    when it is bound to this same manifest and names one of this manifest's
+    externals: that is the pre-1213 baseline, and it is exactly as good as a
+    per-root row. Nothing is written or deleted on either side.
+    """
+    journal = native_bundle.read_signer_journal(
+        native_bundle.signer_journal_path(Path(tools_root))
+    )
+    wanted = {ntpath.normcase(str(item)) for item in external_paths}
+    missing = wanted - set(journal)
+    if not missing or not manifest_sha256:
+        return journal
+    try:
+        legacy_path = native_bundle.legacy_signer_journal_path()
+    except OSError:
+        # No %LOCALAPPDATA%: no legacy baseline to migrate. Not a refusal by
+        # itself; ``has_baseline`` decides with the per-root rows.
+        return journal
+    legacy = native_bundle.read_signer_journal(legacy_path)
+    for key in missing:
+        row = legacy.get(key)
+        if isinstance(row, dict) and row.get("sealed_sha256") == manifest_sha256:
+            journal[key] = row
+    return journal
+
+
+# --------------------------------------------------------------------------
 # Guards: what must still be true about everything that is NOT an external
 
 
@@ -293,35 +351,121 @@ def _default_environment(tools_root: Path) -> None:
         raise RenewalRefused("cpython_cache_missing_or_drifted") from error
 
 
+def _file_differs(path: Path, expected: object) -> bool:
+    """True when ``path`` is not the sealed file: missing and unreadable count."""
+    try:
+        return _sha256_file(path) != str(expected).upper()
+    except OSError:
+        return True
+
+
 def _default_build_contract(
     contract: dict[str, object], tools_root: Path
-) -> str | None:
-    """A rebuild only reproduces the same artifact if these bytes are identical."""
+) -> list[str]:
+    """Every reason a rebuild would not reproduce this artifact, in order.
+
+    All of them, not the first: a bundle sealed before #521 differs in the
+    builder AND in ``launcher.cpp``, and a report that names only the builder
+    hides the second deploy a human has to make (1213).
+    """
     root = Path(tools_root)
-    try:
-        if _sha256_file(root / "build_native_launcher.py") != str(
-            contract["builder_sha256"]
-        ).upper():
-            return "builder_changed"
-        if _sha256_file(root / "dependency-lock.json") != str(
-            contract["dependency_lock_sha256"]
-        ).upper():
-            return "dependency_lock_changed"
-        sources = contract["sources"]
-        if type(sources) is not dict:
-            return "sources_changed"
+    reasons: list[str] = []
+    if _file_differs(root / "build_native_launcher.py", contract.get("builder_sha256")):
+        reasons.append("builder_changed")
+    if _file_differs(
+        root / "dependency-lock.json", contract.get("dependency_lock_sha256")
+    ):
+        reasons.append("dependency_lock_changed")
+    sources = contract.get("sources")
+    if type(sources) is not dict:
+        reasons.append("sources_changed")
+    else:
         src = root / "native-launchers" / "dayz-test-v1" / "src"
         for name in ("app_main.py", "launcher.cpp"):
-            expected = sources.get(name)
-            if type(expected) is not str or _sha256_file(src / name) != expected.upper():
-                return "sources_changed"
+            if _file_differs(src / name, sources.get(name)):
+                reasons.append("sources_changed")
+                break
+    return reasons
+
+
+def _tokens(value: object) -> list[str]:
+    """A seam may answer one token (bundles written before 1213 do) or all."""
+    if type(value) is str:
+        return [value] if value else []
+    if isinstance(value, (list, tuple)):
+        return [item for item in value if type(item) is str and item]
+    return []
+
+
+def _policy_resolution(
+    policy_path: str | os.PathLike[str] | None = None,
+) -> tuple[Path | None, str]:
+    """One chain for every reader: argument, then env, then the host default.
+
+    ``build_native_launcher.resolve_launcher_policy_path`` is the single owner
+    of "env or %LOCALAPPDATA%"; the explicit argument is checked here so a
+    caller can point at the iso policy that sealed a bundle.
+    """
+    if policy_path is not None:
+        return Path(policy_path), "argument"
+    if os.environ.get(_POLICY_ENV):
+        return Path(str(os.environ[_POLICY_ENV])), "env"
+    try:
+        import build_native_launcher as builder
+
+        return Path(builder.resolve_launcher_policy_path(None)), "host_default"
+    except Exception:
+        return None, "host_default"
+
+
+def _policy_report(
+    manifest: dict[str, object],
+    policy_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    """The policy that was compared, and whether it seals this manifest.
+
+    A refusal that names no path costs a human an hour of guessing which
+    document the host used (1213: an iso lane compared against the host
+    policy reported ``policy_changed`` and nothing else).
+    """
+    path, source = _policy_resolution(policy_path)
+    report: dict[str, object] = {
+        "path": str(path) if path is not None else None,
+        "sha256": None,
+        "source": source,
+        "request_policy_matches": None,
+        "worker_runtime_matches": None,
+    }
+    if path is None:
+        return report
+    try:
+        report["sha256"] = _sha256_file(path)
     except OSError:
-        return "sources_changed"
-    return None
+        # Named but unreadable: still policy_changed, and the report says so by
+        # leaving both matches None.
+        return report
+    try:
+        import build_native_launcher as builder
+
+        source_document = builder.load_launcher_policy_source(path)
+        policy_bytes, runtime_bytes = builder._emit_policy_documents(source_document)
+    except Exception:
+        return report
+    report["request_policy_matches"] = _sha256(policy_bytes) == manifest.get(
+        "request_policy_sha256"
+    )
+    report["worker_runtime_matches"] = _sha256(runtime_bytes) == manifest.get(
+        "worker_runtime_sha256"
+    )
+    return report
 
 
-def _default_policy(manifest: dict[str, object], tools_root: Path) -> str | None:
-    """The host policy must still seal exactly this bundle's documents.
+def _default_policy(
+    manifest: dict[str, object],
+    tools_root: Path,
+    policy_path: str | os.PathLike[str] | None = None,
+) -> str | None:
+    """The resolved policy must still seal exactly this bundle's documents.
 
     Both documents: ``request-policy.json`` and ``worker-runtime.json``. The
     worker runtime holds ``diag_executable``, ``game_directory``, the mission
@@ -330,22 +474,13 @@ def _default_policy(manifest: dict[str, object], tools_root: Path) -> str | None
     embeds in the PE. The manifest seals no hash of that header, so comparing
     the document it derives from is the faithful check.
     """
-    try:
-        import build_native_launcher as builder
-    except ImportError:
-        return "policy_changed"
-    try:
-        source = builder.load_launcher_policy_source(
-            builder.resolve_launcher_policy_path(None)
-        )
-        policy_bytes, runtime_bytes = builder._emit_policy_documents(source)
-    except Exception:
-        return "policy_changed"
-    if _sha256(policy_bytes) != manifest.get("request_policy_sha256"):
-        return "policy_changed"
-    if _sha256(runtime_bytes) != manifest.get("worker_runtime_sha256"):
-        return "policy_changed"
-    return None
+    report = _policy_report(manifest, policy_path)
+    if (
+        report["request_policy_matches"] is True
+        and report["worker_runtime_matches"] is True
+    ):
+        return None
+    return "policy_changed"
 
 
 def _packaged_members(tools_root: Path) -> dict[str, Path]:
@@ -440,12 +575,13 @@ def classify(
     stat_fn: Callable[[Path], os.stat_result] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     environment: Callable[[], None] | None = None,
-    build_contract: Callable[[dict[str, object], Path], str | None] | None = None,
+    build_contract: Callable[[dict[str, object], Path], object] | None = None,
     policy: Callable[[dict[str, object], Path], str | None] | None = None,
     session: Callable[[], str | None] | None = None,
     stability_interval_s: float | None = None,
     tools_root: Path | None = None,
     registry_sha256: str | None = None,
+    policy_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
     """Decide whether this bundle may be renewed, and what changed.
 
@@ -455,7 +591,11 @@ def classify(
     Seams (all optional, production defaults): ``environment`` raises
     ``RenewalRefused`` when the offline build cannot run; ``build_contract`` and
     ``policy`` return a refusal token or None; ``session`` returns a refusal
-    token when a run or another session's lease is live.
+    token when a run or another session's lease is live. ``policy_path`` is the
+    explicit policy document to compare (argument > env > host default).
+
+    ``reasons`` is every drift found, de-duplicated and in a stable order;
+    ``reason`` stays the first of them.
     """
     # A pathlib.Path also has a ``.root`` attribute (its anchor), so the
     # "anything with .root" test must come after the path test.
@@ -499,18 +639,32 @@ def classify(
     except ValueError as error:
         raise RenewalRefused("manifest_invalid") from error
 
-    # Guards: never build to "fix" a deliberate change.
+    # Guards: never build to "fix" a deliberate change. Every guard reports all
+    # of its tokens: the first is what ``reason`` names, the rest are the other
+    # deploys a human still has to make (1213: one hidden ``sources_changed``).
     if native_bundle.source_pin_status(manifest)["status"] != "fresh":
         reasons.append("source_pins_stale")
-    packaged_reason = _default_packaged_modules(manifest, root, tools)
-    if packaged_reason:
+    for packaged_reason in _tokens(_default_packaged_modules(manifest, root, tools)):
         # Every module the builder packs, not just the four source pins.
         reasons.append(packaged_reason)
     contract = _read_build_contract(root)
-    contract_reason = (build_contract or _default_build_contract)(contract, tools)
-    if contract_reason:
+    contract_check = (build_contract or _default_build_contract)(contract, tools)
+    for contract_reason in _tokens(contract_check):
         reasons.append(contract_reason)
-    policy_reason = (policy or _default_policy)(manifest, tools)
+    policy_verdict: dict[str, object] | None
+    if policy is not None:
+        # An injected seam answers one token; the compared policy is then
+        # unknown, so the report stays None instead of claiming a source.
+        policy_reason: str | None = policy(manifest, tools)
+        policy_verdict = None
+    else:
+        policy_verdict = _policy_report(manifest, policy_path)
+        policy_reason = (
+            None
+            if policy_verdict["request_policy_matches"] is True
+            and policy_verdict["worker_runtime_matches"] is True
+            else "policy_changed"
+        )
     if policy_reason:
         reasons.append(policy_reason)
     # Guard 8 of the design, always: the offline build's own prerequisites.
@@ -527,8 +681,17 @@ def classify(
             reasons.append(session_reason)
 
     if journal is None:
-        journal = native_bundle.read_signer_journal()
-    has_baseline = bool(journal)
+        # One read per run of THIS tools tree's journal: rows bound to another
+        # manifest never reach the checks below, and the legacy global journal
+        # is only a read-only migration source (never written, never trusted
+        # for another seal).
+        journal = _read_signer_baseline(
+            tools,
+            manifest_sha256,
+            [str(item["path"]) for item in entries if item["kind"] == "external"],
+        )
+    baseline = _manifest_rows(journal, manifest_sha256)
+    has_baseline = bool(baseline)
 
     drifted: list[dict[str, object]] = []
     unstable: list[str] = []
@@ -580,8 +743,8 @@ def classify(
             "now_signed": None,
         }
         suffix = PureWindowsPath(str(path)).suffix.lower()
-        row = journal.get(ntpath.normcase(str(path)))
-        if isinstance(row, dict) and row.get("sealed_sha256") == manifest_sha256:
+        row = baseline.get(ntpath.normcase(str(path)))
+        if isinstance(row, dict):
             was_subject: object = row.get("subject")
         else:
             was_subject = _MISSING
@@ -633,6 +796,8 @@ def classify(
         "unstable": unstable,
         "manifest_sha256": manifest_sha256,
         "registry_sha256": registry_sha256,
+        # What the policy check compared: None when a seam answered instead.
+        "policy": policy_verdict,
     }
 
 
@@ -656,18 +821,17 @@ def _observed(path: Path, item: dict[str, object]) -> tuple[str, int | None, str
 # The build and the replace
 
 
-def _build_policy_path() -> str | None:
-    """The host policy the parent compared the manifest with, made explicit.
+def _build_policy_path(
+    policy_path: str | os.PathLike[str] | None = None,
+) -> str | None:
+    """The policy the parent compared the manifest with, made explicit.
 
     ``--policy`` wins over the environment in the builder, so the child seals
-    the same document ``_default_policy`` just verified.
+    the same document ``_default_policy`` just verified — the one the caller
+    named, the one the environment names, or the host default.
     """
-    try:
-        import build_native_launcher as builder
-
-        return str(builder.resolve_launcher_policy_path(None))
-    except Exception:
-        return None
+    path, _source = _policy_resolution(policy_path)
+    return str(path) if path is not None else None
 
 
 def _run_build(
@@ -676,6 +840,7 @@ def _run_build(
     manifest: dict[str, object] | None = None,
     timeout_s: float = BUILD_TIMEOUT_S,
     python: str | None = None,
+    policy_path: str | os.PathLike[str] | None = None,
 ) -> int:
     """Run the real builder offline and reproducibly, in a subprocess.
 
@@ -702,9 +867,9 @@ def _run_build(
         "--offline",
         "--verify-reproducible",
     ]
-    policy_path = _build_policy_path()
-    if policy_path is not None:
-        command.extend(["--policy", policy_path])
+    policy_argument = _build_policy_path(policy_path)
+    if policy_argument is not None:
+        command.extend(["--policy", policy_argument])
     try:
         completed = subprocess.run(
             command,
@@ -923,6 +1088,7 @@ def renew(
     audit: Callable[[dict[str, object]], object] | None = None,
     stability_interval_s: float | None = None,
     lock_factory: Callable[..., object] | None = None,
+    policy_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
     """Classify, build offline, and replace the registry row under one lock.
 
@@ -950,14 +1116,32 @@ def renew(
     acquire = lock_factory or acquire_registry_lock_with_retry
     probe_signer = signer or authenticode.signer_subject
     if journal is None:
-        # One read for the whole run: the post-build check compares the
-        # signers of the changed externals against the same rows classify saw.
-        journal = native_bundle.read_signer_journal()
+        # Resolved (and read) on first use, one read for the whole run: the
+        # post-build check compares the signers of the changed externals
+        # against the same rows classify saw. Both come from THIS tools tree's
+        # journal; the legacy global one is only a read-only migration source.
+        loaded_journal: dict[str, dict[str, object]] | None = None
+
+        def current_journal() -> dict[str, dict[str, object]]:
+            nonlocal loaded_journal
+            if loaded_journal is None:
+                manifest_for_journal, sha_for_journal = _read_manifest(bundle)
+                loaded_journal = _read_signer_baseline(
+                    tools,
+                    sha_for_journal,
+                    _manifest_external_paths(manifest_for_journal),
+                )
+            return loaded_journal
+    else:
+        held = journal
+
+        def current_journal() -> dict[str, dict[str, object]]:
+            return held
 
     def classify_now(registry_sha: str | None) -> dict[str, object]:
         return classify(
             bundle,
-            journal=journal,
+            journal=current_journal(),
             signer=signer,
             environment=environment,
             build_contract=build_contract,
@@ -967,6 +1151,7 @@ def renew(
             stability_interval_s=stability_interval_s,
             tools_root=tools,
             registry_sha256=registry_sha,
+            policy_path=policy_path,
         )
 
     with cast(
@@ -1035,7 +1220,16 @@ def renew(
         started = clock()
         build_exit: int | None = None
         try:
-            build_exit = int(build_fn(tools, manifest=manifest))
+            # The child seals the same policy the parent compared: an explicit
+            # argument wins, then the environment, then the host default. The
+            # seam keeps its two-argument shape: policy_path is only passed
+            # when the caller named one.
+            if policy_path is None:
+                build_exit = int(build_fn(tools, manifest=manifest))
+            else:
+                build_exit = int(
+                    build_fn(tools, manifest=manifest, policy_path=policy_path)
+                )
         except Exception as error:
             duration = clock() - started
             if _is_bundle_in_use(error):
@@ -1089,7 +1283,7 @@ def renew(
             _approved_digests(manifest, drifted),
             manifest_sha256=manifest_before,
             drifted=drifted,
-            journal=journal,
+            journal=current_journal(),
             signer=probe_signer,
         )
         if verify_reason is not None:

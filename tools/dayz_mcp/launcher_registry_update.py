@@ -840,6 +840,14 @@ def _parser() -> argparse.ArgumentParser:
     renew.add_argument("--dry-run", action="store_true")
     renew.add_argument("--json", action="store_true")
     renew.add_argument(
+        "--policy",
+        default=None,
+        help=(
+            "Launcher policy document to compare and to seal (default: "
+            "DAYZ_MCP_LAUNCHER_POLICY, then the host policy)"
+        ),
+    )
+    renew.add_argument(
         "--reason",
         default="operator renew-native",
         help="Recorded in the audit event",
@@ -900,7 +908,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             try:
                 outcome = native_bundle_renewal.renew(
-                    reason=args.reason, dry_run=bool(args.dry_run)
+                    reason=args.reason,
+                    dry_run=bool(args.dry_run),
+                    policy_path=args.policy,
                 )
             except native_bundle_renewal.RenewalRefused as refused:
                 return _print_renewal_negative(

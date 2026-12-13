@@ -1222,17 +1222,65 @@ _SIGNER_JOURNAL_PE_SUFFIXES = frozenset(
 )
 
 
-def signer_journal_path() -> Path:
-    """Where the observed signer baseline for this profile lives.
+_SIGNER_JOURNAL_NAME = "launcher-signers.json"
+_REGISTRY_FILE_NAME = "approved-launchers.json"
+_NATIVE_LAUNCHERS_DIR_NAME = "native-launchers"
+
+
+def signer_journal_path(
+    tools_root: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Where the observed signer baseline for ONE tools tree lives.
 
     The closure manifest's key set is frozen, so "the signer this file had when
     the bundle was sealed" cannot be sealed with it. It is observed on the first
-    successful load of a manifest and kept here, outside the repo.
+    successful load of a manifest and kept beside the registry that names that
+    bundle: ``<tools root>/launcher-signers.json``. One journal per tools tree,
+    because rows are bound to the manifest of *that* tree: a test lane, a
+    worktree and the live install share %LOCALAPPDATA% and must never read each
+    other's rows (the global per-profile journal did exactly that, 1213).
+
+    ``tools_root`` may be the tools directory or the registry path itself; with
+    no argument it is the tree this process runs from.
+    """
+    if tools_root is None:
+        return Path(__file__).resolve().parents[1] / _SIGNER_JOURNAL_NAME
+    given = Path(tools_root)
+    name = given.name.casefold()
+    if name == _SIGNER_JOURNAL_NAME:
+        return given
+    if name == _REGISTRY_FILE_NAME:
+        return given.parent / _SIGNER_JOURNAL_NAME
+    return given / _SIGNER_JOURNAL_NAME
+
+
+def launcher_tools_root(bundle_root: str | os.PathLike[str]) -> Path:
+    """The tools tree a bundle belongs to: ``<tools>/native-launchers/<bundle>``.
+
+    That is the directory that holds ``approved-launchers.json`` — the same
+    root ``launcher_registry_update._CANONICAL_REGISTRY.parent`` names, derived
+    from the opened launcher instead of from this process's install (a lane or
+    a test can open a bundle from another tree, and its baseline belongs to
+    THAT tree). A bundle outside the canonical layout keeps its journal in the
+    directory that contains it, so a refresh never writes outside the tree the
+    bundle lives in and never falls back to the legacy global journal.
+    """
+    root = Path(bundle_root)
+    if root.parent.name.casefold() == _NATIVE_LAUNCHERS_DIR_NAME:
+        return root.parent.parent
+    return root.parent
+
+
+def legacy_signer_journal_path() -> Path:
+    """The pre-per-tools-root global journal.
+
+    Read-only: it is where baselines of bundles sealed before 1213 live, so
+    ``classify`` may still migrate a row out of it. Nothing writes here.
     """
     local = os.environ.get("LOCALAPPDATA")
     if not local:
         raise OSError("localappdata_unavailable")
-    return Path(local) / "DayZ_MCP" / "launcher-signers.json"
+    return Path(local) / "DayZ_MCP" / _SIGNER_JOURNAL_NAME
 
 
 def read_signer_journal(
@@ -1242,11 +1290,16 @@ def read_signer_journal(
 
     Never raises: a missing, unreadable or malformed journal is "no baseline",
     and every caller treats that as a refusal, not as trust.
+
+    A ``path`` names the journal to read; renewal passes the tools-root one.
+    ``None`` names the legacy global journal, the only implicit global read left
+    (it is a migration input for baselines written before 1213, never a write
+    target).
     """
     journal = Path(path) if path is not None else None
     if journal is None:
         try:
-            journal = signer_journal_path()
+            journal = legacy_signer_journal_path()
         except OSError:
             # No %LOCALAPPDATA%: no journal this process can read. That is
             # "no baseline" (every caller refuses), never an exception.
@@ -1299,6 +1352,10 @@ def refresh_signer_journal(
     sha256, so a row can never be reused for a different seal. A PE whose
     signer cannot be probed is left out on purpose: recording ``null`` for it
     would let a later signed file pass as "was unsigned".
+
+    ``path`` is the journal this write replaces; the default is this process's
+    tools-root journal. The legacy global journal is never a target: two
+    instances must not overwrite each other's baseline.
     """
     if not _valid_hash(manifest_sha256):
         raise ValueError("invalid_signer_journal")
@@ -1969,10 +2026,13 @@ def load_verified_bundle(opened_launcher: object) -> VerifiedNativeBundle:
         # renewal can tell a Steam update (same signer, new bytes) from a third
         # party writing in the Steam tree (different or new signer). Best
         # effort by contract: the journal never decides whether a bundle loads.
+        # One journal per tools tree (1213): the row belongs to THIS tree's
+        # manifest, so a refresh must never land in the shared global journal.
         try:
             refresh_signer_journal(
                 manifest_sha256,
                 [str(item["path"]) for item in entries if item["kind"] == "external"],
+                path=signer_journal_path(launcher_tools_root(root)),
             )
         except Exception:
             pass
