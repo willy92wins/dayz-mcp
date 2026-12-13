@@ -3,8 +3,12 @@
 449e: the scene_raycast description must carry the rvproxy radius-zero
 substitution (requested radius=0 currently runs with an effective radius of
 0.05 m), the rvproxy pos as the centre of the swept sphere at first contact
-(radius metres short of the surface, delta z = radius), the bullet branch that
-ignores radius, and that no surface contact_pos, nor a bullet pos, is measured.
+(radius metres short of the surface, delta z = radius), the two caveats that
+limit it (only when the sweep answers; on a slanted face the offset is
+radius / cos(theta), and when the radius-0 axial control answers instead there
+is no radius offset and no field says which cast answered), the bullet branch
+that ignores radius, and that no surface contact_pos, nor a bullet pos, is
+measured.
 d490: the
 capture_screenshot description must say the pre-run desktop probe is a
 point-in-time check that neither keeps the display awake nor guarantees later
@@ -52,6 +56,16 @@ class PublishedDescriptionCaveatsTest(unittest.TestCase):
         self.assertIn(
             "The bridge copies the engine position without contact-point reconstruction",
             description,
+        )
+
+    def test_scene_raycast_limits_the_sphere_centre_offset(self) -> None:
+        description = self.schemas["scene_raycast"]["description"]
+        self.assertIn("when the sweep answers", description)
+        self.assertIn("radius / cos(theta)", description)
+        self.assertIn("When the radius-0 axial control answers instead", description)
+        self.assertIn("pos is that cast's contact point, with no radius offset", description)
+        self.assertIn(
+            "No field of the reply tells which of the two casts answered", description
         )
 
     def test_scene_raycast_documents_bullet_ignores_radius(self) -> None:
