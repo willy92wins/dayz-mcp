@@ -7392,6 +7392,34 @@ def _client_extension_blocked(box: object, row: dict[str, Any]) -> bool:
     return False
 
 
+def _client_extension_cause(box: object, row: dict[str, Any]) -> str:
+    """Why a recognised client extension did not go through (3b07).
+
+    ``released_run`` when nothing in this answer blocks it: the daemon refused
+    the extension itself, and the row is the caller's own released run.
+    """
+
+    if not isinstance(box, dict):
+        return "unknown"
+    if box.get("scan_known") is False or box.get("port_scan_known") is False:
+        return "scan_unknown"
+    foreign = box.get("foreign")
+    if not isinstance(foreign, list) or foreign:
+        return "foreign_dayz"
+    runs = box.get("runs")
+    if not isinstance(runs, list):
+        return "unknown"
+    requested = row.get("run_id")
+    for item in runs:
+        if not isinstance(item, dict):
+            return "unknown"
+        if item.get("run_id") == requested:
+            continue
+        if item.get("state") in _ACTIVE_BOX_STATES:
+            return "other_active_run"
+    return "released_run"
+
+
 def _client_extension_exempt(
     box: object,
     *,
@@ -7456,6 +7484,8 @@ def _failed_active_run_result(
     started: float,
     caller_session: str | None = None,
     port: int | None = None,
+    client_extension_row: dict[str, Any] | None = None,
+    client_extension_cause: str | None = None,
 ) -> dict[str, Any]:
     if isinstance(box, dict) and box.get("reason") == "box_queue_unreadable":
         return {
@@ -7499,6 +7529,8 @@ def _failed_active_run_result(
             },
             box,
             caller_session=caller_session,
+            client_extension_row=client_extension_row,
+            client_extension_cause=client_extension_cause,
         ),
         box,
         caller_session=caller_session,
@@ -8817,10 +8849,24 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "session that launched it, stays takeover_required unless "
             "takeover=true, except an explicit mode=client with that run_id, "
             "a matching project and RUNNING_IDLE: that call replaces only the "
-            "client and does not stop the server. A public session prefix "
-            "may select this path; the daemon authorises the process change "
-            "with the full session id. A client that is still polling is "
-            "client_already_polling. "
+            "client and does not stop the server. That replacement is the "
+            "daemon's adopt of the released run followed by a client-only "
+            "start, so it still needs the run to own a live process, and the "
+            "call takes its own lease: adopt first with session_acquire_wait "
+            "is not the way (a held lease is refused as "
+            "session_transition_conflict). A run whose processes are all gone "
+            "cannot be extended, and the refusal over that row is not "
+            "takeover_required either: it answers run_not_extensible with "
+            "run_not_extensible_cause (the blocker this answer shows: "
+            "scan_unknown, foreign_dayz or other_active_run; released_run when "
+            "nothing else blocks it), says that dayz_test_stop retires such a "
+            "run (reap) and frees the box, and asks for the same call again "
+            "once the blocker is cleared. A refusal raised before that read (an "
+            "unknown scan, a foreign DayZ, another active run) keeps its own "
+            "reason and hint. "
+            "A public session prefix may select this path; the daemon "
+            "authorises the process change with the full session id. A "
+            "client that is still polling is client_already_polling. "
             "port_scan_unknown means the daemon could not read the socket "
             "table for 10 s in a row while the call waited: fix the host, "
             "waiting longer does not help. "
@@ -9155,8 +9201,14 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     caller_session=caller_session,
                     port=port,
                 )
+            extension_row, extension_cause = extension_answer(box_now)
             refused = _enrich_active_run_result(
-                result, box_now, caller_session=caller_session, port=port
+                result,
+                box_now,
+                caller_session=caller_session,
+                port=port,
+                client_extension_row=extension_row,
+                client_extension_cause=extension_cause,
             )
             if _box_was_free_for(admitted, caller_session):
                 # The box read free and nothing visible holds it now: what
@@ -9174,6 +9226,25 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 project=project,
                 caller_session=caller_session,
             )
+
+        def extension_answer(
+            box: object,
+        ) -> tuple[dict[str, Any] | None, str | None]:
+            """3b07: the documented client extension of the caller's row, if this
+            call is one, and why it did not apply. A refusal over that row named
+            takeover_required, which is the remedy the doc says it does not
+            need, and lost the reason."""
+
+            row = _explicit_client_extension_row(
+                box,
+                mode=mode,
+                run_id=run_id,
+                project=project,
+                caller_session=caller_session,
+            )
+            if row is None:
+                return None, None
+            return row, _client_extension_cause(box, row)
 
         try:
             if on_busy == "queue":
@@ -9593,13 +9664,17 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         built_once = True
             if execute_error is not None:
                 if execute_error.code == "active_run_exists":
+                    error_box = await peek_box()
+                    extension_row, extension_cause = extension_answer(error_box)
                     failed = _failed_active_run_result(
                         project=project,
                         mode=mode,
-                        box=await peek_box(),
+                        box=error_box,
                         started=started,
                         caller_session=caller_session,
                         port=port,
+                        client_extension_row=extension_row,
+                        client_extension_cause=extension_cause,
                     )
                     if requeued:
                         failed["box_requeued"] = True
@@ -9615,6 +9690,33 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 if requeued:
                     refused["box_requeued"] = True
                 return annotated(refused)
+            if (
+                isinstance(result, dict)
+                and result.get("error_code") == "run_not_adoptable"
+            ):
+                # fb-20261212-123521-3b07: a failed launch travels as a result,
+                # not as an exception. The adopt of a run whose every process
+                # is gone answers run_processes_gone and the worker names it
+                # run_not_adoptable; over the caller's own released row that is
+                # the documented extension that cannot apply. Answer what the
+                # caller can act on, and leave every other run_not_adoptable
+                # (another mode, another row) exactly as it is.
+                extension_box = box_now if box_now is not None else await peek_box()
+                extension_row, extension_cause = extension_answer(extension_box)
+                if extension_row is not None:
+                    failed = _failed_active_run_result(
+                        project=project,
+                        mode=mode,
+                        box=extension_box,
+                        started=started,
+                        caller_session=caller_session,
+                        port=port,
+                        client_extension_row=extension_row,
+                        client_extension_cause=extension_cause,
+                    )
+                    if requeued:
+                        failed["box_requeued"] = True
+                    return annotated(failed)
             if result is None:
                 raise ToolError("dayz_test_failed:RuntimeError")
             if evicted_run_id is not None:
