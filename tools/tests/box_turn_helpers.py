@@ -29,7 +29,9 @@ DAYZ_NAMES: list[dict] = [
 DAYZ_UDP: dict = {"known": True, "holders": [{"port": 2302, "pid": 4242, "name": "DayZDiag_x64.exe"}]}
 UNNAMED_UDP: dict = {
     "known": True,
-    "holders": [{"port": 5353, "pid": 900, "name": "svchost.exe"}, {"port": 2302, "pid": 4242, "name": None}],
+    # The pid must be alive: a nameless row whose pid is gone is a stale socket
+    # table entry and does not occupy (CAJA-INFRA 2026-12-07). This process is.
+    "holders": [{"port": 5353, "pid": 900, "name": "svchost.exe"}, {"port": 2302, "pid": os.getpid(), "name": None}],
 }
 OTHER = "external:other"
 

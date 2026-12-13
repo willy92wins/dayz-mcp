@@ -15,6 +15,12 @@
           },
           "max_wait_s": {
             "type": "number"
+          },
+          "priority": {
+            "type": "string"
+          },
+          "priority_reason": {
+            "type": "string"
           }
         },
         "required": [

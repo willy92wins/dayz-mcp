@@ -21,6 +21,7 @@ import codecs
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -311,6 +312,62 @@ def _noop(_message: str) -> None:
 # Codecs that begin each text they encode with a byte order mark: a line encoded on its own would carry one.
 _CODECS_WITH_A_BOM = frozenset({"utf-8-sig", "utf-16", "utf-32"})
 
+# On Linux a pipe holds pages, and a write that does not fit in what is left of the last one starts another: a page
+# a write leaves half full is room no later write of its own uses. FIONREAD says how many bytes a FIFO holds, and the
+# page is the one of the system. Elsewhere there is no such page to complete: a pipe is a stream of bytes, and two
+# writes take the room of one.
+fcntl = None  # type: ignore[assignment]
+_FIONREAD: int | None = None
+_PIPE_PAGE = 0
+if sys.platform.startswith("linux"):
+    try:
+        import fcntl
+        import termios
+
+        _FIONREAD = int(termios.FIONREAD)
+        _PIPE_PAGE = int(os.sysconf("SC_PAGESIZE"))
+    except (ImportError, AttributeError, TypeError, ValueError, OSError):  # no FIONREAD, or no page size
+        _FIONREAD = None
+        _PIPE_PAGE = 0
+
+
+def _bytes_in_the_pipe(raw: Any) -> int | None:
+    """How many bytes the pipe under ``raw`` holds right now, or None when it cannot be told here.
+
+    Only a FIFO answers: fstat reports a pipe's size as 0 on Linux, and the answer of a terminal or a file is not
+    what a later write has to fill.
+    """
+    if _FIONREAD is None or not _PIPE_PAGE:
+        return None
+    try:
+        descriptor = raw.fileno()
+        if not stat.S_ISFIFO(os.fstat(descriptor).st_mode):
+            return None
+        return int.from_bytes(fcntl.ioctl(descriptor, _FIONREAD, b"\0\0\0\0"), sys.byteorder)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _page_left_half_full(raw: Any, before: int | None) -> int:
+    """The bytes of the line that complete the page the flush left half full, or 0 to write the line in one.
+
+    The flush writes the part of a line that another writer left in stderr, and it fills the page the part starts
+    and no more: the part of "p " leaves 4094 bytes of its page free, where a single write of the part and the line
+    would have filled them with the line. Completing that page with the first bytes of the line leaves the pages of
+    the pipe as the single write would have left them, which is what the exit flush of the process needs to finish.
+
+    The bytes of the part cannot be had: they come out only through their flush, under the lock of the buffer, and
+    no read gives them (tell() is ESPIPE on a pipe, and does not count what the text layer holds on a file;
+    getsizeof does not change with what the layers hold). This is the page they leave, and it costs one write more.
+    """
+    if before is None:
+        return 0
+    held = _bytes_in_the_pipe(raw)
+    if held is None or held <= before:  # Nothing new in the pipe: the flush wrote nothing.
+        return 0
+    used = held % _PIPE_PAGE
+    return _PIPE_PAGE - used if used else 0
+
 
 def _write_log_line(message: str) -> None:
     """The sink of the log when the config names none: one line to stderr (fb-20261205-235628-56db).
@@ -330,6 +387,16 @@ def _write_log_line(message: str) -> None:
     while it writes only when something is left to write. The bytes of the line are the ones print writes:
     the encoding, the errors and the newline of the stream.
 
+    The part and the line in ONE write, as print made it, are not available (fb-20261208-014632-b478): the
+    bytes of the part live in the text layer and in the buffer under it, and they come out only through their
+    flush, which writes them while it holds the lock (the defect of the #516 that this sink is), and no read
+    gives them. What that single write left is the pages of the pipe: on Linux a pipe holds pages, and the
+    part alone fills the page it starts and no more, where the line of print went on in it. So the sink
+    completes that page with the first bytes of the line, and the rest goes from the page boundary as the
+    kernel packs a longer write: the pages of the pipe end as the single write left them, and one write more
+    is spent (fb-20261208-014632-b478, measured on a pipe of two pages). With nothing pending to flush, or
+    with no page to complete (Windows, a file, a terminal), the line goes out in one write, as before.
+
     Only the stderr that CPython made (sys.__stderr__) goes this way, and not with a codec that begins each
     text with a byte order mark. Any other stderr (one in memory, None, one that -u leaves unbuffered, one
     that the program put in place, which keeps its own write) gets the line from print as before.
@@ -340,17 +407,21 @@ def _write_log_line(message: str) -> None:
     if raw is None or stream is not sys.__stderr__ or codecs.lookup(encoding).name in _CODECS_WITH_A_BOM:
         print(message, file=stream, flush=True)
         return
+    held = _bytes_in_the_pipe(raw)
     stream.flush()
     text = message + "\n"
     if os.linesep != "\n":
         text = text.replace("\n", os.linesep)  # What the text layer of stderr writes for a newline here.
     data = memoryview(text.encode(encoding, getattr(stream, "errors", None) or "strict"))
-    while data:
-        written = raw.write(data)
-        # None (a raw file that does not block, and is full) or 0 (one that took nothing): the rest is lost.
-        if not written:
-            return
-        data = data[written:]
+    # What the flush left free of its page first, then the rest from a page boundary.
+    first = data[:_page_left_half_full(raw, held)]
+    for chunk in (first, data[len(first):]):
+        while chunk:
+            written = raw.write(chunk)
+            # None (a raw file that does not block, and is full) or 0 (one that took nothing): the rest is lost.
+            if not written:
+                return
+            chunk = chunk[written:]
 
 
 def _log_sink(config: Any) -> Callable[[str], None]:
@@ -1278,6 +1349,7 @@ def install_run_reaper(
     interval_s: float = REAP_INTERVAL_S,
     log: Callable[[str], None] = _noop,
     stop: "threading.Event | None" = None,
+    on_tick: Callable[[], None] | None = None,
 ) -> threading.Thread:
     """Arm a daemon thread that periodically retires runs whose processes are all
     confirmed dead (ProcessLifecycle.reap_dead_runs). Reaps first, then waits, so the
@@ -1286,7 +1358,9 @@ def install_run_reaper(
     admin reconcile. The reaper never terminates a process itself; it only retires runs
     with zero live processes. After a pass that retired runs, with its lock let go, it
     ends a lease whose time is up (_expire_ended_leases), as the note of those runs did
-    before with that lock taken.
+    before with that lock taken. ``on_tick`` (b01b) is the daemon's unattended audit
+    fault repair: it rides this same thread instead of adding one, and a failure in it
+    never kills the reaper.
     ``stop`` and ``interval_s`` are injectable for deterministic tests."""
 
     def _loop() -> None:
@@ -1309,6 +1383,11 @@ def install_run_reaper(
             if took:
                 # Out of the try: what fails after the reap does not keep the lease.
                 _expire_ended_leases(lifecycle, log)
+            if on_tick is not None:
+                try:
+                    on_tick()
+                except Exception as exc:  # b01b: a repair tick never kills the reaper
+                    log(f"REAPER: repair tick failed: {exc}")
             if stop is not None:
                 if stop.wait(interval_s):
                     return
@@ -1331,8 +1410,9 @@ def install_input_sampler(
 ) -> threading.Thread | None:
     """Arm the 250f input sampler (plan v2.1 §3.1).
 
-    Every ``interval_s`` it reads the session's last-input tick and the pid of
-    the foreground window, and hands the sample to the lifecycle, which
+    Every ``interval_s`` it reads the session's last-input tick, the pid of
+    the foreground window and — where XInput is there — the pads' packet
+    numbers (ficha 56f8), and hands the sample to the lifecycle, which
     attributes new input to the run whose window has the focus. It never
     touches a process and never reads window titles or input content. Without
     Win32 reads (``fns`` None) nothing is armed and every run with a live
@@ -2191,7 +2271,20 @@ def _run_daemon_body(
 
             linux_windows.install()
         input_fns = input_activity.real_win32()
-        install_run_reaper(state.lifecycle, log=log, stop=stop)
+        from dayz_mcp import coordination_auto_repair
+
+        # b01b: the same thread that retires dead runs also repairs, by itself,
+        # the audited grant fault that has nobody left on the box. The tick
+        # only acts when every condition of coordination_auto_repair holds.
+        def _auto_repair_tick() -> None:
+            coordination_auto_repair.maybe_repair(state, log=log)
+
+        install_run_reaper(
+            state.lifecycle,
+            log=log,
+            stop=stop,
+            on_tick=_auto_repair_tick,
+        )
         install_input_sampler(
             state.lifecycle, input_fns, log=log, stop=stop
         )

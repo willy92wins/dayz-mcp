@@ -472,7 +472,22 @@ The builder reads a host-only intent file. It never loads the published example.
 8. Seed and install the registry:
    `python -m dayz_mcp.launcher_registry_update bootstrap`, then
    `python -m dayz_mcp.launcher_registry_update install-dayz-test-v1 --expected-sha256 <sha printed by bootstrap>`.
-9. Renew the registry after ANY rebuild. The registry pins the file identity of the bundle
+9. Renew the registry after ANY rebuild. The builder seals the AddonBuilder tree from
+   `Bin\AddonBuilder` under the DayZ Tools root by default. On a host where that
+   `AddonBuilder.exe` is not the real toolchain (for example a shim that starts another
+   interpreter, whose child the sealed debug gate cannot approve), seal the real one
+   instead: set `DAYZ_ADDON_BUILDER_DIR` to the Tools-relative directory that holds the
+   real `AddonBuilder.exe` (for example `Bin\AddonBuilder\real`) in the environment of the
+   build command only, e.g. `$env:DAYZ_ADDON_BUILDER_DIR = "Bin\AddonBuilder\real"` before
+   `python build_native_launcher.py --offline --verify-reproducible`. The value must be
+   relative to the DayZ Tools root: absolute paths, `..` escapes, reparse points
+   (symlinks/junctions) on the way and directories without `AddonBuilder.exe` are refused
+   at seal time. The chosen directory is recorded in `closure-manifest.json`
+   (`addon_builder_dir`, covered by the manifest hash the launcher embeds), and at
+   runtime the daemon and the native launcher read it from the sealed bundle only:
+   changing or deleting the variable after sealing changes nothing, so reseal (and renew
+   the registry, below) to change it. Leaving the variable unset seals exactly the
+   historical `Bin\AddonBuilder` closure. The registry pins the file identity of the bundle
    directory and `build_native_launcher.py` renews that directory with `os.replace`, so after
    `python build_native_launcher.py --offline --verify-reproducible` every `dayz_test_run` fails
    with `launcher_root_identity_drift` until the registry is renewed:
@@ -489,6 +504,53 @@ The builder reads a host-only intent file. It never loads the published example.
    run this cycle.
    Live MCP client sessions keep the tool code and the bundle layout they started with: after a
    tools deploy, a daemon restart or a bundle layout change, reopen the client session.
+
+### Automatic renewal after a Steam update
+
+When the only thing that changed is a sealed external (a DayZ Tools or DayZ binary Steam
+rewrote), the daemon renews the bundle by itself, without a human and without a PowerShell:
+
+- `dayz_test_run` (and its preflight) load the bundle once; if the loader answers
+  `invalid_native_launcher_bundle__external_drift`, the tool asks the daemon
+  (`POST /admin/renew-native-launcher`) to rebuild offline and reproducibly and replace the
+  registry row, then reopens exactly once. The answer carries `launcher_renewal`
+  (`status`, `drifted_count`, manifest and registry hashes, `duration_s`).
+- If the renewal is refused, the tool answers `launcher_renewal_refused_<reason>` instead of
+  the bare drift token, and the daemon's audit log (`audit/events.jsonl`, event
+  `native_launcher_renewal`) keeps the paths, old and new hashes, the signers seen and the
+  build duration.
+- `launcher_renew(dry_run=true)` is the explicit MCP tool; `dry_run` only classifies: it
+  builds nothing and writes nothing.
+- A human outside the app can run the same logic from `tools/`:
+  `python -m dayz_mcp.launcher_registry_update renew-native --dry-run --json` and then
+  without `--dry-run`. Exit code 0 means renewed, already fresh or (dry run) renewable; 3 means
+  refused or an incomplete replace, and `--json` prints that verdict (with `reason`, and
+  `phase`/`before`/`after` for an incomplete one). An incomplete renewal is named
+  `launcher_renewal_incomplete_<reason>` by the tool, never as a refusal.
+
+What it refuses, always: a run in flight, or another session's lease in any slot (`active`,
+`granting`, `releasing`, or a pending handoff); a drifted file outside the sealed external set,
+or one that is a link, a junction or a hardlink (or sits under a junction); a signer different
+from the one observed when the bundle was sealed (signed vs unsigned included), and a signature
+that cannot be read at all (`signer_probe_failed`); **any** module the builder packages changed
+on disk — not just the four source pins, the whole set is compared byte for byte with the
+installed `app.pyz` — plus `build_native_launcher.py`, `dependency-lock.json`,
+`src/app_main.py`, `src/launcher.cpp` and the host policy, including the `worker-runtime.json`
+document (the fields the request policy does not carry: diag executable, game directory, mission
+aliases, extra arguments, and what `addon_roots.h` embeds); a CPython cache or toolchain that is
+not exactly the locked one (`--offline` never downloads); a file still moving between two reads
+1.5 s apart; and a second attempt for the same manifest within 120 s of a failure. Everything it
+does not know how to prove is a refusal with a `next_step`, never a guess.
+
+After the build and before the replace, the new `closure-manifest.json` must seal exactly the
+`(size, sha256)` of externals that `classify()` approved, and the changed files must still carry
+the signer the journal recorded; otherwise nothing is replaced, the registry keeps the old row
+and the journal is not refreshed (`build_sealed_unapproved_externals`, phase `verify`).
+
+The signer baseline lives in `%LOCALAPPDATA%\DayZ_MCP\launcher-signers.json` and is written by
+the first successful load of each manifest. A bundle installed before this feature has no
+baseline: the first refusal is `no_signer_baseline`, and one successful `dayz_test_run` records
+it so the next Steam update can be renewed automatically.
 
 Each project may also carry `server_extra_args` and `client_extra_args` (optional lists, empty by default): DayZDiag arguments the host adds to that project's managed server and client launches, after every argument the launcher sets and in the order given. The offline role gets neither list. Only this file sets them: no `dayz_test_run` argument and no request-v1 field can name them, and `request-policy.json` does not carry them. A non-empty list is sealed in `worker-runtime.json`, whose sha256 the closure manifest pins, so it changes only through a rebuild and the registry renewal of step 9. For example:
 

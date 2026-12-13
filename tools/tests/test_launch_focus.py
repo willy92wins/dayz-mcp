@@ -888,6 +888,28 @@ class RealBindingTest(unittest.TestCase):
             self.assertEqual((point.x, point.y), (40, 50))
             return 0x77
 
+        def clip_cursor(ref) -> int:
+            ref._obj.left, ref._obj.top = 100, 200
+            ref._obj.right, ref._obj.bottom = 800, 600
+            return 1
+
+        metrics = {76: -1920, 77: 0, 78: 3840, 79: 1080}
+
+        def system_metric(index: int) -> int:
+            return metrics.get(index, 0)
+
+        def window_rect(hwnd: int, ref) -> int:
+            ref._obj.left, ref._obj.top = -10, -20
+            ref._obj.right, ref._obj.bottom = 1010, 720
+            return 1
+
+        def cursor_info(ref) -> int:
+            self.assertEqual(
+                ref._obj.cbSize, ctypes.sizeof(launch_focus.CURSORINFO)
+            )
+            ref._obj.flags = 3
+            return 1
+
         user32 = SimpleNamespace(
             GetForegroundWindow=_Call(0x51),
             GetWindowThreadProcessId=_Call(thread_pid),
@@ -901,6 +923,11 @@ class RealBindingTest(unittest.TestCase):
             GetAncestor=_Call(0x70),
             GetShellWindow=_Call(0x90),
             GetClassNameW=_Call(0),
+            GetClipCursor=_Call(clip_cursor),
+            ClipCursor=_Call(1),
+            GetSystemMetrics=_Call(system_metric),
+            GetWindowRect=_Call(window_rect),
+            GetCursorInfo=_Call(cursor_info),
         )
         kernel32 = SimpleNamespace(GetTickCount=_Call(3500))
         libraries = {"user32": user32, "kernel32": kernel32}
@@ -938,6 +965,23 @@ class RealBindingTest(unittest.TestCase):
                 "GetClassNameW": (
                     [hwnd, wintypes.LPWSTR, ctypes.c_int],
                     ctypes.c_int,
+                ),
+                "GetClipCursor": (
+                    [ctypes.POINTER(launch_focus.RECT)],
+                    wintypes.BOOL,
+                ),
+                "ClipCursor": (
+                    [ctypes.POINTER(launch_focus.RECT)],
+                    wintypes.BOOL,
+                ),
+                "GetSystemMetrics": ([ctypes.c_int], ctypes.c_int),
+                "GetWindowRect": (
+                    [hwnd, ctypes.POINTER(launch_focus.RECT)],
+                    wintypes.BOOL,
+                ),
+                "GetCursorInfo": (
+                    [ctypes.POINTER(launch_focus.CURSORINFO)],
+                    wintypes.BOOL,
                 ),
             },
         )
@@ -992,6 +1036,28 @@ class RealBindingTest(unittest.TestCase):
         self.assertIs(bound.is_iconic(5), False)
         user32.ShowWindowAsync.answer = 0
         self.assertIs(bound.minimize(5), False)
+        # The pointer reads: the clip, the virtual screen, a window and the flags.
+        self.assertEqual(bound.clip_rect(), (100, 200, 800, 600))
+        self.assertEqual(bound.virtual_screen_rect(), (-1920, 0, 1920, 1080))
+        self.assertEqual(
+            [args[0] for args in user32.GetSystemMetrics.args],
+            [76, 77, 78, 79],
+        )
+        self.assertEqual(bound.window_rect(5), (-10, -20, 1010, 720))
+        self.assertEqual(user32.GetWindowRect.args[-1][0], 5)
+        self.assertEqual(bound.cursor_flags(), 3)
+        self.assertIs(bound.release_clip(), True)
+        self.assertEqual(user32.ClipCursor.args, [(None,)])
+        user32.GetClipCursor.answer = 0
+        self.assertIsNone(bound.clip_rect())
+        user32.GetWindowRect.answer = 0
+        self.assertIsNone(bound.window_rect(5))
+        user32.GetCursorInfo.answer = 0
+        self.assertIsNone(bound.cursor_flags())
+        user32.ClipCursor.answer = 0
+        self.assertIs(bound.release_clip(), False)
+        metrics[78] = 0  # no virtual screen to compare against
+        self.assertIsNone(bound.virtual_screen_rect())
 
     def test_real_win32_binds_once(self) -> None:
         sentinel = object()

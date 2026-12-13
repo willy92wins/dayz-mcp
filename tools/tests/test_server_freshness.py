@@ -464,6 +464,11 @@ class ServerFreshnessTest(unittest.IsolatedAsyncioTestCase):
         code = r"""
 import ast, json, os, sys
 from pathlib import Path
+if os.name != 'nt':
+    # Match python -m dayz_mcp: this child does not inherit the parent's
+    # Linux bootstrap, and importing tests here would warm the closure.
+    from dayz_mcp import linux_compat
+    linux_compat.install()
 from dayz_mcp import server
 from dayz_mcp.server_freshness import loaded_source_files
 before = server._SERVER_SOURCES.snapshot()

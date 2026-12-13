@@ -11,10 +11,16 @@ import os
 import re
 import time
 import uuid
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import (
+    AbstractContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+)
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Awaitable, Callable, Iterator, Protocol
+from typing import Any, Awaitable, Callable, Iterator, Protocol, cast
 
 from dayz_mcp import (
     dayz_test_attestation,
@@ -55,6 +61,147 @@ async def _open_launcher():
     else:
         with context as opened:
             yield opened
+
+
+# The loader names this exact token when a sealed external changed; by then the
+# source pins are fresh, every bundle entry verified and the Tools root is the
+# sealed one, so a Steam update is the only plausible cause (fb-20261016-144210-11b4).
+_EXTERNAL_DRIFT = "invalid_native_launcher_bundle__external_drift"
+# Set by _verified_bundle when the daemon renewed and the bundle then loaded, so
+# the tool's answer can say so without threading a new value through every
+# return of the run body.
+_LAUNCHER_RENEWAL: contextvars.ContextVar[dict[str, object] | None] = (
+    contextvars.ContextVar("dayz_test_launcher_renewal", default=None)
+)
+
+
+def launcher_renewal_evidence() -> dict[str, object] | None:
+    """What the last bundle opening in this task renewed, or None."""
+    return _LAUNCHER_RENEWAL.get()
+
+
+def _renewal_answer_summary(answer: dict[str, object]) -> dict[str, object]:
+    summary: dict[str, object] = {"status": answer.get("status")}
+    for key in (
+        "drifted_count",
+        "manifest_sha256",
+        "manifest_sha256_after",
+        "registry_sha256",
+        "registry_sha256_after",
+        "duration_s",
+    ):
+        if key in answer:
+            summary[key] = answer[key]
+    return summary
+
+
+async def _renew_launcher(runtime: _Runtime) -> dict[str, object]:
+    """One request to the daemon to renew the bundle. Never raises.
+
+    The agent's own process sees a private %LOCALAPPDATA% and a registry the
+    daemon does not (README, install section), so the daemon is the only place
+    that can rebuild and replace: the tool asks it, it never builds locally.
+    """
+    method = getattr(runtime, "renew_native_launcher", None)
+    if not callable(method):
+        control = getattr(runtime, "_control", None)
+        method = getattr(control, "renew_native_launcher", None)
+    if not callable(method):
+        return {"status": "refused", "reason": "endpoint_unavailable"}
+    try:
+        answer = await method(reason="dayz_test_run external_drift", dry_run=False)
+    except Exception as error:
+        reason = getattr(error, "code", None)
+        return {
+            "status": "refused",
+            "reason": reason if isinstance(reason, str) and reason else "endpoint_unavailable",
+            "detail": type(error).__name__,
+        }
+    if not isinstance(answer, dict):
+        return {"status": "refused", "reason": "endpoint_unavailable"}
+    return answer
+
+
+async def _open_verified() -> tuple[AsyncExitStack, object, object] | None:
+    """One attempt: open the approved launcher and verify its closure.
+
+    Returns ``(stack, opened, bundle)`` with the opening alive, or ``None`` when
+    the loader named the external drift. Every other failure, and the drift
+    itself, unwinds the stack first: the shared registry lock and the PE handle
+    are released before the caller can wait on anything.
+    """
+    stack = AsyncExitStack()
+    await stack.__aenter__()
+    try:
+        opened = await stack.enter_async_context(_open_launcher())
+        opened.validate_native_pe()
+        bundle = stack.enter_context(
+            cast(
+                "AbstractContextManager[object]",
+                secure_launcher.load_verified_bundle(opened),
+            )
+        )
+    except ValueError as error:
+        await stack.aclose()
+        if str(error) == _EXTERNAL_DRIFT:
+            return None
+        raise
+    except BaseException:
+        await stack.aclose()
+        raise
+    return stack, opened, bundle
+
+
+@asynccontextmanager
+async def _verified_bundle(runtime: _Runtime, *, renew: bool = True):
+    """Open the approved launcher and verify its closure, renewing once.
+
+    The first attempt is fully closed -- shared registry lock and PE handle --
+    before the daemon is asked to renew: its replace takes the exclusive lock,
+    which it could never get while this process held the shared one. The
+    reopened attempt runs in a clean stack and is the only one alive for the
+    body. Exactly one retry: a second drift is named, not looped.
+    """
+    attempt = await _open_verified()
+    if attempt is None:
+        if not renew:
+            raise ValueError(_EXTERNAL_DRIFT)
+        answer = await _renew_launcher(runtime)
+        status = answer.get("status")
+        if status not in {"renewed", "already_fresh"}:
+            reason = answer.get("reason")
+            safe_reason = (
+                reason
+                if isinstance(reason, str)
+                and reason.isascii()
+                and reason.isidentifier()
+                else "unavailable"
+            )
+            prefix = (
+                "launcher_renewal_incomplete_"
+                if status == "incomplete"
+                else (
+                    "launcher_renewal_failed_"
+                    if status == "failed"
+                    else "launcher_renewal_refused_"
+                )
+            )
+            raise DayzTestToolError(prefix + safe_reason) from None
+        attempt = await _open_verified()
+        if attempt is None:
+            # Renewed and still drifting: never a loop, and never a bare
+            # external_drift without a next step.
+            raise DayzTestToolError(
+                "launcher_renewal_incomplete_drift_persists"
+            ) from None
+        # Evidence only now: the reopened bundle verified against the closure
+        # the daemon just sealed.
+        _LAUNCHER_RENEWAL.set(_renewal_answer_summary(answer))
+    stack, opened, bundle = attempt
+    try:
+        yield opened, bundle
+    finally:
+        await stack.aclose()
 from dayz_mcp.bridge_readiness import EXPECTED_SERVER_ARG_CONTRACT_HASH
 from dayz_mcp.native_launcher_transaction import (
     preflight_bridge_contract_request,
@@ -683,10 +830,8 @@ async def validate_opt_in_request(runtime: _Runtime, **arguments: object) -> Non
         opt_ins[key] == dayz_test_request.OPT_INS_AT_REST[key] for key in opt_ins
     ):
         return
-    async with _open_launcher() as opened:
-        opened.validate_native_pe()
-        with secure_launcher.load_verified_bundle(opened) as bundle:
-            build_run_request(bundle.sealed_policies, **arguments)
+    async with _verified_bundle(runtime) as (opened, bundle):
+        build_run_request(bundle.sealed_policies, **arguments)
     try:
         status = await runtime.lifecycle_status()
     except Exception:
@@ -3576,149 +3721,116 @@ async def _execute_preflight(
             annotated["server_executable"] = "retail"
         return annotated
 
-    async with _open_launcher() as opened:
-        opened.validate_native_pe()
-        with secure_launcher.load_verified_bundle(opened) as bundle:
-            raw_request, policy = build_run_request(
-                bundle.sealed_policies,
-                project=project,
-                mode=mode,
-                mission=mission,
-                build=build,
-                clean=clean,
-                pack_only=pack_only,
-                preflight=True,
-                run_id=run_id,
-                extra_mods=extra_mods,
-                base_mods=base_mods,
-                server_mods=server_mods,
-                server_only_mods=server_only_mods,
-                no_base_mods=no_base_mods,
-                no_file_patching=no_file_patching,
-                navmesh_data_server=navmesh_data_server,
-                server_adminlog=server_adminlog,
-                auto_remediate_steam=auto_remediate_steam,
-                port=port,
-                width=width,
-                height=height,
-                player_name=player_name,
-                server_wait_s=server_wait_s,
-                project_mod_override=project_mod_override,
-                connect_host=connect_host,
-                mod_dir=mod_dir,
-                storage_policy=storage_policy,
-                no_bridge=no_bridge,
-                server_executable=server_executable,
-            )
-            bridge_default = _bridge_default_report(extra_mods, raw_request)
-            vpp = preflight_vpp_request(
-                raw_request, sealed_policies=bundle.sealed_policies
-            )
-            if vpp.error_code is not None:
-                refused = _compact_result(
-                    terminal=WorkerTerminal(
-                        cleanup_degraded=False,
-                        error_code=vpp.error_code,
-                        exit_code=1,
-                        ok=False,
-                        run_id=None,
-                    ),
-                    project=policy.mod,
-                    mode=mode,
-                    started_at=started_at,
-                    artifacts_paths=[],
-                    phase="validating",
-                    remediation=vpp.hint,
-                    vpp_missing=list(vpp.missing),
-                    vpp_warnings=list(vpp.warnings),
-                )
-                return finish(refused, bridge_default)
-            refused = await _bridge_contract_refusal(
-                raw_request,
-                bundle.sealed_policies,
+    async with _verified_bundle(runtime) as (opened, bundle):
+        raw_request, policy = build_run_request(
+            bundle.sealed_policies,
+            project=project,
+            mode=mode,
+            mission=mission,
+            build=build,
+            clean=clean,
+            pack_only=pack_only,
+            preflight=True,
+            run_id=run_id,
+            extra_mods=extra_mods,
+            base_mods=base_mods,
+            server_mods=server_mods,
+            server_only_mods=server_only_mods,
+            no_base_mods=no_base_mods,
+            no_file_patching=no_file_patching,
+            navmesh_data_server=navmesh_data_server,
+            server_adminlog=server_adminlog,
+            auto_remediate_steam=auto_remediate_steam,
+            port=port,
+            width=width,
+            height=height,
+            player_name=player_name,
+            server_wait_s=server_wait_s,
+            project_mod_override=project_mod_override,
+            connect_host=connect_host,
+            mod_dir=mod_dir,
+            storage_policy=storage_policy,
+            no_bridge=no_bridge,
+            server_executable=server_executable,
+        )
+        bridge_default = _bridge_default_report(extra_mods, raw_request)
+        vpp = preflight_vpp_request(
+            raw_request, sealed_policies=bundle.sealed_policies
+        )
+        if vpp.error_code is not None:
+            refused = _compact_result(
+                terminal=WorkerTerminal(
+                    cleanup_degraded=False,
+                    error_code=vpp.error_code,
+                    exit_code=1,
+                    ok=False,
+                    run_id=None,
+                ),
                 project=policy.mod,
                 mode=mode,
                 started_at=started_at,
-                vpp=vpp,
+                artifacts_paths=[],
+                phase="validating",
+                remediation=vpp.hint,
+                vpp_missing=list(vpp.missing),
+                vpp_warnings=list(vpp.warnings),
             )
-            if refused is not None:
+            return finish(refused, bridge_default)
+        refused = await _bridge_contract_refusal(
+            raw_request,
+            bundle.sealed_policies,
+            project=policy.mod,
+            mode=mode,
+            started_at=started_at,
+            vpp=vpp,
+        )
+        if refused is not None:
+            return finish(refused, bridge_default)
+        display = None
+        if _mode_starts_client(mode):
+            desktop = await asyncio.to_thread(evaluate_prerun_desktop)
+            if desktop.error_code is not None:
+                refused = _compact_result(
+                    terminal=WorkerTerminal(
+                        cleanup_degraded=False,
+                        error_code=desktop.error_code,
+                        exit_code=1,
+                        ok=False,
+                        run_id=None,
+                    ),
+                    project=policy.mod,
+                    mode=mode,
+                    started_at=started_at,
+                    artifacts_paths=[],
+                    phase="validating",
+                    remediation=desktop.remediation,
+                    vpp_missing=list(vpp.missing),
+                    vpp_warnings=list(vpp.warnings),
+                )
                 return finish(refused, bridge_default)
-            display = None
-            if _mode_starts_client(mode):
-                desktop = await asyncio.to_thread(evaluate_prerun_desktop)
-                if desktop.error_code is not None:
-                    refused = _compact_result(
-                        terminal=WorkerTerminal(
-                            cleanup_degraded=False,
-                            error_code=desktop.error_code,
-                            exit_code=1,
-                            ok=False,
-                            run_id=None,
-                        ),
-                        project=policy.mod,
-                        mode=mode,
-                        started_at=started_at,
-                        artifacts_paths=[],
-                        phase="validating",
-                        remediation=desktop.remediation,
-                        vpp_missing=list(vpp.missing),
-                        vpp_warnings=list(vpp.warnings),
-                    )
-                    return finish(refused, bridge_default)
-                # d490: read once the gate passed; only the final answer
-                # below carries it.
-                display = await asyncio.to_thread(evaluate_display_idle)
-                try:
-                    steam = evaluate_steam_session()
-                except Exception:
-                    steam = SteamSessionResult(
-                        error_code=STEAM_SESSION_STALE,
-                        steam_registered_pid=None,
-                        steam_live_pids=(),
-                        remediation=REMEDIATION,
-                    )
-                # Client reattach does not start a new client during preflight.
-                # A stopped or stale Steam session must not turn that preflight
-                # into a failure: the supplied run id is the result, and a
-                # later real launch still hits this same gate. Modes that
-                # start a client without a run id (all, offline) keep the
-                # refusal. No repair runs on either path.
-                if steam.error_code is not None and run_id is None:
-                    failed = _compact_result(
-                        terminal=WorkerTerminal(
-                            cleanup_degraded=False,
-                            error_code=steam.error_code,
-                            exit_code=1,
-                            ok=False,
-                            run_id=None,
-                        ),
-                        project=policy.mod,
-                        mode=mode,
-                        started_at=started_at,
-                        artifacts_paths=[],
-                        phase="validating",
-                        steam_registered_pid=steam.steam_registered_pid,
-                        steam_live_pids=list(steam.steam_live_pids[:8]),
-                        remediation=steam.remediation,
-                        vpp_missing=list(vpp.missing),
-                        vpp_warnings=list(vpp.warnings),
-                    )
-                    return finish(failed, bridge_default)
-            parsed = dayz_test_request.parse_dayz_test_request(
-                raw_request, policies=_semantic_policies(bundle.sealed_policies)
-            )
+            # d490: read once the gate passed; only the final answer
+            # below carries it.
+            display = await asyncio.to_thread(evaluate_display_idle)
             try:
-                # Direct attribute, not getattr: assigning getattr's result
-                # and calling it with two arguments is the shape the runtime
-                # HTTP audit classifies as a dynamic HTTP callable.
-                runtime_policy = bundle.validated_worker_runtime(
-                    policy.mod, policy.dev_root
-                )
+                steam = evaluate_steam_session()
             except Exception:
+                steam = SteamSessionResult(
+                    error_code=STEAM_SESSION_STALE,
+                    steam_registered_pid=None,
+                    steam_live_pids=(),
+                    remediation=REMEDIATION,
+                )
+            # Client reattach does not start a new client during preflight.
+            # A stopped or stale Steam session must not turn that preflight
+            # into a failure: the supplied run id is the result, and a
+            # later real launch still hits this same gate. Modes that
+            # start a client without a run id (all, offline) keep the
+            # refusal. No repair runs on either path.
+            if steam.error_code is not None and run_id is None:
                 failed = _compact_result(
                     terminal=WorkerTerminal(
                         cleanup_degraded=False,
-                        error_code="runtime_policy_invalid",
+                        error_code=steam.error_code,
                         exit_code=1,
                         ok=False,
                         run_id=None,
@@ -3728,140 +3840,31 @@ async def _execute_preflight(
                     started_at=started_at,
                     artifacts_paths=[],
                     phase="validating",
+                    steam_registered_pid=steam.steam_registered_pid,
+                    steam_live_pids=list(steam.steam_live_pids[:8]),
+                    remediation=steam.remediation,
                     vpp_missing=list(vpp.missing),
                     vpp_warnings=list(vpp.warnings),
                 )
                 return finish(failed, bridge_default)
-            try:
-                mission_path = dayz_test_worker._mission(parsed.payload, runtime_policy)
-                effective_directories = dayz_test_worker._effective_directories(
-                    parsed.payload, runtime_policy
-                )
-            except dayz_test_worker.DayzTestWorkerError as error:
-                failed = _compact_result(
-                    terminal=WorkerTerminal(
-                        cleanup_degraded=False,
-                        error_code=error.code,
-                        exit_code=1,
-                        ok=False,
-                        run_id=None,
-                    ),
-                    project=policy.mod,
-                    mode=mode,
-                    started_at=started_at,
-                    artifacts_paths=[],
-                    phase="validating",
-                    vpp_missing=list(vpp.missing),
-                    vpp_warnings=list(vpp.warnings),
-                )
-                return finish(failed, bridge_default)
-            sealed = bundle.sealed_policies
-            if (
-                type(sealed) is tuple
-                and sealed
-                and all(
-                    type(item) is request_path_authority.SealedRequestProjectPolicy
-                    for item in sealed
-                )
-            ):
-                selected = next(
-                    (
-                        item
-                        for item in sealed
-                        if item.policy.mod == policy.mod
-                        and item.policy.dev_root == policy.dev_root
-                    ),
-                    None,
-                )
-                try:
-                    if selected is None:
-                        raise ValueError("invalid_dayz_test_path_authority")
-                    # The launch accredits every declared mod list, in every
-                    # mode and against all sealed roots, before it asks for the
-                    # lease (native_launcher_transaction, accredit_request_paths).
-                    # The preflight runs that same check on the same request; the
-                    # runtime check below covers what the roles actually load.
-                    with request_path_authority.accredit_request_paths(
-                        parsed, policies=sealed
-                    ):
-                        pass
-                    with request_path_authority.accredit_runtime_resolved_paths(
-                        selected,
-                        directories=effective_directories,
-                        mission=mission_path,
-                    ):
-                        pass
-                except ValueError:
-                    failed = _compact_result(
-                        terminal=WorkerTerminal(
-                            cleanup_degraded=False,
-                            error_code="invalid_dayz_test_path_authority",
-                            exit_code=1,
-                            ok=False,
-                            run_id=None,
-                        ),
-                        project=policy.mod,
-                        mode=mode,
-                        started_at=started_at,
-                        artifacts_paths=[],
-                        phase="validating",
-                        vpp_missing=list(vpp.missing),
-                        vpp_warnings=list(vpp.warnings),
-                    )
-                    return finish(failed, bridge_default)
-            attestation_document = None
-            try:
-                attestation_document = dayz_test_worker.assess_preflight(
-                    parsed.payload, runtime_policy, policy.attestation
-                )
-            except dayz_test_worker.DayzTestWorkerError as error:
-                failed = _compact_result(
-                    terminal=WorkerTerminal(
-                        cleanup_degraded=False,
-                        error_code=error.code,
-                        exit_code=1,
-                        ok=False,
-                        run_id=None,
-                        attestation=error.attestation,
-                    ),
-                    project=policy.mod,
-                    mode=mode,
-                    started_at=started_at,
-                    artifacts_paths=[],
-                    phase="validating",
-                    vpp_missing=list(vpp.missing),
-                    vpp_warnings=list(vpp.warnings),
-                )
-                return finish(failed, bridge_default)
-            except ValueError as error:
-                token = str(error)
-                if not token.startswith("invalid_dayz_test_request:"):
-                    raise
-                failed = _compact_result(
-                    terminal=WorkerTerminal(
-                        cleanup_degraded=False,
-                        error_code="bad_" + token[len("invalid_") :],
-                        exit_code=1,
-                        ok=False,
-                        run_id=None,
-                    ),
-                    project=policy.mod,
-                    mode=mode,
-                    started_at=started_at,
-                    artifacts_paths=[],
-                    phase="validating",
-                    vpp_missing=list(vpp.missing),
-                    vpp_warnings=list(vpp.warnings),
-                )
-                return finish(failed, bridge_default)
-            succeeded = _compact_result(
+        parsed = dayz_test_request.parse_dayz_test_request(
+            raw_request, policies=_semantic_policies(bundle.sealed_policies)
+        )
+        try:
+            # Direct attribute, not getattr: assigning getattr's result
+            # and calling it with two arguments is the shape the runtime
+            # HTTP audit classifies as a dynamic HTTP callable.
+            runtime_policy = bundle.validated_worker_runtime(
+                policy.mod, policy.dev_root
+            )
+        except Exception:
+            failed = _compact_result(
                 terminal=WorkerTerminal(
                     cleanup_degraded=False,
-                    error_code=None,
-                    exit_code=0,
-                    ok=True,
-                    run_id=run_id,
-                    attestation=attestation_document,
+                    error_code="runtime_policy_invalid",
+                    exit_code=1,
+                    ok=False,
+                    run_id=None,
                 ),
                 project=policy.mod,
                 mode=mode,
@@ -3871,13 +3874,153 @@ async def _execute_preflight(
                 vpp_missing=list(vpp.missing),
                 vpp_warnings=list(vpp.warnings),
             )
-            if display is not None:
-                succeeded["session_idle_s"] = display.session_idle_s
-                succeeded["display_timeout_s"] = display.display_timeout_s
-            return finish(succeeded, bridge_default)
+            return finish(failed, bridge_default)
+        try:
+            mission_path = dayz_test_worker._mission(parsed.payload, runtime_policy)
+            effective_directories = dayz_test_worker._effective_directories(
+                parsed.payload, runtime_policy
+            )
+        except dayz_test_worker.DayzTestWorkerError as error:
+            failed = _compact_result(
+                terminal=WorkerTerminal(
+                    cleanup_degraded=False,
+                    error_code=error.code,
+                    exit_code=1,
+                    ok=False,
+                    run_id=None,
+                ),
+                project=policy.mod,
+                mode=mode,
+                started_at=started_at,
+                artifacts_paths=[],
+                phase="validating",
+                vpp_missing=list(vpp.missing),
+                vpp_warnings=list(vpp.warnings),
+            )
+            return finish(failed, bridge_default)
+        sealed = bundle.sealed_policies
+        if (
+            type(sealed) is tuple
+            and sealed
+            and all(
+                type(item) is request_path_authority.SealedRequestProjectPolicy
+                for item in sealed
+            )
+        ):
+            selected = next(
+                (
+                    item
+                    for item in sealed
+                    if item.policy.mod == policy.mod
+                    and item.policy.dev_root == policy.dev_root
+                ),
+                None,
+            )
+            try:
+                if selected is None:
+                    raise ValueError("invalid_dayz_test_path_authority")
+                # The launch accredits every declared mod list, in every
+                # mode and against all sealed roots, before it asks for the
+                # lease (native_launcher_transaction, accredit_request_paths).
+                # The preflight runs that same check on the same request; the
+                # runtime check below covers what the roles actually load.
+                with request_path_authority.accredit_request_paths(
+                    parsed, policies=sealed
+                ):
+                    pass
+                with request_path_authority.accredit_runtime_resolved_paths(
+                    selected,
+                    directories=effective_directories,
+                    mission=mission_path,
+                ):
+                    pass
+            except ValueError:
+                failed = _compact_result(
+                    terminal=WorkerTerminal(
+                        cleanup_degraded=False,
+                        error_code="invalid_dayz_test_path_authority",
+                        exit_code=1,
+                        ok=False,
+                        run_id=None,
+                    ),
+                    project=policy.mod,
+                    mode=mode,
+                    started_at=started_at,
+                    artifacts_paths=[],
+                    phase="validating",
+                    vpp_missing=list(vpp.missing),
+                    vpp_warnings=list(vpp.warnings),
+                )
+                return finish(failed, bridge_default)
+        attestation_document = None
+        try:
+            attestation_document = dayz_test_worker.assess_preflight(
+                parsed.payload, runtime_policy, policy.attestation
+            )
+        except dayz_test_worker.DayzTestWorkerError as error:
+            failed = _compact_result(
+                terminal=WorkerTerminal(
+                    cleanup_degraded=False,
+                    error_code=error.code,
+                    exit_code=1,
+                    ok=False,
+                    run_id=None,
+                    attestation=error.attestation,
+                ),
+                project=policy.mod,
+                mode=mode,
+                started_at=started_at,
+                artifacts_paths=[],
+                phase="validating",
+                vpp_missing=list(vpp.missing),
+                vpp_warnings=list(vpp.warnings),
+            )
+            return finish(failed, bridge_default)
+        except ValueError as error:
+            token = str(error)
+            if not token.startswith("invalid_dayz_test_request:"):
+                raise
+            failed = _compact_result(
+                terminal=WorkerTerminal(
+                    cleanup_degraded=False,
+                    error_code="bad_" + token[len("invalid_") :],
+                    exit_code=1,
+                    ok=False,
+                    run_id=None,
+                ),
+                project=policy.mod,
+                mode=mode,
+                started_at=started_at,
+                artifacts_paths=[],
+                phase="validating",
+                vpp_missing=list(vpp.missing),
+                vpp_warnings=list(vpp.warnings),
+            )
+            return finish(failed, bridge_default)
+        succeeded = _compact_result(
+            terminal=WorkerTerminal(
+                cleanup_degraded=False,
+                error_code=None,
+                exit_code=0,
+                ok=True,
+                run_id=run_id,
+                attestation=attestation_document,
+            ),
+            project=policy.mod,
+            mode=mode,
+            started_at=started_at,
+            artifacts_paths=[],
+            phase="validating",
+            vpp_missing=list(vpp.missing),
+            vpp_warnings=list(vpp.warnings),
+        )
+        if display is not None:
+            succeeded["session_idle_s"] = display.session_idle_s
+            succeeded["display_timeout_s"] = display.display_timeout_s
+        return finish(succeeded, bridge_default)
 
 
-async def execute_dayz_test_run(
+async def _execute_dayz_test_run(
     runtime: _Runtime,
     *,
     project: str,
@@ -3965,59 +4108,93 @@ async def execute_dayz_test_run(
         )
     preflight_skipped_checks: list[str] = []
     await _require_idle_session(runtime, tool="dayz_test_run")
-    async with _open_launcher() as opened:
-        opened.validate_native_pe()
-        with secure_launcher.load_verified_bundle(opened) as bundle:
-            request_arguments: dict[str, object] = {
-                "project": project,
-                "mode": mode,
-                "mission": mission,
-                "build": build,
-                "clean": clean,
-                "pack_only": pack_only,
-                "preflight": preflight,
-                "run_id": run_id,
-                "extra_mods": extra_mods,
-                "base_mods": base_mods,
-                "server_mods": server_mods,
-                "server_only_mods": server_only_mods,
-                "no_base_mods": no_base_mods,
-                "no_file_patching": no_file_patching,
-                "navmesh_data_server": navmesh_data_server,
-                "server_adminlog": server_adminlog,
-                "auto_remediate_steam": auto_remediate_steam,
-                "connect_host": connect_host,
-                "mod_dir": mod_dir,
-                "port": port,
-                "width": width,
-                "height": height,
-                "player_name": player_name,
-                "server_wait_s": server_wait_s,
-                "project_mod_override": project_mod_override,
-                "storage_policy": storage_policy,
-                "no_bridge": no_bridge,
-                "server_executable": server_executable,
-            }
-            raw_request, policy = build_run_request(
-                bundle.sealed_policies, **request_arguments
+    async with _verified_bundle(runtime) as (opened, bundle):
+        request_arguments: dict[str, object] = {
+            "project": project,
+            "mode": mode,
+            "mission": mission,
+            "build": build,
+            "clean": clean,
+            "pack_only": pack_only,
+            "preflight": preflight,
+            "run_id": run_id,
+            "extra_mods": extra_mods,
+            "base_mods": base_mods,
+            "server_mods": server_mods,
+            "server_only_mods": server_only_mods,
+            "no_base_mods": no_base_mods,
+            "no_file_patching": no_file_patching,
+            "navmesh_data_server": navmesh_data_server,
+            "server_adminlog": server_adminlog,
+            "auto_remediate_steam": auto_remediate_steam,
+            "connect_host": connect_host,
+            "mod_dir": mod_dir,
+            "port": port,
+            "width": width,
+            "height": height,
+            "player_name": player_name,
+            "server_wait_s": server_wait_s,
+            "project_mod_override": project_mod_override,
+            "storage_policy": storage_policy,
+            "no_bridge": no_bridge,
+            "server_executable": server_executable,
+        }
+        raw_request, policy = build_run_request(
+            bundle.sealed_policies, **request_arguments
+        )
+        bridge_default = _bridge_default_report(extra_mods, raw_request)
+        # The admin-tools gate runs before the host gate below: it is a
+        # property of the request just composed, and a refusal here has
+        # consulted neither Steam nor the lifecycle. A request that asks
+        # for no admin tools passes it with a warning. Like the worker's
+        # mission-resolution gate, this request gate applies to preflight
+        # too. Host admission checks omitted by preflight are reported
+        # separately. native_launcher_transaction enforces the same admin
+        # decision below; this call only names it for the caller.
+        vpp = preflight_vpp_request(
+            raw_request, sealed_policies=bundle.sealed_policies
+        )
+        if vpp.error_code is not None:
+            refused = _compact_result(
+                terminal=WorkerTerminal(
+                    cleanup_degraded=False,
+                    error_code=vpp.error_code,
+                    exit_code=1,
+                    ok=False,
+                    run_id=None,
+                ),
+                project=policy.mod,
+                mode=mode,
+                started_at=started_at,
+                artifacts_paths=[],
+                phase="validating",
+                remediation=vpp.hint,
+                vpp_missing=list(vpp.missing),
+                vpp_warnings=list(vpp.warnings),
             )
-            bridge_default = _bridge_default_report(extra_mods, raw_request)
-            # The admin-tools gate runs before the host gate below: it is a
-            # property of the request just composed, and a refusal here has
-            # consulted neither Steam nor the lifecycle. A request that asks
-            # for no admin tools passes it with a warning. Like the worker's
-            # mission-resolution gate, this request gate applies to preflight
-            # too. Host admission checks omitted by preflight are reported
-            # separately. native_launcher_transaction enforces the same admin
-            # decision below; this call only names it for the caller.
-            vpp = preflight_vpp_request(
-                raw_request, sealed_policies=bundle.sealed_policies
-            )
-            if vpp.error_code is not None:
+            if preflight:
+                refused["preflight_skipped_checks"] = preflight_skipped_checks
+            return _annotate_bridge_default(refused, bridge_default, project_mod_replaced=project_mod_override)
+        refused = await _bridge_contract_refusal(
+            raw_request,
+            bundle.sealed_policies,
+            project=policy.mod,
+            mode=mode,
+            started_at=started_at,
+            vpp=vpp,
+        )
+        if refused is not None:
+            return _annotate_bridge_default(refused, bridge_default, project_mod_replaced=project_mod_override)
+        display = None
+        if _mode_starts_client(mode):
+            # Gate body uses time.sleep / ImageGrab join. Run it off the
+            # broker event loop so other MCP sessions keep heartbeating.
+            desktop = await asyncio.to_thread(evaluate_prerun_desktop)
+            if desktop.error_code is not None:
                 refused = _compact_result(
                     terminal=WorkerTerminal(
                         cleanup_degraded=False,
-                        error_code=vpp.error_code,
+                        error_code=desktop.error_code,
                         exit_code=1,
                         ok=False,
                         run_id=None,
@@ -4027,100 +4204,127 @@ async def execute_dayz_test_run(
                     started_at=started_at,
                     artifacts_paths=[],
                     phase="validating",
-                    remediation=vpp.hint,
+                    remediation=desktop.remediation,
                     vpp_missing=list(vpp.missing),
                     vpp_warnings=list(vpp.warnings),
                 )
                 if preflight:
                     refused["preflight_skipped_checks"] = preflight_skipped_checks
                 return _annotate_bridge_default(refused, bridge_default, project_mod_replaced=project_mod_override)
-            refused = await _bridge_contract_refusal(
-                raw_request,
-                bundle.sealed_policies,
-                project=policy.mod,
-                mode=mode,
-                started_at=started_at,
-                vpp=vpp,
-            )
-            if refused is not None:
+            # d490: read once the gate passed; only the final answer
+            # below carries it.
+            display = await asyncio.to_thread(evaluate_display_idle)
+        if not preflight and _mode_starts_client(mode):
+            try:
+                steam = evaluate_steam_session()
+            except Exception:
+                steam = SteamSessionResult(
+                    error_code=STEAM_SESSION_STALE,
+                    steam_registered_pid=None,
+                    steam_live_pids=(),
+                    remediation=REMEDIATION,
+                )
+            # Remediation belongs to admitted daemon authority, never stdio.
+            if steam.error_code is not None and not auto_remediate_steam:
+                failed = _compact_result(
+                    terminal=WorkerTerminal(
+                        cleanup_degraded=False,
+                        error_code=steam.error_code,
+                        exit_code=1,
+                        ok=False,
+                        run_id=None,
+                    ),
+                    project=policy.mod,
+                    mode=mode,
+                    started_at=started_at,
+                    artifacts_paths=[],
+                    phase="validating",
+                    steam_registered_pid=steam.steam_registered_pid,
+                    steam_live_pids=list(steam.steam_live_pids[:8]),
+                    remediation=steam.remediation,
+                    vpp_missing=list(vpp.missing),
+                    vpp_warnings=list(vpp.warnings),
+                )
+                return _annotate_bridge_default(failed, bridge_default, project_mod_replaced=project_mod_override)
+        replacement: ClientReplacementDecision | None = None
+        client_pids_before: tuple[int, ...] | None = None
+        bridge_cause: str | None = None
+        if run_id is not None and not preflight:
+            extension_status = await runtime.lifecycle_status()
+            try:
+                require_extension_run(extension_status, policy, run_id)
+            except DayzTestToolError as exc:
+                if exc.code != "run_not_extensible":
+                    raise
+                # The server serializes only .code on exceptions. Publish the
+                # known state in an envelope so it survives that boundary.
+                refused = _compact_result(
+                    terminal=WorkerTerminal(
+                        cleanup_degraded=False,
+                        error_code=exc.code,
+                        exit_code=1,
+                        ok=False,
+                        run_id=run_id,
+                    ),
+                    project=policy.mod,
+                    mode=mode,
+                    started_at=started_at,
+                    artifacts_paths=[],
+                    phase="validating",
+                    vpp_missing=list(vpp.missing),
+                    vpp_warnings=list(vpp.warnings),
+                )
+                refused["run_not_extensible_cause"] = exc.cause
                 return _annotate_bridge_default(refused, bridge_default, project_mod_replaced=project_mod_override)
-            display = None
             if _mode_starts_client(mode):
-                # Gate body uses time.sleep / ImageGrab join. Run it off the
-                # broker event loop so other MCP sessions keep heartbeating.
-                desktop = await asyncio.to_thread(evaluate_prerun_desktop)
-                if desktop.error_code is not None:
+                # Relaunching this role supersedes the client already on the
+                # run (the role replacement inside start_run). The caller
+                # does not get to end a healthy client: this gate decides,
+                # here, before the sealed request is composed and before any
+                # process is touched.
+                server_alive, _liveness = _liveness_from_status(
+                    extension_status, run_id
+                )
+                record = _client_record_from_status(extension_status, run_id)
+                client_pids_before = _client_pids_from_status(
+                    extension_status, run_id
+                )
+                # The witness is stamped immediately BEFORE the read, so
+                # it can only be earlier than the evidence, never later: an
+                # error in this direction refuses a replacement, and the
+                # opposite one would authorise a kill with a stale fact.
+                decided_at_ms = int(time.time() * 1000)
+                try:
+                    bridge = await runtime.bridge_status_payload()
+                except Exception as exc:
+                    # A snapshot we could not read is no answer. It used to
+                    # mean "replace"; ronda 2 made it a refusal, because a
+                    # transport hiccup is not evidence that a client is hung.
+                    # The cause is published next to the stable error_code
+                    # so a mute timeout can be told from a 503 without
+                    # composing the token that callers already match.
+                    bridge = None
+                    bridge_cause = _bridge_status_cause(exc)
+                replacement = _decide_client_replacement(
+                    record,
+                    bridge,
+                    budget_s=budget_s,
+                    start_stalled=_client_start_stall_evidence(
+                        record,
+                        _client_profile_roots(
+                            policy,
+                            mode,
+                            _run_row(extension_status, run_id),
+                        ),
+                    ),
+                )
+                if not replacement.replace:
                     refused = _compact_result(
                         terminal=WorkerTerminal(
                             cleanup_degraded=False,
-                            error_code=desktop.error_code,
-                            exit_code=1,
-                            ok=False,
-                            run_id=None,
-                        ),
-                        project=policy.mod,
-                        mode=mode,
-                        started_at=started_at,
-                        artifacts_paths=[],
-                        phase="validating",
-                        remediation=desktop.remediation,
-                        vpp_missing=list(vpp.missing),
-                        vpp_warnings=list(vpp.warnings),
-                    )
-                    if preflight:
-                        refused["preflight_skipped_checks"] = preflight_skipped_checks
-                    return _annotate_bridge_default(refused, bridge_default, project_mod_replaced=project_mod_override)
-                # d490: read once the gate passed; only the final answer
-                # below carries it.
-                display = await asyncio.to_thread(evaluate_display_idle)
-            if not preflight and _mode_starts_client(mode):
-                try:
-                    steam = evaluate_steam_session()
-                except Exception:
-                    steam = SteamSessionResult(
-                        error_code=STEAM_SESSION_STALE,
-                        steam_registered_pid=None,
-                        steam_live_pids=(),
-                        remediation=REMEDIATION,
-                    )
-                # Remediation belongs to admitted daemon authority, never stdio.
-                if steam.error_code is not None and not auto_remediate_steam:
-                    failed = _compact_result(
-                        terminal=WorkerTerminal(
-                            cleanup_degraded=False,
-                            error_code=steam.error_code,
-                            exit_code=1,
-                            ok=False,
-                            run_id=None,
-                        ),
-                        project=policy.mod,
-                        mode=mode,
-                        started_at=started_at,
-                        artifacts_paths=[],
-                        phase="validating",
-                        steam_registered_pid=steam.steam_registered_pid,
-                        steam_live_pids=list(steam.steam_live_pids[:8]),
-                        remediation=steam.remediation,
-                        vpp_missing=list(vpp.missing),
-                        vpp_warnings=list(vpp.warnings),
-                    )
-                    return _annotate_bridge_default(failed, bridge_default, project_mod_replaced=project_mod_override)
-            replacement: ClientReplacementDecision | None = None
-            client_pids_before: tuple[int, ...] | None = None
-            bridge_cause: str | None = None
-            if run_id is not None and not preflight:
-                extension_status = await runtime.lifecycle_status()
-                try:
-                    require_extension_run(extension_status, policy, run_id)
-                except DayzTestToolError as exc:
-                    if exc.code != "run_not_extensible":
-                        raise
-                    # The server serializes only .code on exceptions. Publish the
-                    # known state in an envelope so it survives that boundary.
-                    refused = _compact_result(
-                        terminal=WorkerTerminal(
-                            cleanup_degraded=False,
-                            error_code=exc.code,
+                            error_code=_REFUSAL_ERROR_CODE.get(
+                                replacement.reason, CLIENT_ALREADY_POLLING
+                            ),
                             exit_code=1,
                             ok=False,
                             run_id=run_id,
@@ -4128,159 +4332,188 @@ async def execute_dayz_test_run(
                         project=policy.mod,
                         mode=mode,
                         started_at=started_at,
-                        artifacts_paths=[],
+                        artifacts_paths=_artifact_paths(policy, mode),
                         phase="validating",
+                        server_alive=server_alive,
+                        client_alive=record.alive,
+                        remediation=_REFUSAL_REMEDIATION.get(replacement.reason),
+                        # 0/False is a MEASUREMENT (the row was read and
+                        # nothing happened to it). When the row could not be
+                        # read at all there is no measurement to publish.
+                        client_terminated=(
+                            None
+                            if replacement.reason == _LIFECYCLE_STATUS_INVALID
+                            else 0
+                        ),
+                        client_relaunched=(
+                            None
+                            if replacement.reason == _LIFECYCLE_STATUS_INVALID
+                            else False
+                        ),
+                        client_replace_reason=replacement.reason,
+                        client_last_poll_age_s=replacement.last_poll_age_s,
+                        client_record_age_s=replacement.record_age_s,
                         vpp_missing=list(vpp.missing),
                         vpp_warnings=list(vpp.warnings),
                     )
-                    refused["run_not_extensible_cause"] = exc.cause
+                    # Sibling, not a composed error_code: the token stays
+                    # comparable. Absent when the snapshot was read, even
+                    # if the row itself was unusable.
+                    if (
+                        bridge_cause is not None
+                        and replacement.reason == _BRIDGE_STATUS_UNKNOWN
+                    ):
+                        refused["bridge_status_cause"] = bridge_cause
                     return _annotate_bridge_default(refused, bridge_default, project_mod_replaced=project_mod_override)
-                if _mode_starts_client(mode):
-                    # Relaunching this role supersedes the client already on the
-                    # run (the role replacement inside start_run). The caller
-                    # does not get to end a healthy client: this gate decides,
-                    # here, before the sealed request is composed and before any
-                    # process is touched.
-                    server_alive, _liveness = _liveness_from_status(
-                        extension_status, run_id
-                    )
-                    record = _client_record_from_status(extension_status, run_id)
-                    client_pids_before = _client_pids_from_status(
-                        extension_status, run_id
-                    )
-                    # The witness is stamped immediately BEFORE the read, so
-                    # it can only be earlier than the evidence, never later: an
-                    # error in this direction refuses a replacement, and the
-                    # opposite one would authorise a kill with a stale fact.
-                    decided_at_ms = int(time.time() * 1000)
-                    try:
-                        bridge = await runtime.bridge_status_payload()
-                    except Exception as exc:
-                        # A snapshot we could not read is no answer. It used to
-                        # mean "replace"; ronda 2 made it a refusal, because a
-                        # transport hiccup is not evidence that a client is hung.
-                        # The cause is published next to the stable error_code
-                        # so a mute timeout can be told from a 503 without
-                        # composing the token that callers already match.
-                        bridge = None
-                        bridge_cause = _bridge_status_cause(exc)
-                    replacement = _decide_client_replacement(
-                        record,
-                        bridge,
-                        budget_s=budget_s,
-                        start_stalled=_client_start_stall_evidence(
-                            record,
-                            _client_profile_roots(
-                                policy,
-                                mode,
-                                _run_row(extension_status, run_id),
-                            ),
-                        ),
-                    )
-                    if not replacement.replace:
-                        refused = _compact_result(
-                            terminal=WorkerTerminal(
-                                cleanup_degraded=False,
-                                error_code=_REFUSAL_ERROR_CODE.get(
-                                    replacement.reason, CLIENT_ALREADY_POLLING
-                                ),
-                                exit_code=1,
-                                ok=False,
-                                run_id=run_id,
-                            ),
-                            project=policy.mod,
-                            mode=mode,
-                            started_at=started_at,
-                            artifacts_paths=_artifact_paths(policy, mode),
-                            phase="validating",
-                            server_alive=server_alive,
-                            client_alive=record.alive,
-                            remediation=_REFUSAL_REMEDIATION.get(replacement.reason),
-                            # 0/False is a MEASUREMENT (the row was read and
-                            # nothing happened to it). When the row could not be
-                            # read at all there is no measurement to publish.
-                            client_terminated=(
-                                None
-                                if replacement.reason == _LIFECYCLE_STATUS_INVALID
-                                else 0
-                            ),
-                            client_relaunched=(
-                                None
-                                if replacement.reason == _LIFECYCLE_STATUS_INVALID
-                                else False
-                            ),
-                            client_replace_reason=replacement.reason,
-                            client_last_poll_age_s=replacement.last_poll_age_s,
-                            client_record_age_s=replacement.record_age_s,
-                            vpp_missing=list(vpp.missing),
-                            vpp_warnings=list(vpp.warnings),
-                        )
-                        # Sibling, not a composed error_code: the token stays
-                        # comparable. Absent when the snapshot was read, even
-                        # if the row itself was unusable.
-                        if (
-                            bridge_cause is not None
-                            and replacement.reason == _BRIDGE_STATUS_UNKNOWN
-                        ):
-                            refused["bridge_status_cause"] = bridge_cause
-                        return _annotate_bridge_default(refused, bridge_default, project_mod_replaced=project_mod_override)
-            if replacement is not None and replacement.replace:
-                # H-A2-2 / 79e2: the verdict reached here is two broker hops and
-                # one process start away from the kill, so it does not travel as
-                # a decision but as a WITNESS that start_run revalidates against
-                # the bridge state the daemon owns. Recomposed, not patched: the
-                # request is sealed and parsed as a whole.
-                raw_request, _witnessed = build_run_request(
-                    bundle.sealed_policies,
-                    **request_arguments,
-                    replace_if_not_polling_since=decided_at_ms,
-                )
-                bridge_default = _bridge_default_report(extra_mods, raw_request)
-            # 296b: the CLIENT profile roots whose dumps can name this
-            # launch's death; the snapshot is taken when the launch executes.
-            recorded_run = (
-                _run_row(extension_status, run_id)
-                if run_id is not None and not preflight
-                else None
+        if replacement is not None and replacement.replace:
+            # H-A2-2 / 79e2: the verdict reached here is two broker hops and
+            # one process start away from the kill, so it does not travel as
+            # a decision but as a WITNESS that start_run revalidates against
+            # the bridge state the daemon owns. Recomposed, not patched: the
+            # request is sealed and parsed as a whole.
+            raw_request, _witnessed = build_run_request(
+                bundle.sealed_policies,
+                **request_arguments,
+                replace_if_not_polling_since=decided_at_ms,
             )
-            if recorded_run is not None and _validated_recorded_leaf(
-                policy, recorded_run
-            ) is None:
-                _fail("lifecycle_status_invalid")
-            client_dump_roots = (
-                _client_profile_roots(policy, mode, recorded_run)
-                if not preflight and _mode_starts_client(mode)
-                else None
-            )
-            result = await _execute_request(
-                runtime,
-                opened_launcher=opened,
-                verified_bundle=bundle,
-                raw_request=raw_request,
-                policy=policy,
-                public_mode=mode,
-                artifacts_paths=_artifact_paths(policy, mode),
-                started_at=started_at,
-                preflight=preflight,
-                expected_run_id=run_id,
-                progress_cb=progress_cb,
-                replacement=replacement,
-                client_pids_before=client_pids_before,
-                vpp=vpp,
-                client_dump_roots=client_dump_roots,
-                server_wait_s=server_wait_s,
-                focus=focus,
-                box_ticket=box_ticket,
-                storage_policy=storage_policy,
-                no_bridge=no_bridge,
-                server_executable=server_executable,
-            )
-            if display is not None and result.get("status") == "succeeded":
-                result["session_idle_s"] = display.session_idle_s
-                result["display_timeout_s"] = display.display_timeout_s
-            if preflight:
-                result["preflight_skipped_checks"] = preflight_skipped_checks
-            return _annotate_bridge_default(result, bridge_default, project_mod_replaced=project_mod_override)
+            bridge_default = _bridge_default_report(extra_mods, raw_request)
+        # 296b: the CLIENT profile roots whose dumps can name this
+        # launch's death; the snapshot is taken when the launch executes.
+        recorded_run = (
+            _run_row(extension_status, run_id)
+            if run_id is not None and not preflight
+            else None
+        )
+        if recorded_run is not None and _validated_recorded_leaf(
+            policy, recorded_run
+        ) is None:
+            _fail("lifecycle_status_invalid")
+        client_dump_roots = (
+            _client_profile_roots(policy, mode, recorded_run)
+            if not preflight and _mode_starts_client(mode)
+            else None
+        )
+        result = await _execute_request(
+            runtime,
+            opened_launcher=opened,
+            verified_bundle=bundle,
+            raw_request=raw_request,
+            policy=policy,
+            public_mode=mode,
+            artifacts_paths=_artifact_paths(policy, mode),
+            started_at=started_at,
+            preflight=preflight,
+            expected_run_id=run_id,
+            progress_cb=progress_cb,
+            replacement=replacement,
+            client_pids_before=client_pids_before,
+            vpp=vpp,
+            client_dump_roots=client_dump_roots,
+            server_wait_s=server_wait_s,
+            focus=focus,
+            box_ticket=box_ticket,
+            storage_policy=storage_policy,
+            no_bridge=no_bridge,
+            server_executable=server_executable,
+        )
+        if display is not None and result.get("status") == "succeeded":
+            result["session_idle_s"] = display.session_idle_s
+            result["display_timeout_s"] = display.display_timeout_s
+        if preflight:
+            result["preflight_skipped_checks"] = preflight_skipped_checks
+        return _annotate_bridge_default(result, bridge_default, project_mod_replaced=project_mod_override)
+
+
+async def execute_dayz_test_run(
+    runtime: _Runtime,
+    *,
+    project: str,
+    mode: str,
+    mission: str = "chernarus",
+    build: bool = False,
+    clean: bool = False,
+    pack_only: bool = False,
+    preflight: bool = False,
+    run_id: str | None = None,
+    extra_mods: list[str] | None = None,
+    base_mods: list[str] | None = None,
+    server_mods: list[str] | None = None,
+    server_only_mods: list[str] | None = None,
+    no_base_mods: bool = False,
+    no_file_patching: bool = False,
+    port: int = 2302,
+    width: int = 1920,
+    height: int = 1080,
+    player_name: str = "Dev",
+    server_wait_s: int = 60,
+    progress_cb: _ProgressCallback | None = None,
+    auto_remediate_steam: bool = False,
+    navmesh_data_server: bool = False,
+    server_adminlog: bool = False,
+    client_start_budget_s: float | None = None,
+    focus: str = "keep",
+    project_mod_override: bool = False,
+    connect_host: str | None = None,
+    mod_dir: str | None = None,
+    box_ticket: str | None = None,
+    storage_policy: str = "rotate",
+    no_bridge: bool = False,
+    server_executable: str = "diag",
+) -> dict[str, object]:
+    """Run or preflight a request, reporting any bundle renewal it caused.
+
+    A thin wrapper on purpose: the body below has dozens of early returns and
+    none of them has to learn about renewal. The evidence is set by
+    ``_verified_bundle`` only when the daemon renewed and the reopened bundle
+    verified, and it is published as ``launcher_renewal`` on that one answer.
+
+    ``validate_opt_in_request`` runs earlier in the same request (server.py) and
+    can renew by itself; clearing the contextvar here and restoring what it held
+    keeps that evidence on this answer instead of erasing it.
+    """
+    prior = _LAUNCHER_RENEWAL.get()
+    _LAUNCHER_RENEWAL.set(None)
+    result = await _execute_dayz_test_run(
+        runtime,
+        project=project,
+        mode=mode,
+        mission=mission,
+        build=build,
+        clean=clean,
+        pack_only=pack_only,
+        preflight=preflight,
+        run_id=run_id,
+        extra_mods=extra_mods,
+        base_mods=base_mods,
+        server_mods=server_mods,
+        server_only_mods=server_only_mods,
+        no_base_mods=no_base_mods,
+        no_file_patching=no_file_patching,
+        port=port,
+        width=width,
+        height=height,
+        player_name=player_name,
+        server_wait_s=server_wait_s,
+        progress_cb=progress_cb,
+        auto_remediate_steam=auto_remediate_steam,
+        navmesh_data_server=navmesh_data_server,
+        server_adminlog=server_adminlog,
+        client_start_budget_s=client_start_budget_s,
+        focus=focus,
+        project_mod_override=project_mod_override,
+        connect_host=connect_host,
+        mod_dir=mod_dir,
+        box_ticket=box_ticket,
+        storage_policy=storage_policy,
+        no_bridge=no_bridge,
+        server_executable=server_executable,
+    )
+    evidence = _LAUNCHER_RENEWAL.get()
+    if evidence is None:
+        evidence = prior
+    if evidence is not None and isinstance(result, dict):
+        result["launcher_renewal"] = evidence
+    return result
 
 
 def _run_row(status: object, run_id: str) -> dict[str, object] | None:

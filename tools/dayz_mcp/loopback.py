@@ -37,6 +37,7 @@ from dayz_mcp import (
     loadout,
     loot_los_cone,
     mod_adapters,
+    native_bundle_renewal,
     orphan_guard,
     pinned_keyfile,
     player_move,
@@ -77,6 +78,7 @@ from dayz_mcp.session_coordination import (
     SessionCoordinator,
     command_requires_lease,
     public_audit_stage,
+    validate_ticket_priority,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -408,7 +410,13 @@ ADMIN_ROUTES = {
     "/admin/reconcile": "reconcile",
     "/admin/audit-repair": "audit-repair",
     "/admin/lifecycle-recovery-repair": "lifecycle-recovery-repair",
+    # Renewal after a Steam update is an ordinary repair, not a launch: it is
+    # allowed under the live profile (that is exactly the host that needs it).
+    "/admin/renew-native-launcher": "renew-native-launcher",
 }
+# Must match native_bundle_renewal.CONFIRMATION; kept as a literal so the
+# handler can reject a bad confirmation without importing the renewal module.
+_RENEW_CONFIRMATION = "RENEW dayz-test-v1"
 MAX_QUEUE = 64
 # Unconsumed /result rows. /await defaults to remove=0, so COMMAND_TTL_S
 # (pending commands) does not bound this dict. 4x MAX_QUEUE holds four full
@@ -3822,6 +3830,10 @@ class ServerState:
         self._install_release_registry(release_registry)
         self.instance_token: str | None = None
         self._lock = threading.RLock()
+        # P2-1: serializes the automatic reaper repair and the manual
+        # `admin_cli audit-repair` path. Both drive the same marker
+        # transitions and the same finalize; they must not interleave.
+        self._repair_lock = threading.Lock()
         # Same lock as every _results write, so notify cannot be lost between
         # the emptiness check and Condition.wait.
         self._result_cv = threading.Condition(self._lock)
@@ -10801,7 +10813,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "bad_operation_id"})
                 return
             status, payload = coordination.acquire(
-                client, purpose.strip(), operation_id
+                client,
+                purpose.strip(),
+                operation_id,
+                priority=body.get("priority", "normal"),
+                priority_reason=body.get("priority_reason"),
             )
         elif action == "enqueue":
             purpose = body.get("purpose")
@@ -10809,7 +10825,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "bad_purpose"})
                 return
             status, payload = coordination.enqueue(
-                client, purpose.strip(), body.get("operation_id")
+                client,
+                purpose.strip(),
+                body.get("operation_id"),
+                priority=body.get("priority", "normal"),
+                priority_reason=body.get("priority_reason"),
             )
         elif action == "wait":
             timeout_s = body.get("timeout_s", 30.0)
@@ -10843,6 +10863,24 @@ class Handler(BaseHTTPRequestHandler):
             payload["pending_commands"] = self.state.pending_for_owner(
                 client.session_id
             )
+            if payload.get("audit_fault") is not None:
+                # b01b: tell the client whether this fault is one the daemon
+                # repairs by itself, and when. Unknown reads fail closed.
+                from dayz_mcp import coordination_auto_repair
+
+                try:
+                    payload["audit_fault_auto_repair"] = (
+                        coordination_auto_repair.auto_repair_verdict(
+                            self.state, fresh=True
+                        )
+                    )
+                except Exception:
+                    payload["audit_fault_auto_repair"] = {
+                        "eligible": False,
+                        "reason": "verdict_failed",
+                        "in_s": None,
+                        "fault_id": None,
+                    }
             wait_flag = body.get("box_wait") is True
             done_flag = body.get("box_wait_done") is True
             claim_flag = body.get("box_wait_claim") is True
@@ -10864,6 +10902,19 @@ class Handler(BaseHTTPRequestHandler):
                     client, start_ticket, operation_id=lease_id
                 )
             if wait_flag or done_flag or claim_flag or ticket:
+                # The level is validated like every other queue entry: a
+                # non-string (a list, a dict), a level this build does not know,
+                # or a ``high`` without its reason is ``bad_args``, never a
+                # silent normal turn.
+                try:
+                    box_priority, box_priority_reason = validate_ticket_priority(
+                        body.get("box_priority", "normal"),
+                        body.get("box_priority_reason"),
+                        allow_missing=False,
+                    )
+                except ValueError:
+                    self._json(400, {"error": "bad_args"})
+                    return
                 try:
                     payload.update(
                         coordination.box_wait_touch(
@@ -10871,6 +10922,8 @@ class Handler(BaseHTTPRequestHandler):
                             ticket,
                             done=done_flag,
                             claim=claim_flag,
+                            priority=box_priority,
+                            priority_reason=box_priority_reason,
                         )
                     )
                 except OSError:
@@ -11199,6 +11252,106 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._json(400, {"error": "bad_args"})
 
+    def _handle_renew_native_launcher(
+        self, body: dict[str, object], reason: str
+    ) -> None:
+        """POST /admin/renew-native-launcher: rebuild and replace under a lock.
+
+        Runs on this handler's thread. The daemon is a ThreadingHTTPServer and
+        one renewal at a time is exactly what the registry lock enforces; a
+        second request waits on that lock and finds the bundle already fresh.
+        """
+        if body.get("confirmation") != _RENEW_CONFIRMATION:
+            self._json(403, {"error": "confirmation_required"})
+            return
+        dry_run = body.get("dry_run", False)
+        if not isinstance(dry_run, bool):
+            self._json(400, {"error": "invalid_dry_run"})
+            return
+
+        generation = getattr(self.state, "daemon_generation", None)
+
+        def audit(event: dict[str, object]) -> None:
+            record = dict(event)
+            if isinstance(generation, str) and generation:
+                record["daemon_generation"] = generation
+            writer = getattr(self.state, "audit_writer", None)
+            write = getattr(writer, "write", None)
+            if not callable(write):
+                return
+            try:
+                write(record)
+            except Exception:
+                # Best effort by contract: audit never decides a renewal.
+                pass
+
+        try:
+            result = native_bundle_renewal.renew(
+                reason=reason.strip(),
+                dry_run=dry_run,
+                session=lambda: _renewal_session_blocker(
+                    self.state, body.get("identity")
+                ),
+                audit=audit,
+            )
+        except native_bundle_renewal.RenewalRefused as refused:
+            reason = _renewal_wire_token(refused.reason, "renewal_refused")
+            self._json(
+                409,
+                {
+                    "status": "refused",
+                    "reason": reason,
+                    "drifted_count": len(refused.drifted),
+                    # Basenames only: the body crosses the wire.
+                    "drifted": [
+                        str(item.get("rel")) for item in refused.drifted
+                    ],
+                    "next_step": _renewal_next_step(reason),
+                },
+            )
+            return
+        except native_bundle_renewal.RenewalIncomplete as incomplete:
+            reason = _renewal_wire_token(incomplete.reason, "replace_incomplete")
+            self._json(
+                503,
+                {
+                    "status": "incomplete",
+                    "reason": reason,
+                    "phase": incomplete.phase,
+                    "before": incomplete.before,
+                    "after": incomplete.after,
+                    "next_step": (
+                        "The bundle is new and the registry still names the old "
+                        "one. Rerun replace-dayz-test-v1 --expected-sha256 "
+                        f"{incomplete.after or incomplete.before} with the "
+                        "exclusive lock free (no live run)."
+                    ),
+                },
+            )
+            return
+        except Exception as error:
+            # A lock timeout, an unreadable registry or anything else this
+            # handler did not foresee: answer with a token, never drop the
+            # connection. The local text stays in the daemon log.
+            self._log(
+                f"HTTP_ADMIN renew-native-launcher error "
+                f"type={type(error).__name__}"
+            )
+            self._json(
+                500,
+                {
+                    "status": "failed",
+                    "reason": "renewal_failed",
+                    "next_step": (
+                        "Read the daemon log for the local detail, then retry "
+                        "launcher_renew or the manual recipe in "
+                        "tools/README-mcp.md step 9."
+                    ),
+                },
+            )
+            return
+        self._json(200, result)
+
     def _handle_admin(self, action: str) -> None:
         # B4 round 2: /admin/reconcile and
         # /admin/lifecycle-recovery-repair are external HTTP entry points
@@ -11218,6 +11371,9 @@ class Handler(BaseHTTPRequestHandler):
         reason = body.get("reason")
         if not isinstance(reason, str) or not reason.strip():
             self._json(400, {"error": "invalid_reason"})
+            return
+        if action == "renew-native-launcher":
+            self._handle_renew_native_launcher(body, reason)
             return
         if action == "audit-repair":
             fault_id = body.get("fault_id")
@@ -11628,9 +11784,226 @@ def _repair_lifecycle_recovery_fault(
     return 200, {"repaired": True, "fault_id": fault_id}
 
 
+_RENEWAL_NEXT_STEPS = {
+    "already_fresh": "Nothing to renew: every sealed external matches. Retry dayz_test_run.",
+    "no_signer_baseline": (
+        "No signer baseline exists for this bundle yet. Run dayz_test_run once "
+        "against the current installed bundle: a successful load records every "
+        "external's signer, so the next Steam update can be renewed automatically."
+    ),
+    "signer_unknown": (
+        "The drifted file has no baseline row (a bundle installed before this "
+        "feature, or a file added to the closure). Use the manual recipe in "
+        "tools/README-mcp.md step 9: build_native_launcher.py --offline "
+        "--verify-reproducible, then replace-dayz-test-v1 --expected-sha256 <sha>."
+    ),
+    "signer_changed": (
+        "The file is signed by someone else than when it was sealed. Treat it as "
+        "a third-party change in the Steam tree: inspect the file, then rebuild "
+        "and replace by hand if it is legitimate."
+    ),
+    "signature_appeared": "A previously unsigned file is now signed; inspect it and renew by hand.",
+    "signature_missing": "A previously signed file is now unsigned; inspect it and renew by hand.",
+    "file_volatile": "The file changed between two reads (Steam is writing). Retry once the update finished.",
+    "external_not_regular": (
+        "An external (or a directory above it) is a link, a junction or a "
+        "hardlink: that is not the sealed closure. Restore the Tools tree and "
+        "rebuild by hand."
+    ),
+    "signer_probe_failed": (
+        "The signature of a drifted file could not be read (locked, corrupt or "
+        "WinVerifyTrust failed). Close whatever holds it and retry; if it "
+        "persists, rebuild and replace by hand."
+    ),
+    "source_changed": (
+        "A module the launcher packages changed on disk (not just the four "
+        "source pins): this is a deploy, rebuild and replace by hand."
+    ),
+    "source_pins_stale": "A sealed source module changed: this is a deploy, rebuild and replace by hand.",
+    "builder_changed": "build_native_launcher.py changed: rebuild and replace by hand.",
+    "dependency_lock_changed": "dependency-lock.json changed: rebuild and replace by hand.",
+    "sources_changed": "src/app_main.py or src/launcher.cpp changed: rebuild and replace by hand.",
+    "policy_changed": "The host launcher policy no longer seals this bundle's request policy: review launcher-policy.json and redeploy by hand.",
+    "external_set_changed": "The sealed external set no longer matches the Tools tree (AddonBuilder directory moved?). Re-seal with the builder by hand.",
+    "addon_builder_dir_invalid": "The sealed AddonBuilder directory cannot be resolved; fix DayZ Tools and rebuild by hand.",
+    "cpython_cache_missing_or_drifted": "The embedded CPython cache is missing or drifted and renewal never downloads: restore the cache, then retry.",
+    "toolchain_unavailable": "The MSVC/SDK toolchain in dependency-lock.json is missing: relock the toolchain on this machine, then retry.",
+    "session_active": "A run is live: stop it (dayz_test_stop) and retry.",
+    "lease_held_by_other_session": "Another session holds the lease: wait for it to release, then retry.",
+    "bundle_in_use": "Another process holds the installed bundle: close it and retry.",
+    "cooling_down": "A renewal attempt failed moments ago: wait two minutes and retry.",
+    "build_failed": "The offline build failed; the previous bundle and registry are untouched. Check the builder output, then retry.",
+    "build_timeout": "The build exceeded its time budget; the previous bundle and registry are untouched. Retry.",
+    "manifest_unreadable": "The installed closure manifest cannot be read: restore the bundle from a known-good build.",
+    "manifest_invalid": "The installed closure manifest is not one this loader accepts: restore the bundle from a known-good build.",
+    "build_contract_invalid": "The installed build-contract.json is unreadable: restore the bundle from a known-good build.",
+}
+_RENEWAL_DEFAULT_NEXT_STEP = (
+    "Renewal refused; nothing was built. Use the manual recipe in "
+    "tools/README-mcp.md step 9."
+)
+
+
+def _renewal_wire_token(value: object, fallback: str) -> str:
+    """A bare identifier for the HTTP body; anything else becomes ``fallback``.
+
+    The bodies cross the wire, so a reason that could hold a host path (an
+    ``OSError`` text, for instance) is never serialized as it is.
+    """
+    if isinstance(value, str) and value.isascii() and value.isidentifier():
+        return value
+    return fallback
+
+
+def _renewal_next_step(reason: str) -> str:
+    return _RENEWAL_NEXT_STEPS.get(reason, _RENEWAL_DEFAULT_NEXT_STEP)
+
+
+def _renewal_session_blocker(
+    state: ServerState, identity: object
+) -> str | None:
+    """``session_active``/``lease_held_by_other_session`` or None.
+
+    A live run blocks unconditionally: the tool holds the shared registry lock
+    for the whole run, and the replace needs the exclusive one. A lease with no
+    run only blocks when it belongs to a different session -- the caller's own
+    lease is what a dayz_test_run between acquire and launch looks like, and
+    refusing it would make the retry inside that same call impossible.
+    """
+    session_id = None
+    if isinstance(identity, dict):
+        raw = identity.get("session_id")
+        if isinstance(raw, str) and raw:
+            session_id = raw[:12]
+    lifecycle = getattr(state, "lifecycle", None)
+    if lifecycle is not None:
+        try:
+            public = lifecycle.public_status()
+        except Exception:
+            return "session_active"
+        runs = public.get("runs") if isinstance(public, dict) else None
+        if runs:
+            return "session_active"
+    coordination = getattr(state, "coordination", None)
+    if coordination is not None:
+        try:
+            snapshot = coordination.snapshot_payload()
+        except Exception:
+            return "lease_held_by_other_session"
+        if not isinstance(snapshot, dict):
+            return "lease_held_by_other_session"
+        # Every slot a lease can sit in: during a provisional grant the active
+        # slot is empty and the lease lives in "granting", and a releasing lease
+        # is still the previous session's.
+        for slot in ("active", "granting", "releasing"):
+            lease = snapshot.get(slot)
+            if not isinstance(lease, dict) or not lease.get("lease_id"):
+                continue
+            owner = lease.get("session")
+            if not session_id or owner != session_id:
+                return "lease_held_by_other_session"
+        if snapshot.get("handoff_pending"):
+            # The lease is mid-handoff and the snapshot cannot say whose: the
+            # replace needs the registry to itself, so refuse.
+            return "lease_held_by_other_session"
+    return None
+
+
+def _catch_up_coordination_snapshot(coordinator: object) -> None:
+    """Persist the current (still faulted) state so revisions agree again.
+
+    An unattended repair that aborts leaves the fault latched. If the reason
+    was a foreign `_bump_revision_locked`, the durable snapshot lags and
+    condition 6 would refuse forever; writing the unchanged state once makes
+    the next tick eligible. Best effort, never raises.
+    """
+
+    catch_up = getattr(coordinator, "catch_up_snapshot", None)
+    if not callable(catch_up):
+        return
+    try:
+        catch_up()
+    except Exception:
+        return
+
+
+def _previous_fault_evidence(marker: dict[str, object]) -> dict[str, object]:
+    """The invariant part of the fault, for the automatic repair's audit row.
+
+    Deliberately not the whole marker: a resumed repair loads it in another
+    state (`fault` -> `repairing`), and `JsonlAuditWriter.write_once` fails
+    closed when the same event id carries a different core. These fields do
+    not change across attempts.
+
+    P1-4: `failure` is NOT here. `recover_coordination_startup` rewrites it to
+    `repair_failed` when the daemon died with a `repaired` marker, so a crashed
+    repair would retry `:auto` with a different core and fail forever with
+    `audit_event_id_conflict`. The reason and conditions of the attempt still
+    identify who/why; the mutable failure does not belong in the core.
+    """
+
+    client = marker.get("client")
+    return {
+        "fault_id": marker.get("fault_id"),
+        "operation": marker.get("operation"),
+        "lease_id": marker.get("lease_id"),
+        "ticket_id": marker.get("ticket_id"),
+        "session": client.get("session") if isinstance(client, dict) else None,
+        "armed_at_utc": marker.get("armed_at_utc"),
+    }
+
+
 def _repair_coordination_audit_fault(
-    state: ServerState, fault_id: str
+    state: ServerState,
+    fault_id: str,
+    *,
+    auto_check: Callable[[], dict[str, object]] | None = None,
+    auto_evidence: dict[str, object] | None = None,
+    rearm: Callable[[object, str, str], None] | None = None,
 ) -> tuple[int, dict[str, object]]:
+    """P2-1: the automatic tick and the manual CLI share one serialization.
+
+    Both paths drive the same marker transitions and the same finalize. Without
+    this lock an automatic re-arm could undo a manual `state="repaired"` in the
+    window between its persist and its clear.
+    """
+
+    lock = getattr(state, "_repair_lock", None)
+    if lock is None:
+        return _repair_coordination_audit_fault_locked(
+            state,
+            fault_id,
+            auto_check=auto_check,
+            auto_evidence=auto_evidence,
+            rearm=rearm,
+        )
+    with lock:
+        return _repair_coordination_audit_fault_locked(
+            state,
+            fault_id,
+            auto_check=auto_check,
+            auto_evidence=auto_evidence,
+            rearm=rearm,
+        )
+
+
+def _repair_coordination_audit_fault_locked(
+    state: ServerState,
+    fault_id: str,
+    *,
+    auto_check: Callable[[], dict[str, object]] | None = None,
+    auto_evidence: dict[str, object] | None = None,
+    rearm: Callable[[object, str, str], None] | None = None,
+) -> tuple[int, dict[str, object]]:
+    """Repair a latched coordination audit fault.
+
+    ``auto_check`` is set only by the daemon's unattended repair (b01b): it
+    re-runs the whole condition verdict before the marker moves and again
+    before the terminal CAS, so a lease, a run or a revision that appears in
+    between aborts the attempt. Otherwise this is the manual `admin_cli`
+    path, unchanged.
+    """
+
     coordinator = state.coordination
     store = state.coordination_fault_store
     writer = state.audit_writer
@@ -11642,6 +12015,28 @@ def _repair_coordination_audit_fault(
     expected_revision = coordinator.expected_repair_snapshot_revision(fault_id)
     if expected_revision is None:
         return 409, {"error": "audit_fault_mismatch"}
+
+    def auto_refusal() -> tuple[int, dict[str, object]] | None:
+        """Re-run the unattended verdict, or None when there is no auto path."""
+
+        if auto_check is None:
+            return None
+        try:
+            verdict = auto_check()
+        except Exception:
+            verdict = {"eligible": False, "reason": "verdict_failed"}
+        if verdict.get("eligible") is True:
+            return None
+        reason = verdict.get("reason")
+        return 409, {
+            "error": "auto_repair_refused",
+            "reason": reason if isinstance(reason, str) and reason else "refused",
+            "fault_id": fault_id,
+        }
+
+    refused = auto_refusal()
+    if refused is not None:
+        return refused
     try:
         marker, marker_sha = store.load_with_sha()
         if (
@@ -11691,6 +12086,28 @@ def _repair_coordination_audit_fault(
                     expected_snapshot_revision=expected_revision,
                 )
                 marker, marker_sha = store.load_with_sha()
+            # b01b: the second pass, after the compensation audit and its CAS.
+            # A run, a lease, a claim or a revision can appear between this
+            # point and the terminal CAS; the finalize re-checks once more
+            # under the coordination lock.
+            refused = auto_refusal()
+            if refused is not None:
+                _catch_up_coordination_snapshot(coordinator)
+                return refused
+            if auto_evidence is not None:
+                writer.write_once(
+                    f"{fault_id}:auto",
+                    {
+                        "event": "coordination_audit_auto_repair",
+                        "reason": "auto_audit_repair",
+                        "duration_s": 0.0,
+                        "decision": "eligible",
+                        "fault_id": fault_id,
+                        "actor": "auto",
+                        "conditions": list(auto_evidence.get("conditions") or ()),
+                        "previous_fault": _previous_fault_evidence(marker),
+                    },
+                )
             writer.write_once(
                 f"{fault_id}:repaired",
                 {
@@ -11728,8 +12145,42 @@ def _repair_coordination_audit_fault(
                     expected_snapshot_revision=current_expected,
                 )
                 marker, marker_sha = store.load_with_sha()
-            if coordinator.finalize_audit_repair(marker, marker_sha):
+            precondition = None
+            if auto_check is not None:
+
+                def precondition() -> str | None:
+                    # P1-1: re-run the whole verdict inside the coordination
+                    # lock, immediately before mutating. It re-reads the box
+                    # without the 1.5 s cache, the shared claim, the manifest
+                    # rows, the pending commands and the coordinator-side
+                    # conditions (lease, handoff, revision). Anything that
+                    # appeared after the last out-of-lock pass aborts here,
+                    # with the marker untouched.
+                    try:
+                        verdict = auto_check()
+                    except Exception:
+                        return "verdict_failed"
+                    if verdict.get("eligible") is True:
+                        return None
+                    reason = verdict.get("reason")
+                    return reason if isinstance(reason, str) and reason else "refused"
+
+            if coordinator.finalize_audit_repair(
+                marker, marker_sha, precondition=precondition
+            ):
                 return 200, {"repaired": True, "fault_id": fault_id}
+            if auto_check is not None:
+                # The terminal CAS happened but the snapshot was not written.
+                # `fault` (not `repaired`) is the state the next tick resumes.
+                if rearm is not None:
+                    # P2-1: only our own attempt's SHA is re-armed.
+                    rearm(store, fault_id, marker_sha)
+                blocked = auto_refusal()
+                # Now the durable snapshot catches up with the still-latched
+                # fault, so the next tick is eligible again instead of stuck.
+                _catch_up_coordination_snapshot(coordinator)
+                if blocked is not None:
+                    return blocked
             return 503, {
                 "error": "audit_repair_cleanup_pending",
                 "fault_id": fault_id,

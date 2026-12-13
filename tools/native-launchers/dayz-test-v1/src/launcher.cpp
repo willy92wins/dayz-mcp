@@ -1111,13 +1111,17 @@ bool EndsWithBundlePath(const wchar_t* path, const wchar_t* suffix) {
 }
 
 // The sealed closure is the only AddonBuilder the broker may start. Zero matches
-// and more than one match both refuse; there is no C: fallback.
+// and more than one match both refuse; there is no C: fallback. The closure
+// holds exactly one AddonBuilder.exe, in whichever Tools-relative directory
+// the seal chose (Bin\AddonBuilder by default, e.g. Bin\AddonBuilder\real
+// when DAYZ_ADDON_BUILDER_DIR sealed the real toolchain), so the basename
+// plus the uniqueness check below pin it (fb-20261207-185020-d3ce).
 const ClosureEntry* SealedAddonBuilderEntry() {
     const ClosureEntry* found = nullptr;
     for (DWORD index = 0; index < kClosureEntryCount; ++index) {
         const ClosureEntry& entry = kClosureEntries[index];
         if (entry.kind != ClosureKind::EXTERNAL || entry.path == nullptr ||
-            !EndsWithBundlePath(entry.path, L"\\Bin\\AddonBuilder\\AddonBuilder.exe")) {
+            !EndsWithBundlePath(entry.path, L"\\AddonBuilder.exe")) {
             continue;
         }
         if (found != nullptr) return nullptr;

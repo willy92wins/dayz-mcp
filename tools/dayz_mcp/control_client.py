@@ -16,10 +16,14 @@ from typing import Awaitable, Callable, Iterator
 from dayz_mcp import accredited_daemon_transport as transport
 from dayz_mcp import daemon_credential, host_config, window_foreground
 from dayz_mcp.daemon_policy_contract import AccreditedDaemonPolicy
-from dayz_mcp.session_coordination import public_audit_stage
+from dayz_mcp.session_coordination import public_audit_stage, validate_ticket_priority
 
 
 _monotonic = time.monotonic
+
+# The confirmation the daemon's /admin/renew-native-launcher demands; the same
+# literal is checked in loopback and in native_bundle_renewal.CONFIRMATION.
+RENEW_CONFIRMATION = "RENEW dayz-test-v1"
 
 
 def _revalidation_sleep(seconds: float) -> None:
@@ -358,6 +362,8 @@ class ControlClient:
         path: str,
         payload: dict[str, object],
         timeout_s: float,
+        *,
+        accept_status: frozenset[int] | None = None,
     ) -> dict[str, object]:
         allow_stale_policy = self._h14_stale_allowed(path)
         try:
@@ -476,7 +482,9 @@ class ControlClient:
                 http_bytes_sent=1,
             ) from None
         response = _decode_body(response_body)
-        if status not in (200, 202):
+        if status not in (200, 202) and not (
+            accept_status is not None and status in accept_status
+        ):
             hint = response.get("hint")
             verified = (
                 _verified_error_body(response)
@@ -633,6 +641,37 @@ class ControlClient:
             payload["lease_token"] = token
         return await self._session_call("/lifecycle/reap", payload)
 
+    async def renew_native_launcher(
+        self,
+        *,
+        reason: str,
+        dry_run: bool = False,
+        timeout_s: float = 900.0,
+    ) -> dict[str, object]:
+        """Ask the daemon to rebuild and re-seal the launcher bundle.
+
+        The long timeout is deliberate: a reproducible offline build takes tens
+        of seconds, far past the normal control budget. A refusal (409) and an
+        incomplete transition (503) are answers, not transport errors, so their
+        bodies are returned like a 200 -- the caller decides from ``status``.
+        """
+        payload = {
+            "identity": self.identity.to_payload(),
+            "reason": reason,
+            "confirmation": RENEW_CONFIRMATION,
+            "dry_run": bool(dry_run),
+        }
+        return await asyncio.to_thread(
+            self._request_once,
+            "/admin/renew-native-launcher",
+            payload,
+            timeout_s,
+            # 500 too: the handler answers every unexpected failure with a JSON
+            # token instead of dropping the connection, and that reason is more
+            # useful to the caller than a transport error.
+            accept_status=frozenset({200, 409, 500, 503}),
+        )
+
     def _bad_session_response(self) -> None:
         raise ControlClientError(
             "daemon_bad_session_response",
@@ -743,9 +782,20 @@ class ControlClient:
             self.active_operation_id = operation_id
             self.state = "NEW"
 
-    async def session_acquire(self, purpose: str) -> dict[str, object]:
+    async def session_acquire(
+        self,
+        purpose: str,
+        priority: str | None = None,
+        priority_reason: str | None = None,
+    ) -> dict[str, object]:
         if not isinstance(purpose, str) or not purpose:
             raise ValueError("invalid_session_purpose")
+        try:
+            priority, priority_reason = validate_ticket_priority(
+                priority, priority_reason
+            )
+        except ValueError as error:
+            raise ValueError(str(error)) from error
         returned = False
         primary: BaseException | None = None
         async with self._transition_lock:
@@ -800,9 +850,16 @@ class ControlClient:
                 operation_id = str(uuid.uuid4())
                 self._begin_operation(operation_id)
             try:
+                acquire_payload: dict[str, object] = {
+                    "purpose": purpose,
+                    "operation_id": operation_id,
+                    "priority": priority,
+                }
+                if priority_reason is not None:
+                    acquire_payload["priority_reason"] = priority_reason
                 response = await self._session_call(
                     "/session/acquire",
-                    {"purpose": purpose, "operation_id": operation_id},
+                    acquire_payload,
                 )
                 if has_existing_session:
                     with self._state_lock:
@@ -1124,9 +1181,18 @@ class ControlClient:
         max_wait_s: float | None = None,
         progress_cb: Callable[[float, float | None, str | None], Awaitable[None]]
         | None = None,
+        *,
+        priority: str | None = None,
+        priority_reason: str | None = None,
     ) -> dict[str, object]:
         if not isinstance(purpose, str) or not purpose:
             raise ValueError("invalid_session_purpose")
+        try:
+            priority, priority_reason = validate_ticket_priority(
+                priority, priority_reason
+            )
+        except ValueError as error:
+            raise ValueError(str(error)) from error
         if max_wait_s is not None and (
             not isinstance(max_wait_s, (int, float))
             or isinstance(max_wait_s, bool)
@@ -1142,9 +1208,16 @@ class ControlClient:
             await self._reconcile_idle_session_locked()
             self._begin_operation(operation_id)
             try:
+                enqueue_payload: dict[str, object] = {
+                    "purpose": purpose,
+                    "operation_id": operation_id,
+                    "priority": priority,
+                }
+                if priority_reason is not None:
+                    enqueue_payload["priority_reason"] = priority_reason
                 response = await self._session_call(
                     "/session/enqueue",
-                    {"purpose": purpose, "operation_id": operation_id},
+                    enqueue_payload,
                 )
                 ticket = response.get("ticket")
                 if (
@@ -1174,6 +1247,13 @@ class ControlClient:
                     if max_wait_s is None
                     else started + float(max_wait_s)
                 )
+                # d364: one, and only one, client-side retry for the 409 a
+                # grant compensation answers. The compensation requeued this
+                # same ticket at the head of its level, so the retry is another
+                # wait on the same ticket; a second conflict raises and the
+                # finally path cancels the operation as before.
+                retried_coordination_changed = False
+                first_error: ControlClientError | None = None
                 while True:
                     if deadline is None:
                         wait_slice = 30.0
@@ -1186,11 +1266,31 @@ class ControlClient:
                                 http_bytes_sent=1,
                             )
                         wait_slice = min(30.0, remaining)
-                    response = await self._session_call(
-                        "/session/wait",
-                        {"ticket": ticket, "timeout_s": wait_slice},
-                        timeout_s=max(5.0, wait_slice + 1.0),
-                    )
+                    try:
+                        response = await self._session_call(
+                            "/session/wait",
+                            {"ticket": ticket, "timeout_s": wait_slice},
+                            timeout_s=max(5.0, wait_slice + 1.0),
+                        )
+                    except ControlClientError as error:
+                        # P3-2: the ticket was already consumed (the first 409
+                        # came from a wait that had the lease in `active`), so
+                        # the retry answers `ticket_invalid`. Do not let that
+                        # mask the original conflict: the first error is the
+                        # one the caller sees, as before the retry.
+                        if (
+                            error.code == "ticket_invalid"
+                            and retried_coordination_changed
+                            and first_error is not None
+                        ):
+                            raise first_error
+                        if error.code != "coordination_changed":
+                            raise
+                        if retried_coordination_changed:
+                            raise
+                        first_error = error
+                        retried_coordination_changed = True
+                        continue
                     self._validate_request_bound_wait_response(
                         response,
                         ticket=ticket,

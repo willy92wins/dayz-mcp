@@ -345,7 +345,7 @@ class SharedBoxQueueF3(unittest.TestCase):
                     lock.__exit__(None, None, None)
                     print("released", flush=True)
                 elif role == "join":
-                    def mutator(document):
+                    def mutator(document, high):
                         document["entries"].append({
                             "ticket": "from-child",
                             "kind": "mcp",
@@ -1169,7 +1169,7 @@ class SharedBoxQueueF3(unittest.TestCase):
         # The PC that runs this can have a real queue, so the check is that nothing in it is opened.
         with patch("dayz_mcp.server_cli.open_lock_file") as opened, self.assertRaises(OSError):
             queue.locked_update(
-                lambda document: (document, {"write": True}),
+                lambda document, high: (document, {"write": True}),
                 now=1.0,
                 root=real,
             )

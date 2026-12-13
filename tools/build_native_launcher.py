@@ -28,7 +28,16 @@ from dayz_mcp.dayz_test_request import (
     _valid_string_list,
 )
 from dayz_mcp.dayz_test_worker import valid_extra_args, valid_retail_server_executable
-from dayz_mcp.dayz_tools_paths import external_file_paths, require_dayz_layout
+from dayz_mcp.dayz_tools_paths import (
+    ADDON_BUILDER_DIR_ENV,
+    ADDON_BUILDER_TREE_FILES,
+    addon_builder_dir_posix,
+    external_file_paths,
+    parse_addon_builder_dir,
+    require_dayz_layout,
+    tools_relative_files,
+    validate_addon_builder_dir,
+)
 
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -85,8 +94,70 @@ PACKAGED_MODULES = (
     "win32_fileinfo.py",
     "dayz_test_attestation.py",
 )
+def _sealed_addon_builder_dir() -> tuple[str, ...]:
+    """The seal-time AddonBuilder directory recorded in the manifest.
+
+    Syntactic parse only; ``external_files`` does the filesystem checks
+    (reparse points, AddonBuilder.exe present) against the resolved layout.
+    """
+    return parse_addon_builder_dir(os.environ.get(ADDON_BUILDER_DIR_ENV))
+
+
+# The last seal choice captured by _seal_choice, with the closure it made.
+# _manifest reuses it when the files it is sealing are exactly those, so the
+# directory written to the manifest is the one the closure was built from
+# even if the environment changed in between (test seams mock
+# external_files; production always goes through _seal_choice).
+_LAST_SEAL: tuple[tuple[str, ...], tuple[Path, ...]] | None = None
+
+
+def _seal_choice() -> tuple[tuple[str, ...], tuple[Path, ...]]:
+    """One read of DAYZ_ADDON_BUILDER_DIR, one validation, one closure.
+
+    The same tuple serves the external closure and the manifest's
+    ``addon_builder_dir``; reading the variable twice could register one
+    directory while sealing another's files.
+    """
+    global _LAST_SEAL
+    raw = os.environ.get(ADDON_BUILDER_DIR_ENV)
+    chosen = parse_addon_builder_dir(raw)
+    explicit = raw is not None and not (type(raw) is str and not raw.strip())
+    layout = require_dayz_layout(addon_builder_dir=chosen)
+    resolved = (
+        validate_addon_builder_dir(chosen, tools_root=layout.tools)
+        if explicit
+        else chosen
+    )
+    files = external_file_paths(layout, addon_builder_dir=resolved)
+    _check_addon_builder_tree(layout.tools, resolved, files)
+    _LAST_SEAL = (resolved, files)
+    return resolved, files
+
+
+def _check_addon_builder_tree(
+    tools_root: Path, sealed_dir: tuple[str, ...], files: tuple[Path, ...]
+) -> None:
+    """Every AddonBuilder tree entry of the closure is under the sealed dir."""
+    tree_root = tools_root.joinpath(*sealed_dir)
+    expected = tuple(
+        tools_root.joinpath(*parts)
+        for parts in tools_relative_files(sealed_dir)[: len(ADDON_BUILDER_TREE_FILES)]
+    )
+    if tuple(files[: len(expected)]) != expected:
+        raise ValueError("addon_builder_dir_invalid:tree_mismatch")
+    for path in expected:
+        if os.path.normcase(str(path)).startswith(
+            os.path.normcase(str(tree_root)) + os.sep
+        ) is False:
+            raise ValueError("addon_builder_dir_invalid:tree_mismatch")
+
+
 def external_files() -> tuple[Path, ...]:
-    return external_file_paths(require_dayz_layout())
+    # Seal-time only: DAYZ_ADDON_BUILDER_DIR chooses the AddonBuilder tree
+    # here and nowhere else. The layout marker is that tree's exe, so a
+    # Tools root whose chosen directory has no exe is not found, and
+    # validate_addon_builder_dir rejects reparse points on the way.
+    return _seal_choice()[1]
 
 
 class _FILE_ATTRIBUTE_TAG_INFO(ctypes.Structure):
@@ -871,10 +942,23 @@ def _manifest(staging: Path) -> dict[str, object]:
         key=lambda path: path.relative_to(staging).as_posix().casefold(),
     )
     entries = [_bundle_entry(path, staging) for path in bundle_files]
-    entries.extend(_external_entry(path) for path in external_files())
+    externals = external_files()
+    entries.extend(_external_entry(path) for path in externals)
     entries.sort(key=lambda item: (item["kind"], str(item["path"]).casefold()))
     hashes = {name: _sha256(TOOLS_DIR / "dayz_mcp" / name) for name in PACKAGED_MODULES}
+    # The directory of the closure just built, from the single seal-time
+    # capture; only a mocked external_files (test seam) falls back to a
+    # fresh parse, because then _seal_choice never ran for these files.
+    sealed_dir = (
+        _LAST_SEAL[0]
+        if _LAST_SEAL is not None and _LAST_SEAL[1] == tuple(externals)
+        else _sealed_addon_builder_dir()
+    )
     return {
+        # Recorded beside the entries and covered by the manifest hash the
+        # PE embeds: runtime reads the AddonBuilder directory from here,
+        # never from DAYZ_ADDON_BUILDER_DIR (fb-20261207-185020-d3ce).
+        "addon_builder_dir": addon_builder_dir_posix(sealed_dir),
         "bundle_id": BUNDLE_ID,
         "dayz_test_readiness_sha256": hashes["dayz_test_readiness.py"],
         "dayz_test_request_sha256": hashes["dayz_test_request.py"],
@@ -1028,6 +1112,39 @@ def _pe_contract(path: Path) -> None:
         raise ValueError("pe_machine")
 
 
+def _check_manifest_addon_builder_tree(manifest: dict[str, object]) -> None:
+    """Before publishing: the tree entries sit under the registered directory.
+
+    The Tools root is the prefix of the sealed AddonBuilder.exe entry; every
+    file of ADDON_BUILDER_TREE_FILES must be sealed under that root and the
+    registered directory, and no other AddonBuilder.exe may be sealed.
+    """
+    sealed = parse_addon_builder_dir(manifest.get("addon_builder_dir"))
+    entries = manifest.get("entries")
+    if type(entries) is not list:
+        raise ValueError("closure_addon_builder_tree_mismatch")
+    external = [
+        str(item.get("path"))
+        for item in entries
+        if type(item) is dict and item.get("kind") == "external" and type(item.get("path")) is str
+    ]
+    exe_suffix = "\\" + "\\".join((*sealed, "AddonBuilder.exe"))
+    exe_entries = [path for path in external if os.path.normcase(path).endswith(os.path.normcase(exe_suffix))]
+    if len(exe_entries) != 1:
+        raise ValueError("closure_addon_builder_tree_mismatch")
+    tools_root = exe_entries[0][: -len(exe_suffix)]
+    if not tools_root:
+        raise ValueError("closure_addon_builder_tree_mismatch")
+    folded_external = {os.path.normcase(path) for path in external}
+    for parts in tools_relative_files(sealed)[: len(ADDON_BUILDER_TREE_FILES)]:
+        expected = tools_root + "\\" + "\\".join(parts)
+        if os.path.normcase(expected) not in folded_external:
+            raise ValueError("closure_addon_builder_tree_mismatch")
+    for path in external:
+        if os.path.normcase(os.path.basename(path)) == os.path.normcase("AddonBuilder.exe") and os.path.normcase(path) != os.path.normcase(exe_entries[0]):
+            raise ValueError("closure_addon_builder_tree_mismatch")
+
+
 def verify_bundle(
     bundle: Path,
     *,
@@ -1044,8 +1161,17 @@ def verify_bundle(
         "native_broker_protocol_sha256", "request_policy_sha256",
         "worker_runtime_sha256",
     }
-    if set(manifest) != expected_keys or manifest["format_version"] != 1 or manifest["bundle_id"] != BUNDLE_ID:
+    if set(manifest) not in (expected_keys, expected_keys | {"addon_builder_dir"}) or manifest["format_version"] != 1 or manifest["bundle_id"] != BUNDLE_ID:
         raise ValueError("closure_schema")
+    if "addon_builder_dir" in manifest:
+        sealed_dir = manifest["addon_builder_dir"]
+        if (
+            type(sealed_dir) is not str
+            or addon_builder_dir_posix(parse_addon_builder_dir(sealed_dir))
+            != sealed_dir
+        ):
+            raise ValueError("closure_schema")
+        _check_manifest_addon_builder_tree(manifest)
     expected_bundle: set[str] = set()
     identities: list[tuple[str, str]] = []
     for item in manifest["entries"]:

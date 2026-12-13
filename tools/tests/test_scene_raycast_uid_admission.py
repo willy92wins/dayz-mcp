@@ -238,6 +238,7 @@ class SceneRaycastSurfaceTextTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("or answers a contact past them", text)
         self.assertIn("nor an object that contains from", text)
         self.assertIn("nor a foreign object just off the axis (within the radius)", text)
+        self.assertIn("pos is the centre of the swept sphere at first contact", text)
         self.assertIn("off the axis inside the starting sphere is not covered", text)
         self.assertIn("a second one on the ray is gap_unverified", text)
 

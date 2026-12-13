@@ -58,9 +58,10 @@ from dayz_mcp.control_client import (
     ControlClientError,
     ControlIdentity,
     VerifiedErrorBody,
+    _revalidate_with_sharing_retry,
 )
 from dayz_mcp.accredited_daemon_transport import AccreditedTransportError
-from dayz_mcp.daemon_policy import load_normal_daemon_policy
+from dayz_mcp.daemon_policy import AccreditedDaemonPolicy, load_normal_daemon_policy
 from dayz_mcp.camera_restore import (
     RESTORE_CAMERA_PROBE_CMD,
     RESTORE_NOT_VERIFIED,
@@ -177,12 +178,23 @@ from dayz_mcp.process_lifecycle import (
 )
 from dayz_mcp import session_handoff
 from dayz_mcp.mcp_supervisor import Supervisor
+# Moved out of this module unchanged so the supervised entry can decide the flag
+# before anything heavy is imported (fb-20261209-002217-8986). Imported back so
+# every dayz_mcp.server.<name> keeps resolving to the same object.
+from dayz_mcp.supervisor_entry import (
+    MIN_IDLE_RETIREMENT_S,
+    WORKER_IDLE_RETIREMENT_S,
+    run_supervisor,
+    validate_server_argv,
+)
 from dayz_mcp.session_coordination import (
+    MAX_PRIORITY_REASON_CHARS,
     READ_ONLY_COMMANDS,
     SESSION_TTL_S,
     ClientIdentity,
     command_requires_lease,
     public_audit_stage,
+    validate_ticket_priority,
 )
 from dayz_mcp.steam_preflight import STEAM_APP_VIEW_STALE, observe_app_steam_view
 from dayz_mcp.steam_update_pending import (
@@ -404,6 +416,7 @@ from dayz_mcp.box_occupancy import (
 
 # Import the production lazy closures before freezing their source baseline.
 # These imports bind definitions only; they do not launch or acquire anything.
+from dayz_mcp import coordination_auto_repair  # noqa: F401
 if os.name == "nt":
     from dayz_mcp import native_bundle, native_launcher_backend
 else:
@@ -411,7 +424,7 @@ else:
     # secure_launcher imports as native_launcher_backend, the Steam gate and
     # the Proton client launcher.
     from dayz_mcp import linux_compat, linux_launcher, native_bundle  # noqa: F401
-    from dayz_mcp import linux_build, linux_windows, proton_client, steam_linux  # noqa: F401
+    from dayz_mcp import linux_build, linux_windows, podman_server, proton_client, steam_linux  # noqa: F401
 
     linux_launcher.install_linux_launcher_backend()
 playbook_tool_mod.load_runner()
@@ -596,6 +609,47 @@ def _effective_next_tools(
     )
 
 
+def _audit_fault_next_step(status: dict[str, Any]) -> str | None:
+    """b01b: what to do about a coordination audit_fault, or None.
+
+    A fault the daemon repairs by itself must not send anyone to `admin_cli`;
+    everything else names the exact command (TTY, `--reason`, and the
+    ``REPAIR <fault_id>`` it will ask for) instead of stopping at
+    ``audit_failed``.
+    """
+
+    fault = status.get("audit_fault")
+    if not isinstance(fault, dict):
+        return None
+    fault_id = fault.get("fault_id")
+    name = fault_id if isinstance(fault_id, str) and fault_id else "unknown"
+    verdict = status.get("audit_fault_auto_repair")
+    if isinstance(verdict, dict):
+        if verdict.get("eligible") is True:
+            return (
+                f"Coordination audit fault {name} (operation=grant, box empty): the "
+                "daemon repairs it by itself on the next daemon tick; keep polling "
+                "session_status and do not run admin_cli."
+            )
+        in_s = verdict.get("in_s")
+        if (
+            verdict.get("reason") == "ttl_not_elapsed"
+            and isinstance(in_s, int)
+            and not isinstance(in_s, bool)
+        ):
+            return (
+                f"Coordination audit fault {name} is repaired by itself in {in_s} s "
+                "(the grant's TTL plus the daemon's margin); keep polling "
+                "session_status and do not run admin_cli."
+            )
+    return (
+        f"Coordination audit fault {name} needs a human: no automatic repair applies. "
+        "From tools/, in an interactive console (admin_cli refuses without a TTY), run "
+        'python -m dayz_mcp.admin_cli --daemon-policy normal audit-repair --reason '
+        f'"audit fault repair" and type REPAIR {name} when asked.'
+    )
+
+
 def _profile_ok_next_step(
     result: dict[str, Any],
     cmd: str,
@@ -750,13 +804,6 @@ LIVENESS_STATUS_TIMEOUT_S = 1.0
 # (ClientRuntime._refresh_lease_carrier). Heartbeats and commands the daemon
 # just renewed share it, so a burst does not fsync once per call.
 _CARRIER_REFRESH_S = 5.0
-# A supervised client worker is never retired for idleness sooner than this. Only a
-# call renews the lease (SESSION_TTL_S), so by then it has run out and none has to
-# cross the gap: the next worker finds the carrier older than the lease and refuses
-# it. The 5 s are for a renewal or a carrier write that lands after the answer idle
-# time counts from, as for a call the host cancelled while it ran (inbox d345,
-# reviews F1 and F6 of #255).
-MIN_IDLE_RETIREMENT_S = SESSION_TTL_S + 5.0
 POLL_INTERVAL_S = 0.05
 # Do not long-poll in the last stretch of the caller's budget. wait_ms is
 # chosen on the worker thread from that deadline at the instant the request
@@ -2198,13 +2245,26 @@ class ClientRuntime:
         self._box_join_lock = asyncio.Lock()
         self._allow_stale_policy = False
         selected_registration = registration_name(config.instance_token)
-        daemon_policy = load_normal_daemon_policy(selected_registration)
-        if selected_registration == "dayz-mcp":
-            provenance = host_config.resolve_daemon_provenance()
-        else:
-            provenance = host_config.resolve_daemon_provenance(
-                server_name=selected_registration
-            )
+        daemon_policy: AccreditedDaemonPolicy
+        provenance: host_config.DaemonProvenance
+
+        def _read_host_config() -> None:
+            nonlocal daemon_policy, provenance
+            daemon_policy = load_normal_daemon_policy(selected_registration)
+            if selected_registration == "dayz-mcp":
+                provenance = host_config.resolve_daemon_provenance()
+            else:
+                provenance = host_config.resolve_daemon_provenance(
+                    server_name=selected_registration
+                )
+
+        # A pinned host config is opened with FILE_SHARE_READ only, so a host tool
+        # rewriting its own config fails the first read with ERROR_SHARING_VIOLATION
+        # (32) for a moment. A worker woken after the idle retirement would otherwise
+        # die at startup and leave the session answering worker_died; the retry is the
+        # one ControlClient._request_once already uses, and every other failure still
+        # fails fast (review R1 of 8986).
+        _revalidate_with_sharing_retry(_read_host_config)
         if (
             type(provenance.port) is not int
             or type(config.port) is not int
@@ -2757,9 +2817,22 @@ class ClientRuntime:
             self._control._clear_matching_lease(held_token)
             await self._finish_carrier_io()
 
-    async def session_acquire(self, purpose: str) -> dict[str, Any]:
+    async def session_acquire(
+        self,
+        purpose: str,
+        *,
+        priority: str = "normal",
+        priority_reason: str | None = None,
+    ) -> dict[str, Any]:
+        if priority == "normal" and priority_reason is None:
+            return await self._control_with_lazy_spawn(
+                self._control.session_acquire, purpose
+            )
         return await self._control_with_lazy_spawn(
-            self._control.session_acquire, purpose
+            self._control.session_acquire,
+            purpose,
+            priority=priority,
+            priority_reason=priority_reason,
         )
 
     async def session_wait(
@@ -2780,12 +2853,19 @@ class ClientRuntime:
         max_wait_s: float | None = None,
         progress_cb: Callable[[float, float | None, str | None], Awaitable[None]]
         | None = None,
+        *,
+        priority: str = "normal",
+        priority_reason: str | None = None,
     ) -> dict[str, Any]:
+        extra: dict[str, Any] = {}
+        if priority != "normal" or priority_reason is not None:
+            extra = {"priority": priority, "priority_reason": priority_reason}
         payload = await self._control_with_lazy_spawn(
             self._control.session_acquire_wait,
             purpose,
             max_wait_s=max_wait_s,
             progress_cb=progress_cb,
+            **extra,
         )
         return await self._release_protected_grant(payload)
 
@@ -2875,6 +2955,25 @@ class ClientRuntime:
     async def client_dumps_get(self, run_ids: list[str]) -> dict[str, Any]:
         return await self._control.client_dumps_get(run_ids)
 
+    async def renew_native_launcher(
+        self, *, reason: str, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """Ask the serving daemon to rebuild and re-seal the bundle.
+
+        Deliberately not through ``_control_with_lazy_spawn``: that helper maps
+        every unknown daemon code to ``remote_error``, and a renewal refusal is
+        a named answer (``refused``/``incomplete``) the caller must be able to
+        branch on. The daemon endpoint is the only path: an agent's own process
+        does not share the daemon's registry or %LOCALAPPDATA% tree.
+        """
+        method = getattr(self._control, "renew_native_launcher", None)
+        if not callable(method):
+            raise ToolError("renew_native_launcher_unavailable")
+        try:
+            return await method(reason=reason, dry_run=dry_run)
+        except ControlClientError as error:
+            raise ToolError(error.code) from None
+
     async def http_capture_start(
         self,
         *,
@@ -2917,13 +3016,17 @@ class ClientRuntime:
         done: bool = False,
         claim: bool = False,
         start_ticket: str | None = None,
+        priority: str = "normal",
+        priority_reason: str | None = None,
     ) -> dict[str, Any]:
         """Ask about the box and the place of this session in its queue.
 
         A leave without a ticket takes out the only place of the session. It is
         for a join whose answer was lost, so it is not sent while another call
         has a place, and it never crosses with a join. The place of the lost
-        join then expires by itself.
+        join then expires by itself. ``priority`` is only read on a join: a
+        priority turn is seated ahead of the waiting normal turns (fb-a2fc),
+        and ``priority_reason`` is what its audit keeps.
         """
 
         place = ticket if isinstance(ticket, str) and ticket else None
@@ -2938,6 +3041,10 @@ class ClientRuntime:
             payload["box_wait_claim"] = True
         if isinstance(start_ticket, str) and start_ticket:
             payload["box_start_ticket"] = start_ticket
+        if wait and place is None and priority == "high":
+            payload["box_priority"] = "high"
+            if isinstance(priority_reason, str) and priority_reason:
+                payload["box_priority_reason"] = priority_reason
         join = wait and place is None
         sweep = done and place is None
         try:
@@ -7169,6 +7276,32 @@ def _parse_on_busy(value: object) -> str:
     return str(value)
 
 
+def _parse_ticket_priority(
+    priority: object, priority_reason: object
+) -> tuple[str, str | None]:
+    """(priority, reason) for a queue request, or bad_args.
+
+    A ``high`` request without a short, non-empty reason never reaches the
+    queue: the reason is what the audit ledger keeps for a turn that overtook
+    other waiters (fb-a2fc).
+    """
+    try:
+        return validate_ticket_priority(priority, priority_reason)
+    except ValueError as error:
+        if str(error) == "priority_reason_required":
+            raise ToolError(
+                "bad_args: priority='high' needs a non-empty priority_reason"
+            ) from None
+        if str(error) == "bad_priority_reason":
+            raise ToolError(
+                "bad_args: priority_reason must be a string of at most "
+                f"{MAX_PRIORITY_REASON_CHARS} characters"
+            ) from None
+        raise ToolError(
+            "bad_args: priority must be 'normal' or 'high'"
+        ) from None
+
+
 def _parse_client_start_budget_s(value: object) -> float | None:
     """Validate the startup budget at the WIRE, which is where the frontier is.
 
@@ -7605,8 +7738,15 @@ async def execute_wait_for_box(
     poll_interval_s: float | None = None,
     abort_if: Callable[[dict[str, Any]], object] | None = None,
     until: float | None = None,
+    priority: str = "normal",
+    priority_reason: str | None = None,
 ) -> dict[str, Any]:
     """Wait until the box is free and this waiter is FIFO head.
+
+    ``priority="high"`` joins the shared FIFO ahead of its waiting normal
+    turns (never of a claimed head): the ticket is seated there, and every
+    retry of this wait reuses it. ``priority_reason`` travels with the join and
+    is what the daemon's audit keeps for the turn. It changes nothing else.
 
     Probes under ``tool_lock`` and sleeps outside it, same rule as
     ``wait_for`` / ``ui_dialog``. Does not take a lease and does not
@@ -7710,8 +7850,15 @@ async def execute_wait_for_box(
                     # The lock was held past the end: no join out of budget.
                     return out_of_time()
                 unseen = ticket is None
+                join_kwargs: dict[str, Any] = {"wait": True, "ticket": ticket}
+                if priority == "high":
+                    # Only a priority join names the new keys: a double without
+                    # them keeps working for the default turn.
+                    join_kwargs["priority"] = "high"
+                    if priority_reason is not None:
+                        join_kwargs["priority_reason"] = priority_reason
                 join_task = asyncio.create_task(
-                    client.session_box_status(wait=True, ticket=ticket)
+                    client.session_box_status(**join_kwargs)
                 )
                 try:
                     status = await asyncio.shield(join_task)
@@ -8189,9 +8336,16 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             _registered_tool_names.update(tool.name for tool in await app.list_tools())
         return frozenset(_registered_tool_names)
 
-    async def _session_ticket_open(purpose: str) -> dict[str, Any]:
+    async def _session_ticket_open(
+        purpose: str,
+        priority: str = "normal",
+        priority_reason: str | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(purpose, str) or not purpose.strip():
             raise ToolError("bad_purpose")
+        priority, priority_reason = _parse_ticket_priority(
+            priority, priority_reason
+        )
         client = _client_runtime()
         steam_view = await _observe_steam_app_view()
         steam_update = await _observe_steam_update_pending()
@@ -8199,7 +8353,12 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             return _profile_ok_next_step(
                 _annotate_steam_app_view(
                     _annotate_steam_update_pending(
-                        await client.session_acquire(purpose.strip()), steam_update
+                        await client.session_acquire(
+                            purpose.strip(),
+                            priority=priority,
+                            priority_reason=priority_reason,
+                        ),
+                        steam_update,
                     ),
                     steam_view,
                 ),
@@ -8242,7 +8401,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "Neither holds an HTTP worker. Wait up to retry_after_s before "
             "calling again; about once a second is enough, and do not retry "
             "immediately. op=cancel: cancel this client's exact queued FIFO "
-            "ticket."
+            "ticket. op=open takes priority='high' (default 'normal') to be "
+            "seated ahead of the waiting normal tickets, FIFO among priority "
+            "ones; high needs a short priority_reason, which the audit keeps. "
+            "Nothing is preempted: a live lease or run always ends on its own."
         )
     )
     async def session_ticket(
@@ -8250,6 +8412,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         purpose: str = "",
         ticket: str = "",
         timeout_s: StrictFloat = 30.0,
+        priority: StrictStr = "normal",
+        priority_reason: StrictStr | None = None,
     ) -> dict[str, Any]:
         if op == "open":
             if ticket != "":
@@ -8258,16 +8422,20 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 )
             if timeout_s != 30.0:
                 raise ToolError("bad_args: timeout_s only applies to op=wait")
-            return await _session_ticket_open(purpose)
+            return await _session_ticket_open(purpose, priority, priority_reason)
         if op == "wait":
             if purpose != "":
                 raise ToolError("bad_args: purpose only applies to op=open")
+            if priority != "normal" or priority_reason is not None:
+                raise ToolError("bad_args: priority only applies to op=open")
             return await _session_ticket_wait(ticket, timeout_s)
         if op == "cancel":
             if purpose != "":
                 raise ToolError("bad_args: purpose only applies to op=open")
             if timeout_s != 30.0:
                 raise ToolError("bad_args: timeout_s only applies to op=wait")
+            if priority != "normal" or priority_reason is not None:
+                raise ToolError("bad_args: priority only applies to op=open")
             return await _session_ticket_cancel(ticket)
         raise ToolError(_bad_args("op", op, "be one of open, wait or cancel"))
 
@@ -8276,16 +8444,24 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "Preferred: use this, not session_ticket(op=open). Wait in the FIFO until "
             "this request acquires the lease or its maximum wait expires; "
             "never returns a queued result. "
+            "priority='high' (default 'normal') seats the request ahead of the "
+            "waiting normal tickets, FIFO among priority ones, and needs a short "
+            "priority_reason for the audit; it preempts no lease or run. "
             f"{_lease_renewal_contract(config.session_ttl_s)}"
         )
     )
     async def session_acquire_wait(
         purpose: str,
         max_wait_s: StrictFloat | None = None,
+        priority: StrictStr = "normal",
+        priority_reason: StrictStr | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         if not isinstance(purpose, str) or not purpose.strip():
             raise ToolError("bad_purpose")
+        priority, priority_reason = _parse_ticket_priority(
+            priority, priority_reason
+        )
         if max_wait_s is None:
             validated_wait = None
         else:
@@ -8309,7 +8485,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         steam_update = await _observe_steam_update_pending()
         async with client.tool_lock:
             payload = await client.session_acquire_wait(
-                purpose.strip(), validated_wait, report
+                purpose.strip(),
+                validated_wait,
+                report,
+                priority=priority,
+                priority_reason=priority_reason,
             )
         # tools/list_changed for the revealed catalog is sent by
         # _install_catalog_change_notice once this call returns.
@@ -8421,13 +8601,19 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 status, caller_session or None
             )
             await _attach_revalidated_runs_retired_recently(client, status)
-            return _profile_ok_next_step(
+            result = _profile_ok_next_step(
                 _annotate_steam_app_view(
                     _annotate_steam_update_pending(status, steam_update), steam_view
                 ),
                 "session_status",
                 allowed=_effective_next_tools(config, runtime=runtime),
             )
+            # b01b: after the profile filter, because this next_step is a
+            # sentence, not a public tool name.
+            fault_hint = _audit_fault_next_step(result)
+            if fault_hint is not None:
+                result["next_step"] = fault_hint
+            return result
 
     @app.tool(
         name=LEASE_TTL_OBSERVE_TOOL,
@@ -8451,6 +8637,35 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         if not isinstance(status, dict):
             raise ToolError("daemon_unavailable")
         return status
+
+    @app.tool(
+        description=(
+            "Rebuild and re-seal the approved native launcher bundle after a "
+            "Steam update changed a sealed external (the drift dayz_test_run "
+            "already retries by itself). The daemon does it: offline and "
+            "reproducible build, then a CAS replace under the registry lock, so "
+            "the previous bundle and registry stay intact if anything fails. "
+            "Refused unless every drifted file is a Steam/DayZ Tools external "
+            "signed by the same signer it had when the bundle was sealed, and "
+            "unless source pins, builder, dependency lock, PE sources and host "
+            "policy are unchanged -- those are deploys and need a human. "
+            "dry_run=true only classifies: it builds nothing and writes nothing. "
+            "Answers status renewed with the manifest/registry hashes before and "
+            "after, or status refused with reason and next_step."
+        )
+    )
+    async def launcher_renew(
+        dry_run: StrictBool = False,
+        reason: StrictStr = "launcher_renew tool",
+    ) -> dict[str, Any]:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ToolError("invalid_reason")
+        client = _client_runtime()
+        # No tool_lock: the registry lock is the one that serializes renewals,
+        # and a build of tens of seconds must not block the whole session.
+        return await client.renew_native_launcher(
+            reason=reason.strip()[:160], dry_run=bool(dry_run)
+        )
 
     @app.tool(
         name=LEASE_LOCAL_TOOL,
@@ -8548,6 +8763,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "sleeping). on_busy=\"queue\" waits in that FIFO (wait_for_box_s "
             "when >0, else the 600s cap) instead of failing at once; busy "
             "rejections include queue_offer, or null when waiting cannot help. "
+            "priority=\"high\" (default \"normal\") joins that FIFO ahead of its "
+            "waiting normal turns, FIFO among priority ones, and needs a short "
+            "priority_reason for the audit; it evicts nothing and interrupts no "
+            "live run. "
             "A refusal over a DayZ another MCP instance launched, and its "
             "queue_offer, carry foreign_holder {instance, holder, purpose, "
             "run_id, since} when that instance's record matches it; holder and "
@@ -8715,6 +8934,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         client_start_budget_s: StrictFloat | StrictInt | None = None,
         on_busy: StrictStr = "fail",
         focus: StrictStr = "keep",
+        priority: StrictStr = "normal",
+        priority_reason: StrictStr | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         caller_stale = await _observe_caller_tool_registry_stale(
@@ -8732,6 +8953,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         budget_s = _parse_client_start_budget_s(client_start_budget_s)
         wait_s = _parse_wait_for_box_s(wait_for_box_s)
         on_busy = _parse_on_busy(on_busy)
+        priority, priority_reason = _parse_ticket_priority(
+            priority, priority_reason
+        )
         # Refuse before queue admission or takeover. The sealed request parser
         # also enforces this restriction for non-MCP callers and the worker.
         if navmesh_data_server and (mode != "server" or pack_only):
@@ -9011,7 +9235,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
 
                 box_wait_deadline = clock() + wait_budget
                 waited = await execute_wait_for_box(
-                    client, wait_budget, abort_if=abort
+                    client,
+                    wait_budget,
+                    abort_if=abort,
+                    priority=priority,
+                    priority_reason=priority_reason,
                 )
                 ticket = waited.get("ticket")
                 box_ticket = ticket if isinstance(ticket, str) else None
@@ -9318,6 +9546,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     abort_if=abort,
                     time_fn=clock,
                     until=box_wait_deadline,
+                    priority=priority,
+                    priority_reason=priority_reason,
                 )
                 ticket = waited.get("ticket")
                 box_ticket = ticket if isinstance(ticket, str) else None
@@ -10696,9 +10926,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "effective radius of 0.05 m (the bridge initializes the radius at "
             "0.05 and replaces it only when the requested value is positive); "
             "positive values pass through. "
-            "pos is the engine-returned position copied without contact-point "
-            "reconstruction: no universal sphere-centre or contact-point "
-            "semantics are established (vanilla names it a collision position). "
+            "With method='rvproxy', pos is the centre of the swept sphere at first contact, not the surface point: it lies radius metres short of the contact surface along the ray (for a face square to the ray, delta z = radius), and the reported distance is measured to that pos. "
+            "Measured in game on a flat container face: radius 0.05 gave pos 2.753 m from from and radius 0.2 gave 2.603 m, 0.150 m less, the radius difference. "
+            "The bridge copies the engine position without contact-point reconstruction (vanilla names it a collision position); to estimate the surface point on a face square to the ray, add radius back along the ray. "
+            "For method='bullet' pos is not measured. "
             "With method='bullet', the implementation performs a raycast and "
             "does not use radius. "
             "The ray excludes a player only when ignore='player' and uid "
@@ -10739,9 +10970,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "that does not announce this argument contract is refused "
             "ignore='player' (arg_contract_mismatch, or "
             "bridge_capability_missing without a fresh census). "
-            "A reported floor experiment suggested a sweep-centre offset for "
-            "that geometry; that interpretation is not promised for all "
-            "surfaces, and engine measurements are required before any "
+            "No surface contact_pos is provided: engine measurements for faces "
+            "not square to the ray and for bullet are required before any "
             "contact_pos addition."
         )
     )
@@ -16308,39 +16538,11 @@ def _patch_strict_bool_bad_args(app: FastMCP, tool_name: str, field: str) -> Non
 
 
 def parse_args(argv: list[str] | None = None) -> ServerConfig:
-    parser = build_server_parser()
-    parser.allow_abbrev = False
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    try:
-        reject_glued_selector_flags(raw_argv)
-    except InstanceSelectionError as exc:
-        parser.error(exc.code)
-    args = parser.parse_args(raw_argv)
-    from dayz_mcp.instance_context import (
-        reject_conflicting_environment,
-        validate_game_path,
-        validate_instance_token,
-    )
-
-    try:
-        instance_token = validate_instance_token(args.instance)
-        game_path = validate_game_path(args.game_path)
-        bind_instance_context(instance_token, game_path, replace=True)
-        reject_conflicting_environment(instance_token, int(args.port), game_path)
-    except InstanceSelectionError as exc:
-        parser.error(exc.code)
-    tool_pack = args.tool_pack
-    tool_pack_was_explicit = "--tool-pack" in raw_argv or any(
-        token.startswith("--tool-pack=") for token in raw_argv
-    )
-    if not tool_pack_was_explicit:
-        environment_tool_pack = os.environ.get("DAYZ_MCP_TOOL_PACK", "").strip()
-        if environment_tool_pack:
-            tool_pack = environment_tool_pack
-    try:
-        tool_pack_mod.tool_names(tool_pack)
-    except ValueError as exc:
-        parser.error(str(exc))
+    parsed = validate_server_argv(argv)
+    args = parsed.namespace
+    instance_token = parsed.instance_token
+    game_path = parsed.game_path
+    tool_pack = parsed.tool_pack
     client_platform_raw = (
         args.client_platform if args.client_platform in CLIENT_PLATFORM_ALIASES else ""
     )
@@ -16377,59 +16579,6 @@ def _release_and_exit(runtime: Runtime) -> None:
     except Exception:
         pass
     os._exit(0)
-
-
-def run_supervisor(argv: list[str], *, idle_timeout_s: float = 0.0) -> int:
-    """Own stdio and serve the host from a worker this process can replace.
-
-    The worker is this same module with --supervised removed, so it keeps the mode and
-    every other flag the host registered. The lease crosses each replacement through a
-    carrier file whose PATH -- never the token -- travels in the child's environment.
-    A worker idle for idle_timeout_s, and never less than MIN_IDLE_RETIREMENT_S, is
-    retired until the next host line (0 never).
-    """
-    import tempfile
-
-    child_argv = [value for value in argv if value != "--supervised"]
-    command = [sys.executable, "-u", "-m", "dayz_mcp", *child_argv]
-    carrier = session_handoff.carrier_path(
-        tempfile.mkdtemp(prefix="dayz-mcp-handoff-")
-    )
-    child_env = dict(os.environ)
-    child_env[session_handoff.HANDOFF_ENV] = str(carrier)
-
-    def log(message: str) -> None:
-        print(f"[supervisor] {message}", file=sys.stderr, flush=True)
-
-    def spawn() -> subprocess.Popen:
-        return subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=None,
-            env=child_env,
-        )
-
-    supervisor = Supervisor(
-        spawn=spawn,
-        out_stream=sys.stdout.buffer,
-        log=log,
-        idle_timeout_s=(
-            max(idle_timeout_s, MIN_IDLE_RETIREMENT_S) if idle_timeout_s > 0 else 0.0
-        ),
-    )
-    try:
-        supervisor.run(sys.stdin.buffer)
-    finally:
-        session_handoff.clear_handoff(carrier)
-        session_handoff.clear_supervisor_identity(
-            session_handoff.supervisor_identity_path(carrier)
-        )
-        try:
-            os.rmdir(carrier.parent)
-        except OSError:
-            pass
-    return 0
 
 
 def _run_daemon(config: ServerConfig) -> int:

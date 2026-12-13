@@ -23,168 +23,15 @@ from dayz_mcp.mcp_supervisor import (  # noqa: E402
 from tests._tiers import slow_test
 
 
-DEADLINE_S = 5.0
-
-
-class _BlockingLines:
-    """A stdout the pump can readline() on, fed by the test thread."""
-
-    def __init__(self) -> None:
-        self._queue: queue.Queue[bytes | None] = queue.Queue()
-
-    def push(self, raw: bytes) -> None:
-        self._queue.put(raw)
-
-    def close(self) -> None:
-        self._queue.put(None)
-
-    def readline(self) -> bytes:
-        item = self._queue.get()
-        return b"" if item is None else item
-
-
-class _CapturingStdin:
-    def __init__(self, worker: "FakeWorker") -> None:
-        self._worker = worker
-        self.closed = False
-
-    def write(self, raw: bytes) -> None:
-        if self.closed:
-            raise ValueError("write to closed stdin")
-        self._worker.record(raw)
-
-    def flush(self) -> None:
-        return
-
-    def close(self) -> None:
-        self.closed = True
-        self._worker.stdin_closed.set()
-
-
-class FakeWorker:
-    """A worker process double: records what it is sent, emits what the test says.
-
-    auto_answer replies to the two requests the supervisor issues on its own behalf --
-    the initialize replay and the lease heartbeat -- because a recycle cannot complete
-    without them and every test that is not about them wants them out of the way.
-    """
-
-    def __init__(self, pid: int, *, auto_answer: bool = True, exit_on_stdin_close: bool = True) -> None:
-        self.pid = pid
-        self.stdout = _BlockingLines()
-        self.stdin = _CapturingStdin(self)
-        self.sent: list[dict] = []
-        self.raw_sent: list[bytes] = []
-        self.stdin_closed = threading.Event()
-        self.killed = False
-        self._auto_answer = auto_answer
-        self._exit_on_stdin_close = exit_on_stdin_close
-        self._lock = threading.Lock()
-
-    # -- the WorkerProcess slice ---------------------------------------------
-    def poll(self) -> int | None:
-        return 0 if self.stdin_closed.is_set() and self._exit_on_stdin_close else None
-
-    def wait(self, timeout: float | None = None) -> int:
-        if self._exit_on_stdin_close and self.stdin_closed.wait(timeout or 0.0):
-            self.stdout.close()
-            return 0
-        import subprocess
-
-        raise subprocess.TimeoutExpired("worker", timeout or 0.0)
-
-    def kill(self) -> None:
-        self.killed = True
-        self.stdin_closed.set()
-        self.stdout.close()
-
-    # -- test helpers ---------------------------------------------------------
-    def record(self, raw: bytes) -> None:
-        with self._lock:
-            self.raw_sent.append(raw)
-            try:
-                message = json.loads(raw)
-            except ValueError:
-                return
-            self.sent.append(message)
-        if not self._auto_answer:
-            return
-        ident = message.get("id")
-        if isinstance(ident, str) and ident.startswith("__dayz_mcp_supervisor_"):
-            # Replay, heartbeat, and the status read used to annotate a
-            # synthesized result. {"ok": True} is not an active lease.
-            self.answer(ident, {"ok": True})
-
-    def answer(self, ident: object, result: object) -> None:
-        self.stdout.push((json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}) + "\n").encode("utf-8"))
-
-    def push_raw(self, raw: bytes) -> None:
-        self.stdout.push(raw)
-
-    def wait_for_sent(self, predicate, timeout: float = DEADLINE_S) -> dict:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            with self._lock:
-                for message in self.sent:
-                    if predicate(message):
-                        return message
-            time.sleep(0.005)
-        raise AssertionError(f"worker {self.pid} never received a matching message: {self.sent}")
-
-
-class _HostStream:
-    def __init__(self) -> None:
-        self.lines: list[bytes] = []
-        self._lock = threading.Lock()
-        self._arrived = threading.Condition(self._lock)
-
-    def write(self, raw: bytes) -> None:
-        with self._arrived:
-            self.lines.append(raw)
-            self._arrived.notify_all()
-
-    def flush(self) -> None:
-        return
-
-    def wait_for(self, predicate, timeout: float = DEADLINE_S) -> dict:
-        deadline = time.monotonic() + timeout
-        with self._arrived:
-            while True:
-                for raw in self.lines:
-                    try:
-                        message = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if isinstance(message, dict) and predicate(message):
-                        return message
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise AssertionError(f"host never saw a matching message: {self.lines}")
-                self._arrived.wait(timeout=min(remaining, 0.1))
-
-    def messages(self) -> list[dict]:
-        out = []
-        with self._lock:
-            for raw in self.lines:
-                try:
-                    out.append(json.loads(raw))
-                except ValueError:
-                    continue
-        return out
-
-
-def reload_call(ident: object = 7) -> bytes:
-    return (
-        json.dumps(
-            {"jsonrpc": "2.0", "id": ident, "method": "tools/call",
-             "params": {"name": RELOAD_TOOL_NAME, "arguments": {}}}
-        ) + "\n"
-    ).encode("utf-8")
-
-
-def result_text(message: dict) -> dict:
-    content = message.get("result", {}).get("content", [])
-    return json.loads(content[0]["text"]) if content else {}
+from tests.supervisor_helpers import (
+    DEADLINE_S,
+    FakeWorker,
+    _BlockingLines,
+    _CapturingStdin,
+    _HostStream,
+    reload_call,
+    result_text,
+)
 
 
 class SupervisorTestBase(unittest.TestCase):
@@ -1304,6 +1151,73 @@ class IdleRetirementTest(SupervisorTestBase):
         )
         self.assertFalse(any(m.get("id") == 9 for m in self.workers[-1].sent))
 
+    def test_a_line_after_a_wake_whose_worker_died_in_the_replay_tries_again(self) -> None:
+        # Review R1 (P1): the wake left the supervisor unparked and pointed at the dead
+        # generation, so every later line answered worker_died for the session's life.
+        self.start()
+        self._handshake()
+        self.ahead_s += 60.0
+        self.assertTrue(self.supervisor.park_if_idle())
+
+        dying = [True]
+
+        def flaky_spawn() -> FakeWorker:
+            replacement = self._spawn()
+            if dying[0]:
+                replacement.stdout.close()
+            return replacement
+
+        self.supervisor._spawn = flaky_spawn  # type: ignore[method-assign]
+        self.supervisor.handle_host_line(self._call(9))
+        answer = result_text(self.host.wait_for(lambda m: m.get("id") == 9))
+        self.assertEqual((answer["error"], answer["generation"]), ("worker_died", 2))
+
+        # The failure was transient: the next line must start a worker, not meet the
+        # dead one again.
+        dying[0] = False
+        self.supervisor.handle_host_line(self._call(10))
+        self.assertEqual(len(self.workers), 3)
+        third = self.workers[2]
+        third.wait_for_sent(lambda m: m.get("id") == 10)
+        third.answer(10, {"ok": True})
+        self.assertEqual(self.host.wait_for(lambda m: m.get("id") == 10)["result"], {"ok": True})
+
+    def test_a_wake_whose_replay_times_out_retires_that_worker_and_parks_again(self) -> None:
+        # Review R1 (P1): a replay that timed out left a live worker without
+        # notifications/initialized, and the line's tools/call was written into it.
+        self.start()
+        self._handshake()
+        self.ahead_s += 60.0
+        self.assertTrue(self.supervisor.park_if_idle())
+        self.supervisor._replay_timeout_s = 0.05
+
+        silent = [True]
+
+        def quiet_spawn() -> FakeWorker:
+            replacement = FakeWorker(
+                2000 + len(self.workers), auto_answer=self.auto_answer and not silent[0]
+            )
+            self.workers.append(replacement)
+            return replacement
+
+        self.supervisor._spawn = quiet_spawn  # type: ignore[method-assign]
+        self.supervisor.handle_host_line(self._call(9))
+        answer = result_text(self.host.wait_for(lambda m: m.get("id") == 9))
+        self.assertEqual(answer["error"], "worker_died")
+        woken = self.workers[-1]
+        self.assertTrue(woken.stdin_closed.is_set(), "the uninitialized worker must be retired")
+        self.assertNotIn(9, [m.get("id") for m in woken.sent])
+        self.assertTrue(self.supervisor._parked)
+
+        # Parked again: the next line tries a wake of its own and is served.
+        silent[0] = False
+        self.supervisor.handle_host_line(self._call(10))
+        self.assertEqual(len(self.workers), 3)
+        second = self.workers[2]
+        second.wait_for_sent(lambda m: m.get("id") == 10)
+        second.answer(10, {"ok": True})
+        self.assertEqual(self.host.wait_for(lambda m: m.get("id") == 10)["result"], {"ok": True})
+
     def test_run_watches_for_idleness_only_with_a_timeout(self) -> None:
         for idle_timeout_s, polls in ((0.0, []), (8.0, [5.0]), (60.0, [15.0]), (3600.0, [60.0])):
             with self.subTest(idle_timeout_s=idle_timeout_s):
@@ -1356,19 +1270,22 @@ class SupervisedEntryTest(unittest.TestCase):
     def test_the_supervisor_gets_the_idle_timeout(self) -> None:
         # Never less than the lease lasts after the last call: a worker retired sooner
         # could leave one that still runs, and the next worker refuses the carrier it
-        # left (review F6 of #255).
+        # left (review F6 of #255). Never more than the worker cap either: a registered
+        # 1800 s --idle-timeout also governs the daemon, not just the worker.
         import io
         from unittest.mock import patch
 
-        from dayz_mcp import server, session_handoff
+        from dayz_mcp import server, session_handoff, supervisor_entry
 
         floor = server.SESSION_TTL_S + 5.0
+        cap = supervisor_entry.WORKER_IDLE_RETIREMENT_S
         self.assertGreaterEqual(floor - session_handoff.MAX_HANDOFF_AGE_S, 5.0)
-        for given, expected in ((60.0, floor), (floor, floor), (1800.0, 1800.0), (0.0, 0.0)):
+        for given, expected in ((60.0, floor), (floor, floor), (cap, cap), (1800.0, cap), (0.0, 0.0)):
             with self.subTest(idle_timeout_s=given):
                 # The runner's stdout can be a StringIO, which has no buffer (CI on #255).
                 stdio = {name: io.TextIOWrapper(io.BytesIO()) for name in ("stdin", "stdout")}
-                with patch.object(server, "Supervisor") as supervisor, patch.multiple(server.sys, **stdio):
+                # Supervisor lives in supervisor_entry now; server re-exports it.
+                with patch.object(supervisor_entry, "Supervisor") as supervisor, patch.multiple(server.sys, **stdio):
                     self.assertEqual(server.run_supervisor(["--client"], idle_timeout_s=given), 0)
                 self.assertEqual(supervisor.call_args.kwargs["idle_timeout_s"], expected)
 

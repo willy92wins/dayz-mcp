@@ -947,6 +947,13 @@ def _native_debug_gate_rejection(
     parts = [fine_code, f"kind={event_kind}", f"pid={pid}"]
     if image_path is not None:
         parts.append(f"image={image_path}")
+    # The detail is local-only and stays on this error (detail, fine_code,
+    # event_kind, pid, image_path): nothing is written here. This runs
+    # before close_job() in the supervisor, and any write that can block
+    # (logging to an undrained stderr pipe, with no persistent local trace
+    # file in the client/launcher process to write to instead) would stall
+    # the cleanup and the cancellation waiting on it. The MCP client still
+    # gets only the opaque code.
     return NativeLauncherBackendError(
         "native_debug_gate_rejected",
         " ".join(parts),
