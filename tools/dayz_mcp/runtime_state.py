@@ -115,6 +115,63 @@ _FAULT_TICKET_PRIORITIES = frozenset({"normal", "high"})
 _UNSET = object()
 _COORDINATION_FAULT_PROCESS_LOCK = threading.Lock()
 
+# b01b: the marker failures a real grant can latch with a coherent WAL, and so
+# the only ones the daemon may repair unattended. The subset lives next to the
+# closed vocabulary and not in the repair policy, because both sides of an
+# unattended repair read it: `coordination_auto_repair` to decide, and the
+# coordinator (`SessionCoordinator.auto_repair_blocker`) to refuse a direct
+# caller. (A policy import there would drag `loopback` -- and every process
+# spawn site behind it -- into the launcher's audited import closure.)
+#   audit_failed          -> _write_initial_grant_audits_locked (grant publish)
+#   compensation_failed   -> the revocation audit of that same grant failed
+#   coordination_changed  -> a fenced write saw another grant/lease in flight
+#   wal_completion_mismatch -> a completed WAL whose snapshot postcondition
+#                            failed at startup (a real grant that published)
+# Everything else (snapshot_failed, fault_marker_missing, fault_store_unreadable,
+# repair_failed, terminal_transition_failed, release_audit_stalled) is a
+# synthetic/corruption/lost-WAL fault or a release: a human with admin_cli.
+AUTO_REPAIRABLE_FAILURES = frozenset(
+    {
+        "audit_failed",
+        "compensation_failed",
+        "coordination_changed",
+        "wal_completion_mismatch",
+    }
+)
+
+
+def auto_repair_identity_blocker(marker: Mapping[str, object]) -> str | None:
+    """P1-2: refuse a fault that is not a real grant with a real identity.
+
+    The startup recovery materializes ``synthetic-*`` / ``startup_recovery``
+    faults for a corrupt or missing snapshot and for a lost WAL, and labels
+    them ``operation="grant"`` with ``lease_id="unknown"`` and the ``daemon``
+    session. Repairing those without a human would write a false revocation
+    into the ledger and open a box whose previous state nobody knows.
+    """
+
+    fault_id = marker.get("fault_id")
+    if (
+        isinstance(fault_id, str) and fault_id.startswith("synthetic-")
+    ) or marker.get("reason") == "startup_recovery":
+        return "synthetic_fault"
+    failure = marker.get("failure")
+    if not isinstance(failure, str) or failure not in AUTO_REPAIRABLE_FAILURES:
+        return "failure_not_allowlisted"
+    lease_id = marker.get("lease_id")
+    client = marker.get("client")
+    session = client.get("session") if isinstance(client, dict) else None
+    if (
+        not isinstance(lease_id, str)
+        or not lease_id
+        or lease_id == "unknown"
+        or not isinstance(session, str)
+        or not session
+        or session == "daemon"
+    ):
+        return "identity_not_real"
+    return None
+
 
 def _valid_coordination_fault_semantics(payload: Mapping[str, object]) -> bool:
     """Validate existing v1 fields as one closed WAL state tuple.

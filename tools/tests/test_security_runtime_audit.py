@@ -1195,6 +1195,45 @@ def carriers(obj, name, args, kwargs):
                 )
             )
 
+    def test_launcher_coordinator_imports_no_daemon_process_tree(self) -> None:
+        """The audited closure must not absorb the daemon's spawn tree (#527).
+
+        ``audit_process_creation`` closes over every import of the launcher's
+        roots, nested ones included, so one import in a module the launcher
+        loads is enough to make nine long-lived daemon spawn sites audited:
+        ``session_coordination.auto_repair_blocker`` imported
+        ``coordination_auto_repair``, which imports ``loopback``, which imports
+        ``process_lifecycle``, ``podman_server``, ``proton_client`` and the
+        ``steam_*`` hosts. Pin the edge: what the coordinator and the repair
+        policy share is the fault-marker vocabulary, not the policy.
+
+        The edges come from the audit's own ``_imported_modules``, so a relative
+        import (``from . import coordination_auto_repair``) counts the same as
+        the absolute one.
+        """
+        auditor = self._auditor()
+        available = frozenset(
+            auditor._module_name(TOOLS_DIR, path)
+            for path in (TOOLS_DIR / "dayz_mcp").rglob("*.py")
+        )
+        tree = ast.parse(
+            (TOOLS_DIR / "dayz_mcp" / "session_coordination.py").read_text(
+                encoding="utf-8"
+            )
+        )
+        imported = auditor._imported_modules(
+            tree, "dayz_mcp.session_coordination", available
+        )
+        self.assertEqual(
+            imported
+            & {
+                "dayz_mcp.coordination_auto_repair",
+                "dayz_mcp.loopback",
+                "dayz_mcp.process_lifecycle",
+            },
+            set(),
+        )
+
     def test_exact_future_native_backend_boundary_accepts_one_direct_call(self) -> None:
         auditor = self._auditor()
         with tempfile.TemporaryDirectory() as directory:

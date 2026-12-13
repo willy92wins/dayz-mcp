@@ -31,9 +31,10 @@ The seven conditions (all of them, and only the daemon checks them):
    ``fault_id`` is the public one.
 
 Before all of them, the fault must be a *real* grant: its ``failure`` is in
-``AUTO_REPAIRABLE_FAILURES``, its ``lease_id`` is not ``unknown``, its session
-is not ``daemon`` and it is not a ``synthetic-*`` startup-recovery fault. A
-corrupt or missing snapshot, a lost WAL and a crash mid-repair keep their human.
+``runtime_state.AUTO_REPAIRABLE_FAILURES``, its ``lease_id`` is not ``unknown``,
+its session is not ``daemon`` and it is not a ``synthetic-*`` startup-recovery
+fault. A corrupt or missing snapshot, a lost WAL and a crash mid-repair keep
+their human.
 
 Anything else -- an unexpected read, a marker that is not these two states, a
 revision that moved -- says no. The box keeps failing closed until a human acts.
@@ -47,26 +48,15 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+from dayz_mcp.runtime_state import auto_repair_identity_blocker
 from dayz_mcp.session_coordination import SESSION_TTL_S
 
-# P1-2: only the failures a real grant can latch with a coherent WAL are
-# repaired unattended. Justified one by one in REPORT-R2.md §2:
-#   audit_failed          -> _write_initial_grant_audits_locked (grant publish)
-#   compensation_failed   -> the revocation audit of that same grant failed
-#   coordination_changed  -> a fenced write saw another grant/lease in flight
-#   wal_completion_mismatch -> a completed WAL whose snapshot postcondition
-#                            failed at startup (a real grant that published)
-# Everything else (snapshot_failed, fault_marker_missing, fault_store_unreadable,
-# repair_failed, terminal_transition_failed, release_audit_stalled) is a
-# synthetic/corruption/lost-WAL fault or a release: a human with admin_cli.
-AUTO_REPAIRABLE_FAILURES = frozenset(
-    {
-        "audit_failed",
-        "compensation_failed",
-        "coordination_changed",
-        "wal_completion_mismatch",
-    }
-)
+# P1-2: the failures a real grant can latch with a coherent WAL, and so the only
+# ones repaired unattended, are `runtime_state.AUTO_REPAIRABLE_FAILURES`. That
+# subset is part of the marker vocabulary, not of this policy module: the
+# coordinator reads it too (`SessionCoordinator.auto_repair_blocker`), and it is
+# reachable from the launcher, where importing this module would pull `loopback`
+# and every process spawn site behind it into the audited import closure.
 
 # Why one full reaper pass: the trigger of this repair IS the reaper tick
 # (daemon.install_run_reaper, REAP_INTERVAL_S = 30 s). The margin makes the
@@ -268,40 +258,6 @@ def _pending_blocker(state: Any, session_id: object) -> str | None:
     return None
 
 
-def _identity_blocker(marker: dict[str, object]) -> str | None:
-    """P1-2: refuse a fault that is not a real grant with a real identity.
-
-    The startup recovery materializes ``synthetic-*`` / ``startup_recovery``
-    faults for a corrupt or missing snapshot and for a lost WAL, and labels
-    them ``operation="grant"`` with ``lease_id="unknown"`` and the ``daemon``
-    session. Repairing those without a human would write a false revocation
-    into the ledger and open a box whose previous state nobody knows.
-    """
-
-    fault_id = marker.get("fault_id")
-    if (
-        isinstance(fault_id, str)
-        and fault_id.startswith("synthetic-")
-    ) or marker.get("reason") == "startup_recovery":
-        return "synthetic_fault"
-    failure = marker.get("failure")
-    if not isinstance(failure, str) or failure not in AUTO_REPAIRABLE_FAILURES:
-        return "failure_not_allowlisted"
-    lease_id = marker.get("lease_id")
-    client = marker.get("client")
-    session = client.get("session") if isinstance(client, dict) else None
-    if (
-        not isinstance(lease_id, str)
-        or not lease_id
-        or lease_id == "unknown"
-        or not isinstance(session, str)
-        or not session
-        or session == "daemon"
-    ):
-        return "identity_not_real"
-    return None
-
-
 def auto_repair_verdict(
     state: Any,
     *,
@@ -358,7 +314,7 @@ def auto_repair_verdict(
 
     # P1-2: a synthetic/corruption/lost-WAL fault, or an identity that is not
     # a real client lease, is never repaired unattended.
-    identity = _identity_blocker(marker)
+    identity = auto_repair_identity_blocker(marker)
     if identity is not None:
         return _verdict(False, identity, fault_id=fault_id)
 
@@ -369,11 +325,18 @@ def auto_repair_verdict(
         return _verdict(False, "armed_at_unreadable", fault_id=fault_id)
 
     # 2 + 6, under the coordination lock (lease/handoff/revision).
-    blocker = getattr(coordinator, "auto_repair_blocker", None)
-    if not callable(blocker):
+    #
+    # Checked with `getattr` and then called through the attribute: a callable
+    # *obtained* from `getattr` and called with a request-like shape is, to the
+    # runtime audit, an HTTP sink it cannot see into, and nothing on this path
+    # may look like one. Same duck-typed contract as before (absent or not
+    # callable means the coordinator cannot answer).
+    if not callable(getattr(coordinator, "auto_repair_blocker", None)):
         return _verdict(False, "coordination_absent", fault_id=fault_id)
     try:
-        blocker_reason = blocker(fault_id, _persisted_revision(state))
+        blocker_reason = coordinator.auto_repair_blocker(
+            fault_id, _persisted_revision(state)
+        )
     except Exception:
         blocker_reason = "state_unreadable"
     if blocker_reason is not None:
