@@ -1354,14 +1354,20 @@ def refresh_signer_journal(
     would let a later signed file pass as "was unsigned".
 
     ``path`` is the journal this write replaces; the default is this process's
-    tools-root journal. The legacy global journal is never a target: two
-    instances must not overwrite each other's baseline.
+    tools-root journal, and that same file is the one read for the "already
+    there" test. The legacy global journal is never a target: two instances
+    must not overwrite each other's baseline.
     """
     if not _valid_hash(manifest_sha256):
         raise ValueError("invalid_signer_journal")
     listed = [str(item) for item in external_paths]  # type: ignore[union-attr]
     keys = {ntpath.normcase(item) for item in listed}
-    current = read_signer_journal(path)
+    # The file this call WOULD write, resolved before the "already there" test:
+    # with ``path`` omitted, reading the legacy global journal and then writing
+    # the per-tools-root one answered False while the destination was absent
+    # (1213 review P2).
+    target = Path(path) if path is not None else signer_journal_path()
+    current = read_signer_journal(target)
     if set(current) == keys and all(
         current[key]["sealed_sha256"] == manifest_sha256 for key in keys
     ):
@@ -1397,7 +1403,6 @@ def refresh_signer_journal(
         )
         + "\n"
     ).encode("utf-8")
-    target = Path(path) if path is not None else signer_journal_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     # One name per writer: two threads of this process share the pid, and a
     # shared temp name would let one replace the other's file mid-write.

@@ -879,14 +879,20 @@ def _print_renewal_negative(
     if json_output:
         print(json.dumps(body, separators=(",", ":"), sort_keys=True))
     else:
-        print(
-            "status={status} reason={reason} phase={phase} next_step={next_step}".format(
-                status=body.get("status"),
-                reason=body.get("reason"),
-                phase=body.get("phase"),
-                next_step=body.get("next_step"),
-            )
+        line = "status={status} reason={reason} phase={phase} next_step={next_step}".format(
+            status=body.get("status"),
+            reason=body.get("reason"),
+            phase=body.get("phase"),
+            next_step=body.get("next_step"),
         )
+        policy = body.get("policy")
+        if isinstance(policy, dict) and policy.get("path"):
+            line += " policy={path} (sha256 {sha256}, source {source})".format(
+                path=policy.get("path"),
+                sha256=policy.get("sha256") or "unreadable",
+                source=policy.get("source"),
+            )
+        print(line)
     return code
 
 
@@ -919,6 +925,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "reason": refused.reason,
                         "drifted_count": len(refused.drifted),
                         "drifted": [str(item.get("rel")) for item in refused.drifted],
+                        # The document the policy check compared, path and sha:
+                        # this surface is local, so a host path is fine here.
+                        "policy": refused.policy,
                         "next_step": "See tools/README-mcp.md step 9 (manual recipe).",
                     },
                     json_output=bool(args.json),
@@ -943,13 +952,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.json:
                 print(json.dumps(outcome, separators=(",", ":"), sort_keys=True))
             else:
-                print(
-                    "status={status} reason={reason} drifted={drifted}".format(
-                        status=outcome.get("status"),
-                        reason=outcome.get("reason"),
-                        drifted=outcome.get("drifted_count", 0),
-                    )
+                line = "status={status} reason={reason} drifted={drifted}".format(
+                    status=outcome.get("status"),
+                    reason=outcome.get("reason"),
+                    drifted=outcome.get("drifted_count", 0),
                 )
+                policy = outcome.get("policy")
+                if isinstance(policy, dict) and policy.get("path"):
+                    # The dry-run's real question is often "which document?".
+                    line += " policy={path} (sha256 {sha256}, source {source})".format(
+                        path=policy.get("path"),
+                        sha256=policy.get("sha256") or "unreadable",
+                        source=policy.get("source"),
+                    )
+                print(line)
             # Refused/incomplete is an honest non-zero: a script can branch on
             # it without parsing prose. dry-run never builds, so its verdict is 0.
             return 0 if outcome.get("status") in {"renewed", "already_fresh", "renewable"} else 3

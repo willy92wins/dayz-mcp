@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import ntpath
 import os
 import stat
@@ -60,6 +61,9 @@ LOCK_DEADLINE_S = 120.0
 
 _PE_SUFFIXES = native_bundle._SIGNER_JOURNAL_PE_SUFFIXES
 _MAX_BUILD_CONTRACT = 65_536
+# The builder refuses a policy document above this size; reading at the same
+# bound keeps the single read honest.
+_MAX_POLICY_BYTES = 65_536
 _MAX_APP_PYZ_BYTES = 192 * 1024 * 1024
 _DEFAULT_ADDON_BUILDER_DIR = "Bin/AddonBuilder"
 _POLICY_ENV = "DAYZ_MCP_LAUNCHER_POLICY"
@@ -75,7 +79,8 @@ class RenewalRefused(RuntimeError):
 
     ``reason`` is a bare identifier: it crosses the MCP wire and the HTTP body,
     so it can never carry a host path. ``drifted`` is the local detail the
-    audit keeps.
+    audit keeps, and ``policy`` is the report of the document the policy check
+    compared (path, sha256, source) for the operator surfaces that stay local.
     """
 
     def __init__(
@@ -84,11 +89,13 @@ class RenewalRefused(RuntimeError):
         *,
         drifted: Iterable[dict[str, object]] = (),
         detail: str | None = None,
+        policy: dict[str, object] | None = None,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.drifted = list(drifted)
         self.detail = detail
+        self.policy = policy
 
 
 class RenewalIncomplete(RuntimeError):
@@ -294,26 +301,41 @@ def _read_signer_baseline(
     when it is bound to this same manifest and names one of this manifest's
     externals: that is the pre-1213 baseline, and it is exactly as good as a
     per-root row. Nothing is written or deleted on either side.
+
+    The filter comes FIRST, and ``missing`` is computed on it: a stale local row
+    for another manifest used to occupy the key, suppress the legacy lookup and
+    then be discarded, so a valid legacy row never reached the caller and the
+    refusal said ``no_signer_baseline`` (1213 review P1).
     """
+    if not manifest_sha256:
+        # No seal means no row can be bound to it; nothing here is a baseline.
+        return {}
+    wanted = {ntpath.normcase(str(item)) for item in external_paths}
     journal = native_bundle.read_signer_journal(
         native_bundle.signer_journal_path(Path(tools_root))
     )
-    wanted = {ntpath.normcase(str(item)) for item in external_paths}
-    missing = wanted - set(journal)
-    if not missing or not manifest_sha256:
-        return journal
+    baseline = {
+        key: row
+        for key, row in journal.items()
+        if key in wanted
+        and isinstance(row, dict)
+        and row.get("sealed_sha256") == manifest_sha256
+    }
+    missing = wanted - set(baseline)
+    if not missing:
+        return baseline
     try:
         legacy_path = native_bundle.legacy_signer_journal_path()
     except OSError:
         # No %LOCALAPPDATA%: no legacy baseline to migrate. Not a refusal by
         # itself; ``has_baseline`` decides with the per-root rows.
-        return journal
+        return baseline
     legacy = native_bundle.read_signer_journal(legacy_path)
     for key in missing:
         row = legacy.get(key)
         if isinstance(row, dict) and row.get("sealed_sha256") == manifest_sha256:
-            journal[key] = row
-    return journal
+            baseline[key] = row
+    return baseline
 
 
 # --------------------------------------------------------------------------
@@ -388,13 +410,26 @@ def _default_build_contract(
     return reasons
 
 
-def _tokens(value: object) -> list[str]:
-    """A seam may answer one token (bundles written before 1213 do) or all."""
-    if type(value) is str:
-        return [value] if value else []
+def _tokens(value: object, *, invalid: str | None = None) -> list[str]:
+    """A seam may answer one token (bundles written before 1213 do) or all.
+
+    ``isinstance``, not ``type(value) is str``: a ``str`` subclass (a StrEnum
+    member, say) is a token and used to be dropped silently. An answer that
+    cannot be read as tokens is a refusal too, named by ``invalid`` -- never
+    silence.
+    """
+    if isinstance(value, str):
+        return [str(value)] if value else []
     if isinstance(value, (list, tuple)):
-        return [item for item in value if type(item) is str and item]
-    return []
+        tokens = [str(item) for item in value if isinstance(item, str) and item]
+        if invalid is not None and len(tokens) != len(value):
+            # Something in the answer was not a token: keep the tokens that
+            # were and add the refusal that says so.
+            tokens.append(invalid)
+        return tokens
+    if value is None:
+        return []
+    return [invalid] if invalid is not None else []
 
 
 def _policy_resolution(
@@ -404,18 +439,64 @@ def _policy_resolution(
 
     ``build_native_launcher.resolve_launcher_policy_path`` is the single owner
     of "env or %LOCALAPPDATA%"; the explicit argument is checked here so a
-    caller can point at the iso policy that sealed a bundle.
+    caller can point at the iso policy that sealed a bundle. Every answer is
+    made ABSOLUTE here, against this process's working directory: the parent
+    compares the document and the build child reopens it with ``cwd=tools``, so
+    a relative path would name two different files (1213 review P0).
     """
     if policy_path is not None:
-        return Path(policy_path), "argument"
+        return _absolute_policy(policy_path), "argument"
     if os.environ.get(_POLICY_ENV):
-        return Path(str(os.environ[_POLICY_ENV])), "env"
+        return _absolute_policy(str(os.environ[_POLICY_ENV])), "env"
     try:
         import build_native_launcher as builder
 
-        return Path(builder.resolve_launcher_policy_path(None)), "host_default"
+        return _absolute_policy(builder.resolve_launcher_policy_path(None)), "host_default"
     except Exception:
         return None, "host_default"
+
+
+def _absolute_policy(path: str | os.PathLike[str] | Path) -> Path:
+    """The one absolute spelling of a policy path, resolved in the parent."""
+    try:
+        return Path(os.path.abspath(os.fspath(path)))
+    except (TypeError, ValueError):
+        return Path(str(path))
+
+
+def _read_policy_bytes(path: Path) -> bytes:
+    """The policy document's bytes, read exactly once.
+
+    ``build_native_launcher.load_launcher_policy_source`` reads the file itself,
+    so calling it here would open the document twice: the hash reported to a
+    human and the documents the build seals could then come from two different
+    reads of a file that changed in between (1213 review P0).
+    """
+    stream = native_bundle._open_pinned_read(path)
+    try:
+        return native_bundle._read_bounded(stream, _MAX_POLICY_BYTES)
+    finally:
+        stream.close()
+
+
+def _policy_document(raw: bytes) -> dict[str, object]:
+    """Decode and validate the bytes above: duplicates are refused, as the loader."""
+
+    def closed(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        document: dict[str, object] = {}
+        for key, value in pairs:
+            if key in document:
+                raise ValueError("duplicate_json_key")
+            document[key] = value
+        return document
+
+    document = json.loads(raw.decode("utf-8"), object_pairs_hook=closed)
+    if type(document) is not dict:
+        raise ValueError("invalid_json_root")
+    import build_native_launcher as builder
+
+    builder.validate_launcher_policy_source(document)
+    return document
 
 
 def _policy_report(
@@ -427,6 +508,10 @@ def _policy_report(
     A refusal that names no path costs a human an hour of guessing which
     document the host used (1213: an iso lane compared against the host
     policy reported ``policy_changed`` and nothing else).
+
+    The two ``*_sha256`` keys are what this one read derives for the sealed
+    documents; ``renew`` compares them with the published manifest after the
+    build, so a policy edited in between aborts instead of being registered.
     """
     path, source = _policy_resolution(policy_path)
     report: dict[str, object] = {
@@ -435,26 +520,35 @@ def _policy_report(
         "source": source,
         "request_policy_matches": None,
         "worker_runtime_matches": None,
+        "request_policy_sha256": None,
+        "worker_runtime_sha256": None,
     }
     if path is None:
         return report
     try:
-        report["sha256"] = _sha256_file(path)
-    except OSError:
+        raw = _read_policy_bytes(path)
+    except (OSError, ValueError):
         # Named but unreadable: still policy_changed, and the report says so by
         # leaving both matches None.
         return report
+    report["sha256"] = _sha256(raw)
     try:
         import build_native_launcher as builder
 
-        source_document = builder.load_launcher_policy_source(path)
-        policy_bytes, runtime_bytes = builder._emit_policy_documents(source_document)
+        policy_bytes, runtime_bytes = builder._emit_policy_documents(
+            _policy_document(raw)
+        )
     except Exception:
+        # Readable bytes that are not a policy document: the hash still names
+        # what a human edited, the comparison stays None.
         return report
-    report["request_policy_matches"] = _sha256(policy_bytes) == manifest.get(
+    request_sha, runtime_sha = _sha256(policy_bytes), _sha256(runtime_bytes)
+    report["request_policy_sha256"] = request_sha
+    report["worker_runtime_sha256"] = runtime_sha
+    report["request_policy_matches"] = request_sha == manifest.get(
         "request_policy_sha256"
     )
-    report["worker_runtime_matches"] = _sha256(runtime_bytes) == manifest.get(
+    report["worker_runtime_matches"] = runtime_sha == manifest.get(
         "worker_runtime_sha256"
     )
     return report
@@ -575,8 +669,11 @@ def classify(
     stat_fn: Callable[[Path], os.stat_result] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     environment: Callable[[], None] | None = None,
-    build_contract: Callable[[dict[str, object], Path], object] | None = None,
-    policy: Callable[[dict[str, object], Path], str | None] | None = None,
+    build_contract: Callable[
+        [dict[str, object], Path], str | list[str] | None
+    ]
+    | None = None,
+    policy: Callable[[dict[str, object], Path], str | list[str] | None] | None = None,
     session: Callable[[], str | None] | None = None,
     stability_interval_s: float | None = None,
     tools_root: Path | None = None,
@@ -590,9 +687,10 @@ def classify(
 
     Seams (all optional, production defaults): ``environment`` raises
     ``RenewalRefused`` when the offline build cannot run; ``build_contract`` and
-    ``policy`` return a refusal token or None; ``session`` returns a refusal
-    token when a run or another session's lease is live. ``policy_path`` is the
-    explicit policy document to compare (argument > env > host default).
+    ``policy`` return a refusal token (or a list of them) or None; ``session``
+    returns a refusal token when a run or another session's lease is live.
+    ``policy_path`` is the explicit policy document to compare (argument > env
+    > host default), resolved to one absolute path.
 
     ``reasons`` is every drift found, de-duplicated and in a stable order;
     ``reason`` stays the first of them.
@@ -604,6 +702,17 @@ def classify(
     else:
         root = Path(cast(str, getattr(target, "root")))
     tools = Path(tools_root) if tools_root is not None else tools_dir()
+    # The journal belongs to the tree the BUNDLE lives in, which is the tree
+    # whose loader wrote it. With no tools_root, this process's own tree is a
+    # guess: two copies of the same manifest would read each other's rows and
+    # the second could call itself renewable on the first's baseline (1213
+    # review P0). The build contract, the policy and the packaged modules keep
+    # using ``tools``: those are about the tree a rebuild would run from.
+    journal_root = (
+        Path(tools_root)
+        if tools_root is not None
+        else native_bundle.launcher_tools_root(root)
+    )
     probe_signer = signer or authenticode.signer_subject
     stat_of = stat_fn or os.stat
     sleep_for = sleep_fn or time.sleep
@@ -644,29 +753,31 @@ def classify(
     # deploys a human still has to make (1213: one hidden ``sources_changed``).
     if native_bundle.source_pin_status(manifest)["status"] != "fresh":
         reasons.append("source_pins_stale")
-    for packaged_reason in _tokens(_default_packaged_modules(manifest, root, tools)):
+    for packaged_reason in _tokens(
+        _default_packaged_modules(manifest, root, tools), invalid="source_changed"
+    ):
         # Every module the builder packs, not just the four source pins.
         reasons.append(packaged_reason)
     contract = _read_build_contract(root)
     contract_check = (build_contract or _default_build_contract)(contract, tools)
-    for contract_reason in _tokens(contract_check):
+    for contract_reason in _tokens(contract_check, invalid="build_contract_invalid"):
         reasons.append(contract_reason)
     policy_verdict: dict[str, object] | None
     if policy is not None:
-        # An injected seam answers one token; the compared policy is then
-        # unknown, so the report stays None instead of claiming a source.
-        policy_reason: str | None = policy(manifest, tools)
+        # An injected seam answers tokens; the compared policy is then unknown,
+        # so the report stays None instead of claiming a source. An answer that
+        # is not a token at all is a refusal, never silence.
+        policy_reasons = _tokens(policy(manifest, tools), invalid="policy_changed")
         policy_verdict = None
     else:
         policy_verdict = _policy_report(manifest, policy_path)
-        policy_reason = (
-            None
+        policy_reasons = (
+            []
             if policy_verdict["request_policy_matches"] is True
             and policy_verdict["worker_runtime_matches"] is True
-            else "policy_changed"
+            else ["policy_changed"]
         )
-    if policy_reason:
-        reasons.append(policy_reason)
+    reasons.extend(policy_reasons)
     # Guard 8 of the design, always: the offline build's own prerequisites.
     # ``environment`` narrows or widens it for callers that already know (tests,
     # and any admin path that has verified the cache elsewhere).
@@ -681,12 +792,12 @@ def classify(
             reasons.append(session_reason)
 
     if journal is None:
-        # One read per run of THIS tools tree's journal: rows bound to another
-        # manifest never reach the checks below, and the legacy global journal
-        # is only a read-only migration source (never written, never trusted
-        # for another seal).
+        # One read per run of the journal of the tree this bundle belongs to:
+        # rows bound to another manifest never reach the checks below, and the
+        # legacy global journal is only a read-only migration source (never
+        # written, never trusted for another seal).
         journal = _read_signer_baseline(
-            tools,
+            journal_root,
             manifest_sha256,
             [str(item["path"]) for item in entries if item["kind"] == "external"],
         )
@@ -1018,6 +1129,23 @@ def _approved_digests(
     return approved
 
 
+def _approved_policy_documents(
+    verdict_policy: object,
+) -> tuple[str, str] | None:
+    """The two document hashes ``classify`` derived from ONE read of the policy.
+
+    ``None`` when a seam answered instead: nothing was read, so there is no
+    document to compare and the external closure is the only honest check.
+    """
+    if not isinstance(verdict_policy, dict):
+        return None
+    request = verdict_policy.get("request_policy_sha256")
+    runtime = verdict_policy.get("worker_runtime_sha256")
+    if not isinstance(request, str) or not isinstance(runtime, str):
+        return None
+    return request, runtime
+
+
 def _verify_published_closure(
     bundle: Path,
     approved: dict[str, tuple[int, str]] | None,
@@ -1026,6 +1154,7 @@ def _verify_published_closure(
     drifted: list[dict[str, object]],
     journal: dict[str, dict[str, object]],
     signer: Callable[[str], str | None],
+    policy_documents: tuple[str, str] | None = None,
 ) -> str | None:
     """What the build sealed must be exactly what classify() approved.
 
@@ -1033,6 +1162,11 @@ def _verify_published_closure(
     the window between classify() and the build is real. A refusal token here
     aborts before the replace and before the signer journal is refreshed: the
     registry keeps the old row and nothing is installed.
+
+    ``policy_documents`` is what classify derived from a single read of the
+    policy; the published manifest must seal exactly those bytes. Without it a
+    policy edited between the comparison and the build reached the registry
+    (1213 review P0).
     """
     token = "build_sealed_unapproved_externals"
     if approved is None:
@@ -1044,6 +1178,15 @@ def _verify_published_closure(
         return token
     if published_digests != approved:
         return token
+    if policy_documents is not None:
+        request_sha, runtime_sha = policy_documents
+        if (
+            str(published.get("request_policy_sha256")).upper() != request_sha
+            or str(published.get("worker_runtime_sha256")).upper() != runtime_sha
+        ):
+            # The documents the child sealed are not the ones the parent
+            # compared: the policy file moved under the build.
+            return "build_sealed_unapproved_policy"
     for item in drifted:
         path = str(item["path"])
         if PureWindowsPath(path).suffix.lower() not in _PE_SUFFIXES:
@@ -1078,8 +1221,11 @@ def renew(
     journal: dict[str, dict[str, object]] | None = None,
     signer: Callable[[str], str | None] | None = None,
     environment: Callable[[], None] | None = None,
-    build_contract: Callable[[dict[str, object], Path], str | None] | None = None,
-    policy: Callable[[dict[str, object], Path], str | None] | None = None,
+    build_contract: Callable[
+        [dict[str, object], Path], str | list[str] | None
+    ]
+    | None = None,
+    policy: Callable[[dict[str, object], Path], str | list[str] | None] | None = None,
     session: Callable[[], str | None] | None = None,
     now: Callable[[], float] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
@@ -1102,6 +1248,21 @@ def renew(
     """
     tools = Path(tools_root) if tools_root is not None else tools_dir()
     bundle = Path(bundle_root) if bundle_root is not None else _updater._CANONICAL_BUNDLE
+    # The journal is the one of the tree this BUNDLE belongs to (the tree whose
+    # loader wrote it). Falling back to this process's install let a second copy
+    # of the same manifest classify as renewable on the first copy's rows (1213
+    # review P0).
+    journal_root = (
+        Path(tools_root)
+        if tools_root is not None
+        else native_bundle.launcher_tools_root(bundle)
+    )
+    # One absolute policy path for the whole run, resolved here in the parent:
+    # the child build reopens it with cwd=tools, so a relative path would name
+    # a different file there (1213 review P0).
+    explicit_policy: Path | None = None
+    if policy_path is not None:
+        explicit_policy, _explicit_source = _policy_resolution(policy_path)
     registry = (
         Path(registry_path) if registry_path is not None else _updater._CANONICAL_REGISTRY
     )
@@ -1118,8 +1279,9 @@ def renew(
     if journal is None:
         # Resolved (and read) on first use, one read for the whole run: the
         # post-build check compares the signers of the changed externals
-        # against the same rows classify saw. Both come from THIS tools tree's
-        # journal; the legacy global one is only a read-only migration source.
+        # against the same rows classify saw. Both come from the journal of the
+        # tree this bundle belongs to; the legacy global one is only a
+        # read-only migration source.
         loaded_journal: dict[str, dict[str, object]] | None = None
 
         def current_journal() -> dict[str, dict[str, object]]:
@@ -1127,7 +1289,7 @@ def renew(
             if loaded_journal is None:
                 manifest_for_journal, sha_for_journal = _read_manifest(bundle)
                 loaded_journal = _read_signer_baseline(
-                    tools,
+                    journal_root,
                     sha_for_journal,
                     _manifest_external_paths(manifest_for_journal),
                 )
@@ -1151,7 +1313,7 @@ def renew(
             stability_interval_s=stability_interval_s,
             tools_root=tools,
             registry_sha256=registry_sha,
-            policy_path=policy_path,
+            policy_path=explicit_policy,
         )
 
     with cast(
@@ -1163,6 +1325,13 @@ def renew(
         verdict = classify_now(registry_before)
         manifest_before = str(verdict["manifest_sha256"])
         drifted = _drifted_of(verdict)
+        # The same report the policy check produced: a local operator (CLI,
+        # dry-run, refusal) can diff the document; the wire body never carries
+        # it, because it names host paths (1213 review P1).
+        raw_policy_report = verdict.get("policy")
+        policy_report: dict[str, object] | None = (
+            raw_policy_report if isinstance(raw_policy_report, dict) else None
+        )
 
         if not verdict["renewable"]:
             refused_reason = str(verdict["reason"])
@@ -1177,6 +1346,7 @@ def renew(
                     "registry_sha256_after": registry_before,
                     "duration_s": 0.0,
                     "build": "offline+reproducible",
+                    "policy": policy_report,
                 }
             audit_fn(
                 _audit_event(
@@ -1191,16 +1361,21 @@ def renew(
                 refused_reason,
                 drifted=drifted,
                 detail=";".join(_reasons_of(verdict)),
+                policy=policy_report,
             )
 
         if dry_run:
             return {
                 "status": "renewable",
                 "reason": None,
+                "reasons": _reasons_of(verdict),
                 "drifted_count": len(drifted),
                 "drifted": [str(item["rel"]) for item in drifted],
                 "manifest_sha256_before": manifest_before,
                 "registry_sha256_before": registry_before,
+                # What the policy check compared, path and sha: the dry-run is
+                # the operator's chance to see it before anything is built.
+                "policy": policy_report,
                 "dry_run": True,
             }
 
@@ -1214,21 +1389,24 @@ def renew(
                     registry_before=registry_before,
                 )
             )
-            raise RenewalRefused("cooling_down", drifted=drifted)  # type: ignore[arg-type]
+            raise RenewalRefused(
+                "cooling_down", drifted=drifted, policy=policy_report  # type: ignore[arg-type]
+            )
 
         manifest = _read_manifest(bundle)[0]
         started = clock()
         build_exit: int | None = None
         try:
-            # The child seals the same policy the parent compared: an explicit
-            # argument wins, then the environment, then the host default. The
-            # seam keeps its two-argument shape: policy_path is only passed
-            # when the caller named one.
-            if policy_path is None:
+            # The child seals the same policy the parent compared: the explicit
+            # path, already absolute, wins over the environment, which wins over
+            # the host default the child would resolve itself. The seam keeps
+            # its two-argument shape: policy_path is only passed when the caller
+            # named one.
+            if explicit_policy is None:
                 build_exit = int(build_fn(tools, manifest=manifest))
             else:
                 build_exit = int(
-                    build_fn(tools, manifest=manifest, policy_path=policy_path)
+                    build_fn(tools, manifest=manifest, policy_path=str(explicit_policy))
                 )
         except Exception as error:
             duration = clock() - started
@@ -1246,7 +1424,10 @@ def renew(
                     )
                 )
                 raise RenewalRefused(
-                    "bundle_in_use", drifted=drifted, detail=str(error)[:512]  # type: ignore[arg-type]
+                    "bundle_in_use",  # type: ignore[arg-type]
+                    drifted=drifted,
+                    detail=str(error)[:512],
+                    policy=policy_report,
                 ) from error
             if isinstance(error, RenewalRefused):
                 _note_failure(manifest_before, clock())
@@ -1261,6 +1442,10 @@ def renew(
                         duration_s=duration,
                     )
                 )
+                if error.policy is None:
+                    # The build named a token, not the compared policy: the
+                    # operator still gets the document the parent checked.
+                    error.policy = policy_report
                 raise
             _note_failure(manifest_before, clock())
             audit_fn(
@@ -1275,7 +1460,10 @@ def renew(
                 )
             )
             raise RenewalRefused(
-                "build_failed", drifted=drifted, detail=type(error).__name__  # type: ignore[arg-type]
+                "build_failed",  # type: ignore[arg-type]
+                drifted=drifted,
+                detail=type(error).__name__,
+                policy=policy_report,
             ) from error
 
         verify_reason = _verify_published_closure(
@@ -1285,6 +1473,7 @@ def renew(
             drifted=drifted,
             journal=current_journal(),
             signer=probe_signer,
+            policy_documents=_approved_policy_documents(policy_report),
         )
         if verify_reason is not None:
             # The build seals what it finds on disk; a byte or a signer that
@@ -1410,4 +1599,5 @@ def renew(
             "drifted": [str(item["rel"]) for item in drifted],  # type: ignore[index]
             "duration_s": duration,
             "build": "offline+reproducible",
+            "policy": policy_report,
         }

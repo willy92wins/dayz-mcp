@@ -151,6 +151,10 @@ class DoctorSources:
     item_root: Path | None = None
     wheel_version_path: Path | None = None
     codex_expected: bool = True
+    # The policy document the renewal diagnosis must compare, when the operator
+    # names one (doctor's --policy). None keeps the argument > env > host
+    # default chain renewal.classify() uses.
+    renewal_policy_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -280,7 +284,10 @@ def _read_daemon_status(
 
 
 def default_sources(
-    policy: AccreditedDaemonPolicy, *, item: str | Path | None = None
+    policy: AccreditedDaemonPolicy,
+    *,
+    item: str | Path | None = None,
+    renewal_policy_path: str | Path | None = None,
 ) -> DoctorSources:
     if type(policy) is not AccreditedDaemonPolicy:
         raise ValueError("invalid_daemon_policy")
@@ -408,6 +415,9 @@ def default_sources(
         item_root=item_root,
         wheel_version_path=wheel_version_path,
         codex_expected=codex_expected,
+        renewal_policy_path=(
+            Path(renewal_policy_path) if renewal_policy_path is not None else None
+        ),
     )
 
 
@@ -655,18 +665,21 @@ def _stat_external_file(path: str) -> tuple[int, str] | None:
     return len(data), hashlib.sha256(data).hexdigest()
 
 
-def _renewal_diagnosis(root: Path) -> dict[str, object]:
+def _renewal_diagnosis(
+    root: Path, *, policy_path: str | Path | None = None
+) -> dict[str, object]:
     """Advisory, read-only: could the daemon renew this bundle?
 
     Not a promise. Doctor runs in whatever process it was started in and does
     not see the daemon's live runs or the caller's lease, so ``renewable`` here
     means "no reason found in the closure itself". It never builds or writes.
+    ``policy_path`` is the document to compare, when the operator named one.
     """
     try:
         from dayz_mcp import native_bundle_renewal
 
         verdict = native_bundle_renewal.classify(
-            root, stability_interval_s=0.0
+            root, stability_interval_s=0.0, policy_path=policy_path
         )
     except Exception as error:
         return {
@@ -754,7 +767,9 @@ def _check_native_bundle_closure(
             if drift_findings:
                 # Advisory only, and after the plain drift report: doctor must
                 # stay read-only, so this classifies and never builds.
-                diagnosis = _renewal_diagnosis(opened.root)
+                diagnosis = _renewal_diagnosis(
+                    opened.root, policy_path=sources.renewal_policy_path
+                )
                 for item in drift_findings:
                     item.update(diagnosis)
     except Exception:
@@ -1849,6 +1864,7 @@ def execute(
     require_clean: bool = False,
     policy: AccreditedDaemonPolicy | None = None,
     item: str | Path | None = None,
+    policy_path: str | Path | None = None,
 ) -> tuple[dict[str, object], int]:
     step = ["daemon_policy"]
     try:
@@ -1856,7 +1872,9 @@ def execute(
             if type(policy) is not AccreditedDaemonPolicy:
                 raise ValueError("missing_daemon_policy")
             step[0] = "sources"
-            sources = default_sources(policy, item=item)
+            sources = default_sources(
+                policy, item=item, renewal_policy_path=policy_path
+            )
         payload = _diagnose(sources, require_clean=require_clean, step=step)
     except Exception as error:
         return _diagnostic_failure(step[0], error), 2
@@ -1880,6 +1898,18 @@ def render_human(payload: dict[str, object]) -> str:
                 if isinstance(message, str) and message:
                     line += f": {message}"
             lines.append(line)
+            policy = finding.get("renewal_policy")
+            if isinstance(policy, dict) and policy.get("path"):
+                # Which document, and which bytes of it, the renewal compared:
+                # the same report the JSON carries, on one more line, so a
+                # human does not have to rerun with --json to see it (1213).
+                lines.append(
+                    "    renewal policy: {path} (sha256 {sha256}, source {source})".format(
+                        path=policy.get("path"),
+                        sha256=policy.get("sha256") or "unreadable",
+                        source=policy.get("source"),
+                    )
+                )
     if payload.get("error"):
         line = "[ERROR] diagnostic_failure"
         cause = " ".join(
@@ -1915,6 +1945,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--instance", default="")
     parser.add_argument("--game-path", default="")
     parser.add_argument("--item", default=None)
+    parser.add_argument(
+        "--policy",
+        default=None,
+        help=(
+            "Launcher policy document the renewal diagnosis compares "
+            "(default: DAYZ_MCP_LAUNCHER_POLICY, then the host policy)"
+        ),
+    )
     raw = list(sys.argv[1:] if argv is None else argv)
     args = None
     selection_error: InstanceSelectionError | None = None
@@ -1957,11 +1995,16 @@ def main(argv: list[str] | None = None) -> int:
         # execute() turns every exception into its own diagnostic_failure.
         if args.item is None:
             payload, exit_code = execute(
-                require_clean=args.require_clean, policy=policy
+                require_clean=args.require_clean,
+                policy=policy,
+                policy_path=args.policy,
             )
         else:
             payload, exit_code = execute(
-                require_clean=args.require_clean, policy=policy, item=args.item
+                require_clean=args.require_clean,
+                policy=policy,
+                item=args.item,
+                policy_path=args.policy,
             )
     print(render_json(payload) if args.json else render_human(payload))
     return exit_code
