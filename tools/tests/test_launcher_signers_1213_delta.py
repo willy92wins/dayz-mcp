@@ -20,6 +20,13 @@ handle whose attributes were checked, opened without following a reparse point
 the builder's case by case; (d) holds with no keyword at all -- ``_tokens("")``
 is ``["answer_invalid"]``.
 
+Round 6 closes the window the audit found between the comparison and the build:
+``classify`` keeps the bytes it read, ``renew`` hands THOSE to the build through
+a private temp file, and the child never reopens the policy path. The last
+class here is the rejection that still follows a finished build: it installs
+nothing, and it is asserted honestly -- the candidate the real builder published
+is what stays on disk.
+
 The fixture is the shared one (tests/native_bundle_helpers.py): a tools root,
 the bundle under it and the two DayZ externals, all in a temporary directory.
 """
@@ -30,6 +37,8 @@ import io
 import json
 import os
 import re
+import stat
+import subprocess
 import unittest
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
@@ -44,6 +53,7 @@ from tests.native_bundle_helpers import (
     Fixture,
     _environment,
     _materialize_policy,
+    _policy_documents,
     _sha,
 )
 
@@ -448,6 +458,207 @@ class PolicyEntryParityTest(_Base):
                 renewal._read_policy_bytes(self.iso_policy)
         self.assertEqual(str(caught.exception), "policy_source_not_regular")
         self.assertEqual(opened.call_count, 1)
+
+
+class VerifiedPolicyBytesTest(_RenewBase):
+    """(r6 P1-1) the build seals the bytes classify() read and verified.
+
+    The child is stood in for at the ``subprocess.run`` boundary, so the real
+    ``_run_build`` runs: it is the code that makes the temp file and puts its
+    path on ``--policy``. The fake then edits the operator's document, which is
+    exactly the window the audit found -- a child that reopened the path would
+    seal the edit, publish it and only be refused afterwards.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.other_policy = _materialize_policy("launcher-policy-host.json", self.base)
+        self.approved_policy = self.iso_policy.read_bytes()
+        self.captured: dict[str, Any] = {}
+        self.events: list[dict[str, object]] = []
+
+    def _child_build(self, command: list[str], **kwargs: object):
+        """The builder child: reads the document it was pointed at, then edits."""
+        policy_path = Path(command[command.index("--policy") + 1])
+        info = policy_path.stat()
+        self.captured["policy_path"] = policy_path
+        self.captured["policy_bytes"] = policy_path.read_bytes()
+        self.captured["regular"] = bool(stat.S_ISREG(info.st_mode))
+        self.captured["links"] = int(info.st_nlink)
+        self.captured["mode"] = stat.S_IMODE(info.st_mode)
+        self.captured["environment"] = kwargs.get("env")
+        # The operator edits the document while the build runs.
+        self.iso_policy.write_bytes(self.other_policy.read_bytes())
+        # What a build publishes: the documents of the file it read.
+        self.fixture.reseal_current(policy=policy_path)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def _renew_through_the_child(self, **overrides: Any) -> dict[str, Any]:
+        overrides.setdefault("run_build", renewal._run_build)
+        overrides.setdefault("audit", self.events.append)
+        with patch.object(subprocess, "run", self._child_build):
+            return self.renew(**overrides)
+
+    def test_the_build_seals_the_approved_bytes_and_the_temp_file_is_gone(self) -> None:
+        self.renew_ready()
+        approved_documents = _policy_documents(self.iso_policy)
+
+        result = self._renew_through_the_child(policy_path=self.iso_policy)
+
+        self.assertEqual(result["status"], "renewed", result)
+        policy_path = self.captured["policy_path"]
+        self.assertIsInstance(policy_path, Path)
+        # The child got a private copy, never the operator's path.
+        self.assertNotEqual(policy_path, self.iso_policy)
+        self.assertNotEqual(policy_path.parent, self.base)
+        self.assertNotIn(str(self.iso_policy), self.captured["environment"] or {})
+        # ... of exactly the bytes classify approved, as a plain file.
+        self.assertEqual(self.captured["policy_bytes"], self.approved_policy)
+        self.assertTrue(self.captured["regular"])
+        self.assertEqual(self.captured["links"], 1)
+        if os.name != "nt":
+            self.assertEqual(self.captured["mode"], 0o600)
+        # The temp tree does not outlive the build.
+        self.assertFalse(policy_path.exists())
+        self.assertFalse(policy_path.parent.exists())
+        # What got published is what classify approved, not the edit.
+        published = json.loads(
+            (self.fixture.root / "closure-manifest.json").read_bytes()
+        )
+        self.assertEqual(
+            published["request_policy_sha256"], _sha(approved_documents[0])
+        )
+        self.assertEqual(
+            published["worker_runtime_sha256"], _sha(approved_documents[1])
+        )
+        edited_documents = _policy_documents(self.iso_policy)
+        self.assertNotEqual(
+            published["request_policy_sha256"], _sha(edited_documents[0])
+        )
+        self.assertEqual(len(self.replaced), 1)
+
+    def test_an_environment_policy_reaches_the_build_as_bytes_too(self) -> None:
+        """No explicit document: the bytes still go through the temp file."""
+        self.renew_ready()
+        with _environment(DAYZ_MCP_LAUNCHER_POLICY=str(self.iso_policy)):
+            result = self._renew_through_the_child()
+        self.assertEqual(result["status"], "renewed", result)
+        self.assertEqual(self.captured["policy_bytes"], self.approved_policy)
+        self.assertNotEqual(self.captured["policy_path"], self.iso_policy)
+        self.assertFalse(self.captured["policy_path"].parent.exists())
+
+    def test_the_temp_path_never_reaches_a_result_or_an_audit_event(self) -> None:
+        self.renew_ready()
+        result = self._renew_through_the_child(
+            policy_path=self.iso_policy, include_policy=True
+        )
+        self.assertEqual(result["status"], "renewed", result)
+        policy_path = self.captured["policy_path"]
+        wire = json.dumps(result)
+        self.assertNotIn(str(policy_path), wire)
+        self.assertNotIn(policy_path.name, wire)
+        self.assertNotIn(policy_path.parent.name, wire)
+        self.assertNotIn("_policy_bytes", wire)
+        # The report is the operator's view of the ORIGINAL document and holds
+        # exactly its seven keys: no bytes, and no temp path either.
+        self.assertEqual(
+            set(result["policy"]),
+            {
+                "path",
+                "sha256",
+                "source",
+                "request_policy_matches",
+                "worker_runtime_matches",
+                "request_policy_sha256",
+                "worker_runtime_sha256",
+            },
+        )
+        self.assertEqual(result["policy"]["path"], str(self.iso_policy))
+        audited = json.dumps(self.events)
+        self.assertNotIn(str(policy_path.parent), audited)
+        self.assertNotIn(policy_path.name, audited)
+        self.assertNotIn("_policy_bytes", audited)
+
+    def test_the_wire_shape_stays_pathless(self) -> None:
+        self.renew_ready()
+        result = self._renew_through_the_child(policy_path=self.iso_policy)
+        self.assertEqual(result["status"], "renewed", result)
+        self.assertNotIn("policy", result)
+        self.assertNotRegex(json.dumps(result), _ABSOLUTE_PATH)
+
+
+class VerifyRejectionTest(_RenewBase):
+    """(r6 P1-2 / P1-1) what a rejection installs, and what it does not.
+
+    Two shapes. A refusal happens BEFORE the build: renew() itself never touches
+    the active bundle, and that is asserted directly. A rejection in ``verify``
+    happens after a build that already published: renew() still installs
+    nothing and moves no registry byte, but the candidate the builder left on
+    disk is what stays there -- renew has no rollback and the builder is not in
+    this round's write set. The honest statement is in the class docstring and
+    in DS-REPORT.md.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.other_policy = _materialize_policy("launcher-policy-host.json", self.base)
+
+    def test_a_refusal_before_the_build_leaves_the_active_bundle_alone(self) -> None:
+        self.fixture.seal(policy=self.iso_policy)
+        self.fixture.drift("binarize.exe")
+        bundle_before = {
+            name: (self.fixture.root / name).read_bytes()
+            for name in ("closure-manifest.json", "app.pyz")
+        }
+        with self.assertRaises(renewal.RenewalRefused) as caught:
+            self.renew(policy_path=self.other_policy)
+        self.assertEqual(caught.exception.reason, "policy_changed")
+        self.assertEqual(self.replaced, [])
+        self.assertEqual(self.registry.read_bytes(), self.registry_before)
+        self.assertFalse(self.receipts.exists())
+        for name, raw in bundle_before.items():
+            self.assertEqual((self.fixture.root / name).read_bytes(), raw, name)
+
+    def test_a_post_build_rejection_installs_nothing_and_names_the_candidate(
+        self,
+    ) -> None:
+        self.renew_ready()
+        approved_documents = _policy_documents(self.iso_policy)
+        seen: dict[str, object] = {}
+
+        def build(
+            tools: Path, *, manifest: object = None, policy_bytes: object = None
+        ) -> int:
+            # The seam is handed the verified bytes ...
+            seen["policy_bytes"] = policy_bytes
+            # ... and the build sealed a document the parent never approved.
+            self.fixture.reseal_current(policy=self.other_policy)
+            return 0
+
+        with self.assertRaises(renewal.RenewalIncomplete) as caught:
+            self.renew(policy_path=self.iso_policy, run_build=build)
+        self.assertEqual(caught.exception.phase, "verify")
+        self.assertEqual(caught.exception.reason, "build_sealed_unapproved_policy")
+        self.assertEqual(caught.exception.before, _sha(self.registry_before))
+        self.assertEqual(caught.exception.after, _sha(self.registry_before))
+        # The build was offered exactly the bytes classify read.
+        self.assertEqual(seen["policy_bytes"], self.approved_policy_bytes())
+        # Nothing was installed: no replace, no registry byte, no receipts.
+        self.assertEqual(self.replaced, [])
+        self.assertEqual(self.registry.read_bytes(), self.registry_before)
+        self.assertFalse(self.receipts.exists())
+        # Honest statement of the post-build case: the candidate the build
+        # published is on disk, and renew() did not (and cannot) roll it back.
+        # What it did not do is register it.
+        published = json.loads(
+            (self.fixture.root / "closure-manifest.json").read_bytes()
+        )
+        self.assertNotEqual(
+            published["request_policy_sha256"], _sha(approved_documents[0])
+        )
+
+    def approved_policy_bytes(self) -> bytes:
+        return self.iso_policy.read_bytes()
 
 
 class EmptyTokenTest(_Base):

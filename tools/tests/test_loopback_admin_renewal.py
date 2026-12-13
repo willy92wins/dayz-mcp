@@ -134,6 +134,59 @@ class AdminRenewNativeLauncherTest(unittest.TestCase):
         self.assertEqual(body["after"], "EE" * 32)
         self.assertIn("replace-dayz-test-v1", body["next_step"])
 
+    def test_a_verify_rejection_asks_for_a_rebuild_not_a_replace(self) -> None:
+        """(r6 P1-2) ``phase="verify"`` rejected the candidate after the build.
+
+        The candidate was never registered, so the daemon must not hand an agent
+        the replace it applied to every other phase: the body says the build's
+        output was refused and asks for a fix and a rebuild.
+        """
+        incomplete = renewal.RenewalIncomplete(
+            "build_sealed_unapproved_policy",
+            phase="verify",
+            before="DD" * 32,
+            after="DD" * 32,
+        )
+        with patch.object(renewal, "renew", side_effect=incomplete):
+            status, body = self._post(self._body())
+        self.assertEqual(status, 503)
+        self.assertEqual(body["status"], "incomplete")
+        self.assertEqual(body["reason"], "build_sealed_unapproved_policy")
+        self.assertEqual(body["phase"], "verify")
+        step = body["next_step"]
+        self.assertNotIn("replace-dayz-test-v1", step)
+        self.assertIn("rejected after the build", step)
+        self.assertIn("was not installed", step)
+        self.assertIn("registry still holds the previous row", step)
+        self.assertIn("DD" * 32, step)
+        self.assertIn("rebuild", step)
+        self.assertIn(
+            "build_native_launcher.py --offline --verify-reproducible", step
+        )
+        self.assertIn("renew-native", step)
+        # The body crosses the wire: no host path, not even in prose.
+        self.assertNotRegex(json.dumps(body), _ABSOLUTE_PATH)
+
+    def test_every_other_phase_keeps_the_replace_wording_byte_for_byte(self) -> None:
+        for phase in ("cas", "replace"):
+            with self.subTest(phase=phase):
+                incomplete = renewal.RenewalIncomplete(
+                    "launcher_registry_cas_mismatch",
+                    phase=phase,
+                    before="DD" * 32,
+                    after="EE" * 32,
+                )
+                with patch.object(renewal, "renew", side_effect=incomplete):
+                    status, body = self._post(self._body())
+                self.assertEqual(status, 503)
+                self.assertEqual(
+                    body["next_step"],
+                    "The bundle is new and the registry still names the old one. "
+                    "Rerun replace-dayz-test-v1 --expected-sha256 "
+                    + "EE" * 32
+                    + " with the exclusive lock free (no live run).",
+                )
+
     def test_the_live_profile_does_not_refuse_a_renewal(self) -> None:
         # The live host is exactly the one that needs the renewal.
         self.state.live_profile = True
