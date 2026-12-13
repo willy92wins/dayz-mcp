@@ -18,7 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
@@ -151,6 +151,243 @@ class ConcurrentSameInodeEditTest(unittest.TestCase):
     def test_without_a_concurrent_writer_it_still_commits(self) -> None:
         self.assertEqual(self._apply(None), {"status": "committed"})
         self.assertFalse(self.journal.exists())
+
+
+class RecordedHostJournalRootTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.outer = self.root / "registration"
+        self.host = self.root / "host"
+        self.config = self.root / "fake-host.json"
+        self.config.write_bytes(b"fixture config contents")
+
+    def _publish(self, recorded_root, *, filename="manifest.json", paired=True):
+        import install_mcp
+
+        journal = self.outer / "dayz-mcp"
+        journal.mkdir(parents=True, exist_ok=True)
+        (journal / filename).write_text(json.dumps({
+            "schema": install_mcp._REGISTRATION_JOURNAL_SCHEMA,
+            "server_name": "dayz-mcp",
+            "status": "prepared",
+            "previous": {"CLAUDE": None},
+            "host_configs": [str(self.config)] if paired else None,
+            "host_journal": str(recorded_root) if recorded_root is not None else None,
+        }), encoding="utf-8")
+        return journal
+
+    def _register(self, provider, override):
+        import install_mcp
+
+        desired = {"CLAUDE": install_mcp.RegistrationSpec(
+            self.root / "fake-client", ("--fixture",),
+        )}
+        install_mcp.register_transaction(
+            provider,
+            desired,
+            host_configs=(self.config,),
+            journal_root=self.outer,
+            host_journal_root=override,
+        )
+
+    def test_explicit_mismatch_stops_before_cleanup_and_recovery(self):
+        import install_mcp
+
+        alternate = self.root / "other-host"
+        for root, data in ((self.host, b"recorded"), (alternate, b"alternate")):
+            root.mkdir()
+            (root / "kept").write_bytes(data)
+        for filename in ("manifest.json", "manifest.next"):
+            with self.subTest(filename=filename):
+                journal = self._publish(self.host, filename=filename)
+                (journal / "manifest.staging").write_bytes(b'{"unfinished":')
+                original = {entry.name: entry.read_bytes() for entry in journal.iterdir()}
+                provider = Mock(spec=install_mcp.RegistrationProvider)
+                with patch.object(install_mcp, "_recover_pending_host_configs") as host, (
+                    patch.object(install_mcp, "_recover_registration_journal")
+                ) as outer:
+                    with self.assertRaisesRegex(
+                        install_mcp.RegistrationTransactionError,
+                        "^registration_recovery_conflict$",
+                    ):
+                        self._register(provider, alternate)
+                self.assertEqual(provider.mock_calls, [])
+                host.assert_not_called()
+                outer.assert_not_called()
+                self.assertEqual(
+                    {entry.name: entry.read_bytes() for entry in journal.iterdir()}, original,
+                )
+                self.assertEqual((self.host / "kept").read_bytes(), b"recorded")
+                self.assertEqual((alternate / "kept").read_bytes(), b"alternate")
+                self.assertEqual(self.config.read_bytes(), b"fixture config contents")
+                (journal / filename).unlink()
+
+    def test_matching_pending_record_is_not_reread_for_cleanup(self):
+        import install_mcp
+
+        class ReachedRecovery(Exception):
+            pass
+
+        journal = self._publish(self.host, filename="manifest.next")
+        pending = journal / "manifest.next"
+        pending_bytes = pending.read_bytes()
+        staging = journal / "manifest.staging"
+        staging.write_bytes(b'{"unfinished":')
+        real_read = Path.read_bytes
+        calls = []
+
+        def read_once(path):
+            if path == pending:
+                calls.append(path)
+                if len(calls) != 1:
+                    raise OSError("second read must not happen")
+                return pending_bytes
+            return real_read(path)
+
+        provider = Mock(spec=install_mcp.RegistrationProvider)
+        with patch.object(Path, "read_bytes", read_once), patch.object(
+            install_mcp, "_recover_pending_host_configs", side_effect=ReachedRecovery,
+        ):
+            with self.assertRaises(ReachedRecovery):
+                self._register(provider, self.host)
+        self.assertEqual(calls, [pending])
+        self.assertEqual(provider.mock_calls, [])
+        self.assertEqual(pending.read_bytes(), pending_bytes)
+        self.assertEqual(staging.read_bytes(), b'{"unfinished":')
+
+    def test_unknown_pending_read_or_stat_preserves_all_metadata(self):
+        import install_mcp
+
+        journal = self._publish(self.host, filename="manifest.next")
+        pending = journal / "manifest.next"
+        (journal / "manifest.staging").write_bytes(b'{"unfinished":')
+        before = {entry.name: entry.read_bytes() for entry in journal.iterdir()}
+        for operation in ("read_bytes", "lstat"):
+            with self.subTest(operation=operation):
+                original = getattr(Path, operation)
+                calls = []
+
+                def fail_read(path):
+                    if path == pending:
+                        calls.append(path)
+                        if len(calls) == 1:
+                            raise PermissionError("fixture cannot establish journal state")
+                    return original(path)
+
+                provider = Mock(spec=install_mcp.RegistrationProvider)
+                with patch.object(Path, operation, fail_read), patch.object(
+                    install_mcp, "_recover_pending_host_configs",
+                ) as host:
+                    with self.assertRaisesRegex(
+                        install_mcp.RegistrationTransactionError,
+                        "^registration_journal_invalid$",
+                    ):
+                        self._register(provider, self.root / "different-host")
+                self.assertEqual(calls, [pending])
+                host.assert_not_called()
+                self.assertEqual(provider.mock_calls, [])
+                self.assertEqual(
+                    {entry.name: entry.read_bytes() for entry in journal.iterdir()}, before,
+                )
+
+    def test_non_fragment_pending_data_refuses_without_cleanup(self):
+        import install_mcp
+
+        journal = self._publish(self.host, filename="manifest.next")
+        pending = journal / "manifest.next"
+        real_read = Path.read_bytes
+        initial = pending.read_bytes()
+        for data in (b"[]", b'{"previous":?}', b"\xff", b'{"previous": \x0b'):
+            with self.subTest(data=data):
+                provider = Mock(spec=install_mcp.RegistrationProvider)
+
+                def read(path):
+                    return data if path == pending else real_read(path)
+
+                with patch.object(Path, "read_bytes", read), patch.object(
+                    install_mcp, "_recover_pending_host_configs",
+                ) as host:
+                    with self.assertRaisesRegex(
+                        install_mcp.RegistrationTransactionError,
+                        "^registration_journal_invalid$",
+                    ):
+                        self._register(provider, self.host)
+                host.assert_not_called()
+                self.assertEqual(provider.mock_calls, [])
+                self.assertEqual(pending.read_bytes(), initial)
+
+    def test_non_regular_publication_slots_are_not_read_or_touched(self):
+        import stat
+        from types import SimpleNamespace
+
+        import install_mcp
+
+        journal = self._publish(self.host)
+        before = (journal / "manifest.json").read_bytes()
+        original = Path.lstat
+        metadata = ((stat.S_IFLNK, 0), (stat.S_IFDIR, 0),
+                    (stat.S_IFREG, stat.FILE_ATTRIBUTE_REPARSE_POINT))
+        for filename in ("manifest.json", "manifest.next", "manifest.staging"):
+            for mode, attributes in metadata:
+                with self.subTest(filename=filename, mode=mode, attributes=attributes):
+                    provider = Mock(spec=install_mcp.RegistrationProvider)
+
+                    def fake_stat(path):
+                        if path == journal / filename:
+                            return SimpleNamespace(st_mode=mode, st_file_attributes=attributes)
+                        return original(path)
+
+                    with patch.object(Path, "lstat", fake_stat), patch.object(
+                        Path, "read_bytes", side_effect=AssertionError("unexpected read"),
+                    ), patch.object(install_mcp, "_recover_pending_host_configs") as host:
+                        with self.assertRaisesRegex(
+                            install_mcp.RegistrationTransactionError,
+                            "^registration_journal_invalid$",
+                        ):
+                            self._register(provider, self.host)
+                    host.assert_not_called()
+                    self.assertEqual(provider.mock_calls, [])
+                    self.assertEqual((journal / "manifest.json").read_bytes(), before)
+
+    def test_valid_existing_root_selection_and_first_publication_recovery(self):
+        import install_mcp
+
+        class ReachedRecovery(Exception):
+            pass
+
+        alternate = self.root / "other-host"
+        cases = (
+            ("same root", self.host, self.host, self.host, True),
+            ("no override", self.host, None, self.host, True),
+            ("legacy root absent", None, alternate, alternate, True),
+            ("record but no paired host paths", self.host, alternate, alternate, False),
+            ("fresh override", None, alternate, alternate, None),
+        )
+        for name, recorded, override, expected, paired in cases:
+            with self.subTest(name=name):
+                manifest = None
+                if paired is not None:
+                    manifest = self._publish(recorded, paired=paired) / "manifest.json"
+                else:
+                    # An interrupted first publication did not record a root.
+                    fragment = self.outer / "dayz-mcp" / "manifest.next"
+                    fragment.write_bytes(b'{"unfinished":')
+                provider = Mock(spec=install_mcp.RegistrationProvider)
+                with patch.object(
+                    install_mcp, "_recover_pending_host_configs", side_effect=ReachedRecovery,
+                ) as recovery:
+                    with self.assertRaises(ReachedRecovery):
+                        self._register(provider, override)
+                self.assertEqual(provider.mock_calls, [])
+                self.assertEqual(recovery.call_args.args[:3],
+                                 ((self.config,), expected, ("CLAUDE",)))
+                self.assertEqual(recovery.call_args.args[4] is not None, paired is not None)
+                if manifest is not None:
+                    manifest.unlink()
+                else:
+                    self.assertEqual(fragment.read_bytes(), b'{"unfinished":')
 
 
 @unittest.skipUnless(POSIX, "directory fsync is a POSIX barrier")

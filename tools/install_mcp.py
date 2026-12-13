@@ -1985,22 +1985,19 @@ def _cleanup_registration_journal(journal: Path) -> None:
         shutil.rmtree(journal)
 
 
-def _discard_incomplete_registration_publication(journal: Path) -> None:
-    """Drop a first-write fragment. It never became a manifest and mutated nothing."""
-    if not journal.exists():
-        return
-    published, pending, staging = _registration_publication_paths(journal)
-    if published.exists():
-        return
-    for path in (pending, staging):
-        if not path.is_file():
-            continue
-        try:
-            parsed = json.loads(path.read_bytes())
-        except (OSError, json.JSONDecodeError):
-            parsed = None
-        if not isinstance(parsed, dict):
-            path.unlink()
+def _registration_publication_exists(path: Path) -> bool:
+    """Distinguish a missing slot from an uncertain or non-regular one."""
+    try:
+        file_status = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise RegistrationTransactionError("registration_journal_invalid") from error
+    if not stat.S_ISREG(file_status.st_mode) or (
+        getattr(file_status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise RegistrationTransactionError("registration_journal_invalid")
+    return True
 
 
 def _load_registration_manifest(
@@ -2016,18 +2013,39 @@ def _load_registration_manifest(
     str | None,
     frozenset[str],
 ] | None:
-    published, pending, _staging = _registration_publication_paths(journal)
-    only_next = False
-    if published.is_file():
+    published, pending, staging = _registration_publication_paths(journal)
+    # Check all slots without following symlinks. Regular staging is never
+    # authoritative and remains in place for normal publication or recovery.
+    has_published = _registration_publication_exists(published)
+    has_pending = _registration_publication_exists(pending)
+    _registration_publication_exists(staging)
+    # Read the selected publication once under the registration lock.
+    # An unreadable record gives no authority to clean up or retry.
+    if has_published:
         source = published
-    elif pending.is_file():
+    elif has_pending:
         source = pending
-        only_next = True
     else:
         return None
+    only_next = source == pending
     try:
-        value = json.loads(source.read_bytes())
-    except (OSError, json.JSONDecodeError) as error:
+        raw = source.read_bytes()
+    except OSError as error:
+        raise RegistrationTransactionError("registration_journal_invalid") from error
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as error:
+        fragment = error.doc.lstrip()
+        if (
+            only_next
+            and error.pos == len(error.doc)
+            and (not fragment or fragment.startswith("{"))
+        ):
+            # Ignore a first-publication prefix only when parsing reached
+            # EOF. Keep its bytes until normal fresh publication replaces it.
+            return None
+        raise RegistrationTransactionError("registration_journal_invalid") from error
+    except UnicodeError as error:
         raise RegistrationTransactionError("registration_journal_invalid") from error
     if (
         not isinstance(value, dict)
@@ -2492,7 +2510,6 @@ def _register_transaction_locked(
 ) -> None:
     roles = tuple(role for role in ("CLAUDE", "CODEX") if role in desired)
     journal = journal_root / server_name
-    _discard_incomplete_registration_publication(journal)
     loaded = _load_registration_manifest(journal)
     recorded_hosts: tuple[Path, ...] | None = None
     recorded_host_journal: Path | None = None
@@ -2512,6 +2529,17 @@ def _register_transaction_locked(
             # Another instance owns this journal. Do not restore its specs here
             # and do not delete it.
             raise RegistrationTransactionError("registration_journal_owner_mismatch")
+        if (
+            recorded_hosts is not None
+            and recorded_host_journal is not None
+            and host_journal_root is not None
+            and Path(host_journal_root) != recorded_host_journal
+        ):
+            raise _with_remedy(
+                RegistrationTransactionError("registration_recovery_conflict"),
+                "Retry with the host journal root recorded by the interrupted install, "
+                "or omit the override. Keep both journals until recovery completes.",
+            )
     # A torn timeout write is repaired before any provider read. The provider
     # parses those same host files. When a journal was left by an interrupted
     # attempt, its recorded hosts (and roles) describe that attempt; the
