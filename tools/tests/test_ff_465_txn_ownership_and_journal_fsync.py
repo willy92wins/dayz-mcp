@@ -299,7 +299,7 @@ class RecordedHostJournalRootTest(unittest.TestCase):
         pending = journal / "manifest.next"
         real_read = Path.read_bytes
         initial = pending.read_bytes()
-        for data in (b"[]", b'{"previous":?}', b"\xff"):
+        for data in (b"[]", b'{"previous":?}', b"\xff", b'{"previous": \x0b'):
             with self.subTest(data=data):
                 provider = Mock(spec=install_mcp.RegistrationProvider)
 

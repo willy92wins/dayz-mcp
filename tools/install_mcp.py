@@ -2038,7 +2038,7 @@ def _load_registration_manifest(
         fragment = error.doc.lstrip()
         if (
             only_next
-            and error.pos >= len(error.doc.rstrip())
+            and error.pos == len(error.doc)
             and (not fragment or fragment.startswith("{"))
         ):
             # Ignore a first-publication prefix only when parsing reached
