@@ -7,6 +7,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import uuid
@@ -868,28 +869,51 @@ def _cas_hash_argument(value: str) -> str:
     return stripped.upper() if stripped.isascii() else stripped
 
 
-def _renewal_incomplete_next_step(incomplete: object) -> str:
-    """What a human does next, by the phase that stopped the renewal.
+_REGISTRY_CAS_SHA = re.compile(r"[0-9A-Fa-f]{64}")
 
-    ``verify`` is the phase that rejected what the build had just published
-    (``build_sealed_unapproved_policy`` / ``..._externals``): the candidate is
-    not the one classify() approved, so it was never registered and the
-    registry still names the row it held before. Recommending the replace there
-    would send a human to install a bundle this run had just refused, so the
-    step is to fix the cause and rebuild (1213 r3).
+
+def verify_rejection_next_step(registry_sha: object) -> str:
+    """The one next step after phase=verify rejected the candidate (1214 r10).
+
+    The candidate was published but never registered, so the registry still
+    names the row it held before. Rebuilding and rerunning renew-native answers
+    already_fresh once the externals match the rebuilt manifest and leaves the
+    row stale (launcher_root_identity_drift at the next start); the step that
+    moves the registry to the rebuilt bundle is the replace, with the registry's
+    own sha256 as the CAS value. The CLI and the daemon print this same text, so
+    the sha is interpolated here and nowhere else.
     """
+    head = (
+        "The candidate bundle was rejected after the build and was not "
+        "installed: the registry still holds the previous row"
+    )
+    build = (
+        "python build_native_launcher.py --offline --verify-reproducible "
+        "in the tools root"
+    )
+    if (
+        not isinstance(registry_sha, str)
+        or _REGISTRY_CAS_SHA.fullmatch(registry_sha.strip()) is None
+    ):
+        return (
+            f"{head}. Fix the cause, then rebuild the bundle with {build}, and "
+            "read the registry sha256 before running replace-dayz-test-v1."
+        )
+    sha = registry_sha.strip().upper()
+    return (
+        f"{head} (sha256 {sha}). Fix the cause, rebuild the bundle with "
+        f"{build}, then run replace-dayz-test-v1 --expected-sha256 {sha} to "
+        "register the rebuilt bundle. Do not rerun renew-native instead: it "
+        "answers already_fresh and leaves launcher_root_identity_drift."
+    )
+
+
+def _renewal_incomplete_next_step(incomplete: object) -> str:
+    """What a human does next, by the phase that stopped the renewal."""
     before = getattr(incomplete, "before", None)
     after = getattr(incomplete, "after", None)
     if getattr(incomplete, "phase", None) == "verify":
-        return (
-            "The candidate bundle was rejected after the build and was not "
-            "installed: the registry still holds the previous row "
-            "(sha256 {sha}). Fix the cause, then rebuild the bundle with "
-            "python build_native_launcher.py --offline --verify-reproducible "
-            "in the tools root, and rerun renew-native.".format(
-                sha=after or before or "unknown"
-            )
-        )
+        return verify_rejection_next_step(after or before)
     return (
         "The bundle is new and the registry still names the old one: rerun "
         "replace-dayz-test-v1 --expected-sha256 "

@@ -7,8 +7,9 @@ Four decisions from the closing round, each asserted where it is decided:
     the HTTP/MCP bodies get, because loopback.py passes nothing) carries no
     ``policy`` key and no path at all; the local CLI asks for it.
 (b) ``renew-native``'s ``next_step`` for ``phase="verify"``: the candidate was
-    rejected after the build and never registered, so the answer is "fix it and
-    rebuild", never "run replace-dayz-test-v1".
+    rejected after the build and never registered, so the answer is "fix it,
+    rebuild, then run replace-dayz-test-v1 with the registry sha" (r10; before
+    it said "rerun renew-native", which answers already_fresh).
 (c) the policy file itself: a symlink, a reparse point or a shared link is
     ``policy_changed`` (blocking), exactly as the builder refuses to load it.
 (d) ``_tokens("")``: the empty string is not a pass. Only ``None`` and an empty
@@ -278,7 +279,10 @@ class CliNextStepTest(_Base):
         self.assertEqual(payload["status"], "incomplete")
         self.assertEqual(payload["phase"], "verify")
         step = payload["next_step"]
-        self.assertNotIn("replace-dayz-test-v1", step)
+        # r10: the rebuild is followed by the replace with the registry sha,
+        # never by renew-native (which would answer already_fresh).
+        self.assertIn("replace-dayz-test-v1 --expected-sha256 " + "DD" * 32, step)
+        self.assertIn("Do not rerun renew-native", step)
         self.assertIn("rejected", step)
         self.assertIn("rebuild", step)
         self.assertIn("build_native_launcher.py --offline --verify-reproducible", step)

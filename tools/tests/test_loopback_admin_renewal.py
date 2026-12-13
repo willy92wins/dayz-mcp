@@ -154,7 +154,12 @@ class AdminRenewNativeLauncherTest(unittest.TestCase):
         self.assertEqual(body["reason"], "build_sealed_unapproved_policy")
         self.assertEqual(body["phase"], "verify")
         step = body["next_step"]
-        self.assertNotIn("replace-dayz-test-v1", step)
+        # r10: rebuild, then the replace with the registry sha; renew-native
+        # after a rebuild answers already_fresh and leaves the drift.
+        self.assertIn(
+            "replace-dayz-test-v1 --expected-sha256 " + "DD" * 32, step
+        )
+        self.assertIn("Do not rerun renew-native", step)
         self.assertIn("rejected after the build", step)
         self.assertIn("was not installed", step)
         self.assertIn("registry still holds the previous row", step)

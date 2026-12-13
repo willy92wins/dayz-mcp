@@ -11321,16 +11321,13 @@ class Handler(BaseHTTPRequestHandler):
                     "before": incomplete.before,
                     "after": incomplete.after,
                     "next_step": (
-                        # ``verify`` is the post-build rejection: the candidate
-                        # was never registered, so recommending the replace
-                        # would send an agent to install the bundle this run
-                        # just refused. Same wording as the CLI (1213 r6 P1-2).
-                        "The candidate bundle was rejected after the build "
-                        "and was not installed: the registry still holds the "
-                        f"previous row (sha256 {incomplete.after or incomplete.before}). "
-                        "Fix the cause, then rebuild the bundle with python "
-                        "build_native_launcher.py --offline --verify-reproducible "
-                        "in the tools root, and rerun renew-native."
+                        # phase=verify is the post-build rejection: the candidate
+                        # was never registered, and renew-native after a rebuild
+                        # answers already_fresh. The shared helper names the
+                        # replace with the registry sha (1214 r10).
+                        native_bundle_renewal._updater.verify_rejection_next_step(
+                            incomplete.after or incomplete.before
+                        )
                         if incomplete.phase == "verify"
                         else (
                             "The bundle is new and the registry still names the old "
