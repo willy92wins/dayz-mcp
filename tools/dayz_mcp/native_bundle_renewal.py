@@ -78,7 +78,10 @@ _POLICY_TEMP_PREFIX = "dayz-mcp-policy-"
 # ``tempfile.mkdtemp`` ignore the mode argument and the new directory inherits
 # the parent's ACL -- so the "private" tree holding the verified policy bytes
 # would be readable by every account the temp root grants. A vulnerable
-# interpreter is refused before anything is created (r8).
+# interpreter is refused before anything is created (r8). A pre-release build
+# is refused too, whatever its micro says: 3.13.0a6 reports micro 0, and the
+# fix for that branch (and every branch after it) is only promised in a final
+# release from the named one on (r9).
 _POLICY_TEMP_MODE_FIXED_IN = {(3, 11): 10, (3, 12): 4}
 _POLICY_TEMP_UNPATCHED = "policy_temp_python_unpatched"
 # The tree is removed before renew() returns; a removal that fails this many
@@ -1169,10 +1172,22 @@ def _policy_temp_platform() -> str:
     return os.name
 
 
-def _policy_temp_version() -> tuple[int, int, int]:
-    """The running interpreter's version, as the guard compares it."""
+def _policy_temp_version() -> tuple[int, int, int, str]:
+    """The running interpreter's version and release level, as the guard compares it.
+
+    ``releaselevel`` travels with the micro: an alpha, beta or candidate reports
+    the micro of its branch while carrying none of that branch's fixes, so the
+    micro alone does not answer the guard's question (r9). A ``version_info``
+    that does not say (no attribute) answers with the empty string, which is
+    not ``final`` and is therefore refused on Windows.
+    """
     info = sys.version_info
-    return (int(info[0]), int(info[1]), int(info[2]))
+    return (
+        int(info[0]),
+        int(info[1]),
+        int(info[2]),
+        str(getattr(info, "releaselevel", "")),
+    )
 
 
 def _policy_temp_usable() -> bool:
@@ -1181,7 +1196,7 @@ def _policy_temp_usable() -> bool:
 
 
 def _policy_temp_usable_for(
-    version_info: tuple[int, int, int], platform: str
+    version_info: tuple[int, int, int, str], platform: str
 ) -> bool:
     """Is the private-directory primitive sound on this interpreter?
 
@@ -1190,12 +1205,20 @@ def _policy_temp_usable_for(
     it inherits. Where the primitive cannot make the tree private, the tree is
     not made at all: no fallback, and the build is never launched.
 
-    POSIX honours the mode, so it is always usable there. Pure: both inputs are
-    named, which is what lets the tests ask about versions this host is not.
+    A pre-release is refused on Windows regardless of its micro. 3.13.0a6
+    reports micro 0 and an empty fix table would admit it, yet the PSF places
+    the first fix of that branch in 3.13.0b1, and no alpha is promised any of
+    it. Only ``releaselevel == "final"`` is a version the table can speak for.
+
+    POSIX honours the mode, so it is always usable there, pre-releases
+    included. Pure: both inputs are named, which is what lets the tests ask
+    about versions this host is not.
     """
     if platform != "nt":
         return True
-    major, minor, micro = version_info
+    major, minor, micro, releaselevel = version_info
+    if releaselevel != "final":
+        return False
     if (major, minor) < (3, 11):
         return False
     fixed_in = _POLICY_TEMP_MODE_FIXED_IN.get((major, minor), 0)

@@ -34,6 +34,11 @@ anything is created. The removal of a sound tree is asserted for the other
 direction -- it runs from a ``finally``, so no failure of it may change the
 build's outcome, and what it cannot confirm gone is named by a bare token.
 
+Round 9 keeps the release level in that comparison: 3.13.0a6 reports micro 0,
+so a guard that reads only (major, minor, micro) admits a build that predates
+the branch's first fix (3.13.0b1). On Windows every non-final interpreter is
+refused, before ``mkdtemp``; POSIX stays open to pre-releases.
+
 The fixture is the shared one (tests/native_bundle_helpers.py): a tools root,
 the bundle under it and the two DayZ externals, all in a temporary directory.
 """
@@ -56,7 +61,7 @@ from contextlib import ExitStack, contextmanager, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NamedTuple
 from unittest.mock import patch
 
 from dayz_mcp import launcher_registry_update as updater
@@ -71,6 +76,20 @@ from tests.native_bundle_helpers import (
 
 # Any drive-letter path: the shape that must never reach an agent.
 _ABSOLUTE_PATH = re.compile(r"[A-Za-z]:[\\/]")
+
+
+class _VersionInfo(NamedTuple):
+    """``sys.version_info`` the way the guard reads it: micro and release level.
+
+    A plain tuple would lose the release level, which is exactly the field r9
+    is about, so the fake carries it (and ``serial``, as the real one does).
+    """
+
+    major: int
+    minor: int
+    micro: int
+    releaselevel: str = "final"
+    serial: int = 0
 
 
 class _Base(unittest.TestCase):
@@ -742,14 +761,22 @@ class PolicyTempGuardTest(_Base):
     whatever ACL it inherits. Where the primitive cannot make the tree private,
     the tree is not made at all: the refusal is a bare token, ``mkdtemp`` is
     never reached, and the build is never launched.
+
+    Round 9 closes the same hole from the other side: a pre-release reports the
+    micro of its branch (3.13.0a6 says micro 0), so the micro table alone would
+    admit it although the branch's first fixed build is 3.13.0b1. On Windows,
+    only ``releaselevel == "final"`` is admitted; POSIX still takes anything.
     """
 
     @contextmanager
-    def _on_windows_asking_as(self, version: tuple[int, int, int]) -> Iterator[None]:
-        """The guard asked as ``version`` on Windows, whatever the host is."""
+    def _on_windows_asking_as(
+        self, version: tuple[int, int, int], releaselevel: str = "final"
+    ) -> Iterator[None]:
+        """The guard asked as ``version``/``releaselevel``, whatever the host is."""
+        info = _VersionInfo(version[0], version[1], version[2], releaselevel)
         with patch.object(
             renewal, "_policy_temp_platform", return_value="nt"
-        ), patch.object(sys, "version_info", version):
+        ), patch.object(sys, "version_info", info):
             yield
 
     def test_a_vulnerable_interpreter_is_refused_before_anything_is_created(self) -> None:
@@ -757,6 +784,29 @@ class PolicyTempGuardTest(_Base):
         # micros before it shipped.
         for version in ((3, 10, 14), (3, 11, 9), (3, 12, 3)):
             with self.subTest(version=version), self._on_windows_asking_as(version):
+                with patch.object(renewal.tempfile, "mkdtemp") as mkdtemp, patch.object(
+                    subprocess, "run"
+                ) as run:
+                    with self.assertRaises(renewal.RenewalRefused) as caught:
+                        renewal._run_build(self.base, policy_bytes=b'{"a": 1}')
+                self.assertEqual(
+                    caught.exception.reason, "policy_temp_python_unpatched"
+                )
+                self.assertEqual(str(caught.exception), "policy_temp_python_unpatched")
+                mkdtemp.assert_not_called()
+                run.assert_not_called()
+
+    def test_a_prerelease_is_refused_whatever_its_micro_says(self) -> None:
+        # 3.13.0a6 reports micro 0, which the "fixed from" table (empty for
+        # 3.13) would read as fine; the branch's first fix is 3.13.0b1. The
+        # candidate on the fixed branch is refused the same way.
+        for version, releaselevel in (
+            ((3, 13, 0), "alpha"),
+            ((3, 12, 4), "candidate"),
+        ):
+            with self.subTest(
+                version=version, releaselevel=releaselevel
+            ), self._on_windows_asking_as(version, releaselevel):
                 with patch.object(renewal.tempfile, "mkdtemp") as mkdtemp, patch.object(
                     subprocess, "run"
                 ) as run:
@@ -798,17 +848,37 @@ class PolicyTempGuardTest(_Base):
     def test_the_version_matrix_is_the_fix_that_shipped(self) -> None:
         usable = renewal._policy_temp_usable_for
         # Vulnerable on Windows, one micro below the release that fixed it.
-        self.assertFalse(usable((3, 10, 14), "nt"))
-        self.assertFalse(usable((3, 11, 9), "nt"))
-        self.assertFalse(usable((3, 12, 3), "nt"))
+        self.assertFalse(usable((3, 10, 14, "final"), "nt"))
+        self.assertFalse(usable((3, 11, 9, "final"), "nt"))
+        self.assertFalse(usable((3, 12, 3, "final"), "nt"))
         # Fixed: the named micros and everything after them.
-        self.assertTrue(usable((3, 11, 10), "nt"))
-        self.assertTrue(usable((3, 12, 4), "nt"))
-        self.assertTrue(usable((3, 13, 0), "nt"))
-        self.assertTrue(usable((3, 14, 3), "nt"))
-        # POSIX honours the mode, so the version never enters into it.
-        for version in ((3, 8, 0), (3, 11, 9), (3, 12, 3)):
-            self.assertTrue(usable(version, "posix"))
+        self.assertTrue(usable((3, 11, 10, "final"), "nt"))
+        self.assertTrue(usable((3, 12, 4, "final"), "nt"))
+        self.assertTrue(usable((3, 13, 0, "final"), "nt"))
+        self.assertTrue(usable((3, 14, 3, "final"), "nt"))
+        # A pre-release is refused on Windows whatever its micro says: the
+        # branch's fixes are only promised from the final release on.
+        self.assertFalse(usable((3, 13, 0, "alpha"), "nt"))
+        self.assertFalse(usable((3, 12, 4, "candidate"), "nt"))
+        self.assertFalse(usable((3, 14, 3, "beta"), "nt"))
+        # POSIX honours the mode, so the version never enters into it --
+        # pre-releases included.
+        for releaselevel in ("final", "alpha", "candidate"):
+            for version in ((3, 8, 0), (3, 11, 9), (3, 12, 3)):
+                self.assertTrue(usable((*version, releaselevel), "posix"))
+
+    def test_posix_takes_a_prerelease(self) -> None:
+        # 3.13.0a6 is refused on Windows and accepted on POSIX: the mode
+        # argument is honoured there, so there is nothing the guard protects.
+        with patch.object(
+            renewal, "_policy_temp_platform", return_value="posix"
+        ), patch.object(sys, "version_info", _VersionInfo(3, 13, 0, "alpha")):
+            directory = renewal._private_policy_directory()
+            try:
+                self.assertTrue(directory.is_dir())
+            finally:
+                renewal._discard_private_directory(directory)
+        self.assertFalse(directory.exists())
 
     def test_this_host_is_allowed(self) -> None:
         """The guard must not refuse the interpreter the suite is running on."""
