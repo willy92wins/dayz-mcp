@@ -132,6 +132,16 @@ _RETRY_PROBE_REMEDY = (
     "user dayz-mcp; codex mcp remove dayz-mcp); then run the install again. "
     "See QUICKSTART.md, 'Interrupted install'."
 )
+# #543 F2: another program edited a key of the client config that is not the
+# dayz-mcp entry while the tool timeouts were written. Nothing of that edit was
+# overwritten and no journal that would wedge later runs was left.
+_HOST_CONFIG_EDIT_REMEDY = (
+    "another program changed the client config file while --register wrote the "
+    "tool timeouts. Its edit was kept as it is and nothing was overwritten: the "
+    "registration was rolled back to the one you had, and the journal that "
+    "recorded the timeouts write was released. Run the install again. "
+    "See QUICKSTART.md, 'Interrupted install'."
+)
 
 
 _RETRY_PROBE_CODES = frozenset({"registration_probe_failed", "unsupported_codex_registration"})
@@ -2331,6 +2341,73 @@ def _recover_pending_host_configs(
         ) from error
 
 
+# Outcomes of _release_host_journal_after_rollback: no timeouts journal to
+# consider, ours released without writes, ours left for recovery (so the
+# registration journal must be kept with it).
+_HOST_JOURNAL_NONE = "none"
+_HOST_JOURNAL_RELEASED = "released"
+_HOST_JOURNAL_KEPT = "kept"
+
+
+def _release_host_journal_after_rollback(
+    host_configs: tuple[Path, ...] | None,
+    host_journal_root: Path | None,
+    roles: Sequence[str],
+    attempt: str,
+) -> str:
+    """Release the timeouts journal this attempt left in restore_conflict.
+
+    Fix-forward #543 F2. Another program that edits a key of the client config
+    while the timeouts are written leaves that journal in restore_conflict: the
+    file holds its edit, so nothing of ours may be written back over it. The
+    registration journal is what ties the timeouts journal to this attempt, and
+    a rollback with no preserved registration used to delete it, orphaning the
+    timeouts journal: every later --register refused with
+    registration_recovery_conflict, and the way out the remedy names (put the
+    file back as that install recorded it) needs the intermediate bytes only
+    that install knew.
+
+    The caller reaches this with an empty preserved set, so each client's
+    dayz-mcp entry is one this transaction wrote or the previous one: the
+    conflict is in another key of the file. Releasing writes nothing. It stops
+    the file from being restored, which would overwrite that edit, and drops
+    the record of our own timeout write; the next install reads the file as it
+    is and writes the timeouts again.
+
+    A journal of another attempt, or one that is not a terminal
+    restore_conflict, is left for recovery and the registration journal is kept
+    with it, so the tie survives: fail-closed, with the documented way out.
+    """
+    if host_configs is None:
+        return _HOST_JOURNAL_NONE
+    paths = {str(role).lower(): path for role, path in zip(roles, host_configs)}
+    claude = paths.get("claude")
+    if claude is None:
+        # A Codex-only install writes no timeouts journal (_apply_codex_timeout).
+        return _HOST_JOURNAL_NONE
+    from dayz_mcp.host_config import (
+        _default_journal_root,
+        _recover_if_needed,
+        restore_conflict_state,
+    )
+
+    # The root this attempt's timeouts write used: apply_host_timeouts is called
+    # with journal_root only when the installer was given one.
+    host_journal = (
+        Path(host_journal_root) if host_journal_root is not None else _default_journal_root()
+    )
+    if not host_journal.exists():
+        return _HOST_JOURNAL_NONE
+    state = restore_conflict_state(host_journal)
+    if state is None or state[0] != attempt:
+        return _HOST_JOURNAL_KEPT
+    try:
+        _recover_if_needed(Path(claude), paths.get("codex"), host_journal, release_attempt=attempt)
+    except HostConfigError:
+        return _HOST_JOURNAL_KEPT
+    return _HOST_JOURNAL_RELEASED
+
+
 def _recover_registration_journal(
     provider: RegistrationProvider,
     journal: Path,
@@ -2541,8 +2618,9 @@ def _register_transaction_locked(
         raise
     previous: dict[str, RegistrationSpec | None] = {}
     touched: set[str] = set()
-    # What this transaction itself put in the provider: the desired spec and
-    # whatever the provider reported right after our add.
+    # What this transaction itself put in the provider: only the desired spec.
+    # A role is added here when the add returns, and the post-add check below
+    # verifies it; anything else another writer left is never ours (#543 F1).
     ours: dict[str, set[RegistrationSpec | None]] = {role: {desired[role]} for role in roles}
     try:
         for role in roles:
@@ -2606,8 +2684,10 @@ def _register_transaction_locked(
                 fault_injector(f"after_add_{role}")
         for role in roles:
             observed = provider.get(role)
-            ours[role].add(observed)
             if observed != desired[role]:
+                # #543 F1: the observed value is never recorded as ours unless
+                # it is the one we wrote, so a foreign edit is kept by the
+                # rollback below and named instead of restored over.
                 raise RegistrationTransactionError("registration_verify_mismatch")
         if host_configs is not None:
             timeout_kwargs: dict[str, Any] = {}
@@ -2638,6 +2718,8 @@ def _register_transaction_locked(
     except RegistrationCrash:
         raise
     except Exception as error:
+        preserved: set[str] = set()
+        host_outcome = _HOST_JOURNAL_NONE
         try:
             preserved = _foreign_registration_roles(
                 provider, tuple(role for role in roles if role in touched), previous, ours
@@ -2661,13 +2743,26 @@ def _register_transaction_locked(
             if not preserved:
                 # With a preserved role the journal stays: it is what keeps
                 # the next run from registering over that entry (Sol P1-6).
-                _cleanup_registration_journal(journal)
+                # A timeouts journal this attempt left in restore_conflict is
+                # released first (#543 F2): it holds another program's edit of
+                # another key, and deleting the registration journal under it
+                # would orphan it and wedge every later --register.
+                host_outcome = _release_host_journal_after_rollback(
+                    host_configs, host_journal_root, roles, attempt
+                )
+                if host_outcome != _HOST_JOURNAL_KEPT:
+                    _cleanup_registration_journal(journal)
         except Exception as rollback_error:
             raise RegistrationRollbackError("registration_rollback_failed") from rollback_error
         if preserved:
             raise _with_remedy(
                 RegistrationRollbackError("registration_rollback_preserved_foreign_edit"),
                 _PRESERVED_REMEDY,
+            ) from error
+        if host_outcome == _HOST_JOURNAL_RELEASED:
+            raise _with_remedy(
+                RegistrationTransactionError("registration_host_config_foreign_edit"),
+                _HOST_CONFIG_EDIT_REMEDY,
             ) from error
         raise RegistrationTransactionError("registration_transaction_failed") from error
 
