@@ -153,7 +153,6 @@ class ConcurrentSameInodeEditTest(unittest.TestCase):
         self.assertFalse(self.journal.exists())
 
 
-@unittest.skipUnless(POSIX, "directory fsync is a POSIX barrier")
 class RecordedHostJournalRootTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -264,6 +263,7 @@ class RecordedHostJournalRootTest(unittest.TestCase):
                     self.assertFalse(fragment.exists())
 
 
+@unittest.skipUnless(POSIX, "directory fsync is a POSIX barrier")
 class RegistrationJournalDurabilityTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
