@@ -1524,6 +1524,129 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
         )
         self.assertFalse(pair.server.busy_now())
 
+    def test_r6_p1_dead_owner_dropped_cancel_settles_on_server_death(self) -> None:
+        # #542 (P1): the player dies while the request is still WaitingOwner and
+        # the owner's IUD slot cannot store input user data that tick. A corpse
+        # never sends the cancel IUD, so the server used to keep
+        # m_MCPStanceCancelOutstanding until the identity was lost: busy after
+        # 50 s, after lease_close and after respawn. A dead body cannot apply
+        # the start (MCPStanceApplyRefusal -> player_dead) and cannot admit a
+        # new request (MCPStanceBegin -> player_dead), so death is a terminal
+        # point for the outstanding cancel; late IUDs of the closed floor stay
+        # fenced by m_MCPStanceClosedFloor.
+        care = CARE.read_text(encoding="utf-8")
+
+        with self.subTest(case="death_while_waiting_owner_slot_unavailable"):
+            pair = _StancePair(self.stance, care)
+            self.assertEqual(pair.begin("prone", False), "")
+            self.assertTrue(pair.server.ns["m_MCPStanceWaitingOwner"])
+            # Owner receives the start request, then dies with the IUD slot
+            # unavailable: the cancel it wants to send cannot leave the corpse.
+            pair.deliver_rpcs()
+            pair.owner.alive = False
+            pair.owner.can_store_iud = False
+            pair.owner.command_handler(0.1)
+            self.assertEqual(pair.iuds, [])
+            self.assertFalse(pair.owner.ns["m_MCPStanceSendWanted"])
+            self.assertEqual(pair.owner.ns["m_MCPStanceClosedFloor"], 1)
+
+            # Server copy observes the death: it sends the owner cancel RPC but
+            # must not wait for an ack no corpse can produce.
+            pair.server.alive = False
+            pair.server.command_handler(0.1)
+            self.assertEqual(len(pair.rpcs), 1)
+            self.assertFalse(pair.server.ns["m_MCPStanceWaitingOwner"])
+            self.assertFalse(pair.server.ns["m_MCPStanceCancelOutstanding"])
+            self.assertEqual(pair.server.ns["m_MCPStanceCancelRequestId"], 0)
+            self.assertFalse(pair.server.active_now())
+            self.assertFalse(pair.server.busy_now())
+            self.assertEqual(
+                sum("reason=cancel_settled_player_dead" in line for line in pair.server.logs), 1
+            )
+
+            # Death also settles the wait, so a lease_close and 50 further
+            # seconds cannot resurrect it, and close is idempotent.
+            self.assertTrue(pair.server.close_server(pair.conn_gen))
+            for _ in range(50):
+                pair.server.command_handler(1.0)
+            self.assertFalse(pair.server.ns["m_MCPStanceCancelOutstanding"])
+            self.assertEqual(sum("reason=no_cancel_ack" in line for line in pair.server.logs), 0)
+            self.assertFalse(pair.server.active_now())
+            self.assertFalse(pair.server.busy_now())
+
+            # A late start IUD of the closed request while the body is still
+            # dead only re-pends it (applied_after_close) and is dropped as
+            # player_dead on the next tick: a corpse never applies a stance.
+            pair.iuds.append(
+                [
+                    pair.server.ns["MCP_INPUT_UDT_PLAYER_STANCE"],
+                    1,
+                    pair.conn_gen,
+                    _STANCE_CONSTS.STANCEIDX_PRONE,
+                ]
+            )
+            pair.deliver_iuds()
+            self.assertTrue(any("reason=applied_after_close" in line for line in pair.server.logs))
+            pair.server.command_handler(0.1)
+            self.assertEqual(pair.server.force_calls, [])
+            self.assertFalse(pair.server.active_now())
+            self.assertFalse(pair.server.busy_now())
+
+            # Respawn: the tool admits a new request again and both sides apply.
+            pair.owner.alive = True
+            pair.owner.can_store_iud = True
+            pair.server.alive = True
+            pair.step(0.1)
+            self.assertEqual(pair.begin("crouch", False), "")
+            # The corpse's late start IUD for the closed request cannot be
+            # applied to the new one even though the cancel was settled early.
+            pair.iuds.append(
+                [
+                    pair.server.ns["MCP_INPUT_UDT_PLAYER_STANCE"],
+                    1,
+                    pair.conn_gen,
+                    _STANCE_CONSTS.STANCEIDX_PRONE,
+                ]
+            )
+            pair.deliver_iuds()
+            self.assertTrue(any("reason=request_mismatch" in line for line in pair.server.logs))
+            self.assertEqual(pair.server.ns["m_MCPStanceRequestId"], 2)
+            self.assertEqual(pair.server.force_calls, [])
+            pair.step(0.1)
+            self.assertEqual(pair.server.force_calls, [_STANCE_CONSTS.STANCEIDX_CROUCH])
+            self.assertEqual(pair.owner.force_calls, [_STANCE_CONSTS.STANCEIDX_CROUCH])
+            pair.step(1.6)
+            self.assertEqual(pair.server.force_calls, [_STANCE_CONSTS.STANCEIDX_CROUCH, -1])
+            self.assertEqual(pair.owner.force_calls, [_STANCE_CONSTS.STANCEIDX_CROUCH, -1])
+            self.assertFalse(pair.server.busy_now())
+            self.assertFalse(pair.owner.busy_now())
+
+        with self.subTest(case="living_owner_slot_unavailable_retries_the_cancel"):
+            pair = _StancePair(self.stance, care)
+            self.assertEqual(pair.begin("prone", False), "")
+            pair.deliver_rpcs()
+            # The start IUD cannot be stored this tick; the request stays wanted.
+            pair.owner.can_store_iud = False
+            pair.owner.command_handler(0.1)
+            self.assertEqual(pair.iuds, [])
+            self.assertTrue(pair.owner.ns["m_MCPStanceSendWanted"])
+            # The server closes the lease while the slot is still unavailable:
+            # the owner cancel is retried, not dropped, and settles once free.
+            self.assertTrue(pair.server.close_server(pair.conn_gen))
+            pair.deliver_rpcs()
+            pair.owner.command_handler(0.1)
+            self.assertEqual(pair.iuds, [])
+            self.assertTrue(pair.owner.ns["m_MCPStanceCancelWanted"])
+            self.assertTrue(pair.owner.busy_now())
+            pair.owner.can_store_iud = True
+            pair.step(0.1)
+            self.assertFalse(pair.server.ns["m_MCPStanceCancelOutstanding"])
+            self.assertFalse(pair.owner.ns["m_MCPStanceCancelWanted"])
+            self.assertFalse(pair.server.busy_now())
+            self.assertFalse(pair.owner.active_now())
+            self.assertEqual(pair.owner.force_calls, [])
+            self.assertEqual(pair.server.force_calls, [])
+
     def test_enforce_script_no_ternary_and_locals_at_top(self) -> None:
         stripped = _without_comments(self.stance)
         no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', stripped)

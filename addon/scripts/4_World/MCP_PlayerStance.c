@@ -627,6 +627,28 @@ modded class PlayerBase
 				m_MCPStanceCancelRequestId = 0;
 				m_MCPStanceCancelElapsedS = 0;
 			}
+			else if (GetGame() && GetGame().IsMultiplayer() && GetGame().IsServer() && !IsAlive())
+			{
+				// #542: a dead owner cannot store input user data, so the cancel
+				// IUD can never be sent and this wait can never be satisfied.
+				// A dead body cannot apply a start either (MCPStanceApplyRefusal
+				// -> player_dead) and admits no new request while it is dead
+				// (MCPStanceBegin answers busy or player_dead, it never queues),
+				// so death is a terminal, race-free point, not a relaxation of
+				// M-1 (that one is about a live owner whose IUDs are merely
+				// late). m_MCPStanceClosedFloor is kept: on the corpse a late
+				// start IUD of this closed request only re-pends it
+				// (applied_after_close) and the next tick drops it with
+				// player_dead; on a respawned body (new PlayerBase, so
+				// m_MCPStanceRequestId is 0) it mismatches. Either way it is
+				// never applied. Without this the player stayed busy after
+				// 50 s, after lease_close and after respawn, and only identity
+				// loss cleared it.
+				Print("[DayZ_MCP] MCPStance request=" + m_MCPStanceCancelRequestId.ToString() + " reason=cancel_settled_player_dead");
+				m_MCPStanceCancelOutstanding = false;
+				m_MCPStanceCancelRequestId = 0;
+				m_MCPStanceCancelElapsedS = 0;
+			}
 			else
 			{
 				cancelWasOverdue = false;
@@ -641,7 +663,8 @@ modded class PlayerBase
 					// not apply, and it is not an owner ack either. Log once and
 					// keep CancelOutstanding (busy), m_MCPStanceCancelRequestId and
 					// m_MCPStanceOwnerAckedFloor untouched: only a real owner cancel
-					// IUD (OnInputUserDataProcess), identity loss (above) or a
+					// IUD (OnInputUserDataProcess), identity loss (above), the body
+					// dying (#542, above: the corpse can never send that ack) or a
 					// reconnect (OnReconnect, new conn gen) resolves it. Until then
 					// MCPStanceBusyNow() stays true, so no new request can replace
 					// this one and a late matching start IUD still reaches
@@ -1153,6 +1176,13 @@ modded class PlayerBase
 		{
 			if (!IsAlive())
 			{
+				// #542: a corpse cannot store input user data, so this cancel is
+				// never sent from here. Do not keep m_MCPStanceIudRetry (it would
+				// spin until respawn) and do not make the server wait for an ack
+				// no corpse can produce: the server copy of this body settles
+				// m_MCPStanceCancelOutstanding on its own death path
+				// (MCPStanceOnCommandHandler) and keeps m_MCPStanceClosedFloor as
+				// the fence for a late start IUD of this closed request.
 				m_MCPStanceIudRetry = false;
 				return true;
 			}
