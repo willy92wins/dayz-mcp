@@ -768,14 +768,20 @@ class DayzTestWorkerTests(unittest.TestCase):
         self.assertTrue(failed.exception.cleanup_degraded)
         self.assertEqual(failed.exception.run_id, run_id)
 
-    def test_kill_treats_already_gone_processes_as_success(self) -> None:
+    def test_kill_retires_the_dead_run_it_cannot_adopt(self) -> None:
+        """fb-20261212-123521-3b07: the adopt refusal is not the stop.
+
+        It used to answer success without sending anything, so a run whose
+        processes were all gone kept its RUNNING_IDLE record and the box.
+        """
+
         run_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 
         class _GoneOnAdopt(_Broker):
             async def invoke(self, frame: bytes) -> dict[str, object]:
                 request = native_broker_protocol.decode_request(frame)
-                self.requests.append(request)
                 if request.payload.get("command") == "adopt":
+                    self.requests.append(request)
                     return {
                         "ok": False,
                         "error": "run_processes_gone",
@@ -783,9 +789,14 @@ class DayzTestWorkerTests(unittest.TestCase):
                     }
                 return await super().invoke(frame)
 
-        gone = self._run(_raw(mode="offline", kill=True, run_id=run_id), _GoneOnAdopt())
+        broker = _GoneOnAdopt()
+        gone = self._run(_raw(mode="offline", kill=True, run_id=run_id), broker)
         self.assertEqual(gone.exit_code, 0)
         self.assertEqual(gone.run_id, run_id)
+        self.assertEqual(
+            [item.payload.get("command") for item in broker.requests],
+            ["adopt", "reap"],
+        )
 
         class _StopFailedThenExited(_Broker):
             async def invoke(self, frame: bytes) -> dict[str, object]:

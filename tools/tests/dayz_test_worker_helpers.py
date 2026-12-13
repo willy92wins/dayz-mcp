@@ -121,6 +121,10 @@ class _Broker:
             return {"ok": True, "state": "RUNNING", "run_id": request.payload["run_id"]}
         if command == "stop":
             return {"ok": True, "state": "EXITED", "run_id": request.payload["run_id"]}
+        if command == "reap":
+            # 3b07: the worker retires a run it cannot adopt (all processes
+            # gone) instead of reading that refusal as a finished stop.
+            return {"ok": True, "state": "EXITED", "run_id": request.payload["run_id"]}
         if command == "ack":
             return {"ok": True, "state": "RUNNING", "run_id": request.payload["run_id"]}
         if request.kind is native_broker_protocol.BrokerKind.ADDON_BUILDER:
