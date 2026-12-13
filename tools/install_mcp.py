@@ -2541,8 +2541,8 @@ def _register_transaction_locked(
         raise
     previous: dict[str, RegistrationSpec | None] = {}
     touched: set[str] = set()
-    # What this transaction itself put in the provider: the desired spec and
-    # whatever the provider reported right after our add.
+    # The transaction only wrote the desired spec. A different readback
+    # is not evidence that we own it and must not authorize its rollback.
     ours: dict[str, set[RegistrationSpec | None]] = {role: {desired[role]} for role in roles}
     try:
         for role in roles:
@@ -2606,7 +2606,6 @@ def _register_transaction_locked(
                 fault_injector(f"after_add_{role}")
         for role in roles:
             observed = provider.get(role)
-            ours[role].add(observed)
             if observed != desired[role]:
                 raise RegistrationTransactionError("registration_verify_mismatch")
         if host_configs is not None:
