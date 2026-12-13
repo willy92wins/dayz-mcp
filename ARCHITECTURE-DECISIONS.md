@@ -14,7 +14,7 @@ If you are about to change one of these rules, you are changing the design, not 
      - player actions, started the way the player would start them (`action_use`, `action_use_target`, `player_respawn`);
      - the owner's side of a vehicle: get-in, engine, `vehicle_control` and its release, plus the owner-side readings `vehicle_telemetry` and `vehicle_trace`.
    - Driving is the one piece of world state that moves from the client. A car under `NetworkMoveStrategy.PHYSICS` only moves from its owning client, so its position and speed are read there too.
-   - *Why:* engine-native reads and writes cannot be spoofed by the agent. `ActionStartEngine` returns early on the server under PHYSICS; this is the B3 probe in the README.
+   - *Why:* engine-native reads and writes cannot be spoofed by the agent. `ActionStartEngine` returns early on the server under PHYSICS; this is the B3 probe in [docs/LIMITS.md](docs/LIMITS.md).
    - *Where:* `SERVER_COMMANDS` and `CLIENT_COMMANDS` in `tools/dayz_mcp/loopback.py`, which route each verb to its peer.
    - *Decisions:* D-01, D-06 and D-12.
 

@@ -12,6 +12,8 @@ from pathlib import Path
 
 from dayz_mcp.identity_migration import (
     RunsBackupGateError,
+    _loggable_basename,
+    _unreadable_process_skippable,
     capture_launch_ancestor_identity,
     daemon_startup_election,
     ensure_runs_v1_backup,
@@ -662,6 +664,330 @@ class RunsProcessScanTest(unittest.TestCase):
         found = scan_dayz_mcp_processes(psutil_module=FakePsutil(processes))
 
         self.assertEqual(found, (11, 12))
+
+    def test_unreadable_non_dayz_python_process_is_skipped_without_leaking_argv(self) -> None:
+        process = FakeProcess(
+            3852, "python.exe", r"C:\Users\other\Python\python.exe", FakeAccessDenied()
+        )
+
+        with self.assertLogs("dayz_mcp.identity_migration", level="WARNING") as logs:
+            found = scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+        self.assertEqual(found, ())
+        self.assertEqual(len(logs.records), 1)
+        message = logs.output[0]
+        self.assertIn("3852", message)
+        self.assertIn("unreadable process skipped", message)
+        self.assertIn("name=python.exe", message)
+        for leaked in ("Users", "other", "C:\\", "-m", "--daemon"):
+            self.assertNotIn(leaked, message)
+
+    def test_unreadable_skip_logs_only_the_basename_of_a_full_path_name(self) -> None:
+        full_path = r"C:\Users\other\Python\python.exe"
+
+        with self.assertLogs("dayz_mcp.identity_migration", level="WARNING") as logs:
+            found = scan_dayz_mcp_processes(
+                psutil_module=FakePsutil(
+                    [FakeProcess(3852, "", r"C:\Users\other\Python\python.exe", FakeAccessDenied())]
+                ),
+                image_name_fn=lambda pid: full_path,
+            )
+
+        self.assertEqual(found, ())
+        self.assertEqual(
+            logs.output,
+            ["WARNING:dayz_mcp.identity_migration:unreadable process skipped: pid=3852 name=python.exe"],
+        )
+        self.assertNotIn("\\", logs.output[0])
+        self.assertNotIn("/", logs.output[0])
+
+    def test_unreadable_python_process_does_not_hide_a_real_writer(self) -> None:
+        processes = [
+            FakeProcess(
+                3852, "python.exe", r"C:\Users\other\Python\python.exe", FakeAccessDenied()
+            ),
+            FakeProcess(
+                11,
+                "python.exe",
+                r"C:\Python\python.exe",
+                ["python", "-m", "dayz_mcp", "--daemon"],
+            ),
+        ]
+
+        with self.assertLogs("dayz_mcp.identity_migration", level="WARNING"):
+            found = scan_dayz_mcp_processes(psutil_module=FakePsutil(processes))
+
+        self.assertEqual(found, (11,))
+
+    def test_unreadable_allowed_current_identity_still_fails_closed(self) -> None:
+        process = FakeProcess(
+            30, "python.exe", r"C:\Python\python.exe", FakeAccessDenied()
+        )
+        expected = identity(30)
+
+        with self.assertRaisesRegex(
+            RunsBackupGateError, "process_scan_incomplete"
+        ):
+            scan_dayz_mcp_processes(
+                allowed_current_identity=expected,
+                psutil_module=FakePsutil([process]),
+                guard=FakeGuard({30: expected}),
+            )
+
+    def test_cmdline_denial_with_an_unverifiable_image_fails_closed(self) -> None:
+        cases = {
+            "exe_none": (None, "python.exe"),
+            "exe_relative": ("python.exe", "python.exe"),
+            "exe_not_python": (r"C:\Windows\System32\cmd.exe", "python.exe"),
+            "exe_basename_mismatch": (r"C:\Python\python3.exe", "python.exe"),
+            "name_basename_mismatch": (r"C:\Python\python.exe", "python2.exe"),
+            "name_is_a_full_path_mismatch": (
+                r"C:\Python\python.exe",
+                r"C:\Python\python3.exe",
+            ),
+        }
+        for case, (executable, name) in cases.items():
+            with self.subTest(case):
+                process = FakeProcess(70, name, executable, FakeAccessDenied())
+                with self.assertRaisesRegex(
+                    RunsBackupGateError, "process_scan_incomplete"
+                ):
+                    scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+    def test_exe_access_denied_then_cmdline_vanished_still_fails_closed(self) -> None:
+        process = FakeProcess(71, "python.exe", FakeAccessDenied(), FakeNoSuchProcess())
+
+        with self.assertRaisesRegex(
+            RunsBackupGateError, "process_scan_incomplete"
+        ):
+            scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+    def test_cmdline_permission_error_still_fails_closed(self) -> None:
+        process = FakeProcess(
+            72, "python.exe", r"C:\Python\python.exe", PermissionError("denied")
+        )
+
+        with self.assertRaisesRegex(
+            RunsBackupGateError, "process_scan_incomplete"
+        ):
+            scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+    def test_readable_dayz_image_stays_ignored_through_the_scanner(self) -> None:
+        # The normal case must not change: a readable DayZ* process is ignored.
+        for name in (
+            "DayZDiag_x64.exe",
+            "DayZServer_x64.exe",
+            "DayZ_x64.exe",
+            "DayZ_BE.exe",
+            "dayz_x64.exe",
+            r"C:\Games\DayZ\DayZDiag_x64.exe",
+        ):
+            with self.subTest(name=name):
+                process = FakeProcess(90, name, name, ["--daemon"])
+                self.assertEqual(
+                    scan_dayz_mcp_processes(psutil_module=FakePsutil([process])), ()
+                )
+
+    def test_unreadable_dayz_image_fails_closed_through_the_scanner(self) -> None:
+        for error in (FakeAccessDenied(), PermissionError("denied"), RuntimeError("boom")):
+            with self.subTest(error=type(error).__name__):
+                process = FakeProcess(
+                    91, "DayZDiag_x64.exe", error, ["--daemon"]
+                )
+                with self.assertRaisesRegex(
+                    RunsBackupGateError, "process_scan_incomplete"
+                ):
+                    scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+    def test_vanished_dayz_image_is_skipped_through_the_scanner(self) -> None:
+        process = FakeProcess(
+            92, "DayZDiag_x64.exe", FakeNoSuchProcess(), ["--daemon"]
+        )
+
+        self.assertEqual(
+            scan_dayz_mcp_processes(psutil_module=FakePsutil([process])), ()
+        )
+
+    def test_control_characters_in_name_or_exe_fail_closed(self) -> None:
+        cases = {
+            "nul_in_exe": ("python.exe", "C:\\Pyth\x00on\\python.exe"),
+            "newline_in_both": ("python\n.exe", "C:\\X\\python\n.exe"),
+            "crlf_in_name": ("pyth\r\non.exe", "C:\\X\\python.exe"),
+            "nul_in_name": ("python\x00.exe", "C:\\X\\python.exe"),
+            "del_in_both": ("python\x7f.exe", "C:\\X\\python\x7f.exe"),
+        }
+        for case, (name, executable) in cases.items():
+            with self.subTest(case):
+                process = FakeProcess(93, name, executable, FakeAccessDenied())
+                with self.assertRaisesRegex(
+                    RunsBackupGateError, "process_scan_incomplete"
+                ):
+                    scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+    def test_control_characters_in_a_dayz_image_fail_closed(self) -> None:
+        for name in ("DayZ\x00_x64.exe", "DayZ\n_x64.exe"):
+            with self.subTest(name=name):
+                process = FakeProcess(
+                    94, name, r"C:\Games\DayZ\DayZ_x64.exe", ["--daemon"]
+                )
+                with self.assertRaisesRegex(
+                    RunsBackupGateError, "process_scan_incomplete"
+                ):
+                    scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+    def test_logged_basename_never_carries_control_characters(self) -> None:
+        # Defence in depth: even a reachable warning is sanitized.
+        self.assertEqual(_loggable_basename("python\r\n.exe"), "python??.exe")
+        self.assertEqual(
+            _loggable_basename("C:\\other\\python\x00.exe"), "python?.exe"
+        )
+        self.assertEqual(_loggable_basename(r"C:\other\python.exe"), "python.exe")
+
+    def test_logged_basename_never_contains_a_splitlines_character(self) -> None:
+        breaks = [*"".join(sorted("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"))]
+        planted = "".join(breaks)
+        logged = _loggable_basename(f"C:\\other\\python{planted}.exe")
+        self.assertEqual(logged, "python" + "?" * len(breaks) + ".exe")
+        self.assertEqual(len(logged.splitlines()), 1)
+        self.assertFalse(any(ch in logged for ch in breaks))
+        for separator in ("\u2028", "\u2029", "\x85", "\x0b", "\x1c", "\x7f", "\x00"):
+            with self.subTest(separator=repr(separator)):
+                self.assertEqual(
+                    _loggable_basename(f"python{separator}.exe"), "python?.exe"
+                )
+        self.assertEqual(_loggable_basename("pyth\u00f6n.exe"), "pyth\u00f6n.exe")
+
+    def test_unicode_line_breaks_in_the_name_fail_closed(self) -> None:
+        # NEL and the Unicode separators are line breaks for str.splitlines().
+        for name in ("python\x85.exe", "python\u2028.exe", "python\u2029.exe"):
+            with self.subTest(name=repr(name)):
+                process = FakeProcess(
+                    95, name, r"C:\Python\python.exe", FakeAccessDenied()
+                )
+                with self.assertRaisesRegex(
+                    RunsBackupGateError, "process_scan_incomplete"
+                ):
+                    scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+    def test_unicode_line_breaks_in_the_basename_match_still_fail_closed(self) -> None:
+        # basename matching alone would pair these two; the break is caught first.
+        cases = {
+            "nel": ("python\x85.exe", "C:\\Python\\python\x85.exe"),
+            "line_separator": ("python\u2028.exe", "C:\\Python\\python\u2028.exe"),
+            "paragraph_separator": (
+                "python\u2029.exe",
+                "C:\\Python\\python\u2029.exe",
+            ),
+        }
+        for case, (name, executable) in cases.items():
+            with self.subTest(case):
+                process = FakeProcess(96, name, executable, FakeAccessDenied())
+                with self.assertRaisesRegex(
+                    RunsBackupGateError, "process_scan_incomplete"
+                ):
+                    scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+    def test_exe_control_character_with_a_readable_cmdline_fails_closed(self) -> None:
+        argv = ["python", "-m", "dayz_mcp", "--client", "--keyfile", "K"]
+        cases = {
+            "nul": "C:\\Pyth\x00on\\python.exe",
+            "line_separator": "C:\\Python\\python\u2028.exe",
+            "vertical_tab": "C:\\Python\\python\x0b.exe",
+            "file_separator": "C:\\Python\\python\x1c.exe",
+        }
+        for case, executable in cases.items():
+            with self.subTest(case):
+                process = FakeProcess(97, "python.exe", executable, list(argv))
+                with self.assertRaisesRegex(
+                    RunsBackupGateError, "process_scan_incomplete"
+                ):
+                    scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+    def test_dayz_image_without_a_readable_exe_fails_closed(self) -> None:
+        for executable in (None, "", b"C:\\Games\\DayZ\\DayZDiag_x64.exe"):
+            with self.subTest(executable=executable):
+                process = FakeProcess(98, "DayZDiag_x64.exe", executable, ["--daemon"])
+                with self.assertRaisesRegex(
+                    RunsBackupGateError, "process_scan_incomplete"
+                ):
+                    scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+    def test_dayz_image_with_line_breaks_in_exe_fails_closed(self) -> None:
+        for executable in (
+            "C:\\Games\\DayZ\\DayZ\x00_x64.exe",
+            "C:\\Games\\DayZ\\DayZ\u2029_x64.exe",
+        ):
+            with self.subTest(executable=repr(executable)):
+                process = FakeProcess(99, "DayZDiag_x64.exe", executable, ["--daemon"])
+                with self.assertRaisesRegex(
+                    RunsBackupGateError, "process_scan_incomplete"
+                ):
+                    scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+    def test_readable_dayz_image_with_denied_cmdline_stays_ignored(self) -> None:
+        # Owner decision: cmdline() is never consulted for DayZ* images, so a
+        # live DayZ with an unreadable cmdline must not block daemon startup.
+        process = FakeProcess(
+            100,
+            "DayZDiag_x64.exe",
+            r"C:\Games\DayZ\DayZDiag_x64.exe",
+            FakeAccessDenied(),
+        )
+
+        self.assertEqual(
+            scan_dayz_mcp_processes(psutil_module=FakePsutil([process])), ()
+        )
+
+    def test_unreadable_dayz_image_is_never_skippable(self) -> None:
+        for name in (
+            "DayZDiag_x64.exe",
+            "DayZServer_x64.exe",
+            "dayz_x64.exe",
+            r"C:\Games\DayZ\DayZDiag_x64.exe",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(_unreadable_process_skippable(name, 3852, {}))
+        for name in ("python.exe", r"C:\DayZ2026\python.exe"):
+            with self.subTest(name=name):
+                self.assertTrue(_unreadable_process_skippable(name, 3852, {}))
+        self.assertFalse(
+            _unreadable_process_skippable("python.exe", 30, {30: identity(30)})
+        )
+        for name in ("python\n.exe", "python\x00.exe", "python\r.exe"):
+            with self.subTest(name=name):
+                self.assertFalse(_unreadable_process_skippable(name, 3852, {}))
+
+    def test_unreadable_python_image_under_a_dayz_directory_is_still_skippable(self) -> None:
+        # Only the image basename decides; the directory name is irrelevant.
+        process = FakeProcess(
+            50, "python.exe", r"C:\Games\DayZ\python.exe", FakeAccessDenied()
+        )
+
+        with self.assertLogs("dayz_mcp.identity_migration", level="WARNING"):
+            found = scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+        self.assertEqual(found, ())
+
+    def test_cmdline_generic_error_still_fails_closed(self) -> None:
+        process = FakeProcess(
+            60, "python.exe", r"C:\Python\python.exe", RuntimeError("boom")
+        )
+
+        with self.assertRaisesRegex(
+            RunsBackupGateError, "process_scan_incomplete"
+        ):
+            scan_dayz_mcp_processes(psutil_module=FakePsutil([process]))
+
+    def test_missing_name_with_failing_image_fallback_fails_closed(self) -> None:
+        process = FakeProcess(62, "", r"C:\Python\python.exe", FakeAccessDenied())
+
+        with self.assertRaisesRegex(
+            RunsBackupGateError, "process_scan_incomplete"
+        ):
+            scan_dayz_mcp_processes(
+                psutil_module=FakePsutil([process]),
+                image_name_fn=lambda pid: None,
+            )
 
     def test_only_exact_unambiguous_client_mode_is_not_a_blocker(self) -> None:
         variants = {

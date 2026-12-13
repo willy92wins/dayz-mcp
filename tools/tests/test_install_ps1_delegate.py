@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,7 +41,14 @@ exit /b %DAYZ_MCP_SEAM_CODE%
 """
 
 
-def _powershell_env(root: Path, *, code: str = "", token: str = "") -> dict[str, str]:
+def _powershell_env(
+    root: Path,
+    *,
+    code: str = "",
+    token: str = "",
+    clients: tuple[str, ...] = ("claude", "codex"),
+    native: tuple[str, ...] = ("claude", "codex"),
+) -> dict[str, str]:
     env = os.environ.copy()
     for name in (
         "DAYZ_MCP_INSTANCE",
@@ -52,10 +60,15 @@ def _powershell_env(root: Path, *, code: str = "", token: str = "") -> dict[str,
         env.pop(name, None)
     bindir = root / "bin"
     bindir.mkdir()
-    write_fake_x64_pe(bindir / "claude.exe")
-    write_fake_x64_pe(bindir / "codex.exe")
+    if "claude" in native:
+        write_fake_x64_pe(bindir / "claude.exe")
+    if "codex" in native:
+        write_fake_x64_pe(bindir / "codex.exe")
+    if "claude" in clients:
+        (bindir / "claude.cmd").write_text("@echo off\r\n", encoding="ascii")
     # The registration probe still talks to the shim. The pin must not.
-    (bindir / "codex.cmd").write_text("@echo off\r\n", encoding="ascii")
+    if "codex" in clients:
+        (bindir / "codex.cmd").write_text("@echo off\r\n", encoding="ascii")
     seam = root / "seam.cmd"
     seam.write_text(_SEAM, encoding="ascii", newline="\r\n")
     env["PATH"] = str(bindir)
@@ -124,6 +137,33 @@ class InstallPs1DelegateTest(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertFalse(profiles.exists())
             self.assertFalse((root / "seam.log").exists())
+
+    def test_client_list_rejects_mixed_auto_and_empty_tokens(self) -> None:
+        # Same contract as _normalize_clients in install_mcp.py.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _powershell_env(Path(tmp))
+            for value in ("auto,claude", "auto,bogus", "claude,,codex"):
+                with self.subTest(value=value):
+                    completed = _run(
+                        ["-ValidateRegisterInvocation", "-Clients", value], env
+                    )
+                    self.assertEqual(completed.returncode, 1, completed.stderr)
+                    self.assertIn("invalid_clients", completed.stderr)
+                    self.assertFalse((Path(tmp) / "seam.log").exists())
+
+    def test_probe_accepts_a_native_codex_exe_without_the_cmd_shim(self) -> None:
+        # A machine can have codex.exe on PATH and no codex.cmd: detection and
+        # the pre-check must agree, or -Register refuses a client it found.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _powershell_env(root, clients=("claude",), native=("claude", "codex"))
+            shutil.copyfile(VENV_PYTHON, root / "bin" / "codex.exe")
+            completed = _run(["-ValidateRegisterInvocation", "-Clients", "codex"], env)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertNotIn("command missing", completed.stderr)
+            args = _seam_args(root)
+        self.assertEqual(args[args.index("--clients") + 1], "codex")
+        self.assertTrue(args[args.index("--codex-exe") + 1].endswith("codex.exe"))
 
     def test_default_register_invocation_uses_install_mcp_register(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -272,6 +312,108 @@ Write-Output $captured.Stdout.Trim()
         completed = _run(["-ValidateRegistrationRollback"], env)
         self.assertEqual(completed.returncode, 2, completed.stdout)
         self.assertIn("registration_rollback_seam_removed", completed.stderr.splitlines())
+
+
+class InstallPs1ClientSelectionTest(unittest.TestCase):
+    """-Clients and the auto default, exercised through the seam argv."""
+
+    def _invoke(self, root: Path, args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return _run(["-ValidateRegisterInvocation", *args], env)
+
+    def test_codex_only_passes_only_the_codex_exe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _powershell_env(root, clients=("codex",), native=("codex",))
+            completed = self._invoke(root, ["-Clients", "codex"], env)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            args = _seam_args(root)
+        self.assertEqual(args[args.index("--clients") + 1], "codex")
+        self.assertTrue(args[args.index("--codex-exe") + 1].lower().endswith("codex.exe"))
+        self.assertNotIn("--claude-exe", args)
+
+    def test_claude_only_passes_only_the_claude_exe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _powershell_env(root, clients=("claude",), native=("claude",))
+            completed = self._invoke(root, ["-Clients", "claude"], env)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            args = _seam_args(root)
+        self.assertEqual(args[args.index("--clients") + 1], "claude")
+        self.assertTrue(args[args.index("--claude-exe") + 1].lower().endswith("claude.exe"))
+        self.assertNotIn("--codex-exe", args)
+
+    def test_auto_registers_the_only_client_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _powershell_env(root, clients=("codex",), native=("codex",))
+            completed = self._invoke(root, [], env)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertIn("skipping Claude: command not found", completed.stdout)
+            args = _seam_args(root)
+        self.assertEqual(args[args.index("--clients") + 1], "codex")
+        self.assertNotIn("--claude-exe", args)
+
+    def test_auto_with_both_present_registers_both(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _powershell_env(root)
+            completed = self._invoke(root, [], env)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            args = _seam_args(root)
+        self.assertEqual(args[args.index("--clients") + 1], "claude,codex")
+        self.assertIn("--claude-exe", args)
+        self.assertIn("--codex-exe", args)
+
+    def test_explicit_request_for_missing_client_names_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _powershell_env(root, clients=("claude",), native=("claude",))
+            completed = self._invoke(root, ["-Clients", "codex"], env)
+            self.assertFalse((root / "seam.log").exists())
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn(
+            "registration check failed for Codex: command missing", completed.stderr
+        )
+
+    def test_no_client_found_refuses_with_installer_no_clients(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _powershell_env(root, clients=(), native=())
+            completed = self._invoke(root, [], env)
+            self.assertFalse((root / "seam.log").exists())
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("installer_no_clients", completed.stderr)
+
+    def test_unknown_client_name_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _powershell_env(root)
+            completed = self._invoke(root, ["-Clients", "shell"], env)
+            self.assertFalse((root / "seam.log").exists())
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("invalid_clients", completed.stderr)
+
+    def test_selected_client_without_a_native_exe_refuses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # A shim on PATH, no claude.exe: the pre-check finds it, the pin
+            # cannot use it.
+            env = _powershell_env(
+                root, clients=("claude",), native=()
+            )
+            completed = self._invoke(root, ["-Clients", "claude"], env)
+            self.assertFalse((root / "seam.log").exists())
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("installer_cli_not_native_exe", completed.stderr)
+
+    def test_comma_separated_list_selects_both(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _powershell_env(root)
+            completed = self._invoke(root, ["-Clients", "claude,codex"], env)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            args = _seam_args(root)
+        self.assertEqual(args[args.index("--clients") + 1], "claude,codex")
 
 
 if __name__ == "__main__":

@@ -109,6 +109,9 @@ class PatternIsASubstringTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCas
                 timeout_s=0.6,
                 poll_interval_s=0.5,
                 lookback_from="launch",
+                # The no-match is the point here, so keep the old answer: the
+                # default now raises wait_for_timeout (3eef).
+                on_timeout="return",
             )
             plain = await server.execute_wait_for(
                 runtime,
@@ -138,7 +141,9 @@ class PatternIsASubstringTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCas
         self.assertIn("SUBSTRING", description)
         self.assertIn(r"\[MOD\]", description)
         self.assertIn("lookback_from", description)
-        self.assertIn("gate on satisfied, not ok", description)
+        self.assertNotIn("gate on satisfied, not ok", description)
+        self.assertIn("wait_for_timeout", description)
+        self.assertIn('on_timeout="return"', description)
         self.assertIn("client_not_polling", description)
         self.assertIn("not_ready_probes", description)
         self.assertNotIn("ok is true only if satisfied", description)
@@ -171,7 +176,9 @@ class LaunchScanReachesTheStartOfTheLaunchTest(PinnedClosePolicy, unittest.Isola
             profiles = _profiles(directory)
             self._write_log(profiles, filler_lines=beyond)
             by_lines = await self._wait(
-                profiles, lookback_lines=server.WAIT_FOR_LOOKBACK_MAX
+                profiles,
+                lookback_lines=server.WAIT_FOR_LOOKBACK_MAX,
+                on_timeout="return",
             )
             by_launch = await self._wait(profiles, lookback_from="launch")
 
@@ -246,6 +253,7 @@ class LaunchScanIsBoundedTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCas
                     timeout_s=0.6,
                     poll_interval_s=0.5,
                     lookback_from="launch",
+                    on_timeout="return",
                 )
         finally:
             server.WAIT_FOR_LAUNCH_SCAN_MAX_BYTES = original
@@ -294,6 +302,7 @@ class ScannedReportTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
                 timeout_s=0.6,
                 poll_interval_s=0.5,
                 lookback_from="launch",
+                on_timeout="return",
             )
 
         scanned = result["scanned"]
@@ -318,6 +327,7 @@ class ScannedReportTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
                 pattern="ABSENT-ON-PURPOSE",
                 timeout_s=0.6,
                 poll_interval_s=0.5,
+                on_timeout="return",
             )
 
         for entry in result["scanned"]["files"]:
@@ -489,6 +499,7 @@ class LookbackFromArgumentTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCa
                 timeout_s=0.6,
                 poll_interval_s=0.5,
                 lookback_lines=0,
+                on_timeout="return",
             )
         self.assertFalse(result["satisfied"])
         self.assertEqual(result["scanned"]["lookback_from"], "lines")
@@ -523,7 +534,8 @@ class ClientNotPollingWaitContractTest(unittest.IsolatedAsyncioTestCase):
         not_ready = "game_not_ready:reason=client_not_polling"
         runtime = _PlayerProbeRuntime([], fallback=not_ready)
         result = await server.execute_wait_for(
-            runtime, "players_at_least", value=1, timeout_s=0.6, poll_interval_s=0.5
+            runtime, "players_at_least", value=1, timeout_s=0.6, poll_interval_s=0.5,
+            on_timeout="return",
         )
         self.assertTrue(result["ok"])
         self.assertFalse(result["satisfied"])
@@ -558,7 +570,8 @@ class ClientNotPollingWaitContractTest(unittest.IsolatedAsyncioTestCase):
             patch("dayz_mcp.server.asyncio.sleep", clock.sleep),
         ):
             result = await server.execute_wait_for(
-                runtime, "players_at_least", value=1, timeout_s=0.1, poll_interval_s=0.5
+                runtime, "players_at_least", value=1, timeout_s=0.1, poll_interval_s=0.5,
+                on_timeout="return",
             )
         wall = time.perf_counter() - started
         self.assertTrue(result["timed_out"])
@@ -604,7 +617,8 @@ class ClientNotPollingWaitContractTest(unittest.IsolatedAsyncioTestCase):
             patch("dayz_mcp.server.asyncio.sleep", clock.sleep),
         ):
             result = await server.execute_wait_for(
-                runtime, "players_at_least", value=1, timeout_s=0.1, poll_interval_s=0.5
+                runtime, "players_at_least", value=1, timeout_s=0.1, poll_interval_s=0.5,
+                on_timeout="return",
             )
         self.assertTrue(result["ok"])
         self.assertFalse(result["satisfied"])

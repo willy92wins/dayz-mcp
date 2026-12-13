@@ -14,7 +14,11 @@ from typing import Callable
 # Loaded with the module so the production import closure is warm in a
 # fresh process (test_server_freshness); the box methods import it again.
 from dayz_mcp import dayz_test_modes, shared_box_queue  # noqa: F401
-from dayz_mcp.runtime_state import bounded_text, valid_utc_timestamp
+from dayz_mcp.runtime_state import (
+    auto_repair_identity_blocker,
+    bounded_text,
+    valid_utc_timestamp,
+)
 
 
 SESSION_TTL_S = 120.0
@@ -3336,10 +3340,11 @@ class SessionCoordinator:
                 return "operation_not_grant"
             # P1-2: the same allowlist/identity the verdict uses, read again
             # here so a direct caller cannot repair a synthetic or lost-WAL
-            # fault either.
-            from dayz_mcp.coordination_auto_repair import _identity_blocker
-
-            identity = _identity_blocker(fault)
+            # fault either. Both sides read the marker vocabulary, not the
+            # repair policy: importing `coordination_auto_repair` here would
+            # pull `loopback` (and every process spawn site behind it) into the
+            # import closure of the launcher, which this module is part of.
+            identity = auto_repair_identity_blocker(fault)
             if identity is not None:
                 return identity
             if (

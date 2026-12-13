@@ -5310,10 +5310,17 @@ async def execute_dayz_test_stop(
                             pass
                         else:
                             processes = stopped.get("processes")
+                            # fb-20261212-123521-3b07: a row that still claims
+                            # RUNNING/RUNNING_IDLE is still the row the box
+                            # lists, so an empty process list is not a finished
+                            # stop; only a settled row (EXITED, or the
+                            # UNRECONCILED 744a case) reconciles.
                             processes_gone = (
                                 stop_failed_reconcile
                                 and isinstance(processes, list)
                                 and not processes
+                                and stopped.get("state") != "RUNNING_IDLE"
+                                and stopped.get("state") != "RUNNING"
                             )
                             if stopped.get("state") == "EXITED" or processes_gone:
                                 reconciled = True

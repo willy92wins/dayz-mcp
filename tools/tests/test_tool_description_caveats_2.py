@@ -2,9 +2,15 @@
 
 449e: the scene_raycast description must carry the rvproxy radius-zero
 substitution (requested radius=0 currently runs with an effective radius of
-0.05 m), the engine-returned pos without contact-point reconstruction, the
-bullet branch that ignores radius, and the floor-experiment caveat that the
-suggested sweep-centre offset is not promised for all surfaces. d490: the
+0.05 m), the rvproxy pos as the centre of the swept sphere at first contact
+(radius metres short of the surface, delta z = radius), the two caveats that
+limit it (only when the sweep answers; on a slanted face the offset is
+radius / abs(dot(d, n)) with d the unit ray direction and n the unit face
+normal, and when the radius-0 axial control answers instead there is no radius
+offset and, unless recasts is 0, no field says which cast answered), the bullet branch
+that ignores radius, and that no surface contact_pos, nor a bullet pos, is
+measured.
+d490: the
 capture_screenshot description must say the pre-run desktop probe is a
 point-in-time check that neither keeps the display awake nor guarantees later
 client captures, that it can pass with the display in power-save (a report,
@@ -44,13 +50,28 @@ class PublishedDescriptionCaveatsTest(unittest.TestCase):
     def test_scene_raycast_documents_pos_as_engine_returned(self) -> None:
         description = self.schemas["scene_raycast"]["description"]
         self.assertIn(
-            "pos is the engine-returned position copied without contact-point "
-            "reconstruction",
+            "pos is the centre of the swept sphere at first contact, not the surface point",
+            description,
+        )
+        self.assertIn("delta z = radius", description)
+        self.assertIn(
+            "The bridge copies the engine position without contact-point reconstruction",
+            description,
+        )
+
+    def test_scene_raycast_limits_the_sphere_centre_offset(self) -> None:
+        description = self.schemas["scene_raycast"]["description"]
+        self.assertIn("when the sweep answers", description)
+        self.assertIn("radius / abs(dot(d, n))", description)
+        self.assertIn("When the radius-0 axial control answers instead", description)
+        self.assertIn("pos is that cast's contact point, with no radius offset", description)
+        self.assertIn(
+            "If recasts is 0 there was a single cast, the sweep, so the "
+            "sweep-centre offset applies",
             description,
         )
         self.assertIn(
-            "no universal sphere-centre or contact-point semantics are established",
-            description,
+            "otherwise no field of the reply tells which cast answered", description
         )
 
     def test_scene_raycast_documents_bullet_ignores_radius(self) -> None:
@@ -63,8 +84,8 @@ class PublishedDescriptionCaveatsTest(unittest.TestCase):
 
     def test_scene_raycast_limits_the_floor_experiment_interpretation(self) -> None:
         description = self.schemas["scene_raycast"]["description"]
-        self.assertIn("a sweep-centre offset for that geometry", description)
-        self.assertIn("not promised for all surfaces", description)
+        self.assertIn("No surface contact_pos is provided", description)
+        self.assertIn("For method='bullet' pos is not measured", description)
 
     def test_published_radius_default_is_0_05(self) -> None:
         params = self.schemas["scene_raycast"]["params"]

@@ -352,6 +352,7 @@ COERCIBLE_ALLOWLIST.update(
         ("scene_raycast", "method"): _ENUM_LIKE_STR,
         ("scene_raycast", "ignore"): _ENUM_LIKE_STR,
         ("scene_raycast", "intersect"): _ENUM_LIKE_STR,
+        ("scene_raycast", "uid"): "free text player id, required when ignore is player",
         ("session_acquire_wait", "purpose"): "free text purpose",
         ("session_heartbeat", "lease_token"): "free text token",
         ("session_release", "lease_token"): "free text token",

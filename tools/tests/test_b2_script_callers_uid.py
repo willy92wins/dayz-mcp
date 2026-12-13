@@ -9,6 +9,11 @@ commands with an argument dict (literal, or a variable assigned a literal in
 the same file) that lacks "uid" or sets it to a blank literal. Arguments built
 any other way (dict(), ** merges, a variable assigned elsewhere) are not
 checked; that is a known limit of the scan.
+
+scene_raycast is in the census too (#519): a call whose literal args set
+ignore="player" must carry a non-blank uid, or the daemon answers bad_args and
+tools/g0_site_gate.py's canopy gate aborts even on clear ground. ignore=""
+needs no uid.
 """
 
 from __future__ import annotations
@@ -34,6 +39,10 @@ UID_REQUIRED = frozenset({
     "player_teleport", "player_heal", "player_godmode", "player_kill", "player_set_stance",
     "inventory_give", "hands_take", "hands_attach",
 })
+# Commands that need a uid only when a literal arg says so: (key, value).
+UID_REQUIRED_WHEN = {
+    "scene_raycast": ("ignore", "player"),
+}
 
 
 class _Daemon:
@@ -56,6 +65,55 @@ def _row(uid=UID, pos=(1.0, 2.0, 3.0)) -> dict:
     if uid is not None:
         row["uid"] = uid
     return row
+
+
+class CanopyGateUidTest(unittest.TestCase):
+    """P1-A of #519: the canopy probe names the driven player by uid."""
+
+    class _RayDaemon:
+        def __init__(self, ray: dict) -> None:
+            self.ray = ray
+            self.calls: list[tuple[str, dict]] = []
+
+        def run(self, cmd, args, peer=None, timeout_s=0.0):
+            self.calls.append((cmd, args))
+            if cmd == "surface_query":
+                return {"ok": 1, "y": 10.0}
+            if cmd == "scene_raycast":
+                return self.ray
+            return {"ok": False}
+
+    def test_clear_ground_passes_with_args_the_daemon_accepts(self) -> None:
+        daemon = self._RayDaemon({"ok": True, "raycast": {"hit": True, "pos": [100.0, 10.0, 200.0]}})
+        record = gate.canopy_gate(daemon, 100.0, 200.0, UID)
+        self.assertEqual(record["status"], "PASS", record)
+        rays = [args for cmd, args in daemon.calls if cmd == "scene_raycast"]
+        self.assertEqual(len(rays), 1)
+        self.assertEqual(rays[0]["ignore"], "player")
+        self.assertEqual(rays[0]["uid"], UID)
+        ok, error = loopback.validate_command_args("scene_raycast", rays[0])
+        self.assertTrue(ok, error)
+
+    def test_a_refused_probe_names_its_error(self) -> None:
+        daemon = self._RayDaemon({"ok": False, "error": "player_not_found"})
+        record = gate.canopy_gate(daemon, 100.0, 200.0, UID)
+        self.assertEqual(record["status"], "FAIL")
+        self.assertEqual(record["reason"], "raycast_failed")
+        self.assertEqual(record["ray_error"], "player_not_found")
+
+    def test_precheck_reads_the_uid_before_any_probe(self) -> None:
+        daemon = _Daemon({"ok": 1, "players": []})
+        record = gate.precheck(daemon, "t", 100.0, 200.0)
+        self.assertEqual(record["reason"], "player_uid_unavailable")
+        self.assertEqual([c for c, _a in daemon.calls if c == "scene_raycast"], [])
+
+    def test_precheck_hands_the_uid_to_both_canopy_probes(self) -> None:
+        daemon = _Daemon({"ok": 1, "players": [_row()]})
+        with patch.object(gate, "canopy_gate", return_value={"status": "PASS", "surface_y": 10.0}) as canopy:
+            gate.precheck(daemon, "t", 100.0, 200.0)
+        self.assertEqual(canopy.call_count, 2)
+        for call in canopy.call_args_list:
+            self.assertEqual(call.args[-1], UID)
 
 
 class SiteGateUidTest(unittest.TestCase):
@@ -146,16 +204,25 @@ def _uid_less_calls(source: str) -> list[tuple[int, str]]:
             )
         return not any(key is None for key in arg_dict.keys)
 
+    def asks(arg_dict: ast.Dict, key: str, value: str) -> bool:
+        last = None
+        for k, v in zip(arg_dict.keys, arg_dict.values):
+            if isinstance(k, ast.Constant) and k.value == key:
+                last = v
+        return isinstance(last, ast.Constant) and last.value == value
+
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         operands = list(node.args) + [kw.value for kw in node.keywords]
-        names = UID_REQUIRED.intersection(
+        literals = {
             op.value for op in operands
             if isinstance(op, ast.Constant) and isinstance(op.value, str)
-        )
-        if not names:
+        }
+        names = UID_REQUIRED.intersection(literals)
+        conditional = sorted(set(UID_REQUIRED_WHEN).intersection(literals))
+        if not names and not conditional:
             continue
         dicts: list[ast.Dict] = []
         for op in operands:
@@ -163,8 +230,14 @@ def _uid_less_calls(source: str) -> list[tuple[int, str]]:
                 dicts.append(op)
             elif isinstance(op, ast.Name):
                 dicts.extend(assigned.get(op.id, []))
-        if any(lacks_uid(d) for d in dicts):
+        if names and any(lacks_uid(d) for d in dicts):
             found.append((node.lineno, sorted(names)[0]))
+            continue
+        for name in conditional:
+            key, value = UID_REQUIRED_WHEN[name]
+            if any(asks(d, key, value) and lacks_uid(d) for d in dicts):
+                found.append((node.lineno, name))
+                break
     return found
 
 
@@ -183,6 +256,9 @@ class ScanTest(unittest.TestCase):
             ("container uid", 'd.run("player_heal", {"uid": {"a": 1}})'),
             ("number uid", 'd.run("player_heal", {"uid": 7})'),
             ("none uid", 'd.run("player_godmode", {"uid": None})'),
+            ("raycast ignore player without uid", 'd.run("scene_raycast", {"from": a, "ignore": "player"})'),
+            ("raycast ignore player, blank uid", 'd.run("scene_raycast", {"ignore": "player", "uid": " "})'),
+            ("raycast variable dict", 'a = {"ignore": "player", "to": b}\nd.run("scene_raycast", a)'),
         ):
             with self.subTest(case=label):
                 self.assertEqual(len(_uid_less_calls(source)), 1)
@@ -196,6 +272,9 @@ class ScanTest(unittest.TestCase):
             ("unpacked dict", 'd.run("player_heal", {**base})'),
             ("exempt tool", 'd.run("notify_players", {"text": "x"})'),
             ("read", 'd.run("query_player_state", {})'),
+            ("raycast that excludes no one", 'd.run("scene_raycast", {"from": a, "ignore": ""})'),
+            ("raycast without ignore", 'd.run("scene_raycast", {"from": a})'),
+            ("raycast naming the uid", 'd.run("scene_raycast", {"ignore": "player", "uid": u})'),
         ):
             with self.subTest(case=label):
                 self.assertEqual(_uid_less_calls(source), [])
@@ -210,7 +289,7 @@ class ScriptCallersSendUidTest(unittest.TestCase):
             if rel.parts[0] in {"tests", "dayz_mcp"}:
                 continue
             source = path.read_text(encoding="utf-8-sig")
-            if any(f'"{name}"' in source for name in UID_REQUIRED):
+            if any(f'"{name}"' in source for name in UID_REQUIRED | set(UID_REQUIRED_WHEN)):
                 checked += 1
             for lineno, name in _uid_less_calls(source):
                 offenders.append(f"{rel}:{lineno} {name}")

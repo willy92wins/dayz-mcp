@@ -408,7 +408,9 @@ Instrument findings the shakedown surfaced (both fixed in this tree):
   site-gate canopy) hit the survivor already standing in the probed column
   (dy 1.671 m = player height). That signature also explains the round-13
   "canopy +1.67 m" demotion of x4300. Both probes now pass `ignore: "player"`
-  -- players are not cover.
+  with the `uid` of the player they move (#519: `ignore: "player"` without a
+  `uid` is `bad_args`, and only that player is excluded; another player in
+  the column is still a hit) -- the moved player is not cover.
 - **Cadence boundary flake**: the 20 Hz trace sampler delivers 19.996-20.011
   effective Hz; the strict `>= 20.0` gate flaked on jitter. `MIN_EFFECTIVE_HZ`
   now carries a 0.5% allowance (19.9).

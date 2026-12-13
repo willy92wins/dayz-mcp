@@ -1091,6 +1091,11 @@ def _successful_run(result: dict[str, object], run_id: str, state: str) -> bool:
 # fb-20260918-165857-744a: a stop whose processes are already gone used to
 # fail overall (run_stop_failed + cleanup_degraded) even when CIM later
 # showed no DayZDiag. Treat that observed-gone outcome as success.
+#
+# fb-20261212-123521-3b07: these are answers to a *stop*, which is a release.
+# An adopt that refuses with run_processes_gone is not one of them: see
+# _adopt_processes_gone below, which retires the record instead of reading a
+# refusal as a finished stop.
 _ALREADY_GONE_ERRORS = frozenset(
     {
         "run_processes_gone",
@@ -1108,6 +1113,41 @@ def _run_already_gone(result: dict[str, object] | None, run_id: str) -> bool:
     if error in _ALREADY_GONE_ERRORS:
         return True
     return result.get("stop_method") == "no_live_owned"
+
+
+# fb-20261212-123521-3b07: the adopt of a run whose every process is gone
+# answers run_processes_gone and adopts nothing. That refusal is not the stop
+# this call has to deliver: the durable record is still RUNNING_IDLE, it still
+# occupies the box, every session reads available_for.adopt over it, and its
+# next adopt fails the same way. The worker therefore retires it through the
+# lifecycle's own all-dead-or-foreign path (reap) and answers success only
+# when that path reports the run EXITED (or the record gone).
+def _adopt_processes_gone(result: dict[str, object] | None, run_id: str) -> bool:
+    return (
+        isinstance(result, dict)
+        and result.get("error") == "run_processes_gone"
+        and result.get("run_id") in {run_id, None}
+    )
+
+
+async def _retire_dead_run(broker: Broker, run_id: str) -> "WorkerResult":
+    """Retire a run whose processes are all gone, then report the stop.
+
+    Fail-closed: a reap the lifecycle refuses (a live or unreadable process of
+    the run) keeps the record and this call fails, instead of publishing a
+    finished stop over a box that is still occupied.
+    """
+
+    try:
+        reaped = await _lifecycle(broker, "reap", run_id=run_id)
+    except DayzTestWorkerError:
+        reaped = None
+    if isinstance(reaped, dict) and (
+        _successful_run(reaped, run_id, "EXITED")
+        or reaped.get("error") == "run_not_found"
+    ):
+        return WorkerResult(0, run_id)
+    raise _failed("run_stop_failed", run_id=run_id, cleanup_degraded=True)
 
 
 def _status_run_already_gone(status: dict[str, object], run_id: str) -> bool:
@@ -2044,6 +2084,10 @@ async def _execute_dayz_test_worker_body(
             adopted = await _lifecycle(broker, "adopt", run_id=run_id)
         except DayzTestWorkerError:
             adopted = None
+        if _adopt_processes_gone(adopted, run_id):
+            # 3b07: nothing to adopt and nothing stopped yet. Retire the record
+            # so the box frees; success only if the lifecycle says EXITED.
+            return await _retire_dead_run(broker, run_id)
         if _run_already_gone(adopted, run_id):
             return WorkerResult(0, run_id)
         if adopted is None or not _successful_run(adopted, run_id, "RUNNING"):
@@ -2318,6 +2362,13 @@ async def _execute_dayz_test_worker_body(
     try:
         if mode in {"client", "offline"} and run_id is not None:
             adopted = await _lifecycle(broker, "adopt", run_id=run_id)
+            if _adopt_processes_gone(adopted, run_id):
+                # fb-20261212-123521-3b07: there is no live process of this run
+                # to adopt, so there is nothing to extend. Name it instead of
+                # the opaque worker_failed the caller could not act on. The run
+                # keeps its own id: this call created none (cleanup_degraded is
+                # false, so a run_id here would make the terminal invalid).
+                raise _failed("run_not_adoptable", attempt_run_id=run_id)
             if not _successful_run(adopted, run_id, "RUNNING"):
                 raise _failed()
         if mode == "server":

@@ -860,6 +860,10 @@ WAIT_FOR_CONDITIONS = frozenset({
     "entity_state",
     "file_matches",
 })
+# What a spent budget is (ficha 3eef, owner's decision 2026-12-11): fail
+# closed. "error" raises wait_for_timeout; "return" keeps the pre-3eef
+# unsatisfied answer for bounded pauses and negative checks.
+WAIT_FOR_ON_TIMEOUT = frozenset({"error", "return"})
 TELEMETRY_READ_MODES = frozenset({"object_at", "fixture_jsonl"})
 LEASE_TOOL_LINE = "Requires a lease (session_acquire_wait)."
 # Godmode is off by default (B1, SUPUESTO D1 option a; inbox 3136 had it on).
@@ -4732,6 +4736,30 @@ def _scan_log_for_steam_auth(
     return state, last_kick_line, unknown_login, truncated
 
 
+def _wait_for_timeout_error(response: dict[str, Any]) -> ToolError:
+    """``wait_for_timeout: {json}``: what the wait saw before the budget ran out.
+
+    A ToolError crosses MCP as text only, so the fields of the unsatisfied
+    answer travel as one JSON object after the code: the whole answer minus
+    ``ok``, so ``satisfied`` is false, ``timed_out`` true, and ``observed``,
+    ``probes``, ``not_ready_probes``, ``last_error``, ``scanned`` (and
+    ``file_matches``' ``role``, ``profile_file`` and ``cursor``) say what was
+    read. Built from the answer itself, not from a list of names: a field added
+    to the answer later cannot go missing from the error. JSON, not
+    ``key=value``: ``observed`` is a raw log line and ``scanned`` a nested
+    report, and a caller parsing the error must not have to guess where either
+    ends.
+    """
+
+    payload = {name: value for name, value in response.items() if name != "ok"}
+    return ToolError(
+        "wait_for_timeout: "
+        + json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), default=str
+        )
+    )
+
+
 def _wait_for_response(
     *,
     condition: str,
@@ -4742,9 +4770,26 @@ def _wait_for_response(
     scanned: dict[str, Any] | None = None,
     not_ready_probes: int = 0,
     last_error: str | None = None,
+    on_timeout: str = "error",
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """The answer of one wait, or the tool error its spent budget is (3eef).
+
+    ``satisfied`` false means the deadline passed with the condition unmet.
+    That is a tool error by default, so a caller that only reads whether the
+    call failed cannot take a failed wait for a passed test; the error carries
+    the facts below. ``on_timeout="return"`` keeps the pre-3eef answer byte for
+    byte, for bounded pauses and negative checks. A satisfied condition is
+    always an answer, in either mode. ``extra`` is what a condition adds to its
+    own answer (``file_matches``: role, profile_file, cursor); it is appended
+    after ``scanned``, and the error carries it too.
+
+    A ToolError crosses MCP as text only, so a caller that wants the facts reads
+    them out of the error text: everything after ``wait_for_timeout: `` is this
+    answer as JSON, minus ``ok``.
+    """
+
     response = {
-        # Timeout is a normal result, not a tool error. Gate on satisfied.
         "ok": True,
         "satisfied": satisfied,
         "condition": condition,
@@ -4759,6 +4804,10 @@ def _wait_for_response(
         response["last_error"] = last_error
     if scanned is not None:
         response["scanned"] = scanned
+    if extra:
+        response.update(extra)
+    if not satisfied and on_timeout == "error":
+        raise _wait_for_timeout_error(response)
     return response
 
 
@@ -6273,6 +6322,7 @@ def _file_matches_timeout(
     unreadable: set[str],
     last_error: str | None,
     reader_alive: set[str] | None = None,
+    on_timeout: str = "error",
 ) -> dict[str, Any]:
     report = _scanned_report(seen_paths, scanned_lines, unreadable, "lines", False)
     report["role"] = role
@@ -6294,10 +6344,9 @@ def _file_matches_timeout(
         satisfied=False,
         scanned=report,
         last_error=last_error,
+        on_timeout=on_timeout,
+        extra={"role": role, "profile_file": profile_file, "cursor": cursor},
     )
-    response["role"] = role
-    response["profile_file"] = profile_file
-    response["cursor"] = cursor
     return response
 
 
@@ -6314,6 +6363,7 @@ async def _execute_file_matches(
     role: str,
     started: float,
     deadline: float,
+    on_timeout: str = "error",
 ) -> dict[str, Any]:
     if pattern == "":
         raise ToolError("bad_args: pattern must be non-empty when condition is file_matches")
@@ -6350,7 +6400,8 @@ async def _execute_file_matches(
         runs = None
     if runs is None:
         return _file_matches_timeout(
-            role, profile_file, started, 0, "", None, [], {}, set(), None
+            role, profile_file, started, 0, "", None, [], {}, set(), None,
+            on_timeout=on_timeout,
         )
     run = _one_owned_run(runs, session, lease_id)
     run_id = run.get("run_id")
@@ -6369,7 +6420,8 @@ async def _execute_file_matches(
         raise
     except (TimeoutError, asyncio.TimeoutError):
         return _file_matches_timeout(
-            role, profile_file, started, 0, "", None, [], {}, set(), None
+            role, profile_file, started, 0, "", None, [], {}, set(), None,
+            on_timeout=on_timeout,
         )
     caller_marker: log_tail.TailMarker | None = None
     if marker is not None:
@@ -6528,6 +6580,7 @@ async def _execute_file_matches(
     return _file_matches_timeout(
         role, profile_file, started, probes, observed, file_marker,
         seen_paths, scanned_lines, unreadable, last_error, reader_alive,
+        on_timeout=on_timeout,
     )
 
 
@@ -6544,6 +6597,7 @@ async def execute_wait_for(
     entity: dict[str, Any] | None = None,
     profile_file: str | None = None,
     role: str | None = None,
+    on_timeout: str = "error",
 ) -> dict[str, Any]:
     """Poll until a wait_for condition holds.
 
@@ -6552,6 +6606,11 @@ async def execute_wait_for(
     replaces the heuristic lookback and both lookback arguments are ignored.
     ``lookback_from="launch"`` scans this launch's logs from byte 0 once before
     polling, then tails from the end like the default.
+
+    ``on_timeout`` decides what a spent budget is: ``"error"`` (the default,
+    ficha 3eef) raises ``wait_for_timeout`` carrying the facts of the wait;
+    ``"return"`` answers the pre-3eef unsatisfied result for bounded pauses and
+    negative checks. An unknown value is ``bad_args``.
 
     Any tool that waits on a human or a slow condition takes the lock
     per probe and sleeps outside it (``wait_for``, ``ui_dialog``,
@@ -6588,6 +6647,8 @@ async def execute_wait_for(
         raise ToolError(
             'bad_args: role must be "server", "client", "clientK" (K >= 2) or "offline"'
         )
+    if on_timeout not in WAIT_FOR_ON_TIMEOUT:
+        raise ToolError('bad_args: on_timeout must be "error" or "return"')
     if condition == "file_matches":
         started_file = time.monotonic()
         return await _execute_file_matches(
@@ -6602,6 +6663,7 @@ async def execute_wait_for(
             role="server" if role is None else role,
             started=started_file,
             deadline=started_file + timeout_s,
+            on_timeout=on_timeout,
         )
     marker_state: dict[str, log_tail.TailMarker] | None = None
     if condition == "log_matches" and marker is not None:
@@ -6770,6 +6832,7 @@ async def execute_wait_for(
             scanned=scan_summary(),
             not_ready_probes=not_ready_probes,
             last_error="probe_timeout",
+            on_timeout=on_timeout,
         )
 
     if condition == "log_matches":
@@ -6783,6 +6846,7 @@ async def execute_wait_for(
                     satisfied=False,
                     scanned=scan_summary(),
                     last_error=_TOOL_LOCK_BUSY,
+                    on_timeout=on_timeout,
                 )
             # A free lock is taken even with no time left. This block is
             # before the polling loop, so the loop's deadline check does not
@@ -6797,6 +6861,7 @@ async def execute_wait_for(
                     observed=observed,
                     satisfied=False,
                     scanned=scan_summary(),
+                    on_timeout=on_timeout,
                 )
             log_resolved_at = time.monotonic()
             try:
@@ -6812,6 +6877,7 @@ async def execute_wait_for(
                     satisfied=False,
                     scanned=scan_summary(),
                     last_error=_LOG_PATHS_TIMEOUT,
+                    on_timeout=on_timeout,
                 )
             # Markers FIRST, then the launch scan. A line written between the
             # two is read twice, which costs nothing; the other order drops it.
@@ -6903,6 +6969,7 @@ async def execute_wait_for(
                         satisfied=False,
                         scanned=scan_summary(),
                         last_error=_LOG_PATHS_TIMEOUT,
+                        on_timeout=on_timeout,
                     )
                 except TimeoutError:
                     return _wait_for_response(
@@ -6912,6 +6979,7 @@ async def execute_wait_for(
                         observed=observed,
                         satisfied=False,
                         scanned=scan_summary(),
+                        on_timeout=on_timeout,
                     )
                 tail_truncated = tail_truncated or lookback_cut
                 for path, counts in launch_records:
@@ -7279,6 +7347,7 @@ async def execute_wait_for(
         scanned=scan_summary(),
         not_ready_probes=not_ready_probes,
         last_error=last_error,
+        on_timeout=on_timeout,
     )
 
 
@@ -7487,6 +7556,34 @@ def _client_extension_blocked(box: object, row: dict[str, Any]) -> bool:
     return False
 
 
+def _client_extension_cause(box: object, row: dict[str, Any]) -> str:
+    """Why a recognised client extension did not go through (3b07).
+
+    ``released_run`` when nothing in this answer blocks it: the daemon refused
+    the extension itself, and the row is the caller's own released run.
+    """
+
+    if not isinstance(box, dict):
+        return "unknown"
+    if box.get("scan_known") is False or box.get("port_scan_known") is False:
+        return "scan_unknown"
+    foreign = box.get("foreign")
+    if not isinstance(foreign, list) or foreign:
+        return "foreign_dayz"
+    runs = box.get("runs")
+    if not isinstance(runs, list):
+        return "unknown"
+    requested = row.get("run_id")
+    for item in runs:
+        if not isinstance(item, dict):
+            return "unknown"
+        if item.get("run_id") == requested:
+            continue
+        if item.get("state") in _ACTIVE_BOX_STATES:
+            return "other_active_run"
+    return "released_run"
+
+
 def _client_extension_exempt(
     box: object,
     *,
@@ -7551,6 +7648,8 @@ def _failed_active_run_result(
     started: float,
     caller_session: str | None = None,
     port: int | None = None,
+    client_extension_row: dict[str, Any] | None = None,
+    client_extension_cause: str | None = None,
 ) -> dict[str, Any]:
     if isinstance(box, dict) and box.get("reason") == "box_queue_unreadable":
         return {
@@ -7594,6 +7693,8 @@ def _failed_active_run_result(
             },
             box,
             caller_session=caller_session,
+            client_extension_row=client_extension_row,
+            client_extension_cause=client_extension_cause,
         ),
         box,
         caller_session=caller_session,
@@ -8950,10 +9051,24 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "session that launched it, stays takeover_required unless "
             "takeover=true, except an explicit mode=client with that run_id, "
             "a matching project and RUNNING_IDLE: that call replaces only the "
-            "client and does not stop the server. A public session prefix "
-            "may select this path; the daemon authorises the process change "
-            "with the full session id. A client that is still polling is "
-            "client_already_polling. "
+            "client and does not stop the server. That replacement is the "
+            "daemon's adopt of the released run followed by a client-only "
+            "start, so it still needs the run to own a live process, and the "
+            "call takes its own lease: adopt first with session_acquire_wait "
+            "is not the way (a held lease is refused as "
+            "session_transition_conflict). A run whose processes are all gone "
+            "cannot be extended, and the refusal over that row is not "
+            "takeover_required either: it answers run_not_extensible with "
+            "run_not_extensible_cause (the blocker this answer shows: "
+            "scan_unknown, foreign_dayz or other_active_run; released_run when "
+            "nothing else blocks it), says that dayz_test_stop retires such a "
+            "run (reap) and frees the box, and asks for the same call again "
+            "once the blocker is cleared. A refusal raised before that read (an "
+            "unknown scan, a foreign DayZ, another active run) keeps its own "
+            "reason and hint. "
+            "A public session prefix may select this path; the daemon "
+            "authorises the process change with the full session id. A "
+            "client that is still polling is client_already_polling. "
             "port_scan_unknown means the daemon could not read the socket "
             "table for 10 s in a row while the call waited: fix the host, "
             "waiting longer does not help. "
@@ -9293,8 +9408,14 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     caller_session=caller_session,
                     port=port,
                 )
+            extension_row, extension_cause = extension_answer(box_now)
             refused = _enrich_active_run_result(
-                result, box_now, caller_session=caller_session, port=port
+                result,
+                box_now,
+                caller_session=caller_session,
+                port=port,
+                client_extension_row=extension_row,
+                client_extension_cause=extension_cause,
             )
             if _box_was_free_for(admitted, caller_session):
                 # The box read free and nothing visible holds it now: what
@@ -9312,6 +9433,25 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 project=project,
                 caller_session=caller_session,
             )
+
+        def extension_answer(
+            box: object,
+        ) -> tuple[dict[str, Any] | None, str | None]:
+            """3b07: the documented client extension of the caller's row, if this
+            call is one, and why it did not apply. A refusal over that row named
+            takeover_required, which is the remedy the doc says it does not
+            need, and lost the reason."""
+
+            row = _explicit_client_extension_row(
+                box,
+                mode=mode,
+                run_id=run_id,
+                project=project,
+                caller_session=caller_session,
+            )
+            if row is None:
+                return None, None
+            return row, _client_extension_cause(box, row)
 
         try:
             if on_busy == "queue":
@@ -9731,13 +9871,17 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         built_once = True
             if execute_error is not None:
                 if execute_error.code == "active_run_exists":
+                    error_box = await peek_box()
+                    extension_row, extension_cause = extension_answer(error_box)
                     failed = _failed_active_run_result(
                         project=project,
                         mode=mode,
-                        box=await peek_box(),
+                        box=error_box,
                         started=started,
                         caller_session=caller_session,
                         port=port,
+                        client_extension_row=extension_row,
+                        client_extension_cause=extension_cause,
                     )
                     if requeued:
                         failed["box_requeued"] = True
@@ -9753,6 +9897,33 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 if requeued:
                     refused["box_requeued"] = True
                 return annotated(refused)
+            if (
+                isinstance(result, dict)
+                and result.get("error_code") == "run_not_adoptable"
+            ):
+                # fb-20261212-123521-3b07: a failed launch travels as a result,
+                # not as an exception. The adopt of a run whose every process
+                # is gone answers run_processes_gone and the worker names it
+                # run_not_adoptable; over the caller's own released row that is
+                # the documented extension that cannot apply. Answer what the
+                # caller can act on, and leave every other run_not_adoptable
+                # (another mode, another row) exactly as it is.
+                extension_box = box_now if box_now is not None else await peek_box()
+                extension_row, extension_cause = extension_answer(extension_box)
+                if extension_row is not None:
+                    failed = _failed_active_run_result(
+                        project=project,
+                        mode=mode,
+                        box=extension_box,
+                        started=started,
+                        caller_session=caller_session,
+                        port=port,
+                        client_extension_row=extension_row,
+                        client_extension_cause=extension_cause,
+                    )
+                    if requeued:
+                        failed["box_requeued"] = True
+                    return annotated(failed)
             if result is None:
                 raise ToolError("dayz_test_failed:RuntimeError")
             if evicted_run_id is not None:
@@ -11086,14 +11257,54 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "effective radius of 0.05 m (the bridge initializes the radius at "
             "0.05 and replaces it only when the requested value is positive); "
             "positive values pass through. "
-            "pos is the engine-returned position copied without contact-point "
-            "reconstruction: no universal sphere-centre or contact-point "
-            "semantics are established (vanilla names it a collision position). "
+            "With method='rvproxy' and a radius above 0, when the sweep answers, pos is the centre of the swept sphere at first contact, not the surface point: along the ray it lies radius metres short of the contact surface on a face square to the ray (delta z = radius), and more on a slanted face, radius / abs(dot(d, n)), with d the unit ray direction and n the unit face normal (theta the acute angle between the ray and the normal); the reported distance is measured to that pos. "
+            "Measured in game on a flat container face square to the ray: radius 0.05 gave pos 2.753 m from from and radius 0.2 gave 2.603 m, 0.150 m less, the radius difference. "
+            "When the radius-0 axial control answers instead (for example a plate inside the starting sphere), pos is that cast's contact point, with no radius offset, although method still reads rvproxy. "
+            "If recasts is 0 there was a single cast, the sweep, so the sweep-centre offset applies; otherwise no field of the reply tells which cast answered. "
+            "The bridge copies the engine position without contact-point reconstruction (vanilla names it a collision position); to estimate the surface point on a face square to the ray when the sweep answered, add radius back along the ray. "
+            "For method='bullet' pos is not measured. "
             "With method='bullet', the implementation performs a raycast and "
             "does not use radius. "
-            "A reported floor experiment suggested a sweep-centre offset for "
-            "that geometry; that interpretation is not promised for all "
-            "surfaces, and engine measurements are required before any "
+            "The ray excludes a player only when ignore='player' and uid "
+            "names that player (PlayerIdentity.GetPlainId()): that player, "
+            "and anything it wears, carries or holds, is skipped and the "
+            "first other hit is the answer, with every distance measured "
+            "from the original from. The default empty ignore is the "
+            "opt-out and excludes no one, so a nearby player stays a hit. "
+            "ignore='player' without uid, or a blank uid, is refused "
+            "(bad_args); a uid that is not connected is player_not_found. "
+            "Past the excluded player's contacts the ray casts the whole "
+            "from->to again with those objects excluded (rvproxy: all met so "
+            "far; bullet: the last one), never skipping a stretch and never "
+            "moving the origin, at most 32 recasts; any other contact a cast "
+            "returns is the hit, the nearest by distance from from. A sweep "
+            "never reports what already overlaps its starting sphere (around "
+            "from; main neither): with radius > 0, a ray that met the excluded "
+            "player's objects is clear, or answers a contact past them, only "
+            "after one more cast of the axis with radius 0 and the same "
+            "exclusions (the nearer contact is the answer); off the axis inside "
+            "the starting sphere is not covered, nor an object that contains "
+            "from, nor a foreign object just off the axis (within the radius) "
+            "that the sweep passes before a nearer-on-axis target: the answer "
+            "is then the target, as for an unarmed observer on main. Bullet "
+            "passes one object of that "
+            "player's; a second one on the ray is gap_unverified. When the "
+            "recasts run out, or a cast returns only objects of the excluded "
+            "player it already excluded (bullet: met before), as with a second "
+            "object of that player on a bullet ray "
+            "(raycast.gap_unverified=true: it proved nothing), the reply is "
+            "ok=false with raycast_budget_exhausted "
+            "(raycast.budget_exhausted=true, no hit fields): not a clear line; raycast.recasts "
+            "counts every engine cast after the first. raycast_budget_exhausted is this one "
+            "ray's recast limit; it is not the cones' gap_kind="
+            "ray_budget_exceeded, which is the per-observer ray count (a cone "
+            "row whose ray ran out of recasts is published with that gap kind "
+            "too, as no ray result). A bridge "
+            "that does not announce this argument contract is refused "
+            "ignore='player' (arg_contract_mismatch, or "
+            "bridge_capability_missing without a fresh census). "
+            "No surface contact_pos is provided: engine measurements for faces "
+            "not square to the ray and for bullet are required before any "
             "contact_pos addition."
         )
     )
@@ -11105,6 +11316,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         radius: StrictFloat = 0.05,
         intersect: str = "view",
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
+        # Last, so the positional order of the earlier arguments is unchanged.
+        uid: str = "",
     ) -> dict[str, Any]:
         radius_error = _bad_args(
             "radius", radius, "be a non-negative finite number"
@@ -11127,6 +11340,23 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             raise ToolError(
                 _bad_args("ignore", ignore, "be empty or 'player'")
             )
+        if not isinstance(uid, str):
+            raise ToolError(_bad_args("uid", uid, "be a string"))
+        if uid != "" and not uid.strip():
+            raise ToolError(_bad_args("uid", uid, "be a player uid, not blank"))
+        if ignore == "player" and not uid:
+            raise ToolError(
+                _bad_args(
+                    "uid",
+                    uid,
+                    "name the player to exclude when ignore is 'player' "
+                    "(migration: ignore='player' no longer means the first "
+                    "player; pass uid=<PlayerIdentity plain id, as listed by "
+                    "query_all_players>, or ignore='' to exclude no one)",
+                )
+            )
+        if uid != "":
+            args["uid"] = uid
         if intersect not in {"view", "fire", "geom", "ifire"}:
             raise ToolError(
                 _bad_args(
@@ -11284,7 +11514,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             return await runtime.call_bridge("surface_query", args, "server", _timeout(timeout_s))
 
     # Mutating teleport of a connected player.
-    async def _surface_clearance(pos: list[float], timeout: float) -> dict[str, Any] | None:
+    async def _surface_clearance(pos: list[float], timeout: float, uid: str) -> dict[str, Any] | None:
         """Covered-column check for a surface landing; None means clear to land.
 
         Mirrors the certified site gate probe (g0_site_gate.canopy_gate): surface Y
@@ -11315,25 +11545,51 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             # Explicit above-surface target (roof, platform): not a surface
             # landing, so the covered-column predicate does not apply.
             return None
-        ray = await runtime.call_bridge(
-            "scene_raycast",
-            {
-                "from": [x, surface_y + CLEARANCE_PROBE_UP_M, z],
-                "to": [x, surface_y - CLEARANCE_PROBE_DOWN_M, z],
-                "method": "rvproxy",
-                # The probe must ignore players: the column often contains the
-                # very player being teleported, and the ray hits their head at
-                # dy ~1.67 m (measured, multi-agent run 2026-08-24).
-                "ignore": "player",
-                "radius": 0.05,
-                "intersect": "geom",
-            },
-            "server",
-            timeout,
-        )
+        try:
+            ray = await runtime.call_bridge(
+                "scene_raycast",
+                {
+                    "from": [x, surface_y + CLEARANCE_PROBE_UP_M, z],
+                    "to": [x, surface_y - CLEARANCE_PROBE_DOWN_M, z],
+                    "method": "rvproxy",
+                    # The probe must ignore the teleported player (the column
+                    # often contains them, and the ray hits their head at
+                    # dy ~1.67 m, measured 2026-08-24). Name that player by uid;
+                    # a nearer other player in the column must still be a hit.
+                    "ignore": "player",
+                    "uid": uid,
+                    "radius": 0.05,
+                    "intersect": "geom",
+                },
+                "server",
+                timeout,
+            )
+        except ToolError as exc:
+            # Refused before the bridge answers (arg_contract_mismatch,
+            # bridge_capability_missing, a 409 at enqueue): name it the same way.
+            refused = str(exc) or "no reply"
+            return {
+                "ok": False,
+                "error": "clearance_unverified",
+                "detail": "clearance ray refused: " + refused,
+                "ray_error": refused,
+                "surface_y": surface_y,
+            }
         raycast: dict[str, Any] = {}
         if isinstance(ray, dict) and isinstance(ray.get("raycast"), dict):
             raycast = ray["raycast"]
+        if not (isinstance(ray, dict) and ray.get("ok")):
+            # Name the cause (player_not_found, raycast_budget_exhausted,
+            # arg_contract_mismatch, ...): unverified is not clear.
+            ray_error = ray.get("error") if isinstance(ray, dict) else None
+            return {
+                "ok": False,
+                "error": "clearance_unverified",
+                "detail": "clearance ray refused: "
+                + (ray_error if isinstance(ray_error, str) and ray_error else "no reply"),
+                "ray_error": ray_error if isinstance(ray_error, str) else "",
+                "surface_y": surface_y,
+            }
         hit_pos = raycast.get("pos")
         if not (raycast.get("hit") and isinstance(hit_pos, list) and len(hit_pos) == 3):
             return {
@@ -11434,7 +11690,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         ),
                     }
             if not skip_clearance_check:
-                refusal = await _surface_clearance(args["pos"], _timeout(timeout_s))
+                refusal = await _surface_clearance(args["pos"], _timeout(timeout_s), uid)
                 if refusal is not None:
                     return refusal
             return await runtime.call_bridge("player_teleport", args, "server", _timeout(timeout_s))
@@ -13328,10 +13584,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "does not follow a free-looking player's view and can miss what "
             "that player sees. "
             "line_of_sight is scene_raycast's default "
-            "ray (rvproxy, view geometry) from the head to pos only, ignoring "
-            "the player's own entity (whether it also skips what the player "
-            "wears is not checked): true when nothing is hit or the nearest "
-            "hit is within radius of pos. visible is in_fov and line_of_sight "
+            "ray (rvproxy, view geometry) from the head to pos only, excluding "
+            "the player and what it wears, carries or holds (recast past them "
+            "as in scene_raycast): true when nothing is hit or the nearest "
+            "hit is within radius of pos, and false when that ray runs out of "
+            "recasts (raycast_budget_exhausted is not a clear line). visible is in_fov and line_of_sight "
             "both. Since the ray goes to pos only, visible false is no "
             "guarantee that nobody sees part of a volume of that radius: only "
             "in_fov covers the volume. No player connected is ok with an empty "
@@ -15238,7 +15495,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "ray_hit (omitted with ray_budget_exceeded), and optional hit_pos, "
             "hit_distance_m, clearance_m, hit_type, hit_class (present only when "
             "a ray hit; hit_type and hit_class also omitted when empty, e.g. "
-            "terrain hits). "
+            "terrain hits). A row whose ray ran out of recasts past the "
+            "observer's own gear (scene_raycast's raycast_budget_exhausted, a "
+            "per-ray limit) is a gap row too: gap_kind=ray_budget_exceeded, no "
+            "ray_hit, no hit fields, not counted in rays; no ray result, never a "
+            "clear line. "
             f"Budget: up to {players_los_cone_contract.OBSERVERS_MAX} observers "
             f"per call (uids: 1..{players_los_cone_contract.OBSERVERS_MAX} unique "
             f"non-blank plain ids, each at most "
@@ -15350,6 +15611,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "ray_budget_exceeded), and optional hit_pos, hit_distance_m, "
             "clearance_m, hit_type, hit_class (present only when a ray hit; "
             "hit_type and hit_class also omitted when empty, e.g. terrain hits). "
+            "A row whose ray ran out of recasts past the observer's own gear "
+            "(scene_raycast's raycast_budget_exhausted, a per-ray limit) is a "
+            "gap row too: gap_kind=ray_budget_exceeded, no ray_hit, no hit "
+            "fields, not counted in rays; no ray result, never a clear line. "
             f"Budget: up to {loot_los_cone_contract.OBSERVERS_MAX} observers per "
             f"call (uids: 1..{loot_los_cone_contract.OBSERVERS_MAX} unique "
             f"non-blank plain ids, each at most "
@@ -16127,8 +16392,16 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "profile_unresolved when the run "
             "has no profile folder on that side; without "
             "role it reads both sides, and file_matches defaults role to server. "
-            "On timeout still returns "
-            "ok: true with satisfied: false -- gate on satisfied, not ok. "
+            "A wait that runs out its budget is a tool error, not a result: "
+            "wait_for_timeout carries satisfied=false, timed_out=true and the "
+            "same condition, elapsed_s, probes, observed, not_ready_probes, "
+            "last_error and scanned as one JSON object after the code, so a "
+            "caller that only reads whether the call failed cannot take a "
+            "failed wait for a condition that held. Pass on_timeout=\"return\" "
+            "to get that unsatisfied result as a normal answer instead, for "
+            "bounded pauses and negative checks; on_timeout is \"error\" by "
+            "default and any other value is bad_args. A condition that holds "
+            "is never an error. "
             "timeout_s <= 600 (bad_args above; never clamped). "
             "players_* waits through startup: a probe answered "
             "game_not_ready:reason=server_poll_stale, "
@@ -16191,6 +16464,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         entity: dict[str, Any] | None = None,
         profile_file: str | None = None,
         role: StrictStr | None = None,
+        on_timeout: Literal["error", "return"] = "error",
     ) -> dict[str, Any]:
         # wait_for, ui_dialog, and playbook_run: do not wrap the whole body
         # in tool_lock. Any tool that waits on a human or a slow condition
@@ -16210,6 +16484,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             entity=entity,
             profile_file=profile_file,
             role=role,
+            on_timeout=on_timeout,
         )
 
     def _pipeline_platform() -> str:
