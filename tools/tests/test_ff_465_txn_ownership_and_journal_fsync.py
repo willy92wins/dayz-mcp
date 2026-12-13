@@ -561,6 +561,92 @@ class InstallerOuterRollbackRound2Test(unittest.TestCase):
             **kwargs,
         )
 
+    def test_unrelated_whole_file_edit_keeps_both_journals(self) -> None:
+        import install_mcp
+
+        provider = self._provider()
+        reg_root = self.root / "reg-journal"
+        host_root = self.root / "host-journal"
+        before_rollback = {}
+        mutations = []
+        remove, add = provider.remove, provider.add
+
+        def record_remove(role):
+            mutations.append("remove")
+            remove(role)
+
+        def record_add(role, spec):
+            mutations.append("add")
+            add(role, spec)
+
+        provider.remove, provider.add = record_remove, record_add
+        desired = {"CLAUDE": install_mcp.RegistrationSpec(
+            Path("/opt/new/bin/python"), ("-m", "dayz_mcp", "--client"),
+        )}
+
+        def edit(phase):
+            if phase == "after_prepare":
+                before_rollback["intermediate"] = self.claude.read_bytes()
+            if phase == "after_write_claude":
+                document = json.loads(self.claude.read_bytes())
+                document["unrelated"] = {"keep": True}
+                self.claude.write_bytes(json.dumps(document, indent=3).encode())
+                before_rollback["foreign"] = self.claude.read_bytes()
+                before_rollback["calls"] = mutations.copy()
+
+        def run(root, fresh_provider=provider, **kwargs):
+            install_mcp.register_transaction(
+                fresh_provider, desired, host_configs=(self.claude,),
+                journal_root=reg_root, host_journal_root=root, **kwargs,
+            )
+
+        with self.assertRaisesRegex(install_mcp.InstallerExecutionError,
+                                    "^registration_recovery_conflict$"):
+            run(host_root, fault_injector=edit)
+        self.assertEqual(self.claude.read_bytes(), before_rollback["foreign"])
+        self.assertEqual(mutations, before_rollback["calls"])
+        self.assertEqual(provider.get("CLAUDE"), desired["CLAUDE"])
+
+        # Retry with a fresh provider. Neither the still-matching registration
+        # nor an empty alternate journal root permits outer writes.
+        retry_provider = self._provider()
+        retry_provider.remove = lambda *_: self.fail("unexpected recovery remove")
+        retry_provider.add = lambda *_: self.fail("unexpected recovery add")
+        reg_manifest = reg_root / "dayz-mcp" / "manifest.json"
+        host_manifest = host_root / "manifest.json"
+        manifest_bytes = (reg_manifest.read_bytes(), host_manifest.read_bytes())
+        for root in (host_root, self.root / "different-host-root"):
+            with self.subTest(root=root.name):
+                with self.assertRaisesRegex(install_mcp.InstallerExecutionError,
+                                            "^registration_recovery_conflict$"):
+                    run(root, retry_provider)
+                self.assertEqual(self.claude.read_bytes(), before_rollback["foreign"])
+                self.assertEqual(
+                    (reg_manifest.read_bytes(), host_manifest.read_bytes()), manifest_bytes,
+                )
+
+        # No new release mechanism: replacing with the actual journaled bytes
+        # still permits the pre-existing whole-file recovery.
+        self.claude.write_bytes(before_rollback["intermediate"])
+        run(host_root)
+        self._assert_registered_and_released()
+
+    def test_timeout_failure_with_no_unresolved_host_journal_rolls_back(self) -> None:
+        import install_mcp
+
+        previous = self._command()
+
+        def fail(phase):
+            if phase == "after_write_claude":
+                raise RuntimeError("synthetic write failure")
+
+        with self.assertRaisesRegex(install_mcp.InstallerExecutionError,
+                                    "^registration_transaction_failed$"):
+            self._register(fault_injector=fail)
+        self.assertEqual(self._command(), previous)
+        self.assertFalse((self.root / "host-journal").exists())
+        self.assertFalse((self.root / "reg-journal" / "dayz-mcp").exists())
+
     def test_p1_6_a_cut_after_preserved_never_lets_the_next_run_overwrite(self) -> None:
         import install_mcp
 

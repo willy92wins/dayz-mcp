@@ -2526,10 +2526,24 @@ def _register_transaction_locked(
     else:
         recover_hosts = recorded_hosts
         recover_roles = tuple(loaded[0]) if loaded is not None else roles
+    from dayz_mcp.host_config import _default_journal_root, restore_conflict_state
+
+    recover_host_journal = (
+        host_journal_root if host_journal_root is not None else recorded_host_journal
+    )
+    if recorded_hosts is not None and "CLAUDE" in recover_roles:
+        # A retry cannot override the journal paired with the recorded attempt.
+        paired_root = recorded_host_journal or _default_journal_root()
+        if host_journal_root is not None and host_journal_root != paired_root:
+            raise _with_remedy(
+                RegistrationTransactionError("registration_recovery_conflict"),
+                _OTHER_JOURNAL_REMEDY,
+            )
+        recover_host_journal = paired_root
     try:
         _recover_pending_host_configs(
             recover_hosts,
-            host_journal_root if host_journal_root is not None else recorded_host_journal,
+            recover_host_journal,
             recover_roles,
             provider,
             loaded,
@@ -2544,6 +2558,7 @@ def _register_transaction_locked(
     # The transaction only wrote the desired spec. A different readback
     # is not evidence that we own it and must not authorize its rollback.
     ours: dict[str, set[RegistrationSpec | None]] = {role: {desired[role]} for role in roles}
+    active_host_journal: Path | None = None
     try:
         for role in roles:
             previous[role] = provider.get(role)
@@ -2625,6 +2640,7 @@ def _register_transaction_locked(
             else:
                 claude_path = host_paths.get("claude")
                 assert claude_path is not None
+                active_host_journal = host_journal_root or _default_journal_root()
                 apply_host_timeouts(
                     claude_path,
                     host_paths.get("codex"),
@@ -2641,6 +2657,22 @@ def _register_transaction_locked(
             preserved = _foreign_registration_roles(
                 provider, tuple(role for role in roles if role in touched), previous, ours
             )
+            if active_host_journal is not None:
+                try:
+                    active_host_journal.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    # Entry equality isn't ownership of the containing file.
+                    # Only the existing entry-conflict rollback may proceed; it
+                    # already excludes each kept file from provider mutations.
+                    state = restore_conflict_state(active_host_journal)
+                    if state is None or state[0] != attempt or not state[2] or any(
+                        role.upper() not in preserved for role in state[2]
+                    ):
+                        # Keep both journals without recording an entry hold:
+                        # that would enable entry-based release on the retry.
+                        raise HostConfigError("registration_recovery_conflict")
             if preserved:
                 # Record the decision before acting on it, so a crash during
                 # this rollback is recovered the same way (Sol P1-3).
@@ -2662,6 +2694,14 @@ def _register_transaction_locked(
                 # the next run from registering over that entry (Sol P1-6).
                 _cleanup_registration_journal(journal)
         except Exception as rollback_error:
+            if (
+                isinstance(rollback_error, HostConfigError)
+                and str(rollback_error) == "registration_recovery_conflict"
+            ):
+                raise _with_remedy(
+                    RegistrationRollbackError("registration_recovery_conflict"),
+                    _RECOVERY_CONFLICT_REMEDY,
+                ) from error
             raise RegistrationRollbackError("registration_rollback_failed") from rollback_error
         if preserved:
             raise _with_remedy(
