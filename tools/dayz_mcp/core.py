@@ -210,30 +210,37 @@ def build_status(
         expected_game_version=expected_game_version,
         expected_bridge_version=expected_bridge_version,
     )
-    # 37da: the second connected player of a duo run. Its row is present even
-    # when no duo ever launched, so a caller can tell "no second player" from
-    # "the daemon does not know about one": same shape, never_polled.
-    client2_peer = _peer_status(
-        snapshot,
-        "client2",
-        require_version=require_version,
-        expected_game_version=expected_game_version,
-        expected_bridge_version=expected_bridge_version,
-    )
+    # 37da: every connected player of the run has a row of its own, published as
+    # "<peer>_peer" with its own version_state, in run order (players by index,
+    # then the server). There is no fixed number of player rows: the daemon
+    # names the peers it serves and this is their projection. The first two keep
+    # their historical keys whatever the snapshot says.
+    rows = {"server": server_peer, "client": client_peer}
+    extra: dict[str, dict[str, Any]] = {}
+    for peer in _status_peers(snapshot):
+        if peer in rows:
+            continue
+        extra[peer] = _peer_status(
+            snapshot,
+            peer,
+            require_version=require_version,
+            expected_game_version=expected_game_version,
+            expected_bridge_version=expected_bridge_version,
+        )
+    rows.update(extra)
     payload = {
-        "server_peer": server_peer,
-        "client_peer": client_peer,
-        "client2_peer": client2_peer,
+        "server_peer": rows["server"],
+        "client_peer": rows["client"],
         "results_pending": snapshot["results_pending"],
-        "version_state": {
-            "server": server_peer["version_state"],
-            "client": client_peer["version_state"],
-            "client2": client2_peer["version_state"],
-        },
         "server_version": expected_bridge_version,
         "expected_game_version": expected_game_version,
         "require_version": require_version,
         "daemon_generation": snapshot.get("daemon_generation"),
+    }
+    for peer, row in extra.items():
+        payload[f"{peer}_peer"] = row
+    payload["version_state"] = {
+        peer: rows[peer]["version_state"] for peer in _status_peers(snapshot)
     }
     if snapshot.get("no_bridge") is True:
         payload["no_bridge"] = True
@@ -244,6 +251,34 @@ def build_status(
     if isinstance(generation, str) and generation:
         payload["daemon_generation"] = generation
     return payload
+
+
+def _peer_payload_order(name: object) -> tuple[int, int, int]:
+    """Run order of a peer row: players by index, then the server.
+
+    core does not import loopback (loopback imports core), so the rule is
+    restated here for the one thing this module decides: the order of the rows
+    it publishes. 37da fase 3: there is no fixed number of players.
+    """
+
+    if name == "server":
+        return (2, 0, 0)
+    if name == "client":
+        return (0, 1, 0)
+    if isinstance(name, str) and name.startswith("client"):
+        digits = name[len("client") :]
+        if digits.isdigit():
+            return (0, 2, int(digits))
+    return (1, 0, 0)
+
+
+def _status_peers(snapshot: dict[str, Any]) -> list[str]:
+    peers = snapshot.get("peers")
+    names = set(peers) if isinstance(peers, dict) else set()
+    # Every caller of bridge_status reads these two; a snapshot without them is
+    # still answered with the empty row the old fixed shape produced.
+    names.update({"server", "client"})
+    return sorted(names, key=_peer_payload_order)
 
 
 def _filetime_100ns(stamp: Any) -> int:

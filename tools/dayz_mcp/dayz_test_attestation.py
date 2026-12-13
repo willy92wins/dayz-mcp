@@ -31,7 +31,6 @@ _ROLE = re.compile(r"[a-z0-9_]{1,32}")
 _RECORD = struct.Struct("<5I")
 _TRAILER_SIZE = 21
 _MIME_PROPERTIES = 0x56657273
-_APPLICABLE_ROLES = frozenset({"server", "client", "client2", "offline"})
 _ARTIFACT_KEYS = frozenset({"entries", "id", "pbo"})
 _INIT_SCRIPT_KEYS = frozenset({"id", "pattern", "role", "source"})
 _INIT_FILE_KEYS = frozenset({"filename", "id", "pattern", "role", "source"})
@@ -181,7 +180,10 @@ def parse_attestation(value: object) -> ProjectAttestation:
     )
 
 
-def roles_for_mode(mode: object) -> frozenset[str]:
+def roles_for_mode(mode: object, clients: object = None) -> frozenset[str]:
+    """The roles a mode starts. 37da fase 3: the multi mode's clients come from
+    the request's count, and `duo` is that mode at two."""
+
     if mode == "server":
         return frozenset({"server"})
     if mode == "client":
@@ -190,8 +192,9 @@ def roles_for_mode(mode: object) -> frozenset[str]:
         return frozenset({"offline"})
     if mode == "all":
         return frozenset({"server", "client"})
-    if mode == "duo":
-        return frozenset({"server", "client", "client2"})
+    if dayz_test_modes.starts_multi_clients(mode):
+        count = dayz_test_modes.clients_for_mode(mode, clients)
+        return frozenset({"server"}) | frozenset(dayz_test_modes.client_roles(count))
     return frozenset()
 
 
@@ -470,8 +473,9 @@ def initialization_rows(
     boundaries_by_role: dict[str, dict[str, tuple[int, bool] | int]],
     pending: bool,
     token: str | None = None,
+    clients: object = None,
 ) -> tuple[str, list[dict[str, str]]]:
-    applicable = roles_for_mode(mode)
+    applicable = roles_for_mode(mode, clients)
     rows: list[dict[str, str]] = []
     status = "pending" if pending else "passed"
     for requirement in attestation.initialization:

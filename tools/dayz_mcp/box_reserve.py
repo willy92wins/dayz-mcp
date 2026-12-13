@@ -12,6 +12,8 @@ import os
 from dataclasses import dataclass
 from typing import Callable
 
+from dayz_mcp import dayz_test_modes
+
 
 @dataclass(frozen=True, slots=True)
 class SealedCaller:
@@ -322,8 +324,12 @@ def same_directory(left: str, right: str) -> bool:
 
 
 def udp_budget_s(envelope: dict, server_wait_s: float) -> float:
-    # 37da: duo starts a server too (all plus the second client), so it needs
-    # the same UDP bind budget as all.
-    if envelope.get("launch_mode") in {"all", "duo"}:
+    # 37da: every mode that starts a server *and* waits for a readiness step
+    # needs the same UDP bind budget: all, and the multi-client modes (duo is
+    # multi at two players). A bare `server` run has no readiness step, so it
+    # keeps the zero budget it always had.
+    if dayz_test_modes.is_server_mode(envelope.get("launch_mode")) and (
+        envelope.get("launch_mode") != "server"
+    ):
         return server_wait_s
     return 0.0

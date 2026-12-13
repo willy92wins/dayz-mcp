@@ -126,7 +126,10 @@ class SealedBytesTest(_Requests):
                         )
 
     def test_a_later_version_is_not_known(self) -> None:
-        for version in (5, "4"):
+        # 37da fase 3: 5 is the multi-client revision now, so the unknown one
+        # is the next after it; a string that looks like a version still is
+        # not one.
+        for version in (6, "4"):
             for carried in ({}, OPT_INS):
                 with self.subTest(version=version, carried=sorted(carried)):
                     self.assert_refused("version_unsupported", version=version, **carried)

@@ -30,6 +30,7 @@ from dayz_mcp import (
     box_holder,
     box_reserve,
     box_reservation,
+    dayz_test_modes,
     dayz_test_storage,
     launch_focus,
     shared_box_queue,
@@ -61,11 +62,26 @@ _IDLE_GUARD: contextvars.ContextVar[Mapping[str, object] | None] = contextvars.C
     "dayz_idle_guard",
     default=None,
 )
-# Roles a caller may name on close_run_roles. close_run(only_roles=None)
-# still closes every owned role.
-_CLOSE_ROLE_NAMES = frozenset({"client", "client2", "server"})
-# inbox 7417: CrashReporter.exe is a child of server/client/client2/offline only.
-_CRASH_REPORTER_PARENT_ROLES = frozenset({"server", "client", "client2", "offline"})
+# 37da fase 3: a run starts one server and N clients, so these predicates take
+# the place of the fixed role lists the first two phases enumerated. "client" is
+# the first connected player and "clientK" (K >= 2, digits, no leading zero)
+# every other one; is_client_role is dayz_test_modes'.
+def _is_close_role(role: object) -> bool:
+    """Roles a caller may name on close_run_roles. close_run(only_roles=None)
+    still closes every owned role."""
+
+    return role == "server" or dayz_test_modes.is_client_role(role)
+
+
+# inbox 7417: CrashReporter.exe is a child of server/clientK/offline only.
+def _is_crash_reporter_parent_role(role: object) -> bool:
+    return role == "server" or role == "offline" or dayz_test_modes.is_client_role(role)
+
+
+# 37da: every role a run can own a process for: the players and the server. The
+# restart debt and the "windows of other runs" scan both read this one predicate.
+def _is_owned_role(role: object) -> bool:
+    return role == "server" or dayz_test_modes.is_player_role(role)
 
 
 @contextmanager
@@ -86,17 +102,11 @@ _ACTIVE_STATES = RUN_STATES - {"EXITED"}
 LIFECYCLE_CAPABILITIES = ["no_bridge", "retail_server", "storage_policy_keep"]
 # §2.12: the game processes that are peers. A crash_reporter is a child the
 # lifecycle tracks for ports, never a bridge peer, so it owes no close.
-# 37da: client2 is one of them now. The second player runs its own bridge
-# instance and announces its own peer (peer=client2 in its dayz_mcp.json), so
-# the coordinator knows how to open a lease-end row for it
-# (session_coordination._peers_for_role) and a restarted daemon owes the same
-# close for both players as for the first one.
-_RESTART_DEBT_ROLES = frozenset({"server", "client", "client2", "offline"})
-# 37da: every role a run can launch a game window for. The focus guard and the
-# "windows of other runs" scan need the processes the run actually owns.
-# Wider than the peer debt above: offline has no bridge peer, but its window is
-# part of the run (focus must give it back).
-_OWN_PROCESS_ROLES = frozenset({"server", "client", "client2", "offline"})
+# 37da: every connected player runs its own bridge instance and announces its
+# own peer (peer=clientK in its dayz_mcp.json), so the coordinator knows how to
+# open a lease-end row for it (session_coordination._peers_for_role) and a
+# restarted daemon owes the same close for each player as for the first one.
+# _is_owned_role is the predicate: server, offline, and any clientK.
 
 
 def restart_debt_pairs(runs: Iterable[RunRecord]) -> list[tuple[str, str]]:
@@ -106,7 +116,7 @@ def restart_debt_pairs(runs: Iterable[RunRecord]) -> list[tuple[str, str]]:
         if run.state in _ACTIVE_STATES
         and getattr(run, "no_bridge", False) is not True
         for record in run.processes
-        if record.role in _RESTART_DEBT_ROLES
+        if _is_owned_role(record.role)
     ]
 # States a dead-run reaper may retire: they hold ProcessRecords but no in-flight
 # lifecycle operation. STARTING/STOPPING (operation in progress under the lock) are
@@ -999,18 +1009,28 @@ def _activity_from_snapshot(
 
 # 250f: the roles a person can play in. An offline run is a client with its
 # own mission (dayz_test_worker treats it as one), never a server alone.
-# 37da: client2 is the second connected player of a duo run. It is a player
-# for liveness, close and attribution, and since the bridge takes its peer name
-# from the profile config it is also a bridge peer of its own (peer=client2).
-_PLAYER_ROLES = frozenset({"client", "client2", "offline"})
-# The player role whose launch/dayz_test bookkeeping is the "client" one, in
-# the order a run lists its players. Used where a single player is meant.
+# 37da: every connected player is a player for liveness, close and attribution,
+# and since the bridge takes its peer name from the profile config each one is
+# also a bridge peer of its own (peer=clientK). dayz_test_modes.is_player_role
+# is the predicate; _player_role_rank orders them the way a run lists them.
 _CLIENT_ROLE = "client"
-_PLAYER_ROLE_ORDER = ("client", "client2", "offline")
-# The player roles whose liveness the lifecycle publishes per run
-# (client_diagnostics). offline keeps its own shape: it is a run of its own,
-# never a second player beside a client.
-_DIAGNOSTIC_ROLES = frozenset({"client", "client2"})
+
+
+def _player_role_rank(role: object) -> tuple[int, int]:
+    """Run order of a player role: clients by index, then offline."""
+
+    index = dayz_test_modes.client_role_index(role)
+    if index is not None:
+        return (0, index)
+    return (1, 0)
+
+
+def _is_diagnostic_role(role: object) -> bool:
+    """The player roles whose liveness the lifecycle publishes per run
+    (client_diagnostics). offline keeps its own shape: it is a run of its own,
+    never a second player beside a client."""
+
+    return dayz_test_modes.is_client_role(role)
 # 37da: roles that launch without a bridge instance. Empty: the second player
 # used to live here, when the mod could only announce peer=client and a second
 # binding under that peer would have left every client command of the run
@@ -1022,14 +1042,14 @@ _DIAGNOSTIC_ROLES = frozenset({"client", "client2"})
 _NO_BRIDGE_INSTANCE_ROLES: frozenset[str] = frozenset()
 
 
-def _close_rank() -> dict[str, int]:
-    """Windows close order: players first, then the server.
+def _close_rank_value(role: object) -> int:
+    """Windows close order: every player first, then the server.
 
-    37da: both players of a duo run go before the server; between the two the
-    first client is still first, so a single-client run closes exactly as it
-    did when this was the literal ``{"client": 0, "server": 1}``.
+    37da: all N players of a multi run go before the server; between them the
+    first client is still first (the sort is stable over the run's own order),
+    so a single-client run closes exactly as it did before.
     """
-    return {"client": 0, "client2": 0, "server": 1}
+    return 1 if role == "server" else 0
 
 
 # 250f: past this many remembered exclusions, the ones no active run holds any
@@ -1154,7 +1174,7 @@ def _client_liveness(run: RunRecord, probes: _BoxProbes) -> str:
     """
 
     clients = [
-        record.pid for record in run.processes if record.role in _PLAYER_ROLES
+        record.pid for record in run.processes if dayz_test_modes.is_player_role(record.role)
     ]
     if not clients:
         return "dead"
@@ -3314,7 +3334,7 @@ class ProcessLifecycle:
             if run.state not in _ACTIVE_STATES:
                 continue
             for record in run.processes:
-                if record.role not in _DIAGNOSTIC_ROLES:
+                if not _is_diagnostic_role(record.role):
                     continue
                 active.add(
                     (generation, run.run_id, record.pid, record.creation_time_utc)
@@ -3825,7 +3845,7 @@ class ProcessLifecycle:
             record.role == _CLIENT_ROLE for record in run.processes
         )
         for record in run.processes:
-            if record.role not in _DIAGNOSTIC_ROLES:
+            if not _is_diagnostic_role(record.role):
                 continue
             current_keys.add(
                 (generation, run.run_id, record.pid, record.creation_time_utc)
@@ -4145,7 +4165,7 @@ class ProcessLifecycle:
                 for record in run.processes:
                     if record.pid != pid:
                         continue
-                    if record.role not in _PLAYER_ROLES:
+                    if not dayz_test_modes.is_player_role(record.role):
                         continue
                     record_key = (
                         *self._activity_key(run.run_id),
@@ -5837,7 +5857,7 @@ class ProcessLifecycle:
         return {
             record.pid
             for record in run.processes
-            if record.role in _OWN_PROCESS_ROLES
+            if _is_owned_role(record.role)
         }
 
     def _focus_pid_owned(self, run_id: str, pid: int) -> bool:
@@ -5845,7 +5865,7 @@ class ProcessLifecycle:
         if run is None:
             return False
         for record in run.processes:
-            if record.pid == pid and record.role in _OWN_PROCESS_ROLES:
+            if record.pid == pid and _is_owned_role(record.role):
                 kind, _reason = self._classify_registered_process(record)
                 return kind == "owned"
         return False
@@ -6018,7 +6038,7 @@ class ProcessLifecycle:
             pids.update(
                 record.pid
                 for record in run.processes
-                if record.role in _OWN_PROCESS_ROLES
+                if _is_owned_role(record.role)
             )
         if not pids:
             return ()
@@ -6974,7 +6994,7 @@ class ProcessLifecycle:
                         confirmed_error="identity_unavailable",
                         attempt_started_at=attempt_started_at,
                     )
-                if launch_role in {"client", "client2"} and record is not None:
+                if dayz_test_modes.is_client_role(launch_role) and record is not None:
                     try:
                         folder = _launch_output_dir(parsed["argv"])
                     except Exception:
@@ -7682,7 +7702,7 @@ class ProcessLifecycle:
             return
         open_fn, close_fn = pair
         for record in run.processes:
-            if record.role not in _CRASH_REPORTER_PARENT_ROLES:
+            if not _is_crash_reporter_parent_role(record.role):
                 continue
             key = self._parent_anchor_key(run.run_id, record)
             with self._anchor_lock:
@@ -7727,7 +7747,7 @@ class ProcessLifecycle:
             if run.state == "EXITED":
                 continue
             for record in run.processes:
-                if record.role in _CRASH_REPORTER_PARENT_ROLES:
+                if _is_crash_reporter_parent_role(record.role):
                     live.add(self._parent_anchor_key(run.run_id, record))
         close_fn = None if self.parent_anchor is None else self.parent_anchor[1]
         with self._anchor_lock:
@@ -7760,7 +7780,7 @@ class ProcessLifecycle:
         if keep_parent_roles:
             seen = {(item.pid, item.creation_time_utc) for item in kept}
             for record in run.processes:
-                if record.role not in _CRASH_REPORTER_PARENT_ROLES:
+                if not _is_crash_reporter_parent_role(record.role):
                     continue
                 key = (record.pid, record.creation_time_utc)
                 if key in seen:
@@ -7822,7 +7842,7 @@ class ProcessLifecycle:
         parents = [
             record
             for record in run.processes
-            if record.role in _CRASH_REPORTER_PARENT_ROLES
+            if _is_crash_reporter_parent_role(record.role)
         ]
         added: list[tuple[ProcessRecord, int]] = []
         scan_reason: str | None = None
@@ -8144,7 +8164,7 @@ class ProcessLifecycle:
         records: list[ProcessRecord] = []
         observed: list[tuple[int, str]] = []
         for item in processes:
-            if getattr(item, "role", None) not in _PLAYER_ROLES:
+            if not dayz_test_modes.is_player_role(getattr(item, "role", None)):
                 continue
             if not isinstance(item, ProcessRecord):
                 return "unknown"
@@ -9188,7 +9208,7 @@ class ProcessLifecycle:
                         terminated=len(acted_pids),
                     )
                 client_ended = any(
-                    record.role in _PLAYER_ROLES for record in run.processes
+                    dayz_test_modes.is_player_role(record.role) for record in run.processes
                 )
                 run.state = "EXITED"
                 run.owner_session_id = None
@@ -9310,7 +9330,7 @@ class ProcessLifecycle:
             not isinstance(only_roles, frozenset)
             or not only_roles
             or any(
-                not isinstance(role, str) or role not in _CLOSE_ROLE_NAMES
+                not isinstance(role, str) or not _is_close_role(role)
                 for role in only_roles
             )
         ):
@@ -9380,12 +9400,12 @@ class ProcessLifecycle:
                     )
                 if self._quarantined():
                     return self._reject_reserved(authority, command, "retail_quarantine")
-                rank = _close_rank()
+                rank = _close_rank_value
                 owned = [
                     record
                     for _index, record in sorted(
                         enumerate(owned),
-                        key=lambda item: (rank.get(item[1].role, 2), item[0]),
+                        key=lambda item: (rank(item[1].role), item[0]),
                     )
                 ]
                 if close_guard is None and only_roles is not None:
@@ -9514,7 +9534,7 @@ class ProcessLifecycle:
         if not roles or not all(isinstance(role, str) for role in roles):
             return self._error("bad_args", 400)
         chosen = frozenset(roles)
-        if not chosen or not chosen <= _CLOSE_ROLE_NAMES:
+        if not chosen or not all(_is_close_role(role) for role in chosen):
             return self._error("bad_args", 400)
         return self.close_run(client, token, run_id, only_roles=chosen)
 
@@ -9591,12 +9611,10 @@ class ProcessLifecycle:
                 for record in sorted(
                     run.processes,
                     key=lambda item: (
-                        _PLAYER_ROLE_ORDER.index(item.role)
-                        if item.role in _PLAYER_ROLE_ORDER
-                        else len(_PLAYER_ROLE_ORDER)
+                        _player_role_rank(item.role)
                     ),
                 ):
-                    if record.role not in _PLAYER_ROLES:
+                    if not dayz_test_modes.is_player_role(record.role):
                         continue
                     kind, reason = self._classify_registered_process(record)
                     if kind == "owned":
@@ -10318,12 +10336,12 @@ class ProcessLifecycle:
             return {"error": "anchor_changed", "run_id": run_id}
         if not self._idle_switch_on(guard):
             return {"error": "warden_disabled", "run_id": run_id}
-        rank = _close_rank()
+        rank = _close_rank_value
         ordered = [
             item
             for _index, item in sorted(
                 enumerate(listed),
-                key=lambda item: (rank.get(item[1][0].role, 2), item[0]),
+                key=lambda item: (rank(item[1][0].role), item[0]),
             )
         ]
         role_rows: dict[str, dict[str, object]] = {}
@@ -11745,7 +11763,7 @@ class ProcessLifecycle:
         owner_lease_id = run.owner_lease_id
         reaped_records = tuple(run.processes)
         client_ended = any(
-            record.role in _PLAYER_ROLES for record in reaped_records
+            dayz_test_modes.is_player_role(record.role) for record in reaped_records
         )
         run.owner_session_id = None
         run.owner_lease_id = None
@@ -12526,7 +12544,7 @@ class ProcessLifecycle:
                     {
                         record.pid
                         for record in survivors
-                        if record.role in _CRASH_REPORTER_PARENT_ROLES
+                        if _is_crash_reporter_parent_role(record.role)
                     }
                 )
                 if not diag_ok:
@@ -12559,7 +12577,7 @@ class ProcessLifecycle:
                     {
                         record.pid
                         for record in survivors
-                        if record.role in _CRASH_REPORTER_PARENT_ROLES
+                        if _is_crash_reporter_parent_role(record.role)
                     }
                 )
                 if not diag_ok:

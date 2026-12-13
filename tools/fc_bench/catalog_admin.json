@@ -486,13 +486,7 @@
             "type": "string"
           },
           "role": {
-            "type": "string",
-            "enum": [
-              "server",
-              "client",
-              "client2",
-              "offline"
-            ]
+            "type": "string"
           }
         },
         "required": [

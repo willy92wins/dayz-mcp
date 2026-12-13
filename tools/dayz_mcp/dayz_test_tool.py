@@ -650,6 +650,7 @@ def build_run_request(
     storage_policy: str = "rotate",
     no_bridge: bool = False,
     server_executable: str = "diag",
+    clients: int | None = None,
 ) -> tuple[bytes, dayz_test_request.RequestProjectPolicy]:
     selected = _selected_policy(sealed_policies, project)
     if mode not in _accepted_modes():
@@ -737,9 +738,16 @@ def build_run_request(
             document["replace_if_not_polling_since"] = replace_if_not_polling_since
         if named_opt_ins:
             # An opt-in is named only when it is not at rest, and only that one
-            # travels. Its presence makes the document version 4.
+            # travels. Its presence makes the document version 4, and the client
+            # count (version 5) rides on top of it.
             document.update(named_opt_ins)
             document["version"] = 4
+        if clients is not None:
+            # 37da fase 3: mode=multi carries its connected players. Only that
+            # mode accepts the field; every other document is byte-identical to
+            # the one it was before.
+            document["clients"] = clients
+            document["version"] = max(int(document["version"]), 5)
         from dayz_mcp import server_cli
 
         document["shared_lock_root"] = os.path.normpath(str(server_cli.shared_root()))
@@ -1168,23 +1176,26 @@ def _planned_profile_leaf() -> str:
         _fail("invalid_instance_token")
 
 
-# Modes whose record starts a server process. duo is all plus the second
-# client (37da), so every check that means "this launch started a server"
-# names it too.
-_SERVER_MODES = frozenset({"server", "all", "duo"})
-
-
+# Modes whose record starts a server process. 37da: the authority names them
+# (dayz_test_modes.SERVER_MODES), so the modes that gain a variable number of
+# players do not need a list here.
 def _mode_starts_server(mode: object) -> bool:
-    return isinstance(mode, str) and mode in _SERVER_MODES
+    return isinstance(mode, str) and mode in dayz_test_modes.SERVER_MODES
 
 
 def _paths_for_leaf(
-    policy: dayz_test_request.RequestProjectPolicy, mode: str, leaf: str
+    policy: dayz_test_request.RequestProjectPolicy,
+    mode: str,
+    leaf: str,
+    clients: object = None,
 ) -> list[str]:
     record = _mode_record(mode)
     if record is None:
         _fail(_mode_expected_error())
-    return [ntpath.join(policy.dev_root, root, leaf) for root in record.artifact_roots]
+    return [
+        ntpath.join(policy.dev_root, root, leaf)
+        for root in dayz_test_modes.mode_artifact_roots(mode, clients)
+    ]
 
 
 def _validated_recorded_leaf(
@@ -1212,7 +1223,11 @@ def _validated_recorded_leaf(
     if ntpath.basename(normalized).casefold() != leaf.casefold():
         return None
     parent = ntpath.basename(ntpath.dirname(normalized))
-    if parent.casefold() not in {"_server", "_client"}:
+    # 37da fase 3: `_server`, `_client` and every `_clientK` are this
+    # instance's own roots; anything else is another tree and is not an anchor.
+    if parent.casefold() not in {"_server", "_client"} and dayz_test_modes.role_for_profile_root(
+        parent.casefold()
+    ) is None:
         return None
     dev_root = policy.dev_root
     if not isinstance(dev_root, str) or not ntpath.isabs(dev_root):
@@ -1224,31 +1239,36 @@ def _validated_recorded_leaf(
 
 
 def _artifact_paths(
-    policy: dayz_test_request.RequestProjectPolicy, mode: str
+    policy: dayz_test_request.RequestProjectPolicy, mode: str, clients: object = None
 ) -> list[str]:
-    """The profile roots of an exact mode record, in the order it declares.
+    """The profile roots of an exact mode, in the order it declares.
 
     This was a literal table whose else branch answered _client for every
     name it did not know: a mode whose roots the authority moved kept
     reporting the old ones, and an unknown mode reported a root it never
-    wrote. An exact lookup that fails closed says so instead.
+    wrote. An exact lookup that fails closed says so instead. 37da fase 3: the
+    roots of a multi run are one per connected player, so the count travels
+    too (dayz_test_modes.mode_artifact_roots).
 
     Before a run exists the leaf is the bound instance. The default instance
     stays ``profiles``.
     """
-    return _paths_for_leaf(policy, mode, _planned_profile_leaf())
+    return _paths_for_leaf(policy, mode, _planned_profile_leaf(), clients)
 
 
 def _client_profile_roots(
     policy: dayz_test_request.RequestProjectPolicy,
     mode: str,
     run: dict[str, object] | None = None,
+    clients: object = None,
 ) -> list[str]:
     """The profile roots this mode starts a client in; never a server root.
 
     offline is the client-side process that also hosts the mission. An
     existing run keeps the leaf of its validated recorded anchor. An anchor
-    that does not belong to this instance yields no root.
+    that does not belong to this instance yields no root. 37da fase 3: an
+    existing run answers with the players it lists (whatever N is); before the
+    run exists the mode and its `clients` do.
     """
     record = _mode_record(mode)
     if record is None:
@@ -1257,13 +1277,27 @@ def _client_profile_roots(
         leaf = _validated_recorded_leaf(policy, run)
         if leaf is None:
             return []
+        roles = [
+            role for role in _launched_roles(run) if dayz_test_modes.is_player_role(role)
+        ]
     else:
         leaf = _planned_profile_leaf()
-    return [
-        ntpath.join(policy.dev_root, step.root, leaf)
-        for step in record.steps
-        if step.kind == "start" and step.role in {"client", "client2", "offline"} and step.root
-    ]
+        roles = [
+            step.role
+            for step in dayz_test_modes.mode_start_steps(mode, clients)
+            if step.kind == "start"
+            and isinstance(step.role, str)
+            and dayz_test_modes.is_player_role(step.role)
+        ]
+    roots: list[str] = []
+    for role in roles:
+        root = dayz_test_modes.role_profile_root(role)
+        if not root:
+            continue
+        path = ntpath.join(policy.dev_root, root, leaf)
+        if path not in roots:
+            roots.append(path)
+    return roots
 
 
 _SERVER_BOOT_POLL_INTERVAL_S = 0.5
@@ -1826,29 +1860,71 @@ def _liveness_from_status(
     return server_alive, client_alive
 
 
-def _second_player_alive_from_status(
-    status: object, run_id: str | None
-) -> bool | None:
-    """Liveness of the run's second player (37da), or None when it has none.
+def _players_alive_from_status(
+    status: object, run_id: str | None, roles: object = None
+) -> dict[str, bool | None]:
+    """Per-player liveness of a launched run, as this status reads it.
 
-    Same read as `_liveness_from_status`, for the role mode=duo adds. None is
-    "this run does not list a second player" or "there is no status to read",
-    and it never accuses anyone of dying.
+    37da fase 3: one entry per connected player (client, client2, ... whatever
+    the run lists), read from the same run row as `_liveness_from_status`. A
+    role the run does not list is absent from the answer; a status that cannot
+    be read answers empty. Neither accuses anyone of dying.
     """
     if not isinstance(status, dict) or not run_id:
-        return None
+        return {}
     runs = [item for item in (status.get("runs") or []) if isinstance(item, dict)]
     match = next((item for item in runs if item.get("run_id") == run_id), None)
     if match is None:
-        return None
-    alive: bool | None = None
+        return {}
+    wanted = {
+        role
+        for role in (roles if isinstance(roles, (list, tuple, set, frozenset)) else ())
+        if isinstance(role, str)
+    }
+    if not wanted:
+        wanted = {
+            str(proc.get("role"))
+            for proc in match.get("processes") or []
+            if isinstance(proc, dict)
+            and dayz_test_modes.is_client_role(proc.get("role"))
+        }
+    alive: dict[str, bool | None] = {}
     for proc in match.get("processes") or []:
         if not isinstance(proc, dict):
             continue
-        if proc.get("role") != "client2":
+        role = proc.get("role")
+        if not isinstance(role, str) or role not in wanted:
             continue
-        alive = _pid_alive(proc.get("pid"))
+        alive[role] = _pid_alive(proc.get("pid"))
     return alive
+
+
+def _dead_player_role(
+    players_alive: dict[str, bool | None], *, first: str = "client"
+) -> str | None:
+    """The first player of the launch that is confirmed dead, or None.
+
+    37da fase 3: any connected player counts. `first` is the player whose death
+    the caller already reports as client_dead_after_ack, so it is skipped here.
+    """
+
+    for role in sorted(players_alive):
+        if role == first:
+            continue
+        if players_alive[role] is False:
+            return role
+    return None
+
+
+def _dead_player_error(role: str) -> str:
+    """Error code of a dead connected player.
+
+    client2 keeps the code the two-player phase published
+    (second_player_dead_after_ack); any other player answers the generalized
+    player_dead_after_ack. Same cause, same shape.
+    """
+
+    return "second_player_dead_after_ack" if role == "client2" else "player_dead_after_ack"
 
 
 def _run_is_over(status: object, run_id: str | None) -> bool:
@@ -2655,6 +2731,7 @@ def _compact_result(
     project_mod_replaced: bool = False,
     client_exit: dict[str, object] | None = None,
     second_player_alive: bool | None = None,
+    players_alive: dict[str, bool | None] | None = None,
 ) -> dict[str, object]:
     projection = readiness or _NULL_READINESS
     startup = _steam_prep_token(steam_startup)
@@ -2752,8 +2829,20 @@ def _compact_result(
         "second_player_alive": (
             second_player_alive if type(second_player_alive) is bool else None
         ),
+        # 37da fase 3: one entry per connected player (client, client2, ...).
+        # Named only when the run lists a player, so a server-only launch stays
+        # the document it was; a player the run does not list is absent, never
+        # null.
+        "players_alive": {
+            role: (alive if type(alive) is bool else None)
+            for role, alive in (players_alive or {}).items()
+        },
         "build_completed": terminal.build_completed is True,
     }
+    if not players_alive:
+        # An empty map is not a reading: a mode that starts no client has no
+        # players to publish, and its result must not gain a key for them.
+        result.pop("players_alive", None)
     if terminal.attestation is not None:
         result["attestation"] = terminal.attestation
     if project_mod_replaced:
@@ -3150,6 +3239,8 @@ async def _execute_request(
     server_alive: bool | None = None
     client_alive: bool | None = None
     second_player_alive: bool | None = None
+    # 37da fase 3: role -> liveness of every connected player of the run.
+    players_alive: dict[str, bool | None] = {}
     client_exit: dict[str, object] | None = None
     bridge_snapshot: object = None
     readiness: LaunchReadinessProjection | None = None
@@ -3171,18 +3262,17 @@ async def _execute_request(
         )
     if terminal.ok and not preflight and terminal.run_id:
         server_alive, client_alive = _liveness_from_status(status, terminal.run_id)
-        # 37da: a duo launch that lost its second player is not a successful
-        # duo launch, whatever the mode is called. Same read, same status.
-        second_player_alive = (
-            _second_player_alive_from_status(status, terminal.run_id)
-            if public_mode == "duo"
-            else None
-        )
-        if second_player_alive is False:
+        # 37da fase 3: every connected player of the run, read from the same
+        # status. A launch that lost any of them is not a successful launch,
+        # whatever the mode is called.
+        players_alive = _players_alive_from_status(status, terminal.run_id)
+        second_player_alive = players_alive.get("client2")
+        dead_player = _dead_player_role(players_alive, first="client")
+        if dead_player is not None:
             terminal = replace(
                 terminal,
                 ok=False,
-                error_code="second_player_dead_after_ack",
+                error_code=_dead_player_error(dead_player),
                 exit_code=1,
             )
         if _mode_starts_client(public_mode):
@@ -3270,16 +3360,20 @@ async def _execute_request(
             )
             if _run_is_over(closed_status, terminal.run_id):
                 server_alive = False
-            # 37da: this close ended the whole run, the second player too, so
-            # its liveness is read again on the same post-close status.
-            if public_mode == "duo":
-                closed_second = _second_player_alive_from_status(
-                    closed_status, terminal.run_id
-                )
-                if type(closed_second) is bool:
-                    second_player_alive = closed_second
-                elif _run_is_over(closed_status, terminal.run_id):
-                    second_player_alive = False
+            # 37da: this close ended the whole run, every player too, so their
+            # liveness is read again on the same post-close status.
+            closed_players = _players_alive_from_status(
+                closed_status, terminal.run_id
+            )
+            if closed_players:
+                for role, alive in closed_players.items():
+                    if type(alive) is bool:
+                        players_alive[role] = alive
+                second_player_alive = players_alive.get("client2")
+            elif _run_is_over(closed_status, terminal.run_id):
+                for role in players_alive:
+                    players_alive[role] = False
+                second_player_alive = players_alive.get("client2")
             # The projection read before the close still says the client is
             # up. Mode all republishes it from this post-close status. The
             # bridge snapshot is the one already read (M19: no second read).
@@ -3370,20 +3464,23 @@ async def _execute_request(
             client_alive = second_client
             # Same already-read snapshot: no second bridge read (M19).
             readiness = _project_launch_readiness(client_alive, bridge_snapshot)
-        if public_mode == "duo":
-            # 37da: the second player is read again too, on the same second
-            # snapshot. It can die between the two reads as well, and then this
-            # answer must not keep saying it was alive.
-            second_read = _second_player_alive_from_status(
+        if dayz_test_modes.starts_multi_clients(public_mode):
+            # 37da fase 3: every player is read again too, on the same second
+            # snapshot. Any of them can die between the two reads as well, and
+            # then this answer must not keep saying it was alive.
+            second_read = _players_alive_from_status(
                 second_status, terminal.run_id
             )
-            if type(second_read) is bool:
-                second_player_alive = second_read
-            if second_player_alive is False and terminal.ok:
+            for role, alive in second_read.items():
+                if type(alive) is bool:
+                    players_alive[role] = alive
+            second_player_alive = players_alive.get("client2")
+            dead_again = _dead_player_role(players_alive, first="client")
+            if dead_again is not None and terminal.ok:
                 terminal = replace(
                     terminal,
                     ok=False,
-                    error_code="second_player_dead_after_ack",
+                    error_code=_dead_player_error(dead_again),
                     exit_code=1,
                 )
         if client_alive is False:
@@ -3440,6 +3537,7 @@ async def _execute_request(
         server_boot=server_boot_report,
         client_exit=client_exit,
         second_player_alive=second_player_alive,
+        players_alive=players_alive,
     )
     if retail_refusal is not None and terminal.error_code == _RETAIL_QUARANTINE:
         result["retail_reason"] = retail_refusal[0]
@@ -3788,6 +3886,7 @@ async def _execute_preflight(
     storage_policy: str = "rotate",
     no_bridge: bool = False,
     server_executable: str = "diag",
+    clients: int | None = None,
 ) -> dict[str, object]:
     """Validate without a lease, a queue slot, a repair, or a process start."""
     skipped = _preflight_skipped_checks(mode, run_id)
@@ -3847,6 +3946,7 @@ async def _execute_preflight(
             storage_policy=storage_policy,
             no_bridge=no_bridge,
             server_executable=server_executable,
+            clients=clients,
         )
         bridge_default = _bridge_default_report(extra_mods, raw_request)
         vpp = preflight_vpp_request(
@@ -4150,6 +4250,7 @@ async def _execute_dayz_test_run(
     storage_policy: str = "rotate",
     no_bridge: bool = False,
     server_executable: str = "diag",
+    clients: int | None = None,
 ) -> dict[str, object]:
     """Run or preflight a request, with explicit omissions in this adapter.
 
@@ -4200,6 +4301,7 @@ async def _execute_dayz_test_run(
             storage_policy=storage_policy,
             no_bridge=no_bridge,
             server_executable=server_executable,
+            clients=clients,
         )
     preflight_skipped_checks: list[str] = []
     await _require_idle_session(runtime, tool="dayz_test_run")
@@ -4233,6 +4335,7 @@ async def _execute_dayz_test_run(
             "storage_policy": storage_policy,
             "no_bridge": no_bridge,
             "server_executable": server_executable,
+            "clients": clients,
         }
         raw_request, policy = build_run_request(
             bundle.sealed_policies, **request_arguments
@@ -4410,6 +4513,7 @@ async def _execute_dayz_test_run(
                             policy,
                             mode,
                             _run_row(extension_status, run_id),
+                            clients,
                         ),
                     ),
                 )
@@ -4427,7 +4531,7 @@ async def _execute_dayz_test_run(
                         project=policy.mod,
                         mode=mode,
                         started_at=started_at,
-                        artifacts_paths=_artifact_paths(policy, mode),
+                        artifacts_paths=_artifact_paths(policy, mode, clients),
                         phase="validating",
                         server_alive=server_alive,
                         client_alive=record.alive,
@@ -4484,7 +4588,7 @@ async def _execute_dayz_test_run(
         ) is None:
             _fail("lifecycle_status_invalid")
         client_dump_roots = (
-            _client_profile_roots(policy, mode, recorded_run)
+            _client_profile_roots(policy, mode, recorded_run, clients)
             if not preflight and _mode_starts_client(mode)
             else None
         )
@@ -4495,7 +4599,7 @@ async def _execute_dayz_test_run(
             raw_request=raw_request,
             policy=policy,
             public_mode=mode,
-            artifacts_paths=_artifact_paths(policy, mode),
+            artifacts_paths=_artifact_paths(policy, mode, clients),
             started_at=started_at,
             preflight=preflight,
             expected_run_id=run_id,
@@ -4554,6 +4658,7 @@ async def execute_dayz_test_run(
     storage_policy: str = "rotate",
     no_bridge: bool = False,
     server_executable: str = "diag",
+    clients: int | None = None,
 ) -> dict[str, object]:
     """Run or preflight a request, reporting any bundle renewal it caused.
 
@@ -4602,6 +4707,9 @@ async def execute_dayz_test_run(
         storage_policy=storage_policy,
         no_bridge=no_bridge,
         server_executable=server_executable,
+        # 37da fase 3: the public wrapper forwards the connected players of a
+        # multi run; `_execute_dayz_test_run` already takes it (P3_R2 P1).
+        clients=clients,
     )
     evidence = _LAUNCHER_RENEWAL.get()
     if evidence is None:
@@ -5298,7 +5406,19 @@ _PLAYER_STATE_NOT_SAVED = (
 )
 _TERMINATION_LINE_BYTES = _TERMINATION_LINE.encode("ascii")
 _RPT_OVERLAP = max(0, len(_TERMINATION_LINE_BYTES) - 1)
-_ROLE_CLOSE_ORDER = {"client": 0, "client2": 1, "server": 2}
+def _role_close_order(role: object) -> tuple[int, int, str]:
+    """Close order of a role: players by index, then the server.
+
+    37da fase 3: `client`, `client2`, ... `clientN` in that order, then the
+    server; anything else after them, by name.
+    """
+
+    index = dayz_test_modes.client_role_index(role)
+    if index is not None:
+        return (0, index, str(role))
+    if role == "server":
+        return (2, 0, "server")
+    return (1, 0, str(role))
 
 
 @dataclass(frozen=True, slots=True)
@@ -5341,7 +5461,7 @@ def _launched_roles(run: dict[str, object]) -> list[str]:
                 continue
             seen.add(role)
             roles.append(role)
-    roles.sort(key=lambda role: (_ROLE_CLOSE_ORDER.get(role, 2), role))
+    roles.sort(key=_role_close_order)
     return roles
 
 
@@ -5424,10 +5544,11 @@ def _known_artifact_roots() -> list[str]:
     """Every profile root the mode authority declares, in its order, once.
 
     37da: the candidates used to be the roots of the "all" record. A run that
-    also holds a client2 keeps its profiles under a root that record does not
-    name, and a role folder outside the candidates is never closed or
-    reported. The union is the honest allowlist; for server+client it is the
-    same two roots it always was.
+    also holds a client2 (or any clientK) keeps its profiles under a root that
+    record does not name, and a role folder outside the candidates is never
+    closed or reported. The union is the honest allowlist, and the caller adds
+    the role's own root when it is one the records do not spell; for
+    server+client it is the same two roots it always was.
     """
     roots: list[str] = []
     for record in _mode_records():
@@ -5440,12 +5561,17 @@ def _known_artifact_roots() -> list[str]:
 def _artifact_candidates(
     policy: dayz_test_request.RequestProjectPolicy,
     leaf: str | None = None,
+    extra_roots: tuple[str, ...] = (),
 ) -> list[str] | None:
     try:
         chosen = _planned_profile_leaf() if leaf is None else leaf
+        roots = _known_artifact_roots()
+        for root in extra_roots:
+            if root not in roots:
+                roots.append(root)
         return [
             ntpath.join(policy.dev_root, root, chosen)
-            for root in _known_artifact_roots()
+            for root in roots
         ]
     except DayzTestToolError:
         return None
@@ -5460,7 +5586,10 @@ def _profiles_match_policy(
     leaf = _validated_recorded_leaf(policy, run)
     if leaf is None:
         return False
-    candidates = _artifact_candidates(policy, leaf)
+    # 37da fase 3: the anchor may be a clientK's folder; its own root is a
+    # legitimate candidate even when the mode records do not spell it.
+    anchor_root = ntpath.basename(ntpath.dirname(ntpath.normpath(profiles)))
+    candidates = _artifact_candidates(policy, leaf, (anchor_root,))
     if candidates is None:
         return False
     normalized = ntpath.normcase(ntpath.normpath(profiles))
@@ -5491,8 +5620,12 @@ def _close_role_folder(
         return None
     root = start_roots.get(role)
     if not isinstance(root, str) or not root:
+        # 37da fase 3: a clientK the records do not spell has its root in the
+        # role-naming rule, which is the same table the launcher uses.
+        root = dayz_test_modes.role_profile_root(role)
+    if not isinstance(root, str) or not root:
         return None
-    candidates = _artifact_candidates(policy, leaf)
+    candidates = _artifact_candidates(policy, leaf, (root,))
     if candidates is None:
         return None
     folder = ntpath.join(policy.dev_root, root, leaf)
@@ -6092,18 +6225,19 @@ async def _wait_for_connected_logouts(
 def _players_then_server(roles: list[str]) -> list[str] | None:
     """The players to close before the server, or None for the plain path.
 
-    37da: with a second player, "client" is not the only one to close. Any run
-    that lists the server plus one or more players (client, client2) closes
-    every player first and waits for each logout, then the server. A run with
-    a single client answers ``["client"]``, which is the order this function
-    replaced; anything else (offline, an unknown role) keeps the plain close.
+    37da fase 3: with N connected players, "client" is not the only one to
+    close. Any run that lists the server plus one or more players (client,
+    client2, ... clientN) closes every player first, in index order, waits for
+    each logout, then the server. A run with a single client answers
+    ``["client"]``, which is the order this function replaced; anything else
+    (offline, an unknown role) keeps the plain close.
     """
-    players = [role for role in roles if role in {"client", "client2"}]
+    players = [role for role in roles if dayz_test_modes.is_client_role(role)]
     if not players or "server" not in roles:
         return None
     if set(roles) != set(players) | {"server"}:
         return None
-    return players
+    return sorted(players, key=_role_close_order)
 
 
 def _close_error_token(value: object) -> str:
@@ -6208,7 +6342,8 @@ def _whitelist_close_result(payload: dict[str, object]) -> dict[str, object]:
         isinstance(order, list)
         and order
         and all(
-            isinstance(item, str) and item in {"client", "client2", "server"}
+            isinstance(item, str)
+            and (item == "server" or dayz_test_modes.is_client_role(item))
             for item in order
         )
     ):
@@ -6247,7 +6382,8 @@ def _whitelist_close_result(payload: dict[str, object]) -> dict[str, object]:
             close = item.get("close")
             process = item.get("process")
             if (
-                role not in {"client", "client2", "server"}
+                not isinstance(role, str)
+                or not (role == "server" or dayz_test_modes.is_client_role(role))
                 or close not in _SPLIT_CLOSE_TOKENS
                 or process not in _SPLIT_PROCESS_TOKENS
             ):

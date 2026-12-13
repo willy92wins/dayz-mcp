@@ -32,11 +32,11 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import dayz_test_modes, dayz_test_request, dayz_test_worker
 from dayz_mcp.process_lifecycle import (
-    _CLOSE_ROLE_NAMES,
-    _PLAYER_ROLES,
     ProcessLifecycle,
     RunManifestStore,
     RunRecord,
+    _is_close_role,
+    _is_owned_role,
 )
 from dayz_mcp.runtime_state import RuntimePaths
 from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
@@ -369,8 +369,11 @@ class DuoLifecycleTest(unittest.TestCase):
         self.assertEqual(self._posted_pids(), [4300])
 
     def test_the_second_player_is_a_known_player_role_and_a_close_role(self) -> None:
-        self.assertIn("client2", _PLAYER_ROLES)
-        self.assertIn("client2", _CLOSE_ROLE_NAMES)
+        self.assertTrue(dayz_test_modes.is_player_role("client2"))
+        self.assertTrue(_is_close_role("client2"))
+        # 37da fase 3: la regla no se cierra en el segundo.
+        self.assertTrue(dayz_test_modes.is_player_role("client3"))
+        self.assertTrue(_is_close_role("client3"))
 
     def test_focus_sees_the_second_player_window(self) -> None:
         """P1 ronda 2: el guardián de foco tiene que devolver también su ventana.
@@ -398,23 +401,31 @@ class DuoLifecycleTest(unittest.TestCase):
         Allí se sacó de la deuda porque el coordinador sólo conocía
         server/client y un duo habría tumbado el arranque. Con el tercer peer
         abierto (`_require_peer`, `_peers_for_role`), un daemon reiniciado con
-        un duo vivo debe la misma póliza de cierre a los dos jugadores.
+        un duo vivo debe la misma póliza de cierre a los dos jugadores. 37da
+        fase 3: la lista no se cierra en client2; client3 es un peer igual.
         """
-        from dayz_mcp.process_lifecycle import _RESTART_DEBT_ROLES, restart_debt_pairs
+        from dayz_mcp.process_lifecycle import restart_debt_pairs
         from dayz_mcp.session_coordination import SessionCoordinator
 
-        self.assertIn("client2", _RESTART_DEBT_ROLES)
+        self.assertTrue(_is_owned_role("client2"))
+        self.assertTrue(_is_owned_role("client3"))
+        self.assertTrue(_is_close_role("client3"))
+        self.assertFalse(_is_close_role("offline"))
         self.assertEqual(SessionCoordinator._peers_for_role("client2"), ("client2",))
+        self.assertEqual(SessionCoordinator._peers_for_role("client3"), ("client3",))
         self.assertEqual(
-            SessionCoordinator._peers_for_role(None),
-            ("server", "client", "client2"),
+            SessionCoordinator._peers_for_role(
+                None, ("server", "client", "client2", "client3")
+            ),
+            ("client", "client2", "client3", "server"),
         )
         self.assertEqual(
             SessionCoordinator._peers_for_role("offline"), ("server", "client")
         )
         SessionCoordinator._require_peer("client2")
+        SessionCoordinator._require_peer("client3")
         with self.assertRaises(ValueError):
-            SessionCoordinator._require_peer("client3")
+            SessionCoordinator._require_peer("client0")
         run = RunRecord(
             RUN_ID,
             "A",
@@ -555,7 +566,7 @@ class DuoLifecycleTest(unittest.TestCase):
 
 
 class DuoLaunchAnswerTest(unittest.TestCase):
-    """The launch answer says whether the second player survived the call."""
+    """The launch answer says whether each connected player survived the call."""
 
     def _status(self, pid: object) -> dict[str, object]:
         return {
@@ -573,23 +584,25 @@ class DuoLaunchAnswerTest(unittest.TestCase):
         }
 
     def test_a_live_second_player_reads_true(self) -> None:
-        from dayz_mcp.dayz_test_tool import _second_player_alive_from_status
+        from dayz_mcp.dayz_test_tool import _players_alive_from_status
 
         with patch("dayz_mcp.dayz_test_tool._pid_alive", return_value=True):
             self.assertIs(
-                _second_player_alive_from_status(self._status(4300), RUN_ID), True
+                _players_alive_from_status(self._status(4300), RUN_ID).get("client2"),
+                True,
             )
 
     def test_a_dead_second_player_reads_false(self) -> None:
-        from dayz_mcp.dayz_test_tool import _second_player_alive_from_status
+        from dayz_mcp.dayz_test_tool import _players_alive_from_status
 
         with patch("dayz_mcp.dayz_test_tool._pid_alive", return_value=False):
             self.assertIs(
-                _second_player_alive_from_status(self._status(4300), RUN_ID), False
+                _players_alive_from_status(self._status(4300), RUN_ID).get("client2"),
+                False,
             )
 
-    def test_a_run_without_a_second_player_reads_none(self) -> None:
-        from dayz_mcp.dayz_test_tool import _second_player_alive_from_status
+    def test_a_run_without_a_second_player_reads_no_entry(self) -> None:
+        from dayz_mcp.dayz_test_tool import _players_alive_from_status
 
         status = {
             "runs": [
@@ -603,8 +616,31 @@ class DuoLaunchAnswerTest(unittest.TestCase):
                 }
             ]
         }
-        self.assertIsNone(_second_player_alive_from_status(status, RUN_ID))
-        self.assertIsNone(_second_player_alive_from_status(None, RUN_ID))
+        self.assertNotIn(
+            "client2", _players_alive_from_status(status, RUN_ID)
+        )
+        self.assertEqual(_players_alive_from_status(None, RUN_ID), {})
+
+    def test_a_three_player_run_reads_every_player(self) -> None:
+        from dayz_mcp.dayz_test_tool import _players_alive_from_status
+
+        status = {
+            "runs": [
+                {
+                    "run_id": RUN_ID,
+                    "state": "RUNNING",
+                    "processes": [
+                        {"pid": 4100, "role": "server"},
+                        {"pid": 4200, "role": "client"},
+                        {"pid": 4300, "role": "client2"},
+                        {"pid": 4400, "role": "client3"},
+                    ],
+                }
+            ]
+        }
+        with patch("dayz_mcp.dayz_test_tool._pid_alive", return_value=True):
+            alive = _players_alive_from_status(status, RUN_ID)
+        self.assertEqual(sorted(alive), ["client", "client2", "client3"])
 
     def test_the_launch_answer_carries_the_field_null_included(self) -> None:
         from dayz_mcp.dayz_test_tool import WorkerTerminal, _compact_result

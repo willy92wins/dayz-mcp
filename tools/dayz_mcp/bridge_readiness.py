@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from dayz_mcp import dayz_test_modes
 from dayz_mcp.agent_loop import next_step
 from dayz_mcp.peer_liveness import (
     PEER_STALE_S,
@@ -272,9 +273,7 @@ def _world_read_not_ready(
     if peer == "server":
         verdict = _server_read_ready(status)
     else:
-        verdict = compute_bridge_ready(
-            status, client_peer="client" if peer == "client" else peer
-        )
+        verdict = compute_bridge_ready(status, client_peer=peer)
     if verdict["ready"]:
         return None
     reason = str(verdict["reason"])
@@ -573,6 +572,18 @@ CAPABILITY_MASK_TABLES: dict[str, dict[int, tuple[str, ...]]] = {
 _CAPABILITY_MASK = re.compile(r"\A([1-9][0-9]{0,2})\.([0-9a-f]+)\Z")
 
 
+def _capability_table_peer(peer: str) -> str:
+    """The table key for a peer: every connected player runs the client bridge.
+
+    37da fase 3: client2..clientN announce the same census as the first client,
+    so they are judged against the same tables instead of an empty one.
+    """
+
+    if peer in CAPABILITY_MASK_TABLES:
+        return peer
+    return "client" if is_client_peer_name(peer) else peer
+
+
 def encode_capability_mask(peer: str, names) -> str:
     """Encode a census as ``"<epoch>.<hex>"`` for *peer* at the current epoch.
 
@@ -580,7 +591,7 @@ def encode_capability_mask(peer: str, names) -> str:
     side sends a precomputed constant; this encoder is for tests and docs.
     """
 
-    tables = CAPABILITY_MASK_TABLES.get(peer)
+    tables = CAPABILITY_MASK_TABLES.get(_capability_table_peer(peer))
     if tables is None:
         raise ValueError(f"unknown capability-mask peer: {peer!r}")
     table = tables[CAPABILITY_MASK_EPOCH]
@@ -611,7 +622,7 @@ def parse_capability_mask(peer: str, raw: str | None) -> tuple[tuple[str, ...] |
     if len(hex_part) > 1 and hex_part.startswith("0"):
         return None, "malformed"
     epoch = int(match.group(1))
-    tables = CAPABILITY_MASK_TABLES.get(peer) or {}
+    tables = CAPABILITY_MASK_TABLES.get(_capability_table_peer(peer)) or {}
     table = tables.get(epoch)
     if table is None:
         return None, "unknown_epoch"
@@ -811,7 +822,8 @@ def _compare_bridge_capabilities(
     """
 
     block = capabilities if isinstance(capabilities, dict) else {}
-    mapping = _BRIDGE_COMMAND_TOOLS.get(peer, {})
+    table_peer = _capability_table_peer(peer)
+    mapping = _BRIDGE_COMMAND_TOOLS.get(table_peer, {})
     expected_tools = {tool for tool in mapping.values() if tool}
     intended_bridge_tools = (
         expected_tools
@@ -848,7 +860,7 @@ def _compare_bridge_capabilities(
     # The other rows are commands that used to front their own tool and are
     # now sent by a surviving one: a bridge that does not announce the command
     # still shows up as that tool not announced.
-    for tool, commands in _TOOL_NEEDS_COMMAND.get(peer, {}).items():
+    for tool, commands in _TOOL_NEEDS_COMMAND.get(table_peer, {}).items():
         if not announced_set.issuperset(commands):
             announced_tools.discard(tool)
     optional_tools = {
@@ -910,7 +922,12 @@ def _with_capability_comparison(
     intended_tools: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     enriched = dict(payload)
-    for peer, key in (("server", "server_peer"), ("client", "client_peer")):
+    # 37da: every peer row the status carries, not a fixed pair. A row that is
+    # not a dict is left as it came.
+    for key in payload:
+        if not isinstance(key, str) or not key.endswith("_peer"):
+            continue
+        peer = key[: -len("_peer")]
         block = enriched.get(key)
         if not isinstance(block, dict):
             continue
@@ -988,17 +1005,28 @@ def _with_ready(status: dict[str, Any]) -> dict[str, Any]:
 def peer_status_key(peer: str) -> str:
     """Key of a peer row in the /status payload (server -> server_peer, ...).
 
-    37da: client2 is the second connected player of a duo run; its row is
-    published like the other two (core.build_status).
+    37da: every connected player of the run has a row of its own (client2,
+    client3, ..., published by core.build_status), and the key is the same
+    "<peer>_peer" for all of them.
     """
     return f"{peer}_peer"
+
+
+def is_client_peer_name(peer: object) -> bool:
+    """A row this module may judge as a connected player's."""
+
+    return dayz_test_modes.is_client_role(peer)
 
 
 def _game_not_ready_reason(
     status: dict[str, Any] | None,
     peer: str | None = None,
 ) -> str:
-    if isinstance(status, dict) and peer in {"server", "client", "client2"}:
+    if (
+        isinstance(status, dict)
+        and isinstance(peer, str)
+        and (peer == "server" or is_client_peer_name(peer))
+    ):
         key = peer_status_key(peer)
         if not _peer_is_live(status.get(key)):
             if peer == "client":
@@ -1021,7 +1049,7 @@ def _target_peer_down(
     """True when the command's target peer is not live (same rule as embedded)."""
     if not isinstance(status_snapshot, dict):
         return False
-    if peer in {"server", "client", "client2"}:
+    if isinstance(peer, str) and (peer == "server" or is_client_peer_name(peer)):
         key = peer_status_key(peer)
         return not _peer_is_live(status_snapshot.get(key))
     return not _peer_is_live(status_snapshot.get("server_peer")) and not _peer_is_live(

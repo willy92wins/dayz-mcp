@@ -29,20 +29,24 @@ def _sibling_profile_dirs(
 ) -> list[str]:
     """Add the sibling roots when the run only recorded one side.
 
-    37da: a duo run keeps a third root (`_client2`) for its second player, so a
-    recorded `_server` leaf also brings `_client` of the same leaf, and a
-    recorded `_client` leaf brings `_server`. The third root is added **only**
-    when `roles` says this launch started `client2`: an `_client2` folder left
-    on disk by an earlier duo is not this launch's log, and its residual files
-    fall inside the two second lookback tolerance, so admitting it by existence
-    alone makes an `all` run report a previous duo's line (`roles=None` means
-    "the caller does not know the roles", and then only the two always-present
-    roots are expanded).
+    37da: a multi run keeps one root per connected player (`_client2`, ...,
+    `_clientN`); a recorded `_server` leaf also brings `_client` of the same
+    leaf, and a recorded `_client` leaf brings `_server`. A clientK root is
+    added **only** when `roles` says this launch started that client: a
+    `_clientK` folder left on disk by an earlier run is not this launch's log,
+    and its residual files fall inside the two second lookback tolerance, so
+    admitting it by existence alone makes an `all` run report a previous run's
+    line (`roles=None` means "the caller does not know the roles", and then
+    only the two always-present roots are expanded).
     """
+    from dayz_mcp import dayz_test_modes
+
     extra: list[str] = []
     roots = ["_server", "_client"]
-    if roles is not None and "client2" in roles:
-        roots.append("_client2")
+    for role in roles or ():
+        root = dayz_test_modes.role_profile_root(role)
+        if dayz_test_modes.is_client_role(role) and root and root not in roots:
+            roots.append(root)
     for item in profiles:
         _check_stop(stop)
         path = Path(item)

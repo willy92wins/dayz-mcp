@@ -373,9 +373,11 @@ class LeaseCloseWiringTest(_WiringBase):
             lifecycle._commit_retirement(run, "stop", "test", "decision")
         )
         photo = self.coordinator.status(self.a).get("lease_end", {})
-        # 37da: `seed_restart_debt([(run, None)])` names every peer of the run,
-        # and a run can now be a duo: server, client and client2.
-        self.assertEqual(len(photo.get("unconfirmed", [])), 3)
+        # 37da fase 3: `seed_restart_debt([(run, None)])` names the peers of the
+        # run it knows about. A run that registered nothing is the historical
+        # pair (server, client): the clientK a duo had arrive as their own
+        # (run_id, role) pairs from restart_debt_pairs, not from a fixed list.
+        self.assertEqual(len(photo.get("unconfirmed", [])), 2)
 
         lifecycle.manifest = SimpleNamespace(replace=lambda _run: None)
         self.assertTrue(

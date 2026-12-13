@@ -594,11 +594,18 @@ class MCPClientBridge extends MCPJobRunnerOwner
 	protected Widget m_UiPreviewRoot;
 
 	//! 37da: the peer names a client bridge may announce. The daemon accepts
-	//! exactly these on /poll (tools/dayz_mcp/loopback.py VALID_PEERS), and
-	//! "server" is deliberately not one of them: a client announcing it would
-	//! take the server peer's single binding.
+	//! exactly the same names on /poll (tools/dayz_mcp/loopback.py
+	//! is_valid_peer), and "server" is deliberately not one of them: a client
+	//! announcing it would take the server peer's single binding.
+	//!
+	//! `client` is the first connected player. `clientK` (K >= 2, decimal, no
+	//! leading zero) is the K-th player of a run launched with more than one
+	//! client; the launcher writes that name into this bridge's profile config.
+	//! The digit width (9) is what both sides parse, not a cap on players.
 	protected const string CLIENT_PEER_DEFAULT = "client";
-	protected const string CLIENT_PEER_SECOND = "client2";
+	protected const string CLIENT_PEER_PREFIX = "client";
+	protected const int CLIENT_PEER_MIN_LENGTH = 7;
+	protected const int CLIENT_PEER_MAX_LENGTH = 15;
 
 	void MCPClientBridge()
 	{
@@ -908,17 +915,48 @@ class MCPClientBridge extends MCPJobRunnerOwner
 	}
 
 	//! 37da: the advertised peer name, closed to the names the daemon knows.
-	//! Empty and unknown values keep "client": a config that predates the field
-	//! (or names something else) must not change what this bridge sends, and
-	//! the loaded line above is where a rejected name shows up.
+	//! `client` and `clientK` with K >= 2 written as a decimal without a leading
+	//! zero (and a bounded width, the same one the daemon parses). Empty,
+	//! unknown and out-of-format values keep "client": a config that predates
+	//! the field (or names something else) must not change what this bridge
+	//! sends, and the loaded line above is where a rejected name shows up.
 	protected string ClientPeerName(string configured)
 	{
-		if (configured == CLIENT_PEER_SECOND)
+		int length = configured.Length();
+		int index = 7;
+		int code = 0;
+
+		if (length < CLIENT_PEER_MIN_LENGTH || length > CLIENT_PEER_MAX_LENGTH)
 		{
-			return CLIENT_PEER_SECOND;
+			return CLIENT_PEER_DEFAULT;
+		}
+		if (configured.Substring(0, 6) != CLIENT_PEER_PREFIX)
+		{
+			return CLIENT_PEER_DEFAULT;
+		}
+		// The first digit is 1..9: no leading zero, and "0" alone is not an
+		// index. "client1" is the first player written the long way and keeps
+		// the historical name.
+		code = configured.Substring(6, 1).ToAscii();
+		if (code < 49 || code > 57)
+		{
+			return CLIENT_PEER_DEFAULT;
+		}
+		if (length == CLIENT_PEER_MIN_LENGTH && code == 49)
+		{
+			return CLIENT_PEER_DEFAULT;
+		}
+		while (index < length)
+		{
+			code = configured.Substring(index, 1).ToAscii();
+			if (code < 48 || code > 57)
+			{
+				return CLIENT_PEER_DEFAULT;
+			}
+			index = index + 1;
 		}
 
-		return CLIENT_PEER_DEFAULT;
+		return configured;
 	}
 
 	//! The name a poll announces. Never empty.

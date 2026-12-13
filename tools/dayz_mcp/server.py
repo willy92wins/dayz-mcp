@@ -4436,9 +4436,11 @@ def _filter_profiles_for_role(
 ) -> list[str]:
     if role is None:
         return list(profiles)
-    side = _PROFILE_ROLE_PARENT[role]
+    side = dayz_test_modes.role_profile_root(role)
+    if not side:
+        raise ToolError("profile_unresolved")
     filtered = [
-        item for item in profiles if Path(item).parent.name.casefold() == side
+        item for item in profiles if Path(item).parent.name.casefold() == side.casefold()
     ]
     if not filtered:
         raise ToolError("profile_unresolved")
@@ -5082,64 +5084,79 @@ def _engine_readback_engine(value: object) -> int | bool | None:
 
 _TOOL_LOCK_BUSY = "tool_lock_busy"
 
-# 37da: one sentence for the five client verbs that take the player selector,
-# so the published schema and the description say the same thing in the same
-# words.
+# 37da fase 3: one sentence for the five client verbs that take the player
+# selector, so the published schema and the description say the same thing in
+# the same words.
 PLAYER_SELECTOR_NOTE = (
-    " player selects which connected player the verb acts on: 'first' (the "
-    "default) is the run's first client, byte for byte the call it always "
-    "was; 'second' is the second player of a duo run, whose bridge announces "
-    "its own peer, so vehicle_control, vehicle_telemetry, engine_set, "
-    "player_move and vehicle_enter(authority='client') drive that player. "
-    "'second' is refused as second_player_absent unless that player's bridge "
-    "is bound, which only a run launched with mode='duo' has; any other value "
-    "is bad_player."
+    " player is the connected player this verb acts on, as an integer index: "
+    "1 (the default) is the run's first client and is byte for byte the call "
+    "this verb always was; 2 is its second player, 3 its third, and so on up to "
+    "the number of clients the run launched. Each connected player has its own "
+    "bridge peer (client, client2, client3, ...), so vehicle_control, "
+    "vehicle_telemetry, engine_set, player_move and "
+    "vehicle_enter(authority='client') drive exactly that player. A player the "
+    "run did not launch is refused as player_absent with its index, which only "
+    "needs checking in bridge_status (<peer>_peer.binding_state); an index "
+    "below 1 is bad_player."
 )
 
-# 37da: the second connected player of a duo run is its own bridge peer
-# (loopback.VALID_PEERS). A client verb picks its destination with the
-# `player` selector: "first" (the default) is the historical peer "client"
-# and asks the daemon nothing extra, so a single-client call is unchanged.
-SECOND_PLAYER_PEER = "client2"
-PLAYER_PEER_SELECTORS = {"first": "client", "second": SECOND_PLAYER_PEER}
-SECOND_PLAYER_ABSENT = (
-    "second_player_absent: player=\"second\" needs a duo run whose second "
-    "player bridge is bound; launch dayz_test_run(mode=\"duo\") and check "
-    "client2_peer in bridge_status"
-)
+# 37da: the K-th connected player of a multi run is its own bridge peer
+# (loopback.is_valid_peer). A client verb picks its destination with the
+# `player` selector: 1 (the default) is the historical peer "client" and asks
+# the daemon nothing extra, so a single-client call is unchanged.
+FIRST_PLAYER_PEER = "client"
 
 
-def _selector_player(player: object) -> str:
-    """Validated player selector. Raises on anything but first/second."""
+def _player_peer(index: int) -> str:
+    return FIRST_PLAYER_PEER if index == 1 else f"{FIRST_PLAYER_PEER}{index}"
 
-    if player not in PLAYER_PEER_SELECTORS:
+
+def _player_absent(index: int) -> str:
+    peer = _player_peer(index)
+    return (
+        "player_absent: player={index} needs a run launched with at least "
+        "{index} clients (dayz_test_run(mode=\"multi\", clients={index})) whose "
+        "bridge is bound; check {peer}_peer in bridge_status"
+    ).format(index=index, peer=peer)
+
+
+def _selector_player(player: object) -> int:
+    """Validated player selector. Raises on anything but an integer >= 1."""
+
+    if isinstance(player, bool) or not isinstance(player, int):
         raise ToolError(
-            f"bad_player: player {player!r} must be 'first' or 'second'"
+            f"bad_player: player {player!r} must be the integer index of a "
+            "connected player (1 is the first)"
         )
-    return str(player)
+    if player < 1:
+        raise ToolError(
+            f"bad_player: player {player!r} must be the integer index of a "
+            "connected player (1 is the first)"
+        )
+    return player
 
 
 async def _client_peer_for_player(
     runtime: Any, player: object, timeout_s: float
 ) -> str:
-    """Peer a client verb targets, refusing the second player when it is absent.
+    """Peer a client verb targets, refusing a player the run did not launch.
 
-    The first player never pays a status read. The second is accepted only
-    while its bridge is BOUND in this daemon: that is what "the peer exists"
-    means here, and it is what keeps `player="second"` from queueing a command
-    nobody will ever poll (the daemon would hold it on the legacy client2
-    queue until it expired).
+    The first player never pays a status read. Every other player is accepted
+    only while its bridge is BOUND in this daemon: that is what "the peer
+    exists" means here, and it is what keeps `player=2` from queueing a command
+    nobody will ever poll (the daemon would hold it on the legacy clientK queue
+    until it expired, and its own ingress refuses an unlaunched player anyway).
     """
 
-    name = _selector_player(player)
-    peer = PLAYER_PEER_SELECTORS[name]
-    if peer == "client":
+    index = _selector_player(player)
+    peer = _player_peer(index)
+    if index == 1:
         return peer
     budget = min(LIVENESS_STATUS_TIMEOUT_S, max(float(timeout_s), 0.0))
     snapshot = await runtime.bridge_status_payload(timeout_s=budget)
     row = snapshot.get(f"{peer}_peer") if isinstance(snapshot, dict) else None
     if not isinstance(row, dict) or row.get("binding_state") != "BOUND":
-        raise ToolError(SECOND_PLAYER_ABSENT)
+        raise ToolError(_player_absent(index))
     return peer
 
 
@@ -5173,9 +5190,18 @@ async def _tool_lock_until(runtime: Any, deadline: float) -> AsyncIterator[bool]
 _PROFILE_ROLE_PARENT = {
     "server": "_server",
     "client": "_client",
-    "client2": "_client2",
     "offline": "_client",
 }
+
+
+def _is_profile_role(role: object) -> bool:
+    """Roles a profile-side verb accepts: server and every connected player.
+
+    37da fase 3: `clientK` has its own root (`_clientK`), generated by
+    dayz_test_modes.role_profile_root, so the accepted set is open.
+    """
+
+    return role == "server" or dayz_test_modes.is_player_role(role)
 _PROFILE_DEVICES = frozenset(
     {"con", "prn", "aux", "nul"}
     | {f"com{index}" for index in range(1, 10)}
@@ -6290,9 +6316,9 @@ async def _execute_file_matches(
 ) -> dict[str, Any]:
     if pattern == "":
         raise ToolError("bad_args: pattern must be non-empty when condition is file_matches")
-    if role not in _PROFILE_ROLE_PARENT:
+    if not _is_profile_role(role):
         raise ToolError(
-            'bad_args: role must be "server", "client", "client2" or "offline"'
+            'bad_args: role must be "server", "client", "clientK" (K >= 2) or "offline"'
         )
     if not isinstance(profile_file, str):
         raise ToolError("bad_args: profile_file must be a relative path")
@@ -6557,9 +6583,9 @@ async def execute_wait_for(
     if poll_value <= 0.0:
         raise ToolError("bad_args: poll_interval_s must be > 0")
     poll_interval_s = max(poll_value, WAIT_FOR_MIN_POLL_INTERVAL_S)
-    if role is not None and role not in _PROFILE_ROLE_PARENT:
+    if role is not None and not _is_profile_role(role):
         raise ToolError(
-            'bad_args: role must be "server", "client", "client2" or "offline"'
+            'bad_args: role must be "server", "client", "clientK" (K >= 2) or "offline"'
         )
     if condition == "file_matches":
         started_file = time.monotonic()
@@ -8809,7 +8835,12 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "second is peer=client2, a name its bridge reads from the "
             "dayz_mcp.json the daemon writes into its profile leaf "
             "(MCPClientBridge.ClientPeerName), so both players are driven and "
-            "closed like any client. The server peer still selects by uid: "
+            "closed like any client. mode=multi takes clients=N (2..) and "
+            "starts N players the same way: player K is role/peer clientK in "
+            "-profiles=<dev_root>\\_clientK\\<leaf> with -name <player_name>K "
+            "(K>=2), so three players are mode=\"multi\", clients=3 and no "
+            "other change. mode=duo is that same launch at clients=2. The "
+            "server peer still selects by uid: "
             "query_all_players lists both players (name, uid, "
             "pos, health, in_vehicle, godmode) and answers name=<the -name of "
             "one of them> with its uid, which is what player_teleport, "
@@ -8820,14 +8851,17 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "by its uid, exactly like the first. The verbs that act on a "
             "client's own local player (vehicle_control, vehicle_telemetry, "
             "player_move, engine_set, vehicle_enter authority='client') take "
-            "player='first'|'second' and default to the first client; "
-            "player='second' goes to peer client2 and is refused as "
-            "second_player_absent when no duo run bound it. "
-            "query_player_state keeps answering about the first human. A duo "
-            "launch answers second_player_alive (true, false, or null when this "
-            "call read no second player) and fails as "
-            "second_player_dead_after_ack when that player was gone before the "
-            "call returned. An older dayz-test-v1 launcher rejects mode=duo as "
+            "player=<integer index> and default to 1, the first client; "
+            "player=2 goes to peer client2, player=3 to client3, and a player "
+            "the run did not launch is refused as player_absent with its "
+            "index. "
+            "query_player_state keeps answering about the first human. A multi "
+            "launch answers players_alive (role -> true/false per player, empty "
+            "when no client started) and second_player_alive (the client2 "
+            "entry, null without one), and fails as "
+            "second_player_dead_after_ack (client2) or player_dead_after_ack "
+            "(any other player) when that player was gone before the call "
+            "returned. An older dayz-test-v1 launcher rejects mode=duo as "
             "mode_unknown. "
             "mode=all plus wait_for(players_at_least, 1) after "
             "session_acquire_wait can complete without human intervention "
@@ -9029,6 +9063,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         storage_policy: StrictStr = "rotate",
         no_bridge: StrictBool = False,
         server_executable: StrictStr = "diag",
+        clients: StrictInt | None = None,
         client_start_budget_s: StrictFloat | StrictInt | None = None,
         on_busy: StrictStr = "fail",
         focus: StrictStr = "keep",
@@ -9060,7 +9095,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             raise ToolError(
                 "bad_dayz_test_request:navmesh_data_server_requires_server_launch"
             )
-        if server_adminlog and mode not in {"server", "all", "duo"}:
+        if server_adminlog and mode not in dayz_test_modes.SERVER_MODES:
             raise ToolError(
                 "bad_dayz_test_request:server_adminlog_requires_server"
             )
@@ -9115,6 +9150,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     storage_policy=storage_policy,
                     no_bridge=no_bridge,
                     server_executable=server_executable,
+                    clients=clients,
                 )
         except dayz_test_tool.DayzTestToolError as error:
             raise ToolError(error.code) from None
@@ -9202,6 +9238,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         storage_policy=storage_policy,
                         no_bridge=no_bridge,
                         server_executable=server_executable,
+                        # 37da fase 3: los jugadores conectados de un multi
+                        # viajan hasta el request sellado (P3_R2 P1).
+                        clients=clients,
                     )
             except dayz_test_tool.DayzTestToolError as error:
                 return error, None
@@ -10134,9 +10173,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             raise ToolError(
                 _bad_args("max_lines", max_lines, "be an int from 1 to 2000")
             )
-        if role is not None and role not in _PROFILE_ROLE_PARENT:
+        if role is not None and not _is_profile_role(role):
             raise ToolError(
-            'bad_args: role must be "server", "client", "client2" or "offline"'
+            'bad_args: role must be "server", "client", "clientK" (K >= 2) or "offline"'
         )
         if pattern is not None and (
             not isinstance(pattern, str) or pattern == "" or len(pattern) > 200
@@ -10189,10 +10228,15 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                             launched.add(role_name)
                 if role == "server":
                     eligible = "server" in launched
-                elif role == "client2":
-                    # 37da: the second player's own window, only when this run
-                    # started it (an `all` run does not read a duo's leftovers).
-                    eligible = "client2" in launched
+                elif dayz_test_modes.is_client_role(role):
+                    # 37da: that player's own window, only when this run
+                    # started it (an `all` run does not read a multi run's
+                    # leftovers). clientK shares this rule with client2. The
+                    # offline process is the first player's window.
+                    eligible = role in launched or (
+                        role == dayz_test_modes.client_role_name(1)
+                        and "offline" in launched
+                    )
                 else:
                     eligible = bool(launched & {"client", "offline"})
                 if not eligible:
@@ -11003,7 +11047,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         uid: StrictStr = "",
         authority: StrictStr = "server",
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-        player: StrictStr = "first",
+        player: StrictInt = 1,
     ) -> dict[str, Any]:
         if authority not in ("server", "client"):
             raise ToolError(
@@ -11019,7 +11063,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 return await runtime.call_bridge(
                     "vehicle_get_in_client", args, peer, timeout_value
                 )
-        if player != "first":
+        if player != 1:
             # The server seat is addressed by uid, not by player: a selector
             # here would be silently ignored, which is worse than a refusal.
             raise ToolError(
@@ -14316,7 +14360,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         to: list[StrictFloat] | None = None,
         arrive_radius_m: StrictFloat = player_move_contract.ARRIVE_RADIUS_DEFAULT_M,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-        player: StrictStr = "first",
+        player: StrictInt = 1,
     ) -> dict[str, Any]:
         try:
             args = player_move_contract.normalize_request(
@@ -14583,7 +14627,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     async def engine_set(
         mode: str,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-        player: StrictStr = "first",
+        player: StrictInt = 1,
     ) -> dict[str, Any]:
         if mode not in ("start", "stop"):
             raise ToolError(
@@ -14750,7 +14794,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         hold_ttl_s: StrictFloat = 0.0,
         release: StrictBool = False,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-        player: StrictStr = "first",
+        player: StrictInt = 1,
     ) -> dict[str, Any]:
         timeout_value = _timeout(timeout_s)
         if release:
@@ -14805,7 +14849,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     async def vehicle_telemetry(
         pos: list[StrictFloat] | None = None,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
-        player: StrictStr = "first",
+        player: StrictInt = 1,
     ) -> dict[str, Any]:
         args: dict[str, Any] = {}
         if pos is not None:
@@ -16045,7 +16089,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "players_at_most, log_matches, entity_state, file_matches. "
             "file_matches reads one relative file under the selected role's "
             "profile of the single run this lease owns or adopted "
-            "(role=server|client|client2|offline, profile_file relative, no regex). "
+            "(role=server|client|clientK|offline, profile_file relative, no regex). "
             "It heartbeats that lease on every poll, including while the file "
             "is missing. lookback_from=launch is rejected. Default "
             "lookback_lines can match text already in the file; a boundary "
@@ -16077,8 +16121,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "lookback_from='launch' scans from byte 0. That heuristic can match "
             "a line written before the caller's action and cause a false positive. "
             "log_matches with role reads only that side's logs (offline is the "
-            "client's, client2 is the second player of a duo and is resolved only "
-            "when that run started it) and answers profile_unresolved when the run "
+            "client's; client2, client3, ... are that player of a multi run and "
+            "are resolved only when that run started it) and answers "
+            "profile_unresolved when the run "
             "has no profile folder on that side; without "
             "role it reads both sides, and file_matches defaults role to server. "
             "On timeout still returns "
@@ -16144,7 +16189,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         marker: str | dict[str, Any] | None = None,
         entity: dict[str, Any] | None = None,
         profile_file: str | None = None,
-        role: Literal["server", "client", "client2", "offline"] | None = None,
+        role: StrictStr | None = None,
     ) -> dict[str, Any]:
         # wait_for, ui_dialog, and playbook_run: do not wrap the whole body
         # in tool_lock. Any tool that waits on a human or a slow condition

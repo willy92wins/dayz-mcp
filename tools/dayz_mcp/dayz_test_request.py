@@ -54,6 +54,9 @@ _REQUEST_KEYS_V4 = _REQUEST_KEYS_V3 | {
     "no_bridge",
     "server_executable",
 }
+# 37da fase 3: the connected players of mode="multi". One closed field, the
+# client count; it is what makes the launch N players instead of a fixed pair.
+_REQUEST_KEYS_V5 = _REQUEST_KEYS_V4 | {"clients"}
 OPT_INS_AT_REST: dict[str, object] = {
     "storage_policy": "rotate",
     "no_bridge": False,
@@ -136,6 +139,14 @@ _CANONICAL_KEYSETS = frozenset(
         frozenset({"storage_policy", "no_bridge", "server_executable"}),
     )
 )
+# 37da fase 3: the same rule for the one version 5 field. A canonical document
+# with `clients` parses again to itself, and the one without it is the same
+# document it always was.
+_CANONICAL_KEYSETS = frozenset(
+    variant | clients
+    for variant in _CANONICAL_KEYSETS
+    for clients in (frozenset(), frozenset({"clients"}))
+)
 
 
 REQUEST_REJECTION_REASONS = frozenset(
@@ -191,6 +202,9 @@ REQUEST_REJECTION_REASONS = frozenset(
         "retail_server_requires_server_mode",
         "retail_server_not_allowed",
         "navmesh_data_server_requires_diag",
+        "clients_invalid",
+        "clients_required",
+        "clients_requires_multi_mode",
     }
 )
 
@@ -581,8 +595,10 @@ def parse_dayz_test_request(
         allowed_keys = _REQUEST_KEYS_V3
     elif type(version) is int and version == 4:
         allowed_keys = _REQUEST_KEYS_V4
+    elif type(version) is int and version == 5:
+        allowed_keys = _REQUEST_KEYS_V5
     else:
-        if not set(value).issubset(_REQUEST_KEYS_V4):
+        if not set(value).issubset(_REQUEST_KEYS_V5):
             _invalid("unknown_key")
         _invalid("version_unsupported")
     if not set(value).issubset(allowed_keys):
@@ -637,9 +653,27 @@ def parse_dayz_test_request(
         or server_executable not in {"diag", "retail"}
     ):
         _invalid("server_executable_invalid")
-    if version in (2, 3, 4):
+    # 37da fase 3: the connected players. Only mode="multi" takes the field;
+    # "duo" is the two-player name of the same mode and rejects it rather than
+    # accepting a second way to say 2. The bound is the name format's
+    # (dayz_test_modes.MAX_CLIENTS): `clientK` carries at most 9 digits, which
+    # is what the mod and the daemon can parse. There is no smaller cap.
+    clients_raw = value.get("clients") if "clients" in value else None
+    if "clients" in value:
+        if mode != dayz_test_modes.MULTI_MODE:
+            _invalid("clients_requires_multi_mode")
+        if (
+            type(clients_raw) is not int
+            or clients_raw < dayz_test_modes.MIN_CLIENTS
+            or clients_raw > dayz_test_modes.MAX_CLIENTS
+        ):
+            _invalid("clients_invalid")
+    if mode == dayz_test_modes.MULTI_MODE and "clients" not in value:
+        _invalid("clients_required")
+    clients = clients_raw if type(clients_raw) is int else 1
+    if version in (2, 3, 4, 5):
         project_mod_override = value.get(
-            "project_mod_override", False if version in (3, 4) else None
+            "project_mod_override", False if version in (3, 4, 5) else None
         )
         if type(project_mod_override) is not bool:
             _invalid("flag_not_boolean")
@@ -783,9 +817,9 @@ def parse_dayz_test_request(
     effective_build = build
     if navmesh_data_server and (mode != "server" or kill or pack_only):
         _invalid("navmesh_data_server_requires_server_launch")
-    # -adminlog is a server process flag. mode=all and mode=duo start that
-    # process; mode=client and mode=offline do not.
-    if server_adminlog and mode not in {"server", "all", "duo"}:
+    # -adminlog is a server process flag. mode=all, mode=multi and mode=duo
+    # start that process; mode=client and mode=offline do not.
+    if server_adminlog and mode not in dayz_test_modes.SERVER_MODES:
         _invalid("server_adminlog_requires_server")
     if pack_only and not effective_build:
         _invalid("pack_only_requires_build")
@@ -809,7 +843,11 @@ def parse_dayz_test_request(
         _invalid("kill_conflicts_with_other_work")
     if kill and mode != "offline":
         _invalid("kill_requires_offline_mode")
-    if not kill and mode in {"server", "all", "duo"} and run_id is not None:
+    if (
+        not kill
+        and mode in dayz_test_modes.SERVER_MODES
+        and run_id is not None
+    ):
         raise ValueError(_SERVER_ALL_FORBID_RUN_ID)
     if remote_connect and mode != "client":
         # Non-default -connect only belongs on a client-only launch.
@@ -863,6 +901,11 @@ def parse_dayz_test_request(
         )
         else (2 if project_mod_override else 1)
     )
+    payload_version = 4 if names_opt_in else base_version
+    if "clients" in value:
+        # The client count is the one version 5 field: a canonical document
+        # that carries it says so, and one that does not stays below.
+        payload_version = 5
     payload: dict[str, object] = {
         "auto_remediate_steam": auto_remediate_steam,
         "base_mods": [] if no_base_mods else list(base_mods),
@@ -889,7 +932,7 @@ def parse_dayz_test_request(
         "server_mods": list(server_mods),
         "server_wait_s": server_wait_s,
         "source": policy.default_source if source is None else source,
-        "version": 4 if names_opt_in else base_version,
+        "version": payload_version,
         "width": width,
     }
     if not project_mod_override:
@@ -918,6 +961,8 @@ def parse_dayz_test_request(
             if float(build_lock_wait_s) == int(build_lock_wait_s)
             else float(build_lock_wait_s)
         )
+    if "clients" in value:
+        payload["clients"] = clients
     try:
         canonical_bytes = json.dumps(
             payload,

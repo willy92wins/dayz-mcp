@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,6 +34,7 @@ from dayz_mcp import (
     box_reservation,
     camera_path,
     daemon_credential,
+    dayz_test_modes,
     loadout,
     loot_los_cone,
     mod_adapters,
@@ -357,7 +358,6 @@ _ABANDON_RELEASE_AUDIT_SOURCES = frozenset(
         "ai_group_spawn",
     }
 )
-_FENCE_PEER_NAMES = frozenset({"server", "client", "client2"})
 _BROKER_FENCE_ERRORS = frozenset(
     {
         "bad_binding_fence",
@@ -379,30 +379,83 @@ _CLIENT_PROCESS_GONE_HINT = (
 # treated as unknown so a foreign shape can never read as a death.
 _CLIENT_GATE_VERDICTS = frozenset({"alive", "dead", "unknown", "none"})
 _DURABLE_UNREADABLE = "run_state_unavailable"
-# 37da: the peers a bridge may announce on /poll. client2 is the second
-# connected player of a duo run (mode=duo). It is the same kind of peer as
-# client — same commands, same own binding, same lease close — and only the
-# name differs, so everything that has to answer "is this destination a
-# client-side one?" asks the two helpers below instead of comparing to
-# "client".
-VALID_PEERS = {"server", "client", "client2"}
-# The peers that run a client bridge. Order is the run's: first player first.
-CLIENT_SIDE_PEERS = ("client", "client2")
+# 37da: the peers a bridge may announce on /poll. server and client are the
+# run's two historical peers. Every additional connected player is a peer of
+# its own, `clientK` (K >= 2, decimal, no leading zero), with the same commands,
+# its own binding and its own lease close; only the name differs, so everything
+# that has to answer "is this destination a client-side one?" asks the helpers
+# below instead of comparing to "client". There is no fixed list: which clientK
+# exists is decided per run by what the launcher started, and a name outside
+# this format is not a peer at all.
+SERVER_PEER = "server"
+FIRST_CLIENT_PEER = "client"
+# Same rule as dayz_test_modes.is_client_role, restated here so the daemon does
+# not import the mode authority for a name check: "client" plus a decimal index
+# with no leading zero, K >= 2. The width bound (9 digits) is what both sides
+# can parse; it is the name format, not a cap on players.
+_CLIENT_PEER_NAME = re.compile(r"client[1-9][0-9]{0,8}\Z")
+
+
+def client_peer_name(index: int) -> str:
+    """Peer name of the K-th connected player (1 is the historical "client")."""
+
+    if index == 1:
+        return FIRST_CLIENT_PEER
+    return f"{FIRST_CLIENT_PEER}{index}"
+
+
+def client_peer_index(peer: object) -> int | None:
+    """1 for "client", K for "clientK" (K >= 2), None for anything else."""
+
+    if not isinstance(peer, str):
+        return None
+    if peer == FIRST_CLIENT_PEER:
+        return 1
+    if _CLIENT_PEER_NAME.match(peer) is None:
+        return None
+    index = int(peer[len(FIRST_CLIENT_PEER) :])
+    # "client1" is the first player written the long way: not a name a bridge
+    # announces, and the daemon answers it as no peer rather than as client.
+    return None if index < 2 else index
+
+
+def is_client_peer(peer: object) -> bool:
+    return client_peer_index(peer) is not None
+
+
+def is_valid_peer(peer: object) -> bool:
+    """A name this daemon may serve: the server, or any connected player."""
+
+    return peer == SERVER_PEER or is_client_peer(peer)
+
+
+def peer_sort_key(peer: str) -> tuple[int, int]:
+    """Run order: the server last, the players by index (client first)."""
+
+    index = client_peer_index(peer)
+    if index is None:
+        return (1, 0)
+    return (0, index)
+
+
+def sorted_peers(peers) -> list[str]:
+    return sorted(peers, key=peer_sort_key)
 
 
 def command_reaches_peer(cmd: str, peer: str) -> bool:
     """True when peer may run cmd.
 
     peer_for_command maps a command to the role it was written for, which is
-    "client" for every client verb. A second client runs the same bridge, so a
-    client-side peer accepts any command whose own peer is a client-side one;
-    nothing else is remapped (a client2 never takes a server command, and a
-    client never takes a client2-only one, because there is none).
+    "client" for every client verb. Every connected player runs the same
+    bridge, so a client-side peer accepts any command whose own peer is a
+    client-side one; nothing else is remapped (a clientK never takes a server
+    command, and a client never takes a clientK-only one, because there is
+    none).
     """
     command_peer = peer_for_command(cmd)
     if command_peer == peer:
         return True
-    return command_peer == "client" and peer in CLIENT_SIDE_PEERS
+    return command_peer == FIRST_CLIENT_PEER and is_client_peer(peer)
 SESSION_ROUTES = {
     "/session/acquire": "acquire",
     "/session/enqueue": "enqueue",
@@ -637,7 +690,7 @@ def parse_binding_fence(value: object) -> dict | None:
         return None
     parsed: dict[str, dict[str, str]] = {}
     for name, row in peers.items():
-        if name not in _FENCE_PEER_NAMES or not isinstance(row, dict):
+        if not is_valid_peer(name) or not isinstance(row, dict):
             return None
         if set(row) != {"run_id", "binding_token"}:
             return None
@@ -3514,22 +3567,71 @@ def _prior_payload(document: dict | None, *, kind: str) -> dict:
     return payload
 
 
+def _role_root_names(project: Path) -> list[str]:
+    """The role roots of ``project`` this daemon sweeps, in run order.
+
+    37da: ``_server``, ``_client`` and every ``_clientK`` present as a plain
+    directory. There is no fixed list of the latter: a run with N players owns
+    ``_client2``..``_clientN`` and the sweep has to see all of them, or a
+    clientK's borrowed config (and the ``$mission:`` copies that repeat it)
+    survives a restart. Ordered like the run: the first client, then the rest by
+    index, then the server.
+    """
+
+    extra: list[tuple[int, str]] = []
+    try:
+        entries = list(os.scandir(project))
+    except OSError:
+        entries = []
+    for entry in entries:
+        name = entry.name.casefold()
+        if dayz_test_modes.role_for_profile_root(name) is None:
+            continue
+        if not _plain_dir(Path(entry.path)):
+            continue
+        role = dayz_test_modes.role_for_profile_root(name) or ""
+        index = dayz_test_modes.client_role_index(role)
+        if index is None:
+            continue
+        extra.append((index, name))
+    extra.sort()
+    names: list[str] = []
+    if _plain_dir(project / _client_root()):
+        names.append(_client_root())
+    names.extend(name for _index, name in extra)
+    if _plain_dir(project / "_server"):
+        names.append("_server")
+    return names
+
+
+def _client_root() -> str:
+    return dayz_test_modes.role_profile_root("client") or "_client"
+
+
+def _is_role_root(name: str) -> bool:
+    """True for a directory name that is one of a run's role roots."""
+
+    return name == "_server" or name == _client_root() or (
+        dayz_test_modes.role_for_profile_root(name) is not None
+    )
+
+
 def _configs_near(profiles_dir: Path) -> list[Path]:
     """This profiles leaf, plus the same leaf under the other role roots.
 
-    ``dev_root/_server/<leaf>``, ``dev_root/_client/<leaf>`` and
-    ``dev_root/_client2/<leaf>`` belong to one run. Other leaves are other
+    ``dev_root/_server/<leaf>``, ``dev_root/_client/<leaf>`` and every
+    ``dev_root/_clientK/<leaf>`` belong to one run. Other leaves are other
     instances and are not touched. A reparse point is not a leaf. A crash
     keeps the other roles' sidecars even when the manifest names a single
     profiles folder.
 
-    37da: `_client2` is the second player of a duo run. Its config carries the
-    key and the borrowed `profile=test`, so a restart that only walked
-    server/client would leave that loan (and its prior copy) on disk.
+    37da: a clientK's config carries the key and the borrowed ``profile=test``,
+    so a restart that only walked server/client would leave that loan (and its
+    prior copy) on disk.
     """
     configs = [profiles_dir / _PROFILE_CONFIG_NAME]
     parent = profiles_dir.parent
-    if parent.name.casefold() not in {"_server", "_client", "_client2"}:
+    if not _is_role_root(parent.name.casefold()):
         return configs
     if not _plain_dir(parent):
         return configs
@@ -3538,8 +3640,10 @@ def _configs_near(profiles_dir: Path) -> list[Path]:
         return configs
     leaf = profiles_dir.name
     seen = {_profile_config_key(configs[0])}
-    for role in ("_server", "_client", "_client2"):
+    for role in _role_root_names(project):
         role_root = project / role
+        # A role root that is a reparse point is not a role root: its leaf
+        # belongs to whatever tree it points at.
         if not _plain_dir(role_root):
             continue
         leaf_dir = role_root / leaf
@@ -3565,14 +3669,15 @@ def _profile_restore_audit_event(message: str) -> dict[str, object]:
 
 
 def _mission_scan_blocked(profiles_dir: Path) -> bool:
-    """True when ``_server``/``_client``/``_client2`` or the project is a reparse point.
+    """True when a run's role root (``_server``/``_client``/``_clientK``) or the
+    project is a reparse point.
 
     Prepare accepts a plain leaf under those ancestors. Skipping ``mpmissions``
     then looks like a clean tree and a seeded config can be deleted while a
     mission copy still says ``profile=test``.
     """
     parent = profiles_dir.parent
-    if parent.name.casefold() not in {"_server", "_client", "_client2"}:
+    if not _is_role_root(parent.name.casefold()):
         return False
     if _lstat_or_none(parent) is not None and not _plain_dir(parent):
         return True
@@ -3700,7 +3805,7 @@ def _mission_configs(profiles_dir: Path, mission: str | None) -> list[Path]:
                 add(explicit / _PROFILE_CONFIG_NAME)
     parent = profiles_dir.parent
     if (
-        parent.name.casefold() in {"_server", "_client", "_client2"}
+        _is_role_root(parent.name.casefold())
         and _plain_dir(parent)
         and _plain_dir(parent.parent)
         and _plain_dir(parent.parent / "mpmissions")
@@ -3760,6 +3865,61 @@ class ServerState:
                 if binding.state == BINDING_BOUND:
                     self._note_peer_bound_locked(binding)
 
+    def _retired_role_applies_locked(self, role: str) -> bool:
+        """True when a retired role still belongs to this generation.
+
+        37da fase 3 (P3_R2): the tombstone of a role has to carry the run that
+        retired it. A `client2` retired by a finished run must not turn a later
+        `mode=all` run into "that player exists": the peer would read a
+        `client2_peer` row and a command to it would be refused as
+        `binding_retired` instead of `player_absent`. While the retiring run is
+        still live (a partial retire) -- or when nothing is live at all, which
+        is every role of a closed run -- the tombstone still applies.
+        """
+
+        run_id = self._retired_roles.get(role)
+        if run_id is None:
+            return False
+        live = {run for run, _role in self._role_index}
+        return not live or run_id in live
+
+    def _run_peers_locked(self) -> list[str]:
+        """Every peer this daemon serves, in run order (players, then server).
+
+        37da fase 3: the two base peers plus every clientK this generation has
+        seen as a role -- prepared (role index), bound, or retired. There is no
+        fixed list: a name that never ran here never appears, and /status says
+        "no such player" by not publishing the row.
+        """
+
+        names = {SERVER_PEER, FIRST_CLIENT_PEER}
+        for _run_id, role in self._role_index:
+            if is_client_peer(role):
+                names.add(role)
+        for binding in self._bindings.values():
+            if is_client_peer(binding.role):
+                names.add(binding.role)
+        for role in self._retired_roles:
+            if is_client_peer(role) and self._retired_role_applies_locked(role):
+                names.add(role)
+        return sorted_peers(names)
+
+    def _client_peer_launched_locked(self, peer: str) -> bool:
+        """True when this generation launched that connected player.
+
+        37da fase 3: a clientK exists only if the launcher prepared that role
+        (role index), bound it, or retired it -- all three mean the run had that
+        player. server and client are always served (every run has them).
+        """
+
+        if not is_client_peer(peer) or peer == FIRST_CLIENT_PEER:
+            return True
+        if any(role == peer for _run_id, role in self._role_index):
+            return True
+        if any(binding.role == peer for binding in self._bindings.values()):
+            return True
+        return self._retired_role_applies_locked(peer)
+
     def _note_peer_bound(self, binding: Binding) -> None:
         coordination = self._coordination
         if coordination is None:
@@ -3770,7 +3930,14 @@ class ServerState:
         instance = getattr(binding, "instance", None)
         if run_id is None or not isinstance(instance, str) or not instance:
             return
-        for peer in sorted(VALID_PEERS):
+        # The peers this one binding covers: its own role, and both names for an
+        # offline run (one process that is the server and the client).
+        covered = (
+            (SERVER_PEER, FIRST_CLIENT_PEER)
+            if binding.role == "offline"
+            else (binding.role,)
+        )
+        for peer in sorted_peers(peer for peer in covered if is_valid_peer(peer)):
             if self._peer_covers(binding, peer):
                 coordination.note_peer_bound(run_id, peer, instance)
 
@@ -3852,21 +4019,27 @@ class ServerState:
         )
         # /poll long-poll. Not _result_cv: enqueue must not wake /await, and a
         # command for one peer must not wake the other. Same RLock, so notify
-        # cannot land between the emptiness check and wait.
+        # cannot land between the emptiness check and wait. 37da: a run's
+        # clientK get their condition the first time they hold a poll; the two
+        # peers every daemon serves are created here so a single-client run
+        # allocates exactly what it always did.
+        base_peers = (SERVER_PEER, FIRST_CLIENT_PEER)
         self._command_cv = {
-            peer: threading.Condition(self._lock) for peer in VALID_PEERS
+            peer: threading.Condition(self._lock) for peer in base_peers
         }
         # Taken only for a positive /poll wait, one per peer, without blocking.
         # A full slot answers immediately (the same record_poll as wait_s 0).
         self._poll_long_poll_slots = {
             peer: threading.BoundedSemaphore(POLL_LONG_POLL_MAX_IN_FLIGHT_PER_PEER)
-            for peer in VALID_PEERS
+            for peer in base_peers
         }
         self._fenced_runs: set[str] = set()
         self._next_id = 1
-        self._legacy_queues: dict[str, list[dict]] = {
-            peer: [] for peer in VALID_PEERS
-        }
+        # 37da: a peer outside the base pair is created on first use (its
+        # legacy queue, its reserved capacity). defaultdict keeps every
+        # `queues[peer]` read a plain list/int with no key-existence guard, and
+        # iteration still only visits peers that were actually used.
+        self._legacy_queues: dict[str, list[dict]] = defaultdict(list)
         self._queues = self._legacy_queues
         self._bound_queues: dict[str, list[dict]] = {}
         self._bindings: dict[str, Binding] = {}
@@ -3880,13 +4053,15 @@ class ServerState:
         # and fresh window counts. Nothing here is inherited across one.
         self._peer_caps: dict[str, dict] = {}
         self._bound_last_poll_at: dict[str, float | None] = {
-            peer: None for peer in VALID_PEERS
+            peer: None for peer in base_peers
         }
         self._command_fence: dict[int, tuple[str, int, int]] = {}
         self._test_identity_override: TestIdentityOverride | None = None
         # Bounded tombstones retain (role, cause) for caller-facing errors.
         self._retired_instances: OrderedDict[str, tuple[str, str]] = OrderedDict()
-        self._retired_roles: set[str] = set()
+        # Role -> run that retired it: a tombstone only speaks for the run it
+        # belongs to (37da fase 3, P3_R2).
+        self._retired_roles: dict[str, str] = {}
         self._creation_time_fn: Callable[[int], str | None] | None = None
         self._connections_fn: Callable[[], object] | None = None
         self._fence_reject_counts: dict[str, int] = {
@@ -3894,9 +4069,7 @@ class ServerState:
         }
         self._unaccredited_mutation_enqueues = 0
         self._unaccredited_poll_counts: dict[str, int] = {}
-        self._exec_capacity_reserved: dict[str, int] = {
-            peer: 0 for peer in VALID_PEERS
-        }
+        self._exec_capacity_reserved: dict[str, int] = defaultdict(int)
         self._enqueue_generation = 0
         self._stopping = False
         self._results: dict[int, dict] = {}
@@ -3915,7 +4088,7 @@ class ServerState:
         self._audit_degraded_count = 0
         self._poll_delay_ms = 0
         self._last_poll_at: dict[str, float | None] = {
-            peer: None for peer in VALID_PEERS
+            peer: None for peer in base_peers
         }
         # Arrival of the latest GET /poll that blocked for this peer. Other
         # GETs measure the reconnect gap against the later of this and
@@ -3923,16 +4096,16 @@ class ServerState:
         # when the GET answers. Empty unless a GET is or was retained.
         self._poll_hold_arrival: dict[str, float] = {}
         self._poll_versions: dict[str, str | None] = {
-            peer: None for peer in VALID_PEERS
+            peer: None for peer in base_peers
         }
         # Last load counters a poll announced (ia/pc/lpims). None until a poll
         # carries all three; an older PBO leaves them None. The reading belongs
         # to the instance token that announced it (None on the legacy path).
         self._peer_load: dict[str, dict[str, int | float | None]] = {
-            peer: _empty_peer_load() for peer in VALID_PEERS
+            peer: _empty_peer_load() for peer in base_peers
         }
         self._peer_load_instance: dict[str, str | None] = {
-            peer: None for peer in VALID_PEERS
+            peer: None for peer in base_peers
         }
         # Last session-driven (client) HTTP request; feeds the daemon idle watchdog
         # so a broker daemon with no game and no client traffic can reap itself.
@@ -4140,7 +4313,7 @@ class ServerState:
         if not isinstance(pin, dict):
             return False
         peer = pin.get("peer")
-        if peer not in VALID_PEERS:
+        if not is_valid_peer(peer):
             return False
         if pin.get("legacy") is True:
             if self._peer_identity_locked(peer) is not None:
@@ -4208,16 +4381,15 @@ class ServerState:
         """
         if role == "server":
             role_root_name = "_server"
-        elif role == "client2":
-            # 37da: kept in step with dayz_test_modes.ROLE_PROFILE_ROOTS. The
-            # second player mints its own instance now (process_lifecycle no
-            # longer lists it in _NO_BRIDGE_INSTANCE_ROLES), so this root
-            # holds its dayz_mcp.json -- with peer=client2 written by prepare.
-            role_root_name = "_client2"
-        elif role in {"client", "offline"}:
-            role_root_name = "_client"
         else:
-            raise BindingPrepareError("instance_config_missing")
+            # 37da: the root is the role's own (dayz_test_modes.role_profile_root
+            # is the one table): `_client` for the first client and for an
+            # offline run, `_clientK` for every other connected player. Each
+            # clientK root holds its dayz_mcp.json -- with peer=clientK written
+            # by prepare.
+            role_root_name = dayz_test_modes.role_profile_root(role) or ""
+            if role_root_name not in {"_client"} and not dayz_test_modes.is_client_role(role):
+                raise BindingPrepareError("instance_config_missing")
         role_root = profiles_dir.parent
         project_root = role_root.parent
         if role_root.name.casefold() != role_root_name.casefold():
@@ -4377,14 +4549,14 @@ class ServerState:
             elif payload.get("profile") == "test":
                 payload.pop("profile")
             payload["instance"] = minted
-            # 37da: the second client announces its own peer, and the name
-            # travels in the same file the bridge already reads for url, key
-            # and instance (MCPClientBridge.TryInit). Only the role that needs
-            # it carries the field: a client or a server is written exactly as
-            # before, and a config reused for them loses a name it should not
-            # have kept.
-            if role == "client2":
-                payload["peer"] = "client2"
+            # 37da: every connected player beyond the first announces its own
+            # peer, and the name travels in the same file the bridge already
+            # reads for url, key and instance (MCPClientBridge.TryInit). Only
+            # the role that needs it carries the field: the first client or a
+            # server is written exactly as before, and a config reused for them
+            # loses a name it should not have kept.
+            if is_client_peer(role) and role != FIRST_CLIENT_PEER:
+                payload["peer"] = role
             elif "peer" in payload:
                 payload.pop("peer")
             prepared_bytes = (
@@ -4492,8 +4664,8 @@ class ServerState:
 
     def _forget_peer_poll_clocks_locked(self, role: str) -> None:
         if role == "offline":
-            peers = ("server", "client")
-        elif role in VALID_PEERS:
+            peers = (SERVER_PEER, FIRST_CLIENT_PEER)
+        elif is_valid_peer(role):
             peers = (role,)
         else:
             return
@@ -4520,10 +4692,10 @@ class ServerState:
                 binding.role = role
             binding.state = BINDING_BOUND
             self._note_peer_bound(binding)
-            self._retired_roles.discard(binding.role)
+            self._retired_roles.pop(binding.role, None)
             if binding.role == "offline":
-                self._retired_roles.discard("server")
-                self._retired_roles.discard("client")
+                self._retired_roles.pop("server", None)
+                self._retired_roles.pop("client", None)
 
     def retire_role(self, run_id: str, role: str, reason: str) -> None:
         with self._lock:
@@ -5291,9 +5463,13 @@ class ServerState:
         self._retired_instances.move_to_end(instance)
         while len(self._retired_instances) > RETIRED_INSTANCE_LIMIT:
             self._retired_instances.popitem(last=False)
-        self._retired_roles.add(binding.role)
+        retired_run = _binding_run_id(binding)
+        if retired_run is None:
+            retired_run = ""
+        self._retired_roles[binding.role] = retired_run
         if binding.role == "offline":
-            self._retired_roles.update({"server", "client"})
+            self._retired_roles["server"] = retired_run
+            self._retired_roles["client"] = retired_run
         self._invalidate_caps_for_instance_locked(instance)
         retired_pid = binding.pid
         self._bindings.pop(instance, None)
@@ -6204,7 +6380,12 @@ class ServerState:
         ]
         required: set[str] = set()
         for binding in run_bindings:
-            for peer in sorted(VALID_PEERS):
+            covered = (
+                (SERVER_PEER, FIRST_CLIENT_PEER)
+                if binding.role == "offline"
+                else (binding.role,)
+            )
+            for peer in sorted_peers(peer for peer in covered if is_valid_peer(peer)):
                 if self._peer_covers(binding, peer):
                     required.add(peer)
         if not required:
@@ -6255,7 +6436,7 @@ class ServerState:
         enqueue cannot hand the verb to an older PBO.
         """
 
-        if cmd not in _CLIENT_ANNOUNCED_COMMANDS or peer not in CLIENT_SIDE_PEERS:
+        if cmd not in _CLIENT_ANNOUNCED_COMMANDS or not is_client_peer(peer):
             return None
         refusal = _CLIENT_ANNOUNCED_COMMANDS[cmd]
         view = self._capabilities_view_locked(peer)
@@ -6343,8 +6524,17 @@ class ServerState:
         command_peer = peer_for_command(cmd)
         if peer is None:
             peer = command_peer
-        if peer not in VALID_PEERS or not command_reaches_peer(cmd, peer):
+        if not is_valid_peer(peer) or not command_reaches_peer(cmd, peer):
             return 400, {"error": "bad_peer"}
+
+        # 37da fase 3: a clientK that this run never launched has no bridge to
+        # poll it. Refuse it here, before it is queued, instead of leaving it on
+        # a queue nobody drains until the verb's own timeout (the edge refuses
+        # it earlier with the same code; this is the daemon's own gate).
+        with self._lock:
+            launched = self._client_peer_launched_locked(peer)
+        if not launched:
+            return 400, {"error": "player_absent", "player": client_peer_index(peer)}
 
         # A run without the bridge refuses every command before any other gate,
         # so an older run's peer or version cannot answer for it instead.
@@ -7266,13 +7456,13 @@ class ServerState:
                 "reported_floors": list(reported_floors or []),
             }
         )
-        if row.get("peer") in CLIENT_SIDE_PEERS:
+        if is_client_peer(row.get("peer")):
             # Any outcome resolves the client row, so that run's deferred
             # server close may go; only a clean one carries a floor (§2.4).
-            # 37da: a duo published one close per player, so the server waits
-            # for every published player, not for the first one to answer,
-            # and keeps one floor per player (the coordinator keys them by
-            # the player's net id pair).
+            # 37da: a multi run published one close per player, so the server
+            # waits for every published player, not for the first one to
+            # answer, and keeps one floor per player (the coordinator keys them
+            # by the player's net id pair).
             deferred = self._deferred_server_closes.get(
                 (row.get("round"), row.get("run_id"))
             )
@@ -7314,7 +7504,7 @@ class ServerState:
             return False, "version_blocked"
         census = self._peer_caps.get(peer, {})
         close_command = (
-            "lease_close_client" if peer in CLIENT_SIDE_PEERS else "lease_close"
+            "lease_close_client" if is_client_peer(peer) else "lease_close"
         )
         # F1 split (#331, plan 2.16): only a fresh, parsed census of the
         # bound instance and generation, from an accredited poll, can grant
@@ -7397,7 +7587,7 @@ class ServerState:
             else:
                 kept.append(command)
         queue[:] = kept
-        cmd = "lease_close_client" if peer in CLIENT_SIDE_PEERS else "lease_close"
+        cmd = "lease_close_client" if is_client_peer(peer) else "lease_close"
         args: dict[str, object] = {
             "close_generation": generation,
             "close_lease_id": lease_id,
@@ -7557,7 +7747,7 @@ class ServerState:
                 and not self._is_plain_str(item.get("reason"))
             ):
                 return False
-        if peer in CLIENT_SIDE_PEERS:
+        if is_client_peer(peer):
             for key in (
                 "move_floor",
                 "weapon_floor",
@@ -7645,14 +7835,14 @@ class ServerState:
         ]
         floor = None
         reported_floors: list[dict[str, object]] = []
-        if peer in CLIENT_SIDE_PEERS:
+        if is_client_peer(peer):
             floor = self._client_floor_from_census(census)
         else:
             floors = census.get("floors")
             if isinstance(floors, list):
                 reported_floors = [dict(item) for item in floors if isinstance(item, dict)]
         if state == "clean" and cleanish:
-            if peer in CLIENT_SIDE_PEERS and floor is None:
+            if is_client_peer(peer) and floor is None:
                 self._append_close_outcome_locked(
                     row, "residue", reasons=["conn_gen_unknown"]
                 )
@@ -7942,10 +8132,7 @@ class ServerState:
             return None
         if wait_s > POLL_LONG_POLL_MAX_S:
             wait_s = POLL_LONG_POLL_MAX_S
-        if peer not in self._command_cv:
-            return None
-        slot = self._poll_long_poll_slots.get(peer)
-        if slot is None:
+        if not is_valid_peer(peer):
             return None
         with self._lock:
             if self._stopping:
@@ -7953,6 +8140,12 @@ class ServerState:
             ready = self._poll_command_ready_locked(peer, instance)
             if ready is None or ready:
                 return None
+            # 37da: a clientK gets its long-poll slot and its condition the
+            # first time it holds a poll, under the lock that serialises them.
+            slot = self._poll_long_poll_slots.setdefault(
+                peer,
+                threading.BoundedSemaphore(POLL_LONG_POLL_MAX_IN_FLIGHT_PER_PEER),
+            )
             if not slot.acquire(blocking=False):
                 return None
         # Set only once we are committed to Condition.wait. Commands queued
@@ -7968,7 +8161,11 @@ class ServerState:
                 ready = self._poll_command_ready_locked(peer, instance)
                 if ready is None or ready:
                     return None
-                cv = self._command_cv[peer]
+                cv = self._command_cv.get(peer)
+                if cv is None:
+                    cv = self._command_cv.setdefault(
+                        peer, threading.Condition(self._lock)
+                    )
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
@@ -8010,7 +8207,7 @@ class ServerState:
         xai: str | None = None,
         cm: str | None = None,
     ) -> tuple[int, dict]:
-        if peer not in VALID_PEERS:
+        if not is_valid_peer(peer):
             return 400, {"error": "bad_peer"}
         self._flush_pending_audits()
 
@@ -8171,7 +8368,10 @@ class ServerState:
                 )):
                     if self._peer_load_instance.get(peer) != token:
                         self._peer_load[peer] = _empty_peer_load()
-                    self._peer_load[peer].update(
+                    # 37da fase 3: a clientK's entry is created by its first
+                    # poll; setdefault also covers a row that outlived the
+                    # counters it was publishing.
+                    self._peer_load.setdefault(peer, _empty_peer_load()).update(
                         (key, value) for key, value in reading.items() if value is not None
                     )
                     self._peer_load_instance[peer] = token
@@ -9382,7 +9582,7 @@ class ServerState:
                                     }
                                 )
                                 continue
-                            if peer in CLIENT_SIDE_PEERS:
+                            if is_client_peer(peer):
                                 close_id = self._reserve_close_id_locked()
                                 reports.append(
                                     {
@@ -9482,11 +9682,17 @@ class ServerState:
             # obligations end here, with nothing queued and nothing degraded.
             ended = {
                 peer
-                for peer in sorted(VALID_PEERS)
+                for peer in self._run_peers_locked()
                 if not self._active_bindings_for_peer(peer)
-                and (peer in self._retired_roles or "offline" in self._retired_roles)
+                and (
+                    self._retired_role_applies_locked(peer)
+                    or (
+                        "offline" in self._retired_roles
+                        and self._retired_role_applies_locked("offline")
+                    )
+                )
             }
-            if ended & set(CLIENT_SIDE_PEERS):
+            if any(is_client_peer(peer) for peer in ended):
                 vehicle_active = False
             # v13 keeps no per-lease drive registry (_drive_by_lease is
             # gone): a retired server's drives ended with its bridge, and
@@ -9588,7 +9794,7 @@ class ServerState:
             last_client_request_at = self._last_client_request_at
             audit_degraded_count = self._audit_degraded_count
             peers = {}
-            for peer in sorted(VALID_PEERS):
+            for peer in self._run_peers_locked():
                 poll_at = last_poll_at.get(peer)
                 bind_state, prefix, run_id, bound_age, depth = self._peer_status_view(
                     peer, now
@@ -9673,7 +9879,10 @@ class ServerState:
         current = self._bound_instance_locked(peer)
         if self._peer_load_instance.get(peer) != current:
             return _empty_peer_load()
-        return dict(self._peer_load[peer])
+        # 37da fase 3: a clientK that has not polled yet (or one whose row
+        # survives a retire) has no reading at all; the empty block is the same
+        # answer a peer with no triple gives.
+        return dict(self._peer_load.get(peer) or _empty_peer_load())
 
     def _record_poll_caps_locked(
         self,
@@ -9816,6 +10025,13 @@ class ServerState:
             state = BINDING_STARTING
         else:
             state = self._peer_last_class.get(peer, BINDING_LEGACY)
+            if state in {BINDING_BOUND, BINDING_STARTING}:
+                # 37da fase 3: a row can outlive its binding (the clientK of a
+                # closed run, or one that only ever had a retire). Reporting
+                # BOUND with no binding would tell the selector the bridge is up
+                # and then have the daemon refuse the command; with no binding
+                # the honest label is the historical "no bound instance".
+                state = BINDING_LEGACY
             chosen = None
         prefix = instance_prefix(chosen.instance) if chosen is not None else None
         run_id = chosen.run_id if chosen is not None and isinstance(chosen.run_id, str) and chosen.run_id else None
@@ -9846,10 +10062,10 @@ class ServerState:
                 )
             # Queued commands already woke their waiters via the synthetic
             # result. This covers an /await for an id that was not queued,
-            # and a GET /poll still held on either peer.
+            # and a GET /poll still held on any peer (37da: every player).
             self._wake_result_waiters_locked()
-            self._wake_command_waiters_locked("server")
-            self._wake_command_waiters_locked("client")
+            for peer in sorted_peers(self._command_cv):
+                self._wake_command_waiters_locked(peer)
         for expr, main_fn, command_id in discarded_exec:
             try:
                 if self.exec_audit is not None:
