@@ -5,8 +5,9 @@ substitution (requested radius=0 currently runs with an effective radius of
 0.05 m), the rvproxy pos as the centre of the swept sphere at first contact
 (radius metres short of the surface, delta z = radius), the two caveats that
 limit it (only when the sweep answers; on a slanted face the offset is
-radius / cos(theta), and when the radius-0 axial control answers instead there
-is no radius offset and no field says which cast answered), the bullet branch
+radius / abs(dot(d, n)) with d the unit ray direction and n the unit face
+normal, and when the radius-0 axial control answers instead there is no radius
+offset and, unless recasts is 0, no field says which cast answered), the bullet branch
 that ignores radius, and that no surface contact_pos, nor a bullet pos, is
 measured.
 d490: the
@@ -61,11 +62,16 @@ class PublishedDescriptionCaveatsTest(unittest.TestCase):
     def test_scene_raycast_limits_the_sphere_centre_offset(self) -> None:
         description = self.schemas["scene_raycast"]["description"]
         self.assertIn("when the sweep answers", description)
-        self.assertIn("radius / cos(theta)", description)
+        self.assertIn("radius / abs(dot(d, n))", description)
         self.assertIn("When the radius-0 axial control answers instead", description)
         self.assertIn("pos is that cast's contact point, with no radius offset", description)
         self.assertIn(
-            "No field of the reply tells which of the two casts answered", description
+            "If recasts is 0 there was a single cast, the sweep, so the "
+            "sweep-centre offset applies",
+            description,
+        )
+        self.assertIn(
+            "otherwise no field of the reply tells which cast answered", description
         )
 
     def test_scene_raycast_documents_bullet_ignores_radius(self) -> None:
