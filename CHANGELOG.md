@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `dayz_test_stop` on a run whose processes are all gone now retires the record (lifecycle `reap`) instead of answering success while the run stays RUNNING_IDLE and blocks the box for every session; a refused reap fails the stop (`run_stop_failed`, `cleanup_degraded`). `mode=client` over the caller's own released run now answers `run_not_extensible` with `run_not_extensible_cause` and a hint, instead of `takeover_required` or `worker_failed`. Needs the sealed launcher rebuilt to reach production.
 - Choosing "always approve" for a dayz-mcp tool in the Codex app no longer stops every dayz-mcp client. Codex writes `[mcp_servers.<name>.tools.<tool>] approval_mode = "..."` into its entry; the registration check now accepts exactly that shape (a client-side approval that never reaches the daemon) and still refuses anything else under `tools` (fb-20261211-213409-60e0). `host_config.py` is sealed in the dayz-test-v1 launcher, so this ships with a rebuilt launcher and a new packaged-modules lock.
 
 ### Removed (breaking)

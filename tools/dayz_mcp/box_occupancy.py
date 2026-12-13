@@ -26,6 +26,28 @@ from dayz_mcp.process_lifecycle import (
 
 
 TAKEOVER_REQUIRED = "takeover_required"
+# fb-20261212-123521-3b07: the answer for the documented client-only extension
+# of the caller's own released run. It is a declared lifecycle rejection code,
+# so the message layer may publish it, and it names what the call needs
+# (adoption) instead of an eviction.
+RUN_NOT_EXTENSIBLE = "run_not_extensible"
+# The remedy this call has is its own: it adopts the run and takes its own
+# lease. A caller that first adopts with session_acquire_wait holds a lease,
+# and dayz_test_run refuses a held lease (session_transition_conflict), so the
+# hint must not send it down that path. A run with no live process cannot be
+# extended at all: it is retired by dayz_test_stop (reap), which frees the box.
+_CLIENT_EXTENSION_HINT = (
+    "run_not_extensible: this call only replaces the client of your own "
+    "released run {run_id}, and that run cannot be extended now. The call "
+    "takes its own lease: do not adopt the run first with "
+    "session_acquire_wait (a held lease is refused as "
+    "session_transition_conflict) and do not pass takeover=true, which evicts "
+    "the run instead of keeping its server. A run whose processes are all gone "
+    "has nothing to extend: dayz_test_stop retires it (reap) and frees the "
+    "box, then start a fresh run. When the cause names scan_unknown, "
+    "foreign_dayz or other_active_run, clear that blocker and repeat this same "
+    "call."
+)
 
 
 def _box_from_status(status: object) -> dict[str, Any]:
@@ -680,6 +702,8 @@ def _apply_takeover_required(
     box: object,
     *,
     caller_session: str | None = None,
+    client_extension_row: dict[str, Any] | None = None,
+    client_extension_cause: str | None = None,
 ) -> dict[str, Any]:
     # A reserved box or a port held outside managed runs (including a crash
     # reporter) is not taken over: evicting a managed run does not free it.
@@ -702,6 +726,20 @@ def _apply_takeover_required(
         if "retry_after_s" in notice:
             payload["retry_after_s"] = notice["retry_after_s"]
         return payload
+    if (
+        isinstance(client_extension_row, dict)
+        and client_extension_row.get("run_id") == target
+    ):
+        # fb-20261212-123521-3b07: this call is the documented client-only
+        # extension of the caller's own released run. An eviction is exactly
+        # what it does not need, so takeover_required names the wrong remedy
+        # and hides why the extension did not apply. Name what it needs.
+        payload["error_code"] = RUN_NOT_EXTENSIBLE
+        payload["run_not_extensible_cause"] = (
+            client_extension_cause or "released_run"
+        )
+        payload["hint"] = _CLIENT_EXTENSION_HINT.format(run_id=target)
+        return payload
     payload["error_code"] = TAKEOVER_REQUIRED
     extra = occupancy_error_fields(box, caller_session=caller_session)
     hint = extra.get("hint")
@@ -716,6 +754,8 @@ def _enrich_active_run_result(
     *,
     caller_session: str | None = None,
     port: int | None = None,
+    client_extension_row: dict[str, Any] | None = None,
+    client_extension_cause: str | None = None,
 ) -> dict[str, Any]:
     if box.get("reason") == "box_queue_unreadable":
         payload = dict(result)
@@ -738,7 +778,13 @@ def _enrich_active_run_result(
     payload["status"] = "failed"
     payload["error_code"] = "active_run_exists"
     payload = _apply_box_reservation(payload, box)
-    payload = _apply_takeover_required(payload, box, caller_session=caller_session)
+    payload = _apply_takeover_required(
+        payload,
+        box,
+        caller_session=caller_session,
+        client_extension_row=client_extension_row,
+        client_extension_cause=client_extension_cause,
+    )
     return _attach_queue_offer(
         _name_foreign_holder(payload, box),
         box,
