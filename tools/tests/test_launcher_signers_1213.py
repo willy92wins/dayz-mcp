@@ -14,6 +14,7 @@ temporary one.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import ntpath
@@ -770,6 +771,78 @@ class OperatorSurfacesTest(_Base):
             )
         self.assertEqual(code, 0)
         self.assertEqual(seen["policy_path"], str(policy))
+
+    def test_the_doctor_cli_without_policy_keeps_the_plain_call_shape(self) -> None:
+        """Without --policy neither layer mentions the document, so the call
+        shapes stay byte-identical to the ones that predate the flag."""
+        from contextlib import redirect_stdout
+
+        from dayz_mcp import daemon_policy
+
+        sentinel = object()
+        seen: dict[str, object] = {}
+
+        def fake_execute(**kwargs: object) -> tuple[dict[str, object], int]:
+            seen.update(kwargs)
+            return {"ok": True, "findings": [], "summary": {"fail": 0, "warn": 0}}, 0
+
+        with patch.object(
+            daemon_policy, "load_daemon_policy", return_value=sentinel
+        ), patch.object(doctor, "execute", side_effect=fake_execute), redirect_stdout(
+            io.StringIO()
+        ):
+            code = doctor.main(["--daemon-policy", "normal", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, {"require_clean": False, "policy": sentinel})
+
+        # execute() then hands the default shape to default_sources.
+        from dayz_mcp.daemon_policy import AccreditedDaemonPolicy
+
+        authority: dict[str, Any] = {
+            "argv": [
+                r"P:\Runtime\python.exe",
+                "-m",
+                "dayz_mcp",
+                "--daemon",
+                "--port",
+                "8765",
+            ],
+            "cwd": r"P:\DayZ_MCP_dev\tools",
+            "host": "127.0.0.1",
+            "keyfile": str(self.base / "shared.key"),
+            "kind": "normal",
+            "native_executable": r"P:\Runtime\python.exe",
+            "port": 8765,
+            "security_build_id": None,
+        }
+        policy = AccreditedDaemonPolicy(
+            kind="normal",
+            host="127.0.0.1",
+            port=8765,
+            keyfile=str(self.base / "shared.key"),
+            native_executable=r"P:\Runtime\python.exe",
+            argv=tuple(authority["argv"]),
+            cwd=r"P:\DayZ_MCP_dev\tools",
+            security_build_id=None,
+            authority_sha256=hashlib.sha256(
+                json.dumps(
+                    authority, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+                ).encode("utf-8")
+            ).hexdigest(),
+        )
+        sources_seen: dict[str, object] = {}
+
+        def fake_sources(*args: object, **kwargs: object) -> object:
+            sources_seen["args"] = args
+            sources_seen["kwargs"] = kwargs
+            return object()
+
+        with patch.object(doctor, "default_sources", side_effect=fake_sources), patch.object(
+            doctor, "_diagnose", return_value={"ok": True, "findings": [], "summary": {}}
+        ):
+            doctor.execute(policy=policy, item="asked-item")
+        self.assertEqual(sources_seen["args"], (policy,))
+        self.assertEqual(sources_seen["kwargs"], {"item": "asked-item"})
 
     def test_a_diagnosis_compares_the_policy_it_is_given(self) -> None:
         fixture = Fixture(self.base)

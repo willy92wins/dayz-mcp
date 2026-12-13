@@ -1872,9 +1872,14 @@ def execute(
             if type(policy) is not AccreditedDaemonPolicy:
                 raise ValueError("missing_daemon_policy")
             step[0] = "sources"
-            sources = default_sources(
-                policy, item=item, renewal_policy_path=policy_path
-            )
+            # Forward the policy document only when the operator named one, so
+            # the default call shape stays exactly default_sources(policy, item=item).
+            if policy_path is None:
+                sources = default_sources(policy, item=item)
+            else:
+                sources = default_sources(
+                    policy, item=item, renewal_policy_path=policy_path
+                )
         payload = _diagnose(sources, require_clean=require_clean, step=step)
     except Exception as error:
         return _diagnostic_failure(step[0], error), 2
@@ -1993,7 +1998,20 @@ def main(argv: list[str] | None = None) -> int:
             payload, exit_code = _diagnostic_failure("daemon_policy", error), 2
     else:
         # execute() turns every exception into its own diagnostic_failure.
-        if args.item is None:
+        # The item and the policy document are forwarded only when given, so
+        # the plain --daemon-policy invocations keep their exact call shape.
+        if args.item is None and args.policy is None:
+            payload, exit_code = execute(
+                require_clean=args.require_clean,
+                policy=policy,
+            )
+        elif args.policy is None:
+            payload, exit_code = execute(
+                require_clean=args.require_clean,
+                policy=policy,
+                item=args.item,
+            )
+        elif args.item is None:
             payload, exit_code = execute(
                 require_clean=args.require_clean,
                 policy=policy,
