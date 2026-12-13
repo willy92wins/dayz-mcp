@@ -61,6 +61,9 @@ class Clock:
 
 class EntityWaitTest(unittest.IsolatedAsyncioTestCase):
     async def run_wait(self, runtime, entity=None, **kwargs):
+        # The miss cases assert the unsatisfied answer itself, so they ask for
+        # it on purpose: the default is a wait_for_timeout error (3eef).
+        kwargs.setdefault("on_timeout", "return")
         clock = Clock(runtime)
         self.clock = clock
         with patch.object(subject, "time", types.SimpleNamespace(monotonic=lambda: clock.now)), patch.object(subject, "asyncio", types.SimpleNamespace(sleep=clock.sleep, timeout=asyncio.timeout)):

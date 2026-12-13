@@ -39,7 +39,8 @@ machine, run those installers yourself first.
 - **Agent with its own DayZ knowledge:** DayZ-MCP also works by itself. Its
   runtime responses remain actionable: `bad_args` names the rejected field and
   expected unit or scale; `wait_for` reports `satisfied`, `timed_out`,
-  `observed`, and `scanned` so the next step follows evidence;
+  `observed` and `scanned`, and a wait that runs out is a `wait_for_timeout`
+  error carrying them, so a failed wait cannot pass for a condition that held;
   `bridge_status.reason` names the readiness cause.
 
 ## Install from a clone

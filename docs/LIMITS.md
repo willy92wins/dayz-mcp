@@ -66,8 +66,9 @@ the RPT. With `dayz_test_run(server_adminlog=true)` the server starts with
 `-adminlog`. Those tools tail a `.ADM` of any name whose mtime is at or after
 the run's start. Without that timestamp no `.ADM` is read, so a leftover from
 another run on the same profile stays out. `.RPT` and script selection is
-unchanged. (`tools/README-mcp.md`). `wait_for` on timeout still returns
-`ok: true` with `satisfied: false` — gate on `satisfied`
+unchanged. (`tools/README-mcp.md`). A `wait_for` that runs out its budget is
+a `wait_for_timeout` tool error carrying `satisfied: false` and the same facts
+as before; pass `on_timeout="return"` for the old unsatisfied answer
 (`tools/README-mcp.md:124`). Its `pattern` is a plain substring, never a regex:
 `[DayZ-MCP]`, not `\[DayZ-MCP\]` (`tools/README-mcp.md:126`). For a line
 printed at mission start, pass `lookback_from="launch"`; `lookback_lines`
