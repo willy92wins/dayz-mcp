@@ -575,12 +575,19 @@ class _Clock:
 
 class EntityStateThresholdTest(unittest.IsolatedAsyncioTestCase):
     async def wait(self, runtime: _BridgeRuntime, entity: dict, timeout_s: float = 2.0) -> dict:
+        # The miss cases here assert the unsatisfied answer itself, so they ask
+        # for it on purpose: the default is a wait_for_timeout error (3eef).
         clock = _Clock()
         with patch.object(server, "time", types.SimpleNamespace(monotonic=lambda: clock.now)), patch.object(
             server, "asyncio", types.SimpleNamespace(sleep=clock.sleep, timeout=asyncio.timeout)
         ):
             return await execute_wait_for(
-                runtime, "entity_state", entity=entity, timeout_s=timeout_s, poll_interval_s=0.5
+                runtime,
+                "entity_state",
+                entity=entity,
+                timeout_s=timeout_s,
+                poll_interval_s=0.5,
+                on_timeout="return",
             )
 
     async def test_thresholds_poll_until_satisfied(self) -> None:

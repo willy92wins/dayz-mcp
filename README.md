@@ -178,7 +178,7 @@ DayZ-MCP is a local control and observation surface, not a hosted knowledge serv
 
 **`exec_enforce` does not execute on a headless diag server.** `ExecuteEnforceScript` is marked Developer-only (`game.c:776`) and returned `false` under `NO_GUI`, including with the vanilla script-console wrapper (`product-spec.md:171-177`). Allowlist gating and JSONL audit are verified in-game; script effect is not a contract. The tool is opt-in breakglass, not a general interpreter (`product-spec.md:167`).
 
-**`wait_for` and `logs_since` read script logs, `.RPT` and a profile `.ADM` only when the launch time is known.** Player chat is not in the script log or the RPT. With `dayz_test_run(server_adminlog=true)` the server starts with `-adminlog`. Those tools tail a `.ADM` of any name whose mtime is at or after the run's start. Without that timestamp no `.ADM` is read, so a leftover from another run on the same profile stays out. `.RPT` and script selection is unchanged. (`tools/README-mcp.md`). `wait_for` on timeout still returns `ok: true` with `satisfied: false` — gate on `satisfied` (`tools/README-mcp.md:124`). Its `pattern` is a plain substring, never a regex: `[DayZ-MCP]`, not `\[DayZ-MCP\]` (`tools/README-mcp.md:126`). For a line printed at mission start, pass `lookback_from="launch"`; `lookback_lines` cannot reach that far back.
+**`wait_for` and `logs_since` read script logs, `.RPT` and a profile `.ADM` only when the launch time is known.** Player chat is not in the script log or the RPT. With `dayz_test_run(server_adminlog=true)` the server starts with `-adminlog`. Those tools tail a `.ADM` of any name whose mtime is at or after the run's start. Without that timestamp no `.ADM` is read, so a leftover from another run on the same profile stays out. `.RPT` and script selection is unchanged. (`tools/README-mcp.md`). A `wait_for` that runs out its budget is now a `wait_for_timeout` tool error carrying `satisfied: false` and the same facts as before; pass `on_timeout="return"` for the old unsatisfied answer (`tools/README-mcp.md:124`). Its `pattern` is a plain substring, never a regex: `[DayZ-MCP]`, not `\[DayZ-MCP\]` (`tools/README-mcp.md:126`). For a line printed at mission start, pass `lookback_from="launch"`; `lookback_lines` cannot reach that far back.
 
 **`inventory_move` `authority=client` issues the player's predictive call.** That a juncture is held while the item moves is confirmed in game, not by the call. `authority=server` does not promise there was no juncture already. `split_half` is the right-click split and can drop the new stack on the ground when nothing has room. `split_to_hands` does not split a stack that already fits in the hand (`ShouldSplitQuantity`, `itembase.c`). `to_inventory` uses `FindInventoryLocationType.ANY`, which includes hands, and a landing in that player's hands counts as confirmed. A client refusal after the job id is read comes back with `accepted=false` and that code. Only a failure to read the id ends as `timeout`.
 
@@ -220,8 +220,10 @@ Choose the setup that matches the agent:
   by default; pass `-SkipKnowledgePack` to opt out.
 - **Agent with its own DayZ knowledge:** DayZ-MCP also works by itself. Its runtime
   responses remain actionable: `bad_args` names the rejected field and expected unit
-  or scale; `wait_for` reports `satisfied`, `timed_out`, `observed`, and `scanned` so
-  the next step follows evidence; `bridge_status.reason` names the readiness cause.
+  or scale; `wait_for` reports `satisfied`, `timed_out`, `observed` and `scanned`,
+  and a wait that runs out is a `wait_for_timeout` error carrying them, so a
+  failed wait cannot pass for a condition that held; `bridge_status.reason` names
+  the readiness cause.
 
 ## Two halves
 
