@@ -551,6 +551,18 @@ class MCPRaycastHit
 	string surface_type;
 	bool entry;
 	bool exit;
+	// True when the excluded player's contacts used every recast before the ray
+	// reached to, or a cast proved nothing (gap_unverified): hit is false but
+	// the line is not known to be clear.
+	bool budget_exhausted;
+	// Engine casts after the first: the recasts past the excluded player's
+	// contacts (0 without one); the engine casts of this
+	// ray are recasts + 1.
+	int recasts;
+	// True when a cast returned only objects of the excluded player that the ray
+	// already excluded (bullet: one already met): it proved nothing, so the ray
+	// is not verified (budget_exhausted is true too), never a clear line.
+	bool gap_unverified;
 
 	void MCPRaycastHit()
 	{
