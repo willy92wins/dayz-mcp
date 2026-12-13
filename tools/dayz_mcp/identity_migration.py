@@ -4,11 +4,13 @@ import errno
 import ctypes
 import hashlib
 import json
+import logging
 import math
 import ntpath
 import os
 import socket
 import stat
+import unicodedata
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +20,8 @@ try:
     import msvcrt
 except ImportError:  # pragma: no cover - P0.S is Windows-only.
     msvcrt = None  # type: ignore[assignment]
+
+_LOG = logging.getLogger(__name__)
 
 if os.name == "nt":
     from ctypes import wintypes
@@ -138,6 +142,8 @@ _RECEIPT_KIND = "dayz-mcp-runs-backup-receipt-v1"
 _TRANSACTION_KIND = "dayz-mcp-runs-backup-transaction-v1"
 _TRANSACTION_PHASES = {"prepared", "backup_written", "receipt_pending"}
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+# Every character str.splitlines() treats as a line break.
+_LINE_BREAKS = frozenset("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
 _NAME_SURROGATE_BIT = 0x20000000
 _IDENTITY_FIELDS = (
     "pid",
@@ -931,6 +937,66 @@ def _launch_ancestor_consistent(
     )
 
 
+def _has_control_characters(value: str) -> bool:
+    """True for a NUL, CR, LF or any other character that can break a log line.
+
+    Covers the Unicode categories ``Cc`` (C0 and C1 controls, DEL), ``Zl`` and
+    ``Zp`` (separators), plus everything ``str.splitlines()`` treats as a line
+    break: ``\\n \\r \\v \\f \\x1c \\x1d \\x1e \\x85 \\u2028 \\u2029``.
+    """
+    return any(
+        unicodedata.category(character) in ("Cc", "Zl", "Zp")
+        or character in _LINE_BREAKS
+        for character in value
+    )
+
+
+def _loggable_basename(name: str) -> str:
+    """Basename safe to log: no character in it can split the log line."""
+    base = ntpath.basename(name.replace("/", "\\"))
+    return "".join("?" if _has_control_characters(ch) else ch for ch in base)
+
+
+def _unreadable_process_skippable(
+    name: object, pid: int, allowed_identities: Mapping[int, object]
+) -> bool:
+    """An unreadable process may be skipped only if it cannot be a DayZ writer.
+
+    The allowed current/launch-ancestor identities must be verified, so they
+    keep failing closed; a DayZ* image, or a malformed image name (any control
+    character), is never skippable.
+
+    Accepted residual risk (owner decision): the cmdline of a skipped python
+    process is unreadable, so it could in theory still be a foreign dayz_mcp
+    writer; only the readable absolute python image, its basename match and
+    the DayZ* / allowed-identity rules narrow that down.
+    """
+    if pid in allowed_identities:
+        return False
+    if not isinstance(name, str) or not name or _has_control_characters(name):
+        return False
+    base = ntpath.basename(name.replace("/", "\\")).casefold()
+    if base.startswith("dayz"):
+        return False
+    return True
+
+
+def _dayz_image_readable(executable: object) -> bool:
+    """Whether a DayZ* image name was read well enough to ignore the process.
+
+    Strict for DayZ* means a DayZ* whose exe() cannot be read (AccessDenied or
+    other error, or exe() returns None/empty) fails closed.  cmdline() is not
+    consulted for DayZ* images: they are not dayz_mcp writers, and requiring a
+    readable cmdline() would block daemon startup while a live DayZ runs with an
+    unreadable cmdline, a regression against main.
+    """
+    return (
+        isinstance(executable, str)
+        and bool(executable)
+        and not _has_control_characters(executable)
+    )
+
+
 def scan_dayz_mcp_processes(
     allowed_current_identity: Mapping[str, object] | None = None,
     allowed_launch_ancestor_identity: Mapping[str, object] | None = None,
@@ -982,20 +1048,81 @@ def scan_dayz_mcp_processes(
                     raise RunsBackupGateError("process_scan_incomplete") from error
                 if not isinstance(name, str) or not name:
                     raise RunsBackupGateError("process_scan_incomplete")
+            if _has_control_characters(name):
+                raise RunsBackupGateError("process_scan_incomplete")
             if not _python_image(name):
+                if (
+                    ntpath.basename(name.replace("/", "\\"))
+                    .casefold()
+                    .startswith("dayz")
+                ):
+                    # A DayZ* process is not a python writer, so a readable image
+                    # is ignored; an unreadable or malformed one fails closed.
+                    try:
+                        with process.oneshot():
+                            dayz_executable = process.exe()
+                    except Exception as error:
+                        if _is_process_error(module, error, "NoSuchProcess"):
+                            continue
+                        raise RunsBackupGateError(
+                            "process_scan_incomplete"
+                        ) from error
+                    if not _dayz_image_readable(dayz_executable):
+                        raise RunsBackupGateError("process_scan_incomplete")
                 continue
+            cmdline_denied: Exception | None = None
             try:
                 with process.oneshot():
-                    executable = process.exe()
-                    argv = process.cmdline()
+                    try:
+                        executable = process.exe()
+                    except Exception as error:
+                        if _is_process_error(module, error, "NoSuchProcess"):
+                            continue
+                        if _is_process_error(module, error, "AccessDenied"):
+                            raise RunsBackupGateError(
+                                "process_scan_incomplete"
+                            ) from error
+                        raise
+                    try:
+                        argv = process.cmdline()
+                    except Exception as error:
+                        if _is_process_error(module, error, "NoSuchProcess"):
+                            continue
+                        if _is_process_error(module, error, "AccessDenied"):
+                            argv = None
+                            cmdline_denied = error
+                        else:
+                            raise
             except Exception as error:
                 if _is_process_error(module, error, "NoSuchProcess"):
                     continue
                 raise RunsBackupGateError("process_scan_incomplete") from error
+            if cmdline_denied is not None:
+                # Only a cmdline denial whose image we can still pin down to a
+                # readable, absolute, matching non-DayZ python image is skippable.
+                if (
+                    not isinstance(executable, str)
+                    or not os.path.isabs(executable)
+                    or not _python_image(executable)
+                    or _has_control_characters(executable)
+                    or ntpath.basename(name.replace("/", "\\")).casefold()
+                    != ntpath.basename(executable.replace("/", "\\")).casefold()
+                    or not _unreadable_process_skippable(name, pid, allowed_identities)
+                ):
+                    raise RunsBackupGateError(
+                        "process_scan_incomplete"
+                    ) from cmdline_denied
+                _LOG.warning(
+                    "unreadable process skipped: pid=%d name=%s",
+                    pid,
+                    _loggable_basename(name),
+                )
+                continue
             if (
                 not isinstance(executable, str)
                 or not os.path.isabs(executable)
                 or not _python_image(executable)
+                or _has_control_characters(executable)
                 or not isinstance(argv, list)
                 or not argv
                 or any(not isinstance(argument, str) or not argument for argument in argv)
