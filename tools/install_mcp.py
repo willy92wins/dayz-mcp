@@ -70,8 +70,11 @@ _NOT_FOUND_FIXTURE_NAME = "installer-not-found-fixtures-v1.json"
 
 
 class InstallerContractError(RuntimeError):
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "", remedy: str = "") -> None:
         self.code = code
+        # A refusal the user resolves by hand: main() prints it next to the
+        # code, like the execution errors that carry one.
+        self.remedy = remedy
         super().__init__(f"{code}: {detail}" if detail else code)
 
 
@@ -2821,6 +2824,213 @@ def _codex_registration_present(server_name: str) -> bool:
     return True
 
 
+# The fields of dayz_mcp/host_config.py's _ClientRegistration, which is what
+# the daemon compares across the two registrations, labelled with the flag that
+# carries each one. ``--supervised``, ``--no-progressive-disclosure`` and
+# ``--client-platform`` are not here: the daemon validates them but does not
+# compare them across clients (client_platform is not a field).
+_COMPARED_CLIENT_FIELDS = (
+    ("command", "the launch command"),
+    ("port", "--port"),
+    ("keyfile", "--keyfile"),
+    ("expected_game_version", "--expected-game-version"),
+    ("require_version", "--require-version"),
+    ("idle_timeout", "--idle-timeout"),
+    ("enable_exec_enforce", "--enable-exec-enforce"),
+    ("exec_allowlist", "--exec-allowlist"),
+    ("exec_audit_path", "--exec-audit-path"),
+    ("auto_spawn_daemon", "--no-daemon-autospawn"),
+    ("instance", "--instance"),
+    ("game_path", "--game-path"),
+)
+
+
+def _comparable_path(value: object) -> str:
+    """One path as both sides of the comparison read it.
+
+    The daemon canonicalizes every path it reads out of a registration
+    (host_config._canonical_existing_file resolves it and expands an 8.3
+    name), so two spellings of the same file must not read as two specs.
+    """
+    try:
+        resolved = Path(str(value)).resolve()
+    except (OSError, RuntimeError):
+        resolved = Path(os.path.abspath(str(value)))
+    return os.path.normcase(str(resolved))
+
+
+def _comparable_optional_path(value: object) -> str | None:
+    return None if value is None else _comparable_path(value)
+
+
+def _comparable_client_spec(spec: RegistrationSpec) -> dict[str, object] | None:
+    """One registration as the daemon sees it, for comparing two of them.
+
+    ``_ClientRegistration`` in dayz_mcp/host_config.py is the daemon's view,
+    and ``claude != codex`` over it is what raises daemon_provenance_conflict
+    (host_config.py:446). These are those fields, read with the daemon's own
+    server parser so the two sides are judged by the same rules. ``None`` when
+    the arguments are not a client registration at all.
+    """
+    from dayz_mcp.server_cli import parse_server_tail_silent
+
+    arguments = list(spec.arguments)
+    if arguments[:2] != ["-m", "dayz_mcp"]:
+        return None
+    parsed = parse_server_tail_silent(arguments[2:])
+    namespace = parsed.namespace
+    if (
+        parsed.status != "parsed"
+        or namespace is None
+        or namespace.mode != "client"
+        or not isinstance(namespace.port, int)
+        or isinstance(namespace.port, bool)
+        or not isinstance(namespace.keyfile, str)
+        or not isinstance(namespace.idle_timeout, (int, float))
+        or isinstance(namespace.idle_timeout, bool)
+    ):
+        return None
+    return {
+        "command": _comparable_path(spec.command),
+        "port": namespace.port,
+        "keyfile": _comparable_path(namespace.keyfile),
+        "expected_game_version": namespace.expected_game_version,
+        "require_version": bool(namespace.require_version),
+        "idle_timeout": float(namespace.idle_timeout),
+        "enable_exec_enforce": bool(namespace.enable_exec_enforce),
+        "exec_allowlist": _comparable_optional_path(namespace.exec_allowlist),
+        "exec_audit_path": _comparable_optional_path(namespace.exec_audit_path),
+        "auto_spawn_daemon": bool(namespace.auto_spawn_daemon),
+        "instance": namespace.instance,
+        "game_path": _comparable_optional_path(namespace.game_path),
+    }
+
+
+def _registered_client_spec(
+    host_path: Path, client: str, server_name: str
+) -> RegistrationSpec | None:
+    """The command and arguments a host config file holds for ``server_name``.
+
+    Read from the file, not through the client CLI: a client this run leaves
+    out may not even be pinned, and its file is exactly what the daemon
+    resolves provenance from. ``None`` when the file is absent, holds no entry
+    for this server, or holds an entry whose command and args are not both
+    there.
+    """
+    try:
+        text = host_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    # Imported here, not at module scope: install_mcp.py checks its Python
+    # floor after its imports, and tomllib is what a below-floor host lacks.
+    import tomllib
+
+    try:
+        if client == "claude":
+            payload = json.loads(text)
+            key = "mcpServers"
+        else:
+            payload = tomllib.loads(text)
+            key = "mcp_servers"
+    except (json.JSONDecodeError, tomllib.TOMLDecodeError):
+        return None
+    servers = payload.get(key) if isinstance(payload, dict) else None
+    entry = servers.get(server_name) if isinstance(servers, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    command = entry.get("command")
+    arguments = entry.get("args")
+    if (
+        not isinstance(command, str)
+        or not command
+        or not isinstance(arguments, list)
+        or any(not isinstance(argument, str) or not argument for argument in arguments)
+    ):
+        return None
+    return RegistrationSpec(Path(command), tuple(arguments))
+
+
+def _divergent_client_registration(
+    host_path: Path,
+    client: str,
+    server_name: str,
+    requested: RegistrationSpec,
+) -> str | None:
+    """Where that client's registration and the requested one disagree.
+
+    ``None`` when the client is not registered for this server, when it holds
+    the same spec, or when its entry is not one this installer can read: an
+    entry that is no client registration is nothing to compare, and the
+    daemon's own refusal at startup still covers it.
+    """
+    registered = _registered_client_spec(host_path, client, server_name)
+    if registered is None:
+        return None
+    registered_fields = _comparable_client_spec(registered)
+    requested_fields = _comparable_client_spec(requested)
+    if registered_fields is None or requested_fields is None:
+        return None
+    differences = [
+        f"{label}: registered {registered_fields[field]!r}, "
+        f"requested {requested_fields[field]!r}"
+        for field, label in _COMPARED_CLIENT_FIELDS
+        if registered_fields[field] != requested_fields[field]
+    ]
+    if not differences:
+        return None
+    return "; ".join(differences)
+
+
+def _remove_registration_command(client: str, server_name: str) -> str:
+    if client == "claude":
+        return f"claude mcp remove -s user {server_name}"
+    return f"codex mcp remove {server_name}"
+
+
+def _refuse_divergent_client_registrations(
+    options: InstallerOptions,
+    venv_python: Path,
+    selected: Sequence[str],
+    server_name: str,
+    host_paths: dict[str, Path],
+) -> None:
+    """Stop before the registration transaction if a client left out would differ.
+
+    The daemon resolves its provenance from both host registrations and
+    refuses to start with daemon_provenance_conflict when they differ
+    (host_config.py:446). Registering only the selected client would leave
+    exactly that state, and the warnings in ``register_clients`` only cover a
+    *missing* registration, so compare the host files first and stop here: no
+    host config and no registration journal entry is touched when this raises.
+    """
+    for client in _CLIENT_ORDER:
+        if client in selected:
+            continue
+        requested = RegistrationSpec(
+            venv_python, tuple(build_client_args(options, client))
+        )
+        differences = _divergent_client_registration(
+            host_paths[client], client, server_name, requested
+        )
+        if differences is None:
+            continue
+        together = ",".join(sorted({*selected, client}, key=_CLIENT_ORDER.index))
+        raise InstallerContractError(
+            "installer_client_registration_conflict",
+            f"{client} is already registered for {server_name} with a different "
+            f"spec ({differences}), so registering only "
+            f"{', '.join(selected)} would leave the daemon refusing both at "
+            "startup with daemon_provenance_conflict",
+            remedy=(
+                f"register every client you want in one run, so all of them get "
+                f"the same --port, --keyfile and paths (--clients {together}), or "
+                f"remove the {client} entry "
+                f"({_remove_registration_command(client, server_name)}) if this "
+                f"host should register only {', '.join(selected)}"
+            ),
+        )
+
+
 def register_clients(
     options: InstallerOptions,
     venv_python: Path,
@@ -2845,6 +3055,13 @@ def register_clients(
     from dayz_mcp.server_cli import registration_name
 
     server_name = registration_name(options.instance_token)
+    host_paths = {"claude": _claude_config_path(), "codex": _codex_config_path()}
+    # A client left out of this run whose registration already differs is the
+    # one case the warnings below do not cover: the daemon would refuse both
+    # at startup. Refuse here, before the registration transaction runs.
+    _refuse_divergent_client_registrations(
+        options, venv_python, selected, server_name, host_paths
+    )
     warnings: list[dict[str, str]] = []
     # The daemon resolves its provenance from the two host registrations and
     # refuses without the Claude one (sealed host_config); with a Codex
@@ -2883,7 +3100,6 @@ def register_clients(
         runner=runner,
         server_name=server_name,
     )
-    host_paths = {"claude": Path.home() / ".claude.json", "codex": _codex_config_path()}
     desired: dict[str, RegistrationSpec] = {}
     host_configs: list[Path] = []
     for client in selected:
