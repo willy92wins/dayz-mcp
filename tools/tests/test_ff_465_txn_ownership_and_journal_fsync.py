@@ -1087,5 +1087,78 @@ class ElfHeaderTest(unittest.TestCase):
                 self.assertEqual(raised.exception.code, "installer_cli_not_elf")
 
 
+@unittest.skipUnless(POSIX, "the POSIX installer journal")
+class InstallerReadbackOwnershipTest(unittest.TestCase):
+    """Verification results cannot establish ownership of a different value."""
+
+    def make_provider(self):
+        from install_mcp import RegistrationSpec
+
+        roles = ("CLAUDE", "CODEX")
+        previous = {
+            role: RegistrationSpec(Path("/fixture/previous"), ("--client",))
+            for role in roles
+        }
+        desired = {
+            role: RegistrationSpec(Path("/fixture/desired"), ("--client",))
+            for role in roles
+        }
+
+        class MemoryProvider:
+            def __init__(self):
+                self.entries = dict(previous)
+
+            def get(self, role):
+                return self.entries.get(role)
+
+            def remove(self, role):
+                self.entries.pop(role, None)
+
+            def add(self, role, spec):
+                self.entries[role] = spec
+
+        return MemoryProvider(), previous, desired
+
+    def test_unowned_readback_survives_while_own_entry_rolls_back(self):
+        from install_mcp import RegistrationRollbackError, RegistrationSpec, register_transaction
+
+        provider, previous, desired = self.make_provider()
+        independent = RegistrationSpec(Path("/fixture/independent"), ("--client",))
+
+        def update_fake_provider(phase):
+            if phase == "after_add_CODEX":
+                provider.entries["CLAUDE"] = independent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Path(tmp).resolve()
+            with self.assertRaisesRegex(
+                RegistrationRollbackError, "^registration_rollback_preserved_foreign_edit$"
+            ):
+                register_transaction(provider, desired, journal_root=journal,
+                                     fault_injector=update_fake_provider)
+            self.assertEqual(provider.get("CLAUDE"), independent)
+            self.assertEqual(provider.get("CODEX"), previous["CODEX"])
+            self.assertTrue((journal / "dayz-mcp").is_dir())
+
+    def test_known_writes_still_roll_back_and_clean_the_journal(self):
+        from install_mcp import RegistrationTransactionError, register_transaction
+
+        provider, previous, desired = self.make_provider()
+
+        def fail_after_writes(phase):
+            if phase == "after_add_CODEX":
+                raise RuntimeError("fake provider failure")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Path(tmp).resolve()
+            with self.assertRaisesRegex(
+                RegistrationTransactionError, "^registration_transaction_failed$"
+            ):
+                register_transaction(provider, desired, journal_root=journal,
+                                     fault_injector=fail_after_writes)
+            self.assertEqual(provider.entries, previous)
+            self.assertFalse((journal / "dayz-mcp").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
