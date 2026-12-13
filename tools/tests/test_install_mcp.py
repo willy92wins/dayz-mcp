@@ -2215,15 +2215,23 @@ class InstallerCliPinLocalTest(unittest.TestCase):
         self.assertIn("--pin-clis", str(raised.exception))
 
     def test_exe_flags_without_pin_clis_are_argument_errors(self) -> None:
+        # A single --register --claude-exe is now a codex-less install, so only
+        # the flags that no mode consumes are argument errors.
         for argv in (
             ["--claude-exe", str(self.claude)],
             ["--codex-exe", str(self.codex)],
-            ["--register", "--claude-exe", str(self.claude)],
         ):
             with self.subTest(argv=argv):
                 with self.assertRaises(SystemExit) as raised:
                     parse_args(argv, tools_root=self.root)
                 self.assertEqual(raised.exception.code, 2)
+        options = parse_args(
+            ["--register", "--claude-exe", str(self.claude), "--clients", "claude"],
+            tools_root=self.root,
+        )
+        self.assertEqual(options.clients, ("claude",))
+        self.assertEqual(options.claude_exe, self.claude)
+        self.assertIsNone(options.codex_exe)
 
     def test_pin_probe_timeout_is_typed_contract_error(self) -> None:
         def timeout_runner(_argv: list[str], **_kwargs: object) -> object:
@@ -2302,10 +2310,11 @@ class PublicToolCountDocsTest(unittest.TestCase):
         self.assertNotIn("exec_enforce", without)
         self.assertEqual(with_exec, without | {"exec_enforce"})
         readme = (TOOLS_DIR.parent / "README.md").read_text(encoding="utf-8")
+        tools_doc = (TOOLS_DIR.parent / "docs" / "TOOLS.md").read_text(encoding="utf-8")
         formula = (
             f"{len(without)} tools (+ `exec_enforce` when an allowlist is configured)"
         )
-        self.assertIn(formula, readme)
+        self.assertIn(formula, tools_doc)
         # The formula alone is not enough: the opening paragraph states the count
         # too. On 2026-08-21 that let the README ship 52 in the headline and 53 in
         # the section at once, green. Pin EVERY count to the instantiated app
@@ -2325,10 +2334,14 @@ class PublicToolCountDocsTest(unittest.TestCase):
         )
         self.assertNotIn("39 tools", readme)
         self.assertIn("--pin-clis", readme)
-        self.assertIn("python install_mcp.py --register", readme)
-        self.assertIn("does not read that pin", readme)
+        self.assertIn("python tools/install_mcp.py --register", readme)
+        install_doc = (TOOLS_DIR.parent / "docs" / "INSTALL.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("does not read that pin", install_doc)
+        # Every tool keeps its name in the tool reference the README links to.
         for name in sorted(without):
-            self.assertIn(f"`{name}`", readme)
+            self.assertIn(f"`{name}`", tools_doc)
         tools_readme = (TOOLS_DIR / "README-mcp.md").read_text(encoding="utf-8")
         self.assertIn("python install_mcp.py --pin-clis", tools_readme)
         self.assertIn("python install_mcp.py --register", tools_readme)
@@ -2856,7 +2869,10 @@ Assert-Decision 'codex no args' $absentClaude (New-Probe $false 0 '{"transport":
 Assert-Decision 'swapped claude phrase' (New-Probe $false 1 '' "No MCP server named 'dayz-mcp' found") $absentCodex $false 'refuse' @('without the not-found message')
 Assert-Decision 'swapped codex phrase' $absentClaude (New-Probe $false 1 '' 'No MCP server named "dayz-mcp".') $false 'refuse' @('without the not-found message')
 Assert-Decision 'null exit' (@{ CommandMissing = $false; ExitCode = $null; Stdout = 'x'; Stderr = '' }) $absentCodex $false 'refuse' @('exit code is missing')
-Assert-Decision 'null probe' $null $absentCodex $true 'refuse' @('probe is missing', 'Stopped before removing')
+Assert-Decision 'not a probe' 'not-a-probe' $absentCodex $true 'refuse' @('probe is missing', 'Stopped before removing')
+Assert-Decision 'unselected clients never refuse' $null $null $true 'proceed' @()
+Assert-Decision 'codex alone' $null $absentCodex $false 'proceed' @()
+Assert-Decision 'codex alone present' $null $presentCodex $false 'refuse' @('already registered', 'Codex')
 Assert-Decision 'present plus unreadable' $presentClaude (New-Probe $false 2 'boom' '') $true 'refuse' @('registration check failed', 'Codex: exit code 2')
 'PASS'
 '''
@@ -2878,7 +2894,7 @@ $tokens = $null
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($SourcePath, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ('PowerShell source did not parse: ' + $parseErrors[0].ToString()) }
-foreach ($name in @('Invoke-NativeRegistrationCommand', 'Get-ClientRegistrationProbe', 'Get-RegistrationReplaceDecision', 'Get-DayZMcpInstallerErrorToken', 'Get-DayZMcpInstallerRegisterArguments', 'Invoke-DayZMcpInstallerRegister', 'Submit-DayZMcpRegistration', 'Test-DayZMcpNativePe', 'Resolve-DayZMcpNativeClientExecutable', 'Format-DayZMcpNativeCommandLine')) {
+foreach ($name in @('Invoke-NativeRegistrationCommand', 'Get-ClientRegistrationProbe', 'Get-SelectedClientProbe', 'Get-RegistrationReplaceDecision', 'Get-DayZMcpInstallerErrorToken', 'Get-DayZMcpInstallerRegisterArguments', 'Invoke-DayZMcpInstallerRegister', 'Submit-DayZMcpRegistration', 'Test-DayZMcpNativePe', 'Resolve-DayZMcpSelectedExecutables', 'Resolve-DayZMcpNativeClientExecutable', 'Format-DayZMcpNativeCommandLine')) {
   $functionAst = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
   if ($null -eq $functionAst) { throw "Missing function $name" }
   . ([scriptblock]::Create($functionAst.Extent.Text))
@@ -2904,7 +2920,8 @@ $cases = @(
   @{ Name = 'replace'; Dir = $BothDir; Replace = $true; Expect = 'proceed'; Fragment = ''; ClaudeExit = 0; CodexExit = 0; ClaudeOut = $presentClaude; ClaudeErr = ''; CodexOut = $presentCodex; CodexErr = ''; WantClaude = $true; WantCodex = $true },
   @{ Name = 'garbage'; Dir = $BothDir; Replace = $false; Expect = 'refuse'; Fragment = 'unparseable output'; ClaudeExit = 0; CodexExit = 1; ClaudeOut = 'hello'; ClaudeErr = ''; CodexOut = ''; CodexErr = $absentCodex; WantClaude = $true; WantCodex = $true },
   @{ Name = 'exit-2'; Dir = $BothDir; Replace = $true; Expect = 'refuse'; Fragment = 'exit code 2'; ClaudeExit = 2; CodexExit = 1; ClaudeOut = 'boom'; ClaudeErr = ''; CodexOut = ''; CodexErr = $absentCodex; WantClaude = $true; WantCodex = $true },
-  @{ Name = 'claude-missing'; Dir = $CodexOnlyDir; Replace = $false; Expect = 'refuse'; Fragment = 'command missing'; ClaudeExit = 1; CodexExit = 1; ClaudeOut = ''; ClaudeErr = $absentClaude; CodexOut = ''; CodexErr = $absentCodex; WantClaude = $false; WantCodex = $true }
+  @{ Name = 'claude-missing'; Dir = $CodexOnlyDir; Replace = $false; Expect = 'refuse'; Fragment = 'command missing'; ClaudeExit = 1; CodexExit = 1; ClaudeOut = ''; ClaudeErr = $absentClaude; CodexOut = ''; CodexErr = $absentCodex; WantClaude = $false; WantCodex = $true; Selected = [string[]]@('claude', 'codex') },
+  @{ Name = 'codex-only selection'; Dir = $CodexOnlyDir; Replace = $false; Expect = 'proceed'; Fragment = ''; ClaudeExit = 1; CodexExit = 1; ClaudeOut = ''; ClaudeErr = $absentClaude; CodexOut = ''; CodexErr = $absentCodex; WantClaude = $false; WantCodex = $true; Selected = [string[]]@('codex') }
 )
 $env:DAYZ_MCP_FAKE_LOG = $LogPath
 $env:DAYZ_MCP_CLAUDE_STDOUT = $ClaudeStdout
@@ -2932,6 +2949,12 @@ foreach ($case in $cases) {
   $env:DAYZ_MCP_CLAUDE_EXIT = [string]$case.ClaudeExit
   $env:DAYZ_MCP_CODEX_EXIT = [string]$case.CodexExit
   $ReplaceExistingRegistration = [bool]$case.Replace
+  $ServerName = 'dayz-mcp'
+  if ($case.ContainsKey('Selected')) {
+    $SelectedClients = [string[]]$case.Selected
+  } else {
+    $SelectedClients = [string[]]@('claude', 'codex')
+  }
   $threw = $false
   $message = ''
   try {
@@ -3193,7 +3216,7 @@ $tokens = $null
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($SourcePath, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ('PowerShell source did not parse: ' + $parseErrors[0].ToString()) }
-foreach ($name in @('Invoke-NativeRegistrationCommand', 'Get-ClientRegistrationProbe', 'Get-RegistrationReplaceDecision', 'Get-DayZMcpInstallerErrorToken', 'Get-DayZMcpInstallerRegisterArguments', 'Invoke-DayZMcpInstallerRegister', 'Submit-DayZMcpRegistration', 'Test-DayZMcpNativePe', 'Resolve-DayZMcpNativeClientExecutable', 'Format-DayZMcpNativeCommandLine')) {
+foreach ($name in @('Invoke-NativeRegistrationCommand', 'Get-ClientRegistrationProbe', 'Get-SelectedClientProbe', 'Get-RegistrationReplaceDecision', 'Get-DayZMcpInstallerErrorToken', 'Get-DayZMcpInstallerRegisterArguments', 'Invoke-DayZMcpInstallerRegister', 'Submit-DayZMcpRegistration', 'Test-DayZMcpNativePe', 'Resolve-DayZMcpSelectedExecutables', 'Resolve-DayZMcpNativeClientExecutable', 'Format-DayZMcpNativeCommandLine')) {
   $functionAst = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
   if ($null -eq $functionAst) { throw "Missing function $name" }
   . ([scriptblock]::Create($functionAst.Extent.Text))
@@ -3246,6 +3269,8 @@ if ($null -eq $resolved -or -not $resolved.Source.StartsWith($BinDir)) {
 $VenvPython = 'C:\fake\python.exe'
 $claudeArgs = @('--client')
 $codexArgs = @('--client')
+$ServerName = 'dayz-mcp'
+$SelectedClients = [string[]]@('claude', 'codex')
 if ($Mode -eq 'stderr') {
   $decision = Get-RegistrationReplaceDecision -Claude (Get-ClientRegistrationProbe -Client claude) -Codex (Get-ClientRegistrationProbe -Client codex) -ReplaceExistingRegistration:$false
   if ($decision.Action -ne 'proceed') { throw $decision.Reason }
