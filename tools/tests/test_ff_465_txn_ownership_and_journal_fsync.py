@@ -966,6 +966,82 @@ class TwoJournalsRound5Test(unittest.TestCase):
 
 
 @unittest.skipUnless(POSIX, "the POSIX host-config transaction")
+class PairedHostRecoveryBindingTest(TwoJournalsRound5Test):
+    def _interrupted_pair(self):
+        import install_mcp
+        from dayz_mcp import host_config
+
+        provider = self._provider()
+
+        def cut(phase):
+            if phase == "after_write_claude":
+                raise host_config.HostConfigCrash("synthetic transaction cut")
+
+        desired = {"CLAUDE": self._spec("new"), "CODEX": self._spec("new")}
+        with self.assertRaises(host_config.HostConfigCrash):
+            install_mcp.register_transaction(
+                provider, desired, host_configs=(self.claude, self.codex),
+                journal_root=self.root / "reg", host_journal_root=self.root / "host",
+                fault_injector=cut,
+            )
+        return provider
+
+    def test_write_recovery_requires_same_attempt_and_roles_before_cleanup(self):
+        provider = self._interrupted_pair()
+        host = self.root / "host"
+        manifest_path = host / "manifest.json"
+        staging = host / "manifest.staging"
+        staging.write_bytes(b"untouched staged data")
+        outer = self.root / "reg" / "dayz-mcp" / "manifest.json"
+        outer_original = outer.read_bytes()
+        manifest_original = manifest_path.read_bytes()
+        claude_original, codex_original = self.claude.read_bytes(), self.codex.read_bytes()
+
+        def unexpected(*_args):
+            self.fail("provider mutation before pair ownership was established")
+
+        provider.add = provider.remove = unexpected
+
+        def changed(field):
+            manifest = json.loads(manifest_original)
+            if field == "attempt":
+                old_attempt = manifest[field]
+                manifest[field] = ("0" if old_attempt[0] != "0" else "1") + old_attempt[1:]
+            elif field == "missing":
+                del manifest["attempt"]
+            elif field == "roles":
+                del manifest["files"]["codex"]
+            elif field == "path":
+                manifest["files"]["codex"]["path"] = str(self.root / "other.toml")
+            return json.dumps(manifest).encode()
+
+        for field in ("attempt", "missing", "roles", "path", "partial"):
+            with self.subTest(field=field):
+                if field == "partial":
+                    manifest_path.unlink()
+                    (host / "manifest.next").write_bytes(b'{"unfinished":')
+                else:
+                    value = changed(field)
+                    manifest_path.write_bytes(value)
+                journal_before = {p.name: p.read_bytes() for p in host.iterdir()}
+                self._fails("registration_recovery_conflict", provider)
+                self.assertEqual(self.claude.read_bytes(), claude_original)
+                self.assertEqual(self.codex.read_bytes(), codex_original)
+                self.assertEqual(outer.read_bytes(), outer_original)
+                self.assertEqual(
+                    {p.name: p.read_bytes() for p in host.iterdir()}, journal_before,
+                )
+
+    def test_matching_partial_write_recovers_before_provider_processing(self):
+        provider = self._interrupted_pair()
+        self._install(provider)
+        self.assertEqual(provider.get("CLAUDE"), self._spec("new"))
+        self.assertEqual(provider.get("CODEX"), self._spec("new"))
+        self.assertFalse((self.root / "host").exists())
+        self.assertFalse((self.root / "reg" / "dayz-mcp").exists())
+
+
+@unittest.skipUnless(POSIX, "the POSIX host-config transaction")
 class TwoJournalsFollowUpTest(TwoJournalsRound5Test):
     """Follow-up to #475 (Sol r5, counted as P2): a cut inside the outer rollback."""
 

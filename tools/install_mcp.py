@@ -2260,8 +2260,13 @@ def _recover_pending_host_configs(
         return
     claude, codex = paths.get("claude"), paths.get("codex")
     assert claude is not None
+    pair = (
+        {"expected_attempt": loaded[7], "expected_roles": frozenset(paths)}
+        if loaded is not None and loaded[3] is not None
+        else {}
+    )
     try:
-        _recover_if_needed(claude, codex, host_journal)
+        _recover_if_needed(claude, codex, host_journal, **pair)
         return
     except HostConfigError as error:
         if str(error) != "registration_recovery_conflict":
@@ -2321,7 +2326,7 @@ def _recover_pending_host_configs(
         if provider.get(role) not in accepted:
             raise refuse(conflict, _RELEASE_REFUSED_REMEDY)
     try:
-        _recover_if_needed(claude, codex, host_journal, release_attempt=attempt)
+        _recover_if_needed(claude, codex, host_journal, release_attempt=attempt, **pair)
     except HostConfigError as error:
         if str(error) != "registration_recovery_conflict":
             raise
