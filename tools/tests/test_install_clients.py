@@ -669,5 +669,207 @@ class CodexOnlyRegistrationTransactionTest(unittest.TestCase):
         )
 
 
+class DivergentClientRegistrationTest(unittest.TestCase):
+    """#545: --register must not leave the two registrations at odds.
+
+    With both clients registered for the same server_name, the daemon resolves
+    its provenance from both files and refuses to start with
+    daemon_provenance_conflict when the two registrations differ
+    (tools/dayz_mcp/host_config.py:446). Registering only the selected client
+    would leave exactly that state, so --register refuses before the
+    registration transaction touches either host file. ``~/.claude.json`` and
+    ``~/.codex/config.toml`` are seeded here, the two files the daemon reads,
+    and both must come out byte-identical.
+    """
+
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.security = self.root / "security"
+        self.security.mkdir()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        (self.home / ".codex").mkdir()
+        self.claude = self.root / "claude.exe"
+        self.codex = self.root / "codex.exe"
+        write_fake_x64_pe(self.claude)
+        write_fake_x64_pe(self.codex)
+        self.venv_python = self.root / "venv" / "Scripts" / "python.exe"
+        self.claude_config = self.home / ".claude.json"
+        self.codex_config = self.home / ".codex" / "config.toml"
+        self.env = patch.dict(
+            os.environ, {"DAYZ_MCP_SECURITY_DIR": str(self.security)}
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        home = patch.object(installer.Path, "home", return_value=self.home)
+        home.start()
+        self.addCleanup(home.stop)
+        # Both clients resolved, as an install that registered both leaves
+        # them. --clients picks from this manifest without re-pinning.
+        pin_installer_clis(
+            claude_exe=self.claude,
+            codex_exe=self.codex,
+            clients=("claude", "codex"),
+            runner=absent_probe_runner,
+        )
+
+    def _requested(self, client: str, *, port: int) -> RegistrationSpec:
+        """The spec this installer writes for ``client`` at ``port``."""
+        options = parse_args(
+            ["--register", "--port", str(port), "--skip-knowledge-pack"],
+            tools_root=installer.TOOLS_ROOT,
+        )
+        return RegistrationSpec(
+            self.venv_python, tuple(installer.build_client_args(options, client))
+        )
+
+    def _seed_claude(self, spec: RegistrationSpec) -> None:
+        self.claude_config.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "dayz-mcp": {
+                            "type": "stdio",
+                            "command": str(spec.command),
+                            "args": list(spec.arguments),
+                            "timeout": installer.CLAUDE_TIMEOUT_MS,
+                        }
+                    }
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def _seed_codex(self, spec: RegistrationSpec) -> None:
+        arguments = ", ".join(json.dumps(value) for value in spec.arguments)
+        self.codex_config.write_text(
+            "[mcp_servers.dayz-mcp]\n"
+            f"command = {json.dumps(str(spec.command))}\n"
+            f"args = [{arguments}]\n"
+            f"tool_timeout_sec = {installer.CODEX_TIMEOUT_SECONDS}\n",
+            encoding="utf-8",
+        )
+
+    def _seed(self, *, claude_port: int, codex_port: int) -> None:
+        self._seed_claude(self._requested("claude", port=claude_port))
+        self._seed_codex(self._requested("codex", port=codex_port))
+
+    def _run(
+        self, argv: list[str]
+    ) -> tuple[int, dict[str, Any], str, list[dict[str, RegistrationSpec]]]:
+        """Run main() with the runtime install, gate and transaction recorded."""
+        transactions: list[dict[str, RegistrationSpec]] = []
+
+        def transaction(
+            _provider: object, desired: dict[str, RegistrationSpec], **_kwargs: object
+        ) -> None:
+            transactions.append(desired)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(
+                installer,
+                "install_runtime",
+                return_value={"venv_python": str(self.venv_python)},
+            ),
+            patch.object(
+                installer,
+                "run_runs_backup_gate",
+                return_value={"status": "verified", "source_absent": False},
+            ),
+            patch.object(
+                installer, "register_transaction", side_effect=transaction
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            code = installer.main(argv)
+        text = stdout.getvalue() if code == 0 else stderr.getvalue()
+        return code, json.loads(text), text, transactions
+
+    def test_a_divergent_client_left_out_refuses_before_any_write(self) -> None:
+        self._seed(claude_port=8765, codex_port=8765)
+        before = {
+            "claude": self.claude_config.read_bytes(),
+            "codex": self.codex_config.read_bytes(),
+        }
+        # Either client can be the one left out, and any field the daemon
+        # compares counts: the port here, the keyfile too. The registered spec
+        # stays at 8765 with the default keyfile.
+        other_keyfile = self.root / "other.key"
+        scenarios = (
+            (
+                "claude",
+                "codex",
+                ["--port", "8766"],
+                "--port: registered 8765, requested 8766",
+            ),
+            (
+                "codex",
+                "claude",
+                ["--port", "8766"],
+                "--port: registered 8765, requested 8766",
+            ),
+            (
+                "claude",
+                "codex",
+                ["--keyfile", str(other_keyfile)],
+                "--keyfile: registered",
+            ),
+        )
+        for selected, other, extra, difference in scenarios:
+            with self.subTest(selected=selected, extra=extra):
+                code, payload, _text, transactions = self._run(
+                    [
+                        "--register",
+                        "--clients",
+                        selected,
+                        *extra,
+                        "--skip-knowledge-pack",
+                    ]
+                )
+                self.assertNotEqual(code, 0)
+                self.assertEqual(payload["status"], "error")
+                self.assertEqual(
+                    payload["error"], "installer_client_registration_conflict"
+                )
+                # (a) the client in conflict, (b) both values, (c) the way out.
+                self.assertIn(other, payload["detail"])
+                self.assertIn(difference, payload["detail"])
+                self.assertIn("requested", payload["detail"])
+                self.assertIn("--clients claude,codex", payload["remedy"])
+                self.assertIn(f"{other} mcp remove", payload["remedy"])
+                # Nothing was written and no client was re-registered.
+                self.assertEqual(transactions, [])
+                self.assertEqual(
+                    {
+                        "claude": self.claude_config.read_bytes(),
+                        "codex": self.codex_config.read_bytes(),
+                    },
+                    before,
+                )
+
+    def test_the_same_spec_there_registers_the_selected_client(self) -> None:
+        self._seed(claude_port=8765, codex_port=8765)
+        codex_before = self.codex_config.read_bytes()
+        claude_before = self.claude_config.read_bytes()
+        code, payload, _text, transactions = self._run(
+            ["--register", "--clients", "claude", "--skip-knowledge-pack"]
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["status"], "installed_and_registered")
+        self.assertEqual(payload["clients"], ["claude"])
+        self.assertEqual(len(transactions), 1)
+        self.assertEqual(set(transactions[0]), {"CLAUDE"})  # type: ignore[arg-type]
+        # The other client's file is untouched, and so is the one just written
+        # by the transaction this test records instead of running.
+        self.assertEqual(self.codex_config.read_bytes(), codex_before)
+        self.assertEqual(self.claude_config.read_bytes(), claude_before)
+
+
 if __name__ == "__main__":
     unittest.main()
