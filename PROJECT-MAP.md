@@ -108,8 +108,13 @@ Documentos `.md` de la raíz; el mapa se excluye del inventario para evitar auto
 - `dayz-mcp-architecture.md` - 25 KB, touched 2026-11-10 (UTC)
 - `GATES.md` - 4 KB, touched 2026-11-01 (UTC)
 - `product-spec.md` - 77 KB, touched 2026-11-25 (UTC)
-- `QUICKSTART.md` - 8 KB, touched 2026-11-27 (UTC)
-- `README.md` - 41 KB, touched 2026-11-27 (UTC)
+- `QUICKSTART.md` - 8 KB, touched 2026-12-11 (UTC)
+- `README.md` - 6 KB, touched 2026-12-11 (UTC)
+- `docs/README.md` - 2 KB, touched 2026-12-11 (UTC)
+- `docs/INSTALL.md` - 20 KB, touched 2026-12-11 (UTC)
+- `docs/TOOLS.md` - 12 KB, touched 2026-12-11 (UTC)
+- `docs/HOW-IT-WORKS.md` - 3 KB, touched 2026-12-11 (UTC)
+- `docs/LIMITS.md` - 10 KB, touched 2026-12-11 (UTC)
 
 ## Reparse points omitidos
 

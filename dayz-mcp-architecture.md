@@ -9,7 +9,7 @@
 > Generado 2026-06-06 como documento de diseño. **Implementado y en produccion desde
 > entonces**: el servidor expone hoy 102 tools y el puente va por `MCP_BRIDGE_VERSION = "13"`.
 > Esto queda como el diseño original — util para entender por que las piezas son como son,
-> no como descripcion del estado actual. Para eso, `README.md` (superficie de tools) y el
+> no como descripcion del estado actual. Para eso, `docs/TOOLS.md` (superficie de tools) y el
 > bloque LIVE-STATE de `HANDOFF.md`.
 
 ---

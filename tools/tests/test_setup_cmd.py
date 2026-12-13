@@ -448,7 +448,7 @@ class SetupCmdTest(unittest.TestCase):
         self.assertEqual(payload, expected)
         self.assertEqual(text, json.dumps(expected, sort_keys=True) + "\n")
 
-    def test_register_clients_pins_only_when_both_exes_are_set(self) -> None:
+    def test_register_clients_pins_whenever_an_exe_is_set(self) -> None:
         def options(
             claude_exe: Path | None, codex_exe: Path | None
         ) -> install_mcp.InstallerOptions:
@@ -484,9 +484,21 @@ class SetupCmdTest(unittest.TestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+        # One resolved client is enough now: a Claude-only host must not need a
+        # Codex path. Nothing set is still no pin in this process.
         with mock.patch.object(install_mcp, "pin_installer_clis") as pin:
             install_mcp.register_clients(
                 options(self.claude_exe, None), self.venv_python, runner=self.runner
+            )
+        pin.assert_called_once_with(
+            claude_exe=self.claude_exe,
+            codex_exe=None,
+            clients=None,
+            runner=self.runner,
+        )
+        with mock.patch.object(install_mcp, "pin_installer_clis") as pin:
+            install_mcp.register_clients(
+                options(None, None), self.venv_python, runner=self.runner
             )
         pin.assert_not_called()
         with mock.patch.object(install_mcp, "pin_installer_clis") as pin:
@@ -496,7 +508,10 @@ class SetupCmdTest(unittest.TestCase):
                 runner=self.runner,
             )
         pin.assert_called_once_with(
-            claude_exe=self.claude_exe, codex_exe=self.codex_exe, runner=self.runner
+            claude_exe=self.claude_exe,
+            codex_exe=self.codex_exe,
+            clients=None,
+            runner=self.runner,
         )
 
     def test_second_pass_is_idempotent(self) -> None:
