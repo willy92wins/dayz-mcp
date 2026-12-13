@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -397,7 +397,7 @@ def default_sources(
                 [codex, "mcp", "get", selected_name, "--json"]
             )
 
-    return DoctorSources(
+    sources = DoctorSources(
         claude_config=claude_config,
         codex_config=codex_config,
         listener_pid=_listener_pid_resilient,
@@ -415,10 +415,12 @@ def default_sources(
         item_root=item_root,
         wheel_version_path=wheel_version_path,
         codex_expected=codex_expected,
-        renewal_policy_path=(
-            Path(renewal_policy_path) if renewal_policy_path is not None else None
-        ),
     )
+    # Not passed as None: the field's default is what "the operator named no
+    # document" means, and an explicit None would read as a value (1213 r5).
+    if renewal_policy_path is None:
+        return sources
+    return replace(sources, renewal_policy_path=Path(renewal_policy_path))
 
 
 def _strip_outer_quotes(value: str) -> str:
@@ -678,9 +680,15 @@ def _renewal_diagnosis(
     try:
         from dayz_mcp import native_bundle_renewal
 
-        verdict = native_bundle_renewal.classify(
-            root, stability_interval_s=0.0, policy_path=policy_path
-        )
+        # The kwarg is passed only when the operator named a document: with no
+        # path, classify() must see the argument ABSENT so it can fall through
+        # to the environment and the host default (1213 r5).
+        if policy_path is None:
+            verdict = native_bundle_renewal.classify(root, stability_interval_s=0.0)
+        else:
+            verdict = native_bundle_renewal.classify(
+                root, stability_interval_s=0.0, policy_path=policy_path
+            )
     except Exception as error:
         return {
             "renewable": None,
@@ -766,9 +774,14 @@ def _check_native_bundle_closure(
             ]
             if drift_findings:
                 # Advisory only, and after the plain drift report: doctor must
-                # stay read-only, so this classifies and never builds.
-                diagnosis = _renewal_diagnosis(
-                    opened.root, policy_path=sources.renewal_policy_path
+                # stay read-only, so this classifies and never builds. The
+                # policy kwarg is passed only when the operator named one, so
+                # the diagnosis keeps the resolver's env/default chain (1213 r5).
+                policy_path = sources.renewal_policy_path
+                diagnosis = (
+                    _renewal_diagnosis(opened.root)
+                    if policy_path is None
+                    else _renewal_diagnosis(opened.root, policy_path=policy_path)
                 )
                 for item in drift_findings:
                     item.update(diagnosis)

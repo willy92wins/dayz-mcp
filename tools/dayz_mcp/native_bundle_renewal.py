@@ -40,7 +40,7 @@ import zipfile
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager
 from pathlib import Path, PureWindowsPath
-from typing import cast
+from typing import Any, BinaryIO, cast
 
 from dayz_mcp import authenticode, native_bundle
 from dayz_mcp import launcher_registry_update as _updater
@@ -68,6 +68,10 @@ _MAX_APP_PYZ_BYTES = 192 * 1024 * 1024
 _DEFAULT_ADDON_BUILDER_DIR = "Bin/AddonBuilder"
 _POLICY_ENV = "DAYZ_MCP_LAUNCHER_POLICY"
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+# kernel32 for the policy handle below, bound once and only on Windows (the
+# import of win32_fileinfo pulls in ctypes.wintypes).
+_POLICY_KERNEL32: Any = None
 
 _MISSING = object()
 _AUDIT_LOCK = threading.Lock()
@@ -410,31 +414,33 @@ def _default_build_contract(
     return reasons
 
 
-def _tokens(value: object, *, invalid: str | None = None) -> list[str]:
+def _tokens(value: object, *, invalid: str = "answer_invalid") -> list[str]:
     """A seam may answer one token (bundles written before 1213 do) or all.
 
     ``isinstance``, not ``type(value) is str``: a ``str`` subclass (a StrEnum
     member, say) is a token and used to be dropped silently. An answer that
     cannot be read as tokens is a refusal too, named by ``invalid`` -- never
-    silence.
+    silence. ``invalid`` therefore has a NON-EMPTY default: a bare
+    ``_tokens("")``, with no keyword at all, is the refusal ``answer_invalid``
+    and not ``[]``.
 
-    ``""`` is not a pass either: only ``None`` and an empty list mean "nothing
-    to report". A seam that answers the empty string used to slip through the
-    gate as if it had said nothing (1213 r3), while the same answer inside a
-    list (``[""]``) was already a refusal; both now name ``invalid``.
+    The empty string is not a pass either: only ``None`` and an empty list mean
+    "nothing to report". A seam that answers the empty string used to slip
+    through the gate as if it had said nothing (1213 r3), while the same answer
+    inside a list (``[""]``) was already a refusal; both now name ``invalid``.
     """
     if isinstance(value, str):
-        return [str(value)] if value else ([invalid] if invalid is not None else [])
+        return [str(value)] if value else [invalid]
     if isinstance(value, (list, tuple)):
         tokens = [str(item) for item in value if isinstance(item, str) and item]
-        if invalid is not None and len(tokens) != len(value):
+        if len(tokens) != len(value):
             # Something in the answer was not a token: keep the tokens that
             # were and add the refusal that says so.
             tokens.append(invalid)
         return tokens
     if value is None:
         return []
-    return [invalid] if invalid is not None else []
+    return [invalid]
 
 
 def _policy_resolution(
@@ -472,23 +478,26 @@ def _absolute_policy(path: str | os.PathLike[str] | Path) -> Path:
 def _policy_stat(path: Path) -> os.stat_result:
     """``os.lstat`` of the policy path: the one seam a test can stand in for.
 
-    The builder asks the kernel for the lexical entry (``_file_details`` with
-    ``FILE_FLAG_OPEN_REPARSE_POINT``); ``os.lstat`` is the same answer here, it
-    describes the link and never what the link names.
+    The lexical look: the entry, never what a reparse point resolves to. It is
+    the whole check on POSIX and only the cheap refusal before the open on
+    Windows, where ``os.lstat`` can resolve some reparse points -- so what
+    gates the read there is asked of the handle itself
+    (``_policy_handle_attributes``, 1213 r5).
     """
     return os.lstat(path)
 
 
 def _policy_source_not_regular(path: Path) -> bool:
-    """The checks ``load_launcher_policy_source`` makes, mirrored (1213 r3).
+    """The cheap lexical refusals, before anything is opened (1213 r3).
 
     The builder refuses a policy that is a symlink, that does not exist, that is
     not a regular file, or whose lexical entry is a reparse point, and every
-    input it seals has exactly one link. Reading through any of those here would
-    compare one document and let the build seal another, so a policy that fails
-    any check is ``policy_changed`` (blocking), never renewable. The builder is
-    not edited for this: it already refuses, and this is the same refusal on the
-    parent's side, before a build is started.
+    input it seals has exactly one link. Refusing those here only ever narrows,
+    so it is always safe -- but on Windows it is not the DECISION: ``os.lstat``
+    can resolve some reparse points, while the bytes come from a handle opened
+    with ``FILE_FLAG_OPEN_REPARSE_POINT`` whose own attributes decide
+    (1213 r5). The builder is not edited for this: it already refuses, and this
+    is the same refusal on the parent's side, before a build is started.
     """
     try:
         if path.is_symlink():
@@ -505,17 +514,130 @@ def _policy_source_not_regular(path: Path) -> bool:
     return int(getattr(info, "st_nlink", 1)) != 1
 
 
+def _policy_kernel32() -> Any:
+    """kernel32, bound once, for the handle checks below (Windows only)."""
+    global _POLICY_KERNEL32
+    if _POLICY_KERNEL32 is None:
+        from dayz_mcp import win32_fileinfo
+
+        _POLICY_KERNEL32 = win32_fileinfo.bind_common_kernel32()
+    return _POLICY_KERNEL32
+
+
+def _open_policy_handle(path: Path) -> Any:
+    """The policy opened as the builder opens it: never THROUGH a reparse point.
+
+    ``build_native_launcher._file_details`` uses ``CreateFileW`` with
+    ``FILE_FLAG_OPEN_REPARSE_POINT``; the same open here means the handle names
+    the lexical entry, so the attributes and the bytes below are about one
+    object (1213 r5).
+    """
+    from dayz_mcp import win32_fileinfo
+
+    handle = _policy_kernel32().CreateFileW(
+        str(path),
+        win32_fileinfo.GENERIC_READ,
+        win32_fileinfo.FILE_SHARE_READ,
+        None,
+        win32_fileinfo.OPEN_EXISTING,
+        win32_fileinfo.FILE_ATTRIBUTE_NORMAL
+        | win32_fileinfo.FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if win32_fileinfo.invalid_handle(handle):
+        raise OSError(
+            win32_fileinfo.last_win32_error(), "policy_open_failed", str(path)
+        )
+    return handle
+
+
+def _policy_handle_attributes(handle: Any) -> dict[str, object] | None:
+    """The reparse tag, directory bit and link count, asked of *this* handle.
+
+    The three questions ``build_native_launcher.load_launcher_policy_source``
+    asks (no reparse point, a regular file, exactly one link), answered with
+    ``GetFileInformationByHandleEx`` on the handle the bytes will be read from.
+    ``None`` when the kernel will not answer, which is a refusal too. This is
+    also the seam a test stands in for when it needs a reparse point but has no
+    privilege to create one.
+    """
+    from dayz_mcp import win32_fileinfo
+
+    kernel32 = _policy_kernel32()
+    standard = win32_fileinfo.standard_info(kernel32, handle)
+    tag = win32_fileinfo.attribute_tag_info(kernel32, handle)
+    if standard is None or tag is None:
+        return None
+    return {
+        "reparse_tag": (
+            int(tag.ReparseTag)
+            if int(tag.FileAttributes) & win32_fileinfo.FILE_ATTRIBUTE_REPARSE_POINT
+            else 0
+        ),
+        "links": int(standard.NumberOfLinks),
+        "directory": bool(standard.Directory),
+        "delete_pending": bool(standard.DeletePending),
+    }
+
+
+def _policy_stream(handle: Any) -> BinaryIO:
+    """A Python stream over the SAME handle; the descriptor takes ownership."""
+    import msvcrt
+
+    descriptor = msvcrt.open_osfhandle(
+        int(handle), os.O_RDONLY | os.O_BINARY  # type: ignore[attr-defined]
+    )
+    try:
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _read_policy_bytes_windows(path: Path) -> bytes:
+    """The policy's bytes, from the handle whose attributes were just checked."""
+    from dayz_mcp import win32_fileinfo
+
+    handle = _open_policy_handle(path)
+    try:
+        attributes = _policy_handle_attributes(handle)
+        if (
+            attributes is None
+            or int(attributes["reparse_tag"]) != 0
+            or bool(attributes["directory"])
+            or bool(attributes["delete_pending"])
+            or int(attributes["links"]) != 1
+            or int(_policy_kernel32().GetFileType(handle))
+            != win32_fileinfo.FILE_TYPE_DISK
+        ):
+            raise ValueError("policy_source_not_regular")
+        stream = _policy_stream(handle)
+    except BaseException:
+        _policy_kernel32().CloseHandle(handle)
+        raise
+    try:
+        return native_bundle._read_bounded(stream, _MAX_POLICY_BYTES)
+    finally:
+        stream.close()
+
+
 def _read_policy_bytes(path: Path) -> bytes:
-    """The policy document's bytes, read exactly once.
+    """The policy document's bytes, read exactly once, from a checked entry.
 
     ``build_native_launcher.load_launcher_policy_source`` reads the file itself,
     so calling it here would open the document twice: the hash reported to a
     human and the documents the build seals could then come from two different
-    reads of a file that changed in between (1213 review P0). The regular-file
-    checks come first, for the same reason (1213 r3).
+    reads of a file that changed in between (1213 review P0).
+
+    On Windows the checks and the read share ONE handle, opened without
+    following a reparse point, because ``os.lstat`` can resolve some of them
+    (1213 r5). On POSIX ``lstat`` + ``S_ISREG`` is the same answer the builder
+    gets. Every refusal is ``policy_changed`` at the caller, which blocks.
     """
     if _policy_source_not_regular(path):
         raise ValueError("policy_source_not_regular")
+    if os.name == "nt":
+        return _read_policy_bytes_windows(path)
     stream = native_bundle._open_pinned_read(path)
     try:
         return native_bundle._read_bounded(stream, _MAX_POLICY_BYTES)

@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import json
+import re
 import threading
 import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
 from unittest.mock import patch
 
+from dayz_mcp import authenticode
 from dayz_mcp import loopback
 from dayz_mcp import native_bundle_renewal as renewal
+from tests.native_bundle_helpers import Fixture, _environment, _materialize_policy
 from tests.session_http_helpers import _http
+
+# Any drive-letter path: the shape that must never reach an agent.
+_ABSOLUTE_PATH = re.compile(r"[A-Za-z]:[\\/]")
 
 
 class AdminRenewNativeLauncherTest(unittest.TestCase):
@@ -155,6 +166,135 @@ class _Writer:
     def write(self, event: dict[str, object]) -> bool:
         self._sink.append(event)
         return True
+
+
+class AdminRenewalRealRenewTest(unittest.TestCase):
+    """(D, r5) the 200 body of a REAL renew(), through the handler.
+
+    The handler passes four kwargs and resolves everything else itself, so the
+    only way to see the body an agent actually receives is to let the real
+    renew() run: the tree, the registry, the lock and the build/replace steps
+    are the seams here (the loopback module is untouched). The policy reaches
+    classify through DAYZ_MCP_LAUNCHER_POLICY, because the handler names none.
+    """
+
+    def setUp(self) -> None:
+        self._temp = TemporaryDirectory()
+        self.base = Path(self._temp.name)
+        self.addCleanup(self._temp.cleanup)
+        self.fixture = Fixture(self.base)
+        self.iso_policy = _materialize_policy("launcher-policy-iso.json", self.base)
+        self.registry = self.base / "approved-launchers.json"
+        self.registry.write_bytes(b'{\n  "format_version": 1,\n  "launchers": []\n}\n')
+        self.lock = self.base / "approved-launchers.lock"
+        self.lock.write_bytes(b"lock\n")
+        self.receipts = self.base / "receipts"
+        self.replaced: list[dict[str, object]] = []
+        renewal._reset_cooldown()
+        self.key = "renew-key"
+        self.state = loopback.ServerState(self.key)
+        self.written: list[dict[str, object]] = []
+        self.state.audit_writer = _Writer(self.written)  # type: ignore[assignment]
+        self.httpd = loopback.create_http_server(
+            0, self.state, log_sink=lambda _message: None, reclaim_orphans=False
+        )
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        self.thread.start()
+        host, port = self.httpd.server_address
+        self.base_url = f"http://{host}:{port}"
+        self.addCleanup(self._stop)
+
+    def _stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2.0)
+
+    # -- the seams the handler cannot pass ---------------------------------
+
+    def _build(
+        self, tools: Path, *, manifest: object = None, policy_path: object = None
+    ) -> int:
+        # A build publishes what is on disk, as the real one does.
+        self.fixture.reseal_current()
+        return 0
+
+    def _replace(self, **kwargs: object) -> str:
+        self.replaced.append(dict(kwargs))
+        return "AA" * 32
+
+    def _seams(self) -> list[Any]:
+        return [
+            patch.object(renewal._updater, "_CANONICAL_BUNDLE", self.fixture.root),
+            patch.object(renewal._updater, "_CANONICAL_REGISTRY", self.registry),
+            patch.object(renewal._updater, "_CANONICAL_RECEIPTS", self.receipts),
+            patch.object(renewal, "_CANONICAL_LOCK", self.lock),
+            patch.object(renewal, "tools_dir", return_value=self.fixture.tools),
+            patch.object(renewal, "_default_environment", lambda tools: None),
+            patch.object(renewal, "_run_build", self._build),
+            patch.object(
+                renewal._updater, "_replace_transition_locked", self._replace
+            ),
+            patch.object(authenticode, "signer_subject", lambda path: None),
+        ]
+
+    def _post(self, **overrides: object) -> tuple[int, dict[str, object]]:
+        payload: dict[str, object] = {
+            "reason": "steam update",
+            "confirmation": renewal.CONFIRMATION,
+            "identity": {"session_id": "session-a", "platform": "codex"},
+        }
+        payload.update(overrides)
+        with ExitStack() as stack:
+            for item in self._seams():
+                stack.enter_context(item)  # type: ignore[arg-type]
+            for item in self.fixture.patches():
+                stack.enter_context(item)
+            with _environment(
+                LOCALAPPDATA=str(self.fixture.local),
+                DAYZ_MCP_LAUNCHER_POLICY=str(self.iso_policy),
+            ):
+                return _http(
+                    self.base_url,
+                    "POST",
+                    "/admin/renew-native-launcher",
+                    self.key,
+                    payload,
+                )
+
+    def _assert_pathless(self, body: dict[str, object]) -> None:
+        self.assertNotIn("policy", body)
+        wire = json.dumps(body)
+        self.assertNotRegex(wire, _ABSOLUTE_PATH)
+        # Not only at the top level: the report names host paths, so the key
+        # itself must not survive anywhere in a body that crosses the wire.
+        # `"policy_changed"` (a reason token) is not the key.
+        self.assertNotRegex(wire, r'"policy"\s*:')
+
+    def test_the_three_200_bodies_carry_no_policy_and_no_path(self) -> None:
+        self.fixture.seal(policy=self.iso_policy)
+        self.fixture.observe()
+
+        status, fresh = self._post()
+        self.assertEqual(status, 200, fresh)
+        self.assertEqual(fresh["status"], "already_fresh")
+        self._assert_pathless(fresh)
+
+        self.fixture.drift("binarize.exe")
+        status, dry = self._post(dry_run=True)
+        self.assertEqual(status, 200, dry)
+        self.assertEqual(dry["status"], "renewable")
+        self.assertEqual(dry["drifted"], ["binarize.exe"])
+        self._assert_pathless(dry)
+
+        status, renewed = self._post()
+        self.assertEqual(status, 200, renewed)
+        self.assertEqual(renewed["status"], "renewed", renewed)
+        self._assert_pathless(renewed)
+        self.assertEqual(len(self.replaced), 1)
+        # The audit is local: it may name the drift, the body may not.
+        self.assertTrue(self.written)
 
 
 class RenewalSessionBlockerTest(unittest.TestCase):

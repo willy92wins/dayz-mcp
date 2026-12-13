@@ -14,6 +14,12 @@ Four decisions from the closing round, each asserted where it is decided:
 (d) ``_tokens("")``: the empty string is not a pass. Only ``None`` and an empty
     list are.
 
+Round 5 adds two decisions of its own: (c) now reads the bytes from the SAME
+handle whose attributes were checked, opened without following a reparse point
+(``os.lstat`` resolves some of them on Windows), and the answer is compared with
+the builder's case by case; (d) holds with no keyword at all -- ``_tokens("")``
+is ``["answer_invalid"]``.
+
 The fixture is the shared one (tests/native_bundle_helpers.py): a tools root,
 the bundle under it and the two DayZ externals, all in a temporary directory.
 """
@@ -339,8 +345,121 @@ class PolicyFileShapeTest(_RenewBase):
         self.assertEqual(verdict["policy"]["sha256"], _sha(self.iso_policy.read_bytes()))
 
 
+class PolicyEntryParityTest(_Base):
+    """(A, r5) the reader and the builder make the same call on the same entry.
+
+    The parent hashes one read of the policy; the builder seals its own. If the
+    two disagree on whether the entry is a loadable regular file, the parent
+    compares one document and the build seals another, so every case here asks
+    both. The reparse case is stubbed on BOTH sides -- the reader's handle
+    attributes and the builder's ``_file_details`` -- because it is the same
+    question asked of two implementations.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.iso_policy = _materialize_policy("launcher-policy-iso.json", self.base)
+        try:
+            import build_native_launcher
+        except Exception as error:  # the builder binds kernel32 at import
+            self.skipTest(f"no builder on this host: {error}")
+        self.builder = build_native_launcher
+
+    def _refused(self, action: Any) -> bool:
+        try:
+            action()
+        except (OSError, ValueError):
+            return True
+        return False
+
+    def _decisions(self, path: Path) -> tuple[bool, bool]:
+        """(the renewal's answer, the builder's answer): True means refused."""
+        ours = self._refused(lambda: renewal._read_policy_bytes(path))
+        theirs = self._refused(
+            lambda: self.builder.load_launcher_policy_source(path)
+        )
+        return ours, theirs
+
+    def _reparse_stat(self, path: Path) -> Any:
+        info = os.lstat(path)
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_nlink=1,
+            st_file_attributes=int(getattr(info, "st_file_attributes", 0) | 0x400),
+        )
+
+    def test_a_regular_policy_is_accepted_by_both(self) -> None:
+        self.assertEqual(self._decisions(self.iso_policy), (False, False))
+        self.assertEqual(
+            renewal._read_policy_bytes(self.iso_policy), self.iso_policy.read_bytes()
+        )
+
+    def test_a_missing_policy_is_refused_by_both(self) -> None:
+        self.assertEqual(
+            self._decisions(self.base / "absent-policy.json"), (True, True)
+        )
+
+    def test_a_directory_is_refused_by_both(self) -> None:
+        directory = self.base / "policy-directory"
+        directory.mkdir()
+        self.assertEqual(self._decisions(directory), (True, True))
+
+    def test_a_symlinked_policy_is_refused_by_both(self) -> None:
+        link = self.base / "linked-policy.json"
+        try:
+            os.symlink(self.iso_policy, link)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"this host refuses to create a symlink: {error}")
+        self.assertEqual(self._decisions(link), (True, True))
+
+    def test_a_reparse_point_is_refused_by_both(self) -> None:
+        reparse = {
+            "reparse_tag": 0xA0000003,
+            "links": 1,
+            "directory": False,
+            "delete_pending": False,
+        }
+        with patch.object(
+            renewal, "_policy_handle_attributes", return_value=reparse
+        ), patch.object(
+            renewal, "_policy_stat", side_effect=self._reparse_stat
+        ), patch.object(
+            self.builder, "_file_details", return_value={"reparse_tag": 0xA0000003}
+        ):
+            self.assertEqual(self._decisions(self.iso_policy), (True, True))
+
+    @unittest.skipUnless(os.name == "nt", "the handle is a Windows question")
+    def test_the_bytes_come_from_the_handle_that_was_checked(self) -> None:
+        # The lexical look is clean here: only the handle can refuse, and it is
+        # the same handle the bytes would be read from (one open, not two).
+        reparse = {
+            "reparse_tag": 0xA0000003,
+            "links": 1,
+            "directory": False,
+            "delete_pending": False,
+        }
+        self.assertFalse(renewal._policy_source_not_regular(self.iso_policy))
+        with patch.object(
+            renewal, "_policy_handle_attributes", return_value=reparse
+        ), patch.object(
+            renewal, "_open_policy_handle", wraps=renewal._open_policy_handle
+        ) as opened:
+            with self.assertRaises(ValueError) as caught:
+                renewal._read_policy_bytes(self.iso_policy)
+        self.assertEqual(str(caught.exception), "policy_source_not_regular")
+        self.assertEqual(opened.call_count, 1)
+
+
 class EmptyTokenTest(_Base):
     """(d) "" is a refusal token, not silence."""
+
+    def test_the_bare_call_names_a_refusal_too(self) -> None:
+        # No keyword at all: the default must still be a token, never [].
+        self.assertEqual(renewal._tokens(""), ["answer_invalid"])
+        self.assertEqual(renewal._tokens(42), ["answer_invalid"])
+        # The pass cases are still the pass cases.
+        self.assertEqual(renewal._tokens(None), [])
+        self.assertEqual(renewal._tokens([]), [])
 
     def test_the_empty_string_names_the_invalid_token(self) -> None:
         self.assertEqual(renewal._tokens("", invalid="build_contract_invalid"), [
