@@ -1022,6 +1022,26 @@ class UiMenuEnforceTest(unittest.TestCase):
         self.assertIsNone(ns["m_MCPMapMenu"])
         self.assertFalse(ns["UiMenuCensusActive"]())
 
+    def test_maintain_after_map_replacement_preserves_foreign_input(self) -> None:
+        ns, ui, mission, old_map = _map_close_model(self.source, "effective")
+        replacement = _LeaseMapMenu(ui, "effective")
+        ui.open_map = replacement
+
+        # The old mark is stale, not authority to change the replacement.
+        # A later lease stop must not claim or close the replacement either.
+        ns["MaintainMCPMapMenu"]()
+        ns["StopLeaseCloseMap"]()
+        ns["MaintainMCPMapMenu"]()
+
+        self.assertIsNone(ns["m_MCPMapMenu"])
+        self.assertFalse(ns["UiMenuCensusActive"]())
+        self.assertIs(ui.open_map, replacement)
+        self.assertEqual(old_map.close_calls, 0)
+        self.assertEqual(replacement.close_calls, 0)
+        self.assertTrue(mission.exclude_active)
+        self.assertTrue(mission.restriction_active)
+        self.assertEqual(mission.removed, [])
+
     def test_explicit_close_keeps_mark_until_find_menu_drops_it_executed(self) -> None:
         # P2 (r5): the same three closes through DispatchUiMenuSet's
         # real close block.
