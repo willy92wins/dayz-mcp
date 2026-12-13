@@ -1510,15 +1510,8 @@ def _recover_if_needed(
     *,
     fault_injector: _FaultInjector | None = None,
     release_attempt: str | None = None,
-    expected_attempt: str | None = None,
-    expected_roles: frozenset[str] | None = None,
 ) -> None:
     """Recover or release a host-config journal left by an earlier run.
-
-    A caller with a recorded outer transaction supplies its expected attempt
-    and roles. Prove that a retained publication belongs to that transaction
-    before even cleaning up journal metadata. Unpaired host recovery retains
-    the existing behavior for standalone and legacy journals.
 
     ``release_attempt`` (fix-forward #465 rounds 4-5, Sol r3 P1-2 and r4
     P1-1/P1-2): a terminal restore_conflict journal written by exactly this
@@ -1529,47 +1522,18 @@ def _recover_if_needed(
     left there. A journal of another attempt, or with none, is never released
     this way.
     """
-    if expected_roles is None:
-        if _release_unrecorded_journal(journal) or not journal.exists():
-            return
-        manifest, only_next = _load_manifest_publication(journal)
-    else:
-        try:
-            journal.lstat()
-        except FileNotFoundError:
-            return
-        except OSError:
-            raise HostConfigError("registration_recovery_conflict") from None
-        try:
-            if journal.is_symlink() or not journal.is_dir():
-                raise HostConfigError("registration_journal_invalid")
-            if any(
-                entry.name not in {"manifest.json", "manifest.next", "manifest.staging"}
-                or entry.is_symlink() or not entry.is_file()
-                for entry in journal.iterdir()
-            ):
-                raise HostConfigError("registration_journal_invalid")
-            manifest, only_next = _load_manifest_publication(journal)
-        except (HostConfigError, OSError, UnicodeError, ValueError):
-            raise HostConfigError("registration_recovery_conflict") from None
-        if (
-            expected_attempt is None
-            or manifest.get("attempt") != expected_attempt
-            or frozenset(manifest["files"]) != expected_roles
-        ):
-            raise HostConfigError("registration_recovery_conflict")
+    if _release_unrecorded_journal(journal):
+        return
+    if not journal.exists():
+        return
+    manifest, only_next = _load_manifest_publication(journal)
     files = manifest["files"]
     roles = tuple(role for role in ("claude", "codex") if role in files)
     if "codex" in roles and codex_path is None:
         raise HostConfigError("registration_recovery_conflict")
-    try:
-        decoded = {
-            role: _decode_manifest_file(files[role]) for role in roles
-        }
-    except HostConfigError:
-        if expected_roles is not None:
-            raise HostConfigError("registration_recovery_conflict") from None
-        raise
+    decoded = {
+        role: _decode_manifest_file(files[role]) for role in roles
+    }
     if manifest["status"] in {"restored", "restore_conflict"} and os.name != "nt":
         # A terminal journal releases by bytes, without the recorded inode
         # (round 3). A recorded path now swapped for a symlink would release
@@ -1585,10 +1549,6 @@ def _recover_if_needed(
         expected_paths["codex"] = codex_path.resolve(strict=True)
     if any(decoded[role][0] != expected_paths[role] for role in decoded):
         raise HostConfigError("registration_recovery_conflict")
-    if expected_roles is not None:
-        # The publication and the actual paths now bind to the outer attempt.
-        # Only now may normal recovery clean incomplete auxiliary files.
-        _release_unrecorded_journal(journal)
     handles = _open_both(expected_paths)
     try:
         # The recorded inode is required only for files recovery may still

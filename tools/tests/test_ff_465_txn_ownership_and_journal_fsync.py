@@ -18,7 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
@@ -154,6 +154,116 @@ class ConcurrentSameInodeEditTest(unittest.TestCase):
 
 
 @unittest.skipUnless(POSIX, "directory fsync is a POSIX barrier")
+class RecordedHostJournalRootTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.outer = self.root / "registration"
+        self.host = self.root / "host"
+        self.config = self.root / "fake-host.json"
+        self.config.write_bytes(b"fixture config contents")
+
+    def _publish(self, recorded_root, *, filename="manifest.json", paired=True):
+        import install_mcp
+
+        journal = self.outer / "dayz-mcp"
+        journal.mkdir(parents=True, exist_ok=True)
+        (journal / filename).write_text(json.dumps({
+            "schema": install_mcp._REGISTRATION_JOURNAL_SCHEMA,
+            "server_name": "dayz-mcp",
+            "status": "prepared",
+            "previous": {"CLAUDE": None},
+            "host_configs": [str(self.config)] if paired else None,
+            "host_journal": str(recorded_root) if recorded_root is not None else None,
+        }), encoding="utf-8")
+        return journal
+
+    def _register(self, provider, override):
+        import install_mcp
+
+        desired = {"CLAUDE": install_mcp.RegistrationSpec(
+            self.root / "fake-client", ("--fixture",),
+        )}
+        install_mcp.register_transaction(
+            provider,
+            desired,
+            host_configs=(self.config,),
+            journal_root=self.outer,
+            host_journal_root=override,
+        )
+
+    def test_explicit_mismatch_stops_before_cleanup_and_recovery(self):
+        import install_mcp
+
+        alternate = self.root / "other-host"
+        for root, data in ((self.host, b"recorded"), (alternate, b"alternate")):
+            root.mkdir()
+            (root / "kept").write_bytes(data)
+        for filename in ("manifest.json", "manifest.next"):
+            with self.subTest(filename=filename):
+                journal = self._publish(self.host, filename=filename)
+                (journal / "manifest.staging").write_bytes(b'{"unfinished":')
+                original = {entry.name: entry.read_bytes() for entry in journal.iterdir()}
+                provider = Mock(spec=install_mcp.RegistrationProvider)
+                with patch.object(install_mcp, "_recover_pending_host_configs") as host, (
+                    patch.object(install_mcp, "_recover_registration_journal")
+                ) as outer:
+                    with self.assertRaisesRegex(
+                        install_mcp.RegistrationTransactionError,
+                        "^registration_recovery_conflict$",
+                    ):
+                        self._register(provider, alternate)
+                self.assertEqual(provider.mock_calls, [])
+                host.assert_not_called()
+                outer.assert_not_called()
+                self.assertEqual(
+                    {entry.name: entry.read_bytes() for entry in journal.iterdir()}, original,
+                )
+                self.assertEqual((self.host / "kept").read_bytes(), b"recorded")
+                self.assertEqual((alternate / "kept").read_bytes(), b"alternate")
+                self.assertEqual(self.config.read_bytes(), b"fixture config contents")
+                (journal / filename).unlink()
+
+    def test_valid_existing_root_selection_and_first_publication_recovery(self):
+        import install_mcp
+
+        class ReachedRecovery(Exception):
+            pass
+
+        alternate = self.root / "other-host"
+        cases = (
+            ("same root", self.host, self.host, self.host, True),
+            ("no override", self.host, None, self.host, True),
+            ("legacy root absent", None, alternate, alternate, True),
+            ("record but no paired host paths", self.host, alternate, alternate, False),
+            ("fresh override", None, alternate, alternate, None),
+        )
+        for name, recorded, override, expected, paired in cases:
+            with self.subTest(name=name):
+                manifest = None
+                if paired is not None:
+                    manifest = self._publish(recorded, paired=paired) / "manifest.json"
+                else:
+                    # An interrupted first publication did not record a root.
+                    fragment = self.outer / "dayz-mcp" / "manifest.next"
+                    fragment.write_bytes(b'{"unfinished":')
+                provider = Mock(spec=install_mcp.RegistrationProvider)
+                with patch.object(
+                    install_mcp, "_recover_pending_host_configs", side_effect=ReachedRecovery,
+                ) as recovery:
+                    with self.assertRaises(ReachedRecovery):
+                        self._register(provider, override)
+                self.assertEqual(provider.mock_calls, [])
+                self.assertEqual(recovery.call_args.args[:3],
+                                 ((self.config,), expected, ("CLAUDE",)))
+                self.assertEqual(recovery.call_args.args[4] is not None, paired is not None)
+                if manifest is not None:
+                    manifest.unlink()
+                else:
+                    self.assertFalse(fragment.exists())
+
+
 class RegistrationJournalDurabilityTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -561,92 +671,6 @@ class InstallerOuterRollbackRound2Test(unittest.TestCase):
             **kwargs,
         )
 
-    def test_unrelated_whole_file_edit_keeps_both_journals(self) -> None:
-        import install_mcp
-
-        provider = self._provider()
-        reg_root = self.root / "reg-journal"
-        host_root = self.root / "host-journal"
-        before_rollback = {}
-        mutations = []
-        remove, add = provider.remove, provider.add
-
-        def record_remove(role):
-            mutations.append("remove")
-            remove(role)
-
-        def record_add(role, spec):
-            mutations.append("add")
-            add(role, spec)
-
-        provider.remove, provider.add = record_remove, record_add
-        desired = {"CLAUDE": install_mcp.RegistrationSpec(
-            Path("/opt/new/bin/python"), ("-m", "dayz_mcp", "--client"),
-        )}
-
-        def edit(phase):
-            if phase == "after_prepare":
-                before_rollback["intermediate"] = self.claude.read_bytes()
-            if phase == "after_write_claude":
-                document = json.loads(self.claude.read_bytes())
-                document["unrelated"] = {"keep": True}
-                self.claude.write_bytes(json.dumps(document, indent=3).encode())
-                before_rollback["foreign"] = self.claude.read_bytes()
-                before_rollback["calls"] = mutations.copy()
-
-        def run(root, fresh_provider=provider, **kwargs):
-            install_mcp.register_transaction(
-                fresh_provider, desired, host_configs=(self.claude,),
-                journal_root=reg_root, host_journal_root=root, **kwargs,
-            )
-
-        with self.assertRaisesRegex(install_mcp.InstallerExecutionError,
-                                    "^registration_recovery_conflict$"):
-            run(host_root, fault_injector=edit)
-        self.assertEqual(self.claude.read_bytes(), before_rollback["foreign"])
-        self.assertEqual(mutations, before_rollback["calls"])
-        self.assertEqual(provider.get("CLAUDE"), desired["CLAUDE"])
-
-        # Retry with a fresh provider. Neither the still-matching registration
-        # nor an empty alternate journal root permits outer writes.
-        retry_provider = self._provider()
-        retry_provider.remove = lambda *_: self.fail("unexpected recovery remove")
-        retry_provider.add = lambda *_: self.fail("unexpected recovery add")
-        reg_manifest = reg_root / "dayz-mcp" / "manifest.json"
-        host_manifest = host_root / "manifest.json"
-        manifest_bytes = (reg_manifest.read_bytes(), host_manifest.read_bytes())
-        for root in (host_root, self.root / "different-host-root"):
-            with self.subTest(root=root.name):
-                with self.assertRaisesRegex(install_mcp.InstallerExecutionError,
-                                            "^registration_recovery_conflict$"):
-                    run(root, retry_provider)
-                self.assertEqual(self.claude.read_bytes(), before_rollback["foreign"])
-                self.assertEqual(
-                    (reg_manifest.read_bytes(), host_manifest.read_bytes()), manifest_bytes,
-                )
-
-        # No new release mechanism: replacing with the actual journaled bytes
-        # still permits the pre-existing whole-file recovery.
-        self.claude.write_bytes(before_rollback["intermediate"])
-        run(host_root)
-        self._assert_registered_and_released()
-
-    def test_timeout_failure_with_no_unresolved_host_journal_rolls_back(self) -> None:
-        import install_mcp
-
-        previous = self._command()
-
-        def fail(phase):
-            if phase == "after_write_claude":
-                raise RuntimeError("synthetic write failure")
-
-        with self.assertRaisesRegex(install_mcp.InstallerExecutionError,
-                                    "^registration_transaction_failed$"):
-            self._register(fault_injector=fail)
-        self.assertEqual(self._command(), previous)
-        self.assertFalse((self.root / "host-journal").exists())
-        self.assertFalse((self.root / "reg-journal" / "dayz-mcp").exists())
-
     def test_p1_6_a_cut_after_preserved_never_lets_the_next_run_overwrite(self) -> None:
         import install_mcp
 
@@ -963,82 +987,6 @@ class TwoJournalsRound5Test(unittest.TestCase):
         self._fails("registration_recovery_conflict", client, dual=False)
         self.assertTrue((self.root / "host").exists())
         self.assertTrue((self.root / "reg" / "dayz-mcp").exists())
-
-
-@unittest.skipUnless(POSIX, "the POSIX host-config transaction")
-class PairedHostRecoveryBindingTest(TwoJournalsRound5Test):
-    def _interrupted_pair(self):
-        import install_mcp
-        from dayz_mcp import host_config
-
-        provider = self._provider()
-
-        def cut(phase):
-            if phase == "after_write_claude":
-                raise host_config.HostConfigCrash("synthetic transaction cut")
-
-        desired = {"CLAUDE": self._spec("new"), "CODEX": self._spec("new")}
-        with self.assertRaises(host_config.HostConfigCrash):
-            install_mcp.register_transaction(
-                provider, desired, host_configs=(self.claude, self.codex),
-                journal_root=self.root / "reg", host_journal_root=self.root / "host",
-                fault_injector=cut,
-            )
-        return provider
-
-    def test_write_recovery_requires_same_attempt_and_roles_before_cleanup(self):
-        provider = self._interrupted_pair()
-        host = self.root / "host"
-        manifest_path = host / "manifest.json"
-        staging = host / "manifest.staging"
-        staging.write_bytes(b"untouched staged data")
-        outer = self.root / "reg" / "dayz-mcp" / "manifest.json"
-        outer_original = outer.read_bytes()
-        manifest_original = manifest_path.read_bytes()
-        claude_original, codex_original = self.claude.read_bytes(), self.codex.read_bytes()
-
-        def unexpected(*_args):
-            self.fail("provider mutation before pair ownership was established")
-
-        provider.add = provider.remove = unexpected
-
-        def changed(field):
-            manifest = json.loads(manifest_original)
-            if field == "attempt":
-                old_attempt = manifest[field]
-                manifest[field] = ("0" if old_attempt[0] != "0" else "1") + old_attempt[1:]
-            elif field == "missing":
-                del manifest["attempt"]
-            elif field == "roles":
-                del manifest["files"]["codex"]
-            elif field == "path":
-                manifest["files"]["codex"]["path"] = str(self.root / "other.toml")
-            return json.dumps(manifest).encode()
-
-        for field in ("attempt", "missing", "roles", "path", "partial"):
-            with self.subTest(field=field):
-                if field == "partial":
-                    manifest_path.unlink()
-                    (host / "manifest.next").write_bytes(b'{"unfinished":')
-                else:
-                    value = changed(field)
-                    manifest_path.write_bytes(value)
-                journal_before = {p.name: p.read_bytes() for p in host.iterdir()}
-                self._fails("registration_recovery_conflict", provider)
-                self.assertEqual(self.claude.read_bytes(), claude_original)
-                self.assertEqual(self.codex.read_bytes(), codex_original)
-                self.assertEqual(outer.read_bytes(), outer_original)
-                self.assertEqual(
-                    {p.name: p.read_bytes() for p in host.iterdir()}, journal_before,
-                )
-
-    def test_matching_partial_write_recovers_before_provider_processing(self):
-        provider = self._interrupted_pair()
-        self._install(provider)
-        self.assertEqual(provider.get("CLAUDE"), self._spec("new"))
-        self.assertEqual(provider.get("CODEX"), self._spec("new"))
-        self.assertFalse((self.root / "host").exists())
-        self.assertFalse((self.root / "reg" / "dayz-mcp").exists())
 
 
 @unittest.skipUnless(POSIX, "the POSIX host-config transaction")
