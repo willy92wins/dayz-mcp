@@ -14,7 +14,7 @@ import time
 import unittest
 
 from dayz_mcp.mcp_supervisor import Supervisor
-from tests.test_mcp_supervisor import FakeWorker, _HostStream, reload_call, result_text
+from tests.supervisor_helpers import FakeWorker, _HostStream, reload_call, result_text
 
 
 class WakeDuringRecycleTest(unittest.TestCase):
