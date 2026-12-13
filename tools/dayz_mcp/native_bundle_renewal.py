@@ -679,7 +679,7 @@ def _run_build(
 ) -> int:
     """Run the real builder offline and reproducibly, in a subprocess.
 
-    Same order the README documents for a human, with isolation and a timeout.
+    Same order docs/INSTALL.md documents for a human, with isolation and a timeout.
     The output it publishes is the canonical bundle of that tools tree, and a
     failed build leaves the previous bundle intact (_publish_bundle).
     """

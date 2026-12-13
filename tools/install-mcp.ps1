@@ -4,18 +4,27 @@
 
 .DESCRIPTION
   Without -Register the script installs the venv and prints the registration
-  commands. -Register adds dayz-mcp for Claude Code and Codex only when neither
-  client already has that server. The check reads each CLI's stdout and stderr
-  separately: "not found" is on stderr. If a registration exists, or the check
-  is missing or unreadable, the script stops and does not remove it. A new
-  install never removes a name. It probes again immediately before delegating.
-  The registration itself is `install_mcp.py --register` (one lock, journal and
-  recovery). -ReplaceExistingRegistration is the only path that passes
+  commands. -Register adds dayz-mcp for the clients it finds — Claude Code,
+  Codex, or both — and -Clients claude|codex|claude,codex selects explicitly.
+  The check reads each selected CLI's stdout and stderr separately: "not found"
+  is on stderr. If a registration exists, or the check is missing or
+  unreadable, the script stops and does not remove it. A client that is not
+  registered is named with the reason. A new install never removes a name. It
+  probes again immediately before delegating. The registration itself is
+  `install_mcp.py --register` (one lock, journal and recovery).
+  -ReplaceExistingRegistration is the only path that passes
   --allow-option-removal, and only when a registration is present.
 
 .PARAMETER Register
-  Add dayz-mcp when Claude and Codex do not already have it, by running
-  install_mcp.py --register. Does not remove an existing registration.
+  Add dayz-mcp for the installed clients by running install_mcp.py --register.
+  Stops when none is installed, or when -Clients names a client that is not.
+  Does not remove an existing registration.
+
+.PARAMETER Clients
+  Comma-separated clients to register: claude, codex or claude,codex. The
+  default is auto: every client found on this machine. A client named here
+  that is not installed refuses with `registration check failed for <client>:
+  command missing`; no client found at all refuses with installer_no_clients.
 
 .PARAMETER ReplaceExistingRegistration
   With -Register, delegate with --allow-option-removal when a registration is
@@ -36,6 +45,7 @@ param(
   [switch]$SkipKnowledgePack,
   [switch]$ClaudeNoProgressiveDisclosure,
   [switch]$NoSupervised,
+  [string[]]$Clients = @(),
   [string]$Instance = "",
   [string]$GamePath = "",
   [switch]$ValidateOnly,
@@ -58,6 +68,37 @@ function Exit-DayZMcpSelector {
   [Console]::Error.WriteLine($Code)
   exit 1
 }
+
+# -Clients claude,codex / -Clients "codex" / -Clients auto. No value means
+# "whichever are found". Canonical order keeps the delegated argv stable.
+function ConvertTo-DayZMcpClientList {
+  param([string[]]$Values)
+  $tokens = @()
+  foreach ($value in @($Values)) {
+    $text = ([string]$value).Trim()
+    if ($text -eq '') { continue }
+    foreach ($part in ($text -split ',')) {
+      $name = $part.Trim().ToLowerInvariant()
+      if ($name -eq '') { Exit-DayZMcpSelector 'invalid_clients' }
+      if ($name -eq 'auto' -or $name -eq 'claude' -or $name -eq 'codex') {
+        $tokens += $name
+        continue
+      }
+      Exit-DayZMcpSelector 'invalid_clients'
+    }
+  }
+  if ($tokens -contains 'auto') {
+    # auto is the whole value or nothing, as in _normalize_clients.
+    if (@($tokens).Count -ne 1) { Exit-DayZMcpSelector 'invalid_clients' }
+    return @()
+  }
+  if (($tokens -contains 'claude') -and ($tokens -contains 'codex')) {
+    return @('claude', 'codex')
+  }
+  return @($tokens | Select-Object -Unique)
+}
+
+$RequestedClients = @(ConvertTo-DayZMcpClientList $Clients)
 
 # Same rules as dayz_mcp.server_cli.validate_entry_selector. Glued
 # -Instance= / --instance= forms do not bind to $Instance; they remain here.
@@ -679,13 +720,88 @@ function Resolve-DayZMcpNativeClientExecutable {
   return ''
 }
 
+function Test-DayZMcpClientInstalled {
+  param([ValidateSet('claude', 'codex')][string]$Client)
+  if ($Client -eq 'claude') {
+    $names = @('claude')
+  } else {
+    $names = @('codex', 'codex.cmd')
+  }
+  foreach ($name in $names) {
+    if (Get-Command $name -ErrorAction SilentlyContinue) { return $true }
+  }
+  return $false
+}
+
+# The clients this run registers, and why the others are left out. An
+# explicitly requested client that is not installed refuses with the
+# pre-check message; an empty selection refuses with installer_no_clients.
+function Resolve-DayZMcpClientSelection {
+  $explicit = @($RequestedClients)
+  $selected = @()
+  $skipped = @()
+  foreach ($client in @('claude', 'codex')) {
+    $label = if ($client -eq 'claude') { 'Claude' } else { 'Codex' }
+    $installed = Test-DayZMcpClientInstalled -Client $client
+    if ($explicit.Count -gt 0 -and -not ($explicit -contains $client)) {
+      $skipped += @{ Client = $client; Label = $label; Reason = 'not requested' }
+      continue
+    }
+    if ($installed) {
+      $selected += $client
+      continue
+    }
+    if ($explicit.Count -gt 0) {
+      [Console]::Error.WriteLine("registration check failed for ${label}: command missing")
+      exit 1
+    }
+    $skipped += @{ Client = $client; Label = $label; Reason = 'command not found' }
+  }
+  if ($selected.Count -eq 0) {
+    [Console]::Error.WriteLine('installer_no_clients')
+    exit 2
+  }
+  return @{ Selected = $selected; Skipped = $skipped }
+}
+
+# The native x64 executable of every selected client. A client that was found
+# but cannot be resolved as a native executable refuses by name.
+function Resolve-DayZMcpSelectedExecutables {
+  param([string[]]$Selected)
+  $executables = @{}
+  foreach ($client in @($Selected)) {
+    $exe = Resolve-DayZMcpNativeClientExecutable -Role $client
+    if (-not $exe) {
+      [Console]::Error.WriteLine('installer_cli_not_native_exe')
+      exit 2
+    }
+    $executables[$client] = $exe
+  }
+  return $executables
+}
+
+# A client that this run does not register is never probed.
+function Get-SelectedClientProbe {
+  param(
+    [ValidateSet('claude', 'codex')][string]$Client,
+    [string[]]$SelectedClients,
+    [string]$ServerName = 'dayz-mcp'
+  )
+  if (@($SelectedClients) -notcontains $Client) { return $null }
+  return Get-ClientRegistrationProbe -Client $Client -ServerName $ServerName
+}
+
 function Get-ClientRegistrationProbe {
   param(
     [ValidateSet('claude', 'codex')][string]$Client,
     [string]$ServerName = 'dayz-mcp'
   )
-  $commandName = if ($Client -eq 'claude') { 'claude' } else { 'codex.cmd' }
-  $command = Get-Command $commandName -ErrorAction SilentlyContinue
+  $commandNames = if ($Client -eq 'claude') { @('claude') } else { @('codex.cmd', 'codex') }
+  $command = $null
+  foreach ($commandName in $commandNames) {
+    $command = Get-Command $commandName -ErrorAction SilentlyContinue
+    if ($command) { break }
+  }
   if (-not $command) {
     return @{
       Client = $Client
@@ -797,11 +913,16 @@ function Get-RegistrationReplaceDecision {
     }
     return @{ Name = $Name; Kind = 'unreadable'; Detail = "${Name}: exit code $exitCode" }
   }
-  $claudeResult = & $classify 'Claude' 'claude' $Claude
-  $codexResult = & $classify 'Codex' 'codex' $Codex
+  if ($null -eq $Claude -and $null -eq $Codex) {
+    return @{ Action = 'proceed'; Reason = ''; AllowOptionRemoval = $false }
+  }
+  $claudeResult = $null
+  $codexResult = $null
+  if ($null -ne $Claude) { $claudeResult = & $classify 'Claude' 'claude' $Claude }
+  if ($null -ne $Codex) { $codexResult = & $classify 'Codex' 'codex' $Codex }
   $unreadable = @()
-  if ($claudeResult.Kind -eq 'unreadable') { $unreadable += $claudeResult }
-  if ($codexResult.Kind -eq 'unreadable') { $unreadable += $codexResult }
+  if ($null -ne $claudeResult -and $claudeResult.Kind -eq 'unreadable') { $unreadable += $claudeResult }
+  if ($null -ne $codexResult -and $codexResult.Kind -eq 'unreadable') { $unreadable += $codexResult }
   if ($unreadable.Count) {
     $detail = ($unreadable | ForEach-Object { $_.Detail }) -join '; '
     return @{
@@ -810,8 +931,8 @@ function Get-RegistrationReplaceDecision {
     }
   }
   $present = @()
-  if ($claudeResult.Kind -eq 'present') { $present += $claudeResult }
-  if ($codexResult.Kind -eq 'present') { $present += $codexResult }
+  if ($null -ne $claudeResult -and $claudeResult.Kind -eq 'present') { $present += $claudeResult }
+  if ($null -ne $codexResult -and $codexResult.Kind -eq 'present') { $present += $codexResult }
   if ($present.Count -and -not $ReplaceExistingRegistration) {
     $names = ($present | ForEach-Object { $_.Name }) -join ' and '
     return @{
@@ -841,7 +962,8 @@ function Get-DayZMcpInstallerRegisterArguments {
   param(
     [bool]$AllowOptionRemoval,
     [string]$ClaudeExe,
-    [string]$CodexExe
+    [string]$CodexExe,
+    [string]$ClientsText
   )
   $installer = Join-Path $ToolsRoot 'install_mcp.py'
   $timeout = "$IdleTimeoutSeconds"
@@ -851,10 +973,11 @@ function Get-DayZMcpInstallerRegisterArguments {
     '--skip-knowledge-pack',
     '--port', "$Port",
     '--keyfile', $KeyFile,
-    '--idle-timeout-seconds', $timeout,
-    '--claude-exe', $ClaudeExe,
-    '--codex-exe', $CodexExe
+    '--idle-timeout-seconds', $timeout
   )
+  if ($ClientsText -ne '') { $argv += @('--clients', $ClientsText) }
+  if ($ClaudeExe -ne '') { $argv += @('--claude-exe', $ClaudeExe) }
+  if ($CodexExe -ne '') { $argv += @('--codex-exe', $CodexExe) }
   if ($Instance -ne '') { $argv += @('--instance', $Instance) }
   if ($GamePath -ne '') { $argv += @('--game-path', $GamePath) }
   if ($ServerProfiles -ne '') { $argv += @('--server-profiles', $ServerProfiles) }
@@ -897,15 +1020,28 @@ function Submit-DayZMcpRegistration {
     [string]$Python,
     [bool]$AllowOptionRemoval,
     [string]$ClaudeExe,
-    [string]$CodexExe
+    [string]$CodexExe,
+    [string]$ClientsText
   )
-  $argv = Get-DayZMcpInstallerRegisterArguments -AllowOptionRemoval:$AllowOptionRemoval -ClaudeExe $ClaudeExe -CodexExe $CodexExe
+  $argv = Get-DayZMcpInstallerRegisterArguments -AllowOptionRemoval:$AllowOptionRemoval -ClaudeExe $ClaudeExe -CodexExe $CodexExe -ClientsText $ClientsText
   return Invoke-DayZMcpInstallerRegister -Python $Python -Arguments $argv
 }
 
 function Exit-DayZMcpRegistrationResult {
   param($Result)
-  if ($Result.Stdout) { Write-Host $Result.Stdout }
+  if ($Result.Stdout) {
+    Write-Host $Result.Stdout
+    try {
+      $summary = $Result.Stdout | ConvertFrom-Json
+      foreach ($warning in @($summary.warnings)) {
+        if ($warning -and $warning.code) {
+          [Console]::Error.WriteLine("warning: $($warning.code): $($warning.detail)")
+        }
+      }
+    } catch {
+      # Not the registration summary: print it and move on.
+    }
+  }
   if ($Result.ExitCode -eq 0) { return }
   if ($Result.Stderr) { [Console]::Error.WriteLine($Result.Stderr) }
   if ($Result.Token) { [Console]::Error.WriteLine($Result.Token) }
@@ -917,13 +1053,12 @@ if ($ValidateRegisterInvocation) {
     [Console]::Error.WriteLine('registration_seam_required')
     exit 2
   }
-  $claudeExe = Resolve-DayZMcpNativeClientExecutable -Role claude
-  $codexExe = Resolve-DayZMcpNativeClientExecutable -Role codex
-  if (-not $claudeExe -or -not $codexExe) {
-    [Console]::Error.WriteLine('installer_cli_not_native_exe')
-    exit 2
+  $selection = Resolve-DayZMcpClientSelection
+  foreach ($skip in @($selection.Skipped)) {
+    Write-Host "skipping $($skip.Label): $($skip.Reason)"
   }
-  $registerResult = Submit-DayZMcpRegistration -Python (Join-Path $VenvDir 'Scripts\python.exe') -AllowOptionRemoval:([bool]$ReplaceExistingRegistration) -ClaudeExe $claudeExe -CodexExe $codexExe
+  $exeMap = Resolve-DayZMcpSelectedExecutables -Selected $selection.Selected
+  $registerResult = Submit-DayZMcpRegistration -Python (Join-Path $VenvDir 'Scripts\python.exe') -AllowOptionRemoval:([bool]$ReplaceExistingRegistration) -ClaudeExe ([string]$exeMap['claude']) -CodexExe ([string]$exeMap['codex']) -ClientsText ($selection.Selected -join ',')
   Exit-DayZMcpRegistrationResult $registerResult
   exit 0
 }
@@ -1070,31 +1205,32 @@ $mcpJson = @{
 Write-Host $mcpJson
 
 if ($Register) {
-  $registrationDecision = Get-RegistrationReplaceDecision -Claude (Get-ClientRegistrationProbe -Client claude -ServerName $ServerName) -Codex (Get-ClientRegistrationProbe -Client codex -ServerName $ServerName) -ReplaceExistingRegistration:([bool]$ReplaceExistingRegistration)
+  $selection = Resolve-DayZMcpClientSelection
+  $SelectedClients = @($selection.Selected)
+  foreach ($skip in @($selection.Skipped)) {
+    Write-Host "skipping $($skip.Label): $($skip.Reason)"
+  }
+  $registrationDecision = Get-RegistrationReplaceDecision -Claude (Get-SelectedClientProbe -Client claude -SelectedClients $SelectedClients -ServerName $ServerName) -Codex (Get-SelectedClientProbe -Client codex -SelectedClients $SelectedClients -ServerName $ServerName) -ReplaceExistingRegistration:([bool]$ReplaceExistingRegistration)
   if ($registrationDecision.Action -ne 'proceed') {
     throw $registrationDecision.Reason
   }
   Write-Host ""
-  Write-Host "registering dayz-mcp with Claude Code and Codex"
+  Write-Host "registering dayz-mcp with $(($SelectedClients | ForEach-Object { if ($_ -eq 'claude') { 'Claude Code' } else { 'Codex' } }) -join ' and ')"
   # The probes above can go stale before the installer lock. On a new install,
   # look again. Option removal is only for a registration that is present.
   if (-not $ReplaceExistingRegistration) {
-    $registrationDecision = Get-RegistrationReplaceDecision -Claude (Get-ClientRegistrationProbe -Client claude -ServerName $ServerName) -Codex (Get-ClientRegistrationProbe -Client codex -ServerName $ServerName) -ReplaceExistingRegistration:$false
+    $registrationDecision = Get-RegistrationReplaceDecision -Claude (Get-SelectedClientProbe -Client claude -SelectedClients $SelectedClients -ServerName $ServerName) -Codex (Get-SelectedClientProbe -Client codex -SelectedClients $SelectedClients -ServerName $ServerName) -ReplaceExistingRegistration:$false
     if ($registrationDecision.Action -ne 'proceed') {
       throw $registrationDecision.Reason
     }
   }
-  $claudeExe = Resolve-DayZMcpNativeClientExecutable -Role claude
-  $codexExe = Resolve-DayZMcpNativeClientExecutable -Role codex
-  if (-not $claudeExe -or -not $codexExe) {
-    throw "installer_cli_not_native_exe"
-  }
+  $exeMap = Resolve-DayZMcpSelectedExecutables -Selected $SelectedClients
   # DAYZ_MCP_REGISTER_DELEGATE
-  $registerResult = Submit-DayZMcpRegistration -Python $VenvPython -AllowOptionRemoval:([bool]$registrationDecision.AllowOptionRemoval) -ClaudeExe $claudeExe -CodexExe $codexExe
+  $registerResult = Submit-DayZMcpRegistration -Python $VenvPython -AllowOptionRemoval:([bool]$registrationDecision.AllowOptionRemoval) -ClaudeExe ([string]$exeMap['claude']) -CodexExe ([string]$exeMap['codex']) -ClientsText ($SelectedClients -join ',')
   # DAYZ_MCP_REGISTER_DELEGATE_END
   Exit-DayZMcpRegistrationResult $registerResult
-  Write-Host "VERIFY OK: registration delegated to install_mcp.py --register."
+  Write-Host "VERIFY OK: registration delegated to install_mcp.py --register for $($SelectedClients -join ', ')."
 } else {
   Write-Host ""
-  Write-Host "default is registration print-only; rerun with -Register to add dayz-mcp when Claude and Codex do not already have it. An existing registration is left unchanged (a new install does not remove it): re-register with python tools/install_mcp.py --register, or pass -ReplaceExistingRegistration."
+  Write-Host "default is registration print-only; rerun with -Register to add dayz-mcp for Claude Code, Codex, or whichever is installed (-Clients claude,codex selects explicitly). An existing registration is left unchanged (a new install does not remove it): re-register with python tools/install_mcp.py --register, or pass -ReplaceExistingRegistration."
 }

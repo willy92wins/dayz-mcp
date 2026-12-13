@@ -16,7 +16,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 # Floor matches pyproject.toml requires-python; host_config imports tomllib.
 MIN_PYTHON = (3, 11)
@@ -30,7 +30,9 @@ if sys.version_info < MIN_PYTHON:
 from dayz_mcp.host_config import (
     CLAUDE_TIMEOUT_MS,
     CODEX_TIMEOUT_SECONDS,
+    HostConfigError,
     apply_host_timeouts,
+    build_codex_target,
 )
 from dayz_mcp.knowledge_pack import KnowledgePackError, install_knowledge_pack
 
@@ -68,8 +70,11 @@ _NOT_FOUND_FIXTURE_NAME = "installer-not-found-fixtures-v1.json"
 
 
 class InstallerContractError(RuntimeError):
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "", remedy: str = "") -> None:
         self.code = code
+        # A refusal the user resolves by hand: main() prints it next to the
+        # code, like the execution errors that carry one.
+        self.remedy = remedy
         super().__init__(f"{code}: {detail}" if detail else code)
 
 
@@ -173,6 +178,10 @@ class InstallerOptions:
     allow_option_removal: bool = False
     instance_token: str | None = None
     game_path: str | None = None
+    # Which clients to register, lowercase and in ("claude", "codex") order.
+    # None means "whichever are found": every client this installer can resolve
+    # as a native executable.
+    clients: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +277,55 @@ def _codex_present() -> bool:
     Claude alone.
     """
     return shutil.which("codex") is not None or _codex_config_exists()
+
+
+def _claude_config_path() -> Path:
+    return Path.home() / ".claude.json"
+
+
+def _claude_config_exists() -> bool:
+    try:
+        return os.path.lexists(_claude_config_path())
+    except RuntimeError:
+        return False
+
+
+def _claude_present() -> bool:
+    """Claude Code counts as present when its CLI is on PATH or it ran here.
+
+    The mirror of ``_codex_present``: a host may carry Codex only, and then
+    --pin-clis and --register must not demand Claude.
+    """
+    return shutil.which("claude") is not None or _claude_config_exists()
+
+
+_CLIENT_ROLES = {"claude": "CLAUDE", "codex": "CODEX"}
+_ROLE_CLIENTS = {role: client for client, role in _CLIENT_ROLES.items()}
+_CLIENT_ORDER = ("claude", "codex")
+
+
+def _normalize_clients(value: str) -> tuple[str, ...] | None:
+    """Parse ``--clients``. Empty or ``auto`` means "whichever are found"."""
+    text = (value or "").strip()
+    if not text or text.casefold() == "auto":
+        return None
+    requested: list[str] = []
+    for raw in text.split(","):
+        client = raw.strip().casefold()
+        if not client or client not in _CLIENT_ROLES:
+            raise ValueError("invalid_clients")
+        if client not in requested:
+            requested.append(client)
+    return tuple(client for client in _CLIENT_ORDER if client in requested)
+
+
+def _valid_role_set(roles: object) -> bool:
+    """A non-empty subset of the two registration roles."""
+    return (
+        isinstance(roles, (set, frozenset))
+        and bool(roles)
+        and roles <= set(_CLIENT_ROLES.values())
+    )
 
 
 def _native_regular_file(path: Path) -> os.stat_result:
@@ -423,11 +481,12 @@ def load_installer_cli_manifest(path: Path) -> InstallerCliManifest:
     entries = payload.get("entries")
     if not isinstance(entries, dict) or set(entries) != set(_EXPECTED_ROLES):
         raise InstallerContractError("invalid_installer_cli_manifest")
-    validated: dict[str, InstallerCliEntry] = {
-        "CLAUDE": _validate_cli_entry("CLAUDE", entries["CLAUDE"])
-    }
-    if entries["CODEX"] is not None:
-        validated["CODEX"] = _validate_cli_entry("CODEX", entries["CODEX"])
+    if entries["CLAUDE"] is None and entries["CODEX"] is None:
+        raise InstallerContractError("invalid_installer_cli_manifest")
+    validated: dict[str, InstallerCliEntry] = {}
+    for role, value in entries.items():
+        if value is not None:
+            validated[role] = _validate_cli_entry(role, value)
     return InstallerCliManifest(validated)
 
 
@@ -630,28 +689,68 @@ def pin_installer_clis(
     *,
     claude_exe: Path | None = None,
     codex_exe: Path | None = None,
+    clients: tuple[str, ...] | None = None,
     runner: CommandRunner = subprocess.run,
 ) -> list[InstallerCliEntry]:
-    resolved: dict[str, Path] = {
-        "CLAUDE": _resolve_pin_cli("CLAUDE", claude_exe),
-    }
-    include_codex = codex_exe is not None or _codex_present()
-    if include_codex:
+    if clients is None:
+        selected = {
+            role
+            for role, explicit, present in (
+                ("CLAUDE", claude_exe, _claude_present()),
+                ("CODEX", codex_exe, _codex_present()),
+            )
+            if explicit is not None or present
+        }
+    else:
+        selected = {_CLIENT_ROLES[client] for client in clients}
+    if not selected:
+        raise InstallerContractError(
+            "installer_no_clients",
+            "install Claude Code or Codex, or pass --claude-exe / --codex-exe",
+        )
+    resolved: dict[str, Path] = {}
+    if "CLAUDE" in selected:
+        resolved["CLAUDE"] = _resolve_pin_cli("CLAUDE", claude_exe)
+    if "CODEX" in selected:
         resolved["CODEX"] = _resolve_pin_cli("CODEX", codex_exe)
     entries: dict[str, object] = {
-        "CLAUDE": build_installer_cli_entry_payload("CLAUDE", resolved["CLAUDE"]),
-        "CODEX": (
-            build_installer_cli_entry_payload("CODEX", resolved["CODEX"])
-            if "CODEX" in resolved
+        role: (
+            build_installer_cli_entry_payload(role, resolved[role])
+            if role in resolved
             else None
-        ),
+        )
+        for role in ("CLAUDE", "CODEX")
     }
+    # Pinning one client must not delete the other client's pin: the manifest
+    # is also what doctor and the auto mode of a later --register read. Carry
+    # the other entry over when its executable is still there and unchanged.
+    # Read the raw JSON: load_installer_cli_manifest validates every role, and
+    # the role being re-pinned is exactly the one whose hash just drifted.
+    manifest_path = installer_cli_manifest_path()
+    if manifest_path.exists():
+        try:
+            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            payload = None
+        raw_entries = payload.get("entries") if isinstance(payload, dict) else None
+        if isinstance(raw_entries, dict):
+            for role in ("CLAUDE", "CODEX"):
+                if role in selected:
+                    continue
+                raw_entry = raw_entries.get(role)
+                if not isinstance(raw_entry, dict):
+                    continue
+                try:
+                    entry = _validate_cli_entry(role, raw_entry)
+                    entry.revalidate()
+                except InstallerContractError:
+                    continue
+                entries[role] = build_installer_cli_entry_payload(role, entry.path)
     manifest_payload = {
         "schema_version": 1,
         "kind": "dayz-mcp-installer-clis-v1",
         "entries": entries,
     }
-    manifest_path = installer_cli_manifest_path()
     fixture_path = installer_not_found_fixtures_path()
     _retire_installer_not_found_fixture(fixture_path)
     _atomic_write_json(manifest_path, manifest_payload)
@@ -698,8 +797,9 @@ def pin_installer_clis(
             "stdout": stdout,
             "stderr": stderr,
         }
-    if "CODEX" not in manifest.entries:
-        fixture_entries["CODEX"] = None
+    for role in ("CLAUDE", "CODEX"):
+        if role not in manifest.entries:
+            fixture_entries[role] = None
     manifest_bytes = manifest_path.read_bytes()
     fixture_payload = {
         "schema_version": 1,
@@ -944,7 +1044,7 @@ class CliRegistrationProvider:
         server_name: str = "dayz-mcp",
     ) -> None:
         if (
-            set(manifest.entries) not in ({"CLAUDE", "CODEX"}, {"CLAUDE"})
+            not _valid_role_set(set(manifest.entries))
             or set(not_found.entries) != set(manifest.entries)
         ):
             raise InstallerContractError("invalid_registration_provider_contract")
@@ -1065,6 +1165,14 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--pin-clis", action="store_true")
     parser.add_argument("--claude-exe", default="")
     parser.add_argument("--codex-exe", default="")
+    parser.add_argument(
+        "--clients",
+        default="",
+        help=(
+            "Comma list of clients to register (claude, codex), or 'auto' "
+            "(the default) for whichever are found."
+        ),
+    )
     parser.add_argument("--instance", default="")
     parser.add_argument("--game-path", default="")
     return parser
@@ -1123,8 +1231,15 @@ def parse_args(
         parser.error("--idle-timeout-seconds must be finite and non-negative")
     if (args.claude_exe or args.codex_exe) and not (args.pin_clis or args.register):
         parser.error("--claude-exe and --codex-exe require --pin-clis or --register")
-    if args.register and bool(args.claude_exe) != bool(args.codex_exe):
-        parser.error("registration_cli_pair_required")
+    try:
+        clients = _normalize_clients(args.clients)
+    except ValueError:
+        parser.error("invalid_clients")
+    if clients is not None:
+        if args.claude_exe and "claude" not in clients:
+            parser.error("clients_exe_mismatch")
+        if args.codex_exe and "codex" not in clients:
+            parser.error("clients_exe_mismatch")
     try:
         reject_conflicting_environment(instance_token, args.port, game_path)
     except InstanceSelectionError as error:
@@ -1152,6 +1267,7 @@ def parse_args(
         allow_option_removal=args.allow_option_removal,
         instance_token=instance_token,
         game_path=game_path,
+        clients=clients,
     )
 
 
@@ -1939,7 +2055,7 @@ def _load_registration_manifest(
             "status",
         }
         or not isinstance(value.get("previous"), dict)
-        or set(value["previous"]) not in ({"CLAUDE", "CODEX"}, {"CLAUDE"})
+        or not _valid_role_set(set(value["previous"]))
     ):
         raise RegistrationTransactionError("registration_journal_invalid")
     roles = tuple(role for role in ("CLAUDE", "CODEX") if role in value["previous"])
@@ -2029,25 +2145,121 @@ def _restore_registered_roles(
 _HOST_ROLE = {"CLAUDE": "claude", "CODEX": "codex"}
 
 
+def _apply_codex_timeout(path: Path, *, server_name: str = "dayz-mcp") -> None:
+    """Write the Codex tool timeout when no Claude client is registered.
+
+    ``host_config.apply_host_timeouts`` is Claude-first by contract: it always
+    writes ``~/.claude.json`` and only then the Codex file, and it is one of the
+    modules sealed into the native launcher, so a Codex-only install (a
+    selection the per-client registration added) cannot go through it.
+
+    The edit is the same one that sealed function makes: the sealed builder
+    computes the target from the bytes on disk. It is published with an atomic
+    replace, so a crash leaves the old file or the new one, never a torn one;
+    an edit another writer made between the read and the replace is refused
+    instead of overwritten, and the registration transaction rolls back. Runs
+    inside the registration lock.
+    """
+    target_path = Path(path)
+    try:
+        original = target_path.read_bytes()
+    except OSError:
+        raise HostConfigError("registration_config_busy") from None
+    target = build_codex_target(original, server_name)
+    if target == original:
+        return
+    temporary = target_path.with_name(target_path.name + ".dayz-mcp.tmp")
+    try:
+        with temporary.open("wb") as handle:
+            handle.write(target)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if target_path.read_bytes() != original:
+            raise HostConfigError("registration_config_concurrent_edit")
+        os.replace(temporary, target_path)
+    except HostConfigError:
+        raise
+    except OSError:
+        raise HostConfigError("registration_config_write_failed") from None
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+class _RecoveryProvider:
+    """A provider view that turns an unreadable journal role into a conflict.
+
+    ``CliRegistrationProvider.get`` raises a bare ``invalid_registration_role``
+    for a role the manifest does not carry; during recovery that must be the
+    named, recoverable conflict, not a contract crash.
+    """
+
+    def __init__(self, provider: RegistrationProvider) -> None:
+        self._provider = provider
+        self.manifest = getattr(provider, "manifest", None)
+
+    def get(self, role: str) -> RegistrationSpec | None:
+        try:
+            return self._provider.get(role)
+        except InstallerContractError as error:
+            if str(error) == "invalid_registration_role":
+                raise _with_remedy(
+                    RegistrationTransactionError("registration_recovery_conflict"),
+                    _OTHER_JOURNAL_REMEDY,
+                ) from error
+            raise
+
+    def remove(self, role: str) -> None:
+        self._provider.remove(role)
+
+    def add(self, role: str, spec: RegistrationSpec) -> None:
+        self._provider.add(role, spec)
+
+
+def _recovery_provider(provider: RegistrationProvider) -> RegistrationProvider:
+    return _RecoveryProvider(provider)
+
+
 def _recover_pending_host_configs(
     host_configs: tuple[Path, ...] | None,
     host_journal_root: Path | None,
+    roles: tuple[str, ...],
     provider: RegistrationProvider | None = None,
     loaded: tuple[object, ...] | None = None,
 ) -> None:
     if host_configs is None:
         return
     from dayz_mcp.host_config import (
-        HostConfigError,
         _default_journal_root,
         _recover_if_needed,
+        _release_unrecorded_journal,
         restore_conflict_state,
     )
 
     host_journal = (
         Path(host_journal_root) if host_journal_root is not None else _default_journal_root()
     )
-    claude, codex = host_configs[0], host_configs[1] if len(host_configs) > 1 else None
+    paths = {str(role).lower(): path for role, path in zip(roles, host_configs)}
+    if "claude" not in paths:
+        # A Codex-only install never writes the Claude-first host journal that
+        # _recover_if_needed reads. A journal left here belongs to an install
+        # that did involve Claude Code: refuse instead of registering over a
+        # file that install may have left torn, and name the way out. An empty
+        # or unpublished fragment is released first, as the sealed recovery does.
+        try:
+            released = _release_unrecorded_journal(host_journal)
+        except HostConfigError:
+            released = False
+        if not released and host_journal.exists():
+            raise _with_remedy(
+                RegistrationTransactionError("registration_recovery_conflict"),
+                _RECOVERY_CONFLICT_REMEDY,
+            )
+        return
+    claude, codex = paths.get("claude"), paths.get("codex")
+    assert claude is not None
     try:
         _recover_if_needed(claude, codex, host_journal)
         return
@@ -2080,6 +2292,14 @@ def _recover_pending_host_configs(
     host_attempt, restored, kept = state
     full_previous, desired, preserved, attempt = loaded[0], loaded[5], loaded[6], loaded[7]
     rollback_removed = loaded[8]
+    available = getattr(getattr(provider, "manifest", None), "entries", None)
+    if isinstance(available, dict) and any(
+        role not in available
+        for role in (full_previous if isinstance(full_previous, dict) else {})
+    ):
+        # A journal role this run did not pin: never read or mutate the provider.
+        raise refuse(conflict, _OTHER_JOURNAL_REMEDY)
+    provider = _recovery_provider(provider)
     by_host_role = {host: role for role, host in _HOST_ROLE.items()}
     if attempt is None or host_attempt != attempt:
         raise refuse(conflict, _OTHER_JOURNAL_REMEDY)
@@ -2142,6 +2362,19 @@ def _recover_registration_journal(
     previous = {
         role: spec for role, spec in full_previous.items() if role not in preserved
     }
+    # A journal can carry a role this run did not pin (a both-client attempt cut
+    # before the retry that only pinned one). The provider cannot read it, and
+    # provider.get would raise a bare invalid_registration_role after mutating
+    # the roles it can read: refuse before any write, with the remedy, keeping
+    # the journal. full_previous includes the preserved roles.
+    available = getattr(getattr(provider, "manifest", None), "entries", None)
+    if isinstance(available, dict):
+        if any(role not in available for role in full_previous):
+            raise _with_remedy(
+                RegistrationTransactionError("registration_recovery_conflict"),
+                _OTHER_JOURNAL_REMEDY,
+            )
+    provider = _recovery_provider(provider)
     if (
         only_next
         and not preserved
@@ -2209,7 +2442,7 @@ def register_transaction(
     fault_injector: Callable[[str], None] | None = None,
     lock_timeout_s: float = 120.0,
 ) -> None:
-    if set(desired) not in ({"CLAUDE", "CODEX"}, {"CLAUDE"}):
+    if not _valid_role_set(set(desired)):
         raise InstallerContractError("invalid_registration_contract")
     roles = tuple(role for role in ("CLAUDE", "CODEX") if role in desired)
     if any(not isinstance(desired[role], RegistrationSpec) for role in roles):
@@ -2280,11 +2513,24 @@ def _register_transaction_locked(
             # and do not delete it.
             raise RegistrationTransactionError("registration_journal_owner_mismatch")
     # A torn timeout write is repaired before any provider read. The provider
-    # parses those same host files.
+    # parses those same host files. When a journal was left by an interrupted
+    # attempt, its recorded hosts (and roles) describe that attempt; the
+    # subset of this run must not truncate them (a retry with --clients claude
+    # after a both-client cut still has to repair the Codex file).
+    if loaded is not None and recorded_hosts is not None:
+        recover_hosts = recorded_hosts
+        recover_roles = tuple(loaded[0])
+    elif host_configs is not None:
+        recover_hosts = host_configs
+        recover_roles = roles
+    else:
+        recover_hosts = recorded_hosts
+        recover_roles = tuple(loaded[0]) if loaded is not None else roles
     try:
         _recover_pending_host_configs(
-            host_configs if host_configs is not None else recorded_hosts,
+            recover_hosts,
             host_journal_root if host_journal_root is not None else recorded_host_journal,
+            recover_roles,
             provider,
             loaded,
         )
@@ -2364,7 +2610,7 @@ def _register_transaction_locked(
             if observed != desired[role]:
                 raise RegistrationTransactionError("registration_verify_mismatch")
         if host_configs is not None:
-            timeout_kwargs: dict[str, object] = {}
+            timeout_kwargs: dict[str, Any] = {}
             if server_name != "dayz-mcp":
                 timeout_kwargs["server_name"] = server_name
             if host_journal_root is not None:
@@ -2372,7 +2618,19 @@ def _register_transaction_locked(
             if fault_injector is not None:
                 timeout_kwargs["fault_injector"] = fault_injector
             timeout_kwargs["attempt"] = attempt
-            apply_host_timeouts(*host_configs, **timeout_kwargs)
+            host_paths = {
+                str(role).lower(): path for role, path in zip(roles, host_configs)
+            }
+            if roles == ("CODEX",):
+                _apply_codex_timeout(host_paths["codex"], server_name=server_name)
+            else:
+                claude_path = host_paths.get("claude")
+                assert claude_path is not None
+                apply_host_timeouts(
+                    claude_path,
+                    host_paths.get("codex"),
+                    **timeout_kwargs,
+                )
             for role in roles:
                 if provider.get(role) != desired[role]:
                     raise RegistrationTransactionError("registration_verify_mismatch")
@@ -2483,56 +2741,372 @@ def run_runs_backup_gate(
     return payload
 
 
+def _manifest_roles(manifest: object) -> set[str]:
+    """Roles the pinned manifest can register. Unknown shape means both.
+
+    A test double or a manifest from before the per-client pinning carries no
+    ``entries`` mapping; both clients are assumed there, as they were.
+    """
+    entries = getattr(manifest, "entries", None)
+    if not isinstance(entries, dict):
+        return set(_CLIENT_ROLES.values())
+    return set(entries)
+
+
+def _select_clients(
+    options: InstallerOptions,
+    manifest: object,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Which clients to register, and why the others are left out."""
+    available = {_ROLE_CLIENTS[role] for role in _manifest_roles(manifest)}
+    present = {"claude": _claude_present(), "codex": _codex_present()}
+    if options.clients is None:
+        selected = [client for client in _CLIENT_ORDER if client in available]
+        # Fix-forward #464: a client that is installed but was never pinned must
+        # not be dropped silently; its native path is not known.
+        unpinned = [
+            client
+            for client in _CLIENT_ORDER
+            if present[client] and client not in available
+        ]
+        if unpinned:
+            raise InstallerContractError(
+                "installer_cli_missing",
+                f"pass --{unpinned[0]}-exe PATH; {_PIN_RECIPE}",
+            )
+        skipped = [
+            {"client": client, "reason": "not_found"}
+            for client in _CLIENT_ORDER
+            if client not in selected
+        ]
+    else:
+        missing = [client for client in options.clients if client not in available]
+        if missing:
+            raise InstallerContractError(
+                "installer_cli_missing",
+                f"pass --{missing[0]}-exe PATH; {_PIN_RECIPE}",
+            )
+        selected = list(options.clients)
+        skipped = [
+            {"client": client, "reason": "not_requested"}
+            for client in _CLIENT_ORDER
+            if client not in selected
+        ]
+    if not selected:
+        raise InstallerContractError(
+            "installer_no_clients",
+            "install Claude Code or Codex, or pass --claude-exe / --codex-exe",
+        )
+    return selected, skipped
+
+
+def _claude_registration_present(server_name: str) -> bool:
+    """Whether ~/.claude.json carries an mcpServers entry for this server."""
+    path = Path.home() / ".claude.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    servers = payload.get("mcpServers") if isinstance(payload, dict) else None
+    return isinstance(servers, dict) and server_name in servers
+
+
+def _codex_registration_present(server_name: str) -> bool:
+    """Whether ~/.codex/config.toml carries an entry the daemon can read."""
+    try:
+        raw = _codex_config_path().read_bytes()
+    except OSError:
+        return False
+    try:
+        build_codex_target(raw, server_name)
+    except HostConfigError:
+        return False
+    return True
+
+
+# The fields of dayz_mcp/host_config.py's _ClientRegistration, which is what
+# the daemon compares across the two registrations, labelled with the flag that
+# carries each one. ``--supervised``, ``--no-progressive-disclosure`` and
+# ``--client-platform`` are not here: the daemon validates them but does not
+# compare them across clients (client_platform is not a field).
+_COMPARED_CLIENT_FIELDS = (
+    ("command", "the launch command"),
+    ("port", "--port"),
+    ("keyfile", "--keyfile"),
+    ("expected_game_version", "--expected-game-version"),
+    ("require_version", "--require-version"),
+    ("idle_timeout", "--idle-timeout"),
+    ("enable_exec_enforce", "--enable-exec-enforce"),
+    ("exec_allowlist", "--exec-allowlist"),
+    ("exec_audit_path", "--exec-audit-path"),
+    ("auto_spawn_daemon", "--no-daemon-autospawn"),
+    ("instance", "--instance"),
+    ("game_path", "--game-path"),
+)
+
+
+def _comparable_path(value: object) -> str:
+    """One path as both sides of the comparison read it.
+
+    The daemon canonicalizes every path it reads out of a registration
+    (host_config._canonical_existing_file resolves it and expands an 8.3
+    name), so two spellings of the same file must not read as two specs.
+    """
+    try:
+        resolved = Path(str(value)).resolve()
+    except (OSError, RuntimeError):
+        resolved = Path(os.path.abspath(str(value)))
+    return os.path.normcase(str(resolved))
+
+
+def _comparable_optional_path(value: object) -> str | None:
+    return None if value is None else _comparable_path(value)
+
+
+def _comparable_client_spec(spec: RegistrationSpec) -> dict[str, object] | None:
+    """One registration as the daemon sees it, for comparing two of them.
+
+    ``_ClientRegistration`` in dayz_mcp/host_config.py is the daemon's view,
+    and ``claude != codex`` over it is what raises daemon_provenance_conflict
+    (host_config.py:446). These are those fields, read with the daemon's own
+    server parser so the two sides are judged by the same rules. ``None`` when
+    the arguments are not a client registration at all.
+    """
+    from dayz_mcp.server_cli import parse_server_tail_silent
+
+    arguments = list(spec.arguments)
+    if arguments[:2] != ["-m", "dayz_mcp"]:
+        return None
+    parsed = parse_server_tail_silent(arguments[2:])
+    namespace = parsed.namespace
+    if (
+        parsed.status != "parsed"
+        or namespace is None
+        or namespace.mode != "client"
+        or not isinstance(namespace.port, int)
+        or isinstance(namespace.port, bool)
+        or not isinstance(namespace.keyfile, str)
+        or not isinstance(namespace.idle_timeout, (int, float))
+        or isinstance(namespace.idle_timeout, bool)
+    ):
+        return None
+    return {
+        "command": _comparable_path(spec.command),
+        "port": namespace.port,
+        "keyfile": _comparable_path(namespace.keyfile),
+        "expected_game_version": namespace.expected_game_version,
+        "require_version": bool(namespace.require_version),
+        "idle_timeout": float(namespace.idle_timeout),
+        "enable_exec_enforce": bool(namespace.enable_exec_enforce),
+        "exec_allowlist": _comparable_optional_path(namespace.exec_allowlist),
+        "exec_audit_path": _comparable_optional_path(namespace.exec_audit_path),
+        "auto_spawn_daemon": bool(namespace.auto_spawn_daemon),
+        "instance": namespace.instance,
+        "game_path": _comparable_optional_path(namespace.game_path),
+    }
+
+
+def _registered_client_spec(
+    host_path: Path, client: str, server_name: str
+) -> RegistrationSpec | None:
+    """The command and arguments a host config file holds for ``server_name``.
+
+    Read from the file, not through the client CLI: a client this run leaves
+    out may not even be pinned, and its file is exactly what the daemon
+    resolves provenance from. ``None`` when the file is absent, holds no entry
+    for this server, or holds an entry whose command and args are not both
+    there.
+    """
+    try:
+        text = host_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    # Imported here, not at module scope: install_mcp.py checks its Python
+    # floor after its imports, and tomllib is what a below-floor host lacks.
+    import tomllib
+
+    try:
+        if client == "claude":
+            payload = json.loads(text)
+            key = "mcpServers"
+        else:
+            payload = tomllib.loads(text)
+            key = "mcp_servers"
+    except (json.JSONDecodeError, tomllib.TOMLDecodeError):
+        return None
+    servers = payload.get(key) if isinstance(payload, dict) else None
+    entry = servers.get(server_name) if isinstance(servers, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    command = entry.get("command")
+    arguments = entry.get("args")
+    if (
+        not isinstance(command, str)
+        or not command
+        or not isinstance(arguments, list)
+        or any(not isinstance(argument, str) or not argument for argument in arguments)
+    ):
+        return None
+    return RegistrationSpec(Path(command), tuple(arguments))
+
+
+def _divergent_client_registration(
+    host_path: Path,
+    client: str,
+    server_name: str,
+    requested: RegistrationSpec,
+) -> str | None:
+    """Where that client's registration and the requested one disagree.
+
+    ``None`` when the client is not registered for this server, when it holds
+    the same spec, or when its entry is not one this installer can read: an
+    entry that is no client registration is nothing to compare, and the
+    daemon's own refusal at startup still covers it.
+    """
+    registered = _registered_client_spec(host_path, client, server_name)
+    if registered is None:
+        return None
+    registered_fields = _comparable_client_spec(registered)
+    requested_fields = _comparable_client_spec(requested)
+    if registered_fields is None or requested_fields is None:
+        return None
+    differences = [
+        f"{label}: registered {registered_fields[field]!r}, "
+        f"requested {requested_fields[field]!r}"
+        for field, label in _COMPARED_CLIENT_FIELDS
+        if registered_fields[field] != requested_fields[field]
+    ]
+    if not differences:
+        return None
+    return "; ".join(differences)
+
+
+def _remove_registration_command(client: str, server_name: str) -> str:
+    if client == "claude":
+        return f"claude mcp remove -s user {server_name}"
+    return f"codex mcp remove {server_name}"
+
+
+def _refuse_divergent_client_registrations(
+    options: InstallerOptions,
+    venv_python: Path,
+    selected: Sequence[str],
+    server_name: str,
+    host_paths: dict[str, Path],
+) -> None:
+    """Stop before the registration transaction if a client left out would differ.
+
+    The daemon resolves its provenance from both host registrations and
+    refuses to start with daemon_provenance_conflict when they differ
+    (host_config.py:446). Registering only the selected client would leave
+    exactly that state, and the warnings in ``register_clients`` only cover a
+    *missing* registration, so compare the host files first and stop here: no
+    host config and no registration journal entry is touched when this raises.
+    """
+    for client in _CLIENT_ORDER:
+        if client in selected:
+            continue
+        requested = RegistrationSpec(
+            venv_python, tuple(build_client_args(options, client))
+        )
+        differences = _divergent_client_registration(
+            host_paths[client], client, server_name, requested
+        )
+        if differences is None:
+            continue
+        together = ",".join(sorted({*selected, client}, key=_CLIENT_ORDER.index))
+        raise InstallerContractError(
+            "installer_client_registration_conflict",
+            f"{client} is already registered for {server_name} with a different "
+            f"spec ({differences}), so registering only "
+            f"{', '.join(selected)} would leave the daemon refusing both at "
+            "startup with daemon_provenance_conflict",
+            remedy=(
+                f"register every client you want in one run, so all of them get "
+                f"the same --port, --keyfile and paths (--clients {together}), or "
+                f"remove the {client} entry "
+                f"({_remove_registration_command(client, server_name)}) if this "
+                f"host should register only {', '.join(selected)}"
+            ),
+        )
+
+
 def register_clients(
     options: InstallerOptions,
     venv_python: Path,
     *,
     runner: CommandRunner = subprocess.run,
-) -> None:
+) -> dict[str, object]:
     # install-mcp.ps1 passes the client executables it already resolved.
     # Pin them in this same process so --register still has one transactional
     # registration (lock, journal, recovery) and does not trust a .cmd shim.
-    if options.claude_exe is not None and options.codex_exe is not None:
+    if options.claude_exe is not None or options.codex_exe is not None:
         pin_installer_clis(
             claude_exe=options.claude_exe,
             codex_exe=options.codex_exe,
+            clients=options.clients,
             runner=runner,
         )
     manifest_path = installer_cli_manifest_path()
     fixture_path = installer_not_found_fixtures_path()
     manifest = load_installer_cli_manifest(manifest_path)
     not_found = load_installer_not_found_fixtures(fixture_path, manifest_path)
-    manifest_entries = getattr(manifest, "entries", None)
-    codex_in_manifest = (
-        not isinstance(manifest_entries, dict) or "CODEX" in manifest_entries
-    )
-    if not codex_in_manifest and _codex_present():
-        raise InstallerContractError(
-            "installer_cli_missing",
-            f"pass --codex-exe PATH; {_PIN_RECIPE}",
-        )
+    selected, skipped = _select_clients(options, manifest)
     from dayz_mcp.server_cli import registration_name
 
+    server_name = registration_name(options.instance_token)
+    host_paths = {"claude": _claude_config_path(), "codex": _codex_config_path()}
+    # A client left out of this run whose registration already differs is the
+    # one case the warnings below do not cover: the daemon would refuse both
+    # at startup. Refuse here, before the registration transaction runs.
+    _refuse_divergent_client_registrations(
+        options, venv_python, selected, server_name, host_paths
+    )
+    warnings: list[dict[str, str]] = []
+    # The daemon resolves its provenance from the two host registrations and
+    # refuses without the Claude one (sealed host_config); with a Codex
+    # config.toml present it also refuses without the Codex registration. Say
+    # so at install time instead of letting the client fail at startup.
+    if "codex" in selected and "claude" not in selected:
+        if not _claude_registration_present(server_name):
+            warnings.append(
+                {
+                    "code": "daemon_provenance_incomplete",
+                    "detail": (
+                        "the daemon requires a Claude Code registration on this "
+                        "host today; a Codex-only install registers but the MCP "
+                        "client stops at startup until Claude Code is registered too"
+                    ),
+                }
+            )
+    if "claude" in selected and "codex" not in selected:
+        if _codex_config_path().exists() and not _codex_registration_present(
+            server_name
+        ):
+            warnings.append(
+                {
+                    "code": "daemon_provenance_incomplete",
+                    "detail": (
+                        f"~/.codex/config.toml exists without a {server_name} entry, "
+                        "so the daemon requires the Codex registration; register "
+                        "Codex too (or remove that file) or the MCP client stops "
+                        "at startup"
+                    ),
+                }
+            )
     provider = CliRegistrationProvider(
         manifest,
         not_found,
         runner=runner,
-        server_name=registration_name(options.instance_token),
+        server_name=server_name,
     )
-    desired = {
-        "CLAUDE": RegistrationSpec(
-            venv_python, tuple(build_client_args(options, "claude"))
-        ),
-    }
-    host_configs: tuple[Path, ...] = (Path.home() / ".claude.json",)
-    if codex_in_manifest:
-        desired["CODEX"] = RegistrationSpec(
-            venv_python, tuple(build_client_args(options, "codex"))
+    desired: dict[str, RegistrationSpec] = {}
+    host_configs: list[Path] = []
+    for client in selected:
+        desired[_CLIENT_ROLES[client]] = RegistrationSpec(
+            venv_python, tuple(build_client_args(options, client))
         )
-        host_configs = (
-            Path.home() / ".claude.json",
-            _codex_config_path(),
-        )
+        host_configs.append(host_paths[client])
     run_runs_backup_gate(
         venv_python,
         options.tools_root,
@@ -2541,14 +3115,23 @@ def register_clients(
         instance_token=options.instance_token,
         game_path=options.game_path,
     )
-    transaction_kwargs = {
-        "allow_option_removal": options.allow_option_removal,
-        "host_configs": host_configs,
-    }
     selected_name = registration_name(options.instance_token)
     if selected_name != "dayz-mcp":
-        transaction_kwargs["server_name"] = selected_name
-    register_transaction(provider, desired, **transaction_kwargs)
+        register_transaction(
+            provider,
+            desired,
+            host_configs=tuple(host_configs),
+            allow_option_removal=options.allow_option_removal,
+            server_name=selected_name,
+        )
+    else:
+        register_transaction(
+            provider,
+            desired,
+            host_configs=tuple(host_configs),
+            allow_option_removal=options.allow_option_removal,
+        )
+    return {"clients": selected, "skipped": skipped, "warnings": warnings}
 
 
 def run_installer(
@@ -2588,10 +3171,13 @@ def run_installer(
             "venv_python": str(venv_python),
         }
 
-    register_clients(options, venv_python, runner=runner)
+    report = register_clients(options, venv_python, runner=runner)
     return {
         "status": "installed_and_registered",
         "registered": True,
+        "clients": report["clients"],
+        "skipped": report["skipped"],
+        "warnings": report["warnings"],
         "venv_python": str(venv_python),
     }
 
@@ -2631,6 +3217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             entries = pin_installer_clis(
                 claude_exe=options.claude_exe,
                 codex_exe=options.codex_exe,
+                clients=options.clients,
             )
             for entry in entries:
                 print(f"{entry.role} {entry.path} {entry.bytes} {entry.sha256}")

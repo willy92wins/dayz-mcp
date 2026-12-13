@@ -70,7 +70,7 @@ REMEDIATION_STEAM_APP_VIEW_STALE = (
     "dayz_test_run, or from outside the app (Steam, Explorer, or WMI's "
     "Win32_Process.Create). Never write or delete Steam's registry keys, or start "
     "Steam, from this app's shells: that is what freezes the copy. To remove the "
-    "copy, see README \"A DayZ started by hand cannot find Steam\"."
+    "copy, see docs/INSTALL.md \"A DayZ started by hand cannot find Steam\"."
 )
 # How this process's view reads when Steam's key or value is not there: a
 # tombstone in the app's copy hides the real key that way (LL-516).
