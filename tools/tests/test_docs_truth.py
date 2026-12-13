@@ -322,14 +322,19 @@ class FreshCloneGreenClaimDocsTest(unittest.TestCase):
     _PRECONDITION = "tools/.venv-mcp"
 
     def test_green_claim_states_the_environment_it_needs(self) -> None:
-        readme = _doc("README.md")
-        if self._CLAIM not in readme:
-            self.skipTest("README makes no fresh-clone colour claim")
-        self.assertIn(
-            self._PRECONDITION, readme,
-            "README says a fresh clone passes but never says the venv must be "
-            "the installer's at tools/.venv-mcp; the daemon resolves that exact "
-            "path and fails at startup from anywhere else")
+        checked = 0
+        for rel in ("README.md", "docs/INSTALL.md"):
+            readme = _doc(rel)
+            if self._CLAIM not in readme:
+                continue
+            checked += 1
+            self.assertIn(
+                self._PRECONDITION, readme,
+                f"{rel} says a fresh clone passes but never says the venv must be "
+                "the installer's at tools/.venv-mcp; the daemon resolves that exact "
+                "path and fails at startup from anywhere else")
+        if not checked:
+            self.skipTest("no doc makes a fresh-clone colour claim")
 
 
 class ReadmePathLineCitesDocsTest(unittest.TestCase):
@@ -803,7 +808,10 @@ class InputDescribeExistsRuleDocsTest(unittest.TestCase):
 
 
 class NamespaceSourceMismatchDocsTest(unittest.TestCase):
-    """222d: the new code, the tool description, and the identity/namespace split."""
+    """222d: the new code, the tool description, and the identity/namespace split.
+
+    The install reference carries the paragraph; the README links to it.
+    """
 
     def test_code_description_and_readme_agree(self) -> None:
         from dayz_mcp import dayz_test_worker
@@ -820,7 +828,7 @@ class NamespaceSourceMismatchDocsTest(unittest.TestCase):
         self.assertIn("ignoring ASCII case", description)
         self.assertIn("pack_only=true", description)
         self.assertIn("binarizable assets", description)
-        readme = _doc("README.md")
+        readme = _doc("docs/INSTALL.md")
         self.assertIn("PBO file name is not the `$PBOPREFIX$` namespace", readme)
         self.assertIn("$PBOPREFIX$", readme)
         self.assertIn("build_namespace_source_mismatch", readme)

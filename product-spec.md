@@ -349,7 +349,7 @@ Aceptación detallada: `plans/2026-07-14-agent-session-coordination-design.md` �
   `plans/2026-06-28-fase5-drivability-autonoma.md`. Review: `reviews/2026-06-28-plan-review-fase5-codex.md`.
 
 - **2026-08-29 (corrección de contrato G1):** se retira `gear_shift` de la
-  superficie pública exigida. `README.md:65-76` enumera las tools públicas sin
+  superficie pública exigida. `docs/TOOLS.md` enumera las tools públicas sin
   ese verbo, mientras el benchmark vivo observó que el sedán vanilla progresa
   de N a 1ª y después a 2ª bajo `vehicle_control`, sin `gear_shift`
   (`plans/2026-08-23-showcase-benchmark.md:81,94,101`). El intent de producto se
