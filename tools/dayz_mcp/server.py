@@ -860,6 +860,10 @@ WAIT_FOR_CONDITIONS = frozenset({
     "entity_state",
     "file_matches",
 })
+# What a spent budget is (ficha 3eef, owner's decision 2026-12-11): fail
+# closed. "error" raises wait_for_timeout; "return" keeps the pre-3eef
+# unsatisfied answer for bounded pauses and negative checks.
+WAIT_FOR_ON_TIMEOUT = frozenset({"error", "return"})
 TELEMETRY_READ_MODES = frozenset({"object_at", "fixture_jsonl"})
 LEASE_TOOL_LINE = "Requires a lease (session_acquire_wait)."
 # Godmode is off by default (B1, SUPUESTO D1 option a; inbox 3136 had it on).
@@ -4730,6 +4734,30 @@ def _scan_log_for_steam_auth(
     return state, last_kick_line, unknown_login, truncated
 
 
+def _wait_for_timeout_error(response: dict[str, Any]) -> ToolError:
+    """``wait_for_timeout: {json}``: what the wait saw before the budget ran out.
+
+    A ToolError crosses MCP as text only, so the fields of the unsatisfied
+    answer travel as one JSON object after the code: the whole answer minus
+    ``ok``, so ``satisfied`` is false, ``timed_out`` true, and ``observed``,
+    ``probes``, ``not_ready_probes``, ``last_error``, ``scanned`` (and
+    ``file_matches``' ``role``, ``profile_file`` and ``cursor``) say what was
+    read. Built from the answer itself, not from a list of names: a field added
+    to the answer later cannot go missing from the error. JSON, not
+    ``key=value``: ``observed`` is a raw log line and ``scanned`` a nested
+    report, and a caller parsing the error must not have to guess where either
+    ends.
+    """
+
+    payload = {name: value for name, value in response.items() if name != "ok"}
+    return ToolError(
+        "wait_for_timeout: "
+        + json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), default=str
+        )
+    )
+
+
 def _wait_for_response(
     *,
     condition: str,
@@ -4740,9 +4768,26 @@ def _wait_for_response(
     scanned: dict[str, Any] | None = None,
     not_ready_probes: int = 0,
     last_error: str | None = None,
+    on_timeout: str = "error",
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """The answer of one wait, or the tool error its spent budget is (3eef).
+
+    ``satisfied`` false means the deadline passed with the condition unmet.
+    That is a tool error by default, so a caller that only reads whether the
+    call failed cannot take a failed wait for a passed test; the error carries
+    the facts below. ``on_timeout="return"`` keeps the pre-3eef answer byte for
+    byte, for bounded pauses and negative checks. A satisfied condition is
+    always an answer, in either mode. ``extra`` is what a condition adds to its
+    own answer (``file_matches``: role, profile_file, cursor); it is appended
+    after ``scanned``, and the error carries it too.
+
+    A ToolError crosses MCP as text only, so a caller that wants the facts reads
+    them out of the error text: everything after ``wait_for_timeout: `` is this
+    answer as JSON, minus ``ok``.
+    """
+
     response = {
-        # Timeout is a normal result, not a tool error. Gate on satisfied.
         "ok": True,
         "satisfied": satisfied,
         "condition": condition,
@@ -4757,6 +4802,10 @@ def _wait_for_response(
         response["last_error"] = last_error
     if scanned is not None:
         response["scanned"] = scanned
+    if extra:
+        response.update(extra)
+    if not satisfied and on_timeout == "error":
+        raise _wait_for_timeout_error(response)
     return response
 
 
@@ -6182,6 +6231,7 @@ def _file_matches_timeout(
     unreadable: set[str],
     last_error: str | None,
     reader_alive: set[str] | None = None,
+    on_timeout: str = "error",
 ) -> dict[str, Any]:
     report = _scanned_report(seen_paths, scanned_lines, unreadable, "lines", False)
     report["role"] = role
@@ -6203,10 +6253,9 @@ def _file_matches_timeout(
         satisfied=False,
         scanned=report,
         last_error=last_error,
+        on_timeout=on_timeout,
+        extra={"role": role, "profile_file": profile_file, "cursor": cursor},
     )
-    response["role"] = role
-    response["profile_file"] = profile_file
-    response["cursor"] = cursor
     return response
 
 
@@ -6223,6 +6272,7 @@ async def _execute_file_matches(
     role: str,
     started: float,
     deadline: float,
+    on_timeout: str = "error",
 ) -> dict[str, Any]:
     if pattern == "":
         raise ToolError("bad_args: pattern must be non-empty when condition is file_matches")
@@ -6257,7 +6307,8 @@ async def _execute_file_matches(
         runs = None
     if runs is None:
         return _file_matches_timeout(
-            role, profile_file, started, 0, "", None, [], {}, set(), None
+            role, profile_file, started, 0, "", None, [], {}, set(), None,
+            on_timeout=on_timeout,
         )
     run = _one_owned_run(runs, session, lease_id)
     run_id = run.get("run_id")
@@ -6276,7 +6327,8 @@ async def _execute_file_matches(
         raise
     except (TimeoutError, asyncio.TimeoutError):
         return _file_matches_timeout(
-            role, profile_file, started, 0, "", None, [], {}, set(), None
+            role, profile_file, started, 0, "", None, [], {}, set(), None,
+            on_timeout=on_timeout,
         )
     caller_marker: log_tail.TailMarker | None = None
     if marker is not None:
@@ -6435,6 +6487,7 @@ async def _execute_file_matches(
     return _file_matches_timeout(
         role, profile_file, started, probes, observed, file_marker,
         seen_paths, scanned_lines, unreadable, last_error, reader_alive,
+        on_timeout=on_timeout,
     )
 
 
@@ -6451,6 +6504,7 @@ async def execute_wait_for(
     entity: dict[str, Any] | None = None,
     profile_file: str | None = None,
     role: str | None = None,
+    on_timeout: str = "error",
 ) -> dict[str, Any]:
     """Poll until a wait_for condition holds.
 
@@ -6459,6 +6513,11 @@ async def execute_wait_for(
     replaces the heuristic lookback and both lookback arguments are ignored.
     ``lookback_from="launch"`` scans this launch's logs from byte 0 once before
     polling, then tails from the end like the default.
+
+    ``on_timeout`` decides what a spent budget is: ``"error"`` (the default,
+    ficha 3eef) raises ``wait_for_timeout`` carrying the facts of the wait;
+    ``"return"`` answers the pre-3eef unsatisfied result for bounded pauses and
+    negative checks. An unknown value is ``bad_args``.
 
     Any tool that waits on a human or a slow condition takes the lock
     per probe and sleeps outside it (``wait_for``, ``ui_dialog``,
@@ -6493,6 +6552,8 @@ async def execute_wait_for(
     poll_interval_s = max(poll_value, WAIT_FOR_MIN_POLL_INTERVAL_S)
     if role is not None and role not in _PROFILE_ROLE_PARENT:
         raise ToolError('bad_args: role must be "server", "client" or "offline"')
+    if on_timeout not in WAIT_FOR_ON_TIMEOUT:
+        raise ToolError('bad_args: on_timeout must be "error" or "return"')
     if condition == "file_matches":
         started_file = time.monotonic()
         return await _execute_file_matches(
@@ -6507,6 +6568,7 @@ async def execute_wait_for(
             role="server" if role is None else role,
             started=started_file,
             deadline=started_file + timeout_s,
+            on_timeout=on_timeout,
         )
     marker_state: dict[str, log_tail.TailMarker] | None = None
     if condition == "log_matches" and marker is not None:
@@ -6675,6 +6737,7 @@ async def execute_wait_for(
             scanned=scan_summary(),
             not_ready_probes=not_ready_probes,
             last_error="probe_timeout",
+            on_timeout=on_timeout,
         )
 
     if condition == "log_matches":
@@ -6688,6 +6751,7 @@ async def execute_wait_for(
                     satisfied=False,
                     scanned=scan_summary(),
                     last_error=_TOOL_LOCK_BUSY,
+                    on_timeout=on_timeout,
                 )
             # A free lock is taken even with no time left. This block is
             # before the polling loop, so the loop's deadline check does not
@@ -6702,6 +6766,7 @@ async def execute_wait_for(
                     observed=observed,
                     satisfied=False,
                     scanned=scan_summary(),
+                    on_timeout=on_timeout,
                 )
             log_resolved_at = time.monotonic()
             try:
@@ -6717,6 +6782,7 @@ async def execute_wait_for(
                     satisfied=False,
                     scanned=scan_summary(),
                     last_error=_LOG_PATHS_TIMEOUT,
+                    on_timeout=on_timeout,
                 )
             # Markers FIRST, then the launch scan. A line written between the
             # two is read twice, which costs nothing; the other order drops it.
@@ -6808,6 +6874,7 @@ async def execute_wait_for(
                         satisfied=False,
                         scanned=scan_summary(),
                         last_error=_LOG_PATHS_TIMEOUT,
+                        on_timeout=on_timeout,
                     )
                 except TimeoutError:
                     return _wait_for_response(
@@ -6817,6 +6884,7 @@ async def execute_wait_for(
                         observed=observed,
                         satisfied=False,
                         scanned=scan_summary(),
+                        on_timeout=on_timeout,
                     )
                 tail_truncated = tail_truncated or lookback_cut
                 for path, counts in launch_records:
@@ -7184,6 +7252,7 @@ async def execute_wait_for(
         scanned=scan_summary(),
         not_ready_probes=not_ready_probes,
         last_error=last_error,
+        on_timeout=on_timeout,
     )
 
 
@@ -15947,8 +16016,16 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "client's) and answers profile_unresolved when the run has no profile "
             "folder on that side; without "
             "role it reads both sides, and file_matches defaults role to server. "
-            "On timeout still returns "
-            "ok: true with satisfied: false -- gate on satisfied, not ok. "
+            "A wait that runs out its budget is a tool error, not a result: "
+            "wait_for_timeout carries satisfied=false, timed_out=true and the "
+            "same condition, elapsed_s, probes, observed, not_ready_probes, "
+            "last_error and scanned as one JSON object after the code, so a "
+            "caller that only reads whether the call failed cannot take a "
+            "failed wait for a condition that held. Pass on_timeout=\"return\" "
+            "to get that unsatisfied result as a normal answer instead, for "
+            "bounded pauses and negative checks; on_timeout is \"error\" by "
+            "default and any other value is bad_args. A condition that holds "
+            "is never an error. "
             "timeout_s <= 600 (bad_args above; never clamped). "
             "players_* waits through startup: a probe answered "
             "game_not_ready:reason=server_poll_stale, "
@@ -16011,6 +16088,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         entity: dict[str, Any] | None = None,
         profile_file: str | None = None,
         role: Literal["server", "client", "offline"] | None = None,
+        on_timeout: Literal["error", "return"] = "error",
     ) -> dict[str, Any]:
         # wait_for, ui_dialog, and playbook_run: do not wrap the whole body
         # in tool_lock. Any tool that waits on a human or a slow condition
@@ -16030,6 +16108,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             entity=entity,
             profile_file=profile_file,
             role=role,
+            on_timeout=on_timeout,
         )
 
     def _pipeline_platform() -> str:

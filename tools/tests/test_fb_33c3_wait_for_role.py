@@ -100,6 +100,10 @@ def _public_app():
 
 class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
     async def _wait(self, dirs: list[Path], pattern: str = "Module: World;", **kwargs) -> dict:
+        # The role cases assert which side was read and where the no-match is,
+        # so they ask for the unsatisfied answer: the default is a
+        # wait_for_timeout error now (3eef).
+        kwargs.setdefault("on_timeout", "return")
         with patch.object(
             server, "_profile_dirs_from_runs", return_value=[str(item) for item in dirs]
         ):
@@ -203,6 +207,10 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                                         "lookback_from": lookback_from,
                                         "timeout_s": 0.6,
                                         "poll_interval_s": 0.5,
+                                        # The server arm is a no-match by
+                                        # design: keep the unsatisfied answer
+                                        # instead of the default error (3eef).
+                                        "on_timeout": "return",
                                     },
                                 )
                             )
