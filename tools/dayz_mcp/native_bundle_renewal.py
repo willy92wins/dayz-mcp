@@ -417,9 +417,14 @@ def _tokens(value: object, *, invalid: str | None = None) -> list[str]:
     member, say) is a token and used to be dropped silently. An answer that
     cannot be read as tokens is a refusal too, named by ``invalid`` -- never
     silence.
+
+    ``""`` is not a pass either: only ``None`` and an empty list mean "nothing
+    to report". A seam that answers the empty string used to slip through the
+    gate as if it had said nothing (1213 r3), while the same answer inside a
+    list (``[""]``) was already a refusal; both now name ``invalid``.
     """
     if isinstance(value, str):
-        return [str(value)] if value else []
+        return [str(value)] if value else ([invalid] if invalid is not None else [])
     if isinstance(value, (list, tuple)):
         tokens = [str(item) for item in value if isinstance(item, str) and item]
         if invalid is not None and len(tokens) != len(value):
@@ -464,14 +469,53 @@ def _absolute_policy(path: str | os.PathLike[str] | Path) -> Path:
         return Path(str(path))
 
 
+def _policy_stat(path: Path) -> os.stat_result:
+    """``os.lstat`` of the policy path: the one seam a test can stand in for.
+
+    The builder asks the kernel for the lexical entry (``_file_details`` with
+    ``FILE_FLAG_OPEN_REPARSE_POINT``); ``os.lstat`` is the same answer here, it
+    describes the link and never what the link names.
+    """
+    return os.lstat(path)
+
+
+def _policy_source_not_regular(path: Path) -> bool:
+    """The checks ``load_launcher_policy_source`` makes, mirrored (1213 r3).
+
+    The builder refuses a policy that is a symlink, that does not exist, that is
+    not a regular file, or whose lexical entry is a reparse point, and every
+    input it seals has exactly one link. Reading through any of those here would
+    compare one document and let the build seal another, so a policy that fails
+    any check is ``policy_changed`` (blocking), never renewable. The builder is
+    not edited for this: it already refuses, and this is the same refusal on the
+    parent's side, before a build is started.
+    """
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    try:
+        info = _policy_stat(path)
+    except OSError:
+        # Missing or unreadable: _read_policy_bytes reports it the same way.
+        return True
+    if _is_reparse(info) or not stat.S_ISREG(info.st_mode):
+        return True
+    return int(getattr(info, "st_nlink", 1)) != 1
+
+
 def _read_policy_bytes(path: Path) -> bytes:
     """The policy document's bytes, read exactly once.
 
     ``build_native_launcher.load_launcher_policy_source`` reads the file itself,
     so calling it here would open the document twice: the hash reported to a
     human and the documents the build seals could then come from two different
-    reads of a file that changed in between (1213 review P0).
+    reads of a file that changed in between (1213 review P0). The regular-file
+    checks come first, for the same reason (1213 r3).
     """
+    if _policy_source_not_regular(path):
+        raise ValueError("policy_source_not_regular")
     stream = native_bundle._open_pinned_read(path)
     try:
         return native_bundle._read_bounded(stream, _MAX_POLICY_BYTES)
@@ -787,8 +831,8 @@ def classify(
     except RenewalRefused as refused:
         reasons.append(refused.reason)
     if session is not None:
-        session_reason = session()
-        if session_reason:
+        # Every token, and never silence: "" is a refusal (1213 r3).
+        for session_reason in _tokens(session(), invalid="session_active"):
             reasons.append(session_reason)
 
     if journal is None:
@@ -1235,6 +1279,7 @@ def renew(
     stability_interval_s: float | None = None,
     lock_factory: Callable[..., object] | None = None,
     policy_path: str | os.PathLike[str] | None = None,
+    include_policy: bool = False,
 ) -> dict[str, object]:
     """Classify, build offline, and replace the registry row under one lock.
 
@@ -1245,6 +1290,14 @@ def renew(
     mismatch retries the replace once with the sha actually on disk; a second
     failure raises ``RenewalIncomplete`` (bundle new, registry old) with both
     hashes in the exception and in the audit log.
+
+    ``include_policy`` adds the ``policy`` report (the document that was
+    compared: an ABSOLUTE path, its sha and its source) to the results and to
+    ``RenewalRefused.policy``. It is off by default because the same dicts are
+    the HTTP/MCP 200 bodies: an agent reading them must never receive a host
+    path, while the local CLI (``renew-native``) passes True and prints it. The
+    post-build comparison always uses the report; only its publication is
+    gated (1213 r3).
     """
     tools = Path(tools_root) if tools_root is not None else tools_dir()
     bundle = Path(bundle_root) if bundle_root is not None else _updater._CANONICAL_BUNDLE
@@ -1332,22 +1385,33 @@ def renew(
         policy_report: dict[str, object] | None = (
             raw_policy_report if isinstance(raw_policy_report, dict) else None
         )
+        # ... and "on request" is literal: the HTTP/MCP bodies are built from
+        # the very dicts below, so the report is published only when the caller
+        # said so (1213 r3).
+        published_policy = policy_report if include_policy else None
+
+        def with_policy(result: dict[str, object]) -> dict[str, object]:
+            """The result a caller sees: a ``policy`` key only on request."""
+            if include_policy:
+                result["policy"] = policy_report
+            return result
 
         if not verdict["renewable"]:
             refused_reason = str(verdict["reason"])
             if refused_reason == "already_fresh":
-                return {
-                    "status": "already_fresh",
-                    "reason": "already_fresh",
-                    "drifted_count": 0,
-                    "manifest_sha256_before": manifest_before,
-                    "manifest_sha256_after": manifest_before,
-                    "registry_sha256_before": registry_before,
-                    "registry_sha256_after": registry_before,
-                    "duration_s": 0.0,
-                    "build": "offline+reproducible",
-                    "policy": policy_report,
-                }
+                return with_policy(
+                    {
+                        "status": "already_fresh",
+                        "reason": "already_fresh",
+                        "drifted_count": 0,
+                        "manifest_sha256_before": manifest_before,
+                        "manifest_sha256_after": manifest_before,
+                        "registry_sha256_before": registry_before,
+                        "registry_sha256_after": registry_before,
+                        "duration_s": 0.0,
+                        "build": "offline+reproducible",
+                    }
+                )
             audit_fn(
                 _audit_event(
                     "refused",
@@ -1361,23 +1425,25 @@ def renew(
                 refused_reason,
                 drifted=drifted,
                 detail=";".join(_reasons_of(verdict)),
-                policy=policy_report,
+                policy=published_policy,
             )
 
         if dry_run:
-            return {
-                "status": "renewable",
-                "reason": None,
-                "reasons": _reasons_of(verdict),
-                "drifted_count": len(drifted),
-                "drifted": [str(item["rel"]) for item in drifted],
-                "manifest_sha256_before": manifest_before,
-                "registry_sha256_before": registry_before,
-                # What the policy check compared, path and sha: the dry-run is
-                # the operator's chance to see it before anything is built.
-                "policy": policy_report,
-                "dry_run": True,
-            }
+            return with_policy(
+                {
+                    "status": "renewable",
+                    "reason": None,
+                    "reasons": _reasons_of(verdict),
+                    "drifted_count": len(drifted),
+                    "drifted": [str(item["rel"]) for item in drifted],
+                    "manifest_sha256_before": manifest_before,
+                    "registry_sha256_before": registry_before,
+                    # What the policy check compared, path and sha: the dry-run
+                    # is the operator's chance to see it before anything is
+                    # built (with include_policy, 1213 r3).
+                    "dry_run": True,
+                }
+            )
 
         if _cooling_down(manifest_before, clock()):
             audit_fn(
@@ -1390,7 +1456,7 @@ def renew(
                 )
             )
             raise RenewalRefused(
-                "cooling_down", drifted=drifted, policy=policy_report  # type: ignore[arg-type]
+                "cooling_down", drifted=drifted, policy=published_policy  # type: ignore[arg-type]
             )
 
         manifest = _read_manifest(bundle)[0]
@@ -1427,7 +1493,7 @@ def renew(
                     "bundle_in_use",  # type: ignore[arg-type]
                     drifted=drifted,
                     detail=str(error)[:512],
-                    policy=policy_report,
+                    policy=published_policy,
                 ) from error
             if isinstance(error, RenewalRefused):
                 _note_failure(manifest_before, clock())
@@ -1442,9 +1508,10 @@ def renew(
                         duration_s=duration,
                     )
                 )
-                if error.policy is None:
+                if error.policy is None and include_policy:
                     # The build named a token, not the compared policy: the
-                    # operator still gets the document the parent checked.
+                    # operator still gets the document the parent checked -- but
+                    # only an operator asked for it (1213 r3).
                     error.policy = policy_report
                 raise
             _note_failure(manifest_before, clock())
@@ -1463,7 +1530,7 @@ def renew(
                 "build_failed",  # type: ignore[arg-type]
                 drifted=drifted,
                 detail=type(error).__name__,
-                policy=policy_report,
+                policy=published_policy,
             ) from error
 
         verify_reason = _verify_published_closure(
@@ -1588,16 +1655,17 @@ def renew(
                 build_exit=build_exit,
             )
         )
-        return {
-            "status": "renewed",
-            "reason": None,
-            "manifest_sha256_before": manifest_before,
-            "manifest_sha256_after": manifest_after,
-            "registry_sha256_before": registry_before,
-            "registry_sha256_after": registry_after,
-            "drifted_count": int(verdict["drifted_count"]),
-            "drifted": [str(item["rel"]) for item in drifted],  # type: ignore[index]
-            "duration_s": duration,
-            "build": "offline+reproducible",
-            "policy": policy_report,
-        }
+        return with_policy(
+            {
+                "status": "renewed",
+                "reason": None,
+                "manifest_sha256_before": manifest_before,
+                "manifest_sha256_after": manifest_after,
+                "registry_sha256_before": registry_before,
+                "registry_sha256_after": registry_after,
+                "drifted_count": int(verdict["drifted_count"]),
+                "drifted": [str(item["rel"]) for item in drifted],  # type: ignore[index]
+                "duration_s": duration,
+                "build": "offline+reproducible",
+            }
+        )

@@ -868,6 +868,35 @@ def _cas_hash_argument(value: str) -> str:
     return stripped.upper() if stripped.isascii() else stripped
 
 
+def _renewal_incomplete_next_step(incomplete: object) -> str:
+    """What a human does next, by the phase that stopped the renewal.
+
+    ``verify`` is the phase that rejected what the build had just published
+    (``build_sealed_unapproved_policy`` / ``..._externals``): the candidate is
+    not the one classify() approved, so it was never registered and the
+    registry still names the row it held before. Recommending the replace there
+    would send a human to install a bundle this run had just refused, so the
+    step is to fix the cause and rebuild (1213 r3).
+    """
+    before = getattr(incomplete, "before", None)
+    after = getattr(incomplete, "after", None)
+    if getattr(incomplete, "phase", None) == "verify":
+        return (
+            "The candidate bundle was rejected after the build and was not "
+            "installed: the registry still holds the previous row "
+            "(sha256 {sha}). Fix the cause, then rebuild the bundle with "
+            "python build_native_launcher.py --offline --verify-reproducible "
+            "in the tools root, and rerun renew-native.".format(
+                sha=after or before or "unknown"
+            )
+        )
+    return (
+        "The bundle is new and the registry still names the old one: rerun "
+        "replace-dayz-test-v1 --expected-sha256 "
+        f"{after or before}."
+    )
+
+
 def _print_renewal_negative(
     body: dict[str, object], *, json_output: bool, code: int = 3
 ) -> int:
@@ -917,6 +946,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     reason=args.reason,
                     dry_run=bool(args.dry_run),
                     policy_path=args.policy,
+                    # The compared policy, path and sha: this surface is local,
+                    # so a host path is fine here -- and only here (1213 r3).
+                    include_policy=True,
                 )
             except native_bundle_renewal.RenewalRefused as refused:
                 return _print_renewal_negative(
@@ -940,12 +972,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "phase": incomplete.phase,
                         "before": incomplete.before,
                         "after": incomplete.after,
-                        "next_step": (
-                            "The bundle is new and the registry still names the "
-                            "old one: rerun replace-dayz-test-v1 "
-                            "--expected-sha256 "
-                            f"{incomplete.after or incomplete.before}."
-                        ),
+                        "next_step": _renewal_incomplete_next_step(incomplete),
                     },
                     json_output=bool(args.json),
                 )

@@ -14,335 +14,37 @@ temporary one.
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import ntpath
 import os
 import shutil
 import unittest
-import zipfile
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Iterator
+from typing import Any
 from unittest.mock import patch
 
 from dayz_mcp import doctor
 from dayz_mcp import launcher_registry
 from dayz_mcp import native_bundle
 from dayz_mcp import native_bundle_renewal as renewal
-from tests.native_bundle_helpers import write_loadable_bundle
-
-TOOLS_DIR = Path(__file__).resolve().parents[1]
-PACKAGE = Path(native_bundle.__file__).resolve().parent
-FIXTURES = Path(__file__).resolve().parent / "fixtures" / "launcher_signers_1213"
-POLICY_ENV = "DAYZ_MCP_LAUNCHER_POLICY"
-
-
-def _sha(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest().upper()
-
-
-def _canonical(value: dict[str, object]) -> bytes:
-    return (
-        json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-        + "\n"
-    ).encode("utf-8")
-
-
-def _source_pins() -> dict[str, str]:
-    return {
-        key: _sha((PACKAGE / module).read_bytes())
-        for key, module in native_bundle._HASHED_MODULES.items()
-    }
-
-
-def _fixture_document(name: str) -> dict[str, Any]:
-    return json.loads((FIXTURES / name).read_bytes())
-
-
-@contextmanager
-def _environment(**values: str | None) -> Iterator[None]:
-    """A scratch environment: no inherited policy, LOCALAPPDATA where we say."""
-    saved = dict(os.environ)
-    for key in (POLICY_ENV, "LOCALAPPDATA"):
-        os.environ.pop(key, None)
-    os.environ.update({key: value for key, value in values.items() if value is not None})
-    try:
-        yield
-    finally:
-        os.environ.clear()
-        os.environ.update(saved)
-
-
-def _rebased(value: object, base: Path) -> object:
-    """``C:\\fixture\\...`` -> ``<temp base>\\...``, so identities can be sealed."""
-    if isinstance(value, dict):
-        return {key: _rebased(item, base) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_rebased(item, base) for item in value]
-    if isinstance(value, str) and value.startswith("C:\\fixture"):
-        return str(base) + value[len("C:\\fixture") :]
-    return value
-
-
-def _materialize_policy(name: str, base: Path) -> Path:
-    """A fixture policy with every root pointing at a real temporary directory.
-
-    The builder seals the directory identities the document names, so the
-    policies cannot be used where they are written.
-    """
-    document = _rebased(_fixture_document(name), base)
-    assert isinstance(document, dict)
-    target = base / name
-    target.write_bytes(_canonical(document))
-    for project in document["projects"]:
-        directories = [
-            project["default_source"]["path"],
-            project["dev_root"]["path"],
-            project["build_temp_root"],
-            project["game_directory"],
-            project["mods_root"],
-            *[item["path"] for item in project["mission_roots"]],
-            *[item["path"] for item in project["mod_roots"]],
-            *project["mission_aliases"].values(),
-        ]
-        for directory in directories:
-            Path(directory).mkdir(parents=True, exist_ok=True)
-        diag = Path(project["diag_executable"])
-        diag.parent.mkdir(parents=True, exist_ok=True)
-        diag.write_bytes(b"MZ fixture diag " + name.encode("ascii"))
-    return target
-
-
-def _policy_documents(path: Path) -> tuple[bytes, bytes]:
-    import build_native_launcher as builder
-
-    return builder._emit_policy_documents(builder.load_launcher_policy_source(path))
-
-
-class Fixture:
-    """A tools root, the bundle under it, and the two DayZ externals.
-
-    The layout is the installed one: the bundle is
-    ``<tools>/native-launchers/dayz-test-v1`` and the journal belongs to
-    ``<tools>``, so the tests never have to tell the code where to look.
-    """
-
-    def __init__(self, base: Path) -> None:
-        self.base = Path(base)
-        self.tools = self.base / "tools"
-        self.root = self.tools / "native-launchers" / "dayz-test-v1"
-        self.src = self.root / "src"
-        self.package = self.tools / "dayz_mcp"
-        self.externals = self.base / "externals"
-        self.local = self.base / "la"
-        for directory in (self.src, self.package, self.externals, self.local):
-            directory.mkdir(parents=True, exist_ok=True)
-        # The tree a build would run from: today's builder (post-#521), the
-        # locked dependencies and the packaged modules as they are on disk.
-        shutil.copy2(
-            TOOLS_DIR / "build_native_launcher.py",
-            self.tools / "build_native_launcher.py",
-        )
-        shutil.copy2(TOOLS_DIR / "dependency-lock.json", self.tools / "dependency-lock.json")
-        shutil.copy2(
-            TOOLS_DIR / "native-launchers" / "dayz-test-v1" / "src" / "app_main.py",
-            self.src / "app_main.py",
-        )
-        shutil.copy2(
-            TOOLS_DIR / "native-launchers" / "dayz-test-v1" / "src" / "launcher.cpp",
-            self.src / "launcher.cpp",
-        )
-        for member in native_bundle._APP_MEMBERS:
-            if member == "__main__.py":
-                continue
-            shutil.copy2(PACKAGE / member.split("/", 1)[1], self.tools / member)
-        self.external_paths: list[Path] = []
-        self.manifest_sha = ""
-
-    # -- sealing ----------------------------------------------------------
-
-    def external_names(self) -> list[str]:
-        entries = _fixture_document("closure-manifest.json")["entries"]
-        return [
-            Path(str(item["path"])).name
-            for item in entries
-            if item["kind"] == "external"
-        ]
-
-    def app_pyz(self) -> bytes:
-        files = {"__main__.py": (self.src / "app_main.py").read_bytes()}
-        for member in native_bundle._APP_MEMBERS:
-            if member == "__main__.py":
-                continue
-            files[member] = (self.tools / member).read_bytes()
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for name in sorted(files):
-                archive.writestr(name, files[name])
-        return buffer.getvalue()
-
-    def live_contract(self) -> dict[str, object]:
-        """What a build of this tools tree right now would seal."""
-        return {
-            "builder_sha256": _sha(
-                (self.tools / "build_native_launcher.py").read_bytes()
-            ),
-            "dependency_lock_sha256": _sha(
-                (self.tools / "dependency-lock.json").read_bytes()
-            ),
-            "format_version": 1,
-            "sources": {
-                "app_main.py": _sha((self.src / "app_main.py").read_bytes()),
-                "launcher.cpp": _sha((self.src / "launcher.cpp").read_bytes()),
-            },
-        }
-
-    def seal(
-        self,
-        *,
-        contract: dict[str, object] | None = None,
-        policy: Path | None = None,
-        names: list[str] | None = None,
-    ) -> str:
-        raw_app = self.app_pyz()
-        (self.root / "app.pyz").write_bytes(raw_app)
-        (self.root / "build-contract.json").write_bytes(
-            _canonical(contract if contract is not None else self.live_contract())
-        )
-        request_policy, worker_runtime = (
-            (None, None) if policy is None else _policy_documents(policy)
-        )
-        self.external_paths = []
-        entries: list[dict[str, object]] = [
-            {
-                "kind": "bundle",
-                "path": "app.pyz",
-                "sha256": _sha(raw_app),
-                "size": len(raw_app),
-            }
-        ]
-        for name in names if names is not None else self.external_names():
-            path = self.externals / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"sealed-external:" + name.encode("ascii"))
-            info = path.stat()
-            self.external_paths.append(path)
-            entries.append(
-                {
-                    "identity": {
-                        "file_id": native_bundle._manifest_file_id(info),
-                        "volume_serial_number": int(info.st_dev),
-                    },
-                    "kind": "external",
-                    "path": ntpath.normpath(str(path)),
-                    "sha256": _sha(path.read_bytes()),
-                    "size": int(info.st_size),
-                }
-            )
-        entries.sort(key=lambda item: (str(item["kind"]), str(item["path"]).casefold()))
-        # The key set is the real bundle's (fixtures/closure-manifest.json):
-        # the manifest is closed, so a fixture that invents a key never loads.
-        manifest: dict[str, object] = dict(_fixture_document("closure-manifest.json"))
-        manifest["entries"] = entries
-        manifest["request_policy_sha256"] = (
-            _sha(request_policy) if request_policy is not None else "66" * 32
-        )
-        manifest["worker_runtime_sha256"] = (
-            _sha(worker_runtime) if worker_runtime is not None else "77" * 32
-        )
-        manifest.update(_source_pins())
-        raw = _canonical(manifest)
-        (self.root / "closure-manifest.json").write_bytes(raw)
-        self.manifest_sha = _sha(raw)
-        return self.manifest_sha
-
-    def drift(self, name: str, raw: bytes = b"steam-update-2026-12-13") -> Path:
-        path = self.externals / name
-        path.write_bytes(raw)
-        return path
-
-    def reseal_current(self, *, policy: Path | None = None) -> str:
-        """Reseal the manifest from the externals as they are NOW.
-
-        What a real build publishes: it records the bytes it finds, it does not
-        write them. ``policy`` swaps the two document hashes, which is how a
-        policy edited while the build ran shows up in the published manifest.
-        """
-        manifest = json.loads((self.root / "closure-manifest.json").read_bytes())
-        entries = manifest["entries"]
-        assert isinstance(entries, list)
-        for item in entries:
-            if not isinstance(item, dict) or item.get("kind") != "external":
-                continue
-            path = Path(str(item["path"]))
-            info = path.stat()
-            item["sha256"] = _sha(path.read_bytes())
-            item["size"] = int(info.st_size)
-            item["identity"] = {
-                "file_id": native_bundle._manifest_file_id(info),
-                "volume_serial_number": int(info.st_dev),
-            }
-        if policy is not None:
-            request_policy, worker_runtime = _policy_documents(policy)
-            manifest["request_policy_sha256"] = _sha(request_policy)
-            manifest["worker_runtime_sha256"] = _sha(worker_runtime)
-        raw = _canonical(manifest)
-        (self.root / "closure-manifest.json").write_bytes(raw)
-        self.manifest_sha = _sha(raw)
-        return self.manifest_sha
-
-    # -- journals ---------------------------------------------------------
-
-    def per_root_journal(self) -> Path:
-        return self.tools / "launcher-signers.json"
-
-    def legacy_journal(self) -> Path:
-        return self.local / "DayZ_MCP" / "launcher-signers.json"
-
-    def rows(
-        self,
-        *,
-        manifest_sha: str | None = None,
-        subject: str | None = None,
-        paths: list[Path] | None = None,
-    ) -> dict[str, dict[str, object]]:
-        return {
-            ntpath.normcase(str(path)): {
-                "sealed_sha256": manifest_sha or self.manifest_sha,
-                "subject": subject,
-                "observed_at": "2026-12-13T00:00:00Z",
-            }
-            for path in (paths if paths is not None else self.external_paths)
-        }
-
-    def write_journal(self, path: Path, rows: dict[str, dict[str, object]]) -> Path:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(_canonical({"format_version": 1, "entries": rows}))
-        return path
-
-    def observe(self) -> Path:
-        """The baseline a bundle needs before it can be about anything else.
-
-        Rows bound to THIS manifest for every external, in this tools tree's
-        journal: without it every drifted external is ``no_signer_baseline``,
-        which would drown the reason the test is actually asserting.
-        """
-        return self.write_journal(self.per_root_journal(), self.rows())
-
-    def patches(self) -> list[Any]:
-        return [
-            patch.object(
-                native_bundle,
-                "_external_paths",
-                return_value=frozenset(
-                    ntpath.normcase(str(path)) for path in self.external_paths
-                ),
-            ),
-            patch.object(native_bundle, "_runtime_layout", return_value=object()),
-        ]
+from tests.native_bundle_helpers import (
+    FIXTURES,
+    PACKAGE,
+    POLICY_ENV,
+    TOOLS_DIR,
+    Fixture,
+    _canonical,
+    _environment,
+    _fixture_document,
+    _materialize_policy,
+    _policy_documents,
+    _sha,
+    _source_pins,
+    write_loadable_bundle,
+)
 
 
 def _classify(
@@ -884,7 +586,11 @@ class RenewalPolicySealTest(_RenewBase):
         previous = os.getcwd()
         os.chdir(self.base)
         try:
-            result = self.renew(policy_path="launcher-policy-iso.json", run_build=build)
+            result = self.renew(
+                policy_path="launcher-policy-iso.json",
+                run_build=build,
+                include_policy=True,
+            )
         finally:
             os.chdir(previous)
         expected = str(self.base / "launcher-policy-iso.json")
@@ -901,7 +607,7 @@ class RenewalPolicySealTest(_RenewBase):
         iso_policy = _materialize_policy("launcher-policy-iso.json", self.base)
         self.fixture.seal(policy=iso_policy)
         self.fixture.drift("binarize.exe")
-        result = self.renew(policy_path=iso_policy, dry_run=True)
+        result = self.renew(policy_path=iso_policy, dry_run=True, include_policy=True)
         self.assertEqual(result["status"], "renewable", result.get("reasons"))
         self.assertEqual(
             result["policy"],
@@ -922,7 +628,7 @@ class RenewalPolicySealTest(_RenewBase):
         self.fixture.seal(policy=iso_policy)
         self.fixture.drift("binarize.exe")
         with self.assertRaises(renewal.RenewalRefused) as caught:
-            self.renew(policy_path=other_policy)
+            self.renew(policy_path=other_policy, include_policy=True)
         self.assertEqual(caught.exception.reason, "policy_changed")
         report = caught.exception.policy
         assert isinstance(report, dict)
