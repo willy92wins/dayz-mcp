@@ -36,6 +36,11 @@ NO_QUEUE = "the queue cannot be read"
 LOCKED = "the queue is locked by somebody else"
 NO_WRITE = "the queue cannot be written"
 SLOW = "the answer only takes its time"
+LATE = "the request takes its time to arrive"
+BACK = "the answer takes its time to come back"
+# The client gets the same error for both: the request did not arrive, or only its answer was lost.
+LOST = "the request is lost"
+AMBIGUOUS = "daemon_response_ambiguous"
 UDP = (NO_TABLE, NO_NAME)
 QUEUE = (NO_QUEUE, LOCKED)
 # What leaves an answer without the state of the box, and the error of a wait that ends over it.
@@ -111,7 +116,8 @@ class Box:
         # A DayZ that the daemon did not start, a retail DayZ and the M1 reservation.
         self.dayz = self.retail = self.reserved = False
         self.launches: list[dict[str, object]] = []
-        self.elsewhere: asyncio.Future[None] | None = None
+        self.elsewhere: asyncio.Future[object] | None = None
+        self.asked = 0
         self.evicted: list[str] = []
         self.launch: Callable[[int], dict[str, object]] = lambda _count: dict(_LAUNCHED)
         self.tickets: list[str] = []
@@ -157,7 +163,8 @@ class Box:
         return self.now
 
     async def sleep(self, seconds: float) -> None:
-        if self.client.tool_lock.locked():
+        alone = self.elsewhere is None or self.elsewhere.done()
+        if alone and self.client.tool_lock.locked():
             raise AssertionError("it sleeps with the lock of the session")
         self.passes(seconds)
         await asyncio.sleep(0)
@@ -226,6 +233,7 @@ class Box:
 
     async def _request(self, _call: object, *arguments: object) -> dict[str, object]:
         """What the client sends to /session/status, and its answer."""
+        self.asked += 1
         await asyncio.sleep(0)
         body = arguments[1] if len(arguments) > 1 else {}
         assert isinstance(body, dict)
@@ -235,13 +243,20 @@ class Box:
                 request = kind
                 break
         failures = [item for item in self.failures if item.applies(self.now, request)]
-        self.failing = {item.what for item in failures}
+        failing = {item.what for item in failures}
         self.passes(sum(item.takes for item in failures))
+        for _step in range(10 if LATE in failing else 0):
+            await asyncio.sleep(0)
+        self.failing = failing
         if "daemon_unavailable" in self.failing:
             raise ToolError("daemon_unavailable")
+        if LOST in self.failing:
+            raise ToolError(AMBIGUOUS)
         answer = self.answer(self.me, body)
-        if "daemon_response_ambiguous" in self.failing:
-            raise ToolError("daemon_response_ambiguous")
+        if AMBIGUOUS in self.failing:
+            raise ToolError(AMBIGUOUS)
+        for _step in range(5 if BACK in failing else 0):
+            await asyncio.sleep(0)
         return answer
 
     def answer(self, identity: ClientIdentity, body: dict[str, object]) -> dict[str, object]:
@@ -287,11 +302,21 @@ class Box:
         document["entries"].insert(0, document["entries"].pop())
         shared_box_queue._write(self.queue_folder / shared_box_queue.DOCUMENT_NAME, document)
 
+    def loses_my_place(self) -> None:
+        """The places of this session go out of the queue file, and the daemon is not the one that takes them out."""
+        entries = [item for item in self.entries() if item["session_id"] != self.me.session_id]
+        document = {"version": shared_box_queue.VERSION, "entries": entries}
+        shared_box_queue._write(self.queue_folder / shared_box_queue.DOCUMENT_NAME, document)
+
     def opens(self) -> None:
         self.dayz = True
 
     def closes(self) -> None:
         self.dayz = False
+
+    def waits_too(self) -> None:
+        """Another call of this session waits at the same time."""
+        self.elsewhere = asyncio.ensure_future(self._wait(self.client, 60.0))
 
     def launches_elsewhere(self, seconds: float) -> None:
         """Another call of this session launches: it has the lock of the session for ``seconds``."""
@@ -341,6 +366,29 @@ class Box:
     def wait(self, budget: float = 60.0, **options: object) -> dict[str, object]:
         """``execute_wait_for_box`` from its start to its end."""
         return asyncio.run(self._wait(self.client, budget, **options))
+
+    def wait_after_a_cancelled_call(self, budget: float = 60.0) -> dict[str, object]:
+        """Somebody cancels another call of this session during its first request, and this one starts."""
+
+        async def calls() -> dict[str, object]:
+            self.waits_too()
+            await asyncio.sleep(0)
+            self.elsewhere.cancel()
+            return await self._wait(self.client, budget)
+
+        return asyncio.run(calls())
+
+    def cancelled_call(self, request: int) -> None:
+        """Another call of this session from its start to its end: somebody cancels it during that request."""
+
+        async def call() -> None:
+            self.waits_too()
+            while self.asked < request:
+                await asyncio.sleep(0)
+            self.elsewhere.cancel()
+            await asyncio.wait([self.elsewhere])
+
+        asyncio.run(call())
 
     async def _wait(self, client: object, budget: float, **options: object) -> dict[str, object]:
         options.setdefault("time_fn", self.time)

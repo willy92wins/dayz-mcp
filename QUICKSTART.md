@@ -1,8 +1,8 @@
 # Quickstart
 
-**With an AI agent, no clone.** Subscribe to the [DayZ-MCP Workshop item](https://steamcommunity.com/sharedfiles/filedetails/?id=3846741037) and ask your agent to follow [llms-install.md](llms-install.md). It installs the Python half from the GitHub release with uv, registers it with Claude Code (and Codex, when installed) and prints the `-mod=` argument for your server. The five steps below are the clone path.
+**With an AI agent, no clone.** Subscribe to the [DayZ-MCP Workshop item](https://steamcommunity.com/sharedfiles/filedetails/?id=3846741037) and ask your agent to follow [llms-install.md](llms-install.md). It installs the Python half from the GitHub release with uv, registers it with Claude Code (and Codex, when installed) and prints the `-mod=` argument for your server.
 
-Five steps, from a fresh clone to an agent reading live state out of your server.
+Five steps, from a fresh clone to an agent reading live state out of your server. The no-clone path above skips them.
 
 Everything else in this repo is optional until this works.
 
@@ -10,18 +10,19 @@ Everything else in this repo is optional until this works.
 and a DayZ server you may load mods on. The daemon binds `127.0.0.1` and drives a game on the same machine;
 there is no remote mode.
 
-You also need **Claude Code** and **Codex CLI**, both installed as
-native Windows executables. `.\install-mcp.ps1 -Register` (step 2) requires both:
-it refuses with `registration check failed for Codex: command missing` (or the
-Claude equivalent) if either is absent, and it does not register Claude alone.
-The pre-check uses `claude` / `codex.cmd`; registration then needs the native
-`claude.exe` / `codex.exe` (`install_mcp.py`). Without those you get
-`installer_cli_not_native_exe`. The `claude mcp add` / `codex.cmd mcp add`
-lines the installer prints are only for doing it by hand (`tools/install-mcp.ps1`).
-When both are present, they must hold an identical
-`dayz-mcp` registration (a Codex config file without the entry, or Codex
-registered without Claude, still refuses with `daemon_provenance_incomplete`
-in `tools/dayz_mcp/host_config.py`, `resolve_daemon_provenance`).
+You also need **Claude Code or Codex** installed as a native Windows
+executable. `.\install-mcp.ps1 -Register` registers every client it finds;
+`-Clients claude`, `-Clients codex` or `-Clients claude,codex` selects
+explicitly. It refuses with `registration check failed for Codex: command
+missing` (or the Claude equivalent) only when a client you named is not
+installed, and with `installer_no_clients` when none is. A client it does not
+register is printed with the reason. The pre-check uses `claude` / `codex.cmd`;
+registration then needs the native `claude.exe` / `codex.exe` (`install_mcp.py`).
+Without those you get `installer_cli_not_native_exe`. The `claude mcp add` /
+`codex.cmd mcp add` lines the installer prints are only for doing it by hand
+(`tools/install-mcp.ps1`). A Codex-only install registers, but the daemon's
+provenance check still requires a Claude Code registration (see
+[docs/INSTALL.md](docs/INSTALL.md#partial-registrations-and-the-provenance-gate)).
 
 AddonBuilder also needs the **Visual C++ runtimes**. Without any of them it
 dies with `System.BadImageFormatException: Could not load file or assembly
@@ -54,19 +55,22 @@ cd tools
 .\install-mcp.ps1 -ServerProfiles "C:\path\to\your\server\profiles" -Register
 ```
 
-`-Register` adds `dayz-mcp` only when Claude and Codex do not already have it,
-and that path does not remove an existing name. If they do, or the name appears
-before the add, the script stops. Re-register from this directory with `python
-install_mcp.py --register` (it refuses to drop options the registration already
-carries unless `--allow-option-removal` is passed), or pass
-`-ReplaceExistingRegistration` to remove and replace it with the script.
+`-Register` adds `dayz-mcp` for the clients it finds, and that path does not
+remove an existing name. If a selected client already has it, or the name
+appears before the add, the script stops. Re-register from this directory with
+`python install_mcp.py --register` (it refuses to drop options the
+registration already carries unless `--allow-option-removal` is passed), or
+pass `-ReplaceExistingRegistration` to remove and replace it with the script.
 
-`-Register` resolves **both** native CLIs and stops with
-`installer_cli_not_native_exe` when either is missing. On a host with Claude
-Code only (no `codex` on `PATH` and no `~/.codex/config.toml`), register from
-this directory instead:
+`-Register` resolves the native executable of every client it registers.
+On a host with only one of them, it registers that one and says so. To choose
+explicitly, pass `-Clients claude`, `-Clients codex` or
+`-Clients claude,codex`. If a client you named is missing you get
+`registration check failed for <client>: command missing`; if no client is
+installed, `installer_no_clients`. To decide the pin yourself instead, from
+this directory:
 ```powershell
-python install_mcp.py --pin-clis --claude-exe "C:\path\to\claude.exe"
+python install_mcp.py --pin-clis --clients claude --claude-exe "C:\path\to\claude.exe"
 python install_mcp.py --server-profiles "C:\path\to\your\server\profiles" --register
 ```
 If a `codex` CLI or a Codex config appears later, `--register` refuses with
@@ -105,8 +109,9 @@ For lease cadences (heartbeat 45 s vs TTL 120 s) and coordination details, see [
 If you need the installer `--client` on stdin/stdout instead of the host MCP channel, spawn that registered process (plan B) and close it at handoff: [tools/README-mcp.md#host-vsock-failure-official-stdio-plan-b](tools/README-mcp.md#host-vsock-failure-official-stdio-plan-b). Host-only policy (when a host transport is dead for the rest of a session) lives in the host runbook, not here.
 
 Not needed for any of this: the native launcher, `dayz_test_run`, and the launcher
-registry — those let the agent *start* the game itself. [README.md](README.md) covers
-them, the run modes, the security model, and what this project cannot do.
+registry — those let the agent *start* the game itself. [docs/README.md](docs/README.md)
+indexes the run modes, the security model, the tool surface and what this project
+cannot do.
 
 ## Troubleshooting
 

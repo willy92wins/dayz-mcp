@@ -58,13 +58,19 @@ class SnapshotUdpPortHoldersTest(unittest.TestCase):
     def test_netstat_is_the_fallback_when_psutil_is_absent(self) -> None:
         # fb-20260904-220107-b8b0: the per-PID retry consults the live host, so
         # the fixture pid must never reach it (45428 was a real conhost.exe once).
+        # A nameless row is kept only while its pid lives: pin that judgement.
         with patch.object(orphan_guard, "psutil", None), patch.object(
             orphan_guard, "_udp_holders_via_netstat", return_value=[(2302, 45428)]
         ), patch.object(orphan_guard, "_snapshot_all_process_entries", return_value=None), patch.object(
             orphan_guard, "_toolhelp_lookup", return_value=None
+        ), patch.object(
+            orphan_guard, "is_pid_alive", return_value=True
         ):
             result = orphan_guard.snapshot_udp_port_holders()
-        self.assertEqual(result, {"known": True, "holders": [{"port": 2302, "pid": 45428, "name": None}]})
+        self.assertEqual(
+            result,
+            {"known": True, "holders": [{"port": 2302, "pid": 45428, "name": None}], "stale": 0},
+        )
 
     def test_a_pid_missing_from_the_bulk_snapshot_gets_one_toolhelp_retry(self) -> None:
         # The retry is the only path that names a process started between the
@@ -180,9 +186,74 @@ class SnapshotUdpPortHoldersRound2Test(unittest.TestCase):
         rows = [SimpleNamespace(laddr=SimpleNamespace(ip="0.0.0.0", port=2302), pid=777)]
         with patch.object(orphan_guard, "psutil", SimpleNamespace(net_connections=lambda kind: rows)), patch.object(
             orphan_guard, "_snapshot_all_process_entries", return_value=[]
-        ), patch.object(orphan_guard, "_toolhelp_lookup", return_value=None):
+        ), patch.object(orphan_guard, "_toolhelp_lookup", return_value=None), patch.object(
+            orphan_guard, "_psutil_process_name", return_value=None
+        ), patch.object(
+            orphan_guard, "is_pid_alive", return_value=True
+        ):
             result = orphan_guard.snapshot_udp_port_holders()
         self.assertEqual(result["holders"], [{"port": 2302, "pid": 777, "name": None}])
+        self.assertEqual(result["stale"], 0)
+
+
+class StaleUdpHolderTest(unittest.TestCase):
+    """CAJA-INFRA (2026-12-07): an endpoint whose owner is gone is not a holder.
+
+    ``netstat`` listed UDP 2994 with pid 37548 and no image name while no
+    ``DayZ*.exe`` was alive. Every nameless row read as an indeterminate scan,
+    the wait counted ten seconds of failed reads and died with rc=70 over a free
+    box. A dead pid cannot be a live engine; a live one still occupies.
+    """
+
+    def test_a_nameless_row_whose_pid_is_gone_is_dropped(self) -> None:
+        rows = [
+            SimpleNamespace(laddr=SimpleNamespace(ip="0.0.0.0", port=2994), pid=37548),
+            SimpleNamespace(laddr=SimpleNamespace(ip="0.0.0.0", port=2302), pid=45428),
+        ]
+        with patch.object(orphan_guard, "psutil", SimpleNamespace(net_connections=lambda kind: rows)), patch.object(
+            orphan_guard, "_snapshot_all_process_entries", return_value=[(45428, "DayZDiag_x64.exe")]
+        ), patch.object(orphan_guard, "_toolhelp_lookup", return_value=None), patch.object(
+            orphan_guard, "is_pid_alive", side_effect=lambda pid: pid == 45428
+        ):
+            result = orphan_guard.snapshot_udp_port_holders()
+        self.assertEqual(result["holders"], [{"port": 2302, "pid": 45428, "name": "DayZDiag_x64.exe"}])
+        self.assertEqual(result["stale"], 1)
+
+    def test_a_nameless_row_whose_pid_lives_still_occupies(self) -> None:
+        rows = [SimpleNamespace(laddr=SimpleNamespace(ip="0.0.0.0", port=2994), pid=37548)]
+        with patch.object(orphan_guard, "psutil", SimpleNamespace(net_connections=lambda kind: rows)), patch.object(
+            orphan_guard, "_snapshot_all_process_entries", return_value=[]
+        ), patch.object(orphan_guard, "_toolhelp_lookup", return_value=None), patch.object(
+            orphan_guard, "_psutil_process_name", return_value=None
+        ), patch.object(
+            orphan_guard, "is_pid_alive", return_value=True
+        ):
+            result = orphan_guard.snapshot_udp_port_holders()
+        self.assertEqual(result["holders"], [{"port": 2994, "pid": 37548, "name": None}])
+        self.assertEqual(result["stale"], 0)
+
+    def test_an_unattributable_pid_is_kept_because_nothing_can_be_ruled_out(self) -> None:
+        rows = [SimpleNamespace(laddr=SimpleNamespace(ip="0.0.0.0", port=2994), pid=None)]
+        with patch.object(orphan_guard, "psutil", SimpleNamespace(net_connections=lambda kind: rows)), patch.object(
+            orphan_guard, "_snapshot_all_process_entries", return_value=[]
+        ):
+            result = orphan_guard.snapshot_udp_port_holders()
+        self.assertEqual(result["holders"], [{"port": 2994, "pid": None, "name": None}])
+        self.assertEqual(result["stale"], 0)
+
+    def test_a_failed_bulk_snapshot_is_retried_with_psutil(self) -> None:
+        rows = [SimpleNamespace(laddr=SimpleNamespace(ip="0.0.0.0", port=2302), pid=700)]
+        fake_psutil = SimpleNamespace(
+            net_connections=lambda kind: rows,
+            Process=lambda pid: SimpleNamespace(name=lambda: "DayZServer_x64.exe"),
+        )
+        with patch.object(orphan_guard, "psutil", fake_psutil), patch.object(
+            orphan_guard, "_snapshot_all_process_entries", return_value=None
+        ), patch.object(orphan_guard, "_toolhelp_lookup", return_value=None), patch.object(
+            orphan_guard, "is_pid_alive", return_value=True
+        ):
+            result = orphan_guard.snapshot_udp_port_holders()
+        self.assertEqual(result["holders"], [{"port": 2302, "pid": 700, "name": "DayZServer_x64.exe"}])
 
 
 if __name__ == "__main__":

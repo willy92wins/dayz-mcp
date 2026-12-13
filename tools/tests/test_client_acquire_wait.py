@@ -620,7 +620,8 @@ class ClientAcquireWaitTests(unittest.IsolatedAsyncioTestCase):
 
         acquire_schema = tools["session_acquire_wait"].inputSchema
         self.assertEqual(
-            set(acquire_schema["properties"]), {"purpose", "max_wait_s"}
+            set(acquire_schema["properties"]),
+            {"purpose", "max_wait_s", "priority", "priority_reason"},
         )
         wait_schema = acquire_schema["properties"]["max_wait_s"]
         self.assertIsNone(wait_schema["default"])
@@ -630,7 +631,7 @@ class ClientAcquireWaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("ctx", acquire_schema["properties"])
         self.assertEqual(
             set(tools["session_ticket"].inputSchema["properties"]),
-            {"op", "purpose", "ticket", "timeout_s"},
+            {"op", "purpose", "ticket", "timeout_s", "priority", "priority_reason"},
         )
 
     async def test_public_acquire_wait_forwards_none_and_any_positive_finite_value(

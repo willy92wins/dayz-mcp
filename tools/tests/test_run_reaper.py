@@ -33,8 +33,10 @@ from tests.process_lifecycle_helpers import (
 class InstallRunReaperTest(unittest.TestCase):
     """The daemon-side periodic reaper thread (daemon.install_run_reaper): reaps
     first then waits (immediate first pass), stops promptly on the shared event, and
-    survives a failing pass. It calls only ProcessLifecycle.reap_dead_runs — never
-    terminate — so it is safe by construction."""
+    survives a failing pass. It never terminates a process itself: it calls
+    ProcessLifecycle.reap_dead_runs and, after a pass that took runs away, the
+    expire_due of the coordinator, which ends a lease whose time is up as the note
+    of those runs did before, with the lock of the lifecycle taken."""
 
     def test_reaps_immediately_and_stops_on_event(self) -> None:
         stop = threading.Event()
@@ -54,6 +56,103 @@ class InstallRunReaperTest(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertGreaterEqual(len(calls), 1)
         self.assertTrue(any("run-x" in message for message in logs))
+        # A lifecycle without a coordinator has no lease to end.
+        self.assertFalse(any("failed" in message for message in logs), logs)
+
+    def test_a_pass_that_takes_runs_away_then_ends_the_lease_whose_time_is_up(self) -> None:
+        """fb-20261204-222403-1b09: the reaper notes each run that it takes away with the
+        lock of the lifecycle taken, and there the coordinator only reads the clock: the
+        release that the note began there waited for itself. The pass ends that lease
+        after the reap, once the reap has let go of its lock."""
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        calls: list[str] = []
+
+        class FakeCoordinator:
+            def expire_due(self_inner) -> tuple[str, ...]:
+                calls.append("expire_due")
+                return ()
+
+        class FakeLifecycle:
+            coordinator = FakeCoordinator()
+
+            def reap_dead_runs(self_inner) -> list[str]:
+                calls.append("reap")
+                stop.set()
+                return ["run-x"]
+
+        thread = daemon.install_run_reaper(FakeLifecycle(), interval_s=0.01, stop=stop)
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(calls, ["reap", "expire_due"])
+
+    def test_a_pass_that_takes_nothing_away_leaves_the_lease_alone(self) -> None:
+        """Found in review: ending the lease in every pass raced with the requests and
+        the idle warden that end it too, and with the exit of an idle daemon. A pass
+        that took no run away leaves the lease to them, as before 1b09."""
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        calls: list[str] = []
+
+        class FakeCoordinator:
+            def expire_due(self_inner) -> tuple[str, ...]:
+                calls.append("expire_due")
+                return ()
+
+        class FakeLifecycle:
+            coordinator = FakeCoordinator()
+
+            def reap_dead_runs(self_inner) -> list[str]:
+                calls.append("reap")
+                if calls.count("reap") == 2:
+                    stop.set()
+                return []
+
+        thread = daemon.install_run_reaper(FakeLifecycle(), interval_s=0.01, stop=stop)
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(calls, ["reap", "reap"])
+
+    def test_a_failing_pass_or_end_of_a_lease_does_not_stop_the_reaper(self) -> None:
+        """A reap that fails ends no lease. A pass whose reap took runs away ends the
+        lease even when what comes after the reap fails. An end of a lease that fails,
+        or that says it degraded, is logged, and the next pass goes on."""
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        calls: list[str] = []
+        logs: list[str] = []
+
+        class FakeCoordinator:
+            def expire_due(self_inner) -> tuple[str, ...]:
+                calls.append("expire_due")
+                if calls.count("expire_due") == 1:
+                    raise RuntimeError("audit")
+                stop.set()
+                return ("cleanup_timeout",)
+
+        class FakeLifecycle:
+            coordinator = FakeCoordinator()
+
+            def reap_dead_runs(self_inner) -> list[str]:
+                calls.append("reap")
+                if calls.count("reap") == 1:
+                    raise RuntimeError("boom")
+                return ["run-x"]
+
+            def expire_due_starting(self_inner) -> None:
+                if calls.count("reap") == 2:
+                    raise RuntimeError("starting")
+
+        thread = daemon.install_run_reaper(
+            FakeLifecycle(), interval_s=0.01, log=logs.append, stop=stop
+        )
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(calls, ["reap", "reap", "expire_due", "reap", "expire_due"])
+        self.assertTrue(any("pass failed: boom" in message for message in logs), logs)
+        self.assertTrue(any("pass failed: starting" in message for message in logs), logs)
+        self.assertTrue(any("expire_due failed" in message for message in logs), logs)
+        self.assertTrue(any("cleanup_timeout" in message for message in logs), logs)
 
     def test_a_failing_pass_does_not_kill_the_thread(self) -> None:
         stop = threading.Event()

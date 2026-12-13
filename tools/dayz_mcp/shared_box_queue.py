@@ -4,11 +4,20 @@ The document ``box-queue.json`` under ``server_cli.shared_root`` is the only
 queue. Daemons keep their own ticket ids in RAM and mutate this file under
 ``box-queue.lock``. An unreadable document occupies the box and is not
 rewritten.
+
+The turn level (``normal`` / ``high``) is *not* part of that document: it
+lives in the sibling ``box-queue-priority.json``, under the same lock. Every
+installation of the dayz-mcp on the machine shares the root, so a daemon from
+an older build must keep reading the queue this one writes; the entries of
+``box-queue.json`` keep exactly the keys that build validates. The sibling can
+be missing, broken, or name tickets that are gone: it never occupies the box,
+and what it does not name is a normal turn.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sys
@@ -24,6 +33,8 @@ from dayz_mcp.runtime_state import atomic_write_json
 # caller patches time.monotonic for its own deadline.
 _monotonic = time.monotonic
 
+_LOG = logging.getLogger(__name__)
+
 
 WAITING_TTL_S = 120.0
 CLAIM_TTL_S = 600.0
@@ -35,6 +46,10 @@ FAILED_READS_S = 10.0
 DOCUMENT_NAME = "box-queue.json"
 LOCK_NAME = "box-queue.lock"
 VERSION = 1
+# fb-a2fc: the level of a queued ticket, kept apart from the shared queue so a
+# build that predates it still parses the queue byte for byte.
+PRIORITY_DOCUMENT_NAME = "box-queue-priority.json"
+PRIORITY_VERSION = 1
 
 _ENTRY_KEYS = frozenset(
     {
@@ -54,6 +69,66 @@ _ENTRY_KEYS = frozenset(
         "ttl_s",
     }
 )
+_ENTRY_PRIORITIES = frozenset({"normal", "high"})
+PRIORITY_NORMAL = "normal"
+PRIORITY_HIGH = "high"
+
+
+def parse_priority_document(text: str) -> frozenset[str]:
+    """Tickets that asked for a priority turn, or nothing when it is unreadable.
+
+    This document is a hint, never a gate: a missing file, broken JSON, a
+    foreign shape, or a value that is not a ticket id means "no priority
+    turns". It cannot make the box unreadable.
+    """
+
+    try:
+        data = json.loads(
+            text,
+            parse_constant=lambda _name: (_ for _ in ()).throw(ValueError("nonfinite")),
+        )
+    except (ValueError, TypeError):
+        return frozenset()
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"format_version", "high"}
+        # ``True == 1`` and ``1.0 == 1`` in Python: the version is an int, not
+        # anything that merely compares equal to one.
+        or type(data.get("format_version")) is not int
+        or data.get("format_version") != PRIORITY_VERSION
+    ):
+        return frozenset()
+    listed = data.get("high")
+    if not isinstance(listed, list):
+        return frozenset()
+    tickets: set[str] = set()
+    for item in listed:
+        if not isinstance(item, str) or not item:
+            return frozenset()
+        tickets.add(item)
+    return frozenset(tickets)
+
+
+def _is_high(ticket: object, high: frozenset[str] | set[str]) -> bool:
+    return isinstance(ticket, str) and ticket in high
+
+
+def _joining_index(
+    entries: list[dict], priority: str, high: frozenset[str] | set[str]
+) -> int:
+    """Where a joining entry goes: claimed head first, then by level, then FIFO.
+
+    A claimed head is never preempted; a priority turn is seated behind the
+    last priority turn and before the first normal one; a normal one appends.
+    """
+
+    start = 1 if entries and entries[0].get("state") == "claimed" else 0
+    if priority != PRIORITY_HIGH:
+        return len(entries)
+    index = start
+    while index < len(entries) and _is_high(entries[index].get("ticket"), high):
+        index += 1
+    return index
 
 
 def _process_is_test() -> bool:
@@ -244,7 +319,11 @@ def purge_entries(
     return kept, removed
 
 
-def project_queue(entries: list[dict], now: float) -> list[dict]:
+def project_queue(
+    entries: list[dict],
+    now: float,
+    high: frozenset[str] | set[str] = frozenset(),
+) -> list[dict]:
     rows: list[dict] = []
     for entry in entries:
         session = entry.get("session_id") or ""
@@ -255,6 +334,11 @@ def project_queue(entries: list[dict], now: float) -> list[dict]:
                 "instance": entry.get("instance"),
                 "holder": entry.get("holder"),
                 "purpose": entry.get("purpose"),
+                "priority": (
+                    PRIORITY_HIGH
+                    if _is_high(entry.get("ticket"), high)
+                    else PRIORITY_NORMAL
+                ),
                 "waiting_s": max(0.0, now - float(entry["created_at"])),
             }
         )
@@ -341,6 +425,39 @@ def _read(path: Path) -> dict | None:
     except UnicodeDecodeError:
         return None
     return parse_document(text)
+
+
+def _read_priority(path: Path) -> frozenset[str]:
+    """The priority document is a hint: any failure here is "nothing high"."""
+
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return frozenset()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return frozenset()
+    return parse_priority_document(text)
+
+
+def _write_priority(path: Path, tickets: frozenset[str] | set[str]) -> None:
+    """Write the sibling on a best-effort basis.
+
+    The sibling is a hint and never a gate: a directory, a read-only file, or
+    an antivirus holding the target must cost the turn level, never the queue.
+    The caller has already written ``box-queue.json``; a failure here is only
+    logged, and the next successful write prunes whatever is left behind.
+    """
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(
+            path, {"format_version": PRIORITY_VERSION, "high": sorted(tickets)}
+        )
+    except (OSError, RuntimeError) as error:
+        _LOG.warning("box_queue_priority_write_failed: %s", error)
 
 
 def _write(path: Path, document: dict) -> None:
@@ -432,7 +549,7 @@ def _resolve_now(now: float | Callable[[], float]) -> float:
 
 
 def locked_update(
-    mutator: Callable[[dict], tuple[dict, dict]],
+    mutator: Callable[[dict, set[str]], tuple[dict, dict]],
     *,
     now: float,
     snapshot_fn: Callable[[int], dict] | None = None,
@@ -442,9 +559,14 @@ def locked_update(
 ) -> dict:
     """Purge, then let ``mutator`` rewrite the document under the lock.
 
-    ``mutator`` receives a readable document and returns ``(document, result)``.
-    A false ``result['write']`` skips the replace. Unreadable input returns
-    ``{'unreadable': True}`` and does not write.
+    ``mutator`` receives a readable document plus the set of tickets that hold
+    a priority turn (from ``box-queue-priority.json``, same lock). It returns
+    ``(document, result)`` and may add or drop tickets in that set. A false
+    ``result['write']`` skips the replace. Unreadable input returns
+    ``{'unreadable': True}`` and does not write. The priority document is
+    pruned ticket by ticket against the entries actually kept, and only
+    rewritten when it changes: a sibling that names a ticket the queue no
+    longer has loses that one ticket and nothing else.
     """
 
     snap = snapshot_fn or default_snapshot
@@ -452,22 +574,36 @@ def locked_update(
     with _Lock(base, wait_s):
         clock = now() if callable(now) else now
         path = base / DOCUMENT_NAME
+        priority_path = base / PRIORITY_DOCUMENT_NAME
         document = _read(path)
         if document is None:
             return {"unreadable": True, "entries": [], "removed": []}
         entries, removed = purge_entries(list(document["entries"]), clock, snap)
+        # A ticket the queue no longer has (served or purged by a build that
+        # does not know this document, or expired here) drops out of the level
+        # set on its own. The turns of the tickets that are still waiting are
+        # untouched: a mixed fleet demotes nobody but the ticket it removed.
+        live = {str(entry["ticket"]) for entry in entries}
+        on_disk = _read_priority(priority_path)
+        high = set(on_disk) & live
         document = {"version": VERSION, "entries": entries}
-        updated, result = mutator(document)
+        updated, result = mutator(document, high)
+        high &= {str(entry["ticket"]) for entry in updated["entries"]}
         result = dict(result)
         # ``left`` is what this call removed. ``removed`` also carries the
         # TTL and dead-PID purges, which belong to other sessions.
         left = list(result.get("removed") or [])
         result["left"] = left
         result["removed"] = list(removed) + left
+        wrote = False
         if result.get("write", True):
             _write(path, updated)
+            wrote = True
         elif removed and write_purge:
             _write(path, document)
+            wrote = True
+        if wrote and high != on_disk:
+            _write_priority(priority_path, high)
         result["entries"] = list(updated["entries"])
         result["unreadable"] = False
         return result
@@ -490,7 +626,7 @@ def read_view(
     root: Path | None = None,
     write_purge: bool = True,
 ) -> dict:
-    def mutator(document: dict) -> tuple[dict, dict]:
+    def mutator(document: dict, high: set[str]) -> tuple[dict, dict]:
         current = _resolve_now(now)
         entries = document["entries"]
         claimed = next((item for item in entries if item.get("state") == "claimed"), None)
@@ -499,7 +635,7 @@ def read_view(
             claimed_s = max(0.0, current - float(claimed["claimed_at"]))
         return document, {
             "write": False,
-            "queue": project_queue(entries, current),
+            "queue": project_queue(entries, current, high),
             "claimed": claimed is not None,
             "occupies": queue_occupies_caller(entries, session_id),
             "external_holder": external_holder_payload(entries),
@@ -534,13 +670,14 @@ def touch(
     kind: str = "mcp",
     run_id: str | None = None,
     capacity: int = 64,
+    priority: str = PRIORITY_NORMAL,
     snapshot_fn: Callable[[int], dict] | None = None,
     root: Path | None = None,
     run_active: Callable[[str], bool] | None = None,
 ) -> dict:
     snap = snapshot_fn or default_snapshot
 
-    def mutator(document: dict) -> tuple[dict, dict]:
+    def mutator(document: dict, high: set[str]) -> tuple[dict, dict]:
         current = _resolve_now(now)
         entries = list(document["entries"])
         removed: list[tuple[str, str]] = []
@@ -583,6 +720,7 @@ def touch(
                     },
                 }
             minted = new_ticket or ""
+            seat = priority if priority in _ENTRY_PRIORITIES else PRIORITY_NORMAL
             existing = {
                 "ticket": minted,
                 "kind": kind,
@@ -599,7 +737,9 @@ def touch(
                 "claimed_at": None,
                 "ttl_s": WAITING_TTL_S,
             }
-            entries.append(existing)
+            entries.insert(_joining_index(entries, seat, high), existing)
+            if seat == PRIORITY_HIGH and minted:
+                high.add(minted)
         else:
             existing["touched_at"] = current
         if claim and entries and entries[0] is existing:
@@ -681,7 +821,7 @@ def leave_session(
     snapshot_fn: Callable[[int], dict] | None = None,
     root: Path | None = None,
 ) -> dict:
-    def mutator(document: dict) -> tuple[dict, dict]:
+    def mutator(document: dict, high: set[str]) -> tuple[dict, dict]:
         kept = []
         removed = []
         for item in document["entries"]:
@@ -707,7 +847,7 @@ def release_run(
 ) -> dict:
     """Drop the claim that occupies this run, if any."""
 
-    def mutator(document: dict) -> tuple[dict, dict]:
+    def mutator(document: dict, high: set[str]) -> tuple[dict, dict]:
         kept: list[dict] = []
         removed: list[tuple[object, object]] = []
         for item in document["entries"]:
@@ -741,7 +881,7 @@ def bind_run(
 ) -> str | None:
     """Attach ``run_id`` to the admitted head. Return an audit reason or None."""
 
-    def mutator(document: dict) -> tuple[dict, dict]:
+    def mutator(document: dict, high: set[str]) -> tuple[dict, dict]:
         current = _resolve_now(now)
         entries = document["entries"]
         head = entries[0] if entries else None
@@ -816,7 +956,7 @@ def admit(
     snapshot_fn: Callable[[int], dict] | None = None,
     root: Path | None = None,
 ) -> str | None:
-    def mutator(document: dict) -> tuple[dict, dict]:
+    def mutator(document: dict, high: set[str]) -> tuple[dict, dict]:
         reason = admission(document["entries"], session_id, ticket, _resolve_now(now))
         return document, {"write": False, "reason": reason}
 
@@ -856,6 +996,8 @@ def reset_empty(reason: str, *, root: Path | None = None) -> None:
     base = queue_root() if root is None else root
     with _Lock(base, LOCK_WAIT_S):
         _write(base / DOCUMENT_NAME, empty_document())
+        # The tickets the wiped queue named are gone: so are their turns.
+        _write_priority(base / PRIORITY_DOCUMENT_NAME, frozenset())
         audit = {
             "event": "box_queue_reset",
             "reason": reason,
@@ -876,7 +1018,7 @@ def rebind_owner(
 ) -> str | None:
     """Point a live claim at a child process so a wrapper exit does not purge it."""
 
-    def mutator(document: dict) -> tuple[dict, dict]:
+    def mutator(document: dict, high: set[str]) -> tuple[dict, dict]:
         current = _resolve_now(now)
         for entry in document["entries"]:
             if entry.get("session_id") != session_id:

@@ -78,6 +78,7 @@ EXPECTED_TOOLS = frozenset(
         "input_trigger",
         "inventory_give",
         "inventory_move",
+        "launcher_renew",
         "list_projects",
         "loadout_apply",
         "loadout_get",
@@ -227,8 +228,8 @@ class ToolSurfaceTest(unittest.TestCase):
         )
         cls.tools = {tool.name: tool for tool in app._tool_manager.list_tools()}
 
-    def test_build_app_registers_exactly_the_101_tools(self) -> None:
-        self.assertEqual(len(EXPECTED_TOOLS), 101)
+    def test_build_app_registers_exactly_the_102_tools(self) -> None:
+        self.assertEqual(len(EXPECTED_TOOLS), 102)
         self.assertEqual(set(self.tools), EXPECTED_TOOLS)
         self.assertEqual(REMOVED_TOOLS & set(self.tools), set())
 

@@ -478,6 +478,8 @@ class LogAndWaitTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
                 timeout_s=0.3,
                 poll_interval_s=0.2,
                 lookback_lines=20,
+                # The no-match is the point: keep the unsatisfied answer (3eef).
+                on_timeout="return",
             )
             self.assertFalse(other_side["satisfied"])
             missed = await execute_wait_for(
@@ -488,6 +490,7 @@ class LogAndWaitTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
                 timeout_s=0.3,
                 poll_interval_s=0.2,
                 lookback_lines=50,
+                on_timeout="return",
             )
             self.assertFalse(missed["satisfied"])
             script.write_text("early LAUNCHED\nboot\n", encoding="utf-8")

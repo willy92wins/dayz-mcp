@@ -1467,6 +1467,7 @@ _GOLDEN_BOX: dict[str, dict[str, object]] = {'foreign': {'foreign': [{'mods': []
              'ports_in_use': [],
              'queue': [{'holder': 'other-sessio',
                         'instance': 'dayz-mcp',
+                        'priority': 'normal',
                         'purpose': 'box_wait',
                         'session': 'other-sessio',
                         'waiting_s': '<clock>'}],

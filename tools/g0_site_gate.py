@@ -314,7 +314,12 @@ def pavement_candidates(cells: dict[tuple[int, int], dict]) -> list[dict]:
     return spaced
 
 
-def canopy_gate(daemon: g.Daemon, x: float, z: float) -> dict:
+def canopy_gate(daemon: g.Daemon, x: float, z: float, uid: str) -> dict:
+    """Canopy probe at (x, z), excluding only the player named by uid.
+
+    scene_raycast refuses ignore="player" without a uid (#519): the bridge no
+    longer guesses the first player, so the gate names the one it drives.
+    """
     record: dict[str, object] = {"x": x, "z": z, "status": "FAIL"}
     surface = daemon.run("surface_query", {"x": x, "z": z}, "server", 20.0)
     if surface.get("_timeout") or not g._is_true(surface.get("ok")) or not g._is_number(surface.get("y")):
@@ -328,16 +333,22 @@ def canopy_gate(daemon: g.Daemon, x: float, z: float) -> dict:
             "from": [x, y + 30.0, z],
             "to": [x, y - 5.0, z],
             "method": "rvproxy",
-            # Ignore players: the player often stands inside the probed column
-            # (left there by a previous phase) and the ray hits their head at
-            # dy ~1.671 m. That signature demoted x4300 in round 13.
+            # Ignore the driven player: it often stands inside the probed column
+            # (left there by a previous phase) and the ray hits its head at
+            # dy ~1.671 m. That signature demoted x4300 in round 13. Only that
+            # uid is excluded; another player in the column is still a hit.
             "ignore": "player",
+            "uid": uid,
             "radius": 0.05,
             "intersect": "geom",
         },
         "server",
         20.0,
     )
+    if ray.get("_timeout") or not g._is_true(ray.get("ok")):
+        record["reason"] = "raycast_failed"
+        record["ray_error"] = ray.get("error")
+        return record
     raycast = ray.get("raycast") if isinstance(ray.get("raycast"), dict) else {}
     record["hit"] = raycast.get("hit")
     hit_pos = raycast.get("pos")
@@ -398,22 +409,24 @@ def player_uid(daemon: g.Daemon) -> str | None:
 def precheck(daemon: g.Daemon, label: str, x: float, z: float) -> dict:
     record: dict[str, object] = {"status": "FAIL"}
 
-    canopy_player = canopy_gate(daemon, x, z - PLAYER_OFFSET_SOUTH_M)
+    # The uid comes first: the canopy probes exclude that player by uid.
+    uid = player_uid(daemon)
+    if uid is None:
+        record["reason"] = "player_uid_unavailable"
+        return record
+
+    canopy_player = canopy_gate(daemon, x, z - PLAYER_OFFSET_SOUTH_M, uid)
     record["canopy_player"] = canopy_player
     if canopy_player.get("status") != "PASS":
         record["reason"] = "canopy_player"
         return record
-    canopy_car = canopy_gate(daemon, x, z)
+    canopy_car = canopy_gate(daemon, x, z, uid)
     record["canopy_car"] = canopy_car
     if canopy_car.get("status") != "PASS":
         record["reason"] = "canopy_car"
         return record
 
     y_player = float(canopy_player["surface_y"])
-    uid = player_uid(daemon)
-    if uid is None:
-        record["reason"] = "player_uid_unavailable"
-        return record
     tp = daemon.run(
         "player_teleport",
         {"pos": [x, y_player, z - PLAYER_OFFSET_SOUTH_M], "uid": uid},

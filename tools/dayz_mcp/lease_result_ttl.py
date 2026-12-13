@@ -12,9 +12,14 @@ import asyncio
 import inspect
 import json
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from mcp import types
+if TYPE_CHECKING:
+    # Type-only, so importing this module does not load mcp: the supervisor's
+    # lease-TTL helpers (classify_status, parse_tool_status, visible_text,
+    # render_supervisor_result) import it in the process that forwards stdio,
+    # which must never import the MCP server's closure (fb-20261209-002217-8986).
+    from mcp import types
 
 
 LEASE_TTL_OBSERVE_S = 0.75
@@ -164,6 +169,9 @@ def parse_tool_status(message: object) -> dict[str, Any] | None:
 def apply_call_tool_result(result: types.CallToolResult, annotation: dict[str, Any]) -> None:
     """Attach the annotation without dropping image bytes, errors, or metadata."""
 
+    # Local import: this function is only reached by a serving worker.
+    from mcp import types
+
     meta = dict(result.meta or {})
     meta["lease_ttl_s"] = annotation.get("lease_ttl_s")
     if annotation.get("lease_ttl_status") == "unknown":
@@ -214,6 +222,9 @@ def is_internal_probe(request: object) -> bool:
 
 
 def _probe_result(payload: dict[str, Any], *, is_error: bool = False) -> types.ServerResult:
+    # Local import: only a serving worker answers an internal probe.
+    from mcp import types
+
     return types.ServerResult(
         types.CallToolResult(
             isError=is_error,
@@ -318,6 +329,9 @@ async def observe_caller_ttl(runtime: object) -> dict[str, Any] | None:
 
 def install_lease_ttl_annotation(app: Any, runtime: object) -> None:
     """Decorate CallToolResult. Install before the freshness wrapper."""
+
+    # Local import: only a serving worker installs this wrapper.
+    from mcp import types
 
     installed = app._mcp_server
     handlers = installed.request_handlers

@@ -15,7 +15,7 @@ python install_mcp.py --pin-clis
 python install_mcp.py
 ```
 
-`--pin-clis` records native x64 `claude.exe` / `codex.exe` under `%LOCALAPPDATA%\DayZ_MCP\security\` (override with `DAYZ_MCP_SECURITY_DIR`). It is required before `python install_mcp.py --register` when that command does not itself receive `--claude-exe` and `--codex-exe`. `install-mcp.ps1 -Register` does not call `claude mcp` or `codex mcp` itself: after its own checks it runs the venv Python with `install_mcp.py --register` and those two executables, and `--allow-option-removal` only when an existing registration is being replaced. That invocation pins the executables and then registers under the installer lock and journal. A `.cmd` shim is not a pin target.
+`--pin-clis` records native x64 `claude.exe` / `codex.exe` under `%LOCALAPPDATA%\DayZ_MCP\security\` (override with `DAYZ_MCP_SECURITY_DIR`). It is required before `python install_mcp.py --register` for a client that command does not itself receive as `--claude-exe` / `--codex-exe`; one client is enough. `install-mcp.ps1 -Register` does not call `claude mcp` or `codex mcp` itself: after its own checks it runs the venv Python with `install_mcp.py --register`, the executables it selected and `--clients`, and `--allow-option-removal` only when an existing registration is being replaced. That invocation pins the executables and then registers under the installer lock and journal. A `.cmd` shim is not a pin target.
 
 The installer creates `.venv-mcp`, installs `mcp==1.27.2`, generates `.dayz_mcp.key` if missing, writes sample `dayz_mcp.json` files under `_mcp_config`, and prints both registration commands:
 
@@ -24,7 +24,7 @@ The installer creates `.venv-mcp`, installs `mcp==1.27.2`, generates `.dayz_mcp.
 - Claude lists every tool before the lease, because Claude Code does not re-list after `tools/list_changed`: `--client-platform claude` is enough. `-ClaudeNoProgressiveDisclosure` (PowerShell) and `--claude-no-progressive-disclosure` (Python) are still accepted and add `--no-progressive-disclosure`, whose full list is now the default for Claude. Codex keeps the compact pre-lease list (the session and lifecycle tools plus the reads that need no lease) and is sent `tools/list_changed` when a lease is granted, released, or found expired or lost. The list does not gate calls: a tool it leaves out still runs when called by name, and lease-gated tools still refuse to run without a lease.
 - `--tool-pack admin` (or `DAYZ_MCP_TOOL_PACK=admin`) lists a fixed catalog of 22 live-admin tools, the same before and after the lease and without progressive disclosure, for small local models on hosts that do not re-list. It replaces listing all tools with `--no-progressive-disclosure` on such hosts. Working assumption D7: the catalog fits in 5000 tokens at most. With any `--tool-pack`, the tools it leaves out are removed from the registry, so calling one by name returns `Unknown tool`; that removal is not daemon authorization, which still gates calls (for example the lease) for the tools that remain registered. Under `admin`, `player_heal`, `player_godmode`, `player_teleport` and `notify_players` require a non-empty `uid`: a call without one is rejected with `uid_required` before anything is dispatched, instead of falling back to the first player. Under `admin`, `notify_players` reaches every connected player with `uid: "all"`. In every pack, with or without `admin`, `player_teleport`, `player_heal`, `player_godmode`, `inventory_give`, `loadout_apply`, `loadout_clear`, `vehicle_enter` and client `inventory_move` refuse an empty, blank (whitespace only) or missing `uid` with `bad_args` (`player_kill` always did; under `--tool-pack admin` the `uid_required` code from the admin check takes precedence where it applies); `notify_players` keeps its empty-uid broadcast outside `admin`, and the reads keep their empty-uid form. `inventory_move` with `authority=server` accepts an empty `uid` for any world-to-world shape; when the item or the target hangs from a player the daemon cannot see it, and the bridge answers `uid_required` instead of resolving the first human. Known limit: a uid of only zero-width characters (for example `\u200b`) counts as non-empty and ends as `player_not_found`. Working assumptions D1, D4 and D7.
 
-It mutates the Claude and Codex MCP registrations only when run with `--register` (including when `install-mcp.ps1 -Register` delegates to that command). Registration is one transaction: remove-then-add under the installer lock and journal, and it verifies both effective configurations use client mode, the expected platform, the same port/keyfile, and no `--embedded` flag. A failure prints a named token such as `registration_busy`, `registration_journal_invalid` or `registration_would_drop_options`.
+It mutates the Claude and Codex MCP registrations only when run with `--register` (including when `install-mcp.ps1 -Register` delegates to that command). Registration is one transaction: remove-then-add under the installer lock and journal, and it verifies every registered configuration uses client mode, the expected platform, the same port/keyfile, and no `--embedded` flag. A failure prints a named token such as `registration_busy`, `registration_journal_invalid` or `registration_would_drop_options`.
 
 To seed real DayZ profile/mission config, pass the directories explicitly:
 
@@ -472,7 +472,22 @@ The builder reads a host-only intent file. It never loads the published example.
 8. Seed and install the registry:
    `python -m dayz_mcp.launcher_registry_update bootstrap`, then
    `python -m dayz_mcp.launcher_registry_update install-dayz-test-v1 --expected-sha256 <sha printed by bootstrap>`.
-9. Renew the registry after ANY rebuild. The registry pins the file identity of the bundle
+9. Renew the registry after ANY rebuild. The builder seals the AddonBuilder tree from
+   `Bin\AddonBuilder` under the DayZ Tools root by default. On a host where that
+   `AddonBuilder.exe` is not the real toolchain (for example a shim that starts another
+   interpreter, whose child the sealed debug gate cannot approve), seal the real one
+   instead: set `DAYZ_ADDON_BUILDER_DIR` to the Tools-relative directory that holds the
+   real `AddonBuilder.exe` (for example `Bin\AddonBuilder\real`) in the environment of the
+   build command only, e.g. `$env:DAYZ_ADDON_BUILDER_DIR = "Bin\AddonBuilder\real"` before
+   `python build_native_launcher.py --offline --verify-reproducible`. The value must be
+   relative to the DayZ Tools root: absolute paths, `..` escapes, reparse points
+   (symlinks/junctions) on the way and directories without `AddonBuilder.exe` are refused
+   at seal time. The chosen directory is recorded in `closure-manifest.json`
+   (`addon_builder_dir`, covered by the manifest hash the launcher embeds), and at
+   runtime the daemon and the native launcher read it from the sealed bundle only:
+   changing or deleting the variable after sealing changes nothing, so reseal (and renew
+   the registry, below) to change it. Leaving the variable unset seals exactly the
+   historical `Bin\AddonBuilder` closure. The registry pins the file identity of the bundle
    directory and `build_native_launcher.py` renews that directory with `os.replace`, so after
    `python build_native_launcher.py --offline --verify-reproducible` every `dayz_test_run` fails
    with `launcher_root_identity_drift` until the registry is renewed:
@@ -489,6 +504,53 @@ The builder reads a host-only intent file. It never loads the published example.
    run this cycle.
    Live MCP client sessions keep the tool code and the bundle layout they started with: after a
    tools deploy, a daemon restart or a bundle layout change, reopen the client session.
+
+### Automatic renewal after a Steam update
+
+When the only thing that changed is a sealed external (a DayZ Tools or DayZ binary Steam
+rewrote), the daemon renews the bundle by itself, without a human and without a PowerShell:
+
+- `dayz_test_run` (and its preflight) load the bundle once; if the loader answers
+  `invalid_native_launcher_bundle__external_drift`, the tool asks the daemon
+  (`POST /admin/renew-native-launcher`) to rebuild offline and reproducibly and replace the
+  registry row, then reopens exactly once. The answer carries `launcher_renewal`
+  (`status`, `drifted_count`, manifest and registry hashes, `duration_s`).
+- If the renewal is refused, the tool answers `launcher_renewal_refused_<reason>` instead of
+  the bare drift token, and the daemon's audit log (`audit/events.jsonl`, event
+  `native_launcher_renewal`) keeps the paths, old and new hashes, the signers seen and the
+  build duration.
+- `launcher_renew(dry_run=true)` is the explicit MCP tool; `dry_run` only classifies: it
+  builds nothing and writes nothing.
+- A human outside the app can run the same logic from `tools/`:
+  `python -m dayz_mcp.launcher_registry_update renew-native --dry-run --json` and then
+  without `--dry-run`. Exit code 0 means renewed, already fresh or (dry run) renewable; 3 means
+  refused or an incomplete replace, and `--json` prints that verdict (with `reason`, and
+  `phase`/`before`/`after` for an incomplete one). An incomplete renewal is named
+  `launcher_renewal_incomplete_<reason>` by the tool, never as a refusal.
+
+What it refuses, always: a run in flight, or another session's lease in any slot (`active`,
+`granting`, `releasing`, or a pending handoff); a drifted file outside the sealed external set,
+or one that is a link, a junction or a hardlink (or sits under a junction); a signer different
+from the one observed when the bundle was sealed (signed vs unsigned included), and a signature
+that cannot be read at all (`signer_probe_failed`); **any** module the builder packages changed
+on disk — not just the four source pins, the whole set is compared byte for byte with the
+installed `app.pyz` — plus `build_native_launcher.py`, `dependency-lock.json`,
+`src/app_main.py`, `src/launcher.cpp` and the host policy, including the `worker-runtime.json`
+document (the fields the request policy does not carry: diag executable, game directory, mission
+aliases, extra arguments, and what `addon_roots.h` embeds); a CPython cache or toolchain that is
+not exactly the locked one (`--offline` never downloads); a file still moving between two reads
+1.5 s apart; and a second attempt for the same manifest within 120 s of a failure. Everything it
+does not know how to prove is a refusal with a `next_step`, never a guess.
+
+After the build and before the replace, the new `closure-manifest.json` must seal exactly the
+`(size, sha256)` of externals that `classify()` approved, and the changed files must still carry
+the signer the journal recorded; otherwise nothing is replaced, the registry keeps the old row
+and the journal is not refreshed (`build_sealed_unapproved_externals`, phase `verify`).
+
+The signer baseline lives in `%LOCALAPPDATA%\DayZ_MCP\launcher-signers.json` and is written by
+the first successful load of each manifest. A bundle installed before this feature has no
+baseline: the first refusal is `no_signer_baseline`, and one successful `dayz_test_run` records
+it so the next Steam update can be renewed automatically.
 
 Each project may also carry `server_extra_args` and `client_extra_args` (optional lists, empty by default): DayZDiag arguments the host adds to that project's managed server and client launches, after every argument the launcher sets and in the order given. The offline role gets neither list. Only this file sets them: no `dayz_test_run` argument and no request-v1 field can name them, and `request-policy.json` does not carry them. A non-empty list is sealed in `worker-runtime.json`, whose sha256 the closure manifest pins, so it changes only through a rebuild and the registry renewal of step 9. For example:
 
@@ -600,7 +662,7 @@ Every reply from a tool that goes through the game bridge (the game verbs, such 
 `ok` arrives as 0 or 1, and `error` stays empty when nothing failed, so an `error` key that is present but empty is not a failure.
 In one measured run, 264 of 264 `surface_query` replies and 1489 of 1489 `scene_raycast` replies came with an empty `error`, `ok` 1 and valid data.
 A failure shows as `ok` 0 with a named error, or as an error of the tool call itself (`Error executing tool ...`).
-Where a tool has its own result field, that field decides: `wait_for` returns `ok` true on a timeout, so callers gate on `satisfied`, not `ok`.
+Where a tool has its own result field, that field decides; `wait_for` no longer answers a plain result when its budget runs out (see below), so `satisfied` is the field that decides a wait that did answer.
 The lifecycle and session tools that the daemon answers itself (`dayz_test_run`, `dayz_test_close`, `session_*`, `bridge_status`) have their own shapes; `dayz_test_close` has no `ok` at all.
 
 ### Wait for a player
@@ -611,7 +673,7 @@ The lifecycle and session tools that the daemon answers itself (`dayz_test_run`,
 4. `wait_for(condition="players_at_least", value=1)` — at least one connected player.
 5. `query_all_players()` — `{ok: 1, players: [{uid, name, pos: [x, y, z], health (0..1), in_vehicle}]}`. An empty `players` list is success with zero players, not an error. `uid` is SteamID64 (`PlayerIdentity.GetPlainId()`); `name` is `PlayerIdentity.GetName()` (needs a PBO built from this release). `query_all_players(name=...)` returns the one `{name, uid}` whose name matches exactly after trim, case-insensitively: none is `player_not_found`, several is `ambiguous_player_name` listing every candidate, blank is `bad_args`, and it never picks one. With no game running, it returns the `game_not_ready` envelope unchanged instead of `player_not_found`.
 
-`wait_for` on timeout still returns `ok: true` with `satisfied: false` and `timed_out: true`. Gate on `satisfied`, not `ok`. `timeout_s` above 600 is rejected up front with `bad_args: timeout_s must be <= 600` (never clamped). With the game off, the first probe aborts with `game_not_ready` (the daemon is up but the target peer is down, so the `version_blocked`/`lease_required` enqueue error is remapped to `game_not_ready:reason=...`); with no daemon at all it aborts with `daemon_unavailable`.
+A wait that runs out its budget is a tool error: `wait_for_timeout: {json}` (the MCP host prefixes error text with its own `Error executing tool ...`, so match the `wait_for_timeout: ` token, not the start of the text). The JSON object carries what the old unsatisfied answer carried -- `satisfied` false, `timed_out` true, `condition`, `elapsed_s`, `probes`, `observed`, `not_ready_probes`, `last_error` and `scanned` -- so a caller that only reads whether the call failed cannot take a failed wait for a condition that held. Pass `on_timeout="return"` to get that unsatisfied answer as a normal result instead, for a bounded pause or a negative check; `on_timeout` is `"error"` by default and any other value is `bad_args`. A condition that holds is never an error. `timeout_s` above 600 is rejected up front with `bad_args: timeout_s must be <= 600` (never clamped). With the game off, the first probe aborts with `game_not_ready` (the daemon is up but the target peer is down, so the `version_blocked`/`lease_required` enqueue error is remapped to `game_not_ready:reason=...`); with no daemon at all it aborts with `daemon_unavailable`.
 
 `pattern` is a plain **substring**, not a regex: pass `[DayZ-MCP]`, never `\[DayZ-MCP\]`. An escaped pattern matches nothing and reads exactly like a mod that printed nothing. `lookback_lines` (default 200, max 2000) rewinds the initial markers by N lines; `lookback_from="launch"` instead scans this launch's logs from byte 0, the only way to reach a line printed at mission start. Measured 2026-08-21: `config loaded` sat at line 20 of a 132,632-line `script_*.log`, and was absent from that launch's `.RPT` entirely (0 hits in 165,669 lines) because the RPT only starts mirroring `SCRIPT` output about 16 s in. Every result carries `scanned`: which files were read, how many lines each gave, `readable` per file, and `scan_truncated` when a launch scan hits its 64 MiB ceiling. `observed` is the last line seen, not proof of what was searched -- read `scanned` for that.
 

@@ -13,6 +13,10 @@ import unittest
 from dayz_mcp import server
 from tests._tiers import slow_test
 from tests.box_wait_helpers import (
+    AMBIGUOUS,
+    BACK,
+    LATE,
+    LOST,
     NO_LIST,
     NO_NAME,
     NO_QUEUE,
@@ -326,6 +330,225 @@ class TheWait(unittest.TestCase):
                 waited = box.wait(60.0, until=60.0)
                 self.names(what, waited)
                 self.assertTrue(10.0 <= box.now <= 12.0, box.now)
+
+
+class TwoCallsOfOneSession(unittest.TestCase):
+    """The first answer of the second call is lost, so it does not know whether it has a place (cf8f)."""
+
+    def turn(self, box: Box) -> None:
+        """The first call still has the place that it had before the second one came."""
+        box.at(1.0, lambda: box.joins("other"))
+        box.at(20.0, box.closes)
+        box.opens()
+        waited = box.wait()
+        self.assertTrue(waited["ok"], waited)
+        self.assertEqual(waited["ticket"], box.tickets[0])
+        self.assertEqual(box.queue()[:2], [("me", "claimed"), ("other", "waiting")])
+
+    def test_the_first_one_keeps_its_place(self) -> None:
+        for what in (LOST, AMBIGUOUS):
+            with self.subTest(what):
+                box = Box(self)
+                box.at(3.0, box.waits_too)
+                box.fails(what, 3.0, request="touch", times=1)
+                self.turn(box)
+
+    def test_the_first_one_keeps_its_place_when_the_second_one_is_cancelled(self) -> None:
+        for what in (LOST, AMBIGUOUS):
+            with self.subTest(what):
+                box = Box(self)
+                box.at(3.0, box.waits_too)
+                box.fails(what, 3.0, request="touch", times=1, takes=2.0)
+                box.at(4.0, lambda box=box: box.elsewhere.cancel())
+                self.turn(box)
+
+    def test_a_call_that_joins_meanwhile_keeps_its_place(self) -> None:
+        box = Box(self)
+        box.opens()
+        # The other call starts during the request that gets lost, and what cleans up after it arrives late.
+        box.fails(LOST, request="touch", times=1)
+        box.fails(LATE, request="leave")
+        box.at(0.0, box.waits_too)
+        box.wait(10.0)
+        # Each call got one place, and nobody took it out.
+        self.assertEqual(len(box.tickets), 2)
+
+    def test_a_call_that_joins_while_a_cancelled_one_cleans_up_keeps_its_place(self) -> None:
+        box = Box(self)
+        box.opens()
+        box.fails(LOST, request="touch", times=1)
+        box.fails(LATE, request="leave")
+        box.wait_after_a_cancelled_call(10.0)
+        self.assertEqual(len(box.tickets), 1)
+
+    def test_a_call_that_waits_behind_a_cancelled_one_keeps_its_place(self) -> None:
+        box = Box(self)
+        box.opens()
+        # The request that gets lost takes its time: the one of this call is there before its cleanup is.
+        for what in (LATE, LOST):
+            box.fails(what, request="touch", times=1)
+        box.wait_after_a_cancelled_call(10.0)
+        self.assertEqual(len(box.tickets), 1)
+
+    def test_a_call_gives_its_turn_back_while_another_one_asks_for_a_place(self) -> None:
+        box = Box(self)
+        ticket = box.wait()["ticket"]
+        asked = box.asked
+        box.fails(LATE, request="touch", times=1)
+
+        async def calls() -> dict[str, object]:
+            box.waits_too()
+            while box.asked == asked:
+                await asyncio.sleep(0)
+            await server._release_box_wait_ticket(box.client, ticket)
+            return await box.elsewhere
+
+        # The other call finds the box free at once, not at its second look.
+        self.assertTrue(asyncio.run(calls())["ok"])
+        self.assertEqual(box.now, 0.0)
+
+    def test_the_place_of_a_ticket_that_the_daemon_does_not_know_is_forgotten(self) -> None:
+        box = Box(self)
+        box.opens()
+        # Its place goes out of the queue behind the back of the daemon, which then calls its ticket invalid.
+        box.at(3.0, box.loses_my_place)
+        waited = box.wait(10.0)
+        # It joined again, and it has that second place.
+        self.assertEqual((len(box.tickets), box.queue()), (2, [("me", "waiting")]))
+        asyncio.run(server._release_box_wait_ticket(box.client, waited["ticket"]))
+        self.assertEqual(box.queue(), [])
+        # So the next call can take out the place of its own lost answer.
+        box.fails(AMBIGUOUS, request="touch", times=1)
+        box.wait(10.0)
+        self.assertEqual((len(box.tickets), box.queue()), (4, [("me", "waiting")]))
+
+    def test_the_place_of_a_cancelled_call_is_forgotten(self) -> None:
+        for answer in (SLOW, AMBIGUOUS):
+            with self.subTest(leave=answer):
+                box = Box(self)
+                box.opens()
+                # Somebody cancels it during its first refresh, whose answer comes while its leave is on its way.
+                box.fails(BACK, request="touch", skip=1, times=1)
+                for what in (LATE, answer):
+                    box.fails(what, request="leave", times=1)
+                box.cancelled_call(request=2)
+                self.assertEqual(box.queue(), [])
+                # So the next call can take out the place of its own lost answer.
+                box.fails(AMBIGUOUS, request="touch", times=1)
+                box.wait(10.0)
+                self.assertEqual((len(box.tickets), box.queue()), (3, [("me", "waiting")]))
+
+    @slow_test
+    def test_a_lost_place_does_not_stay_in_front_of_its_own_call(self) -> None:
+        box = Box(self)
+        box.opens()
+        # The first place of this call expires while the session launches elsewhere; it gives the second one back.
+        box.at(10.0, lambda: box.launches_elsewhere(130.0))
+        box.call(wait_for_box_s=300.0)
+        self.assertEqual((len(box.tickets), box.queue()), (2, []))
+        box.closes()
+        begin = box.now
+        box.fails(AMBIGUOUS, request="touch", times=1)
+        waited = box.wait()
+        self.assertTrue(waited["ok"], waited)
+        self.assertLessEqual(box.now - begin, 2.0)
+        self.assertEqual(box.queue(), [("me", "claimed")])
+
+
+class _Loop(asyncio.SelectorEventLoop):
+    """A loop with a clock that a test moves, so the 5 s of a clean-up end when the test says so."""
+
+    now = 0.0
+
+    def time(self) -> float:
+        return self.now
+
+
+class ACancelledCall(unittest.TestCase):
+    """Somebody cancels a call during its first request: it leaves with the place that the request got (cf8f)."""
+
+    def cancelled(
+        self, box: Box, *, again: bool = False, clean_up_ends_after: int | None = None
+    ) -> list[dict[str, object]]:
+        """The call from its start to its end, and what it sent to the daemon.
+
+        ``again``: a second cancellation comes once that request has ended and before the call goes on.
+        ``clean_up_ends_after``: the 5 s of its clean-up end that many turns of the loop after the first one.
+        """
+        sent: list[dict[str, object]] = []
+        request = box.client._control_with_lazy_spawn
+        loop = _Loop()
+        self.addCleanup(loop.close)
+
+        async def call() -> None:
+            task = asyncio.ensure_future(box._wait(box.client, 60.0))
+
+            async def control(_call: object, *arguments: object) -> dict[str, object]:
+                first = not sent
+                sent.append(dict(arguments[1]))  # type: ignore[call-overload]
+                try:
+                    return await request(_call, *arguments)
+                finally:
+                    if first and again:
+                        # Asked for before the request ends, so it comes before the call goes on.
+                        loop.call_soon(task.cancel)
+
+            box.client._control_with_lazy_spawn = control  # type: ignore[method-assign]
+            while not sent:
+                await asyncio.sleep(0)
+            task.cancel()
+            if clean_up_ends_after is not None:
+                for _turn in range(clean_up_ends_after):
+                    await asyncio.sleep(0)
+                loop.now += 5.0
+            for _turn in range(200):
+                if task.done():
+                    break
+                await asyncio.sleep(0)
+            self.assertTrue(task.done(), "the call does not end")
+            self.assertTrue(task.cancelled(), "the call does not end as a cancelled one")
+
+        loop.run_until_complete(call())
+        return sent
+
+    def test_it_leaves_with_its_place_when_it_is_cancelled_again_as_that_request_ends(self) -> None:
+        box = Box(self)
+        box.opens()
+        # The answer takes its time, so the call is cleaning up when it comes.
+        box.fails(BACK, request="touch", times=1)
+        sent = self.cancelled(box, again=True)
+        [ticket] = box.tickets
+        self.assertEqual(sent, [{"box_wait": True}, {"box_wait_done": True, "box_ticket": ticket}])
+        self.assertEqual((box.queue(), box.client._box_places), ([], set()))
+
+    def test_it_asks_for_nothing_when_that_request_never_went_out(self) -> None:
+        box = Box(self)
+        box.opens()
+        for what in (LATE, "daemon_unavailable"):
+            box.fails(what, request="touch", times=1)
+        sent = self.cancelled(box, again=True)
+        self.assertEqual(sent, [{"box_wait": True}])
+        self.assertEqual((box.queue(), box.client._box_places), ([], set()))
+
+    def test_it_asks_for_nothing_when_that_request_got_no_place(self) -> None:
+        box = Box(self)
+        box.opens()
+        # The daemon cannot read its queue, so the answer comes without a ticket.
+        for what in (NO_QUEUE, BACK):
+            box.fails(what, request="touch", times=1)
+        sent = self.cancelled(box, again=True)
+        self.assertEqual(sent, [{"box_wait": True}])
+        self.assertEqual((box.tickets, box.queue(), box.client._box_places), ([], [], set()))
+
+    def test_it_leaves_no_place_behind_whenever_the_time_of_its_clean_up_ends(self) -> None:
+        # Before the answer of that request, in its turn of the loop and after it.
+        for turns in range(10):
+            with self.subTest(turns=turns):
+                box = Box(self)
+                box.opens()
+                box.fails(BACK, request="touch", times=1)
+                self.cancelled(box, clean_up_ends_after=turns)
+                self.assertEqual((box.queue(), box.client._box_places), ([], set()))
 
 
 class TheCall(unittest.TestCase):

@@ -314,6 +314,10 @@ SERVER_ARG_CONTRACT: dict[str, tuple[str, ...]] = {
     "players_visibility": ("pos", "radius"),
     "scene_clear": ("scene_id",),
     "scene_entities": ("scene_id",),
+    # scene_raycast joins for uid (#519): an older bridge reads ignore="player"
+    # without uid and excludes the first player it finds (or accepts a uid that
+    # is not connected), and only this hash tells that bridge from this one.
+    "scene_raycast": ("from", "ignore", "intersect", "method", "radius", "to", "uid"),
     "server_perf": ("window_s",),
     "survivor_drive": ("heading", "heading_set", "mode", "object_id", "speed", "speed_set"),
     "survivor_drive_release": ("command_id", "object_id"),

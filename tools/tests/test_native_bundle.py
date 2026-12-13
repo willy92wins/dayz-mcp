@@ -647,13 +647,16 @@ class Fb19b5ToolsLayoutTest(unittest.TestCase):
         source = (BUNDLE_DIR / "src" / "launcher.cpp").read_text(encoding="utf-8")
         self.assertNotIn("Program Files (x86)", source)
         literals = re.findall(r'L"([^"]*AddonBuilder\.exe)"', source)
-        self.assertEqual(literals, [r"\\Bin\\AddonBuilder\\AddonBuilder.exe"])
+        # The closure holds exactly one AddonBuilder.exe, in the directory the
+        # seal chose (Bin\AddonBuilder or e.g. Bin\AddonBuilder\real), so the
+        # lookup pins the basename and refuses more than one match.
+        self.assertEqual(literals, [r"\\AddonBuilder.exe"])
         lookup = source[
             source.index("const ClosureEntry* SealedAddonBuilderEntry") : source.index("bool BuildAddonCommand")
         ]
         self.assertIn("kClosureEntries[index]", lookup)
         self.assertIn("ClosureKind::EXTERNAL", lookup)
-        self.assertIn(r'L"\\Bin\\AddonBuilder\\AddonBuilder.exe"', lookup)
+        self.assertIn(r'L"\\AddonBuilder.exe"', lookup)
         self.assertIn("if (found != nullptr) return nullptr;", lookup)
         self.assertIn("return found;", lookup)
         command = source[source.index("bool BuildAddonCommand") : source.index("bool BuildPboPath")]
@@ -693,8 +696,8 @@ class Fb19b5ToolsLayoutTest(unittest.TestCase):
 
     @requires_built_bundle
     def test_built_bundle_consumer_chain_accepts_the_broker_under_each_variable(self) -> None:
-        broker = dayz_tools_paths.addon_builder_exe(environ={})
-        if not Path(broker).is_file():
+        shim = dayz_tools_paths.addon_builder_exe(environ={})
+        if not Path(shim).is_file():
             self.skipTest("DayZ Tools are not at the broker's fixed path on this host")
         entry = launcher_registry._create_registry_entry_for_test(
             "dayz-test-v1", BUNDLE_DIR, "dayz-test-launcher.exe"
@@ -719,6 +722,26 @@ class Fb19b5ToolsLayoutTest(unittest.TestCase):
                         ]
                         self.assertEqual(len(builders), 1)
                         self.assertEqual(len(authority.addon_helper_descriptors), 3)
+                        # The broker is the exe the bundle sealed, in the
+                        # directory recorded in the manifest (real\ on this
+                        # host), not the historical shim path.
+                        broker = builders[0].announced_path
+                        if verified.addon_builder_dir != "Bin/AddonBuilder":
+                            self.assertNotEqual(
+                                ntpath.normcase(broker), ntpath.normcase(shim)
+                            )
+                            with self.assertRaisesRegex(
+                                ValueError, "invalid_native_child_announcement"
+                            ):
+                                ChildAnnouncementDecoder(
+                                    addon_builder_path=broker
+                                ).feed(
+                                    self._broker_frame(
+                                        shim,
+                                        builders[0].image_sha256,
+                                        builders[0].identity,
+                                    )
+                                )
                         announcement = ChildAnnouncementDecoder(
                             addon_builder_path=builders[0].announced_path
                         ).feed(
@@ -1675,6 +1698,88 @@ class AddonTreeSteamDllTest(unittest.TestCase):
             self.assertEqual(seen["calls"], 1)
             self.assertTrue(seen["path_valve"])
             self.assertFalse(authenticode.is_valve_signed(str(module)))
+
+
+class SignerJournalTest(unittest.TestCase):
+    """The observed-signer baseline the renewal compares against."""
+
+    def _load(self, root: Path, externals, journal: Path, *, drift: str | None = None):
+        entry = launcher_registry._create_registry_entry_for_test(
+            "dayz-test-v1", root, "dayz-test-launcher.exe"
+        )
+        with patch.object(
+            native_bundle,
+            "_external_paths",
+            return_value=frozenset(
+                ntpath.normcase(str(path)) for path in externals
+            ),
+        ), patch.object(
+            native_bundle, "signer_journal_path", return_value=journal
+        ), patch.object(
+            native_bundle, "signer_subject", side_effect=lambda path: None
+        ):
+            with launcher_registry._open_registry_entry_for_test(entry) as opened:
+                if drift is not None:
+                    Path(drift).write_bytes(b"tampered-after-seal")
+                with native_bundle.load_verified_bundle(opened) as verified:
+                    return verified.manifest_sha256
+
+    def test_a_successful_load_records_every_external_bound_to_the_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "bundle"
+            externals = _write_loadable_bundle(root, base / "externals")
+            journal = base / "launcher-signers.json"
+            manifest_sha = self._load(root, externals, journal)
+            document = json.loads(journal.read_text(encoding="utf-8"))
+            self.assertEqual(document["format_version"], 1)
+            self.assertEqual(
+                set(document["entries"]),
+                {ntpath.normcase(str(path)) for path in externals},
+            )
+            for row in document["entries"].values():
+                self.assertEqual(row["sealed_sha256"], manifest_sha)
+                self.assertIsNone(row["subject"])
+                self.assertIn("T", row["observed_at"])
+
+    def test_a_failed_load_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "bundle"
+            externals = _write_loadable_bundle(root, base / "externals")
+            journal = base / "launcher-signers.json"
+            with self.assertRaises(ValueError):
+                self._load(root, externals, journal, drift=str(externals[0]))
+            self.assertFalse(journal.exists())
+
+    def test_a_second_load_of_the_same_manifest_does_not_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "bundle"
+            externals = _write_loadable_bundle(root, base / "externals")
+            journal = base / "launcher-signers.json"
+            self._load(root, externals, journal)
+            first = journal.stat().st_mtime_ns
+            probe = []
+            with patch.object(
+                native_bundle,
+                "signer_subject",
+                side_effect=lambda path: probe.append(path) or None,
+            ):
+                self._load(root, externals, journal)
+            self.assertEqual(journal.stat().st_mtime_ns, first)
+            self.assertEqual(probe, [])
+
+    def test_a_malformed_journal_reads_as_no_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            journal = Path(temporary) / "launcher-signers.json"
+            journal.write_bytes(b"{not json")
+            self.assertEqual(native_bundle.read_signer_journal(journal), {})
+            journal.write_text(
+                json.dumps({"format_version": 1, "entries": {"x": {"subject": 5}}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(native_bundle.read_signer_journal(journal), {})
 
 
 if __name__ == "__main__":

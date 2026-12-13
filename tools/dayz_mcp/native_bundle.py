@@ -7,21 +7,27 @@ import json
 import ntpath
 import os
 import stat
+import time
+import uuid
 import zipfile
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+from collections.abc import Callable, Iterable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import BinaryIO
 
-from dayz_mcp.authenticode import is_valve_signed, is_valve_signed_handle
+from dayz_mcp.authenticode import is_valve_signed, is_valve_signed_handle, signer_subject
 from dayz_mcp.dayz_test_attestation import parse_attestation
 from dayz_mcp.dayz_test_request import RequestProjectPolicy
 from dayz_mcp.native_broker_protocol import BrokerKind
 from dayz_mcp.dayz_tools_paths import (
-    ADDON_BUILDER_RELATIVE,
     ADDON_HELPER_RELATIVE,
+    DEFAULT_ADDON_BUILDER_DIR,
+    addon_builder_dir_posix,
+    addon_builder_relative,
     external_file_paths,
+    parse_addon_builder_dir,
     resolved_layout,
 )
 from dayz_mcp.native_child_announcement import ChildAnnouncement
@@ -59,6 +65,9 @@ _MANIFEST_KEYS = frozenset(
         "worker_runtime_sha256",
     }
 )
+# Sealed by build_native_launcher from DAYZ_ADDON_BUILDER_DIR; absent in
+# bundles sealed before fb-20261207-185020-d3ce, where the default applies.
+_MANIFEST_OPTIONAL_KEYS = frozenset({"addon_builder_dir"})
 _HASHED_MODULES = {
     "dayz_test_readiness_sha256": "dayz_test_readiness.py",
     "dayz_test_request_sha256": "dayz_test_request.py",
@@ -115,22 +124,69 @@ _REPRODUCIBILITY_MODES = ("clean-1", "clean-2", "offline")
 # chose that layout — env, registry, then the C: default — and the registry
 # spelling can differ in case, so comparisons use ntpath.normcase
 # (fb-20260928-124739-a2d5).
-def _addon_builder_path() -> str:
-    return str(resolved_layout().tools.joinpath(*ADDON_BUILDER_RELATIVE))
+def _sealed_addon_builder_dir(manifest: object) -> tuple[str, ...]:
+    """The AddonBuilder directory recorded in a closure manifest.
+
+    This is the only runtime source for the directory: changing or deleting
+    DAYZ_ADDON_BUILDER_DIR after sealing changes nothing. A manifest without
+    the key (sealed before fb-20261207-185020-d3ce) means the default.
+    """
+    if type(manifest) is not dict:
+        _invalid()
+    if "addon_builder_dir" not in manifest:
+        return DEFAULT_ADDON_BUILDER_DIR
+    raw = manifest.get("addon_builder_dir")
+    if raw is None:
+        # The sealer never writes null; the loader rejects it too, instead
+        # of reading it as an absent key (fb-20261207-185020-d3ce r2).
+        _invalid()
+    if type(raw) is not str:
+        _invalid()
+    try:
+        parts = parse_addon_builder_dir(raw)
+    except ValueError:
+        _invalid()
+    if addon_builder_dir_posix(parts) != raw:
+        _invalid()
+    return parts
 
 
-def _addon_helper_paths() -> frozenset[str]:
-    tools = resolved_layout().tools
+def _runtime_layout(addon_builder_dir: tuple[str, ...]):
+    """The Tools layout resolved with the sealed directory as its marker."""
+    return resolved_layout(addon_builder_dir=addon_builder_dir)
+
+
+def _addon_builder_path(
+    addon_builder_dir: tuple[str, ...] = DEFAULT_ADDON_BUILDER_DIR,
+    layout: object = None,
+) -> str:
+    tools = (layout if layout is not None else _runtime_layout(addon_builder_dir)).tools  # type: ignore[attr-defined]
+    return str(tools.joinpath(*addon_builder_relative(addon_builder_dir)))
+
+
+def _addon_helper_paths(
+    addon_builder_dir: tuple[str, ...] = DEFAULT_ADDON_BUILDER_DIR,
+    layout: object = None,
+) -> frozenset[str]:
+    tools = (layout if layout is not None else _runtime_layout(addon_builder_dir)).tools  # type: ignore[attr-defined]
     return frozenset(
         ntpath.normcase(str(tools.joinpath(*parts))) for parts in ADDON_HELPER_RELATIVE
     )
 
 
-def _external_paths() -> frozenset[str]:
+def _external_paths(
+    addon_builder_dir: tuple[str, ...] = DEFAULT_ADDON_BUILDER_DIR,
+    layout: object = None,
+) -> frozenset[str]:
     # The builder seals what require_dayz_layout finds, registry included; this check
-    # has to resolve the same way (fb-20260927-170437-19b5).
+    # has to resolve the same way (fb-20260927-170437-19b5). The AddonBuilder
+    # directory, however, comes from the sealed manifest, not the environment,
+    # and it is also the marker the Tools root is resolved with, so one root
+    # serves the closure, the AddonBuilder descriptor and its helpers.
+    resolved = layout if layout is not None else _runtime_layout(addon_builder_dir)
     return frozenset(
-        ntpath.normcase(str(path)) for path in external_file_paths(resolved_layout())
+        ntpath.normcase(str(path))
+        for path in external_file_paths(resolved, addon_builder_dir)  # type: ignore[arg-type]
     )
 
 if os.name == "nt":
@@ -1080,6 +1136,9 @@ class VerifiedNativeBundle:
     debug_image_authority: DebugImageAuthority
     _streams: list[BinaryIO]
     worker_runtime_document: object = None
+    # Tools-relative AddonBuilder directory sealed in the manifest, POSIX
+    # form ("Bin/AddonBuilder" by default). Never from the environment.
+    addon_builder_dir: str = "Bin/AddonBuilder"
 
     def validated_worker_runtime(self, mod: str, dev_root: str):
         """The runtime already verified with the bundle. Does not reopen a file."""
@@ -1153,6 +1212,151 @@ def installed_source_pin_status(launcher_id: str = "dayz-test-v1") -> dict[str, 
             return source_pin_status(manifest)
     except (OSError, ValueError, RuntimeError):
         return {"status": "unavailable", "failures": [], "reason": "manifest_unreadable"}
+
+
+_SIGNER_JOURNAL_FORMAT_VERSION = 1
+# Only a PE has an Authenticode signer to compare. Everything else in the
+# closure (.config/.xml/.txt/.cpp/.lst) is expected to stay unsigned.
+_SIGNER_JOURNAL_PE_SUFFIXES = frozenset(
+    {".exe", ".dll", ".pyd", ".sys", ".ocx", ".cpl", ".drv"}
+)
+
+
+def signer_journal_path() -> Path:
+    """Where the observed signer baseline for this profile lives.
+
+    The closure manifest's key set is frozen, so "the signer this file had when
+    the bundle was sealed" cannot be sealed with it. It is observed on the first
+    successful load of a manifest and kept here, outside the repo.
+    """
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        raise OSError("localappdata_unavailable")
+    return Path(local) / "DayZ_MCP" / "launcher-signers.json"
+
+
+def read_signer_journal(
+    path: str | os.PathLike[str] | None = None,
+) -> dict[str, dict[str, object]]:
+    """Rows ``{normcase path: {sealed_sha256, subject, observed_at}}`` or ``{}``.
+
+    Never raises: a missing, unreadable or malformed journal is "no baseline",
+    and every caller treats that as a refusal, not as trust.
+    """
+    journal = Path(path) if path is not None else None
+    if journal is None:
+        try:
+            journal = signer_journal_path()
+        except OSError:
+            # No %LOCALAPPDATA%: no journal this process can read. That is
+            # "no baseline" (every caller refuses), never an exception.
+            return {}
+    try:
+        raw = journal.read_bytes()
+    except OSError:
+        return {}
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return {}
+    if (
+        type(document) is not dict
+        or document.get("format_version") != _SIGNER_JOURNAL_FORMAT_VERSION
+        or type(document.get("entries")) is not dict
+    ):
+        return {}
+    entries: dict[str, dict[str, object]] = {}
+    for key, row in document["entries"].items():
+        if (
+            type(key) is not str
+            or not key
+            or type(row) is not dict
+            or set(row) != {"sealed_sha256", "subject", "observed_at"}
+            or not _valid_hash(row.get("sealed_sha256"))
+            or not (row.get("subject") is None or type(row.get("subject")) is str)
+            or type(row.get("observed_at")) is not str
+        ):
+            continue
+        entries[key] = {
+            "sealed_sha256": row["sealed_sha256"],
+            "subject": row["subject"],
+            "observed_at": row["observed_at"],
+        }
+    return entries
+
+
+def refresh_signer_journal(
+    manifest_sha256: str,
+    external_paths: Iterable[str | os.PathLike[str]],
+    *,
+    subject_of: Callable[[str], str | None] | None = None,
+    path: str | os.PathLike[str] | None = None,
+) -> bool:
+    """Record every external's signer for this manifest; True only when it wrote.
+
+    Called at the end of a successful ``load_verified_bundle``, so the baseline
+    exists before the next Steam update. Rows are bound to the manifest's
+    sha256, so a row can never be reused for a different seal. A PE whose
+    signer cannot be probed is left out on purpose: recording ``null`` for it
+    would let a later signed file pass as "was unsigned".
+    """
+    if not _valid_hash(manifest_sha256):
+        raise ValueError("invalid_signer_journal")
+    listed = [str(item) for item in external_paths]  # type: ignore[union-attr]
+    keys = {ntpath.normcase(item) for item in listed}
+    current = read_signer_journal(path)
+    if set(current) == keys and all(
+        current[key]["sealed_sha256"] == manifest_sha256 for key in keys
+    ):
+        # Same manifest, same files: nothing new to observe. This is the
+        # common case and keeps every later load free of signer probes.
+        return False
+    probe = signer_subject if subject_of is None else subject_of
+    observed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    entries: dict[str, dict[str, object]] = {}
+    for item in listed:
+        subject: object = None
+        if PureWindowsPath(item).suffix.lower() in _SIGNER_JOURNAL_PE_SUFFIXES:
+            try:
+                subject = probe(item)  # type: ignore[operator]
+            except Exception:
+                continue
+            if subject is not None and type(subject) is not str:
+                continue
+        entries[ntpath.normcase(item)] = {
+            "sealed_sha256": manifest_sha256,
+            "subject": subject,
+            "observed_at": observed_at,
+        }
+    payload = (
+        json.dumps(
+            {
+                "format_version": _SIGNER_JOURNAL_FORMAT_VERSION,
+                "entries": entries,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+    target = Path(path) if path is not None else signer_journal_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # One name per writer: two threads of this process share the pid, and a
+    # shared temp name would let one replace the other's file mid-write.
+    temporary = target.with_name(f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    try:
+        with temporary.open("wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+    return True
 
 
 def _require_source_pins(declared: dict[str, object]) -> dict[str, bytes]:
@@ -1261,15 +1465,18 @@ def _validate_bundle_relative(value: object) -> str:
     return canonical
 
 
-def _validate_external_path(value: object) -> Path:
+def _validate_external_path(
+    value: object, expected_paths: frozenset[str] | None = None
+) -> Path:
     if type(value) is not str or not value or value != ntpath.normpath(value):
         _invalid()
     pure = PureWindowsPath(value)
+    expected = _external_paths() if expected_paths is None else expected_paths
     if (
         not pure.is_absolute()
         or len(pure.drive) != 2
         or value.startswith(("\\\\", "\\?\\", "\\.\\"))
-        or ntpath.normcase(value) not in _external_paths()
+        or ntpath.normcase(value) not in expected
     ):
         _invalid()
     return Path(value)
@@ -1306,14 +1513,18 @@ def _open_verified_file(
         raise
 
 
-def _parse_manifest(value: object) -> tuple[list[dict[str, object]], dict[str, str]]:
+def _parse_manifest(
+    value: object, layout: object = None
+) -> tuple[list[dict[str, object]], dict[str, str]]:
     if (
         type(value) is not dict
-        or set(value) != _MANIFEST_KEYS
+        or set(value) not in (_MANIFEST_KEYS, _MANIFEST_KEYS | _MANIFEST_OPTIONAL_KEYS)
         or value.get("format_version") != 1
         or value.get("bundle_id") != "dayz-test-v1"
     ):
         _invalid()
+    sealed_addon_dir = _sealed_addon_builder_dir(value)
+    expected_external = _external_paths(sealed_addon_dir, layout=layout)
     hashes = {
         key: value.get(key)  # type: ignore[dict-item]
         for key in (
@@ -1346,7 +1557,7 @@ def _parse_manifest(value: object) -> tuple[list[dict[str, object]], dict[str, s
         path = (
             _validate_bundle_relative(item.get("path"))
             if kind == "bundle"
-            else str(_validate_external_path(item.get("path")))
+            else str(_validate_external_path(item.get("path"), expected_external))
         )
         identities.append((kind, path))
         validated.append({**item, "path": path})
@@ -1354,7 +1565,7 @@ def _parse_manifest(value: object) -> tuple[list[dict[str, object]], dict[str, s
         identities != sorted(identities, key=lambda item: (item[0], item[1].casefold()))
         or len({(kind, path.casefold()) for kind, path in identities}) != len(identities)
         or {ntpath.normcase(path) for kind, path in identities if kind == "external"}
-        != _external_paths()
+        != expected_external
     ):
         _invalid()
     return validated, hashes
@@ -1522,7 +1733,12 @@ def load_verified_bundle(opened_launcher: object) -> VerifiedNativeBundle:
         manifest_raw = _read_bounded(manifest_stream, _MAX_MANIFEST_BYTES)
         manifest_sha256 = hashlib.sha256(manifest_raw).hexdigest().upper()
         manifest = _canonical_json(manifest_raw, maximum=_MAX_MANIFEST_BYTES)
-        entries, declared_hashes = _parse_manifest(manifest)
+        sealed_addon_builder_dir = _sealed_addon_builder_dir(manifest)
+        # One Tools root for this load, resolved with the sealed directory
+        # as marker: the closure, the AddonBuilder descriptor and the
+        # helpers below all hang from it.
+        runtime_layout = _runtime_layout(sealed_addon_builder_dir)
+        entries, declared_hashes = _parse_manifest(manifest, layout=runtime_layout)
         # Diagnose stale source seals before a missing/changed closure artifact can
         # mask the actionable pin name. Full closure verification still follows.
         source_bytes = _require_source_pins(declared_hashes)
@@ -1581,7 +1797,11 @@ def load_verified_bundle(opened_launcher: object) -> VerifiedNativeBundle:
                 elif (
                     item["kind"] == "external"
                     and ntpath.normcase(announced_path)
-                    == ntpath.normcase(_addon_builder_path())
+                    == ntpath.normcase(
+                        _addon_builder_path(
+                            sealed_addon_builder_dir, layout=runtime_layout
+                        )
+                    )
                 ):
                     kinds = (BrokerKind.ADDON_BUILDER,)
                 for kind in kinds:
@@ -1598,7 +1818,10 @@ def load_verified_bundle(opened_launcher: object) -> VerifiedNativeBundle:
                     process_identities.add(identity)
                 elif (
                     item["kind"] == "external"
-                    and ntpath.normcase(announced_path) in _addon_helper_paths()
+                    and ntpath.normcase(announced_path)
+                    in _addon_helper_paths(
+                        sealed_addon_builder_dir, layout=runtime_layout
+                    )
                 ):
                     addon_helper_descriptors.append(
                         DebugAddonHelperDescriptor(
@@ -1742,12 +1965,24 @@ def load_verified_bundle(opened_launcher: object) -> VerifiedNativeBundle:
             steam_client_dll_names=steam_client_dll_names,
             steam_install_identity=steam_install_identity,
         )
+        # The first load of a manifest records who signs each external, so the
+        # renewal can tell a Steam update (same signer, new bytes) from a third
+        # party writing in the Steam tree (different or new signer). Best
+        # effort by contract: the journal never decides whether a bundle loads.
+        try:
+            refresh_signer_journal(
+                manifest_sha256,
+                [str(item["path"]) for item in entries if item["kind"] == "external"],
+            )
+        except Exception:
+            pass
         return VerifiedNativeBundle(
             sealed_policies,
             manifest_sha256,
             authority,
             streams,
             worker_runtime_document,
+            addon_builder_dir_posix(sealed_addon_builder_dir),
         )
     except BaseException:
         while streams:

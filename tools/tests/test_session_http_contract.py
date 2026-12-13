@@ -574,7 +574,10 @@ class SessionHttpTest(SessionLoopback, unittest.TestCase):
             "/session/acquire", {"identity": IDENTITY_B, "purpose": "next"}
         )
         self.assertEqual(status, 202)
-        self.assertEqual(set(queued), {"status", "ticket", "position", "expires_in_s"})
+        self.assertEqual(
+            set(queued),
+            {"status", "ticket", "position", "priority", "expires_in_s"},
+        )
 
         status, body = self.request(
             "/session/wait",

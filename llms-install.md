@@ -7,10 +7,10 @@ DayZ-MCP is an MCP server and in-game bridge mod that lets an AI agent inspect a
 You cannot do these steps from a shell, so ask the person to handle them:
 
 - Subscribe to the [DayZ-MCP Workshop item](https://steamcommunity.com/sharedfiles/filedetails/?id=3846741037) in Steam and wait for Steam to download it (no command can subscribe without their click).
-- Have Steam with DayZ installed, a DayZ server on this same machine that they may load mods on (retail `DayZServer` works), and Claude Code installed as a native Windows executable. Codex is optional: when neither a Codex CLI nor `~/.codex/config.toml` is present, `setup` registers Claude only.
+- Have Steam with DayZ installed, a DayZ server on this same machine that they may load mods on (retail `DayZServer` works), and Claude Code installed as a native Windows executable: `setup` refuses with `installer_cli_missing` without one. Codex is optional: when neither a Codex CLI nor `~/.codex/config.toml` is present, `setup` registers Claude only; when that config file exists it needs the Codex CLI too, because the daemon's provenance check reads both (see "Partial registrations and the provenance gate" in [docs/INSTALL.md](docs/INSTALL.md#partial-registrations-and-the-provenance-gate)).
 - Restart the MCP client when you ask, and start the game with the launch arguments `setup` prints.
 
-No repository clone and no pre-installed Python are needed.
+No repository clone and no pre-installed Python are needed. The clone path and the host traps are in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Commands
 
@@ -23,7 +23,7 @@ $env:Path += ';' + [Environment]::GetEnvironmentVariable('Path', 'User'); uv pip
 ```
 
 Run the first line only if `uv` is not already on `PATH`. The next three lines first add the user `PATH` to the shell's own: `winget` puts `uv` on the user `PATH`, and the shell you run commands in may still have the `PATH` it had before.
-The virtual environment is created from the real path of uv's Python rather than with `uv venv`, because the `python.exe` that `uv venv` makes is a launcher that runs from another folder: while a daemon started through it runs, any other DayZ-MCP daemon on the machine waits 30 s and exits.
+The virtual environment is created from the real path of uv's Python rather than with `uv venv`, because the `python.exe` that `uv venv` makes is a launcher that runs from another folder: the daemon cannot tell which instance that process belongs to, so while it runs, any other DayZ-MCP daemon on the machine waits 30 s and exits (`tools/dayz_mcp/identity_migration.py`, `tools/dayz_mcp/daemon.py`). `uv python find` prints a junction to the version folder, not the folder itself, so this line resolves the real path before it creates the venv. The daemon also refuses an interpreter whose path passes through a link or a junction (`daemon_python_not_approved`, exit code 78), and `--no-bin --no-registry` keep that Python off `PATH` and out of the Windows registry. `--link-mode=copy` copies the files instead of hard-linking them to uv's cache, so changing one in the venv does not change the cache.
 The requirements file pins the wheel and every dependency by hash, so if even one byte changes, `uv` installs nothing.
 The venv folder carries the release version (`venv-1.6` for this release), so an upgrade runs the same commands with the new version into a new folder.
 

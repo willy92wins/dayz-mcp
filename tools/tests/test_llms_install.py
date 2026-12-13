@@ -522,7 +522,7 @@ class LlmsInstallDocsTest(unittest.TestCase):
             f"tools/dayz_mcp/setup_cmd.py WORKSHOP_ITEM_ID is {workshop_id!r}; "
             "expected non-empty ASCII digits",
         )
-        for doc_name in ("llms-install.md", "README.md", "QUICKSTART.md"):
+        for doc_name in ("llms-install.md", "README.md", "QUICKSTART.md", "docs/INSTALL.md"):
             ids = _WORKSHOP_LINK_RE.findall(_read(doc_name))
             if doc_name == "llms-install.md":
                 self.assertGreaterEqual(
@@ -583,7 +583,8 @@ class LlmsInstallDocsTest(unittest.TestCase):
             "llms-install.md",
             step1_text,
             "docs/RELEASE.md step 1 ('## 1.' to '## 2.') does not name "
-            "'llms-install.md' as a file to update with tools/pyproject.toml",
+            "'llms-install.md', which it must say to leave alone until step 9 "
+            "moves it to the new release",
         )
 
     def test_release_runbook_step_9_moves_llms_install(self) -> None:

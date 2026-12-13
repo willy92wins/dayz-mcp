@@ -144,6 +144,9 @@ def input_fns() -> Win32InputFns:
     Every managed game runs in a headless sway without input devices, so "no input and
     no foreground window" is the true reading, not a doubt. Without it every run with a
     client reads ``use_state`` unknown and no other session can ever adopt it.
+
+    No pad read either: the optional field stays None, so the pads change nothing here
+    (ficha 56f8).
     """
 
     def tick_count() -> int:

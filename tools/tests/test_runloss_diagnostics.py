@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -192,15 +193,17 @@ class RunlossWaitBudgetTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("timeout_s=420", message)
         self.assertIn("probe_timeout_s=15", message)
 
-    async def test_probe_that_exhausts_global_budget_still_reports_timeout(self):
+    async def test_probe_that_exhausts_global_budget_is_a_wait_for_timeout(self):
         outcome, elapsed = await self.probe_timeout(10)
-        self.assertIsInstance(outcome, dict)
+        self.assertIsInstance(outcome, server.ToolError)
         self.assertEqual(elapsed, 10.0)
-        self.assertTrue(outcome["ok"])
-        self.assertFalse(outcome["satisfied"])
-        self.assertTrue(outcome["timed_out"])
-        self.assertEqual(outcome["last_error"], "probe_timeout")
-        self.assertEqual(outcome["tool"], "wait_for")
+        message = str(outcome)
+        self.assertTrue(message.startswith("wait_for_timeout: "), message)
+        payload = json.loads(message.split(": ", 1)[1])
+        self.assertIs(payload["satisfied"], False)
+        self.assertIs(payload["timed_out"], True)
+        self.assertEqual(payload["last_error"], "probe_timeout")
+        self.assertNotIn("ok", payload)
 
     async def test_global_poll_age_is_labelled_as_station_snapshot(self):
         outcome, _elapsed = await self.probe_timeout(420)
