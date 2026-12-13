@@ -12,6 +12,18 @@ restore_conflict but leaves the dayz-mcp entry equal to the desired one, so no
 registration role was preserved and the rollback deleted the registration
 journal that ties the timeouts journal to the attempt. Every later --register
 refused with registration_recovery_conflict.
+
+Round 1 of review (Sol) found two more ways to lose or wedge the same state:
+
+P1-A: the add of a client returns, then another writer removes the dayz-mcp
+entry. The verification reads ``None``, that readback was attributed to the
+installer (as if our own add had removed it) and the rollback put the previous
+registration back: the removal of the other writer was undone.
+
+P1-B: the release of the timeouts journal can fail transiently (another
+program holds the config file: registration_config_busy). Both journals are
+then kept with ``preserved`` empty, and recovery used to refuse that state with
+registration_recovery_conflict forever, even once the lock was gone.
 """
 
 from __future__ import annotations
@@ -294,6 +306,95 @@ class _CliConfigCase(unittest.TestCase):
             json.loads(self.claude.read_bytes())["mcpServers"][FOREIGN]["command"],
             "/bin/true",
         )
+
+    # -- P1-A: a removal made after our add returned ----------------------
+
+    def _remove_entry(self) -> None:
+        document = json.loads(self.claude.read_bytes())
+        document["mcpServers"].pop("dayz-mcp", None)
+        self.claude.write_bytes(_document_bytes(document))
+
+    def test_p1_a_removal_made_after_our_add_is_not_undone_by_the_rollback(self) -> None:
+        import install_mcp
+
+        def remove_after_our_add(phase: str) -> None:
+            if phase == "after_add_CLAUDE":
+                # The add of this client has returned: from here on, an empty
+                # readback is not this transaction's own removal.
+                self._remove_entry()
+
+        with self.assertRaisesRegex(
+            install_mcp.InstallerExecutionError,
+            "^registration_rollback_preserved_foreign_edit$",
+        ):
+            self._register(fault_injector=remove_after_our_add)
+        # The removal is the other writer's edit: the rollback never put the
+        # previous registration back.
+        self.assertNotIn("dayz-mcp", json.loads(self.claude.read_bytes())["mcpServers"])
+        manifest = json.loads((self.journal / "manifest.json").read_bytes())
+        self.assertEqual(manifest["preserved"], ["CLAUDE"])
+        self.assertEqual(manifest["rollback_removed"], [])
+        # An absent entry is a resolved preserved role, so the next run recovers
+        # and registers instead of refusing.
+        self._register()
+        self.assertEqual(self._entry()["command"], str(Path("/opt/new/bin/python")))
+        self.assertFalse(self.journal.exists())
+
+    # -- P1-B: a transient lock while the timeouts journal is released ----
+
+    def test_p1_b_a_transient_lock_while_releasing_the_timeouts_journal_recovers(self) -> None:
+        import install_mcp
+        from dayz_mcp import host_config
+        from dayz_mcp.host_config import HostConfigError
+
+        real_apply = install_mcp.apply_host_timeouts
+        real_open_both = host_config._open_both
+        state = {"apply_calls": 0, "release_armed": False, "busy": 0}
+
+        def apply(claude_path, codex_path=None, **kwargs):
+            state["apply_calls"] += 1
+            if state["apply_calls"] > 1:
+                return real_apply(claude_path, codex_path, **kwargs)
+            self._leave_restore_conflict(claude_path, codex_path, **kwargs)
+            state["release_armed"] = True
+            raise HostConfigError("registration_config_rollback_conflict")
+
+        def open_both(paths, *args, **kwargs):
+            # The timeouts write is stubbed above, so the first pair opened here
+            # is the one the release opens.
+            if state["release_armed"] and state["busy"] == 0:
+                state["busy"] = 1
+                raise HostConfigError("registration_config_busy")
+            return real_open_both(paths, *args, **kwargs)
+
+        with patch.object(install_mcp, "apply_host_timeouts", apply), patch.object(
+            host_config, "_open_both", open_both
+        ):
+            with self.assertRaises(install_mcp.InstallerExecutionError):
+                self._register(
+                    host_configs=(self.claude,), host_journal_root=self.host_journal
+                )
+            # The lock was transient: both journals are kept, tied by the same
+            # attempt id, and no registration role is preserved (the edit is in
+            # another key of the file).
+            self.assertEqual(state["busy"], 1)
+            self.assertTrue(self.host_journal.exists())
+            self.assertTrue(self.journal.exists())
+            manifest = json.loads((self.journal / "manifest.json").read_bytes())
+            self.assertEqual(manifest.get("preserved", []), [])
+
+        # The lock is gone: the same attempt (the id both journals carry)
+        # completes the recovery, and the register goes through. It must not
+        # keep refusing with registration_recovery_conflict.
+        self._register(host_configs=(self.claude,), host_journal_root=self.host_journal)
+        self.assertEqual(self._entry()["command"], str(Path("/opt/new/bin/python")))
+        self.assertIn("timeout", self._entry())
+        self.assertEqual(
+            json.loads(self.claude.read_bytes())["mcpServers"][FOREIGN]["command"],
+            "/bin/true",
+        )
+        self.assertFalse(self.host_journal.exists())
+        self.assertFalse(self.journal.exists())
 
 
 if __name__ == "__main__":

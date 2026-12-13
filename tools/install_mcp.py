@@ -16,7 +16,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Collection, Protocol, Sequence
 
 # Floor matches pyproject.toml requires-python; host_config imports tomllib.
 MIN_PYTHON = (3, 11)
@@ -1749,18 +1749,30 @@ def _foreign_registration_roles(
     roles: Sequence[str],
     previous: dict[str, RegistrationSpec | None],
     ours: dict[str, set[RegistrationSpec | None]],
+    *,
+    added: Collection[str] = frozenset(),
 ) -> set[str]:
     """Roles whose live entry is neither the previous one nor one we wrote.
 
     Fix-forward #465 round 2 (Sol P1-3): an entry another writer changed while
     the transaction ran (apply_host_timeouts keeps such an edit) is preserved,
-    never replaced by the previous registration. None counts as ours: the
-    transaction removed the entry before adding its own.
+    never replaced by the previous registration.
+
+    A missing entry is ours only while this transaction can still be the one
+    that removed it: before this transaction's own add of that role returns,
+    the entry is gone because the transaction removed the previous one. Once
+    that add has returned (``added``) the transaction saw its own spec in
+    place, so an entry that is gone afterwards was removed by another writer:
+    putting the previous registration back would undo that removal (#543 P1).
     """
     foreign: set[str] = set()
     for role in roles:
         current = provider.get(role)
-        if current is None or current == previous[role] or current in ours.get(role, set()):
+        if current is None:
+            if role in added and previous[role] is not None:
+                foreign.add(role)
+            continue
+        if current == previous[role] or current in ours.get(role, set()):
             continue
         foreign.add(role)
     return foreign
@@ -2331,10 +2343,18 @@ def _recover_pending_host_configs(
     by_host_role = {host: role for role, host in _HOST_ROLE.items()}
     if attempt is None or host_attempt != attempt:
         raise refuse(conflict, _OTHER_JOURNAL_REMEDY)
-    if not kept or any(by_host_role[host] not in preserved for host in kept):
+    if not kept:
         raise refuse(conflict, _RECOVERY_CONFLICT_REMEDY)
+    # Fix-forward #543 P1: the direct release inside the outer rollback can fail
+    # transiently (another program holds the config file: registration_config_busy)
+    # and then that rollback keeps this registration journal with ``preserved``
+    # empty. A kept file whose role is not preserved holds another program's edit
+    # of another key, and its dayz-mcp entry is what that attempt's own rollback
+    # left there. Refusing such a state here wedged every later --register on a
+    # lock that was already gone. Each kept role is checked below exactly like a
+    # restored one, so a foreign dayz-mcp entry still refuses.
     _release_preserved_or_refuse(provider, full_previous, desired, preserved)
-    for host in restored:
+    for host in dict.fromkeys(restored + kept):
         role = by_host_role[host]
         if role in preserved:
             continue
@@ -2652,6 +2672,9 @@ def _register_transaction_locked(
     # another writer left) is not evidence that we own it, and must never
     # authorize its rollback (#543 F1).
     ours: dict[str, set[RegistrationSpec | None]] = {role: {desired[role]} for role in roles}
+    # Roles whose own add has returned. Until it does, a missing entry can still
+    # be the one this transaction removed; afterwards it cannot (#543 P1).
+    added: set[str] = set()
     try:
         for role in roles:
             previous[role] = provider.get(role)
@@ -2710,6 +2733,7 @@ def _register_transaction_locked(
         for role in roles:
             touched.add(role)
             provider.add(role, desired[role])
+            added.add(role)
             if fault_injector is not None:
                 fault_injector(f"after_add_{role}")
         for role in roles:
@@ -2752,7 +2776,11 @@ def _register_transaction_locked(
         host_outcome = _HOST_JOURNAL_NONE
         try:
             preserved = _foreign_registration_roles(
-                provider, tuple(role for role in roles if role in touched), previous, ours
+                provider,
+                tuple(role for role in roles if role in touched),
+                previous,
+                ours,
+                added=added,
             )
             if preserved:
                 # Record the decision before acting on it, so a crash during
