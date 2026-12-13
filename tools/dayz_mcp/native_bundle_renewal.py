@@ -39,6 +39,7 @@ import sys
 import tempfile
 import threading
 import time
+import warnings
 import zipfile
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager
@@ -73,6 +74,17 @@ _POLICY_ENV = "DAYZ_MCP_LAUNCHER_POLICY"
 # The private directory the verified policy bytes are written to for the child
 # build: under the per-user temp root, 0o700, removed before renew() returns.
 _POLICY_TEMP_PREFIX = "dayz-mcp-policy-"
+# CVE-2024-4030: on Windows before these micro releases, ``os.mkdir`` and
+# ``tempfile.mkdtemp`` ignore the mode argument and the new directory inherits
+# the parent's ACL -- so the "private" tree holding the verified policy bytes
+# would be readable by every account the temp root grants. A vulnerable
+# interpreter is refused before anything is created (r8).
+_POLICY_TEMP_MODE_FIXED_IN = {(3, 11): 10, (3, 12): 4}
+_POLICY_TEMP_UNPATCHED = "policy_temp_python_unpatched"
+# The tree is removed before renew() returns; a removal that fails this many
+# times is reported by a bare token and never decides the renewal.
+_PRIVATE_DIRECTORY_CLEANUP_ATTEMPTS = 3
+_PRIVATE_DIRECTORY_CLEANUP_TOKEN = "policy_temp_cleanup_failed"
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 # kernel32 for the policy handle below, bound once and only on Windows (the
@@ -1152,14 +1164,57 @@ def _build_policy_path(
     return str(path) if path is not None else None
 
 
+def _policy_temp_platform() -> str:
+    """``os.name``, behind a seam so the guard below can be asked on one host."""
+    return os.name
+
+
+def _policy_temp_version() -> tuple[int, int, int]:
+    """The running interpreter's version, as the guard compares it."""
+    info = sys.version_info
+    return (int(info[0]), int(info[1]), int(info[2]))
+
+
+def _policy_temp_usable() -> bool:
+    """Whether this interpreter honours the mode it is given here (r8)."""
+    return _policy_temp_usable_for(_policy_temp_version(), _policy_temp_platform())
+
+
+def _policy_temp_usable_for(
+    version_info: tuple[int, int, int], platform: str
+) -> bool:
+    """Is the private-directory primitive sound on this interpreter?
+
+    CVE-2024-4030: on Windows, ``os.mkdir`` (and therefore ``mkdtemp``) before
+    3.11.10 and 3.12.4 ignores the mode argument, so the directory gets the ACL
+    it inherits. Where the primitive cannot make the tree private, the tree is
+    not made at all: no fallback, and the build is never launched.
+
+    POSIX honours the mode, so it is always usable there. Pure: both inputs are
+    named, which is what lets the tests ask about versions this host is not.
+    """
+    if platform != "nt":
+        return True
+    major, minor, micro = version_info
+    if (major, minor) < (3, 11):
+        return False
+    fixed_in = _POLICY_TEMP_MODE_FIXED_IN.get((major, minor), 0)
+    return micro >= fixed_in
+
+
 def _private_policy_directory() -> Path:
     """A private temp directory for the bytes the build must seal.
 
     ``tempfile.mkdtemp`` is this project's private-directory primitive
-    (session_handoff.carrier_path): 0o700 on POSIX and under the per-user
-    profile on Windows, where the mode argument is ignored. The name is random;
-    the file inside it is made with ``mkstemp`` (O_EXCL, 0o600).
+    (session_handoff.carrier_path): 0o700 on POSIX, and on Windows it is private
+    because the temp root is per-user and the ACL that gets inherited is that
+    user's -- the mode argument is ignored there, which is only sound once the
+    interpreter carries the CVE-2024-4030 fix. A vulnerable one refuses the
+    renewal here, before anything is created. The name is random; the file
+    inside it is made with ``mkstemp`` (O_EXCL, 0o600).
     """
+    if not _policy_temp_usable():
+        raise RenewalRefused(_POLICY_TEMP_UNPATCHED)
     directory = Path(tempfile.mkdtemp(prefix=_POLICY_TEMP_PREFIX))
     if os.name != "nt":
         try:
@@ -1194,9 +1249,56 @@ def _write_private_policy(directory: Path, raw: bytes) -> Path:
     return Path(name)
 
 
+def _private_directory_gone(directory: Path) -> bool:
+    """True only when the tree is CONFIRMED absent.
+
+    ``os.lstat`` and not ``exists()``: an exception that is not "no such file or
+    directory" (access denied, a volume that stopped answering) is an answer
+    nobody got, and a tree nobody could look at is not a tree that is gone.
+    """
+    try:
+        os.lstat(directory)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _discard_private_directory(directory: Path) -> None:
-    """Remove the temp policy tree; a failed removal never decides a renewal."""
-    shutil.rmtree(directory, ignore_errors=True)
+    """Remove the temp policy tree; a failed removal never decides a renewal.
+
+    Up to three attempts -- on Windows a handle the child has just closed is
+    usually released by the next pass -- and every exception is caught here,
+    because this runs from a ``finally`` and nothing it raises may replace the
+    build's own outcome (a successful build still reports 0, r8). A tree that is
+    still there after the last attempt is named by a bare token: no path, no
+    exception text, and the renewal carries on unchanged.
+    """
+    for _attempt in range(_PRIVATE_DIRECTORY_CLEANUP_ATTEMPTS):
+        try:
+            shutil.rmtree(directory)
+        except Exception:
+            # One pass says nothing about the tree: it is looked at again below,
+            # and a child that vanished under the walk is a success, not a
+            # failure.
+            pass
+        # A removal that reported success is not believed either: the question
+        # is whether the tree is gone, and only the look answers it.
+        try:
+            gone = _private_directory_gone(directory)
+        except Exception:
+            # An answer nobody got is not an answer: keep trying, and let the
+            # token below speak for it if it never arrives.
+            gone = False
+        if gone:
+            return
+    try:
+        warnings.warn(_PRIVATE_DIRECTORY_CLEANUP_TOKEN, stacklevel=2)
+    except Exception:
+        # A filter that turns the warning into an exception is still not what
+        # decides the renewal.
+        pass
 
 
 def _accepts_keyword(function: Callable[..., object], name: str) -> bool:
@@ -1292,10 +1394,14 @@ def _run_build(
             text=True,
             timeout=timeout_s,
         )
-    except subprocess.TimeoutExpired as error:
-        raise RenewalRefused("build_timeout") from error
+    except subprocess.TimeoutExpired:
+        # ``from None``: the TimeoutExpired names the command, and the command
+        # names the private policy file. The refusal is a bare token and its
+        # formatted traceback carries neither the path nor the child's output.
+        raise RenewalRefused("build_timeout") from None
     except OSError as error:
-        raise RenewalRefused("build_failed", detail=type(error).__name__) from error
+        # The same for the tree and the write: only the error's type survives.
+        raise RenewalRefused("build_failed", detail=type(error).__name__) from None
     finally:
         # The child is done (or never started): the copy goes with the run, and
         # a removal that fails is never what decides the renewal.

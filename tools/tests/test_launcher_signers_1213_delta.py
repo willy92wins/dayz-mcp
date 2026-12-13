@@ -27,6 +27,13 @@ class here is the rejection that still follows a finished build: it installs
 nothing, and it is asserted honestly -- the candidate the real builder published
 is what stays on disk.
 
+Round 8 adds the temp tree itself. CVE-2024-4030 makes ``tempfile.mkdtemp``
+inherit the parent ACL on Windows before 3.11.10 / 3.12.4, so the "private"
+directory is not private at all: a vulnerable interpreter is refused before
+anything is created. The removal of a sound tree is asserted for the other
+direction -- it runs from a ``finally``, so no failure of it may change the
+build's outcome, and what it cannot confirm gone is named by a bare token.
+
 The fixture is the shared one (tests/native_bundle_helpers.py): a tools root,
 the bundle under it and the two DayZ externals, all in a temporary directory.
 """
@@ -37,10 +44,15 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
+import sys
+import traceback
 import unittest
-from contextlib import ExitStack, redirect_stdout
+import warnings
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -720,6 +732,278 @@ class EmptyTokenTest(_Base):
         verdict = _classify(fixture, session=lambda: None)
         self.assertEqual(verdict["reasons"], [])
         self.assertTrue(verdict["renewable"])
+
+
+class PolicyTempGuardTest(_Base):
+    """(r8-1) a "private" tree that inherits the ACL is never made.
+
+    CVE-2024-4030: on Windows, ``os.mkdir`` -- and so ``tempfile.mkdtemp`` --
+    ignores the mode argument before 3.11.10 / 3.12.4, and the directory gets
+    whatever ACL it inherits. Where the primitive cannot make the tree private,
+    the tree is not made at all: the refusal is a bare token, ``mkdtemp`` is
+    never reached, and the build is never launched.
+    """
+
+    @contextmanager
+    def _on_windows_asking_as(self, version: tuple[int, int, int]) -> Iterator[None]:
+        """The guard asked as ``version`` on Windows, whatever the host is."""
+        with patch.object(
+            renewal, "_policy_temp_platform", return_value="nt"
+        ), patch.object(sys, "version_info", version):
+            yield
+
+    def test_a_vulnerable_interpreter_is_refused_before_anything_is_created(self) -> None:
+        # 3.10 and older never had the fix; 3.11.9 and 3.12.3 are the last
+        # micros before it shipped.
+        for version in ((3, 10, 14), (3, 11, 9), (3, 12, 3)):
+            with self.subTest(version=version), self._on_windows_asking_as(version):
+                with patch.object(renewal.tempfile, "mkdtemp") as mkdtemp, patch.object(
+                    subprocess, "run"
+                ) as run:
+                    with self.assertRaises(renewal.RenewalRefused) as caught:
+                        renewal._run_build(self.base, policy_bytes=b'{"a": 1}')
+                self.assertEqual(
+                    caught.exception.reason, "policy_temp_python_unpatched"
+                )
+                self.assertEqual(str(caught.exception), "policy_temp_python_unpatched")
+                mkdtemp.assert_not_called()
+                run.assert_not_called()
+
+    def test_the_micros_the_fix_names_are_allowed(self) -> None:
+        for version in ((3, 11, 10), (3, 12, 4), (3, 13, 0), (3, 14, 3)):
+            with self.subTest(version=version), self._on_windows_asking_as(version):
+                directory = renewal._private_policy_directory()
+                try:
+                    self.assertTrue(directory.is_dir())
+                    self.assertTrue(
+                        directory.name.startswith(renewal._POLICY_TEMP_PREFIX)
+                    )
+                finally:
+                    renewal._discard_private_directory(directory)
+                self.assertFalse(directory.exists())
+
+    def test_posix_honours_the_mode_and_is_allowed_at_any_version(self) -> None:
+        for version in ((3, 9, 0), (3, 11, 9), (3, 12, 3)):
+            with self.subTest(version=version):
+                with patch.object(
+                    renewal, "_policy_temp_platform", return_value="posix"
+                ), patch.object(sys, "version_info", version):
+                    directory = renewal._private_policy_directory()
+                    try:
+                        self.assertTrue(directory.is_dir())
+                    finally:
+                        renewal._discard_private_directory(directory)
+                self.assertFalse(directory.exists())
+
+    def test_the_version_matrix_is_the_fix_that_shipped(self) -> None:
+        usable = renewal._policy_temp_usable_for
+        # Vulnerable on Windows, one micro below the release that fixed it.
+        self.assertFalse(usable((3, 10, 14), "nt"))
+        self.assertFalse(usable((3, 11, 9), "nt"))
+        self.assertFalse(usable((3, 12, 3), "nt"))
+        # Fixed: the named micros and everything after them.
+        self.assertTrue(usable((3, 11, 10), "nt"))
+        self.assertTrue(usable((3, 12, 4), "nt"))
+        self.assertTrue(usable((3, 13, 0), "nt"))
+        self.assertTrue(usable((3, 14, 3), "nt"))
+        # POSIX honours the mode, so the version never enters into it.
+        for version in ((3, 8, 0), (3, 11, 9), (3, 12, 3)):
+            self.assertTrue(usable(version, "posix"))
+
+    def test_this_host_is_allowed(self) -> None:
+        """The guard must not refuse the interpreter the suite is running on."""
+        self.assertTrue(renewal._policy_temp_usable())
+
+
+class PrivateDirectoryCleanupTest(_Base):
+    """(r8-2) the removal is never what decides a renewal.
+
+    ``_discard_private_directory`` runs from a ``finally``. An exception there
+    would replace the build's own outcome -- 97d59d2 with a successful build
+    returned 0 -- so every failure is caught, up to three passes are tried, and
+    the tree is then *looked at*: only a confirmed absence counts. A tree that
+    is still there is named by a bare token and nothing else.
+    """
+
+    def _run(self) -> tuple[int, list[Path]]:
+        """One real ``_run_build`` whose child is a successful no-op."""
+        trees: list[Path] = []
+
+        def child(command: list[str], **kwargs: object) -> object:
+            policy = Path(command[command.index("--policy") + 1])
+            trees.append(policy.parent)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch.object(subprocess, "run", child):
+            code = renewal._run_build(self.base, policy_bytes=b'{"v": 1}')
+        return code, trees
+
+    def test_a_successful_build_is_still_zero_when_removal_always_fails(self) -> None:
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            with patch.object(
+                renewal.shutil, "rmtree", side_effect=PermissionError("in use")
+            ):
+                code, trees = self._run()
+        self.assertEqual(code, 0)
+        tree = trees[0]
+        # The tree is still there, and that is what the token says.
+        self.assertTrue(tree.exists())
+        self.assertEqual(
+            [str(item.message) for item in recorded],
+            [renewal._PRIVATE_DIRECTORY_CLEANUP_TOKEN],
+        )
+        # A bare token: the path is nowhere in it.
+        self.assertNotIn(str(tree), str(recorded[0].message))
+        self.assertNotIn(tree.name, str(recorded[0].message))
+        # Leave nothing behind for the next test's temp root.
+        shutil.rmtree(tree, ignore_errors=True)
+
+    def test_a_removal_that_succeeds_on_the_third_pass_is_quiet(self) -> None:
+        real_rmtree = shutil.rmtree
+        calls = {"passes": 0}
+
+        def twice_then_ok(
+            target: str | bytes | os.PathLike[str], **kwargs: Any
+        ) -> None:
+            calls["passes"] += 1
+            if calls["passes"] < 3:
+                # What Windows says while the child still holds the file.
+                raise PermissionError("the process cannot access the file")
+            real_rmtree(target, **kwargs)
+
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            with patch.object(renewal.shutil, "rmtree", twice_then_ok):
+                code, trees = self._run()
+        self.assertEqual(code, 0)
+        self.assertEqual(calls["passes"], 3)
+        self.assertEqual([str(item.message) for item in recorded], [])
+        self.assertFalse(trees[0].exists())
+
+    def test_a_removal_that_does_nothing_is_not_believed(self) -> None:
+        # No exception, no removal: the question is whether the tree is gone.
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            with patch.object(renewal.shutil, "rmtree", return_value=None):
+                code, trees = self._run()
+        self.assertEqual(code, 0)
+        self.assertTrue(trees[0].exists())
+        self.assertEqual(
+            [str(item.message) for item in recorded],
+            [renewal._PRIVATE_DIRECTORY_CLEANUP_TOKEN],
+        )
+        shutil.rmtree(trees[0], ignore_errors=True)
+
+    def test_a_query_error_is_not_an_absence(self) -> None:
+        missing = self.base / "not-there"
+        self.assertTrue(renewal._private_directory_gone(missing))
+        self.assertFalse(renewal._private_directory_gone(self.base))
+        # Access denied is an answer nobody got: not "gone".
+        with patch.object(renewal.os, "lstat", side_effect=PermissionError("denied")):
+            self.assertFalse(renewal._private_directory_gone(self.base))
+
+    def test_a_look_that_raises_something_else_still_does_not_propagate(self) -> None:
+        tree = self.base / "dayz-mcp-policy-victim"
+        tree.mkdir()
+        (tree / "policy-x.json").write_bytes(b"{}")
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            with patch.object(
+                renewal, "_private_directory_gone", side_effect=ValueError("boom")
+            ):
+                renewal._discard_private_directory(tree)
+        # No answer ever came, so nothing was believed: the token is the only
+        # thing said, and the removal itself still happened.
+        self.assertEqual(
+            [str(item.message) for item in recorded],
+            [renewal._PRIVATE_DIRECTORY_CLEANUP_TOKEN],
+        )
+        self.assertFalse(tree.exists())
+
+    def test_a_write_failure_cleans_the_tree_it_just_made(self) -> None:
+        created: list[Path] = []
+        real_directory = renewal._private_policy_directory
+
+        def spy() -> Path:
+            directory = real_directory()
+            created.append(directory)
+            return directory
+
+        def failing_fsync(descriptor: int) -> None:
+            raise OSError(13, "Permission denied", str(created[0]))
+
+        with patch.object(renewal, "_private_policy_directory", spy), patch.object(
+            renewal.os, "fsync", failing_fsync
+        ), patch.object(subprocess, "run") as run:
+            with self.assertRaises(renewal.RenewalRefused) as caught:
+                renewal._run_build(self.base, policy_bytes=b'{"v": 1}')
+        self.assertEqual(caught.exception.reason, "build_failed")
+        self.assertEqual(caught.exception.detail, "PermissionError")
+        run.assert_not_called()
+        self.assertEqual(len(created), 1)
+        self.assertFalse(created[0].exists())
+
+
+class TempPathNeverInAnErrorTest(_Base):
+    """(r8-2) a refusal names a token, never the tree it just made.
+
+    ``TimeoutExpired`` carries the command, and the command names the private
+    policy file; an ``OSError`` from the write carries whatever the platform
+    put in it. Both are raised ``from None``, so neither the formatted
+    traceback nor the error's own rendering can hand the path (or the policy
+    bytes) to whatever reads the refusal.
+    """
+
+    def _assert_pathless(self, error: BaseException, tree: Path) -> None:
+        formatted = "".join(traceback.format_exception(error))
+        self.assertNotIn(str(tree), formatted)
+        self.assertNotIn(tree.name, formatted)
+        self.assertNotIn("policy-", formatted)
+        self.assertNotIn("During handling", formatted)
+        self.assertNotIn("The above exception", formatted)
+        for rendering in (str(error), repr(error)):
+            self.assertNotIn(str(tree), rendering)
+            self.assertNotIn(tree.name, rendering)
+
+    def test_a_timeout_names_the_token_and_not_the_tree(self) -> None:
+        trees: list[Path] = []
+
+        def child(command: list[str], **kwargs: object) -> object:
+            # The real failure carries the command, so this one does too.
+            trees.append(Path(command[command.index("--policy") + 1]).parent)
+            raise subprocess.TimeoutExpired(command, 1)
+
+        with patch.object(subprocess, "run", child):
+            with self.assertRaises(renewal.RenewalRefused) as caught:
+                renewal._run_build(self.base, policy_bytes=b'{"v": 1}')
+        self.assertEqual(caught.exception.reason, "build_timeout")
+        self.assertEqual(str(caught.exception), "build_timeout")
+        self.assertIsNone(caught.exception.detail)
+        self._assert_pathless(caught.exception, trees[0])
+        self.assertFalse(trees[0].exists())
+
+    def test_a_write_failure_names_the_type_and_not_the_tree(self) -> None:
+        created: list[Path] = []
+        real_directory = renewal._private_policy_directory
+
+        def spy() -> Path:
+            directory = real_directory()
+            created.append(directory)
+            return directory
+
+        def failing_mkstemp(*, prefix: str, suffix: str, dir: str):
+            raise FileNotFoundError(2, "No such file or directory", dir)
+
+        with patch.object(renewal, "_private_policy_directory", spy), patch.object(
+            renewal.tempfile, "mkstemp", failing_mkstemp
+        ):
+            with self.assertRaises(renewal.RenewalRefused) as caught:
+                renewal._run_build(self.base, policy_bytes=b'{"v": 1}')
+        self.assertEqual(caught.exception.reason, "build_failed")
+        self.assertEqual(caught.exception.detail, "FileNotFoundError")
+        self._assert_pathless(caught.exception, created[0])
+        self.assertFalse(created[0].exists())
 
 
 if __name__ == "__main__":
