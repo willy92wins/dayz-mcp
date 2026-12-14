@@ -68,7 +68,7 @@ an in-game run is still needed to verify the loaded mods in each process.
 
 | Need | Tool(s) |
 |---|---|
-| Who is online, where, in what state | `query_all_players`, `query_player_state`, `object_inspect` |
+| Who is online, where, in what state, and which server answered | `query_all_players` (presence, `server_time_ms` and `server_id` in one result), `query_player_state`, `object_inspect` |
 | Move, equip, stage | `player_teleport`, `player_heal`, `player_godmode`, `inventory_give`, `world_spawn`, `object_delete`, `object_anim`, `vehicle_prepare_fixture` |
 | Set the stage | `world_time_set`, `world_weather_set`, `engine_set` |
 | Talk to players | `notify_players` |

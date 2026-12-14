@@ -488,6 +488,10 @@ GENERIC_SCALAR_OWNERS = {
         },
         False,
     ),
+    # 550: the server's own clock and its session id, answered only by the
+    # presence census; 0 on any other verb is the unassigned default.
+    "server_time_ms": ({"query_all_players"}, 0),
+    "server_id": ({"query_all_players"}, 0),
 }
 
 # Deliberately not owned. A stale 0 here is still not dropped.

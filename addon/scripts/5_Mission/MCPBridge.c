@@ -181,6 +181,11 @@ class MCPBridge : Managed
 	protected int m_Tick;
 	protected int m_TickPollSent;
 	protected int m_TickPollCallback;
+	// 550: this server session's id, answered by query_all_players next to the
+	// presence census and the server clock. One draw per script load (0 until
+	// the first answer), so it stays the same while this server runs and
+	// differs after a restart. Nothing of a player's identity goes into it.
+	protected static int s_ServerSessionId;
 	protected bool m_PollInFlight;
 	// Empty poll that stayed in flight long enough for the daemon to have held it.
 	protected bool m_RepollNow;
@@ -799,7 +804,13 @@ class MCPBridge : Managed
 		}
 		else if (command.cmd == "query_all_players")
 		{
+			// 550: presence, the server's own clock and this session's id in
+			// the same result, so a client driver can bind itself to a server
+			// from one answer. GetGame().GetTime() is the server's ms counter,
+			// not the daemon's _server.t_* (loopback.py, Python clock).
 			result.players = BuildAllPlayers();
+			result.server_time_ms = GetGame().GetTime();
+			result.server_id = ServerSessionId();
 			result.ok = true;
 		}
 		else if (command.cmd == "world_spawn")
@@ -10778,6 +10789,19 @@ class MCPBridge : Managed
 		closeJob.deadline_s = m_ElapsedS + 25.0;
 		m_Jobs.Insert(closeJob.id, closeJob);
 		return false;
+	}
+
+	// 550: the id query_all_players reports as server_id. One random draw per
+	// script load, 1..int.MAX-1: constant while this server runs, different
+	// after a restart, and derived from nothing a player owns. It is never
+	// logged with a player's identity.
+	protected int ServerSessionId()
+	{
+		if (s_ServerSessionId == 0)
+		{
+			s_ServerSessionId = Math.RandomIntInclusive(1, int.MAX - 1);
+		}
+		return s_ServerSessionId;
 	}
 
 	protected array<ref MCPAllPlayer> BuildAllPlayers()

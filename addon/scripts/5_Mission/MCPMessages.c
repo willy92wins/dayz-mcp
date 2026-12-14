@@ -1846,6 +1846,16 @@ class MCPResult
 	int tick_poll_sent;
 	int tick_poll_callback;
 	int tick_dispatch;
+	// 550: query_all_players answers operator presence, the server's own
+	// clock and this session's id in ONE result. server_time_ms is
+	// GetGame().GetTime() read in that dispatch (ms since the engine
+	// started, not the Python clock). server_id is 1..int.MAX-1, drawn once
+	// per script load and constant for the life of the server; no player
+	// identity, uid or name enters it. Unassigned on other commands, whose
+	// results the daemon prunes both keys from (result_prune.py), so their
+	// default 0 is never an answer there.
+	int server_time_ms;
+	int server_id;
 	// F3.1 surface_query — y is SurfaceGetType's return (surface hit Y + out type).
 	float y;
 	ref array<float> normal;
