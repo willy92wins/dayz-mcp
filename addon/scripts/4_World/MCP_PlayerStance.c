@@ -739,6 +739,29 @@ modded class PlayerBase
 						m_MCPStanceExpiredFloor = m_MCPStanceCancelRequestId;
 					}
 					identity = GetIdentity();
+					// The expiry fences late starts, but a start IUD of the
+					// expired id already queued before the floor rose was
+					// accepted as applied_after_close (m_MCPStancePending).
+					// Drop it here so this tick cannot apply ForceStance or
+					// keep the slot busy, and release the owner.
+					if (m_MCPStancePending)
+					{
+						ackRequestId = m_MCPStanceAcceptedId;
+						if (ackRequestId <= 0)
+						{
+							ackRequestId = m_MCPStanceRequestId;
+						}
+						if (ackRequestId > 0 && ackRequestId <= m_MCPStanceExpiredFloor)
+						{
+							m_MCPStancePending = false;
+							m_MCPStanceFromIud = false;
+							m_MCPStanceReleaseAfterApply = false;
+							if (identity && GetGame() && GetGame().IsMultiplayer() && GetGame().IsServer())
+							{
+								MCPStanceSendApplyAckRpc(identity, ackRequestId, true);
+							}
+						}
+					}
 					if (identity && m_MCPStanceCancelRequestId > 0 && GetGame() && GetGame().IsMultiplayer() && GetGame().IsServer())
 					{
 						// Release a possibly applied owner lock: the expired request

@@ -1835,6 +1835,56 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
             self.assertEqual(pair.server.force_calls, [])
             self.assertFalse(pair.server.busy_now())
 
+        with self.subTest(case="queued_start_iud_invalidated_by_terminal_expiry"):
+            # Reviewer round 4 P1 repro: a start IUD of the same id that was
+            # already queued before the expired floor rose (applied_after_close)
+            # must be invalidated by the cancel_expired that closes its cancel.
+            # Otherwise the same tick still reaches ForceStance (or keeps busy
+            # when GetCommand_Move() is missing).
+            for has_move in (True, False):
+                with self.subTest(has_move=has_move):
+                    pair = _StancePair(self.stance, care)
+                    self.assertEqual(pair.begin("prone", False), "")
+                    pair.deliver_rpcs()
+                    pair.owner.command_handler(0.1)
+                    self.assertEqual(pair.owner.force_calls, [_STANCE_CONSTS.STANCEIDX_PRONE])
+                    self.assertEqual(len(pair.iuds), 1)
+                    held = list(pair.iuds)
+                    pair.iuds.clear()
+                    self.assertTrue(pair.server.close_server(pair.conn_gen))
+                    pair.rpcs.clear()  # no owner cancel ack ever arrives
+                    pair.server.has_move = has_move
+                    terminal = float(pair.server.ns["MCP_STANCE_CANCEL_TERMINAL_S"])  # type: ignore[arg-type]
+                    ticks = 0
+                    while (ticks + 1) * 0.25 <= terminal:
+                        pair.server.command_handler(0.25)
+                        ticks += 1
+                    self.assertTrue(pair.server.ns["m_MCPStanceCancelOutstanding"])
+                    self.assertFalse(any("reason=cancel_expired" in line for line in pair.server.logs))
+                    # The held start IUD of id 1 becomes pending just before
+                    # the tick that raises m_MCPStanceExpiredFloor over id 1.
+                    pair.iuds.extend(held)
+                    pair.deliver_iuds()
+                    self.assertTrue(pair.server.ns["m_MCPStancePending"])
+                    self.assertEqual(pair.server.ns["m_MCPStanceAcceptedId"], 1)
+                    self.assertTrue(any("reason=applied_after_close" in line for line in pair.server.logs))
+                    pair.server.command_handler(0.25)
+                    self.assertEqual(
+                        sum("reason=cancel_expired" in line for line in pair.server.logs), 1
+                    )
+                    self.assertNotIn(_STANCE_CONSTS.STANCEIDX_PRONE, pair.server.force_calls)
+                    self.assertFalse(pair.server.ns["m_MCPStancePending"])
+                    self.assertFalse(pair.server.ns["m_MCPStanceFromIud"])
+                    self.assertFalse(pair.server.ns["m_MCPStanceReleaseAfterApply"])
+                    self.assertFalse(pair.server.busy_now())
+                    self.assertFalse(pair.server.active_now())
+                    # Later ticks neither apply the expired id nor keep busy.
+                    for _ in range(8):
+                        pair.server.command_handler(0.25)
+                    self.assertNotIn(_STANCE_CONSTS.STANCEIDX_PRONE, pair.server.force_calls)
+                    self.assertFalse(pair.server.ns["m_MCPStancePending"])
+                    self.assertFalse(pair.server.busy_now())
+
     def test_enforce_script_no_ternary_and_locals_at_top(self) -> None:
         stripped = _without_comments(self.stance)
         no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', stripped)
