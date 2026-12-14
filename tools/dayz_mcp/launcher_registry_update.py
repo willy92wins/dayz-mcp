@@ -7,6 +7,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import uuid
@@ -840,6 +841,14 @@ def _parser() -> argparse.ArgumentParser:
     renew.add_argument("--dry-run", action="store_true")
     renew.add_argument("--json", action="store_true")
     renew.add_argument(
+        "--policy",
+        default=None,
+        help=(
+            "Launcher policy document to compare and to seal (default: "
+            "DAYZ_MCP_LAUNCHER_POLICY, then the host policy)"
+        ),
+    )
+    renew.add_argument(
         "--reason",
         default="operator renew-native",
         help="Recorded in the audit event",
@@ -860,6 +869,58 @@ def _cas_hash_argument(value: str) -> str:
     return stripped.upper() if stripped.isascii() else stripped
 
 
+_REGISTRY_CAS_SHA = re.compile(r"[0-9A-Fa-f]{64}")
+
+
+def verify_rejection_next_step(registry_sha: object) -> str:
+    """The one next step after phase=verify rejected the candidate (1214 r10).
+
+    The candidate was published but never registered, so the registry still
+    names the row it held before. Rebuilding and rerunning renew-native answers
+    already_fresh once the externals match the rebuilt manifest and leaves the
+    row stale (launcher_root_identity_drift at the next start); the step that
+    moves the registry to the rebuilt bundle is the replace, with the registry's
+    own sha256 as the CAS value. The CLI and the daemon print this same text, so
+    the sha is interpolated here and nowhere else.
+    """
+    head = (
+        "The candidate bundle was rejected after the build and was not "
+        "installed: the registry still holds the previous row"
+    )
+    build = (
+        "python build_native_launcher.py --offline --verify-reproducible "
+        "in the tools root"
+    )
+    if (
+        not isinstance(registry_sha, str)
+        or _REGISTRY_CAS_SHA.fullmatch(registry_sha.strip()) is None
+    ):
+        return (
+            f"{head}. Fix the cause, then rebuild the bundle with {build}, and "
+            "read the registry sha256 before running replace-dayz-test-v1."
+        )
+    sha = registry_sha.strip().upper()
+    return (
+        f"{head} (sha256 {sha}). Fix the cause, rebuild the bundle with "
+        f"{build}, then run replace-dayz-test-v1 --expected-sha256 {sha} to "
+        "register the rebuilt bundle. Do not rerun renew-native instead: it "
+        "answers already_fresh and leaves launcher_root_identity_drift."
+    )
+
+
+def _renewal_incomplete_next_step(incomplete: object) -> str:
+    """What a human does next, by the phase that stopped the renewal."""
+    before = getattr(incomplete, "before", None)
+    after = getattr(incomplete, "after", None)
+    if getattr(incomplete, "phase", None) == "verify":
+        return verify_rejection_next_step(after or before)
+    return (
+        "The bundle is new and the registry still names the old one: rerun "
+        "replace-dayz-test-v1 --expected-sha256 "
+        f"{after or before}."
+    )
+
+
 def _print_renewal_negative(
     body: dict[str, object], *, json_output: bool, code: int = 3
 ) -> int:
@@ -871,14 +932,20 @@ def _print_renewal_negative(
     if json_output:
         print(json.dumps(body, separators=(",", ":"), sort_keys=True))
     else:
-        print(
-            "status={status} reason={reason} phase={phase} next_step={next_step}".format(
-                status=body.get("status"),
-                reason=body.get("reason"),
-                phase=body.get("phase"),
-                next_step=body.get("next_step"),
-            )
+        line = "status={status} reason={reason} phase={phase} next_step={next_step}".format(
+            status=body.get("status"),
+            reason=body.get("reason"),
+            phase=body.get("phase"),
+            next_step=body.get("next_step"),
         )
+        policy = body.get("policy")
+        if isinstance(policy, dict) and policy.get("path"):
+            line += " policy={path} (sha256 {sha256}, source {source})".format(
+                path=policy.get("path"),
+                sha256=policy.get("sha256") or "unreadable",
+                source=policy.get("source"),
+            )
+        print(line)
     return code
 
 
@@ -900,7 +967,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             try:
                 outcome = native_bundle_renewal.renew(
-                    reason=args.reason, dry_run=bool(args.dry_run)
+                    reason=args.reason,
+                    dry_run=bool(args.dry_run),
+                    policy_path=args.policy,
+                    # The compared policy, path and sha: this surface is local,
+                    # so a host path is fine here -- and only here (1213 r3).
+                    include_policy=True,
                 )
             except native_bundle_renewal.RenewalRefused as refused:
                 return _print_renewal_negative(
@@ -909,6 +981,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "reason": refused.reason,
                         "drifted_count": len(refused.drifted),
                         "drifted": [str(item.get("rel")) for item in refused.drifted],
+                        # The document the policy check compared, path and sha:
+                        # this surface is local, so a host path is fine here.
+                        "policy": refused.policy,
                         "next_step": "See tools/README-mcp.md step 9 (manual recipe).",
                     },
                     json_output=bool(args.json),
@@ -921,25 +996,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "phase": incomplete.phase,
                         "before": incomplete.before,
                         "after": incomplete.after,
-                        "next_step": (
-                            "The bundle is new and the registry still names the "
-                            "old one: rerun replace-dayz-test-v1 "
-                            "--expected-sha256 "
-                            f"{incomplete.after or incomplete.before}."
-                        ),
+                        "next_step": _renewal_incomplete_next_step(incomplete),
                     },
                     json_output=bool(args.json),
                 )
             if args.json:
                 print(json.dumps(outcome, separators=(",", ":"), sort_keys=True))
             else:
-                print(
-                    "status={status} reason={reason} drifted={drifted}".format(
-                        status=outcome.get("status"),
-                        reason=outcome.get("reason"),
-                        drifted=outcome.get("drifted_count", 0),
-                    )
+                line = "status={status} reason={reason} drifted={drifted}".format(
+                    status=outcome.get("status"),
+                    reason=outcome.get("reason"),
+                    drifted=outcome.get("drifted_count", 0),
                 )
+                policy = outcome.get("policy")
+                if isinstance(policy, dict) and policy.get("path"):
+                    # The dry-run's real question is often "which document?".
+                    line += " policy={path} (sha256 {sha256}, source {source})".format(
+                        path=policy.get("path"),
+                        sha256=policy.get("sha256") or "unreadable",
+                        source=policy.get("source"),
+                    )
+                print(line)
             # Refused/incomplete is an honest non-zero: a script can branch on
             # it without parsing prose. dry-run never builds, so its verdict is 0.
             return 0 if outcome.get("status") in {"renewed", "already_fresh", "renewable"} else 3

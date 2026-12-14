@@ -13,6 +13,9 @@ tools/.dayz_mcp.key
 tools/approved-launchers.json
 tools/approved-launchers.lock
 tools/approved-launchers.receipts/
+# Observed Authenticode baseline per tools tree (one row per sealed external,
+# bound to that tree's manifest). Machine-local, like the registry beside it.
+tools/launcher-signers.json
 tools/FORCE
 
 # Built launcher bundle. Its source ships under

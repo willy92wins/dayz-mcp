@@ -11321,10 +11321,20 @@ class Handler(BaseHTTPRequestHandler):
                     "before": incomplete.before,
                     "after": incomplete.after,
                     "next_step": (
-                        "The bundle is new and the registry still names the old "
-                        "one. Rerun replace-dayz-test-v1 --expected-sha256 "
-                        f"{incomplete.after or incomplete.before} with the "
-                        "exclusive lock free (no live run)."
+                        # phase=verify is the post-build rejection: the candidate
+                        # was never registered, and renew-native after a rebuild
+                        # answers already_fresh. The shared helper names the
+                        # replace with the registry sha (1214 r10).
+                        native_bundle_renewal._updater.verify_rejection_next_step(
+                            incomplete.after or incomplete.before
+                        )
+                        if incomplete.phase == "verify"
+                        else (
+                            "The bundle is new and the registry still names the old "
+                            "one. Rerun replace-dayz-test-v1 --expected-sha256 "
+                            f"{incomplete.after or incomplete.before} with the "
+                            "exclusive lock free (no live run)."
+                        )
                     ),
                 },
             )
