@@ -93,6 +93,13 @@ class _VersionInfo(NamedTuple):
     serial: int = 0
 
 
+# The tests that build through the real _run_build with policy bytes need a
+# host whose interpreter can keep the temp private. The CI runners use CPython
+# 3.11.9, which the CVE-2024-4030 guard refuses, so there they are skipped
+# instead of failing; UnpatchedHostRenewalTest asserts the refusal on every host.
+_HOST_ALLOWS_POLICY_TEMP = renewal._policy_temp_usable()
+
+
 class _Base(unittest.TestCase):
     def setUp(self) -> None:
         self._temp = TemporaryDirectory()
@@ -495,6 +502,11 @@ class PolicyEntryParityTest(_Base):
         self.assertEqual(opened.call_count, 1)
 
 
+@unittest.skipUnless(
+    _HOST_ALLOWS_POLICY_TEMP,
+    "this host refuses the private policy temp (policy_temp_python_unpatched); "
+    "the refusal itself is asserted in UnpatchedHostRenewalTest",
+)
 class VerifiedPolicyBytesTest(_RenewBase):
     """(r6 P1-1) the build seals the bytes classify() read and verified.
 
@@ -884,6 +896,11 @@ class PolicyTempGuardTest(_Base):
                 renewal._discard_private_directory(directory)
         self.assertFalse(directory.exists())
 
+    @unittest.skipUnless(
+        _HOST_ALLOWS_POLICY_TEMP,
+        "this host refuses the private policy temp (policy_temp_python_unpatched); "
+        "the refusal itself is asserted in UnpatchedHostRenewalTest",
+    )
     def test_this_host_is_allowed(self) -> None:
         """The guard must not refuse the interpreter the suite is running on."""
         self.assertTrue(renewal._policy_temp_usable())
@@ -912,6 +929,11 @@ class PrivateDirectoryCleanupTest(_Base):
             code = renewal._run_build(self.base, policy_bytes=b'{"v": 1}')
         return code, trees
 
+    @unittest.skipUnless(
+        _HOST_ALLOWS_POLICY_TEMP,
+        "this host refuses the private policy temp (policy_temp_python_unpatched); "
+        "the refusal itself is asserted in UnpatchedHostRenewalTest",
+    )
     def test_a_successful_build_is_still_zero_when_removal_always_fails(self) -> None:
         with warnings.catch_warnings(record=True) as recorded:
             warnings.simplefilter("always")
@@ -933,6 +955,11 @@ class PrivateDirectoryCleanupTest(_Base):
         # Leave nothing behind for the next test's temp root.
         shutil.rmtree(tree, ignore_errors=True)
 
+    @unittest.skipUnless(
+        _HOST_ALLOWS_POLICY_TEMP,
+        "this host refuses the private policy temp (policy_temp_python_unpatched); "
+        "the refusal itself is asserted in UnpatchedHostRenewalTest",
+    )
     def test_a_removal_that_succeeds_on_the_third_pass_is_quiet(self) -> None:
         real_rmtree = shutil.rmtree
         calls = {"passes": 0}
@@ -955,6 +982,11 @@ class PrivateDirectoryCleanupTest(_Base):
         self.assertEqual([str(item.message) for item in recorded], [])
         self.assertFalse(trees[0].exists())
 
+    @unittest.skipUnless(
+        _HOST_ALLOWS_POLICY_TEMP,
+        "this host refuses the private policy temp (policy_temp_python_unpatched); "
+        "the refusal itself is asserted in UnpatchedHostRenewalTest",
+    )
     def test_a_removal_that_does_nothing_is_not_believed(self) -> None:
         # No exception, no removal: the question is whether the tree is gone.
         with warnings.catch_warnings(record=True) as recorded:
@@ -995,6 +1027,11 @@ class PrivateDirectoryCleanupTest(_Base):
         )
         self.assertFalse(tree.exists())
 
+    @unittest.skipUnless(
+        _HOST_ALLOWS_POLICY_TEMP,
+        "this host refuses the private policy temp (policy_temp_python_unpatched); "
+        "the refusal itself is asserted in UnpatchedHostRenewalTest",
+    )
     def test_a_write_failure_cleans_the_tree_it_just_made(self) -> None:
         created: list[Path] = []
         real_directory = renewal._private_policy_directory
@@ -1019,6 +1056,11 @@ class PrivateDirectoryCleanupTest(_Base):
         self.assertFalse(created[0].exists())
 
 
+@unittest.skipUnless(
+    _HOST_ALLOWS_POLICY_TEMP,
+    "this host refuses the private policy temp (policy_temp_python_unpatched); "
+    "the refusal itself is asserted in UnpatchedHostRenewalTest",
+)
 class TempPathNeverInAnErrorTest(_Base):
     """(r8-2) a refusal names a token, never the tree it just made.
 
@@ -1078,6 +1120,42 @@ class TempPathNeverInAnErrorTest(_Base):
         self.assertEqual(caught.exception.detail, "FileNotFoundError")
         self._assert_pathless(caught.exception, created[0])
         self.assertFalse(created[0].exists())
+
+
+class UnpatchedHostRenewalTest(_RenewBase):
+    """A Windows interpreter the CVE-2024-4030 guard refuses gets no renewal.
+
+    The guard is forced by asking it as Windows CPython 3.11.9 (what the CI
+    runners use), so this runs on a patched host too, Willy's 3.14 included,
+    and does not depend on the interpreter the suite happens to run on. The
+    real build path runs: renew hands it the verified policy bytes, and the
+    private temp it would need is refused before anything is created or any
+    child is launched.
+    """
+
+    def test_renew_is_rejected_with_policy_temp_python_unpatched(self) -> None:
+        self.renew_ready()
+        bundle_before = {
+            name: (self.fixture.root / name).read_bytes()
+            for name in ("closure-manifest.json", "app.pyz")
+        }
+        info = _VersionInfo(3, 11, 9, "final")
+        with patch.object(
+            renewal, "_policy_temp_platform", return_value="nt"
+        ), patch.object(sys, "version_info", info), patch.object(
+            renewal.tempfile, "mkdtemp"
+        ) as mkdtemp, patch.object(subprocess, "run") as run:
+            self.assertFalse(renewal._policy_temp_usable())
+            with self.assertRaises(renewal.RenewalRefused) as caught:
+                self.renew(policy_path=self.iso_policy, run_build=renewal._run_build)
+        self.assertEqual(caught.exception.reason, "policy_temp_python_unpatched")
+        mkdtemp.assert_not_called()
+        run.assert_not_called()
+        self.assertEqual(self.replaced, [])
+        self.assertEqual(self.registry.read_bytes(), self.registry_before)
+        self.assertFalse(self.receipts.exists())
+        for name, before in bundle_before.items():
+            self.assertEqual((self.fixture.root / name).read_bytes(), before, name)
 
 
 if __name__ == "__main__":
