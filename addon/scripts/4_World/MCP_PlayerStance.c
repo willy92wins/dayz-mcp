@@ -20,6 +20,10 @@ const int MCP_STANCE_RPC_CANCEL = -1;
 const int MCP_STANCE_RPC_APPLIED = -2;
 const float MCP_STANCE_TIMEOUT_S = 5.0;
 const float MCP_STANCE_CANCEL_TIMEOUT_S = 1.5;
+// #542 r3: bounded terminal close of an unacknowledged cancel. Past this many
+// seconds since the cancel RPC was armed, the server stops waiting for the
+// owner cancel ACK and frees the slot (M-1 log already happened at 1.5 s).
+const float MCP_STANCE_CANCEL_TERMINAL_S = 5.0;
 const float MCP_STANCE_UNLOCK_S = 1.5;
 const float MCP_STANCE_VERIFY_S = 1.5;
 
@@ -56,6 +60,16 @@ modded class PlayerBase
 	protected bool m_MCPStanceRecoverRequested;
 	protected string m_MCPStanceRequestedName;
 	protected string m_MCPStanceCancelReason;
+	// #542 r3: after the bounded terminal close of an unacknowledged cancel,
+	// CancelOutstanding is cleared (liveness) but this debt remains until a
+	// real owner cancel ACK, death, identity loss or reconnect proves the old
+	// request cannot mutate anything else. It is reported as unverified in the
+	// lease-close census (MCPBridge.c BuildLeaseCloseCensus) and does not count
+	// as busy. m_MCPStanceExpiredFloor fences late start IUDs of expired ids
+	// (OnInputUserDataProcess reason=expired), so they cannot apply after the
+	// lease close either.
+	protected bool m_MCPStanceCancelDebt;
+	protected int m_MCPStanceExpiredFloor;
 
 	protected bool MCPStanceBusyNow()
 	{
@@ -143,6 +157,19 @@ modded class PlayerBase
 		{
 			return "no_identity";
 		}
+		// #542 r3: the owner can send its start IUD only with this body's
+		// connection generation. MissionServer.InvokeOnConnect
+		// (MissionServer.c:52-62) is the usual setter and announces it once;
+		// a body whose hook did not run keeps 0 and the owner could never
+		// answer (MCPStanceSendOwnerIud, below). Fill the documented first
+		// connection generation and re-announce the current one before the
+		// start RPC (MCP_PlayerMove.c:1207-1233), so a respawned body's owner
+		// always knows the generation it must write back.
+		if (MCPConnGenValue() == 0)
+		{
+			MCPSetConnGen(1);
+		}
+		MCPSendConnGen(identity);
 		if (!MCPStanceSendOwnerRpc(identity))
 		{
 			return "rpc_failed";
@@ -469,6 +496,10 @@ modded class PlayerBase
 				m_MCPStanceCancelRequestId = 0;
 				m_MCPStanceCancelElapsedS = 0;
 			}
+			if (m_MCPStanceCancelDebt && requestId >= m_MCPStanceExpiredFloor)
+			{
+				m_MCPStanceCancelDebt = false;
+			}
 			appliedByOwner = false;
 			if (stanceId == MCP_STANCE_IUD_CANCEL_APPLIED)
 			{
@@ -518,6 +549,16 @@ modded class PlayerBase
 		if (stanceId != DayZPlayerConstants.STANCEIDX_ERECT && stanceId != DayZPlayerConstants.STANCEIDX_CROUCH && stanceId != DayZPlayerConstants.STANCEIDX_PRONE)
 		{
 			Print("[DayZ_MCP] MCPStance request=" + requestId.ToString() + " reason=bad_args");
+			return true;
+		}
+		if (requestId <= m_MCPStanceExpiredFloor)
+		{
+			identity = GetIdentity();
+			if (identity && requestId > 0)
+			{
+				MCPStanceSendApplyAckRpc(identity, requestId, true);
+			}
+			Print("[DayZ_MCP] MCPStance request=" + requestId.ToString() + " reason=expired");
 			return true;
 		}
 		identity = GetIdentity();
@@ -606,6 +647,7 @@ modded class PlayerBase
 		{
 			m_MCPStanceWaitingApplyAck = false;
 			m_MCPStanceVerifyArmed = false;
+			m_MCPStanceCancelDebt = false;
 			if (GetGame() && GetGame().IsServer() && m_MCPStanceWaitingOwner)
 			{
 				MCPStanceCancel("player_dead");
@@ -618,6 +660,10 @@ modded class PlayerBase
 		if (m_MCPStanceUnlock && !m_MCPStanceWaitingApplyAck)
 		{
 			m_MCPStanceUnlockElapsedS += pDt;
+		}
+		if (m_MCPStanceCancelDebt && GetGame() && GetGame().IsMultiplayer() && GetGame().IsServer() && !GetIdentity())
+		{
+			m_MCPStanceCancelDebt = false;
 		}
 		if (m_MCPStanceCancelOutstanding)
 		{
@@ -662,14 +708,46 @@ modded class PlayerBase
 					// M-1: a missing cancel ack is NOT evidence that the owner did
 					// not apply, and it is not an owner ack either. Log once and
 					// keep CancelOutstanding (busy), m_MCPStanceCancelRequestId and
-					// m_MCPStanceOwnerAckedFloor untouched: only a real owner cancel
+					// m_MCPStanceOwnerAckedFloor untouched: a real owner cancel
 					// IUD (OnInputUserDataProcess), identity loss (above), the body
 					// dying (#542, above: the corpse can never send that ack) or a
-					// reconnect (OnReconnect, new conn gen) resolves it. Until then
-					// MCPStanceBusyNow() stays true, so no new request can replace
-					// this one and a late matching start IUD still reaches
-					// applied_after_close instead of request_mismatch.
+					// reconnect (OnReconnect, new conn gen) resolves it earlier.
+					// Until the bounded terminal expiry below, MCPStanceBusyNow()
+					// stays true, so no new request can replace this one and a
+					// late matching start IUD still reaches applied_after_close
+					// instead of request_mismatch. OwnerAckedFloor is never
+					// fabricated: the expiry is liveness, not an ACK.
 					Print("[DayZ_MCP] MCPStance request=" + m_MCPStanceCancelRequestId.ToString() + " reason=no_cancel_ack");
+				}
+				if (m_MCPStanceCancelElapsedS > MCP_STANCE_CANCEL_TERMINAL_S)
+				{
+					// #542 r3: terminal liveness close after no_cancel_ack. The
+					// closed floor is kept (already >= CancelRequestId), so a
+					// late start IUD of this old id is either applied_after_close
+					// (before any new Begin) or request_mismatch against the new
+					// higher request id; it can never apply the new request. A
+					// late cancel ACK of the old id does not clear a new cancel
+					// because OnInputUserDataProcess requires requestId >=
+					// m_MCPStanceCancelRequestId (cancel branch). The debt and
+					// the expired floor keep the cancel unverified until a real
+					// owner ACK/death/reconnect and fence any late old start IUD
+					// (reason=expired) so it cannot mutate after the close.
+					Print("[DayZ_MCP] MCPStance request=" + m_MCPStanceCancelRequestId.ToString() + " reason=cancel_expired");
+					m_MCPStanceCancelDebt = true;
+					if (m_MCPStanceCancelRequestId > m_MCPStanceExpiredFloor)
+					{
+						m_MCPStanceExpiredFloor = m_MCPStanceCancelRequestId;
+					}
+					identity = GetIdentity();
+					if (identity && m_MCPStanceCancelRequestId > 0 && GetGame() && GetGame().IsMultiplayer() && GetGame().IsServer())
+					{
+						// Release a possibly applied owner lock: the expired request
+						// will never be applied on the server (expired floor above).
+						MCPStanceSendApplyAckRpc(identity, m_MCPStanceCancelRequestId, true);
+					}
+					m_MCPStanceCancelOutstanding = false;
+					m_MCPStanceCancelRequestId = 0;
+					m_MCPStanceCancelElapsedS = 0;
 				}
 			}
 		}
@@ -1036,6 +1114,14 @@ modded class PlayerBase
 		return false;
 	}
 
+	// #542 r3: an expired cancel without a real owner ACK is unresolved debt
+	// for the lease-close census (MCPBridge.c BuildLeaseCloseCensus reports it
+	// as unverified, never clean) until ACK/death/identity loss/reconnect.
+	bool MCPStanceCancelDebtNow()
+	{
+		return m_MCPStanceCancelDebt;
+	}
+
 	void MCPStanceCancel(string reason)
 	{
 		PlayerIdentity identity;
@@ -1230,6 +1316,7 @@ modded class PlayerBase
 		m_MCPStanceCancelOutstanding = false;
 		m_MCPStanceCancelRequestId = 0;
 		m_MCPStanceCancelElapsedS = 0;
+		m_MCPStanceCancelDebt = false;
 		m_MCPStanceWaitingOwner = false;
 		m_MCPStanceWaitingApplyAck = false;
 		m_MCPStancePending = false;

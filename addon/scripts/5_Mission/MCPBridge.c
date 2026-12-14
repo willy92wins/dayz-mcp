@@ -10480,6 +10480,7 @@ class MCPBridge : Managed
 		bool weaponActive = false;
 		bool lookActive = false;
 		bool stanceActive = false;
+		bool stanceDebt = false;
 		bool holdActive = false;
 		m_Players.Clear();
 		GetGame().GetPlayers(m_Players);
@@ -10519,6 +10520,10 @@ class MCPBridge : Managed
 				{
 					stanceActive = true;
 				}
+				if (player.MCPStanceCancelDebtNow())
+				{
+					stanceDebt = true;
+				}
 
 				// §2.7 step 3: census only, no new interrupt from the server.
 				ActionManagerServer holdManager = ActionManagerServer.Cast(player.GetActionManager());
@@ -10534,7 +10539,14 @@ class MCPBridge : Managed
 		AddCloseEntry(census, "survivor_drive", MCPSurvivorDrive.LeaseCloseBusy(), "survivor_drive");
 		AddCloseEntry(census, "move_copy", moveActive, "move_copy");
 		AddCloseEntry(census, "look_copy", lookActive, "look_copy");
-		AddCloseEntry(census, "stance_copy", stanceActive, "stance_copy");
+		if (stanceActive)
+		{
+			AddCloseEntry(census, "stance_copy", true, "stance_copy");
+		}
+		else
+		{
+			AddCloseDebt(census, "stance_copy", stanceDebt, "stance_copy");
+		}
 		AddCloseEntry(census, "weapon", weaponActive, "weapon");
 		AddCloseEntry(census, "action_hold", holdActive, "action_hold");
 		bool jobsActive = false;

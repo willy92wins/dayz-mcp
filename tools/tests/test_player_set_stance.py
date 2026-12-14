@@ -35,6 +35,9 @@ STANCE = addon_root() / "scripts" / "4_World" / "MCP_PlayerStance.c"
 UID = "76561198000000001"
 CMD = "player_set_stance"
 VALID = {"uid": UID, "stance": "erect", "recover": False}
+# MCP_PlayerMove.c:24 MCP_RPC_CONN_GEN; the test harness routes it like the
+# client PlayerBase.OnRPC handler in MCP_PlayerMove.c:1235-1255.
+MCP_RPC_CONN_GEN = 78541073
 
 
 def _tool_error_text(exc: BaseException) -> str:
@@ -118,6 +121,7 @@ _STANCE_SIGNATURES = (
     "protected void MCPStanceTryUnlock()",
     "protected string MCPStanceLogLine(string observed)",
     "bool MCPStanceActiveNow()",
+    "bool MCPStanceCancelDebtNow()",
     "void MCPStanceCancel(string reason)",
     "protected bool MCPStanceSendCancelIud()",
     "protected void MCPStanceSendCancelRpc(PlayerIdentity identity)",
@@ -293,6 +297,8 @@ class _StancePeer:
             "GetGame": lambda: game_obj,
             "GetIdentity": lambda: identity_obj if peer.has_identity else None,
             "MCPConnGenValue": lambda: peer.conn_gen,
+            "MCPSetConnGen": lambda conn_gen: setattr(peer, "conn_gen", int(conn_gen)),
+            "MCPSendConnGen": lambda _identity: rpc_out.append((MCP_RPC_CONN_GEN, [peer.conn_gen])),
             "IsAlive": lambda: peer.alive,
             "IsUnconscious": lambda: peer.unconscious,
             "IsInVehicle": lambda: peer.in_vehicle,
@@ -323,6 +329,11 @@ class _StancePeer:
         for care_sig in ("string MCPStanceName()", "int MCPStanceIdFromName(string stance)"):
             _translate_stance_method(care_source, care_sig, self.ns, members)
         for sig in _STANCE_SIGNATURES:
+            if sig == "bool MCPStanceCancelDebtNow()" and sig not in stance_source:
+                # Base .c before #542 r3 has no debt accessor; keep the base red
+                # run behavioural instead of failing to build the harness.
+                self.ns["MCPStanceCancelDebtNow"] = lambda: bool(self.ns.get("m_MCPStanceCancelDebt", False))
+                continue
             _translate_stance_method(stance_source, sig, self.ns, members)
 
     def command_handler(self, dt: float) -> None:
@@ -336,6 +347,9 @@ class _StancePeer:
 
     def active_now(self) -> bool:
         return bool(self.ns["MCPStanceActiveNow"]())  # type: ignore[operator]
+
+    def cancel_debt_now(self) -> bool:
+        return bool(self.ns["MCPStanceCancelDebtNow"]())  # type: ignore[operator]
 
     def busy_now(self) -> bool:
         return bool(self.ns["MCPStanceBusyNow"]())  # type: ignore[operator]
@@ -374,6 +388,10 @@ class _StancePair:
     def deliver_rpcs(self) -> None:
         while self.rpcs:
             rpc_type, payload = self.rpcs.pop(0)
+            if rpc_type == MCP_RPC_CONN_GEN:
+                raw_gen = payload[0]
+                self.owner.conn_gen = raw_gen if isinstance(raw_gen, int) else 0
+                continue
             self.owner.ns["OnRPC"](None, rpc_type, _ParamsReadCtx(payload))  # type: ignore[operator]
 
     def deliver_iuds(self) -> None:
@@ -599,6 +617,14 @@ class PlayerSetStanceSourceTest(unittest.TestCase):
         self.assertIn("const int MCP_INPUT_UDT_PLAYER_STANCE = 78541080", self.stance)
         self.assertIn("const int MCP_RPC_PLAYER_STANCE = 78541081", self.stance)
         self.assertIn("rpc.Send(this, MCP_RPC_PLAYER_STANCE, true, identity)", self.stance)
+        self.assertIn("MCPSendConnGen(identity)", self.begin)
+        self.assertIn("MCPSetConnGen(1)", self.begin)
+        self.assertIn("MCPConnGenValue() == 0", self.begin)
+        self.assertIn("const float MCP_STANCE_CANCEL_TERMINAL_S = 5.0", self.stance)
+        self.assertIn("reason=cancel_expired", self.stance)
+        self.assertIn("reason=expired", self.stance)
+        self.assertIn("MCPStanceCancelDebtNow", self.stance)
+        self.assertIn("MCPStanceCancelDebtNow()", self.bridge)
         self.assertIn("override void OnRPC(PlayerIdentity sender, int rpc_type, ParamsReadContext ctx)", self.stance)
         self.assertIn(
             "override bool OnInputUserDataProcess(int userDataType, ParamsReadContext ctx)",
@@ -1003,7 +1029,8 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
         with self.subTest(case="server_cancel_deduplicates_repeated_close"):
             pair = _StancePair(self.stance, care)
             self.assertEqual(pair.begin("prone", False), "")
-            self.assertEqual(len(pair.rpcs), 1)
+            stance_rpc_id = int(pair.server.ns["MCP_RPC_PLAYER_STANCE"])  # type: ignore[arg-type]
+            self.assertEqual([rpc[0] for rpc in pair.rpcs], [MCP_RPC_CONN_GEN, stance_rpc_id])
             pair.rpcs.clear()
             self.assertTrue(pair.server.close_server(pair.conn_gen))
             self.assertTrue(pair.server.close_server(pair.conn_gen))
@@ -1081,8 +1108,8 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
                 self.assertFalse(pair.server.busy_now())
                 # Admit crouch_2 and deliver duplicate cancel_1 alongside start_2.
                 self.assertEqual(pair.begin("crouch", False), "")
-                self.assertEqual(len(pair.rpcs), 1)
-                start_2 = pair.rpcs.pop(0)
+                self.assertEqual(len(pair.rpcs), 2)
+                start_2 = pair.rpcs.pop(1)
                 if dup_before_start2:
                     pair.rpcs.extend([dup_cancel_1, start_2])
                 else:
@@ -1301,17 +1328,25 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
         # processes neither start nor cancel RPCs. From the server it is
         # indistinguishable from an owner whose start/cancel IUDs are merely
         # late, so no_cancel_ack is only logged: the request stays unresolved
-        # and busy (no fabricated OwnerAckedFloor, CancelOutstanding kept) until
-        # a real owner ack or a connection change, which then settles cleanly.
+        # and busy through the cancel timeout (no fabricated OwnerAckedFloor,
+        # CancelOutstanding kept). #542 r3 bounds that wait: after
+        # MCP_STANCE_CANCEL_TERMINAL_S the server logs cancel_expired and frees
+        # the slot (liveness), while ClosedFloor still fences the old id.
         care = CARE.read_text(encoding="utf-8")
 
-        with self.subTest(case="no_owner_ack_stays_busy_until_reconnect"):
+        with self.subTest(case="no_owner_ack_stays_busy_past_cancel_timeout_until_terminal"):
             pair = _StancePair(self.stance, care)
             self.assertEqual(pair.begin("prone", False), "")
             self.assertTrue(pair.server.busy_now())
             # Simulate an old-PBO owner: never call deliver_rpcs or owner.command_handler.
-            for _ in range(130):
+            cancel_timeout = float(pair.server.ns["MCP_STANCE_CANCEL_TIMEOUT_S"])  # type: ignore[arg-type]
+            owner_timeout = float(pair.server.ns["MCP_STANCE_TIMEOUT_S"])  # type: ignore[arg-type]
+            terminal = float(pair.server.ns.get("MCP_STANCE_CANCEL_TERMINAL_S", 5.0))  # type: ignore[arg-type]
+            elapsed = 0.0
+            while elapsed < owner_timeout + cancel_timeout + 1.5:
                 pair.server.command_handler(0.5)
+                elapsed += 0.5
+            self.assertGreater(elapsed, owner_timeout + cancel_timeout)
             self.assertTrue(any("reason=no_owner_ack" in line for line in pair.server.logs))
             self.assertEqual(sum("reason=no_cancel_ack" in line for line in pair.server.logs), 1)
             self.assertTrue(pair.server.ns["m_MCPStanceCancelOutstanding"])
@@ -1324,8 +1359,22 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
             self.assertEqual(len(pair.rpcs), rpcs_before)
             self.assertEqual(pair.server.ns["m_MCPStanceRequestId"], 1)
 
-            # Connection change resolves it; the next request applies cleanly.
+            # Bounded terminal close after no_cancel_ack: slot released, no ACK
+            # fabricated, old floor kept.
+            for _ in range(8):
+                pair.server.command_handler(0.5)
+            self.assertEqual(sum("reason=cancel_expired" in line for line in pair.server.logs), 1)
+            self.assertFalse(pair.server.ns["m_MCPStanceCancelOutstanding"])
+            self.assertEqual(pair.server.ns["m_MCPStanceCancelRequestId"], 0)
+            self.assertEqual(pair.server.ns["m_MCPStanceOwnerAckedFloor"], 0)
+            self.assertEqual(pair.server.ns["m_MCPStanceClosedFloor"], 1)
+            self.assertTrue(pair.server.cancel_debt_now())
+            self.assertFalse(pair.server.active_now())
+            self.assertFalse(pair.server.busy_now())
+
+            # Connection change still resolves cleanly; the next request applies.
             self._reconnect(pair)
+            self.assertFalse(pair.server.cancel_debt_now())
             self.assertFalse(pair.server.ns["m_MCPStanceCancelOutstanding"])
             self.assertFalse(pair.server.active_now())
             self.assertFalse(pair.server.busy_now())
@@ -1646,6 +1695,145 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
             self.assertFalse(pair.owner.active_now())
             self.assertEqual(pair.owner.force_calls, [])
             self.assertEqual(pair.server.force_calls, [])
+
+    def test_r7_p1_respawned_owner_conn_gen_and_bounded_cancel_expiry(self) -> None:
+        # #542 round 3 (bench): a respawned body's owner never answered the
+        # stance start because m_MCPConnGen was 0 (InvokeOnConnect skipped by
+        # the bench mission's EquipCharacter exception). The server now fills
+        # the documented first generation and re-announces it before the start
+        # RPC. The missing cancel ACK is bounded: after the M-1 log,
+        # MCP_STANCE_CANCEL_TERMINAL_S frees the slot; a late old ACK cannot
+        # apply or release the next request.
+        care = CARE.read_text(encoding="utf-8")
+
+        with self.subTest(case="respawned_body_without_conn_gen_confirms_then_accepts_next"):
+            pair = _StancePair(self.stance, care, conn_gen=0)
+            self.assertEqual(pair.begin("crouch", False), "")
+            self.assertEqual(pair.server.conn_gen, 1)
+            stance_rpc = int(pair.server.ns["MCP_RPC_PLAYER_STANCE"])  # type: ignore[arg-type]
+            self.assertEqual([rpc[0] for rpc in pair.rpcs], [MCP_RPC_CONN_GEN, stance_rpc])
+            pair.deliver_rpcs()
+            self.assertEqual(pair.owner.conn_gen, 1)
+            pair.owner.command_handler(0.1)
+            self.assertEqual(pair.owner.force_calls, [_STANCE_CONSTS.STANCEIDX_CROUCH])
+            pair.deliver_iuds()
+            self.assertTrue(pair.server.ns["m_MCPStancePending"])
+            pair.server.command_handler(0.1)
+            self.assertEqual(pair.server.force_calls, [_STANCE_CONSTS.STANCEIDX_CROUCH])
+            pair.deliver_rpcs()
+            pair.owner.command_handler(0.1)
+            pair.step(1.6)
+            self.assertEqual(pair.owner.force_calls, [_STANCE_CONSTS.STANCEIDX_CROUCH, -1])
+            self.assertEqual(pair.server.force_calls, [_STANCE_CONSTS.STANCEIDX_CROUCH, -1])
+            self.assertFalse(pair.server.busy_now())
+            self.assertFalse(pair.owner.busy_now())
+            # Next stance is accepted well inside 5 s and applies on both sides.
+            self.assertEqual(pair.begin("erect", False), "")
+            pair.step(0.1)
+            self.assertEqual(pair.owner.force_calls[-1], _STANCE_CONSTS.STANCEIDX_ERECT)
+            self.assertEqual(pair.server.force_calls[-1], _STANCE_CONSTS.STANCEIDX_ERECT)
+            pair.step(1.6)
+            self.assertEqual(pair.owner.force_calls[-1], -1)
+            self.assertEqual(pair.server.force_calls[-1], -1)
+            self.assertFalse(pair.server.busy_now())
+
+        with self.subTest(case="terminal_expiry_frees_slot_and_late_old_acks_cannot_touch_next"):
+            pair = _StancePair(self.stance, care)
+            self.assertEqual(pair.begin("prone", False), "")
+            pair.rpcs.clear()  # old-PBO owner: processes neither RPC
+            terminal = float(pair.server.ns.get("MCP_STANCE_CANCEL_TERMINAL_S", 5.0))  # type: ignore[arg-type]
+            owner_timeout = float(pair.server.ns["MCP_STANCE_TIMEOUT_S"])  # type: ignore[arg-type]
+            elapsed = 0.0
+            while elapsed <= owner_timeout + terminal + 0.5:
+                pair.server.command_handler(0.5)
+                elapsed += 0.5
+            self.assertTrue(any("reason=no_owner_ack" in line for line in pair.server.logs))
+            self.assertEqual(sum("reason=no_cancel_ack" in line for line in pair.server.logs), 1)
+            self.assertEqual(sum("reason=cancel_expired" in line for line in pair.server.logs), 1)
+            self.assertFalse(pair.server.ns["m_MCPStanceCancelOutstanding"])
+            self.assertEqual(pair.server.ns["m_MCPStanceCancelRequestId"], 0)
+            self.assertEqual(pair.server.ns["m_MCPStanceOwnerAckedFloor"], 0)
+            self.assertEqual(pair.server.ns["m_MCPStanceClosedFloor"], 1)
+            self.assertTrue(pair.server.cancel_debt_now())
+            self.assertFalse(pair.server.active_now())
+            self.assertFalse(pair.server.busy_now())
+
+            # The slot is free: the next request is admitted and applies.
+            self.assertEqual(pair.begin("crouch", False), "")
+            pair.step(0.1)
+            self.assertEqual(pair.server.force_calls, [_STANCE_CONSTS.STANCEIDX_CROUCH])
+            self.assertEqual(pair.owner.force_calls, [_STANCE_CONSTS.STANCEIDX_CROUCH])
+            pair.step(1.6)
+            self.assertEqual(pair.server.force_calls, [_STANCE_CONSTS.STANCEIDX_CROUCH, -1])
+
+            # A late old start IUD (id 1) is fenced by the expired floor and
+            # cannot apply to request 2 (id 2); the owner is released via ack.
+            udt = int(pair.server.ns["MCP_INPUT_UDT_PLAYER_STANCE"])  # type: ignore[arg-type]
+            pair.iuds.append([udt, 1, pair.conn_gen, _STANCE_CONSTS.STANCEIDX_PRONE])
+            pair.deliver_iuds()
+            self.assertTrue(any("reason=expired" in line for line in pair.server.logs))
+            self.assertEqual(pair.server.force_calls, [_STANCE_CONSTS.STANCEIDX_CROUCH, -1])
+
+            # Arm a fresh cancel for request 3 while the owner never answers.
+            pair.rpcs.clear()
+            self.assertEqual(pair.begin("erect", False), "")
+            self.assertTrue(pair.server.close_server(pair.conn_gen))
+            self.assertTrue(pair.server.ns["m_MCPStanceCancelOutstanding"])
+            self.assertEqual(pair.server.ns["m_MCPStanceCancelRequestId"], 3)
+            # Old cancel ACKs of ids 1 and 2 must not clear request 3's cancel;
+            # they are real owner ACKs for the expired floor, so they do clear
+            # the expired-cancel debt.
+            self.assertTrue(pair.server.cancel_debt_now())
+            cancel_applied = int(pair.server.ns["MCP_STANCE_IUD_CANCEL_APPLIED"])
+            for old_id in (1, 2):
+                pair.iuds.append([udt, old_id, pair.conn_gen, cancel_applied])
+            pair.deliver_iuds()
+            self.assertTrue(pair.server.ns["m_MCPStanceCancelOutstanding"])
+            self.assertEqual(pair.server.ns["m_MCPStanceCancelRequestId"], 3)
+            self.assertEqual(pair.server.ns["m_MCPStanceClosedFloor"], 3)
+            self.assertTrue(pair.server.busy_now())
+            self.assertFalse(pair.server.cancel_debt_now())
+            # Only the matching cancel ACK of request 3 releases it.
+            pair.iuds.append([udt, 3, pair.conn_gen, cancel_applied])
+            pair.deliver_iuds()
+            self.assertFalse(pair.server.ns["m_MCPStanceCancelOutstanding"])
+            self.assertEqual(pair.server.ns["m_MCPStanceCancelRequestId"], 0)
+            self.assertFalse(pair.server.cancel_debt_now())
+            self.assertFalse(pair.server.busy_now())
+
+        with self.subTest(case="expired_cancel_blocks_late_old_iud_after_lease_close"):
+            # Reviewer round 3 P1 repro: lease close, delayed old start +
+            # cancel-applied IUDs past the terminal expiry. Server must not
+            # report active/clean (debt stays unverified) and the late old
+            # start IUD must not apply ForceStance after the lease close.
+            pair = _StancePair(self.stance, care)
+            self.assertEqual(pair.begin("prone", False), "")
+            pair.deliver_rpcs()
+            pair.owner.command_handler(0.1)
+            self.assertEqual(pair.owner.force_calls, [_STANCE_CONSTS.STANCEIDX_PRONE])
+            self.assertEqual(len(pair.iuds), 1)
+            self.assertTrue(pair.server.close_server(pair.conn_gen))
+            delayed = list(pair.iuds)
+            pair.iuds.clear()
+            pair.deliver_rpcs()
+            pair.owner.command_handler(0.1)
+            delayed.extend(pair.iuds)
+            pair.iuds.clear()
+            self.assertEqual(len(delayed), 2)
+            for _ in range(25):
+                pair.server.command_handler(0.25)
+            self.assertTrue(pair.server.cancel_debt_now())
+            self.assertFalse(pair.server.active_now())
+            self.assertFalse(pair.server.busy_now())
+            self.assertEqual(pair.server.force_calls, [])
+            # Delayed old IUDs arrive after expiry: start is fenced, ack clears
+            # the debt, and no ForceStance mutates the server stance.
+            pair.iuds.extend(delayed)
+            pair.step(0.1)
+            self.assertTrue(any("reason=expired" in line for line in pair.server.logs))
+            self.assertFalse(pair.server.cancel_debt_now())
+            self.assertEqual(pair.server.force_calls, [])
+            self.assertFalse(pair.server.busy_now())
 
     def test_enforce_script_no_ternary_and_locals_at_top(self) -> None:
         stripped = _without_comments(self.stance)
