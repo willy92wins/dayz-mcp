@@ -757,13 +757,14 @@ class CensusAndContractHashTest(unittest.TestCase):
             'result.error = "unknown_command";',
         )
 
-        # Bit table append-only: prior 51 bits unchanged, bit 51 is loot_los_cone.
+        # Bit table append-only: prior 51 bits unchanged, bit 51 is
+        # loot_los_cone and bit 52 is weapon_load (#547).
         self.assertEqual(SERVER_CAPABILITY_BITS[:51], PREVIOUS_51_SERVER_BITS)
-        self.assertEqual(SERVER_CAPABILITY_BITS[51:], (COMMAND,))
+        self.assertEqual(SERVER_CAPABILITY_BITS[51:], (COMMAND, "weapon_load"))
 
         mask_matches = re.findall(r'SERVER_CAPABILITIES_MASK\s*=\s*"([^"]+)"', server_src)
-        self.assertEqual(mask_matches, ["1.fffffffffffff"])
-        self.assertEqual(encode_capability_mask("server", census), "1.fffffffffffff")
+        self.assertEqual(mask_matches, ["1.1fffffffffffff"])
+        self.assertEqual(encode_capability_mask("server", census), "1.1fffffffffffff")
         decoded, reason = parse_capability_mask("server", mask_matches[0])
         self.assertEqual(reason, "ok")
         self.assertEqual(set(decoded or ()), set(census))

@@ -1,7 +1,7 @@
 # The tool surface
 
 Every tool here is typed, server-authoritative and documented in the MCP
-client. The server exposes **102 tools (+ `exec_enforce` when an allowlist is
+client. The server exposes **103 tools (+ `exec_enforce` when an allowlist is
 configured)**; the list is at the end of this page.
 
 ## The development loop, as tools
@@ -9,7 +9,7 @@ configured)**; the list is at the end of this page.
 | Step | Tool(s) | What it does |
 |---|---|---|
 | **Build + launch** | `dayz_test_run(project, mode, build=True, …)` | Packs the mod with AddonBuilder, starts a diag server and/or client with it loaded, waits for readiness. Managed run, returns a `run_id`. |
-| **Set up the scene** | `world_spawn`, `player_teleport`, `player_heal`, `player_godmode`, `object_set_health`, `vehicle_enter`, `inventory_give`, `inventory_move`, `loadout_apply`, `world_time_set`, `world_weather_set`, `engine_set` | Put the world into the state the test needs — deterministically, from script. Heal a player at once, seated or not, or switch its godmode. Set one object's Health and read it back. Spawn up to 200 objects in one call with `world_spawn(items=...)`, sent in groups of `per_tick` that the bridge each creates in one server tick, every one registered under a scene when given a `scene_id`. |
+| **Set up the scene** | `world_spawn`, `player_teleport`, `player_heal`, `player_godmode`, `object_set_health`, `vehicle_enter`, `inventory_give`, `inventory_move`, `loadout_apply`, `weapon_load`, `world_time_set`, `world_weather_set`, `engine_set` | Put the world into the state the test needs — deterministically, from script. Heal a player at once, seated or not, or switch its godmode. Set one object's Health and read it back. Spawn up to 200 objects in one call with `world_spawn(items=...)`, sent in groups of `per_tick` that the bridge each creates in one server tick, every one registered under a scene when given a `scene_id`. `weapon_load` finishes a loadout: attaching a magazine never chambers a round, so it loads and chambers the weapon in a player's hands on the server, and `weapon_fire` then accepts the shot. |
 | **Act** | `vehicle_control`, `object_anim`, `vehicle_door`, `camera_set`, `camera_path_play`, `dev_free_camera_set`, `hud_set`, `player_view_set`, `notify_players`, `weapon_raise`, `weapon_aim`, `weapon_fire`, `weapon_sights`, `input_trigger`, `player_move`, `actor_emote`, `npc_drive` | Drive, animate, open or close a car door, frame the shot (focus included), move the camera along a keyed path, turn DayZDiag's free camera on or off, hide the HUD, set the local player's first or third person view, raise, aim and fire the local weapon, click, hold or press a key through the script key handlers, walk the on-foot player in a direction or to a point, play an emote on it, and walk a spawned NPC (survivor or infected) on the server. |
 | **Iterate the UI** | `ui_reload_layout`, `ui_tree`, `ui_dialog`, `ui_menu_set`, `capture_screenshot` | Reload a `.layout` written into the client's profile directory and read back the rectangles the engine computed for it. The file is re-read on every call, so a panel can be edited and re-measured in seconds instead of one repack-and-boot per change. `ui_dialog` is the client modal (acknowledge/confirm/form) for the local player; `ui_menu_set(menu="pause")` opens the client pause menu like Esc, and `ui_menu_set(menu="map", scale=..., center=...)` opens the 2D map and sets its scale and centre. |
 | **Observe** | `wait_for`, `logs_since`, `chat_read`, `query_player_state`, `weapon_state`, `object_inspect`, `object_doors`, `loadout_get`, `input_describe`, `world_time_get`, `scene_entities`, `vehicle_telemetry`, `vehicle_trace`, `player_trace`, `anim_timeline`, `scene_raycast`, `surface_query`, `server_perf`, `nav_path_query`, `players_visibility`, `capture_screenshot` | Structured state from the server, log tails and client chat lines since a cursor, 20 Hz vehicle and on-foot player traces, client action/animation-phase timelines, raycasts, frames. Building door flags, registered input bindings, the in-game clock, what a scene holds, the server frame rate with its entity counts, a navmesh path and which players could see a point are reads. Data an agent can assert on, not pixels to squint at. |
@@ -113,7 +113,7 @@ leases and the visual-capture exception are in
 
 ## The tools
 
-**102 tools (+ `exec_enforce` when an allowlist is configured)** across world,
+**103 tools (+ `exec_enforce` when an allowlist is configured)** across world,
 player, vehicle, camera, telemetry, lifecycle, knowledge and session
 coordination:
 `action_cursor`, `action_use`, `actor_emote`, `ai_group_order`, `ai_group_spawn`, `ai_group_state`, `anim_timeline`, `bot`, `bridge_status`, `camera_get`, `camera_path_play`, `camera_set`, `capture_screenshot`, `chat_read`, `dayz_knowledge_find`, `dayz_knowledge_prepare`, `dayz_knowledge_status`, `dayz_test_close`, `dayz_test_foreground`, `dayz_test_run`, `dayz_test_stop`, `dev_free_camera_set`, `engine_set`,
@@ -125,7 +125,7 @@ coordination:
 `session_heartbeat`, `session_release`, `session_status`, `session_ticket`, `surface_query`, `telemetry_read`, `ui_click`, `ui_dialog`, `ui_focus`, `ui_menu_set`, `ui_reload_layout`,
 `ui_set_text`, `ui_tree`, `vehicle_control`, `vehicle_door`, `vehicle_enter`,
 `vehicle_prepare_fixture`, `vehicle_telemetry`, `vehicle_trace`,
-`wait_for`, `weapon_aim`, `weapon_fire`, `weapon_raise`, `weapon_sights`, `weapon_state`, `world_spawn`, `world_time_get`, `world_time_set`, `world_weather_set`.
+`wait_for`, `weapon_aim`, `weapon_fire`, `weapon_load`, `weapon_raise`, `weapon_sights`, `weapon_state`, `world_spawn`, `world_time_get`, `world_time_set`, `world_weather_set`.
 
 Several agent sessions can share one running game through a single daemon that
 owns the port and hands out leases. The full surface, the transport and the

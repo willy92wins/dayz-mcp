@@ -125,6 +125,7 @@ EXPECTED_SERVER_CAPABILITIES = (
     "vehicle_door",
     "vehicle_enter",
     "vehicle_prepare_fixture",
+    "weapon_load",
     "weapon_state",
     "world_spawn",
     "world_spawn_batch",
