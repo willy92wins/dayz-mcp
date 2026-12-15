@@ -9,6 +9,7 @@ reads Directory past that buffer.
 from __future__ import annotations
 
 import ctypes
+import os
 from ctypes import wintypes
 
 
@@ -49,6 +50,8 @@ PBO_PREFIX_MAX_BYTES = 512
 
 
 def bind_common_kernel32():
+    if os.name != "nt":
+        raise OSError("win32_unavailable:kernel32")
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateFileW.argtypes = (
         wintypes.LPCWSTR,

@@ -36,29 +36,46 @@ class _FILE_ATTRIBUTE_TAG_INFO(ctypes.Structure):
     ]
 
 
-_kernel32 = bind_common_kernel32()
-_kernel32.GetFileAttributesW.argtypes = (wintypes.LPCWSTR,)
-_kernel32.GetFileAttributesW.restype = wintypes.DWORD
-_kernel32.GetLongPathNameW.argtypes = (
-    wintypes.LPCWSTR,
-    wintypes.LPWSTR,
-    wintypes.DWORD,
-)
-_kernel32.GetLongPathNameW.restype = wintypes.DWORD
-_kernel32.GetShortPathNameW.argtypes = (
-    wintypes.LPCWSTR,
-    wintypes.LPWSTR,
-    wintypes.DWORD,
-)
-_kernel32.GetShortPathNameW.restype = wintypes.DWORD
-_kernel32.ReadFile.argtypes = (
-    wintypes.HANDLE,
-    wintypes.LPVOID,
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-    wintypes.LPVOID,
-)
-_kernel32.ReadFile.restype = wintypes.BOOL
+def _bind_kernel32():
+    kernel32 = bind_common_kernel32()
+    kernel32.GetFileAttributesW.argtypes = (wintypes.LPCWSTR,)
+    kernel32.GetFileAttributesW.restype = wintypes.DWORD
+    kernel32.GetLongPathNameW.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    )
+    kernel32.GetLongPathNameW.restype = wintypes.DWORD
+    kernel32.GetShortPathNameW.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    )
+    kernel32.GetShortPathNameW.restype = wintypes.DWORD
+    kernel32.ReadFile.argtypes = (
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    )
+    kernel32.ReadFile.restype = wintypes.BOOL
+    return kernel32
+
+
+class _LazyKernel32:
+    """Resolve kernel32 on first use, after a POSIX import (fails closed)."""
+
+    def __init__(self) -> None:
+        self._bound = None
+
+    def __getattr__(self, name: str):
+        if self._bound is None:
+            self._bound = _bind_kernel32()
+        return getattr(self._bound, name)
+
+
+_kernel32 = _bind_kernel32() if os.name == "nt" else _LazyKernel32()
 
 
 def _local_canonical_path(value: object) -> str:
