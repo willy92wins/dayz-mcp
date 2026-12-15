@@ -336,6 +336,33 @@ class DeactivateSwitchTest(RecenterCase):
         self.assertIs(deactivate["failed"], False)
         self.assertEqual(deactivate["skipped"], "front_returned")
 
+    def test_dayz_taking_the_front_during_the_pid_query_stops_the_sequence(
+        self,
+    ) -> None:
+        # Round 3 of the review: the front read, then the PID of that window
+        # was queried and DayZ took the front in between. The stale PID must
+        # not vouch for the new front.
+        self.desk.pos = CLIENT_CENTRE
+        original = self.desk.window_pid
+        posted = threading.Event()
+        run_pids = set(self.desk.pids[hwnd] for hwnd in (CLIENT, SERVER))
+
+        def racing_pid(hwnd: int) -> int:
+            pid = original(hwnd)
+            if posted.is_set() and pid not in run_pids:
+                posted.clear()
+                self.desk.steal(CLIENT)
+            return pid
+
+        self.desk.window_pid = racing_pid
+        self.desk.on_post = lambda _hwnd: posted.set()
+        guard = self.guard(deactivate=True)
+        self.give_back(guard)
+        self.assertEqual(len(self.desk.messages), 1)
+        deactivate = self.entry(guard)["pointer"]["deactivate"]
+        self.assertIs(deactivate["sent"], False)
+        self.assertEqual(deactivate["skipped"], "front_returned")
+
     def test_no_more_messages_after_the_guard_disarms(self) -> None:
         self.desk.pos = CLIENT_CENTRE
         guard = self.guard(deactivate=True)

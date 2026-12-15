@@ -1554,7 +1554,13 @@ class FocusGuard:
             if current == 0:
                 return False
             pid = self._read_pid(current)
-            return pid != 0 and pid not in self._pids
+            if pid == 0 or pid in self._pids:
+                return False
+            # The front can change between the HWND read and the PID query:
+            # the PID only vouches for ``current`` if it is still in front.
+            # Win32 offers no atomic read, so this narrows the window to the
+            # gap between this read and the post, it does not close it.
+            return self._read_foreground() == current
 
         with self._disarm_lock:
             try:
