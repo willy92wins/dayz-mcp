@@ -19,7 +19,8 @@ def keep_valid_utf8_bytes(data: bytes) -> tuple[bytes, bool]:
     while index < total:
         lead = data[index]
         if lead < 128:
-            cleaned.append(lead)
+            if removed:
+                cleaned.append(lead)
             index += 1
             continue
         if 194 <= lead <= 223:
@@ -56,9 +57,12 @@ def keep_valid_utf8_bytes(data: bytes) -> tuple[bytes, bool]:
             if seq_valid and seq_len == 4 and code_point > 1114111:
                 seq_valid = False
         if seq_valid:
-            cleaned += data[index : index + seq_len]
+            if removed:
+                cleaned += data[index : index + seq_len]
             index += seq_len
         else:
+            if not removed and index:
+                cleaned.extend(data[:index])
             removed = True
             index += 1
-    return bytes(cleaned), removed
+    return (bytes(cleaned), True) if removed else (data, False)
