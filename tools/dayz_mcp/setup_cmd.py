@@ -257,7 +257,553 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--client-profiles", default=None)
     parser.add_argument("--claude-exe", default=None)
     parser.add_argument("--codex-exe", default=None)
+    parser.add_argument(
+        "--allow-packaged-shell",
+        action="store_true",
+        help=(
+            "Continue even when setup runs inside a packaged app (MSIX) whose "
+            "%%LOCALAPPDATA%% and registry are virtualized for that app alone."
+        ),
+    )
     return parser
+
+
+_JOURNAL_PATHS = (
+    "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction and "
+    "%LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction"
+)
+
+_PHASE_TWO_REMEDIES: dict[str, str] = {
+    "registration_transaction_failed": (
+        "the client registration or the host config write failed and was rolled "
+        "back. Check that %USERPROFILE%\\.claude.json and %USERPROFILE%\\.codex\\"
+        "config.toml are writable and not open in another program, read the "
+        "journal under " + _JOURNAL_PATHS + " for the failed step, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "registration_config_transaction_failed": (
+        "writing the seven-day tool timeout into ~/.claude.json or ~/.codex/"
+        "config.toml failed and was rolled back. Close the MCP clients, check "
+        "both files are writable, read the journal under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "registration_rollback_failed": (
+        "the installation failed and rolling the client registrations back also "
+        "failed. The journal is kept under %LOCALAPPDATA%\\DayZ_MCP\\"
+        "registration-transaction: inspect it, put back your backup of "
+        "~/.claude.json and ~/.codex/config.toml if an entry was left changed, "
+        "then run dayz-mcp setup --json again"
+    ),
+    "registration_rollback_conflict": (
+        "another program changed the dayz-mcp entry while the installation was "
+        "rolling back, so nothing was overwritten. Check `claude mcp get "
+        "dayz-mcp` and `codex mcp get dayz-mcp --json`, remove the entry with "
+        "`claude mcp remove -s user dayz-mcp` / `codex mcp remove dayz-mcp` or "
+        "restore your backup, then run dayz-mcp setup --json again; the "
+        "journal is under " + _JOURNAL_PATHS
+    ),
+    "registration_rollback_preserved_foreign_edit": (
+        "another program changed the dayz-mcp registration while the install "
+        "ran and its entry was kept. Remove it (claude mcp remove -s user "
+        "dayz-mcp; codex mcp remove dayz-mcp) or put back the registration you "
+        "had; the journal under %LOCALAPPDATA%\\DayZ_MCP\\registration-"
+        "transaction is what protects it. See QUICKSTART.md, 'Interrupted "
+        "install'."
+    ),
+    "registration_rollback_verify_failed": (
+        "rolling back the Claude or Codex registration did not read back as the "
+        "previous entry. Check `claude mcp get dayz-mcp` and `codex mcp get "
+        "dayz-mcp --json`, put back your backup if needed, then run "
+        "dayz-mcp setup --json again; the journal is under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction"
+    ),
+    "registration_rollback_config_conflict": (
+        "another program changed the Claude or Codex config while the install "
+        "was rolling back, so the previous entry was not rewritten with fewer "
+        "keys and the registration journal was kept under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction. Put that config "
+        "back to the state the journal records (or restore your backup), then "
+        "run dayz-mcp setup --json again"
+    ),
+    "registration_rollback_config_write_failed": (
+        "the install could not write back the previous Claude or Codex config "
+        "entry while rolling back. Close the MCP clients, then run "
+        "dayz-mcp setup --json again; the journal is kept under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction"
+    ),
+    "registration_config_rollback_failed": (
+        "restoring the Claude or Codex config during rollback failed (the file "
+        "may be locked). Close the MCP clients, check %USERPROFILE%\\.claude.json "
+        "and %USERPROFILE%\\.codex\\config.toml, and keep the journal under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction; then run "
+        "dayz-mcp setup --json again"
+    ),
+    "registration_config_rollback_conflict": (
+        "another program changed ~/.claude.json or ~/.codex/config.toml while "
+        "setup was rolling back, so that file was left as it is. Compare it "
+        "with your backup and put back the original, then remove the journal "
+        "under %LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction only after the "
+        "files match it, and run dayz-mcp setup --json again"
+    ),
+    "registration_recovery_conflict": (
+        "an interrupted setup left a journal under " + _JOURNAL_PATHS + " that "
+        "no longer matches the config files or the registration, so nothing "
+        "was overwritten. Put the files back to what the journal records (or "
+        "remove the stale journal folder once the configs are yours), then run "
+        "dayz-mcp setup --json again. See QUICKSTART.md, 'Interrupted install'."
+    ),
+    "registration_recovery_restore_failed": (
+        "writing the recovered original Claude or Codex config failed. Close the "
+        "MCP clients, read the journal under %LOCALAPPDATA%\\DayZ_MCP\\"
+        "registration-transaction, then run dayz-mcp setup --json again"
+    ),
+    "registration_preserved_foreign_edit": (
+        "another program changed the dayz-mcp registration while the install "
+        "ran and its entry was kept. Remove it (claude mcp remove -s user "
+        "dayz-mcp; codex mcp remove dayz-mcp) or put back the registration you "
+        "had; the journal is under %LOCALAPPDATA%\\DayZ_MCP\\registration-"
+        "transaction. See QUICKSTART.md, 'Interrupted install'."
+    ),
+    "registration_journal_invalid": (
+        "the registration journal under %LOCALAPPDATA%\\DayZ_MCP\\registration-"
+        "transaction is unreadable or from an unknown format. Do not delete the "
+        "config files: move that journal folder aside, check ~/.claude.json and "
+        "~/.codex/config.toml, then run dayz-mcp setup --json again"
+    ),
+    "registration_journal_owner_mismatch": (
+        "the registration journal under %LOCALAPPDATA%\\DayZ_MCP\\registration-"
+        "transaction belongs to another server name or install. Run that "
+        "install again with its own --instance name, or remove the journal "
+        "folder if that install is gone, then run dayz-mcp setup --json again"
+    ),
+    "registration_journal_cleanup_failed": (
+        "the install finished but its journal could not be removed. Delete "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction after checking no "
+        "other dayz-mcp install is running, then run dayz-mcp setup --json again"
+    ),
+    "registration_journal_unavailable": (
+        "LOCALAPPDATA is missing or not writable, so setup has nowhere to keep "
+        "its registration journal. Run setup from a normal Windows session "
+        "with LOCALAPPDATA set to %USERPROFILE%\\AppData\\Local, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "registration_journal_write_failed": (
+        "setup could not write its journal under %LOCALAPPDATA%\\DayZ_MCP\\"
+        "registration-transaction. Check that folder is writable and not open "
+        "by another program, then run dayz-mcp setup --json again"
+    ),
+    "registration_journal_acl_failed": (
+        "setup could not restrict permissions on %LOCALAPPDATA%\\DayZ_MCP\\"
+        "registration-transaction. Check your user owns %LOCALAPPDATA%\\DayZ_MCP, "
+        "then run dayz-mcp setup --json again"
+    ),
+    "registration_config_busy": (
+        "~/.claude.json or ~/.codex/config.toml could not be opened because "
+        "another program holds it. Close Claude Code, Codex and any editor with "
+        "those files open, then run dayz-mcp setup --json again"
+    ),
+    "registration_config_concurrent_edit": (
+        "another program edited ~/.claude.json or ~/.codex/config.toml during "
+        "setup, so nothing was overwritten. Close the MCP clients and retry "
+        "dayz-mcp setup --json; check the journal under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction if it persists"
+    ),
+    "registration_config_drift": (
+        "~/.claude.json or ~/.codex/config.toml changed while setup was "
+        "starting. Close the MCP clients so they do not rewrite it, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "registration_config_verify_failed": (
+        "the timeout write did not read back as written. Check "
+        "%USERPROFILE%\\.claude.json and %USERPROFILE%\\.codex\\config.toml, "
+        "keep the journal under %LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction "
+        "if it exists, then run dayz-mcp setup --json again"
+    ),
+    "registration_config_read_failed": (
+        "setup could not read ~/.claude.json or ~/.codex/config.toml. Check "
+        "both files are readable by your user (or delete a broken one after "
+        "backing it up), then run dayz-mcp setup --json again"
+    ),
+    "registration_config_write_failed": (
+        "setup could not write ~/.claude.json or ~/.codex/config.toml. Close "
+        "the MCP clients, check the files are not read-only, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "registration_config_io_failed": (
+        "a read or write of ~/.claude.json or ~/.codex/config.toml failed. "
+        "Close programs holding them, check disk permissions, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "registration_config_paths_conflict": (
+        "~/.claude.json and ~/.codex/config.toml point at the same file. "
+        "Restore the two separate files (or fix the HOME/USERPROFILE override), "
+        "then run dayz-mcp setup --json again"
+    ),
+    "registration_busy": (
+        "another dayz-mcp install or setup is running (or left its lock, see "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction.lock). Wait for it "
+        "or close the installer holding it, then run dayz-mcp setup --json again"
+    ),
+    "registration_probe_failed": (
+        "the Claude or Codex CLI did not answer `mcp get dayz-mcp`. Run "
+        "`claude mcp get dayz-mcp` and `codex mcp get dayz-mcp --json` by hand, "
+        "reinstall or update the failing CLI, then run dayz-mcp setup --json again"
+    ),
+    "registration_probe_ambiguous": (
+        "the Claude or Codex CLI printed an unexpected answer to `mcp get`. "
+        "Run `claude mcp get dayz-mcp` and `codex mcp get dayz-mcp --json` by "
+        "hand and remove or fix the entry, then run dayz-mcp setup --json again"
+    ),
+    "registration_add_failed": (
+        "the Claude or Codex CLI refused `mcp add`. Run `claude mcp list` / "
+        "`codex mcp list`, close the clients so they are not editing their "
+        "config, then run dayz-mcp setup --json again"
+    ),
+    "registration_remove_failed": (
+        "the Claude or Codex CLI refused `mcp remove`. Run `claude mcp list` / "
+        "`codex mcp list`, close the clients and retry dayz-mcp setup --json"
+    ),
+    "registration_verify_mismatch": (
+        "the registration read back differently than written. Check `claude mcp "
+        "get dayz-mcp` and `codex mcp get dayz-mcp --json`, remove any stale "
+        "entry (claude mcp remove -s user dayz-mcp; codex mcp remove dayz-mcp), "
+        "then run dayz-mcp setup --json again"
+    ),
+    "invalid_registration_contract": (
+        "setup built an invalid registration; report this with the output of "
+        "dayz-mcp setup --json and reinstall the dayz-mcp wheel of this release"
+    ),
+    "invalid_registration_cli_result": (
+        "the Claude or Codex CLI returned an unreadable result. Reinstall or "
+        "update that CLI, then run dayz-mcp setup --json again"
+    ),
+    "invalid_registration_name": (
+        "the --instance name cannot be used as a registration name. Use lowercase "
+        "letters, digits and dashes (for example --instance work), then run "
+        "dayz-mcp setup --json again"
+    ),
+    "invalid_registration_role": (
+        "a client that setup did not pin was needed for registration. Install "
+        "both Claude Code and Codex (or pass --claude-exe / --codex-exe), then "
+        "run dayz-mcp setup --json again"
+    ),
+    "invalid_registration_spec": (
+        "setup built an invalid MCP registration; reinstall the dayz-mcp wheel "
+        "of this release, then run dayz-mcp setup --json again"
+    ),
+    "invalid_registration_provider_contract": (
+        "the installer CLI manifest is inconsistent with its fixtures. Delete "
+        "%LOCALAPPDATA%\\DayZ_MCP\\security\\installer-cli-manifest-v1.json and "
+        "installer-not-found-fixtures-v1.json, then run dayz-mcp setup --json again"
+    ),
+    "invalid_host_config_contract": (
+        "setup passed an invalid host config list; reinstall the dayz-mcp wheel "
+        "of this release and run dayz-mcp setup --json again"
+    ),
+    "relative_journal_root": (
+        "the journal root must be an absolute path; run setup without a relative "
+        "override (it uses %LOCALAPPDATA%\\DayZ_MCP\\registration-transaction)"
+    ),
+    "relative_host_journal_root": (
+        "the host journal root must be an absolute path; run setup without a "
+        "relative override (it uses %LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction)"
+    ),
+    "invalid_registration_lock_timeout": (
+        "the registration lock timeout is invalid; run setup with the default "
+        "and without overriding it"
+    ),
+    "installer_cli_missing": (
+        "a native Claude Code or Codex CLI was not found. Install the missing "
+        "CLI, or pass --claude-exe PATH / --codex-exe PATH, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "installer_no_clients": (
+        "no MCP client was found. Install Claude Code or Codex (or pass "
+        "--claude-exe / --codex-exe PATH), then run dayz-mcp setup --json again"
+    ),
+    "installer_cli_not_native_exe": (
+        "the CLI path is not a native .exe. Pass the native claude.exe or "
+        "codex.exe (behind the npm .cmd shim, look under node_modules\\@openai\\"
+        "codex), then run dayz-mcp setup --json again"
+    ),
+    "installer_cli_role_path_mismatch": (
+        "the CLI file name does not match its role. Pass ...\\claude.exe with "
+        "--claude-exe and ...\\codex.exe with --codex-exe, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "installer_cli_manifest_missing": (
+        "the pinned CLI manifest is missing. Run `dayz-mcp setup --json` again "
+        "(it re-pins the CLIs) or `python install_mcp.py --pin-clis` from the "
+        "wheel, after installing Claude Code and Codex"
+    ),
+    "installer_cli_hash_drift": (
+        "the pinned Claude or Codex CLI changed since it was pinned (an auto-"
+        "update). Re-run dayz-mcp setup --json to pin the new binary, or "
+        "reinstall the CLI if it was modified unexpectedly"
+    ),
+    "installer_cli_byte_drift": (
+        "the pinned Claude or Codex CLI changed since it was pinned. Re-run "
+        "dayz-mcp setup --json to pin it again, or reinstall the CLI"
+    ),
+    "runs_backup_gate_failed": (
+        "the runs backup gate failed. Close DayZ, check the printed gate output "
+        "and that the tools folder is writable, then run dayz-mcp setup --json again"
+    ),
+    "runs_backup_gate_invalid": (
+        "the runs backup gate script is not a normal file. Reinstall the "
+        "dayz-mcp wheel of this release, then run dayz-mcp setup --json again"
+    ),
+    "runs_backup_gate_missing": (
+        "the runs backup gate script is missing from the wheel. Reinstall the "
+        "dayz-mcp wheel of this release, then run dayz-mcp setup --json again"
+    ),
+    "runs_backup_gate_invalid_output": (
+        "the runs backup gate returned unexpected output. Run "
+        "`python tools\\p0s_gate.py backup-runs-v1 --port 8765` from the wheel's "
+        "tools folder to see why, fix what it reports, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "keyfile_unreadable": (
+        "the keyfile under %LOCALAPPDATA%\\DayZ_MCP cannot be read. Check its "
+        "permissions for your user, or delete it to let setup create a new one, "
+        "then run dayz-mcp setup --json again"
+    ),
+    "keyfile_write_failed": (
+        "setup could not write %LOCALAPPDATA%\\DayZ_MCP\\dayz_mcp.key. Check the "
+        "folder is writable and not open in another program, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "keyfile_permissions_unsafe": (
+        "the keyfile permissions are too open. Delete %LOCALAPPDATA%\\DayZ_MCP\\"
+        "dayz_mcp.key so setup recreates it restricted to your user, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "keyfile_path_invalid": (
+        "the keyfile path must name a file. Use the default keyfile location "
+        "(%LOCALAPPDATA%\\DayZ_MCP\\dayz_mcp.key) and re-run dayz-mcp setup --json"
+    ),
+    "key_generation_failed": (
+        "Python could not generate the key. Check your Python installation and "
+        "re-run dayz-mcp setup --json"
+    ),
+    "empty_keyfile": (
+        "the keyfile exists but is empty. Delete %LOCALAPPDATA%\\DayZ_MCP\\"
+        "dayz_mcp.key so setup writes a new key, then run dayz-mcp setup --json "
+        "again and restart the MCP clients"
+    ),
+    "config_write_failed": (
+        "setup could not write dayz_mcp.json into the profiles folder. Check "
+        "%LOCALAPPDATA%\\DayZ_MCP\\profiles is writable, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "local_app_data_missing": (
+        "LOCALAPPDATA is not set. Run setup from a normal Windows session "
+        "(cmd.exe or PowerShell) where %LOCALAPPDATA% is %USERPROFILE%\\AppData\\Local"
+    ),
+    "installer_failed": (
+        "setup failed with an unclassified installer error. Re-run "
+        "dayz-mcp setup --json, and if it persists read the journals under "
+        + _JOURNAL_PATHS
+    ),
+    "missing_claude_dayz_mcp": (
+        "after registration ~/.claude.json has no mcpServers.dayz-mcp entry. "
+        "Check `claude mcp get dayz-mcp`, restore your backup of ~/.claude.json "
+        "if it was edited, then run dayz-mcp setup --json again"
+    ),
+    "missing_codex_dayz_mcp": (
+        "after registration ~/.codex/config.toml has no [mcp_servers.dayz-mcp] "
+        "section. Check `codex mcp get dayz-mcp --json`, restore your backup of "
+        "~/.codex/config.toml, then run dayz-mcp setup --json again"
+    ),
+    "invalid_claude_config": (
+        "~/.claude.json is not a valid JSON object. Restore it from your backup "
+        "(or fix the syntax), then run dayz-mcp setup --json again"
+    ),
+    "invalid_codex_config": (
+        "~/.codex/config.toml is not valid TOML. Restore it from your backup (or "
+        "fix the syntax), then run dayz-mcp setup --json again"
+    ),
+    "ambiguous_claude_registration": (
+        "`claude mcp get` printed duplicate fields for dayz-mcp. Remove the "
+        "entry (claude mcp remove -s user dayz-mcp) and run "
+        "dayz-mcp setup --json again"
+    ),
+    "ambiguous_codex_dayz_mcp": (
+        "~/.codex/config.toml has more than one [mcp_servers.dayz-mcp] section. "
+        "Remove the duplicate section (keep your original keys), then run "
+        "dayz-mcp setup --json again"
+    ),
+    "ambiguous_codex_timeout": (
+        "the [mcp_servers.dayz-mcp] section in ~/.codex/config.toml has more "
+        "than one tool_timeout_sec line. Leave a single one (or remove it), then "
+        "run dayz-mcp setup --json again"
+    ),
+    "unsupported_claude_registration": (
+        "the existing Claude dayz-mcp registration uses options setup does not "
+        "manage. Check `claude mcp get dayz-mcp`; remove it (claude mcp remove "
+        "-s user dayz-mcp) or update Claude Code, then run dayz-mcp setup --json "
+        "again"
+    ),
+    "unsupported_codex_registration": (
+        "the existing Codex dayz-mcp registration uses options setup does not "
+        "manage. Check `codex mcp get dayz-mcp --json`; remove it (codex mcp "
+        "remove dayz-mcp) or update Codex, then run dayz-mcp setup --json again"
+    ),
+    "daemon_provenance_conflict": (
+        "the Claude and Codex dayz-mcp registrations disagree, so the daemon "
+        "will refuse to start. Check `claude mcp get dayz-mcp` and `codex mcp "
+        "get dayz-mcp --json`, register both in one run with the same paths "
+        "(or remove one with claude mcp remove -s user dayz-mcp / codex mcp "
+        "remove dayz-mcp), then run dayz-mcp setup --json again"
+    ),
+    "daemon_provenance_incomplete": (
+        "one MCP client is registered and the other is missing, so the daemon "
+        "will refuse to start. Install the missing CLI (or remove the extra "
+        "config file/entry) and run dayz-mcp setup --json again"
+    ),
+    "daemon_provenance_unavailable": (
+        "neither ~/.claude.json nor ~/.codex/config.toml has a dayz-mcp entry. "
+        "Run dayz-mcp setup --json again and check `claude mcp get dayz-mcp`"
+    ),
+    "required_command_failed": (
+        "a required installer command failed. Re-run dayz-mcp setup --json; if "
+        "it repeats, check the CLI it names is installed and on PATH"
+    ),
+    "installer_source_incomplete": (
+        "the installer files are incomplete. Reinstall the dayz-mcp wheel of "
+        "this release from a complete download, then run dayz-mcp setup --json again"
+    ),
+}
+
+_DEFAULT_PHASE_TWO_REMEDY = (
+    "setup failed before registering the clients. Re-run dayz-mcp setup --json; "
+    "if it fails again, check that ~/.claude.json and ~/.codex/config.toml are "
+    "readable and writable, read the journals under " + _JOURNAL_PATHS +
+    ", fix what they name, then run dayz-mcp setup --json again"
+)
+
+_INSTANCE_REMEDIES: dict[str, str] = {
+    "invalid_instance_token": (
+        "pass --instance with lowercase letters, digits and dashes only (for "
+        "example --instance work), then run dayz-mcp setup --json again"
+    ),
+    "invalid_game_path": (
+        "pass an existing DayZ folder with --dayz PATH (or unset the conflicting "
+        "DAYZ_MCP_GAME_PATH), then run dayz-mcp setup --json again"
+    ),
+    "instance_context_conflict": (
+        "another dayz-mcp instance is already bound in this process/environment. "
+        "Run setup in a fresh terminal without a different --instance or "
+        "DAYZ_MCP_INSTANCE, then run dayz-mcp setup --json again"
+    ),
+    "instance_environment_conflict": (
+        "DAYZ_MCP_* environment variables disagree with the setup arguments "
+        "(port or instance). Unset DAYZ_MCP_PORT, DAYZ_MCP_INSTANCE and "
+        "DAYZ_MCP_GAME_PATH, then run dayz-mcp setup --json again"
+    ),
+}
+
+
+def _phase_two_remedy(code: str) -> str:
+    remedy = _PHASE_TWO_REMEDIES.get(code)
+    if remedy:
+        return remedy
+    return _DEFAULT_PHASE_TWO_REMEDY
+
+
+def _windows_known_profile() -> Path | None:
+    """The real user profile directory, as native Windows CLIs resolve it.
+
+    Codex (openai/codex ``codex-rs/utils/home-dir/src/lib.rs``, ``find_codex_home``)
+    uses ``CODEX_HOME`` when set and otherwise ``dirs::home_dir()``, which on
+    Windows calls ``SHGetKnownFolderPath(FOLDERID_Profile)`` and ignores the
+    USERPROFILE/HOME environment variables (openai/codex issue #45871 records
+    the same resolution). ``Path.home()`` (what setup and the sealed
+    ``host_config.py`` read) follows USERPROFILE. When they differ, the CLI
+    writes a different config than the one setup and the daemon read.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        guid = _GUID()
+        guid.Data1 = 0x5E6C858F
+        guid.Data2 = 0x0E22
+        guid.Data3 = 0x4760
+        for index, value in enumerate((0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73)):
+            guid.Data4[index] = value
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+        function = shell32.SHGetKnownFolderPath
+        function.argtypes = [
+            ctypes.POINTER(_GUID),
+            wintypes.DWORD,
+            wintypes.HANDLE,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        function.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+        raw = ctypes.c_void_p()
+        result = function(ctypes.byref(guid), 0, None, ctypes.byref(raw))
+        if result != 0 or not raw.value:
+            return None
+        try:
+            value = ctypes.wstring_at(raw.value)
+        finally:
+            ole32.CoTaskMemFree(raw)
+        if not value:
+            return None
+        return Path(value).resolve()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _in_packaged_process() -> bool:
+    """True when this process runs inside an MSIX/AppX package.
+
+    A packaged app gets ``%LOCALAPPDATA%`` and parts of ``HKCU`` virtualized
+    for that app alone: setup would leave the keyfile, journal and registry
+    where the daemon and MCP clients outside the package cannot see them.
+    ``GetCurrentPackageFullName`` returns ERROR_SUCCESS (0) with a buffer for a
+    packaged process and APPMODEL_ERROR_NO_PACKAGE (15700) otherwise.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        function = kernel32.GetCurrentPackageFullName
+        function.argtypes = [
+            ctypes.POINTER(wintypes.UINT),
+            wintypes.LPWSTR,
+        ]
+        function.restype = ctypes.c_long
+        length = wintypes.UINT(0)
+        result = function(ctypes.byref(length), None)
+        if result == 15700:  # APPMODEL_ERROR_NO_PACKAGE
+            return False
+        if result == 0:
+            return True
+        if result == 122 and length.value:  # ERROR_INSUFFICIENT_BUFFER
+            buffer = ctypes.create_unicode_buffer(length.value)
+            return function(ctypes.byref(length), buffer) == 0
+        return False
+    except (AttributeError, OSError):
+        return False
 
 
 def main(
@@ -289,6 +835,24 @@ def main(
         )
     venv_python = root / "Scripts" / "python.exe"
 
+    if _in_packaged_process() and not args.allow_packaged_shell:
+        return _reject(
+            [
+                {
+                    "code": "packaged_shell_unsupported",
+                    "remedy": (
+                        "run dayz-mcp setup from a normal Windows terminal "
+                        "(cmd.exe or PowerShell), outside the packaged app (for "
+                        "example the Claude desktop app): a packaged app "
+                        "virtualizes %LOCALAPPDATA% and part of HKCU, so the "
+                        "daemon and the MCP clients outside cannot see the "
+                        "keyfile, journal or registration it writes. If this "
+                        "process is not packaged, pass --allow-packaged-shell"
+                    ),
+                }
+            ]
+        )
+
     if not 1 <= port <= 65535:
         return _reject(
             [
@@ -303,7 +867,16 @@ def main(
         bind_instance_context(token, None, replace=True)
         reject_conflicting_environment(token, port)
     except InstanceSelectionError as error:
-        return _reject([{"code": error.code}])
+        return _reject(
+            [
+                {
+                    "code": error.code,
+                    "remedy": _INSTANCE_REMEDIES.get(
+                        error.code, _DEFAULT_PHASE_TWO_REMEDY
+                    ),
+                }
+            ]
+        )
 
     state_root = RuntimePaths.for_token(token).root
     missing: list[dict[str, object]] = []
@@ -565,6 +1138,65 @@ def main(
                 }
             )
 
+    claude_config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if claude_config_dir:
+        expected_claude_dir = Path.home() / ".claude"
+        if os.path.normcase(os.path.abspath(claude_config_dir)) != os.path.normcase(
+            os.path.abspath(expected_claude_dir)
+        ):
+            missing.append(
+                {
+                    "code": "claude_config_dir_unsupported",
+                    "path": claude_config_dir,
+                    "remedy": "unset CLAUDE_CONFIG_DIR or set it to %USERPROFILE%\\.claude: the daemon reads only ~/.claude.json",
+                }
+            )
+
+    if os.name == "nt":
+        # Codex resolves its home through dirs::home_dir(), which on Windows
+        # is SHGetKnownFolderPath(FOLDERID_Profile) and ignores USERPROFILE;
+        # setup and host_config.py read Path.home(). If they disagree the CLI
+        # writes a config this run and the daemon never read.
+        known_profile = _windows_known_profile()
+        try:
+            current_home: Path | None = Path.home()
+        except RuntimeError:
+            current_home = None
+        if known_profile is None:
+            missing.append(
+                {
+                    "code": "client_home_unverifiable",
+                    "remedy": (
+                        "Windows did not report the user profile folder "
+                        "(SHGetKnownFolderPath failed), so setup cannot prove "
+                        "the Claude and Codex CLIs will write the config files "
+                        "the daemon reads. Run dayz-mcp setup from a normal "
+                        "Windows session (cmd.exe or PowerShell) with your own "
+                        "profile, then try again"
+                    ),
+                }
+            )
+        elif current_home is None or os.path.normcase(
+            os.path.abspath(current_home)
+        ) != os.path.normcase(os.path.abspath(known_profile)):
+            missing.append(
+                {
+                    "code": "client_home_mismatch",
+                    "expected": str(known_profile),
+                    "path": str(current_home) if current_home is not None else "",
+                    "remedy": (
+                        "run dayz-mcp setup from a normal Windows session "
+                        "without overriding USERPROFILE or HOME: the Claude and "
+                        "Codex CLIs resolve your profile through "
+                        "SHGetKnownFolderPath (FOLDERID_Profile) and write to "
+                        f"{known_profile}\\.codex\\config.toml and "
+                        f"{known_profile}\\.claude.json, while setup and the "
+                        "daemon read the paths derived from USERPROFILE/HOME "
+                        f"({current_home}). Remove the override and run it again"
+                    ),
+                }
+            )
+
     claude_exe = _resolve_cli("claude", args.claude_exe)
     if claude_exe is None:
         missing.append(
@@ -634,8 +1266,9 @@ def main(
             "code": install_mcp._public_installer_error_code(error)
         }
         remedy = getattr(error, "remedy", None)
-        if isinstance(remedy, str) and remedy:
-            problem["remedy"] = remedy
+        if not (isinstance(remedy, str) and remedy.strip()):
+            remedy = _phase_two_remedy(str(problem["code"]))
+        problem["remedy"] = remedy
         return _emit({"error": problem, "missing": [], "ok": False})
 
     return _emit(
