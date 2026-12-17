@@ -13,9 +13,11 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -62,6 +64,7 @@ def _daemon_identity(
     keyfile: Path,
     port: int = 18765,
     idle: str = "12.5",
+    auto_spawn: bool = True,
 ) -> dict[str, object]:
     argv = [
         launch,
@@ -81,6 +84,7 @@ def _daemon_identity(
         "cwd": str(Path(host_config.__file__).resolve().parents[1]),
         "port": port,
         "keyfile": str(keyfile),
+        "auto_spawn_daemon": auto_spawn,
     }
 
 
@@ -126,7 +130,12 @@ class AuthorityProvenanceTest(unittest.TestCase):
             path.write_bytes(b"test-fixture-only")
             path.chmod(0o600)
         self.launch = str(Path(sys.executable).resolve())
-        self.identity = _daemon_identity(launch=self.launch, keyfile=self.keyfile)
+        self.identity = host_config.build_daemon_authority_record(
+            server_name="dayz-mcp",
+            clients=("codex",),
+            launch_executable=Path(self.launch),
+            client_args={"codex": tuple(_client_args("codex", self.keyfile))},
+        )["daemon"]
         self.entries = {
             platform: self._entry(platform) for platform in self.paths
         }
@@ -351,6 +360,144 @@ class AuthorityProvenanceTest(unittest.TestCase):
             self._resolve()
         self.assertEqual(str(caught.exception), "daemon_provenance_incomplete")
 
+    # -- round 2 findings ---------------------------------------------------
+    def test_unchosen_broken_claude_config_is_ignored_with_record(self) -> None:
+        self._write("codex")
+        self.paths["claude"].write_bytes(b"{broken json\n")
+        _write_restricted_record(
+            self.authority_dir, _record(["codex"], daemon=self.identity)
+        )
+        provenance = self._resolve()
+        self.assertEqual(provenance.port, 18765)
+
+    def test_corrupt_record_with_broken_unchosen_config_is_invalid(self) -> None:
+        self._write("codex")
+        self.paths["claude"].write_bytes(b"{broken json\n")
+        _write_restricted_record(self.authority_dir, b"{not json\n")
+        with self.assertRaises(host_config.HostConfigError) as caught:
+            self._resolve()
+        self._assert_invalid(caught.exception)
+
+    def test_read_does_not_follow_path_swap_before_read(self) -> None:
+        self._write("codex")
+        _write_restricted_record(
+            self.authority_dir, _record(["codex"], daemon=self.identity)
+        )
+        record_path = self.authority_dir / "daemon-authority.json"
+        other = host_config.build_daemon_authority_record(
+            server_name="dayz-mcp",
+            clients=("codex",),
+            launch_executable=Path(self.launch),
+            client_args={
+                "codex": tuple(
+                    _client_args("codex", self.keyfile, port=18766)
+                )
+            },
+        )["daemon"]
+        swapped = self.authority_dir / "swapped.json"
+        swapped.write_bytes(
+            (
+                json.dumps(
+                    _record(["codex"], daemon=other),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        original = Path.read_bytes
+
+        def read_and_swap(path_self: Path) -> bytes:
+            if path_self == record_path:
+                os.replace(swapped, record_path)
+            return original(path_self)
+
+        with mock.patch.object(Path, "read_bytes", read_and_swap):
+            record = host_config.read_daemon_authority(
+                "dayz-mcp", authority_dir=self.authority_dir
+            )
+        assert record is not None
+        self.assertEqual(record["daemon"]["port"], 18765)
+
+    def test_read_rejects_junction_ancestor(self) -> None:
+        if os.name != "nt":
+            self.skipTest("NTFS junction test")
+        self._write("codex")
+        target_local = self.root / "target" / "DayZ_MCP"
+        _write_restricted_record(
+            target_local / "daemon-authority",
+            _record(["codex"], daemon=self.identity),
+        )
+        link_root = self.root / "linked"
+        link_root.mkdir()
+        link = link_root / "DayZ_MCP"
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target_local)],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            self.skipTest("could not create a junction")
+
+        def remove_link() -> None:
+            try:
+                os.rmdir(link)
+            except OSError:
+                pass
+
+        self.addCleanup(remove_link)
+        with self.assertRaises(host_config.HostConfigError) as caught:
+            host_config.read_daemon_authority(
+                "dayz-mcp", authority_dir=link / "daemon-authority"
+            )
+        self._assert_invalid(caught.exception)
+
+    def test_auto_spawn_mismatch_between_chosen_clients_is_conflict(self) -> None:
+        self._write("claude")
+        codex_entry = self._entry("codex")
+        args = list(codex_entry["args"])  # type: ignore[arg-type]
+        args.append("--no-daemon-autospawn")
+        codex_entry["args"] = args
+        self._write("codex", codex_entry)
+        _write_restricted_record(
+            self.authority_dir,
+            _record(["claude", "codex"], daemon=self.identity),
+        )
+        with self.assertRaises(host_config.HostConfigError) as caught:
+            self._resolve()
+        self.assertEqual(str(caught.exception), "daemon_provenance_conflict")
+
+    def test_nonexistent_exec_audit_path_is_accepted_by_record_and_match(self) -> None:
+        missing = self.root / "audit-missing" / "audit.jsonl"
+        args = _client_args("codex", self.keyfile) + [
+            "--enable-exec-enforce",
+            "--exec-audit-path",
+            str(missing),
+        ]
+        record = host_config.build_daemon_authority_record(
+            server_name="dayz-mcp",
+            clients=("codex",),
+            launch_executable=Path(self.launch),
+            client_args={"codex": tuple(args)},
+        )
+        self.assertTrue(
+            host_config.daemon_authority_matches_record(
+                record,
+                launch_executable=self.launch,
+                port=18765,
+                keyfile=str(self.keyfile),
+                idle_timeout_s=12.5,
+                enable_exec_enforce=True,
+                exec_audit_path=str(missing),
+            )
+        )
+        entry = self._entry("codex")
+        entry["args"] = args
+        self._write("codex", entry)
+        _write_restricted_record(self.authority_dir, record)
+        provenance = self._resolve()
+        self.assertEqual(provenance.port, 18765)
+
 
 class AuthorityBuilderTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -381,7 +528,15 @@ class AuthorityBuilderTest(unittest.TestCase):
         self.assertEqual(record["clients"], ["codex"])
         daemon = record["daemon"]
         self.assertEqual(
-            set(daemon), {"launch_executable", "argv", "cwd", "port", "keyfile"}
+            set(daemon),
+            {
+                "launch_executable",
+                "argv",
+                "cwd",
+                "port",
+                "keyfile",
+                "auto_spawn_daemon",
+            },
         )
         self.assertEqual(
             daemon,
@@ -399,6 +554,22 @@ class AuthorityBuilderTest(unittest.TestCase):
                     "codex": tuple(_client_args("codex", self.keyfile, port=19999)),
                 },
             )
+
+    def test_builder_rejects_clients_disagreeing_on_auto_spawn(self) -> None:
+        with self.assertRaises(host_config.HostConfigError) as caught:
+            host_config.build_daemon_authority_record(
+                server_name="dayz-mcp",
+                clients=("claude", "codex"),
+                launch_executable=self.launch,
+                client_args={
+                    "claude": tuple(_client_args("claude", self.keyfile)),
+                    "codex": tuple(
+                        _client_args("codex", self.keyfile)
+                        + ["--no-daemon-autospawn"]
+                    ),
+                },
+            )
+        self.assertEqual(str(caught.exception), "daemon_provenance_conflict")
 
     def test_write_is_idempotent_and_read_round_trips(self) -> None:
         record = self._record(["codex"])
@@ -651,6 +822,121 @@ class AuthoritySetupTest(unittest.TestCase):
         self.assertTrue(str(missing[0].get("remedy", "")).strip())
         self.assertFalse(self.authority_dir.exists())
 
+    # -- round 2 findings ---------------------------------------------------
+    def test_codex_only_setup_ignores_divergent_unchosen_claude(self) -> None:
+        claude_entry = {
+            "type": "stdio",
+            "command": str(self.venv_python.resolve()),
+            "args": [
+                "-m",
+                "dayz_mcp",
+                "--client",
+                "--keyfile",
+                str(self.state / "dayz_mcp.key"),
+                "--port",
+                "8765",
+                "--client-platform",
+                "claude",
+            ],
+            "timeout": host_config.CLAUDE_TIMEOUT_MS,
+        }
+        self.claude_config.write_text(
+            json.dumps({"mcpServers": {"dayz-mcp": claude_entry}}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        before = self.claude_config.read_bytes()
+        args = self.codex_only_args() + ["--clients", "codex", "--port", "8766"]
+        code, payload = self.run_setup(args)
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["registered"], ["codex"])
+        self.assertEqual(self.claude_config.read_bytes(), before)
+        record = host_config.read_daemon_authority(
+            "dayz-mcp", authority_dir=self.authority_dir
+        )
+        assert record is not None
+        self.assertEqual(record["clients"], ["codex"])
+        self.assertEqual(record["daemon"]["port"], 8766)
+
+    def test_setup_repairs_open_acl_directory_and_succeeds(self) -> None:
+        self.authority_dir.mkdir(parents=True)
+        if os.name != "nt":
+            self.authority_dir.chmod(0o755)
+        else:
+            self.assertFalse(
+                host_config._authority_path_acl_restricted(
+                    self.authority_dir, directory=True
+                )
+            )
+        code, payload = self.run_setup(
+            self.codex_only_args() + ["--clients", "codex"]
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(
+            host_config._authority_path_acl_restricted(
+                self.authority_dir, directory=True
+            )
+        )
+        self.assertTrue(
+            host_config._authority_path_acl_restricted(
+                self.record_path, directory=False
+            )
+        )
+        record = host_config.read_daemon_authority(
+            "dayz-mcp", authority_dir=self.authority_dir
+        )
+        assert record is not None
+        self.assertEqual(record["clients"], ["codex"])
+
+    def test_setup_acl_failure_remedy_names_the_folder_to_delete(self) -> None:
+        self.authority_dir.mkdir(parents=True)
+        with mock.patch.object(
+            host_config, "_authority_path_acl_restricted", return_value=False
+        ):
+            code, payload = self.run_setup(
+                self.codex_only_args() + ["--clients", "codex"]
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["error"]["code"], "daemon_authority_acl_failed")
+        remedy = str(payload["error"]["remedy"])
+        self.assertIn("daemon-authority", remedy)
+        self.assertIn("Delete", remedy)
+
+    def test_setup_repairs_split_state_after_failed_authority_write(self) -> None:
+        code, payload = self.run_setup(self.codex_only_args())
+        self.assertEqual(code, 0, payload)
+        first = host_config.read_daemon_authority(
+            "dayz-mcp", authority_dir=self.authority_dir
+        )
+        assert first is not None
+        self.assertEqual(first["daemon"]["port"], 8765)
+        args = self.codex_only_args() + ["--clients", "codex", "--port", "8766"]
+        with mock.patch.object(
+            host_config,
+            "write_daemon_authority",
+            side_effect=host_config.HostConfigError(
+                "daemon_authority_write_failed"
+            ),
+        ):
+            code, payload = self.run_setup(args)
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["error"]["code"], "daemon_authority_write_failed")
+        stale = host_config.read_daemon_authority(
+            "dayz-mcp", authority_dir=self.authority_dir
+        )
+        assert stale is not None
+        self.assertEqual(stale["daemon"]["port"], 8765)
+        self.assertIn("8766", self.codex_config.read_text(encoding="utf-8"))
+        code, payload = self.run_setup(args)
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        repaired = host_config.read_daemon_authority(
+            "dayz-mcp", authority_dir=self.authority_dir
+        )
+        assert repaired is not None
+        self.assertEqual(repaired["daemon"]["port"], 8766)
+
 
 CLAUDE_AUTHORITY_TEMPLATE = """dayz-mcp:
   Type: stdio
@@ -699,6 +985,194 @@ def clean_authority_status() -> dict[str, object]:
             "cleanup_workers": {"capacity": 4, "active": 0, "saturated": 0},
         },
     }
+
+
+class AuthorityAclRepairTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = TemporaryDirectory(prefix="daemon-authority-repair-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.keyfile = self.root / "daemon.key"
+        self.keyfile.write_bytes(b"test-fixture-only")
+        self.keyfile.chmod(0o600)
+        self.launch = Path(sys.executable).resolve()
+        self.authority_dir = (
+            self.root / "LocalAppData" / "DayZ_MCP" / "daemon-authority"
+        )
+        self.record = host_config.build_daemon_authority_record(
+            server_name="dayz-mcp",
+            clients=("codex",),
+            launch_executable=self.launch,
+            client_args={
+                "codex": tuple(_client_args("codex", self.keyfile)),
+            },
+        )
+        self.record_path = self.authority_dir / "daemon-authority.json"
+
+    def test_write_repairs_open_acl_on_existing_record_file(self) -> None:
+        host_config.write_daemon_authority(
+            self.record, authority_dir=self.authority_dir
+        )
+        if os.name == "nt":
+            result = subprocess.run(
+                [
+                    "icacls",
+                    str(self.record_path),
+                    "/grant",
+                    "*S-1-5-32-545:(R)",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                self.skipTest("icacls could not open the file ACL")
+        else:
+            self.record_path.chmod(0o644)
+        self.assertFalse(
+            host_config._authority_path_acl_restricted(
+                self.record_path, directory=False
+            )
+        )
+        host_config.write_daemon_authority(
+            self.record, authority_dir=self.authority_dir
+        )
+        self.assertTrue(
+            host_config._authority_path_acl_restricted(
+                self.record_path, directory=False
+            )
+        )
+        self.assertEqual(
+            host_config.read_daemon_authority(
+                "dayz-mcp", authority_dir=self.authority_dir
+            ),
+            self.record,
+        )
+
+    def test_write_repairs_open_acl_on_existing_directory(self) -> None:
+        self.authority_dir.mkdir(parents=True)
+        if os.name != "nt":
+            self.authority_dir.chmod(0o755)
+        self.assertFalse(
+            host_config._authority_path_acl_restricted(
+                self.authority_dir, directory=True
+            )
+        )
+        host_config.write_daemon_authority(
+            self.record, authority_dir=self.authority_dir
+        )
+        self.assertTrue(
+            host_config._authority_path_acl_restricted(
+                self.authority_dir, directory=True
+            )
+        )
+        self.assertTrue(
+            host_config._authority_path_acl_restricted(
+                self.record_path, directory=False
+            )
+        )
+        self.assertEqual(
+            host_config.read_daemon_authority(
+                "dayz-mcp", authority_dir=self.authority_dir
+            ),
+            self.record,
+        )
+
+    def test_unrepairable_directory_acl_failed_remedy_names_what_to_delete(
+        self,
+    ) -> None:
+        from dayz_mcp import setup_cmd
+
+        self.authority_dir.mkdir(parents=True)
+        with mock.patch.object(
+            host_config, "_authority_path_acl_restricted", return_value=False
+        ):
+            with self.assertRaises(host_config.HostConfigError) as caught:
+                host_config.write_daemon_authority(
+                    self.record, authority_dir=self.authority_dir
+                )
+        self.assertEqual(str(caught.exception), "daemon_authority_acl_failed")
+        remedy = setup_cmd._PHASE_TWO_REMEDIES["daemon_authority_acl_failed"]
+        self.assertIn("Delete", remedy)
+        self.assertIn("daemon-authority", remedy)
+
+
+class AuthorityFailClosedTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = TemporaryDirectory(prefix="daemon-authority-fail-closed-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.keyfile = self.root / "daemon.key"
+        self.keyfile.write_bytes(b"test-fixture-only")
+        self.keyfile.chmod(0o600)
+        self.launch = str(Path(sys.executable).resolve())
+        self.authority_dir = self.root / "LocalAppData" / "DayZ_MCP" / "daemon-authority"
+        self.record = _record(
+            ["codex"],
+            daemon=host_config.build_daemon_authority_record(
+                server_name="dayz-mcp",
+                clients=("codex",),
+                launch_executable=Path(self.launch),
+                client_args={"codex": tuple(_client_args("codex", self.keyfile))},
+            )["daemon"],
+        )
+
+    def test_sddl_rejects_missing_expected_owner(self) -> None:
+        sddl = (
+            "O:S-1-5-21-999-999-999-1001"
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;S-1-5-21-999-999-999-1001)"
+        )
+        self.assertFalse(
+            host_config._sddl_dacl_restricted(
+                sddl, require_protected=True, expected_owner=None
+            )
+        )
+
+    def test_current_user_sid_none_is_not_cached(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows token SID test")
+        old_sid = host_config._AUTHORITY_USER_SID
+        old_read = host_config._AUTHORITY_USER_SID_READ
+
+        def restore() -> None:
+            host_config._AUTHORITY_USER_SID = old_sid
+            host_config._AUTHORITY_USER_SID_READ = old_read
+
+        self.addCleanup(restore)
+        host_config._AUTHORITY_USER_SID = None
+        host_config._AUTHORITY_USER_SID_READ = False
+        with mock.patch.object(
+            host_config._authority_advapi32, "OpenProcessToken", return_value=0
+        ):
+            self.assertIsNone(host_config._windows_current_user_sid())
+        self.assertFalse(host_config._AUTHORITY_USER_SID_READ)
+        self.assertIsInstance(host_config._windows_current_user_sid(), str)
+
+    def test_read_denies_when_user_sid_unavailable(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows owner SID test")
+        host_config.write_daemon_authority(
+            self.record, authority_dir=self.authority_dir
+        )
+        with mock.patch.object(
+            host_config, "_windows_current_user_sid", return_value=None
+        ):
+            with self.assertRaises(host_config.HostConfigError) as caught:
+                host_config.read_daemon_authority(
+                    "dayz-mcp", authority_dir=self.authority_dir
+                )
+        self.assertEqual(str(caught.exception), "daemon_authority_invalid")
+
+    def test_write_denies_when_user_sid_unavailable(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows owner SID test")
+        with mock.patch.object(
+            host_config, "_windows_current_user_sid", return_value=None
+        ):
+            with self.assertRaises(host_config.HostConfigError) as caught:
+                host_config.write_daemon_authority(
+                    self.record, authority_dir=self.authority_dir
+                )
+        self.assertEqual(str(caught.exception), "daemon_authority_acl_failed")
 
 
 class AuthorityDoctorTest(unittest.TestCase):
@@ -761,6 +1235,7 @@ class AuthorityDoctorTest(unittest.TestCase):
             "cwd": str(Path(host_config.__file__).resolve().parents[1]),
             "port": 8765,
             "keyfile": str(self.keyfile),
+            "auto_spawn_daemon": True,
         }
         self.valid_record = _record(["claude", "codex"], daemon=daemon)
 
@@ -843,6 +1318,171 @@ class AuthorityDoctorTest(unittest.TestCase):
         )
         self.assertEqual(authority[0]["severity"], "FAIL")
         self.assertTrue(str(authority[0].get("remedy", "")).strip())
+
+    def test_codex_only_installed_does_not_expect_claude(self) -> None:
+        _write_restricted_record(
+            self.authority_dir,
+            _record(["codex"], daemon=self.valid_record["daemon"]),
+        )
+        with mock.patch.dict(self.sources_overrides, {"claude_config": None}):
+            base = self.sources()
+        sources = replace(base, installed=True)
+        with mock.patch.object(doctor, "_check_halves", return_value=None):
+            payload, exit_code = doctor.execute(sources)
+        codes = [item.get("code") for item in self.findings(payload)]
+        self.assertNotIn("CLI_NOT_PINNED", codes)
+        self.assertEqual(self.authority_findings(payload), [])
+        self.assertTrue(payload["daemon_authority"]["ok"])
+        self.assertEqual(exit_code, 0)
+
+    def test_claude_only_does_not_probe_codex(self) -> None:
+        _write_restricted_record(
+            self.authority_dir,
+            _record(["claude"], daemon=self.valid_record["daemon"]),
+        )
+        calls: list[int] = []
+
+        def codex_probe() -> tuple[int, str]:
+            calls.append(1)
+            return (0, codex_authority_text(self.COMMAND, str(self.keyfile)))
+
+        with mock.patch.dict(self.sources_overrides, {"codex_config": codex_probe}):
+            payload, _exit_code = doctor.execute(self.sources())
+        self.assertEqual(calls, [])
+        codes = [item.get("code") for item in self.findings(payload)]
+        self.assertNotIn("CONFIG_PROBE_FAILED", codes)
+        self.assertEqual(self.authority_findings(payload), [])
+
+
+class AuthorityDoctorCliTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = TemporaryDirectory(prefix="daemon-authority-cli-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.local_appdata = self.root / "LocalAppData"
+        self.local_appdata.mkdir()
+        self.state = self.local_appdata / "DayZ_MCP"
+        self.authority_dir = self.state / "daemon-authority"
+        self.home = self.root / "home"
+        (self.home / ".codex").mkdir(parents=True)
+        self.empty_path = self.root / "empty-path"
+        self.empty_path.mkdir()
+        self.keyfile = self.root / "shared.key"
+        self.keyfile.write_bytes(b"test-fixture-only")
+        self.keyfile.chmod(0o600)
+        self.command = str(sys.executable)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "LOCALAPPDATA": str(self.local_appdata),
+                "USERPROFILE": str(self.home),
+                "HOME": str(self.home),
+                "PATH": str(self.empty_path),
+            },
+            clear=True,
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+        self.addCleanup(reset_instance_context_for_tests)
+        claude_text = CLAUDE_AUTHORITY_TEMPLATE.format(
+            command=self.command, keyfile=str(self.keyfile)
+        )
+        self.claude_text = claude_text
+        self.codex_text = codex_authority_text(self.command, str(self.keyfile))
+
+    def make_sources(self) -> doctor.DoctorSources:
+        return doctor.DoctorSources(
+            claude_config=lambda: (0, self.claude_text),
+            codex_config=lambda: (0, self.codex_text),
+            listener_pid=lambda _port: None,
+            process_argv=lambda _pid: None,
+            daemon_status=lambda _port, _keyfile: clean_authority_status(),
+            process_snapshot=lambda _names: {"known": True, "processes": []},
+            process_identity=lambda _pid: {
+                "error": "process_not_found",
+                "exit_code": 4,
+            },
+            runtime_paths=doctor.RuntimePaths(
+                self.state,
+                self.state / "audit",
+                self.state / "coordination.json",
+                self.state / "runs.json",
+            ),
+            scan_roots=(),
+            expected_command=self.command,
+        )
+
+    def run_main(self) -> tuple[int, dict[str, object]]:
+        def fake_default_sources(
+            policy: object, *, item: object = None, renewal_policy_path: object = None
+        ) -> doctor.DoctorSources:
+            return self.make_sources()
+
+        buffer = io.StringIO()
+        with mock.patch.object(
+            doctor, "installed_venv_root", return_value=None
+        ), mock.patch.object(
+            doctor, "default_sources", side_effect=fake_default_sources
+        ), redirect_stdout(buffer):
+            code = doctor.main(["--daemon-policy", "normal", "--json"])
+        return code, json.loads(buffer.getvalue())
+
+    @staticmethod
+    def findings(payload: dict[str, object]) -> list[dict[str, object]]:
+        return [item for item in payload.get("findings", []) if isinstance(item, dict)]
+
+    def write_codex_registration(self, port: int) -> None:
+        args = _client_args("codex", self.keyfile, port=port, idle="12.5")
+        quoted = ", ".join(json.dumps(argument) for argument in args)
+        self.paths_codex().write_text(
+            "[mcp_servers.dayz-mcp]\n"
+            f"command = {json.dumps(self.command)}\n"
+            f"args = [{quoted}]\n"
+            f"tool_timeout_sec = {host_config.CODEX_TIMEOUT_SECONDS}\n",
+            encoding="utf-8",
+        )
+
+    def paths_codex(self) -> Path:
+        return self.home / ".codex" / "config.toml"
+
+    def test_corrupt_record_main_reports_invalid_finding_with_remedy(self) -> None:
+        _write_restricted_record(self.authority_dir, b"{corrupt\n")
+        code, payload = self.run_main()
+        self.assertEqual(code, 1, payload)
+        findings = [item for item in self.findings(payload) if item.get("code") == "DAEMON_AUTHORITY_INVALID"]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["severity"], "FAIL")
+        self.assertTrue(str(findings[0].get("remedy", "")).strip())
+        self.assertFalse(payload["daemon_authority"]["ok"])
+
+    def test_open_acl_record_main_reports_invalid_finding_with_remedy(self) -> None:
+        self.authority_dir.mkdir(parents=True)
+        (self.authority_dir / "daemon-authority.json").write_bytes(b"{corrupt\n")
+        code, payload = self.run_main()
+        self.assertEqual(code, 1, payload)
+        findings = [item for item in self.findings(payload) if item.get("code") == "DAEMON_AUTHORITY_INVALID"]
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(str(findings[0].get("remedy", "")).strip())
+
+    def test_split_state_main_reports_mismatch_with_setup_remedy(self) -> None:
+        self.write_codex_registration(8766)
+        record = _record(
+            ["codex"],
+            daemon=_daemon_identity(
+                launch=self.command, keyfile=self.keyfile, port=8765, idle="12.5"
+            ),
+        )
+        _write_restricted_record(self.authority_dir, record)
+        code, payload = self.run_main()
+        self.assertEqual(code, 1, payload)
+        findings = [
+            item
+            for item in self.findings(payload)
+            if item.get("code") == "DAEMON_AUTHORITY_MISMATCH"
+        ]
+        self.assertEqual(len(findings), 1)
+        self.assertIn("setup", str(findings[0].get("remedy", "")))
+        self.assertFalse(payload["daemon_authority"]["ok"])
 
 
 if __name__ == "__main__":

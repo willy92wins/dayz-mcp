@@ -376,6 +376,7 @@ class SetupCmdTest(unittest.TestCase):
                 skip_knowledge_pack=True,
                 instance_token=None,
                 clients=("claude", "codex"),
+                daemon_authority=True,
             ),
         )
 
