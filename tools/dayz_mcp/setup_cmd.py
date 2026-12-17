@@ -600,11 +600,12 @@ _PHASE_TWO_REMEDIES: dict[str, str] = {
         "dayz-mcp setup --json again"
     ),
     "daemon_authority_acl_failed": (
-        "setup could not restrict permissions on "
-        "%LOCALAPPDATA%\\DayZ_MCP\\daemon-authority (SYSTEM and your user "
-        "only), so the daemon will not trust a record written there. Check "
-        "that your user owns %LOCALAPPDATA%\\DayZ_MCP, then run "
-        "dayz-mcp setup --json again"
+        "setup could not restrict permissions on the daemon authority folder "
+        "(SYSTEM and your user only), so the daemon will not trust a record "
+        "written there. Delete the folder "
+        "%LOCALAPPDATA%\\DayZ_MCP\\daemon-authority (or, for a named "
+        "instance, %LOCALAPPDATA%\\DayZ_MCP_<instance>\\daemon-authority) "
+        "and then run dayz-mcp setup --json again"
     ),
     "installer_no_clients": (
         "no MCP client was found. Install Claude Code or Codex (or pass "
@@ -1449,6 +1450,7 @@ def _run_setup(
             skip_knowledge_pack=True,
             instance_token=token,
             clients=selected_clients,
+            daemon_authority=True,
         )
         report = install_mcp.register_clients(options, venv_python, runner=runner)
         reported = report.get("clients") if isinstance(report, dict) else None
