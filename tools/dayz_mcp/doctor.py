@@ -152,6 +152,7 @@ class DoctorSources:
     item_root: Path | None = None
     wheel_version_path: Path | None = None
     codex_expected: bool = True
+    claude_expected: bool = True
     # The policy document the renewal diagnosis must compare, when the operator
     # names one (doctor's --policy). None keeps the argument > env > host
     # default chain renewal.classify() uses.
@@ -166,6 +167,7 @@ class _DaemonPolicy:
     enable_exec_enforce: bool
     exec_allowlist: str | None
     exec_audit_path: str | None = None
+    auto_spawn_daemon: bool = True
     instance_token: str | None = None
     game_path: str | None = None
 
@@ -285,12 +287,12 @@ def _read_daemon_status(
 
 
 def default_sources(
-    policy: AccreditedDaemonPolicy,
+    policy: AccreditedDaemonPolicy | None,
     *,
     item: str | Path | None = None,
     renewal_policy_path: str | Path | None = None,
 ) -> DoctorSources:
-    if type(policy) is not AccreditedDaemonPolicy:
+    if policy is not None and type(policy) is not AccreditedDaemonPolicy:
         raise ValueError("invalid_daemon_policy")
     guard = NativeProcessGuard()
     from dayz_mcp.instance_context import (
@@ -299,10 +301,25 @@ def default_sources(
     )
 
     selected_name = registration_name(current_instance_token())
+    runtime_paths = RuntimePaths.for_token(current_instance_token())
+    runtime_root = getattr(runtime_paths, "root", None)
+    authority_clients: set[str] | None = None
+    if isinstance(runtime_root, Path):
+        try:
+            authority_record = host_config.read_daemon_authority(
+                selected_name,
+                authority_dir=runtime_root / "daemon-authority",
+            )
+        except host_config.HostConfigError:
+            authority_record = None
+        if authority_record is not None:
+            authority_clients = {str(client) for client in authority_record["clients"]}
     knowledge_pack_dir = resolve_pack_dir()
     installed = installed_venv_root(__file__) is not None
 
     def daemon_status(port: int, keyfile: str) -> dict[str, object]:
+        if policy is None:
+            raise _DaemonStatusError("status_unavailable")
         policy.revalidate()
         if port != policy.port or not _same_path(keyfile, policy.keyfile):
             raise ValueError("daemon_policy_drift")
@@ -398,6 +415,17 @@ def default_sources(
                 [codex, "mcp", "get", selected_name, "--json"]
             )
 
+    claude_expected = True
+    if authority_clients is not None:
+        claude_expected = "claude" in authority_clients
+        codex_expected = "codex" in authority_clients
+        if not claude_expected:
+            claude_config = None
+        if not codex_expected:
+            codex_config = None
+    if not installed and codex_config is None:
+        codex_expected = False
+
     sources = DoctorSources(
         claude_config=claude_config,
         codex_config=codex_config,
@@ -406,7 +434,7 @@ def default_sources(
         daemon_status=daemon_status,
         process_snapshot=orphan_guard.snapshot_processes_by_name,
         process_identity=guard.snapshot,
-        runtime_paths=RuntimePaths.for_token(current_instance_token()),
+        runtime_paths=runtime_paths,
         scan_roots=() if installed else (Path(__file__).resolve().parents[3],),
         expected_command=sys.executable,
         knowledge_pack_dir=knowledge_pack_dir,
@@ -416,6 +444,7 @@ def default_sources(
         item_root=item_root,
         wheel_version_path=wheel_version_path,
         codex_expected=codex_expected,
+        claude_expected=claude_expected,
     )
     # Not passed as None: the field's default is what "the operator named no
     # document" means, and an explicit None would read as a value (1213 r5).
@@ -528,6 +557,7 @@ def _policy_from_options(options: dict[str, str | None]) -> _DaemonPolicy:
         enable_exec_enforce="--enable-exec-enforce" in options,
         exec_allowlist=allowlist,
         exec_audit_path=audit_path,
+        auto_spawn_daemon="--no-daemon-autospawn" not in options,
         instance_token=options.get("--instance"),
         game_path=options.get("--game-path"),
     )
@@ -1684,6 +1714,7 @@ def _check_daemon_authority(
             enable_exec_enforce=policy.enable_exec_enforce,
             exec_allowlist=policy.exec_allowlist,
             exec_audit_path=policy.exec_audit_path,
+            auto_spawn_daemon=policy.auto_spawn_daemon,
             instance_token=policy.instance_token,
             game_path=policy.game_path,
         ):
@@ -1717,11 +1748,36 @@ def _diagnose(
     step[0] = "registrations"
     findings: list[dict[str, object]] = []
     registrations: dict[str, _Registration] = {}
+    authority_server = (
+        host_config.registration_name_for_state_root(sources.runtime_paths.root.name)
+        or "dayz-mcp"
+    )
+    authority_clients: set[str] | None = None
+    try:
+        current_record = host_config.read_daemon_authority(
+            authority_server,
+            authority_dir=sources.runtime_paths.root / "daemon-authority",
+        )
+    except host_config.HostConfigError:
+        current_record = None
+    if current_record is not None:
+        authority_clients = {str(client) for client in current_record["clients"]}
+    claude_expected = (
+        "claude" in authority_clients
+        if authority_clients is not None
+        else bool(sources.claude_expected)
+    )
+    codex_expected = (
+        "codex" in authority_clients
+        if authority_clients is not None
+        else bool(sources.codex_expected)
+    )
     for platform, source in (
         ("claude", sources.claude_config),
         ("codex", sources.codex_config),
     ):
-        if platform == "codex" and source is None and not sources.codex_expected:
+        expected = claude_expected if platform == "claude" else codex_expected
+        if not expected:
             continue
         if source is None and sources.installed:
             findings.append(
@@ -1731,6 +1787,8 @@ def _diagnose(
                     remedy="dayz-mcp setup --json",
                 )
             )
+            continue
+        if source is None and authority_clients is not None:
             continue
         try:
             registration = _parse_registration(
@@ -1934,6 +1992,19 @@ def _diagnose(
     return payload
 
 
+def _authority_record_exists_for_current_instance() -> bool:
+    from dayz_mcp.instance_context import current_instance_token, registration_name
+
+    try:
+        selected = registration_name(current_instance_token())
+        directory = host_config.daemon_authority_dir(selected)
+    except Exception:
+        return False
+    if directory is None:
+        return False
+    return os.path.lexists(directory / "daemon-authority.json")
+
+
 def _diagnostic_failure(check: str, error: BaseException) -> dict[str, object]:
     """The exit-2 payload: the check that raised and the exception class.
 
@@ -2093,6 +2164,27 @@ def main(argv: list[str] | None = None) -> int:
                 elsewhere_payload = None
         if elsewhere_payload is not None:
             payload, exit_code = elsewhere_payload, 1
+        elif (
+            isinstance(error, host_config.HostConfigError)
+            and _authority_record_exists_for_current_instance()
+        ):
+            # The authority record is present but the policy could not be
+            # loaded from it (corrupt, open ACL, or registrations diverging
+            # from the record). Diagnose anyway so the DAEMON_AUTHORITY_*
+            # finding and its remedy reach the operator instead of a bare
+            # diagnostic_failure.
+            try:
+                source_kwargs: dict[str, object] = {}
+                if args.item is not None:
+                    source_kwargs["item"] = args.item
+                if args.policy is not None:
+                    source_kwargs["renewal_policy_path"] = args.policy
+                sources = default_sources(None, **source_kwargs)  # type: ignore[arg-type]
+                payload, exit_code = execute(
+                    sources=sources, require_clean=args.require_clean
+                )
+            except Exception:
+                payload, exit_code = _diagnostic_failure("daemon_policy", error), 2
         else:
             payload, exit_code = _diagnostic_failure("daemon_policy", error), 2
     else:
