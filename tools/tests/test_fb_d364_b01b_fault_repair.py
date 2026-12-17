@@ -457,11 +457,14 @@ class AutoRepairConditionTests(unittest.TestCase):
     def test_condition_1_operation_not_grant_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             fixture = DaemonFixture(
-                Path(root), marker=_grant_fault_marker(operation="release")
+                Path(root),
+                marker=_grant_fault_marker(
+                    operation="release", failure="release_audit_stalled"
+                ),
             )
             verdict = fixture.verdict()
             self.assertFalse(verdict["eligible"])
-            self.assertEqual(verdict["reason"], "operation_not_grant")
+            self.assertEqual(verdict["reason"], "release_failure_not_auto")
 
     def test_condition_2_a_live_lease_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as root:
@@ -1706,6 +1709,7 @@ class RoundTwoCrashRepairedTests(unittest.TestCase):
             # evidencia del marcador recuperado no puede colisionar.
             recovered_marker = store2.load_with_sha()[0]
             self.assertIsNotNone(recovered_marker)
+            assert recovered_marker is not None
             self.assertEqual(recovered_marker["failure"], "repair_failed")
             writer2.write_once(
                 f"{fault_id}:auto",
@@ -1716,6 +1720,7 @@ class RoundTwoCrashRepairedTests(unittest.TestCase):
                     "decision": "eligible",
                     "fault_id": fault_id,
                     "actor": "auto",
+                    "operation": recovered_marker.get("operation"),
                     "conditions": list(coordination_auto_repair.CONDITIONS),
                     "previous_fault": loopback._previous_fault_evidence(
                         recovered_marker

@@ -1409,10 +1409,15 @@ class IdleWardenTest(unittest.TestCase):
     def test_warning_query_transport_failure(self) -> None:
         self._assert_warning_failed(enqueue_status=500)
 
-    def test_warning_no_players(self) -> None:
-        self._assert_warning_failed(
-            scripts={"query_all_players": {"ok": True, "players": []}}
-        )
+    def test_warning_no_players_countdowns_without_blocking(self) -> None:
+        self.abandon()
+        self.bridge.scripts["query_all_players"] = {"ok": True, "players": []}
+        self.phases.append(self.on_exit)
+        self.assertEqual(self.drive(), "orderly")
+        self.assertEqual(self.commands(), ["query_all_players", "query_all_players"])
+        self.assertNotIn("notify_players", self.commands())
+        self.assertEqual(self.lifecycle._warning_blocked_until, {})
+        self.assert_retired("orderly")
 
     def test_warning_notify_not_ok(self) -> None:
         self._assert_warning_failed(

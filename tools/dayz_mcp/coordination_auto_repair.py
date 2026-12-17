@@ -15,13 +15,19 @@ is no second implementation to drift.
 
 The seven conditions (all of them, and only the daemon checks them):
 
-1. ``operation == "grant"`` -- a release or a handoff keeps its human.
+1. ``operation == "grant"``, or (d0f4) ``operation == "release"`` with
+   ``failure == "audit_failed"``: a release keeps its human for any other
+   failure. A release only lost accounting lines, so its own conditions keep
+   the lease, the box claim and ownership strict while letting the ownerless
+   RUNNING_IDLE run it left behind stay in the box.
 2. the fault's lease is not live: no active, releasing or granting lease, and
    no pending command for the fault's client session.
-3. the fault's client session has no live run in the manifest.
-4. the box is empty: `ProcessLifecycle.box_occupancy()` says so (managed runs,
-   foreign DayZ, and an unknown scan all read occupied) and the shared box
-   queue has no claim in flight.
+3. a grant's client session has no live run in the manifest; a release has no
+   registered run that still carries an owner (the ownerless run stays).
+4. the box is empty for a grant (managed runs, foreign DayZ, and an unknown
+   scan all read occupied) and the shared box queue has no claim in flight.
+   For a release the box may hold the ownerless RUNNING_IDLE run; a claim, a
+   foreign holder, any other run or an unknown scan still blocks.
 5. ``SESSION_TTL_S`` plus ``AUTO_REPAIR_MARGIN_S`` have elapsed since
    ``armed_at_utc``.
 6. the coordination snapshot on disk is the coordinator's own revision, so the
@@ -91,6 +97,20 @@ CONDITIONS = (
     "pending_commands_zero",
     "no_live_session_run",
     "box_empty",
+    "ttl_and_margin_elapsed",
+    "snapshot_revision_expected",
+    "wal_marker_coherent",
+)
+
+# d0f4: a release that only lost audit lines is accounting, not ownership. Its
+# run may still be sitting ownerless RUNNING_IDLE in the box, so the box is
+# allowed to hold it; any owned run, a claim or an unreadable box still blocks.
+RELEASE_CONDITIONS = (
+    "operation_release",
+    "lease_not_active",
+    "pending_commands_zero",
+    "no_owned_run",
+    "box_release_safe",
     "ttl_and_margin_elapsed",
     "snapshot_revision_expected",
     "wal_marker_coherent",
@@ -205,6 +225,90 @@ def _box_blocker(state: Any, coordinator: Any, *, fresh: bool = False) -> str | 
     return None
 
 
+def _release_owned_run_blocker(state: Any) -> str | None:
+    """Release repair: every registered run must be ownerless.
+
+    The run a release left behind is normally ``RUNNING_IDLE`` with no owner
+    and is kept intact. A run still carrying ``owner_session_id`` or
+    ``owner_lease_id`` means another holder never let go: block.
+    """
+
+    lifecycle = getattr(state, "lifecycle", None)
+    manifest = getattr(lifecycle, "manifest", None)
+    if manifest is None:
+        return "runs_unknown"
+    try:
+        runs = manifest.list_runs()
+    except Exception:
+        return "runs_unknown"
+    if not isinstance(runs, (list, tuple)):
+        return "runs_unknown"
+    for run in runs:
+        if (
+            getattr(run, "owner_session_id", None) is not None
+            or getattr(run, "owner_lease_id", None) is not None
+        ):
+            return "release_run_still_owned"
+    return None
+
+
+def _release_box_blocker(
+    state: Any, coordinator: Any, *, fresh: bool = False
+) -> str | None:
+    """Release repair: only an ownerless RUNNING_IDLE run may occupy the box.
+
+    Unlike a grant repair, the box does not have to be empty: the released
+    run stays alive and untouched. Anything else occupying it, a claim or an
+    unreadable scan still fails closed.
+    """
+
+    lifecycle = getattr(state, "lifecycle", None)
+    reader = getattr(lifecycle, "box_occupancy", None)
+    if not callable(reader):
+        return "box_unknown"
+    try:
+        box = reader(now=time.time()) if fresh else reader()
+    except Exception:
+        return "box_unknown"
+    if not isinstance(box, dict):
+        return "box_unknown"
+    claim_reader = getattr(coordinator, "box_claim_readonly", None)
+    if not callable(claim_reader):
+        return "box_unknown"
+    try:
+        claimed = claim_reader()
+    except Exception:
+        return "box_unknown"
+    if claimed is None:
+        return "box_unknown"
+    if claimed:
+        return "box_claimed"
+    if box.get("scan_known") is not True or box.get("port_scan_known") is not True:
+        return "box_unknown"
+    foreign = box.get("foreign")
+    if not isinstance(foreign, list):
+        return "box_unknown"
+    if foreign:
+        return "box_occupied"
+    occupied = box.get("occupied")
+    if occupied is False:
+        return None
+    if occupied is not True:
+        return "box_unknown"
+    runs = box.get("runs")
+    if not isinstance(runs, list) or not runs:
+        return "box_unknown"
+    for row in runs:
+        if not isinstance(row, dict):
+            return "box_unknown"
+        if row.get("state") != "RUNNING_IDLE":
+            return "box_occupied"
+        owner = row.get("owner_session")
+        if owner not in (None, ""):
+            return "release_run_still_owned"
+    return None
+
+
 def _verdict(
     eligible: bool,
     reason: str,
@@ -295,8 +399,13 @@ def auto_repair_verdict(
     if not isinstance(fault_id, str) or not fault_id:
         return _verdict(False, "fault_id_missing", fault_id=None)
 
-    # 1. only a grant that never published a usable turn.
-    if fault.get("operation") != "grant":
+    # 1. a grant that never published a usable turn, or (d0f4) a release
+    # whose only failure was writing its audit lines.
+    operation = fault.get("operation")
+    if operation == "release":
+        if fault.get("failure") != "audit_failed":
+            return _verdict(False, "release_failure_not_auto", fault_id=fault_id)
+    elif operation != "grant":
         return _verdict(False, "operation_not_grant", fault_id=fault_id)
 
     # 7. the durable marker must be the same fault and resumable.
@@ -309,6 +418,11 @@ def auto_repair_verdict(
         not isinstance(marker, dict)
         or marker.get("fault_id") != fault_id
         or marker.get("state") not in resumable_states
+        or marker.get("operation") != operation
+        or (
+            operation == "release"
+            and marker.get("failure") != "audit_failed"
+        )
     ):
         return _verdict(False, "wal_marker_incoherent", fault_id=fault_id)
 
@@ -361,20 +475,34 @@ def auto_repair_verdict(
     if pending_reason is not None:
         return _verdict(False, pending_reason, fault_id=fault_id)
 
-    # 3. no run of that session is alive.
-    live = _live_runs(state, session_id)
-    if live is None:
-        return _verdict(False, "runs_unknown", fault_id=fault_id)
-    if live:
-        return _verdict(False, "session_run_alive", fault_id=fault_id)
+    if operation == "release":
+        # 3. releases keep their run: no registered run may still be owned,
+        # and the run table must be readable.
+        owned_reason = _release_owned_run_blocker(state)
+        if owned_reason is not None:
+            return _verdict(False, owned_reason, fault_id=fault_id)
+        # 4. the box may hold the ownerless RUNNING_IDLE run; a claim, a
+        # foreign holder or an unknown scan still blocks.
+        box_reason = _release_box_blocker(state, coordinator, fresh=fresh)
+        if box_reason is not None:
+            return _verdict(False, box_reason, fault_id=fault_id)
+        conditions = list(RELEASE_CONDITIONS)
+    else:
+        # 3. no run of that session is alive.
+        live = _live_runs(state, session_id)
+        if live is None:
+            return _verdict(False, "runs_unknown", fault_id=fault_id)
+        if live:
+            return _verdict(False, "session_run_alive", fault_id=fault_id)
 
-    # 4. the box is empty and nothing claimed it.
-    box_reason = _box_blocker(state, coordinator, fresh=fresh)
-    if box_reason is not None:
-        return _verdict(False, box_reason, fault_id=fault_id)
+        # 4. the box is empty and nothing claimed it.
+        box_reason = _box_blocker(state, coordinator, fresh=fresh)
+        if box_reason is not None:
+            return _verdict(False, box_reason, fault_id=fault_id)
+        conditions = list(CONDITIONS)
 
     return _verdict(
-        True, "eligible", fault_id=fault_id, in_s=0, conditions=list(CONDITIONS)
+        True, "eligible", fault_id=fault_id, in_s=0, conditions=conditions
     )
 
 
@@ -458,7 +586,13 @@ def maybe_repair(
     )
     if status == 200 and payload.get("repaired") is True:
         if callable(log):
-            log(f"AUTO_REPAIR: repaired {fault_id} ({', '.join(CONDITIONS)})")
+            conditions = verdict.get("conditions")
+            names = (
+                ", ".join(str(item) for item in conditions)
+                if isinstance(conditions, (list, tuple))
+                else ""
+            )
+            log(f"AUTO_REPAIR: repaired {fault_id} ({names})")
         return {**verdict, "repaired": True, "reason": "repaired"}
     reason = payload.get("reason")
     if not isinstance(reason, str) or not reason:

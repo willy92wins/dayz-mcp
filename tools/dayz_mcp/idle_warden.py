@@ -74,6 +74,17 @@ def _player_uids(result: object) -> list[str] | None:
     return uids
 
 
+def _empty_players_response(result: object) -> bool:
+    """True only for a successful query that listed zero players."""
+
+    if not isinstance(result, dict) or result.get("ok") is False:
+        return False
+    if result.get("error"):
+        return False
+    players = result.get("players")
+    return isinstance(players, list) and not players
+
+
 def _notify_ok(result: object) -> bool:
     """True only for a confirmed notify: ok true or integer 1, and no error."""
 
@@ -188,12 +199,20 @@ class IdleWarden:
         self._closed = False
         self._adoption_started = False
         self._reap_blockers: tuple[str, ...] = ()
+        # True while this cycle skipped the warning because the bound server
+        # named zero players; _close re-queries once before closing.
+        self._no_players = False
+        # Server binding seen by _warn; a drift during the countdown refuses
+        # the close when the zero-player path re-checks the binding.
+        self._warn_pin: tuple[str, str, str] | None = None
         # Lease id whose cleanup the coordinator still owns. Not a token:
         # the thread does not retry release, and stop does not wait for it.
         self.cleanup_pending_lease_id: str | None = None
 
     def run_once(self) -> str:
         self._adoption_started = False
+        self._no_players = False
+        self._warn_pin = None
         try:
             return self._cycle()
         finally:
@@ -319,7 +338,7 @@ class IdleWarden:
             return self._close(run_id)
         self.lifecycle.mark_closing(run_id)
         warned = self._warn(run_id)
-        if warned != "ok":
+        if warned not in {"ok", "no_players_to_warn"}:
             return warned
         return self._countdown(run_id)
 
@@ -333,9 +352,22 @@ class IdleWarden:
         pin = self._pin(run_id)
         if pin is None:
             return self._warning_failed(run_id, "binding_unavailable")
+        self._warn_pin = pin
         queried = self._bridge("query_all_players", {})
         uids = _player_uids(queried)
         if not uids:
+            if _empty_players_response(queried):
+                # A pinned server answered with zero players: nobody is inside
+                # to warn. There is no failed warning to retry; keep the
+                # normal countdown (all its checks still run) and tell the
+                # close path to re-query once more before posting WM_CLOSE.
+                self._no_players = True
+                self.log(f"WARDEN: {run_id} warning_skipped: no_players_to_warn")
+                self.lifecycle.audit_idle_timeout(
+                    self.client, run_id, "warning_skipped", "no_players_to_warn"
+                )
+                self._hook("warning_skipped")
+                return "no_players_to_warn"
             detail = "query_timeout" if queried is None else "no_players"
             if isinstance(queried, dict) and queried.get("error"):
                 detail = "query_error"
@@ -406,6 +438,10 @@ class IdleWarden:
         current = self.lifecycle.registered_identities(run_id)
         if current != self._baseline:
             return self._fail(run_id, "process_changed")
+        if self._no_players:
+            recheck = self._recheck_players_before_close(run_id)
+            if recheck is not None:
+                return recheck
         self.lifecycle.arm_idle_retirement(run_id, "orderly")
         off = self._switch_off(run_id)
         if off is not None:
@@ -844,6 +880,32 @@ class IdleWarden:
         except OSError:
             return
 
+    def _recheck_players_before_close(self, run_id: str) -> str | None:
+        """One more query before closing a run that had zero players.
+
+        Someone may have joined, or the bridge link may have recovered while
+        the countdown ran. Players now present abort without closing so the
+        next cycle warns normally; a failed or changed query keeps the
+        warning_failed retry because it cannot prove the box is empty.
+        """
+
+        pin = self._pin(run_id)
+        if pin is None:
+            return self._warning_failed(run_id, "binding_unavailable")
+        if self._warn_pin is not None and pin != self._warn_pin:
+            return self._warning_failed(run_id, "binding_changed")
+        queried = self._bridge("query_all_players", {})
+        if _player_uids(queried):
+            return self._abort(run_id)
+        if _empty_players_response(queried):
+            if self._pin(run_id) != pin:
+                return self._warning_failed(run_id, "binding_changed")
+            return None
+        detail = "query_timeout" if queried is None else "no_players"
+        if isinstance(queried, dict) and queried.get("error"):
+            detail = "query_error"
+        return self._warning_failed(run_id, detail)
+
     def _warning_failed(self, run_id: str, detail: str) -> str:
         previous = self.lifecycle.ownerless_since(run_id)
         self._clear_closing()
@@ -854,9 +916,10 @@ class IdleWarden:
             previous = self.wall() - RUN_IDLE_CUT_S
         self.lifecycle.restore_ownerless_since(run_id, previous)
         self.lifecycle.block_warning(
-            run_id, max(self.wall(), time.time()) + WARNING_RETRY_S
+            run_id,
+            max(self.wall(), time.time()) + WARNING_RETRY_S,
+            detail,
         )
-        _ = detail
         return "warning_failed"
 
     def _abort(self, run_id: str) -> str:

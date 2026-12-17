@@ -130,6 +130,10 @@ _COORDINATION_FAULT_PROCESS_LOCK = threading.Lock()
 # Everything else (snapshot_failed, fault_marker_missing, fault_store_unreadable,
 # repair_failed, terminal_transition_failed, release_audit_stalled) is a
 # synthetic/corruption/lost-WAL fault or a release: a human with admin_cli.
+# d0f4: a release whose terminal audit failed latches failure=audit_failed,
+# which is in this allowlist, but only the release-specific policy in
+# coordination_auto_repair may admit it (operation=release + audit_failed);
+# any other release failure keeps its human.
 AUTO_REPAIRABLE_FAILURES = frozenset(
     {
         "audit_failed",

@@ -21,7 +21,7 @@ from collections import deque
 from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping, TypeVar
@@ -954,6 +954,7 @@ class _BoxSnapshot:
     launcher_request: Mapping[str, float] = field(default_factory=dict)
     closing_runs: frozenset[str] = field(default_factory=frozenset)
     warning_blocked: Mapping[str, float] = field(default_factory=dict)
+    warning_detail: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1141,6 +1142,8 @@ def _use_projection(
     fields: dict[str, object] = {
         "use_state": None,
         "use_reason": None,
+        "use_detail": None,
+        "retry_at_utc": None,
         "idle_s": None,
         "human_input_age_s": None,
         "launched_by": dict(launcher) if launcher is not None else None,
@@ -1223,6 +1226,25 @@ def _use_projection(
     ):
         reason = "warning_failed"
     if reason is not None:
+        if reason == "warning_failed":
+            detail = snapshot.warning_detail.get(run.run_id)
+            if isinstance(detail, str) and detail:
+                fields["use_detail"] = detail
+            if (
+                isinstance(blocked_until, (int, float))
+                and not isinstance(blocked_until, bool)
+                and math.isfinite(float(blocked_until))
+            ):
+                try:
+                    fields["retry_at_utc"] = (
+                        datetime.fromtimestamp(
+                            float(blocked_until), tz=timezone.utc
+                        )
+                        .isoformat()
+                        .replace("+00:00", "Z")
+                    )
+                except (OverflowError, OSError, ValueError):
+                    pass
         fields["use_state"] = "idle_waiting"
         fields["use_reason"] = reason
         return fields
@@ -2790,6 +2812,7 @@ class ProcessLifecycle:
         self._launcher_request_at: dict[tuple[str, str], float] = {}
         self._closing_runs: set[tuple[str, str]] = set()
         self._warning_blocked_until: dict[tuple[str, str], float] = {}
+        self._warning_detail: dict[tuple[str, str], str] = {}
         self._idle_retirement: dict[str, str] = {}
         self._input_attributor = InputAttributor(bridge_s=INPUT_SIGNAL_STALE_S)
         self._input_good_at: float | None = None
@@ -9886,9 +9909,16 @@ class ProcessLifecycle:
             self._closing_runs.discard(self._activity_key(run_id))
             self._bump_box_revision_locked()
 
-    def block_warning(self, run_id: str, until: float) -> None:
+    def block_warning(
+        self, run_id: str, until: float, detail: str | None = None
+    ) -> None:
+        key = self._activity_key(run_id)
         with self._activity_lock:
-            self._warning_blocked_until[self._activity_key(run_id)] = float(until)
+            self._warning_blocked_until[key] = float(until)
+            if isinstance(detail, str) and detail:
+                self._warning_detail[key] = detail
+            else:
+                self._warning_detail.pop(key, None)
             self._bump_box_revision_locked()
 
     def arm_idle_retirement(self, run_id: str, decision: str) -> None:
@@ -10439,6 +10469,7 @@ class ProcessLifecycle:
         Mapping[str, float],
         frozenset[str],
         Mapping[str, float],
+        Mapping[str, str],
     ]:
         """Copy the use clocks. Caller holds _activity_lock."""
 
@@ -10497,6 +10528,11 @@ class ProcessLifecycle:
             for (gen, run_id), stamp in self._warning_blocked_until.items()
             if gen == generation
         }
+        warning_detail = {
+            run_id: text
+            for (gen, run_id), text in self._warning_detail.items()
+            if gen == generation
+        }
         return (
             generation,
             MappingProxyType(activity),
@@ -10512,6 +10548,7 @@ class ProcessLifecycle:
             MappingProxyType(launcher_request),
             closing,
             MappingProxyType(warning_blocked),
+            MappingProxyType(warning_detail),
         )
 
     def _snapshot_from_clocks(
@@ -10535,6 +10572,7 @@ class ProcessLifecycle:
             Mapping[str, float],
             frozenset[str],
             Mapping[str, float],
+            Mapping[str, str],
         ],
     ) -> _BoxSnapshot:
         (
@@ -10552,6 +10590,7 @@ class ProcessLifecycle:
             launcher_request,
             closing,
             warning_blocked,
+            warning_detail,
         ) = clocks
         return _BoxSnapshot(
             clock=clock,
@@ -10572,6 +10611,7 @@ class ProcessLifecycle:
             launcher_request=launcher_request,
             closing_runs=closing,
             warning_blocked=warning_blocked,
+            warning_detail=warning_detail,
         )
 
     def _adoption_marker_path(self) -> Path | None:

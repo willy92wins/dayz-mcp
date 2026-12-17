@@ -3329,7 +3329,13 @@ class SessionCoordinator:
             fault = self._audit_fault
             if fault is None or fault.get("fault_id") != fault_id:
                 return "fault_changed"
-            if fault.get("operation") != "grant":
+            operation = fault.get("operation")
+            if operation == "release":
+                # d0f4: only a release whose terminal audit failed is
+                # accounting. Any other release failure keeps its operator.
+                if fault.get("failure") != "audit_failed":
+                    return "release_failure_not_auto"
+            elif operation != "grant":
                 return "operation_not_grant"
             # P1-2: the same allowlist/identity the verdict uses, read again
             # here so a direct caller cannot repair a synthetic or lost-WAL
@@ -3346,7 +3352,10 @@ class SessionCoordinator:
                 or self._grant_inflight is not None
             ):
                 return "lease_active"
-            if self._handoff_pending:
+            # A release leaves handoff_pending set until its terminal audit
+            # finishes; finalize_audit_repair clears it. A grant keeps its
+            # block.
+            if self._handoff_pending and operation != "release":
                 return "handoff_pending"
             expected = self._revision + 1
             if persisted_revision is None or persisted_revision != expected - 1:
@@ -3371,13 +3380,17 @@ class SessionCoordinator:
             fault = self._audit_fault
             if fault is None:
                 return False
-            if fault.get("operation") != "grant":
+            operation = fault.get("operation")
+            if operation == "release":
+                if fault.get("failure") != "audit_failed":
+                    return False
+            elif operation != "grant":
                 return False
             if (
                 self._active is not None
                 or self._releasing is not None
                 or self._grant_inflight is not None
-                or self._handoff_pending
+                or (self._handoff_pending and operation != "release")
             ):
                 return False
             marker = self._wal_marker

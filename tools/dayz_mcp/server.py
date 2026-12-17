@@ -623,11 +623,21 @@ def _audit_fault_next_step(status: dict[str, Any]) -> str | None:
         return None
     fault_id = fault.get("fault_id")
     name = fault_id if isinstance(fault_id, str) and fault_id else "unknown"
+    raw_operation = fault.get("operation")
+    operation = (
+        raw_operation
+        if isinstance(raw_operation, str) and raw_operation
+        else "unknown"
+    )
     verdict = status.get("audit_fault_auto_repair")
     if isinstance(verdict, dict):
         if verdict.get("eligible") is True:
+            if operation == "release":
+                detail = "operation=release, no active lease and no owned run"
+            else:
+                detail = f"operation={operation}, box empty"
             return (
-                f"Coordination audit fault {name} (operation=grant, box empty): the "
+                f"Coordination audit fault {name} ({detail}): the "
                 "daemon repairs it by itself on the next daemon tick; keep polling "
                 "session_status and do not run admin_cli."
             )
@@ -639,11 +649,21 @@ def _audit_fault_next_step(status: dict[str, Any]) -> str | None:
         ):
             return (
                 f"Coordination audit fault {name} is repaired by itself in {in_s} s "
-                "(the grant's TTL plus the daemon's margin); keep polling "
+                "(the operation's TTL plus the daemon's margin); keep polling "
                 "session_status and do not run admin_cli."
             )
+    reason = verdict.get("reason") if isinstance(verdict, dict) else None
+    reason_text = (
+        f", reason={reason}"
+        if isinstance(reason, str) and reason
+        else ""
+    )
     return (
-        f"Coordination audit fault {name} needs a human: no automatic repair applies. "
+        f"Coordination audit fault {name} (operation={operation}{reason_text}) needs "
+        "the operator: the daemon repairs unattended only a grant with no live lease "
+        "and an empty box, or a release that only lost its audit lines "
+        "(operation=release, failure=audit_failed) with no active lease, no owned run "
+        "and no box claim. "
         "From tools/, in an interactive console (admin_cli refuses without a TTY), run "
         'python -m dayz_mcp.admin_cli --daemon-policy normal audit-repair --reason '
         f'"audit fault repair" and type REPAIR {name} when asked.'

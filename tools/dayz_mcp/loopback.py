@@ -12114,6 +12114,7 @@ def _repair_coordination_audit_fault_locked(
                         "decision": "eligible",
                         "fault_id": fault_id,
                         "actor": "auto",
+                        "operation": marker.get("operation"),
                         "conditions": list(auto_evidence.get("conditions") or ()),
                         "previous_fault": _previous_fault_evidence(marker),
                     },
