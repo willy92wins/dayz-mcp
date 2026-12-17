@@ -1,7 +1,7 @@
 # Quickstart
 
 Install DayZ-MCP from the Steam Workshop item and the v1.6 GitHub release, in
-five steps, and have an agent read live state out of your server. An AI agent
+five steps, and check the installation and connectivity from your agent. An AI agent
 can follow [llms-install.md](llms-install.md), which carries the exact commands;
 this page is the short form. The clone (development) path is in
 [Development install from a clone](#development-install-from-a-clone) below and
@@ -28,13 +28,22 @@ retail `DayZServer`), copy `Keys\DayZ_MCP.bikey` from that folder into the
 server's `keys` folder.
 
 **2 — Install uv and the v1.6 release** into a persistent venv outside any clone.
-The `## Commands` block in [llms-install.md](llms-install.md) is the full recipe:
-uv from winget, the release assets with `SHA256SUMS.txt` checked, the venv created
-with Python's `venv` module, `uv pip install --require-hashes`, and
-`dayz-mcp.exe setup --json`.
+The two `## Commands` blocks in [llms-install.md](llms-install.md) are the full
+recipe: block 1 installs uv from winget and Python 3.14; block 2 downloads the
+release assets with `SHA256SUMS.txt` checked, creates the venv with Python's `venv`
+module, runs `uv pip install --require-hashes`, compares the installed
+`VERSION.json` and runs `dayz-mcp.exe setup --json`. Each block stops at the first
+error.
 
-**3 — Run setup** from that venv's `Scripts` folder with the person's folders:
-`.\dayz-mcp.exe setup --json --server-profiles "<server profiles>" --client-profiles "<client profiles>"`.
+**3 — Run setup** from that venv's `Scripts` folder with the person's folders.
+Strip a trailing backslash from both paths first (`.TrimEnd('\')`): PowerShell 5.1
+drops the closing quote of `"C:\Profile With Space\client\"` and passes `client"`,
+which ends in `profiles_missing` or an argument error.
+```powershell
+$ServerProfiles = "<server profiles>".TrimEnd('\')
+$ClientProfiles = "<client profiles>".TrimEnd('\')
+.\dayz-mcp.exe setup --json --server-profiles $ServerProfiles --client-profiles $ClientProfiles
+```
 It checks the Workshop PBO against the wheel's `VERSION.json`, writes
 `dayz_mcp.json` into both folders, pins the native CLIs and registers the server.
 Its JSON returns `mod_arg`, `server_profiles_arg` and `client_profiles_arg`.
@@ -46,17 +55,19 @@ Restart the MCP client after it succeeds.
 To load the addon only on the server, see [docs/SERVERMOD.md](docs/SERVERMOD.md)
 (`-serverMod=`).
 
-**5 — Check it.** Call `session_status` (it starts the daemon) and run the
+**5 — Check the installation and connectivity.** This does not read live game
+state. Call `session_status` (it starts the daemon and answers) and run the
 read-only doctor from the venv's `Scripts` folder:
 `.\dayz-mcp.exe doctor --daemon-policy normal --json`. Then call `bridge_status`:
 a game started by hand is not bound to a run, so it reports `ready.ready` false
 with `reason` `legacy_unbound`, and mutating calls are refused with
-`legacy_unbound`. That is expected today; binding a hand-launched game needs
-`dayz_test_run`, which `setup` does not prepare yet. Other reasons are `no_run`
-(no server seen), `server_poll_stale` (mod loaded but not polling — check
-`dayz_mcp.json` landed in the profiles folder the server actually uses) and
-`version_mismatch` (the Workshop item and the wheel are different releases; run
-`setup --json` again and follow its `remedy`).
+`legacy_unbound`; that still confirms the daemon is up and where the server's poll
+stands. That is expected today; reading live state (players, logs) needs a run
+started by `dayz_test_run`, which `setup` does not prepare yet and comes in a
+later step. Other reasons are `no_run` (no server seen), `server_poll_stale` (mod
+loaded but not polling — check `dayz_mcp.json` landed in the profiles folder the
+server actually uses) and `version_mismatch` (the Workshop item and the wheel are
+different releases; run `setup --json` again and follow its `remedy`).
 
 ## Development install from a clone
 

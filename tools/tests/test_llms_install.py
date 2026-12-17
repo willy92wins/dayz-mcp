@@ -247,7 +247,7 @@ def _extract_fenced_blocks(
 class LlmsInstallDocsTest(unittest.TestCase):
     """llms-install.md, its pointers, and docs/RELEASE.md must match the tree."""
 
-    def _commands_block(self) -> tuple[str, list[str]]:
+    def _commands_blocks(self) -> list[tuple[str, list[str]]]:
         section = _extract_h2_section(
             _read("llms-install.md"), "## Commands", doc_name="llms-install.md"
         )
@@ -256,29 +256,177 @@ class LlmsInstallDocsTest(unittest.TestCase):
         )
         self.assertEqual(
             len(blocks),
-            1,
-            "llms-install.md '## Commands' section must contain exactly 1 fenced "
-            f"code block, found {len(blocks)}",
+            2,
+            "llms-install.md '## Commands' section must contain exactly 2 fenced "
+            "code blocks (block 1: uv + Python 3.14; block 2: release assets, venv "
+            f"and setup), found {len(blocks)}",
         )
-        return blocks[0]
+        return blocks
 
     def _commands_block_text(self) -> str:
-        _opener, body = self._commands_block()
-        return "\n".join(body)
-
-    def test_commands_section_has_one_powershell_block_with_bounded_lines(self) -> None:
-        opener, body = self._commands_block()
-        self.assertEqual(
-            opener,
-            "```powershell",
-            "llms-install.md '## Commands' block opener is "
-            f"{opener!r}; expected '```powershell'",
+        return "\n".join(
+            "\n".join(body) for _opener, body in self._commands_blocks()
         )
-        non_empty = [line for line in body if line.strip()]
+
+    def test_commands_section_has_bounded_powershell_blocks(self) -> None:
+        blocks = self._commands_blocks()
+        for index, (opener, body) in enumerate(blocks, start=1):
+            with self.subTest(block=index):
+                self.assertEqual(
+                    opener,
+                    "```powershell",
+                    f"llms-install.md '## Commands' block {index} opener is "
+                    f"{opener!r}; expected '```powershell'",
+                )
+                non_empty = [line for line in body if line.strip()]
+                self.assertTrue(
+                    1 <= len(non_empty) <= 20,
+                    f"llms-install.md '## Commands' block {index} has "
+                    f"{len(non_empty)} non-empty lines; expected between 1 and 20",
+                )
+
+    def test_commands_blocks_stop_on_first_error(self) -> None:
+        block_text = self._commands_block_text()
+        self.assertIn(
+            "$ErrorActionPreference = 'Stop'",
+            block_text,
+            "llms-install.md '## Commands' blocks must set "
+            "$ErrorActionPreference = 'Stop'",
+        )
+        for index, (_opener, body) in enumerate(self._commands_blocks(), start=1):
+            joined = "\n".join(body)
+            with self.subTest(block=index):
+                self.assertIn(
+                    "& {",
+                    joined,
+                    f"block {index} must be wrapped in '& {{ ... }}' so a block "
+                    "pasted into a console aborts on the first throw instead of "
+                    "running the next pasted line",
+                )
+                self.assertTrue(
+                    joined.rstrip().endswith("}"),
+                    f"block {index} must close its '& {{ ... }}' wrapper",
+                )
+
+    def test_every_native_command_checks_last_exit_code(self) -> None:
+        native_invocations = (
+            re.compile(r"\bwinget\s+install\b"),
+            re.compile(r"\buv\s+python\s+(?:install|find)\b"),
+            re.compile(r"\buv\s+pip\s+install\b"),
+            re.compile(r"&\s*\$Python\b"),
+            re.compile(r'&\s*"\$Venv\\Scripts\\dayz-mcp\.exe"\s+setup\b'),
+        )
+        found = 0
+        for index, (_opener, body) in enumerate(self._commands_blocks(), start=1):
+            non_empty = [line for line in body if line.strip()]
+            for pos, line in enumerate(non_empty):
+                match = None
+                for pattern in native_invocations:
+                    candidate = pattern.search(line)
+                    if candidate and (match is None or candidate.start() < match.start()):
+                        match = candidate
+                if match is None:
+                    continue
+                found += 1
+                tail = line[match.end() :]
+                next_line = non_empty[pos + 1] if pos + 1 < len(non_empty) else ""
+                with self.subTest(block=index, line=line.strip()):
+                    self.assertTrue(
+                        "if ($LASTEXITCODE" in tail
+                        or "if ($LASTEXITCODE" in next_line,
+                        "native command is not followed by an explicit "
+                        f"$LASTEXITCODE check: {line.strip()!r}",
+                    )
+        self.assertGreaterEqual(
+            found,
+            6,
+            "expected at least 6 native invocations in the '## Commands' blocks "
+            "(winget, uv python install, uv python find, python -m venv, "
+            f"uv pip install, dayz-mcp.exe setup); found {found}",
+        )
+
+    def test_installed_version_json_is_compared_before_setup(self) -> None:
+        block_text = self._commands_block_text()
+        check_pos = block_text.find(
+            'Get-FileHash "$Venv\\Lib\\site-packages\\dayz_mcp\\VERSION.json"'
+        )
+        self.assertNotEqual(
+            check_pos,
+            -1,
+            "llms-install.md '## Commands' must compare the installed "
+            "$Venv\\Lib\\site-packages\\dayz_mcp\\VERSION.json with the "
+            "downloaded one before running setup",
+        )
+        setup_pos = block_text.find('dayz-mcp.exe" setup --json')
+        self.assertNotEqual(setup_pos, -1)
+        self.assertLess(
+            check_pos,
+            setup_pos,
+            "the VERSION.json comparison must run before 'setup'",
+        )
+
+    def test_setup_is_invoked_by_absolute_venv_path(self) -> None:
+        block_text = self._commands_block_text()
+        self.assertIn(
+            '& "$Venv\\Scripts\\dayz-mcp.exe" setup --json',
+            block_text,
+            "the recipe must invoke setup by the venv's absolute dayz-mcp.exe path",
+        )
+        self.assertNotIn(
+            'cd "$Venv\\Scripts"',
+            block_text,
+            "the recipe must not cd into Scripts and rely on a relative dayz-mcp.exe",
+        )
+        self.assertNotIn(".\\dayz-mcp.exe setup", block_text)
+
+    def test_profile_paths_trim_trailing_backslash(self) -> None:
+        block_text = self._commands_block_text()
+        for variable in ("$ServerProfiles", "$ClientProfiles"):
+            with self.subTest(variable=variable):
+                self.assertRegex(
+                    block_text,
+                    rf"{re.escape(variable)}\s*=\s*\"[^\"]*\"\.TrimEnd\('\\'\)",
+                    "llms-install.md must strip a trailing backslash from "
+                    f"{variable} with .TrimEnd('\\') before passing it to setup "
+                    "(PowerShell 5.1 drops the closing quote of a path ending "
+                    'in a backslash and delivers client")',
+                )
+
+    def test_quickstart_public_steps_do_not_promise_game_reads(self) -> None:
+        body = _read("QUICKSTART.md")
+        public, separator, _clone = body.partition(
+            "## Development install from a clone"
+        )
         self.assertTrue(
-            1 <= len(non_empty) <= 20,
-            "llms-install.md '## Commands' powershell block has "
-            f"{len(non_empty)} non-empty lines; expected between 1 and 20",
+            separator,
+            "QUICKSTART.md lost the '## Development install from a clone' heading",
+        )
+        self.assertNotRegex(
+            public,
+            r"(?i)have an agent read live state|read live state (?:out of|from) your server",
+            "the public Quickstart must not promise live game-state reads",
+        )
+        self.assertIn(
+            "**5 — Check the installation and connectivity.**",
+            public,
+            "Quickstart step 5 must be presented as an installation and "
+            "connectivity check",
+        )
+        self.assertNotIn("**5 — Check it.**", public)
+        self.assertNotRegex(
+            public,
+            r"ready\.ready`?\s*(?:is\s*)?`?true",
+            "the public Quickstart must not promise ready.ready true",
+        )
+        step5 = public[public.index("**5 —") :]
+        self.assertIn("legacy_unbound", step5)
+        self.assertIn("dayz_test_run", step5)
+        self.assertRegex(step5, r"(?i)does not read live game")
+        self.assertIn(
+            "TrimEnd('\\')",
+            body,
+            "Quickstart step 3 must also strip a trailing backslash from the "
+            "profile paths before calling setup",
         )
 
     def test_commands_block_is_the_release_wheel_path(self) -> None:

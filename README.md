@@ -99,7 +99,9 @@ not ready, `reason` names the cause: `no_run` (no server seen), `server_poll_sta
 (mod loaded but not polling — check `dayz_mcp.json` landed in the profiles folder the
 server actually uses), `legacy_unbound` (a game launched by hand: its poll has no
 `inst=`, so it is not bound to a run and mutations are refused), or
-`version_mismatch` (repack the PBO).
+`version_mismatch` (the game loaded a different PBO than the wheel: close the game
+and start it again with the `-mod=` and `-profiles=` arguments that
+`dayz-mcp setup --json` prints).
 
 ## Where everything lives
 
