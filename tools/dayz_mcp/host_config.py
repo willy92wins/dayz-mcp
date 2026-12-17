@@ -419,7 +419,14 @@ _DAEMON_AUTHORITY_FILE_NAME = "daemon-authority.json"
 _DAEMON_AUTHORITY_CLIENTS = ("claude", "codex")
 _DAEMON_AUTHORITY_KEYS = frozenset({"schema", "server_name", "clients", "daemon"})
 _DAEMON_AUTHORITY_IDENTITY_KEYS = frozenset(
-    {"launch_executable", "argv", "cwd", "port", "keyfile"}
+    {
+        "launch_executable",
+        "argv",
+        "cwd",
+        "port",
+        "keyfile",
+        "auto_spawn_daemon",
+    }
 )
 _SDDL_ACE_RE = re.compile(r"\(([^()]*)\)")
 
@@ -456,6 +463,9 @@ def daemon_authority_dir(server_name: str = "dayz-mcp") -> Path | None:
 def _sddl_dacl_restricted(
     sddl: str, *, require_protected: bool, expected_owner: str | None = None
 ) -> bool:
+    if expected_owner is None:
+        # An unverifiable current-user SID must fail closed, never accept any owner.
+        return False
     if not sddl.startswith("O:"):
         return False
     owner_end = min(
@@ -465,7 +475,7 @@ def _sddl_dacl_restricted(
         default=len(sddl),
     )
     owner = sddl[2:owner_end]
-    if expected_owner is not None and owner != expected_owner:
+    if owner != expected_owner:
         return False
     dacl_index = sddl.find("D:", owner_end - 1 if owner_end > 0 else 0)
     if dacl_index == -1:
@@ -547,6 +557,43 @@ if os.name == "nt":
         ctypes.POINTER(_authority_wintypes.LPWSTR),
     )
     _authority_advapi32.ConvertSidToStringSidW.restype = _authority_wintypes.BOOL
+    _authority_advapi32.GetSecurityInfo.argtypes = (
+        _authority_wintypes.HANDLE,
+        ctypes.c_int,
+        _authority_wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    )
+    _authority_advapi32.GetSecurityInfo.restype = _authority_wintypes.DWORD
+    _authority_advapi32.SetSecurityInfo.argtypes = (
+        _authority_wintypes.HANDLE,
+        ctypes.c_int,
+        _authority_wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )
+    _authority_advapi32.SetSecurityInfo.restype = _authority_wintypes.DWORD
+    _authority_advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+        _authority_wintypes.LPCWSTR,
+        _authority_wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(_authority_wintypes.ULONG),
+    )
+    _authority_advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = (
+        _authority_wintypes.BOOL
+    )
+    _authority_advapi32.GetSecurityDescriptorDacl.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(_authority_wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(_authority_wintypes.BOOL),
+    )
+    _authority_advapi32.GetSecurityDescriptorDacl.restype = _authority_wintypes.BOOL
 
     class _AuthoritySidAndAttributes(ctypes.Structure):
         _fields_ = [
@@ -563,11 +610,14 @@ _AUTHORITY_USER_SID_READ = False
 
 
 def _windows_current_user_sid() -> str | None:
-    """The current process user's SID string, or None when unverifiable."""
+    """The current process user's SID string, or None when unverifiable.
+
+    A failed lookup is never cached: the next call retries instead of pinning
+    None process-wide (which used to turn the owner check fail-open).
+    """
     global _AUTHORITY_USER_SID, _AUTHORITY_USER_SID_READ
     if _AUTHORITY_USER_SID_READ:
         return _AUTHORITY_USER_SID
-    _AUTHORITY_USER_SID_READ = True
     token = _authority_wintypes.HANDLE()
     try:
         if not _authority_advapi32.OpenProcessToken(
@@ -592,68 +642,39 @@ def _windows_current_user_sid() -> str | None:
         ):
             return None
         try:
-            _AUTHORITY_USER_SID = ctypes.wstring_at(text.value)
+            sid = ctypes.wstring_at(text.value)
         finally:
             _authority_kernel32.LocalFree(text)
-        return _AUTHORITY_USER_SID
+        _AUTHORITY_USER_SID = sid
+        _AUTHORITY_USER_SID_READ = True
+        return sid
     finally:
         if token.value:
             _authority_kernel32.CloseHandle(token)
 
 
 def _windows_dacl_is_restricted(path: Path, *, require_protected: bool) -> bool:
-    security_descriptor = ctypes.c_void_p()
-    result = _authority_advapi32.GetNamedSecurityInfoW(
-        str(path),
-        _SE_FILE_OBJECT,
-        _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
-        None,
-        None,
-        None,
-        None,
-        ctypes.byref(security_descriptor),
-    )
-    if result != 0 or not security_descriptor.value:
+    """Owner + DACL check over a single pinned handle (no by-path lookup)."""
+    try:
+        pinned = _PinnedAuthorityPath(path, directory=require_protected)
+    except (_PinnedConfigMissing, HostConfigError, OSError, ValueError):
         return False
     try:
-        text = ctypes.c_void_p()
-        if not _authority_advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            security_descriptor,
-            1,
-            _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
-            ctypes.byref(text),
-            None,
-        ) or not text.value:
-            return False
-        try:
-            sddl = ctypes.wstring_at(text.value)
-        finally:
-            _authority_kernel32.LocalFree(text)
+        return pinned.acl_restricted(require_protected=require_protected)
     finally:
-        _authority_kernel32.LocalFree(security_descriptor)
-    return _sddl_dacl_restricted(
-        sddl,
-        require_protected=require_protected,
-        expected_owner=_windows_current_user_sid(),
-    )
+        pinned.close()
 
 
 def _authority_path_acl_restricted(path: Path, *, directory: bool) -> bool:
     """True when ``path`` exists with only SYSTEM + owner (or 0700/0600 POSIX)."""
     try:
-        metadata = os.lstat(path)
-    except OSError:
+        pinned = _PinnedAuthorityPath(path, directory=directory)
+    except (_PinnedConfigMissing, HostConfigError, OSError, ValueError):
         return False
-    if stat.S_ISLNK(metadata.st_mode):
-        return False
-    if directory:
-        if not stat.S_ISDIR(metadata.st_mode):
-            return False
-    elif not stat.S_ISREG(metadata.st_mode):
-        return False
-    if os.name != "nt":
-        return metadata.st_uid == os.getuid() and (metadata.st_mode & 0o077) == 0
-    return _windows_dacl_is_restricted(path, require_protected=directory)
+    try:
+        return pinned.acl_restricted(require_protected=directory)
+    finally:
+        pinned.close()
 
 
 def _reject_authority_duplicate_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -699,6 +720,9 @@ def _validate_daemon_authority(
     keyfile = daemon["keyfile"]
     argv = daemon["argv"]
     port = daemon["port"]
+    auto_spawn = daemon["auto_spawn_daemon"]
+    if type(auto_spawn) is not bool:
+        raise HostConfigError("daemon_authority_invalid")
     if not isinstance(launch, str) or not launch or not os.path.isabs(launch):
         raise HostConfigError("daemon_authority_invalid")
     if not isinstance(cwd, str) or not cwd or not os.path.isabs(cwd):
@@ -723,6 +747,7 @@ def _validate_daemon_authority(
             "cwd": cwd,
             "port": port,
             "keyfile": keyfile,
+            "auto_spawn_daemon": auto_spawn,
         },
     }
 
@@ -753,6 +778,7 @@ def _daemon_identity_from_registration(
         "cwd": daemon_contract.daemon_runtime_cwd(),
         "port": registration.port,
         "keyfile": registration.keyfile,
+        "auto_spawn_daemon": bool(registration.auto_spawn_daemon),
     }
 
 
@@ -826,23 +852,36 @@ def read_daemon_authority(
         return None
     path = directory / _DAEMON_AUTHORITY_FILE_NAME
     try:
-        metadata = os.lstat(path)
-    except OSError as error:
-        if _is_absent_os_error(error):
-            return None
+        pinned = _PinnedAuthorityPath(path, directory=False)
+    except _PinnedConfigMissing:
+        return None
+    except HostConfigError as error:
+        raise HostConfigError(
+            "daemon_authority_invalid", winerror=error.winerror
+        ) from None
+    except (OSError, ValueError):
         raise HostConfigError("daemon_authority_invalid") from None
-    except ValueError:
-        raise HostConfigError("daemon_authority_invalid") from None
-    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
-        raise HostConfigError("daemon_authority_invalid")
-    if not _authority_path_acl_restricted(directory, directory=True):
-        raise HostConfigError("daemon_authority_invalid")
-    if not _authority_path_acl_restricted(path, directory=False):
-        raise HostConfigError("daemon_authority_invalid")
+    directory_handle: _PinnedAuthorityPath | None = None
     try:
-        raw = path.read_bytes()
-    except OSError:
+        if not pinned.acl_restricted(require_protected=False):
+            raise HostConfigError("daemon_authority_invalid")
+        try:
+            directory_handle = _PinnedAuthorityPath(directory, directory=True)
+        except (HostConfigError, OSError, ValueError):
+            raise HostConfigError("daemon_authority_invalid") from None
+        if not directory_handle.acl_restricted(require_protected=True):
+            raise HostConfigError("daemon_authority_invalid")
+        raw = pinned.read()
+    except HostConfigError as error:
+        raise HostConfigError(
+            "daemon_authority_invalid", winerror=error.winerror
+        ) from None
+    except (OSError, ValueError):
         raise HostConfigError("daemon_authority_invalid") from None
+    finally:
+        pinned.close()
+        if directory_handle is not None:
+            directory_handle.close()
     try:
         value = json.loads(
             raw.decode("utf-8"),
@@ -854,6 +893,23 @@ def read_daemon_authority(
     return _validate_daemon_authority(value, server_name=server_name)
 
 
+def _repair_authority_directory_acl(directory: Path) -> bool:
+    """Put the protected SYSTEM + owner DACL on an existing authority dir."""
+    try:
+        pinned = _PinnedAuthorityPath(
+            directory,
+            directory=True,
+            access=_READ_CONTROL | _WRITE_DAC,
+            share=_FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE,
+        )
+    except (_PinnedConfigMissing, HostConfigError, OSError, ValueError):
+        return False
+    try:
+        return pinned.apply_restricted_directory_dacl()
+    finally:
+        pinned.close()
+
+
 def write_daemon_authority(
     record: dict[str, object],
     *,
@@ -862,8 +918,10 @@ def write_daemon_authority(
 ) -> None:
     """Publish the record atomically in a DACL-restricted directory.
 
-    Identical existing bytes are left untouched (an idempotent rerun rewrites
-    nothing). Uses a staging file, os.replace and a directory fsync.
+    Identical existing bytes with a still-restricted file ACL are left
+    untouched (an idempotent rerun rewrites nothing). An open ACL on an
+    existing directory or file is repaired. Uses a staging file, os.replace
+    and a directory fsync.
     """
     if authority_dir is None:
         selected = server_name
@@ -881,7 +939,10 @@ def write_daemon_authority(
     except OSError:
         raise HostConfigError("daemon_authority_write_failed") from None
     if not _authority_path_acl_restricted(directory, directory=True):
-        raise HostConfigError("daemon_authority_acl_failed")
+        if not _repair_authority_directory_acl(directory):
+            raise HostConfigError("daemon_authority_acl_failed")
+        if not _authority_path_acl_restricted(directory, directory=True):
+            raise HostConfigError("daemon_authority_acl_failed")
     target_server = (
         server_name
         if server_name is not None
@@ -897,23 +958,32 @@ def write_daemon_authority(
         json.dumps(validated, sort_keys=True, separators=(",", ":")) + "\n"
     ).encode("utf-8")
     path = directory / _DAEMON_AUTHORITY_FILE_NAME
-    exists = False
     try:
-        metadata = os.lstat(path)
-        exists = True
-    except OSError as error:
-        if not _is_absent_os_error(error):
-            raise HostConfigError("daemon_authority_write_failed") from None
-    if exists:
-        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
-            raise HostConfigError("daemon_authority_write_failed")
+        existing: _PinnedAuthorityPath | None = _PinnedAuthorityPath(
+            path, directory=False
+        )
+    except _PinnedConfigMissing:
+        existing = None
+    except (HostConfigError, OSError, ValueError):
+        raise HostConfigError("daemon_authority_write_failed") from None
+    if existing is not None:
         try:
-            if path.read_bytes() == payload:
-                return
-        except OSError:
+            same = existing.read() == payload
+            restricted = existing.acl_restricted(require_protected=False)
+        except (HostConfigError, OSError, ValueError):
             raise HostConfigError("daemon_authority_write_failed") from None
+        finally:
+            existing.close()
+        if same and restricted:
+            return
     staging = directory / (_DAEMON_AUTHORITY_FILE_NAME + ".staging")
     try:
+        try:
+            staging.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise HostConfigError("daemon_authority_write_failed") from None
         _write_private(staging, payload)
         os.replace(staging, path)
         _fsync_dir_posix(directory)
@@ -921,6 +991,8 @@ def write_daemon_authority(
         raise HostConfigError("daemon_authority_write_failed") from None
     except OSError:
         raise HostConfigError("daemon_authority_write_failed") from None
+    if not _authority_path_acl_restricted(path, directory=False):
+        raise HostConfigError("daemon_authority_acl_failed")
 
 
 def daemon_authority_matches_record(
@@ -935,6 +1007,7 @@ def daemon_authority_matches_record(
     enable_exec_enforce: bool = False,
     exec_allowlist: str | None = None,
     exec_audit_path: str | None = None,
+    auto_spawn_daemon: bool = True,
     instance_token: str | None = None,
     game_path: str | None = None,
 ) -> bool:
@@ -954,11 +1027,17 @@ def daemon_authority_matches_record(
             if exec_allowlist is not None
             else None
         )
-        audit_path = (
-            _canonical_existing_file(exec_audit_path)
-            if exec_audit_path is not None
-            else None
-        )
+        if exec_audit_path is not None:
+            # An audit path does not have to exist yet (build and resolve both
+            # record it verbatim); canonicalize it only when it is present.
+            if not isinstance(exec_audit_path, str) or not exec_audit_path:
+                return False
+            try:
+                audit_path = _canonical_existing_file(exec_audit_path)
+            except HostConfigError:
+                audit_path = exec_audit_path
+        else:
+            audit_path = None
     except (HostConfigError, OSError, ValueError):
         return False
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
@@ -973,7 +1052,7 @@ def daemon_authority_matches_record(
         enable_exec_enforce=bool(enable_exec_enforce),
         exec_allowlist=allowlist,
         exec_audit_path=audit_path,
-        auto_spawn_daemon=True,
+        auto_spawn_daemon=bool(auto_spawn_daemon),
         instance_token=instance_token,
         game_path=game_path,
     )
@@ -992,31 +1071,27 @@ def resolve_daemon_provenance(
         "claude": claude_path or (Path.home() / ".claude.json"),
         "codex": codex_path or (Path.home() / ".codex" / "config.toml"),
     }
-    with _open_pinned_configs(paths) as handles:
-        identities: dict[str, tuple[object, ...]] = {}
-        registrations: dict[str, _ClientRegistration | None] = {}
-        for platform in ("claude", "codex"):
-            handle = handles[platform]
-            if handle is None:
-                registrations[platform] = None
-                continue
-            raw = handle.read()
-            identities[platform] = handle.identity()
-            registrations[platform] = _registration_from_raw(
-                raw, platform=platform, **_selector_call_kwargs(server_name)
-            )
-
-        claude = registrations["claude"]
-        codex = registrations["codex"]
-        authority = read_daemon_authority(
-            server_name, authority_dir=authority_dir
-        )
-        if authority is not None:
-            # Installer-owned authority record: the chosen clients must each
-            # have an entry whose daemon identity matches the record; clients
-            # the record does not choose are ignored. Any record problem was
-            # already raised fail-closed by read_daemon_authority.
-            chosen = list(authority["clients"])
+    # The installer-owned authority record is read first: a corrupt record
+    # fails closed with daemon_authority_invalid even when some host file is
+    # malformed, and its chosen clients alone decide which configs are opened
+    # and parsed. Unchosen clients are ignored.
+    authority = read_daemon_authority(server_name, authority_dir=authority_dir)
+    if authority is not None:
+        chosen = list(authority["clients"])
+        chosen_paths = {platform: paths[platform] for platform in chosen}
+        with _open_pinned_configs(chosen_paths) as handles:
+            identities: dict[str, tuple[object, ...]] = {}
+            registrations: dict[str, _ClientRegistration | None] = {}
+            for platform in chosen:
+                handle = handles[platform]
+                if handle is None:
+                    registrations[platform] = None
+                    continue
+                raw = handle.read()
+                identities[platform] = handle.identity()
+                registrations[platform] = _registration_from_raw(
+                    raw, platform=platform, **_selector_call_kwargs(server_name)
+                )
             record_identity = authority["daemon"]
             matched: dict[str, _ClientRegistration] = {}
             for platform in chosen:
@@ -1034,58 +1109,106 @@ def resolve_daemon_provenance(
                 cwd=str(record_identity["cwd"]),
                 port=int(record_identity["port"]),
                 keyfile=str(record_identity["keyfile"]),
-                auto_spawn_daemon=primary.auto_spawn_daemon,
+                auto_spawn_daemon=bool(record_identity["auto_spawn_daemon"]),
                 instance_token=primary.instance_token,
                 game_path=primary.game_path,
             )
             object.__setattr__(provenance, "_codex_present", "codex" in chosen)
-            recheck_platforms: tuple[str, ...] = tuple(chosen)
-        else:
-            if claude is None and codex is None:
-                raise HostConfigError("daemon_provenance_unavailable")
-            if claude is None:
-                raise HostConfigError("daemon_provenance_incomplete")
-            if codex is None:
-                if handles["codex"] is not None:
-                    raise HostConfigError("daemon_provenance_incomplete")
-                if _pinned_path_exists(paths["codex"]):
+            for platform in chosen:
+                handle = handles[platform]
+                if handle is None:
+                    if _pinned_path_exists(paths[platform]):
+                        raise HostConfigError("daemon_provenance_conflict")
+                    continue
+                identity = identities[platform]
+                if (
+                    handle.identity() != identity
+                    or _registration_from_raw(
+                        handle.read(),
+                        platform=platform,
+                        **_selector_call_kwargs(server_name),
+                    )
+                    != registrations[platform]
+                ):
                     raise HostConfigError("daemon_provenance_conflict")
-            elif claude != codex:
+                try:
+                    reopened = _PinnedConfigFile(handle.path)
+                except _PinnedConfigMissing:
+                    raise HostConfigError("daemon_provenance_conflict") from None
+                try:
+                    if (
+                        reopened.identity() != identity
+                        or _registration_from_raw(
+                            reopened.read(),
+                            platform=platform,
+                            **_selector_call_kwargs(server_name),
+                        )
+                        != registrations[platform]
+                    ):
+                        raise HostConfigError("daemon_provenance_conflict")
+                finally:
+                    reopened.close()
+            return provenance
+    with _open_pinned_configs(paths) as handles:
+        identities: dict[str, tuple[object, ...]] = {}
+        registrations: dict[str, _ClientRegistration | None] = {}
+        for platform in ("claude", "codex"):
+            handle = handles[platform]
+            if handle is None:
+                registrations[platform] = None
+                continue
+            raw = handle.read()
+            identities[platform] = handle.identity()
+            registrations[platform] = _registration_from_raw(
+                raw, platform=platform, **_selector_call_kwargs(server_name)
+            )
+
+        claude = registrations["claude"]
+        codex = registrations["codex"]
+        if claude is None and codex is None:
+            raise HostConfigError("daemon_provenance_unavailable")
+        if claude is None:
+            raise HostConfigError("daemon_provenance_incomplete")
+        if codex is None:
+            if handles["codex"] is not None:
+                raise HostConfigError("daemon_provenance_incomplete")
+            if _pinned_path_exists(paths["codex"]):
                 raise HostConfigError("daemon_provenance_conflict")
+        elif claude != codex:
+            raise HostConfigError("daemon_provenance_conflict")
 
-            # Local import keeps the timeout/config transaction module independently
-            # importable while reusing the one canonical daemon argv/cwd builders.
-            from dayz_mcp import daemon_contract
+        # Local import keeps the timeout/config transaction module independently
+        # importable while reusing the one canonical daemon argv/cwd builders.
+        from dayz_mcp import daemon_contract
 
-            config = SimpleNamespace(
-                port=claude.port,
-                keyfile=claude.keyfile,
-                expected_game_version=claude.expected_game_version,
-                require_version=claude.require_version,
-                idle_timeout_s=claude.idle_timeout_s,
-                enable_exec_enforce=claude.enable_exec_enforce,
-                exec_allowlist=claude.exec_allowlist,
-                exec_audit_path=claude.exec_audit_path,
-                instance_token=claude.instance_token,
-                game_path=claude.game_path,
-            )
-            argv = daemon_contract.build_daemon_argv(
-                config, python=claude.launch_executable
-            )
-            provenance = DaemonProvenance(
-                launch_executable=claude.launch_executable,
-                native_executable=_local_native_executable(),
-                argv=tuple(argv),
-                cwd=daemon_contract.daemon_runtime_cwd(),
-                port=claude.port,
-                keyfile=claude.keyfile,
-                auto_spawn_daemon=claude.auto_spawn_daemon,
-                instance_token=claude.instance_token,
-                game_path=claude.game_path,
-            )
-            object.__setattr__(provenance, "_codex_present", codex is not None)
-            recheck_platforms = ("claude", "codex")
-        for platform in recheck_platforms:
+        config = SimpleNamespace(
+            port=claude.port,
+            keyfile=claude.keyfile,
+            expected_game_version=claude.expected_game_version,
+            require_version=claude.require_version,
+            idle_timeout_s=claude.idle_timeout_s,
+            enable_exec_enforce=claude.enable_exec_enforce,
+            exec_allowlist=claude.exec_allowlist,
+            exec_audit_path=claude.exec_audit_path,
+            instance_token=claude.instance_token,
+            game_path=claude.game_path,
+        )
+        argv = daemon_contract.build_daemon_argv(
+            config, python=claude.launch_executable
+        )
+        provenance = DaemonProvenance(
+            launch_executable=claude.launch_executable,
+            native_executable=_local_native_executable(),
+            argv=tuple(argv),
+            cwd=daemon_contract.daemon_runtime_cwd(),
+            port=claude.port,
+            keyfile=claude.keyfile,
+            auto_spawn_daemon=claude.auto_spawn_daemon,
+            instance_token=claude.instance_token,
+            game_path=claude.game_path,
+        )
+        object.__setattr__(provenance, "_codex_present", codex is not None)
+        for platform in ("claude", "codex"):
             handle = handles[platform]
             if handle is None:
                 if _pinned_path_exists(paths[platform]):
@@ -1111,10 +1234,10 @@ def resolve_daemon_provenance(
                 if (
                     reopened.identity() != identity
                     or _registration_from_raw(
-                    reopened.read(),
-                    platform=platform,
-                    **_selector_call_kwargs(server_name),
-                )
+                        reopened.read(),
+                        platform=platform,
+                        **_selector_call_kwargs(server_name),
+                    )
                     != registrations[platform]
                 ):
                     raise HostConfigError("daemon_provenance_conflict")
@@ -1468,6 +1591,13 @@ class _PinnedConfigMissing(Exception):
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 _INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+_READ_CONTROL = 0x00020000
+_WRITE_DAC = 0x00040000
+_FILE_SHARE_WRITE = 0x00000002
+_FILE_SHARE_DELETE = 0x00000004
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+_RESTRICTED_DIRECTORY_SDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)"
 _WIN_ABSENT_ERRORS = frozenset({2, 3})
 _POSIX_ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR})
 
@@ -1669,15 +1799,230 @@ class _PinnedConfigFile:
         return (int(info.VolumeSerialNumber), bytes(info.FileId))
 
 
+class _PinnedAuthorityPath:
+    """One pinned handle for the authority record or its directory.
+
+    Opened with FILE_FLAG_OPEN_REPARSE_POINT (plus BACKUP_SEMANTICS for a
+    directory), verified not to be a reparse point and to resolve to the same
+    long path, checked with GetSecurityInfo on that handle, and read from that
+    same handle. The DACL is repaired on that handle by
+    apply_restricted_directory_dacl.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        directory: bool = False,
+        access: int | None = None,
+        share: int | None = None,
+    ) -> None:
+        self.path = Path(os.path.abspath(path))
+        self.directory = directory
+        try:
+            _assert_no_reparse_parents(self.path)
+        except _PinnedConfigMissing:
+            raise
+        except HostConfigError as error:
+            raise HostConfigError(
+                "daemon_authority_invalid", winerror=error.winerror
+            ) from None
+        if os.name == "nt":
+            open_access = _GENERIC_READ if access is None else access
+            open_share = _FILE_SHARE_READ if share is None else share
+            flags = _FILE_ATTRIBUTE_NORMAL | _FILE_FLAG_OPEN_REPARSE_POINT
+            if directory:
+                flags |= _FILE_FLAG_BACKUP_SEMANTICS
+            handle = _kernel32.CreateFileW(
+                str(self.path),
+                open_access,
+                open_share,
+                None,
+                _OPEN_EXISTING,
+                flags,
+                None,
+            )
+            if handle == _INVALID_HANDLE_VALUE:
+                error = ctypes.get_last_error()
+                if error in _WIN_ABSENT_ERRORS:
+                    raise _PinnedConfigMissing()
+                raise HostConfigError("daemon_authority_invalid", winerror=error)
+            self.handle = handle
+            try:
+                attributes = _FILE_ATTRIBUTE_TAG_INFO()
+                if not _kernel32.GetFileInformationByHandleEx(
+                    self.handle,
+                    _FILE_ATTRIBUTE_TAG_INFO_CLASS,
+                    ctypes.byref(attributes),
+                    ctypes.sizeof(attributes),
+                ):
+                    raise HostConfigError("daemon_authority_invalid")
+                if attributes.FileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise HostConfigError("daemon_authority_invalid")
+                final_path = _final_handle_path(self.handle)
+                if not _same_canonical_long_path(str(self.path), final_path):
+                    raise HostConfigError("daemon_authority_invalid")
+            except BaseException:
+                self.close()
+                raise
+        else:
+            open_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            if directory:
+                open_flags |= getattr(os, "O_DIRECTORY", 0)
+            try:
+                self.handle = os.open(self.path, open_flags)
+            except OSError as error:
+                if _is_absent_os_error(error):
+                    raise _PinnedConfigMissing() from None
+                raise HostConfigError("daemon_authority_invalid") from None
+            try:
+                info = os.fstat(self.handle)
+                if directory:
+                    if not stat.S_ISDIR(info.st_mode):
+                        raise HostConfigError("daemon_authority_invalid")
+                elif not stat.S_ISREG(info.st_mode):
+                    raise HostConfigError("daemon_authority_invalid")
+            except BaseException:
+                self.close()
+                raise
+
+    def close(self) -> None:
+        handle = getattr(self, "handle", None)
+        if handle is None:
+            return
+        self.handle = None
+        if os.name == "nt":
+            _kernel32.CloseHandle(handle)
+        else:
+            os.close(handle)
+
+    def read(self) -> bytes:
+        if os.name != "nt":
+            os.lseek(self.handle, 0, os.SEEK_SET)
+            chunks: list[bytes] = []
+            while True:
+                chunk = os.read(self.handle, 64 * 1024)
+                if not chunk:
+                    return b"".join(chunks)
+                chunks.append(chunk)
+        if not _kernel32.SetFilePointerEx(self.handle, 0, None, _FILE_BEGIN):
+            raise HostConfigError(
+                "daemon_authority_invalid", winerror=ctypes.get_last_error()
+            )
+        chunks = []
+        while True:
+            buffer = ctypes.create_string_buffer(64 * 1024)
+            received = wintypes.DWORD()
+            if not _kernel32.ReadFile(
+                self.handle, buffer, len(buffer), ctypes.byref(received), None
+            ):
+                raise HostConfigError(
+                    "daemon_authority_invalid", winerror=ctypes.get_last_error()
+                )
+            if received.value == 0:
+                return b"".join(chunks)
+            chunks.append(buffer.raw[: received.value])
+
+    def acl_restricted(self, *, require_protected: bool) -> bool:
+        if os.name != "nt":
+            info = os.fstat(self.handle)
+            correct_type = (
+                stat.S_ISDIR(info.st_mode)
+                if self.directory
+                else stat.S_ISREG(info.st_mode)
+            )
+            return bool(
+                correct_type
+                and info.st_uid == os.getuid()
+                and (info.st_mode & 0o077) == 0
+            )
+        security_descriptor = ctypes.c_void_p()
+        result = _authority_advapi32.GetSecurityInfo(
+            self.handle,
+            _SE_FILE_OBJECT,
+            _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            ctypes.byref(security_descriptor),
+        )
+        if result != 0 or not security_descriptor.value:
+            return False
+        try:
+            text = ctypes.c_void_p()
+            if not _authority_advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                security_descriptor,
+                1,
+                _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+                ctypes.byref(text),
+                None,
+            ) or not text.value:
+                return False
+            try:
+                sddl = ctypes.wstring_at(text.value)
+            finally:
+                _authority_kernel32.LocalFree(text)
+        finally:
+            _authority_kernel32.LocalFree(security_descriptor)
+        return _sddl_dacl_restricted(
+            sddl,
+            require_protected=require_protected,
+            expected_owner=_windows_current_user_sid(),
+        )
+
+    def apply_restricted_directory_dacl(self) -> bool:
+        if not self.directory:
+            return False
+        if os.name != "nt":
+            try:
+                os.fchmod(self.handle, 0o700)
+            except OSError:
+                return False
+            return True
+        descriptor = ctypes.c_void_p()
+        if not _authority_advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            _RESTRICTED_DIRECTORY_SDDL, 1, ctypes.byref(descriptor), None
+        ):
+            return False
+        try:
+            present = wintypes.BOOL()
+            dacl = ctypes.c_void_p()
+            defaulted = wintypes.BOOL()
+            if not _authority_advapi32.GetSecurityDescriptorDacl(
+                descriptor,
+                ctypes.byref(present),
+                ctypes.byref(dacl),
+                ctypes.byref(defaulted),
+            ) or not present.value:
+                return False
+            result = _authority_advapi32.SetSecurityInfo(
+                self.handle,
+                _SE_FILE_OBJECT,
+                _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                dacl.value,
+                None,
+            )
+            return result == 0
+        finally:
+            _authority_kernel32.LocalFree(descriptor)
+
+
 @contextmanager
 def _open_pinned_configs(
     paths: dict[str, Path],
 ) -> Iterator[dict[str, _PinnedConfigFile | None]]:
     handles: dict[str, _PinnedConfigFile | None] = {}
     try:
-        for platform in ("claude", "codex"):
+        for platform, path in paths.items():
             try:
-                handles[platform] = _PinnedConfigFile(paths[platform])
+                handles[platform] = _PinnedConfigFile(path)
             except _PinnedConfigMissing:
                 handles[platform] = None
         yield handles
