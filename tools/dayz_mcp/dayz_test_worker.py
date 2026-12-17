@@ -87,6 +87,11 @@ WORKER_ERROR_CODES = frozenset(
         "build_source_link_outside",
         "build_source_unavailable",
         "build_stage_unavailable",
+        # PR #537: multi-client launch. Before spawning client K the worker
+        # waits for the server to record client K-1's connection; the bounded
+        # wait (time left in the run) ran out, or the previous client process
+        # died before its connection appeared.
+        "client_connect_timeout",
         "internal_failure",
         "operation_cancelled",
         "readiness_failed",
@@ -115,6 +120,23 @@ START_ANSWER_WAIT_S = 235.0
 # once its turn comes, ahead of what the worker asks next: the worker asks for a commit again only once the status shows
 # the run RUNNING, for a direct start not at all, and for an ack not at all.
 START_STATUS_POLL_S = 2.0
+
+# PR #537: multi-client launch (mode=multi/duo) staggers the clients. All of
+# them use the same Steam account, and the server refuses a second login of
+# that SteamID while the first is still pending (kick 179), so spawning them
+# together leaves one connected player. Before spawning client K (K >= 2) the
+# worker waits until the server's script log carries K-1 addon connect lines
+# (`[DayZ_MCP] godmode on=... uid=... reason=connect`, the reliable signal on
+# DayZ 1.30 where the RPT keeps "is connected" in memory), bounded by what is
+# left of the run's server_wait budget and by CLIENT_CONNECT_WAIT_CAP_S.
+# A connection buys a short pause (CLIENT_CONNECT_PAUSE_S) before the next
+# spawn; a wait that runs out fails the attempt with client_connect_timeout.
+CLIENT_CONNECT_WAIT_CAP_S = 60.0
+CLIENT_CONNECT_POLL_S = 0.5
+CLIENT_CONNECT_PAUSE_S = 1.0
+_CLIENT_CONNECT_LINE = re.compile(
+    br"\[DayZ_MCP\] godmode on=[01] uid=[0-9]+ reason=connect\b"
+)
 
 
 _BUILD_COMPLETED: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -653,10 +675,171 @@ def _accredited_build_lock_wait_s(payload: dict[str, object]) -> float:
     return float(value)
 
 
+@dataclass
+class _ConnectLogState:
+    offset: int = 0
+    pending: bytes = b""
+    matches: int = 0
+
+
+class _ConnectLogCounter:
+    """Cumulative count of addon connect lines in the server script logs.
+
+    Every `script*.log` in the server profiles folder counts (crash logs and
+    any other log are ignored). State is kept per file identity and byte
+    offset: a line split across two writes is counted once when its newline
+    arrives, and a rotation that renames the live script log keeps its count
+    instead of losing or double-counting it.
+    """
+
+    def __init__(self, server_profiles: str) -> None:
+        self._directory = server_profiles
+        self._files: dict[tuple[object, ...], _ConnectLogState] = {}
+        self._retired = 0
+
+    @staticmethod
+    def _is_script_log(name: str) -> bool:
+        folded = name.casefold()
+        return folded.startswith("script") and folded.endswith(".log")
+
+    @staticmethod
+    def _identity(path: str, name: str) -> tuple[object, ...]:
+        try:
+            info = os.stat(path)
+        except OSError:
+            return ("name", name)
+        inode = int(getattr(info, "st_ino", 0))
+        if inode:
+            return ("id", int(info.st_dev), inode)
+        return ("name", name)
+
+    def count(self) -> int:
+        try:
+            names = sorted(
+                name
+                for name in os.listdir(self._directory)
+                if self._is_script_log(name)
+            )
+        except OSError:
+            names = []
+        live: set[tuple[object, ...]] = set()
+        for name in names:
+            path = ntpath.join(self._directory, name)
+            identity = self._identity(path, name)
+            live.add(identity)
+            state = self._files.get(identity)
+            if state is None:
+                state = _ConnectLogState()
+                self._files[identity] = state
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            if size < state.offset:
+                # The same file was truncated in place: keep what it gave.
+                self._retired += state.matches
+                state.offset = 0
+                state.pending = b""
+                state.matches = 0
+            if size <= state.offset:
+                continue
+            try:
+                with open(path, "rb") as handle:
+                    handle.seek(state.offset)
+                    chunk = handle.read(size - state.offset)
+            except OSError:
+                continue
+            if not chunk:
+                continue
+            state.offset += len(chunk)
+            buffer = state.pending + chunk
+            lines = buffer.split(b"\n")
+            state.pending = lines[-1]
+            for line in lines[:-1]:
+                if _CLIENT_CONNECT_LINE.search(line) is not None:
+                    state.matches += 1
+        for identity in list(self._files):
+            if identity not in live:
+                self._retired += self._files.pop(identity).matches
+        return self._retired + sum(state.matches for state in self._files.values())
+
+
+def _server_profiles_directory(
+    payload: dict[str, object], runtime: WorkerRuntimePolicy
+) -> str:
+    """The server profile folder, where the server's script logs live."""
+    from dayz_mcp.server_cli import profile_leaf_name
+
+    server_root = ntpath.join(
+        runtime.dev_root,
+        dayz_test_modes.role_profile_root("server") or "_server",
+    )
+    profile_name = profile_leaf_name(_request_instance_token(payload))
+    return ntpath.join(server_root, profile_name)
+
+
+async def _wait_for_client_connection(
+    *,
+    probe: Callable[[str], int],
+    server_profiles: str,
+    wanted: int,
+    baseline: int,
+    timeout_s: float,
+    pause_s: float,
+    poll_s: float,
+    cancelled: Callable[[], bool],
+    broker: Broker,
+    run_id: str,
+    previous_role: str,
+) -> None:
+    """Wait until `probe` reports `wanted` new connections from `baseline`.
+
+    Respects cancellation, fails with client_connect_timeout when the bounded
+    deadline runs out or when the previous client process was seen alive and
+    then disappeared, and sleeps `pause_s` once the connection is recorded.
+    """
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + max(0.0, float(timeout_s))
+    step = max(0.01, float(poll_s))
+    seen_alive = False
+    while True:
+        if cancelled():
+            raise asyncio.CancelledError
+        current = probe(server_profiles)
+        if type(current) is not int:
+            raise _failed("internal_failure")
+        if current - baseline >= wanted:
+            break
+        if cancelled():
+            raise asyncio.CancelledError
+        # Cheap early exit: the previous client process is already gone, so
+        # its connection line is never coming.
+        try:
+            status = await _lifecycle(broker, "status", run_id=run_id)
+        except DayzTestWorkerError:
+            status = None
+        if status is not None:
+            pids = _running_role_pids(status, run_id, previous_role)
+            if pids:
+                seen_alive = True
+            elif pids is not None and seen_alive:
+                raise _failed("client_connect_timeout")
+        remaining = deadline - clock()
+        if remaining <= 0.0:
+            raise _failed("client_connect_timeout")
+        if cancelled():
+            raise asyncio.CancelledError
+        await asyncio.sleep(min(step, remaining))
+    if cancelled():
+        raise asyncio.CancelledError
+    if pause_s > 0.0:
+        await asyncio.sleep(float(pause_s))
+        if cancelled():
+            raise asyncio.CancelledError
+
+
 def _request_instance_token(payload: dict[str, object]) -> str | None:
     """The accredited request's token, or None when the request omits it.
-
-    A present malformed token fails. The worker environment is not consulted.
     """
     from dayz_mcp.server_cli import InstanceSelectionError, profile_leaf_name
 
@@ -2012,6 +2195,9 @@ async def execute_dayz_test_worker(
         [str], contextlib.AbstractContextManager[str]
     ] = _staged_build_source,
     cancel_event: asyncio.Event | None = None,
+    client_connect_probe: Callable[[str], int] | None = None,
+    client_connect_pause_s: float = CLIENT_CONNECT_PAUSE_S,
+    client_connect_poll_s: float = CLIENT_CONNECT_POLL_S,
 ) -> WorkerResult:
     completed_token = _BUILD_COMPLETED.set(False)
     try:
@@ -2026,6 +2212,9 @@ async def execute_dayz_test_worker(
             has_binarizable_assets=has_binarizable_assets,
             stage_build_source=stage_build_source,
             cancel_event=cancel_event,
+            client_connect_probe=client_connect_probe,
+            client_connect_pause_s=client_connect_pause_s,
+            client_connect_poll_s=client_connect_poll_s,
         )
     finally:
         _BUILD_COMPLETED.reset(completed_token)
@@ -2048,6 +2237,9 @@ async def _execute_dayz_test_worker_body(
         [str], contextlib.AbstractContextManager[str]
     ] = _staged_build_source,
     cancel_event: asyncio.Event | None = None,
+    client_connect_probe: Callable[[str], int] | None = None,
+    client_connect_pause_s: float = CLIENT_CONNECT_PAUSE_S,
+    client_connect_poll_s: float = CLIENT_CONNECT_POLL_S,
 ) -> WorkerResult:
     if (
         type(canonical_request) is not bytes
@@ -2428,6 +2620,9 @@ async def _execute_dayz_test_worker_body(
             server_wait = int(payload["server_wait_s"])
             if isinstance(remaining_s, (int, float)) and not isinstance(remaining_s, bool):
                 server_wait = min(server_wait, max(0, int(remaining_s)))
+            # PR #537: the staggered client wait is bounded by what is left of
+            # this run's server_wait budget (the same budget readiness got).
+            run_budget_deadline = asyncio.get_running_loop().time() + max(0, server_wait)
             readiness = await readiness_probe(
                 run_id,
                 int(payload["port"]),
@@ -2443,10 +2638,44 @@ async def _execute_dayz_test_worker_body(
             # first one keeps the sequence a single-client launch always had;
             # the rest join the same run, and a failure in any of them is this
             # attempt's (its cleanup already closes the whole run).
-            for index in range(1, dayz_test_modes.clients_for_mode(mode, payload.get("clients")) + 1):
+            # PR #537: every client uses the same Steam account, so before
+            # launching client K (K >= 2) the server must have logged client
+            # K-1's connection (kick 179 otherwise). Counts are new addon
+            # connect lines since the batch started, not distinct uids: all
+            # clients share one uid.
+            client_total = dayz_test_modes.clients_for_mode(mode, payload.get("clients"))
+            if client_total > 1:
+                server_profiles_dir = _server_profiles_directory(payload, runtime)
+                if client_connect_probe is None:
+                    connect_counter = _ConnectLogCounter(server_profiles_dir)
+                    connect_probe: Callable[[str], int] = lambda _profiles: connect_counter.count()
+                else:
+                    connect_probe = client_connect_probe
+                connect_baseline = connect_probe(server_profiles_dir)
+            else:
+                # Single-client modes keep exactly the sequence they had.
+                server_profiles_dir = ""
+                connect_probe = lambda _profiles: 0
+                connect_baseline = 0
+            for index in range(1, client_total + 1):
                 if cancelled():
                     raise asyncio.CancelledError
                 client_role = dayz_test_modes.client_role_name(index)
+                if index > 1:
+                    remaining_budget = run_budget_deadline - asyncio.get_running_loop().time()
+                    await _wait_for_client_connection(
+                        probe=connect_probe,
+                        server_profiles=server_profiles_dir,
+                        wanted=index - 1,
+                        baseline=connect_baseline,
+                        timeout_s=min(CLIENT_CONNECT_WAIT_CAP_S, max(0.0, remaining_budget)),
+                        pause_s=client_connect_pause_s,
+                        poll_s=client_connect_poll_s,
+                        cancelled=cancelled,
+                        broker=broker,
+                        run_id=run_id,
+                        previous_role=dayz_test_modes.client_role_name(index - 1),
+                    )
                 capture(client_role)
                 run_id, _acknowledged, _operation = await _start(
                     broker, payload, runtime, role=client_role, existing_run_id=run_id, id_fn=id_fn

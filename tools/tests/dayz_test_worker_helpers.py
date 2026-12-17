@@ -13,6 +13,7 @@ import asyncio
 import json
 
 from dayz_mcp import (
+    dayz_test_modes,
     dayz_test_readiness,
     dayz_test_request,
     dayz_test_worker,
@@ -150,6 +151,9 @@ def run_worker(
     readiness_result: object | None = None,
     provide_readiness: bool = True,
     has_assets: bool = True,
+    connect_probe: object | None = None,
+    connect_pause_s: float = 0.0,
+    connect_poll_s: float = 0.05,
 ) -> dayz_test_worker.WorkerResult:
     parsed = dayz_test_request.parse_dayz_test_request(raw, policies=(POLICY,))
     ids = iter(
@@ -171,6 +175,16 @@ def run_worker(
             error_code=None,
         )
 
+    def default_connect_probe(_profiles: str) -> int:
+        # PR #537: tests of other behaviours drive the staggered wait from the
+        # fake broker's own process list (each started client counts as
+        # connected by the time the next one may spawn).
+        return sum(
+            1
+            for process in broker.processes
+            if dayz_test_modes.is_client_role(process.get("role"))
+        )
+
     return asyncio.run(
         dayz_test_worker.execute_dayz_test_worker(
             parsed.canonical_bytes,
@@ -181,5 +195,10 @@ def run_worker(
             id_fn=lambda: next(ids),
             readiness_probe=readiness if provide_readiness else None,
             has_binarizable_assets=lambda _source: has_assets,
+            client_connect_probe=(
+                default_connect_probe if connect_probe is None else connect_probe
+            ),
+            client_connect_pause_s=connect_pause_s,
+            client_connect_poll_s=connect_poll_s,
         )
     )
