@@ -10170,6 +10170,13 @@ class ProcessLifecycle:
                 refusal = self._idle_destruction_refusal(run, guard)
                 if refusal is not None:
                     return ("operation", refusal)
+                # The binding pin read above can wait on the bridge lock; input
+                # or a switch change recorded meanwhile must still stop the
+                # first effect, so both are read again after it.
+                if not self._idle_switch_on(guard):
+                    return ("operation", "warden_disabled")
+                if self._idle_anchors_changed(run_id, guard):
+                    return ("operation", "anchor_changed")
             kind, reason = self._classify_registered_process(record)
         except Exception:
             return ("operation", "anchor_changed")

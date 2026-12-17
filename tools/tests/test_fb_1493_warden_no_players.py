@@ -12,6 +12,7 @@ real process is started.
 
 from __future__ import annotations
 
+import inspect
 import sys
 import time
 import unittest
@@ -222,6 +223,47 @@ class ZeroPlayersCountdownTests(_NoPlayersBase):
         self.assertEqual(
             self.h.commands(), ["query_all_players", "query_all_players"]
         )
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.guard.terminate_calls, [])
+        self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
+
+    def test_human_input_while_the_guard_reads_the_pin_aborts_before_wm_close(
+        self,
+    ) -> None:
+        # Ronda 2 de revisión: la guarda comprobaba las anclas de entrada y
+        # DESPUÉS leía el pin (que puede esperar al lock del bridge). Una
+        # pulsación registrada durante esa lectura no paraba el primer
+        # WM_CLOSE. Las anclas se vuelven a mirar tras leer el pin.
+        self.h.abandon()
+        self.zero_players()
+        sink = self.h.audit
+        closing = {"on": False, "fired": False}
+
+        def audit(event: dict[str, object]) -> bool:
+            ok = sink(event)
+            if event.get("event") == "lifecycle_close":
+                closing["on"] = True
+            return ok
+
+        original = self.h.bridge.bound_instance_token
+
+        def bound_instance_token(run_id: str, role: str = "server"):
+            token = original(run_id, role)
+            in_guard = any(
+                frame.function == "_idle_effect_boundary"
+                for frame in inspect.stack()
+            )
+            if closing["on"] and in_guard and not closing["fired"]:
+                closing["fired"] = True
+                self.h.human_input(self.h.wall_value)
+            return token
+
+        self.h.lifecycle.audit = audit  # type: ignore[method-assign]
+        self.h.bridge.bound_instance_token = bound_instance_token  # type: ignore[method-assign]
+        result = self.h.drive()
+        self.assertTrue(closing["fired"], "the pin was never read in the guard")
+        self.assertNotEqual(result, "orderly")
+        self.assertNotEqual(result, "partial_close")
         self.assertEqual(self.h.windows.posted, [])
         self.assertEqual(self.h.guard.terminate_calls, [])
         self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
