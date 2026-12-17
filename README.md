@@ -29,14 +29,27 @@ full surface is in [the tool reference](docs/TOOLS.md).
 - Windows, with DayZ and DayZ Tools installed (the server talks to `DayZDiag_x64`).
 - DayZ 1.30 (v1.6 is verified on 1.30.164289).
 - Python **3.11 or newer**.
-- **Claude Code or Codex**, installed as a native Windows executable. The
-  installer registers whichever it finds. A Codex-only host registers but the
-  daemon's provenance check still requires a Claude Code registration, so see
-  [the provenance note](docs/INSTALL.md#partial-registrations-and-the-provenance-gate).
+- **Claude Code**, installed as a native Windows executable (`claude.exe`).
+  The Workshop + release install (`dayz-mcp setup`) requires it today: a
+  Codex-only host stops with `installer_cli_missing` for the claude role, and
+  Codex-only support comes later. When a native `codex.exe` is present,
+  `setup` registers Codex as well. The clone installer described below
+  registers whichever client it finds; a Codex-only clone registration still
+  needs a Claude Code registration for the daemon's provenance check (see
+  [the provenance note](docs/INSTALL.md#partial-registrations-and-the-provenance-gate)).
 - A DayZ server you are allowed to run mods on. The daemon binds `127.0.0.1` only,
   on the same machine as the game it drives: there is no remote mode.
 
 ## Install
+
+Subscribe to the [DayZ-MCP Workshop item](https://steamcommunity.com/sharedfiles/filedetails/?id=3846741037)
+for the mod; the Python half comes from the v1.6 GitHub release as a wheel
+installed with `uv` into a persistent venv outside any clone, finished with
+`dayz-mcp.exe setup --json`. [llms-install.md](llms-install.md) has the exact
+commands for a person or an AI agent, and [QUICKSTART.md](QUICKSTART.md) is the
+short form.
+
+### Development install from a clone
 
 From a clone, in `tools`:
 
@@ -74,9 +87,8 @@ The installer registers every client with `--supervised`, so `server_reload` and
 the lease survive a worker recycle. The installer's `--pin-clis` selection and
 the full host setup — server config, profiles, storage
 ([docs/STORAGE_RECOVERY.md](docs/STORAGE_RECOVERY.md)), the Steam and app-shell
-traps — are in [the install reference](docs/INSTALL.md). An AI agent can follow
-[llms-install.md](llms-install.md); the five steps from a fresh clone are in
-[QUICKSTART.md](QUICKSTART.md).
+traps — are in [the install reference](docs/INSTALL.md). The clone quickstart is
+in [QUICKSTART.md](QUICKSTART.md).
 
 ## First run
 
@@ -85,7 +97,9 @@ Once your server is running with the PBO loaded, ask the agent for
 two means the tools are live — try `query_all_players`, then `logs_since`. If it is
 not ready, `reason` names the cause: `no_run` (no server seen), `server_poll_stale`
 (mod loaded but not polling — check `dayz_mcp.json` landed in the profiles folder the
-server actually uses), or `version_mismatch` (repack the PBO).
+server actually uses), `legacy_unbound` (a game launched by hand: its poll has no
+`inst=`, so it is not bound to a run and mutations are refused), or
+`version_mismatch` (repack the PBO).
 
 ## Where everything lives
 

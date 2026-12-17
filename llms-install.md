@@ -1,48 +1,75 @@
 # Install DayZ-MCP with an AI agent
 
-DayZ-MCP is an MCP server and in-game bridge mod that lets an AI agent inspect and control a local DayZ game. Everything stays on this machine: the daemon listens only on `127.0.0.1`, and the installer generates a separate API key for each installation. This guide is for an AI agent (Claude Code or Codex) installing DayZ-MCP on Windows for a person.
+DayZ-MCP is an MCP server and in-game bridge mod that lets an AI agent inspect and control a local DayZ game. Everything stays on this machine: the daemon listens only on `127.0.0.1`, and setup generates a separate API key for each installation. This guide is for an AI agent installing DayZ-MCP on Windows for a person.
 
 ## What the person does
 
 You cannot do these steps from a shell, so ask the person to handle them:
 
-- Subscribe to the [DayZ-MCP Workshop item](https://steamcommunity.com/sharedfiles/filedetails/?id=3846741037) in Steam and wait for Steam to download it (no command can subscribe without their click).
-- Have Steam with DayZ installed, a DayZ server on this same machine that they may load mods on (retail `DayZServer` works), Python 3.11 or newer, and Claude Code or Codex installed as a native Windows executable. `.\install-mcp.ps1 -Register` registers every client it finds — Claude Code, Codex, or both — and `-Clients claude`, `-Clients codex` or `-Clients claude,codex` selects explicitly. It refuses with `registration check failed for Codex: command missing` (or the Claude equivalent) only when a client the person named is not installed, and with `installer_no_clients` when none is. A Codex-only registration is recorded, but the daemon's provenance check still needs a Claude Code registration, so on a host with only Codex ask the person to install Claude Code as well (see `docs/INSTALL.md`, "Partial registrations and the provenance gate").
-- Give you the path of their server profiles folder and of their client profiles folder (`-ClientProfiles`), restart the MCP client when you ask, and start the game with the `-mod=` and `-profiles=` arguments you build below.
-- A git clone of this repository. The v1.6 GitHub release already carries the wheel and `dayz-mcp-requirements.txt`; this guide still uses the clone path and does not use those assets yet. Do not invent a `releases/download/...` URL for those files in the Commands below.
+- Subscribe to the [DayZ-MCP Workshop item](https://steamcommunity.com/sharedfiles/filedetails/?id=3846741037) in Steam and wait for Steam to download it (no command can subscribe without their click). That item carries the mod the game loads: `Addons\DayZ_MCP.pbo`, `Addons\DayZ_MCP.pbo.DayZ_MCP.bisign`, `Keys\DayZ_MCP.bikey`, `mod.cpp` and `VERSION.json`.
+- Have Steam with DayZ installed, a DayZ server on this same machine that they may load mods on (retail `DayZServer` works), Python 3.11 or newer, and **Claude Code** installed as a native Windows executable (`claude.exe`). `dayz-mcp setup` requires Claude Code today: a Codex-only host stops with `installer_cli_missing` for the claude role, and Codex-only support comes later. When a native `codex.exe` is also present (or passed with `--codex-exe`), `setup` registers Codex too.
+- Give you the path of their server profiles folder and of their client profiles folder, restart the MCP client when you ask, and start the game with the `-mod=` and `-profiles=` arguments that `setup` returns.
+- Nothing else: the Python half comes from the v1.6 GitHub release (`SHA256SUMS.txt`, `dayz-mcp-requirements.txt` with hashes, `VERSION.json` and the wheel it pins), not from a clone.
 
 ## Commands
 
+Run these from a PowerShell opened outside the MCP app's own shells (see `docs/INSTALL.md`, "Files created from the app's shells"). `<...>` stands for the person's folders; both must already exist.
+
 ```powershell
-git clone https://github.com/willy92wins/dayz-mcp.git
-cd dayz-mcp\tools
-.\install-mcp.ps1 -ServerProfiles "<the person's server profiles folder>" -ClientProfiles "<the person's client profiles folder>" -Register
+winget install --id astral-sh.uv -e --accept-source-agreements --accept-package-agreements
+uv python install 3.14
+$Dist = "$env:USERPROFILE\dayz-mcp\release\v1.6"; New-Item -ItemType Directory -Force $Dist | Out-Null
+$Assets = @{
+  "SHA256SUMS.txt" = "https://github.com/willy92wins/dayz-mcp/releases/download/v1.6/SHA256SUMS.txt"
+  "dayz-mcp-requirements.txt" = "https://github.com/willy92wins/dayz-mcp/releases/download/v1.6/dayz-mcp-requirements.txt"
+  "VERSION.json" = "https://github.com/willy92wins/dayz-mcp/releases/download/v1.6/VERSION.json"
+}
+$Assets.GetEnumerator() | ForEach-Object { Invoke-WebRequest $_.Value -OutFile (Join-Path $Dist $_.Key) }
+$Sums = @{}; Get-Content (Join-Path $Dist "SHA256SUMS.txt") | ForEach-Object { $Hash, $Name = $_ -split '\s+', 2; $Sums[$Name] = $Hash }
+foreach ($Name in "dayz-mcp-requirements.txt", "VERSION.json") { if (-not $Sums[$Name] -or (Get-FileHash (Join-Path $Dist $Name) -Algorithm SHA256).Hash -ne $Sums[$Name].ToUpperInvariant()) { throw "SHA-256 mismatch for $Name" } }
+$Python = ([string](uv python find --managed-python 3.14)).Trim()
+$Venv = "$env:USERPROFILE\dayz-mcp\venv-1.6"
+& $Python -m venv --without-pip $Venv
+uv pip install --python "$Venv\Scripts\python.exe" --link-mode=copy --require-hashes -r (Join-Path $Dist "dayz-mcp-requirements.txt")
+cd "$Venv\Scripts"
+.\dayz-mcp.exe setup --json --server-profiles "<the person's server profiles folder>" --client-profiles "<the person's client profiles folder>"
 ```
 
-The five-step clone path in [QUICKSTART.md](QUICKSTART.md) is the same install; this guide is the short form for an agent when the Workshop item is already subscribed, so packing the addon from `P:\` is not required. Without `-ClientProfiles` the installer does not write the client's `dayz_mcp.json`.
+What each piece is:
 
-## Reading the installer result
+- `winget install --id astral-sh.uv -e` is Astral's official Windows install of uv; nothing here pipes a remote script into `iex`. If `uv` is not found in the same window, open a new PowerShell.
+- `uv python install 3.14` fetches uv's managed CPython 3.14, the interpreter the release's `dayz-mcp-requirements.txt` was locked for. The venv is the persistent folder `%USERPROFILE%\dayz-mcp\venv-1.6`, outside any clone, and is created with Python's own `venv` module (`--without-pip`), not with `uv venv`: the `uv venv` launcher works from another directory, and a daemon started from such a venv blocks other instances.
+- `SHA256SUMS.txt` lists every file of the release. The loop refuses the install when `dayz-mcp-requirements.txt` or `VERSION.json` has no entry or does not match its sha256. The wheel is not downloaded here: `dayz-mcp-requirements.txt` pins it by its release URL and sha256, and `uv pip install --require-hashes` refuses any wheel or dependency whose hash differs, or that has no hash at all; do not replace it with a plain `pip install` or `uvx`. After the install, `$Venv\Lib\site-packages\dayz_mcp\VERSION.json` must be identical to the downloaded `VERSION.json`.
+- `dayz-mcp.exe setup --json` finds Steam, DayZ, the subscribed Workshop item and the profile folders unless you pass `--steam`, `--dayz`, `--item`, `--server-profiles` or `--client-profiles`. It checks the Workshop PBO's sha256 against the wheel's `VERSION.json`, writes `dayz_mcp.json` into both profile folders, pins the native CLI executables, and registers the server with Claude Code (and with Codex when present). Without `--client-profiles`, `setup` writes `dayz_mcp.json` into its own default folder under `%LOCALAPPDATA%\DayZ_MCP\profiles\client`, which the game does not read: pass the person's folders. `--port`, `--instance`, `--claude-exe` and `--codex-exe` are also accepted.
 
-`install-mcp.ps1` does not print `-mod=` or `-profiles=`. After a successful install, build those arguments yourself and give them to the person.
+## Reading the setup result
 
-The Workshop item lands at `<Steam>\steamapps\workshop\content\221100\3846741037` (Steam's library folder is usually `C:\Program Files (x86)\Steam`). Confirm that folder contains `Addons\DayZ_MCP.pbo`. The launch argument is `-mod=<that folder>`. If the path contains spaces, quote the whole argument (`"-mod=C:\Program Files (x86)\Steam\steamapps\workshop\content\221100\3846741037"`), never just the value. Use the same `-mod=` on the server and on the client.
+`setup --json` prints one JSON object. With `ok` true, `mod_arg` is the `-mod=` argument for the server and the client, `server_profiles_arg` and `client_profiles_arg` are their `-profiles=` arguments, and `item`, `version`, `port`, `keyfile`, `python`, `server_name` and `registered` report what it wrote and where. Give the person `mod_arg` and `server_profiles_arg` for the server, and `mod_arg` and `client_profiles_arg` for the client.
 
-`-profiles=` is the profiles folder you passed: `-profiles=<server profiles>` on the server and `-profiles=<client profiles>` on the client. Those folders are where the installer writes `dayz_mcp.json` when you pass `-ServerProfiles` and `-ClientProfiles`.
+When `setup --json` returns exit code 2, do not treat every exit code 2 as a `missing` list. Exit code 2 means `ok` is not true: when `missing` is a non-empty list, each entry has a `code` and a `remedy` to follow before running the command again; when `missing` is empty, read `error` (`code`, and `remedy` when present) instead. A missing or outdated Workshop item is named there too (`workshop_item_missing`, `halves_mismatch`), with the item URL or the release to update.
+
+The Workshop item lands at `<Steam>\steamapps\workshop\content\221100\3846741037` (Steam's library folder is usually `C:\Program Files (x86)\Steam`). Confirm that folder contains `Addons\DayZ_MCP.pbo`. The launch argument is `-mod=<that folder>`; `setup` returns it as `mod_arg`. If the path contains spaces, quote the whole argument (`"-mod=C:\Program Files (x86)\Steam\steamapps\workshop\content\221100\3846741037"`), never just the value. Use the same `-mod=` on the server and on the client.
 
 If the server verifies signatures (`verifySignatures = 2`, the default on retail `DayZServer`), have the person copy `Keys\DayZ_MCP.bikey` from the Workshop item folder into the server's `keys` folder.
 
-If you later run `.\dayz-mcp.exe setup --json` from an installed wheel, do not treat every exit code 2 as a `missing` list. Exit 2 means `ok` is not true: when `missing` is a non-empty list, each entry has a `code` and a `remedy` to follow before running the command again; when `missing` is empty, read `error` (`code`, and `remedy` when present) instead.
-
 ## Finish and verify
 
-Ask the person to restart the MCP client, because the newly registered server appears only after a restart. Once the game is running with those arguments, call `session_status`, which starts the daemon, and then `bridge_status`. `ready.ready` equal to `true` completes the installation; otherwise `reason` gives the cause.
+Ask the person to restart the MCP client, because the newly registered server appears only after a restart. Then:
+
+- Call `session_status`: it starts the daemon and answers.
+- Run the read-only doctor from the venv's `Scripts` folder: `.\dayz-mcp.exe doctor --daemon-policy normal --json`. It exits 0 when clean or warning-only, 1 when a finding has severity `FAIL` (each finding carries a `remedy`), and 2 when no stable diagnosis could be produced.
+- With the game running with those arguments, call `bridge_status`. A game the person launched by hand is not bound to a run: its poll carries no `inst=`, its peer is `LEGACY_UNBOUND`, and `ready.ready` stays `false` with `reason` `legacy_unbound`. That is expected today and is not a failed install. Mutating calls on that peer are refused with HTTP 409 `legacy_unbound`; the hint says the poll lacks a valid `inst=` and to relaunch via `dayz_test_run`, not to mutate a hand-launched game. Binding a hand-launched game needs a run started by `dayz_test_run`, which `dayz-mcp setup` does not prepare yet; do not expect `ready.ready` to become `true` on a hand-launched game.
 
 ## Checking the installation later
 
-From the `tools` directory of the clone, run doctor with the venv that the installer created:
+From the venv's `Scripts` folder, run doctor:
 
 ```powershell
-.\.venv-mcp\Scripts\python.exe -m dayz_mcp.doctor --daemon-policy normal --json
+.\dayz-mcp.exe doctor --daemon-policy normal --json
 ```
 
-If you are in a wheel install's `Scripts` folder instead, invoke doctor as `.\dayz-mcp.exe doctor --daemon-policy normal --json`. In a clean PowerShell the `.\` prefix is required; `dayz-mcp` or `dayz-mcp.exe` without it is not found. When the Workshop item and the package still match, doctor exits 0; otherwise each finding carries a `remedy`.
+In a clean PowerShell the `.\` prefix is required; `dayz-mcp` or `dayz-mcp.exe` without it is not found. When the Workshop item and the installed wheel still match, doctor exits 0; otherwise each finding carries a `remedy`. The clone's development install runs the same check as `.\tools\.venv-mcp\Scripts\python.exe -m dayz_mcp.doctor --daemon-policy normal --json` (see `docs/INSTALL.md`).
+
+## Development install from a clone
+
+The clone path (`install-mcp.ps1 -Register`, `P:`, DayZ Tools and AddonBuilder, the Knowledge Pack) remains for development. It is described in [docs/INSTALL.md](docs/INSTALL.md), "Install from a clone", with the clone quickstart in [QUICKSTART.md](QUICKSTART.md).

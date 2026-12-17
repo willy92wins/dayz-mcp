@@ -1,13 +1,72 @@
 # Quickstart
 
-Five steps, from a fresh clone to an agent reading live state out of your server.
-An AI agent can follow [llms-install.md](llms-install.md), which is the same clone path in short form (the v1.6 release already carries the wheel and hashed requirements; this guide does not use them yet).
+Install DayZ-MCP from the Steam Workshop item and the v1.6 GitHub release, in
+five steps, and have an agent read live state out of your server. An AI agent
+can follow [llms-install.md](llms-install.md), which carries the exact commands;
+this page is the short form. The clone (development) path is in
+[Development install from a clone](#development-install-from-a-clone) below and
+in [docs/INSTALL.md](docs/INSTALL.md).
 
 Everything else in this repo is optional until this works.
 
 **You need** Windows, DayZ **and** DayZ Tools from Steam, Python **3.11 or newer**,
 and a DayZ server you may load mods on. The daemon binds `127.0.0.1` and drives a game on the same machine;
 there is no remote mode.
+
+You also need **Claude Code** installed as a native Windows executable
+(`claude.exe`). `dayz-mcp setup` requires Claude Code today: a Codex-only host
+stops with `installer_cli_missing` for the claude role, and Codex-only support
+comes later. When a native `codex.exe` is present (or passed with `--codex-exe`),
+`setup` registers Codex too.
+
+**1 — Subscribe to the mod.** In Steam, subscribe to the
+[DayZ-MCP Workshop item](https://steamcommunity.com/sharedfiles/filedetails/?id=3846741037)
+and wait for the download. Steam puts it under
+`<Steam>\steamapps\workshop\content\221100\3846741037`, with `Addons\DayZ_MCP.pbo`
+inside. If the server verifies signatures (`verifySignatures = 2`, the default on
+retail `DayZServer`), copy `Keys\DayZ_MCP.bikey` from that folder into the
+server's `keys` folder.
+
+**2 — Install uv and the v1.6 release** into a persistent venv outside any clone.
+The `## Commands` block in [llms-install.md](llms-install.md) is the full recipe:
+uv from winget, the release assets with `SHA256SUMS.txt` checked, the venv created
+with Python's `venv` module, `uv pip install --require-hashes`, and
+`dayz-mcp.exe setup --json`.
+
+**3 — Run setup** from that venv's `Scripts` folder with the person's folders:
+`.\dayz-mcp.exe setup --json --server-profiles "<server profiles>" --client-profiles "<client profiles>"`.
+It checks the Workshop PBO against the wheel's `VERSION.json`, writes
+`dayz_mcp.json` into both folders, pins the native CLIs and registers the server.
+Its JSON returns `mod_arg`, `server_profiles_arg` and `client_profiles_arg`.
+Restart the MCP client after it succeeds.
+
+**4 — Start the server and the client** with the `-mod=` and `-profiles=` arguments
+`setup` returns. Quote the whole argument if the path has spaces:
+`"-mod=C:\Program Files (x86)\Steam\steamapps\workshop\content\221100\3846741037"`.
+To load the addon only on the server, see [docs/SERVERMOD.md](docs/SERVERMOD.md)
+(`-serverMod=`).
+
+**5 — Check it.** Call `session_status` (it starts the daemon) and run the
+read-only doctor from the venv's `Scripts` folder:
+`.\dayz-mcp.exe doctor --daemon-policy normal --json`. Then call `bridge_status`:
+a game started by hand is not bound to a run, so it reports `ready.ready` false
+with `reason` `legacy_unbound`, and mutating calls are refused with
+`legacy_unbound`. That is expected today; binding a hand-launched game needs
+`dayz_test_run`, which `setup` does not prepare yet. Other reasons are `no_run`
+(no server seen), `server_poll_stale` (mod loaded but not polling — check
+`dayz_mcp.json` landed in the profiles folder the server actually uses) and
+`version_mismatch` (the Workshop item and the wheel are different releases; run
+`setup --json` again and follow its `remedy`).
+
+## Development install from a clone
+
+The clone path builds the Python environment from the checkout and the addon
+from `addon/` with DayZ Tools; it is the development route. The reference is
+[docs/INSTALL.md](docs/INSTALL.md). Five steps, from a fresh clone to an agent
+reading live state out of your server.
+
+**You need** Windows, DayZ **and** DayZ Tools from Steam, Python **3.11 or newer**,
+and a DayZ server you may load mods on.
 
 You also need **Claude Code or Codex** installed as a native Windows
 executable. `.\install-mcp.ps1 -Register` registers every client it finds;
@@ -37,8 +96,9 @@ machine, run those installers yourself first.
 valid after `git checkout v1.5`, or pack the PBO from this clone (step 3).
 A labelled historical file from that release is
 [VERSION.json](https://github.com/willy92wins/dayz-mcp/releases/download/v1.5/VERSION.json)
-(v1.5; not an install recipe). The Python half is still the clone path: the v1.6
-release already carries the wheel and `dayz-mcp-requirements.txt`, unused here.
+(v1.5; not an install recipe). The Python half of the clone path is still the
+checkout; the v1.6 release also carries the wheel and `dayz-mcp-requirements.txt`
+for the install above.
 
 **1 — Map the work drive.** DayZ Tools resolve addon sources through `P:\`, and
 `$PBOPREFIX$` is read relative to it. Point it at the folder *containing* `addon`:
@@ -97,11 +157,14 @@ Steam location does), quote **the whole argument**, never just the value:
 To load the addon only on the server instead, see
 [docs/SERVERMOD.md](docs/SERVERMOD.md) (`-serverMod=`).
 
-**5 — Ask the agent for `bridge_status`.** `ready: true` with `server_peer.last_poll_age_s`
-under a second or two means the tools are live — try `query_all_players`, then
-`logs_since`. If it is not ready, `reason` names the cause: `no_run` (no server seen),
-`server_poll_stale` (mod loaded but not polling — check `dayz_mcp.json` landed in the
-profiles folder the server actually uses), or `version_mismatch` (repack the PBO).
+**5 — Ask the agent for `bridge_status`.** A run started by `dayz_test_run` reports
+`ready: true` with `server_peer.last_poll_age_s` under a second or two — try
+`query_all_players`, then `logs_since`. A game launched by hand is not bound to a
+run: it reports `ready: false` with `reason` `legacy_unbound`. If it is not ready,
+`reason` names the cause: `no_run` (no server seen), `server_poll_stale` (mod
+loaded but not polling — check `dayz_mcp.json` landed in the profiles folder the
+server actually uses), `legacy_unbound` (hand-launched game, not bound to a run),
+or `version_mismatch` (repack the PBO).
 
 For lease cadences (heartbeat 45 s vs TTL 120 s) and coordination details, see [tools/README-mcp.md#lease-cadences](tools/README-mcp.md#lease-cadences).
 
