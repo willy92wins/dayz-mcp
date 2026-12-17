@@ -27,13 +27,13 @@ $ErrorActionPreference = 'Stop'; & {
 }
 ```
 
-If block 1 stops because `uv` is not on the PATH after `winget`, open a new PowerShell window and run block 2 there: its first line checks for `uv` again, so it does not continue with an empty interpreter variable.
+If block 1 stops because `uv` is not on the PATH after `winget`, open a new PowerShell window and run block 2 there: its first line checks for `uv` again and installs Python 3.14 (a no-op if block 1 already did), so it does not continue with an empty interpreter variable.
 
 **Block 2 — download the v1.6 release assets, install into the venv and run setup.** Replace the two placeholder paths with the person's folders; block 2 strips any trailing backslash from both with `.TrimEnd('\')` before passing them to `setup` (PowerShell 5.1 drops the closing quote of `"C:\Profile With Space\client\"` and delivers `client"`, and a trailing backslash can also swallow the next argument).
 
 ```powershell
 $ErrorActionPreference = 'Stop'; & {
-  if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "uv is not on PATH in this window: run block 1 first, or open a new PowerShell and run this block." }
+  if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "uv is not on PATH in this window: run block 1 first, or open a new PowerShell and run this block." }; uv python install 3.14; if ($LASTEXITCODE) { throw "uv python install failed (exit $LASTEXITCODE)" }
   $Dist = "$env:USERPROFILE\dayz-mcp\release\v1.6"; New-Item -ItemType Directory -Force $Dist | Out-Null
   $Assets = @{
     "SHA256SUMS.txt" = "https://github.com/willy92wins/dayz-mcp/releases/download/v1.6/SHA256SUMS.txt"
@@ -47,8 +47,8 @@ $ErrorActionPreference = 'Stop'; & {
   $Venv = "$env:USERPROFILE\dayz-mcp\venv-1.6"; & $Python -m venv --without-pip $Venv; if ($LASTEXITCODE) { throw "python -m venv failed (exit $LASTEXITCODE)" }
   uv pip install --python "$Venv\Scripts\python.exe" --link-mode=copy --require-hashes -r (Join-Path $Dist "dayz-mcp-requirements.txt"); if ($LASTEXITCODE) { throw "uv pip install failed (exit $LASTEXITCODE)" }
   if ((Get-FileHash "$Venv\Lib\site-packages\dayz_mcp\VERSION.json" -Algorithm SHA256).Hash -ne (Get-FileHash (Join-Path $Dist "VERSION.json") -Algorithm SHA256).Hash) { throw "installed VERSION.json differs from the downloaded VERSION.json" }
-  $ServerProfiles = "<the person's server profiles folder>".TrimEnd('\')
-  $ClientProfiles = "<the person's client profiles folder>".TrimEnd('\')
+  $ServerProfiles = "<the person's server profiles folder>".TrimEnd('\'); if ($ServerProfiles -match '^[A-Za-z]:$') { $ServerProfiles += '\' }
+  $ClientProfiles = "<the person's client profiles folder>".TrimEnd('\'); if ($ClientProfiles -match '^[A-Za-z]:$') { $ClientProfiles += '\' }
   & "$Venv\Scripts\dayz-mcp.exe" setup --json --server-profiles $ServerProfiles --client-profiles $ClientProfiles
   if ($LASTEXITCODE) { throw "dayz-mcp setup failed (exit $LASTEXITCODE); read its JSON error above" }
 }
@@ -60,7 +60,7 @@ What each piece is:
 - `uv python install 3.14` fetches uv's managed CPython 3.14, the interpreter the release's `dayz-mcp-requirements.txt` was locked for. The venv is the persistent folder `%USERPROFILE%\dayz-mcp\venv-1.6`, outside any clone, and is created with Python's own `venv` module (`--without-pip`), not with `uv venv`: the `uv venv` launcher works from another directory, and a daemon started from such a venv blocks other instances.
 - `SHA256SUMS.txt` lists every file of the release. The loop refuses the install when `dayz-mcp-requirements.txt` or `VERSION.json` has no entry or does not match its sha256. The wheel is not downloaded here: `dayz-mcp-requirements.txt` pins it by its release URL and sha256, and `uv pip install --require-hashes` refuses any wheel or dependency whose hash differs, or that has no hash at all; do not replace it with a plain `pip install` or `uvx`. After the install, block 2 compares `$Venv\Lib\site-packages\dayz_mcp\VERSION.json` with the downloaded `VERSION.json` (same sha256) and throws before `setup` if they differ.
 - `dayz-mcp.exe setup --json` finds Steam, DayZ, the subscribed Workshop item and the profile folders unless you pass `--steam`, `--dayz`, `--item`, `--server-profiles` or `--client-profiles`. The block calls it by the venv's absolute path (`& "$Venv\Scripts\dayz-mcp.exe" setup ...`) instead of changing into `Scripts`, so it never picks up a `dayz-mcp.exe` from another folder; a non-zero exit code (including 2) stops the block after the JSON has been printed. `setup` checks the Workshop PBO's sha256 against the wheel's `VERSION.json`, writes `dayz_mcp.json` into both profile folders, pins the native CLI executables, and registers the server with Claude Code (and with Codex when present). Without `--client-profiles`, `setup` writes `dayz_mcp.json` into its own default folder under `%LOCALAPPDATA%\DayZ_MCP\profiles\client`, which the game does not read: pass the person's folders. `--port`, `--instance`, `--claude-exe` and `--codex-exe` are also accepted.
-- Both profile paths are stored in variables with `.TrimEnd('\')` first: PowerShell 5.1 swallows the closing quote of `"C:\Profile With Space\client\"` and passes `client"` (and a trailing backslash in the last argument can absorb the next argument), which ends in `profiles_missing` or an argument error. The same trimming applies whenever you pass those folders to `setup` by hand.
+- Both profile paths are stored in variables with `.TrimEnd('\')` first: PowerShell 5.1 swallows the closing quote of `"C:\Profile With Space\client\"` and passes `client"` (and a trailing backslash in the last argument can absorb the next argument), which ends in `profiles_missing` or an argument error. A drive root such as `C:\` keeps its backslash (`C:` alone would be a relative path). The same trimming applies whenever you pass those folders to `setup` by hand.
 
 ## Reading the setup result
 

@@ -379,6 +379,30 @@ class LlmsInstallDocsTest(unittest.TestCase):
         )
         self.assertNotIn(".\\dayz-mcp.exe setup", block_text)
 
+    def test_block_two_installs_python_before_finding_it(self) -> None:
+        # Resuming in a new console after block 1 stopped on a missing uv
+        # skipped `uv python install`, so `uv python find` came back empty.
+        blocks = self._commands_blocks()
+        self.assertEqual(len(blocks), 2)
+        second = "\n".join(blocks[1][1])
+        install = second.find("uv python install 3.14")
+        find = second.find("uv python find")
+        self.assertNotEqual(install, -1, "block 2 must run uv python install 3.14")
+        self.assertNotEqual(find, -1)
+        self.assertLess(install, find)
+
+    def test_profile_trim_keeps_a_drive_root(self) -> None:
+        # `"C:\\".TrimEnd('\\')` is `C:`, a relative path that setup resolved
+        # against the working directory.
+        for doc_name in ("llms-install.md", "QUICKSTART.md"):
+            body = _read(doc_name)
+            for variable in ("$ServerProfiles", "$ClientProfiles"):
+                with self.subTest(doc=doc_name, variable=variable):
+                    self.assertIn(
+                        f"if ({variable} -match '^[A-Za-z]:$') {{ {variable} += '\\' }}",
+                        body,
+                    )
+
     def test_profile_paths_trim_trailing_backslash(self) -> None:
         block_text = self._commands_block_text()
         for variable in ("$ServerProfiles", "$ClientProfiles"):

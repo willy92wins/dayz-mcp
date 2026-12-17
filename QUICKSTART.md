@@ -38,10 +38,11 @@ error.
 **3 — Run setup** from that venv's `Scripts` folder with the person's folders.
 Strip a trailing backslash from both paths first (`.TrimEnd('\')`): PowerShell 5.1
 drops the closing quote of `"C:\Profile With Space\client\"` and passes `client"`,
-which ends in `profiles_missing` or an argument error.
+which ends in `profiles_missing` or an argument error. A drive root such as `C:\`
+keeps its backslash, because `C:` alone is a relative path.
 ```powershell
-$ServerProfiles = "<server profiles>".TrimEnd('\')
-$ClientProfiles = "<client profiles>".TrimEnd('\')
+$ServerProfiles = "<server profiles>".TrimEnd('\'); if ($ServerProfiles -match '^[A-Za-z]:$') { $ServerProfiles += '\' }
+$ClientProfiles = "<client profiles>".TrimEnd('\'); if ($ClientProfiles -match '^[A-Za-z]:$') { $ClientProfiles += '\' }
 .\dayz-mcp.exe setup --json --server-profiles $ServerProfiles --client-profiles $ClientProfiles
 ```
 It checks the Workshop PBO against the wheel's `VERSION.json`, writes
