@@ -105,6 +105,7 @@ DIAGNOSTIC_CHECKS = frozenset(
         "daemon_policy",
         "sources",
         "registrations",
+        "daemon_authority",
         "listeners",
         "daemon_status",
         "processes",
@@ -1623,6 +1624,87 @@ def _registration_elsewhere_payload(
     return _summarize(findings)
 
 
+def _check_daemon_authority(
+    sources: DoctorSources,
+    registrations: dict[str, _Registration],
+    findings: list[dict[str, object]],
+) -> dict[str, object]:
+    """Report the installer-owned daemon authority record and whether it is met.
+
+    Absence is the historical (legacy) mode and adds no finding; a record that
+    exists but is invalid or not met is a FAIL finding with a remedy.
+    """
+    remedy = "dayz-mcp setup --json"
+    server_name = host_config.registration_name_for_state_root(
+        sources.runtime_paths.root.name
+    ) or "dayz-mcp"
+    authority_dir = sources.runtime_paths.root / "daemon-authority"
+    try:
+        record = host_config.read_daemon_authority(
+            server_name, authority_dir=authority_dir
+        )
+    except host_config.HostConfigError as error:
+        findings.append(
+            _finding(
+                "DAEMON_AUTHORITY_INVALID",
+                detail=str(error),
+                remedy=remedy,
+            )
+        )
+        return {
+            "present": True,
+            "ok": False,
+            "clients": [],
+            "remedy": remedy,
+            "detail": str(error),
+        }
+    if record is None:
+        return {
+            "present": False,
+            "ok": True,
+            "clients": [],
+            "remedy": None,
+        }
+    clients = [str(client) for client in record["clients"]]
+    mismatched: list[dict[str, str]] = []
+    for client in clients:
+        registration = registrations.get(client)
+        if registration is None:
+            mismatched.append({"client": client, "reason": "registration_missing"})
+            continue
+        policy = registration.policy
+        if not host_config.daemon_authority_matches_record(
+            record,
+            launch_executable=sources.expected_command,
+            port=registration.port,
+            keyfile=registration.keyfile,
+            expected_game_version=policy.expected_game_version,
+            require_version=policy.require_version,
+            idle_timeout_s=policy.idle_timeout,
+            enable_exec_enforce=policy.enable_exec_enforce,
+            exec_allowlist=policy.exec_allowlist,
+            exec_audit_path=policy.exec_audit_path,
+            instance_token=policy.instance_token,
+            game_path=policy.game_path,
+        ):
+            mismatched.append({"client": client, "reason": "identity_mismatch"})
+    for item in mismatched:
+        findings.append(
+            _finding(
+                "DAEMON_AUTHORITY_MISMATCH",
+                client=item["client"],
+                reason=item["reason"],
+                remedy=remedy,
+            )
+        )
+    return {
+        "present": True,
+        "ok": not mismatched,
+        "clients": clients,
+        "remedy": remedy if mismatched else None,
+    }
+
+
 def _diagnose(
     sources: DoctorSources,
     *,
@@ -1685,6 +1767,8 @@ def _diagnose(
         ):
             findings.append(_finding("CONFIG_MISMATCH", platform="shared"))
 
+    step[0] = "daemon_authority"
+    authority_report = _check_daemon_authority(sources, registrations, findings)
     step[0] = "listeners"
     listeners: dict[int, tuple[int, _Registration]] = {}
     checked_ports: set[int] = set()
@@ -1845,7 +1929,9 @@ def _diagnose(
         )
 
     step[0] = "summary"
-    return _summarize(findings)
+    payload = _summarize(findings)
+    payload["daemon_authority"] = authority_report
+    return payload
 
 
 def _diagnostic_failure(check: str, error: BaseException) -> dict[str, object]:

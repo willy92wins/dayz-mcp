@@ -650,3 +650,200 @@ class AuthoritySetupTest(unittest.TestCase):
         self.assertEqual(missing[0]["code"], "invalid_clients")
         self.assertTrue(str(missing[0].get("remedy", "")).strip())
         self.assertFalse(self.authority_dir.exists())
+
+
+CLAUDE_AUTHORITY_TEMPLATE = """dayz-mcp:
+  Type: stdio
+  Command: {command}
+  Args: -m dayz_mcp --client --keyfile {keyfile} --port 8765 --client-platform claude
+"""
+
+
+def codex_authority_text(command: str, keyfile: str) -> str:
+    return json.dumps(
+        {
+            "name": "dayz-mcp",
+            "transport": {
+                "type": "stdio",
+                "command": command,
+                "args": [
+                    "-m",
+                    "dayz_mcp",
+                    "--client",
+                    "--keyfile",
+                    keyfile,
+                    "--port",
+                    "8765",
+                    "--client-platform",
+                    "codex",
+                ],
+            },
+        }
+    )
+
+
+def clean_authority_status() -> dict[str, object]:
+    return {
+        "daemon_generation": "generation",
+        "coordination": {
+            "revision": 1,
+            "captured_at_monotonic": 1000.0,
+            "active": None,
+            "releasing": None,
+            "granting": None,
+            "handoff_pending": False,
+            "claimable": True,
+            "audit_fault": None,
+            "operation_tombstones": {"count": 0, "capacity": 128, "saturated": False},
+            "queue": [],
+            "cleanup_workers": {"capacity": 4, "active": 0, "saturated": 0},
+        },
+    }
+
+
+class AuthorityDoctorTest(unittest.TestCase):
+    COMMAND = r"C:\Python\python.exe"
+
+    def setUp(self) -> None:
+        temp = TemporaryDirectory(prefix="daemon-authority-doctor-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.runtime = self.root / "runtime"
+        self.runtime.mkdir()
+        self.keyfile = self.root / "shared.key"
+        self.keyfile.write_bytes(b"test-fixture-only")
+        self.keyfile.chmod(0o600)
+        self.authority_dir = self.runtime / "daemon-authority"
+        claude_text = CLAUDE_AUTHORITY_TEMPLATE.format(
+            command=self.COMMAND, keyfile=str(self.keyfile)
+        )
+        codex_text = codex_authority_text(self.COMMAND, str(self.keyfile))
+        self.sources_overrides: dict[str, object] = {
+            "claude_config": lambda: (0, claude_text),
+            "codex_config": lambda: (0, codex_text),
+            "listener_pid": lambda port: 700 if port == 8765 else None,
+            "process_argv": lambda pid: [
+                self.COMMAND,
+                "-m",
+                "dayz_mcp",
+                "--daemon",
+                "--port",
+                "8765",
+                "--keyfile",
+                str(self.keyfile),
+                "--idle-timeout",
+                "1800.0",
+            ]
+            if pid == 700
+            else None,
+            "daemon_status": lambda port, keyfile: clean_authority_status(),
+            "process_snapshot": lambda names: {"known": True, "processes": []},
+            "process_identity": lambda pid: {
+                "error": "process_not_found",
+                "exit_code": 4,
+            },
+            "scan_roots": (),
+        }
+        daemon = {
+            "launch_executable": self.COMMAND,
+            "argv": [
+                self.COMMAND,
+                "-m",
+                "dayz_mcp",
+                "--daemon",
+                "--port",
+                "8765",
+                "--keyfile",
+                str(self.keyfile),
+                "--idle-timeout",
+                "1800.0",
+            ],
+            "cwd": str(Path(host_config.__file__).resolve().parents[1]),
+            "port": 8765,
+            "keyfile": str(self.keyfile),
+        }
+        self.valid_record = _record(["claude", "codex"], daemon=daemon)
+
+    def sources(self) -> doctor.DoctorSources:
+        values: dict[str, object] = dict(self.sources_overrides)
+        values.update(
+            {
+                "runtime_paths": doctor.RuntimePaths(
+                    self.runtime,
+                    self.runtime / "audit",
+                    self.runtime / "coordination.json",
+                    self.runtime / "runs.json",
+                ),
+                "expected_command": self.COMMAND,
+            }
+        )
+        return doctor.DoctorSources(**values)  # type: ignore[arg-type]
+
+    @staticmethod
+    def findings(payload: dict[str, object]) -> list[dict[str, object]]:
+        return [item for item in payload["findings"] if isinstance(item, dict)]
+
+    def authority_findings(self, payload: dict[str, object]) -> list[dict[str, object]]:
+        return [
+            item
+            for item in self.findings(payload)
+            if str(item.get("code", "")).startswith("DAEMON_AUTHORITY")
+        ]
+
+    def test_absent_record_is_reported_as_not_present(self) -> None:
+        payload, _exit_code = doctor.execute(self.sources())
+        self.assertEqual(
+            payload["daemon_authority"],
+            {"present": False, "ok": True, "clients": [], "remedy": None},
+        )
+        self.assertEqual(self.authority_findings(payload), [])
+
+    def test_valid_record_reports_ok_and_the_clients(self) -> None:
+        _write_restricted_record(self.authority_dir, self.valid_record)
+        payload, _exit_code = doctor.execute(self.sources())
+        self.assertEqual(
+            payload["daemon_authority"],
+            {
+                "present": True,
+                "ok": True,
+                "clients": ["claude", "codex"],
+                "remedy": None,
+            },
+        )
+        self.assertEqual(self.authority_findings(payload), [])
+
+    def test_mismatched_client_is_reported_with_remedy(self) -> None:
+        divergent = json.loads(json.dumps(self.valid_record))
+        divergent["daemon"]["port"] = 9999
+        divergent["daemon"]["argv"][5] = "9999"
+        _write_restricted_record(self.authority_dir, divergent)
+        payload, _exit_code = doctor.execute(self.sources())
+        report = payload["daemon_authority"]
+        self.assertTrue(report["present"])
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["clients"], ["claude", "codex"])
+        self.assertTrue(str(report["remedy"]).strip())
+        authority = self.authority_findings(payload)
+        mismatch = [item for item in authority if item["code"] == "DAEMON_AUTHORITY_MISMATCH"]
+        self.assertEqual(len(mismatch), 2)
+        self.assertEqual(mismatch[0]["severity"], "FAIL")
+        self.assertIn(mismatch[0]["client"], ("claude", "codex"))
+        self.assertTrue(str(mismatch[0].get("remedy", "")).strip())
+
+    def test_corrupt_record_is_reported_as_invalid_with_remedy(self) -> None:
+        _write_restricted_record(self.authority_dir, b"{broken\n")
+        payload, _exit_code = doctor.execute(self.sources())
+        report = payload["daemon_authority"]
+        self.assertTrue(report["present"])
+        self.assertFalse(report["ok"])
+        self.assertTrue(str(report["remedy"]).strip())
+        authority = self.authority_findings(payload)
+        self.assertEqual(
+            [item["code"] for item in authority], ["DAEMON_AUTHORITY_INVALID"]
+        )
+        self.assertEqual(authority[0]["severity"], "FAIL")
+        self.assertTrue(str(authority[0].get("remedy", "")).strip())
+
+
+if __name__ == "__main__":
+    unittest.main()
