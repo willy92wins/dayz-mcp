@@ -243,6 +243,7 @@ def _registration_from_entry(
     *,
     platform: str,
     server_name: str = "dayz-mcp",
+    expected_command: str | None = None,
 ) -> _ClientRegistration:
     if not isinstance(entry, dict):
         raise HostConfigError("daemon_provenance_conflict")
@@ -290,8 +291,13 @@ def _registration_from_entry(
         if not _is_pinned_budget(timeout, CODEX_TIMEOUT_SECONDS):
             raise HostConfigError("daemon_provenance_conflict")
     command = _canonical_existing_file(entry.get("command"))
+    expected_launcher = (
+        _local_launch_executable()
+        if expected_command is None
+        else expected_command
+    )
     if os.path.normcase(os.path.normpath(command)) != os.path.normcase(
-        os.path.normpath(_local_launch_executable())
+        os.path.normpath(expected_launcher)
     ):
         raise HostConfigError("daemon_provenance_conflict")
     args = entry.get("args")
@@ -407,11 +413,579 @@ def _registration_from_raw(
     )
 
 
+_DAEMON_AUTHORITY_SCHEMA = 1
+_DAEMON_AUTHORITY_DIR_NAME = "daemon-authority"
+_DAEMON_AUTHORITY_FILE_NAME = "daemon-authority.json"
+_DAEMON_AUTHORITY_CLIENTS = ("claude", "codex")
+_DAEMON_AUTHORITY_KEYS = frozenset({"schema", "server_name", "clients", "daemon"})
+_DAEMON_AUTHORITY_IDENTITY_KEYS = frozenset(
+    {"launch_executable", "argv", "cwd", "port", "keyfile"}
+)
+_SDDL_ACE_RE = re.compile(r"\(([^()]*)\)")
+
+
+def state_root_name_for_registration(server_name: str) -> str | None:
+    """The per-instance %LOCALAPPDATA% folder name for a registration name."""
+    if server_name == "dayz-mcp":
+        return "DayZ_MCP"
+    prefix = "dayz-mcp-"
+    if server_name.startswith(prefix) and len(server_name) > len(prefix):
+        return "DayZ_MCP_" + server_name[len(prefix):]
+    return None
+
+
+def registration_name_for_state_root(state_root_name: str) -> str | None:
+    """Inverse of state_root_name_for_registration for an existing folder name."""
+    if state_root_name == "DayZ_MCP":
+        return "dayz-mcp"
+    prefix = "DayZ_MCP_"
+    if state_root_name.startswith(prefix) and len(state_root_name) > len(prefix):
+        return "dayz-mcp-" + state_root_name[len(prefix):]
+    return None
+
+
+def daemon_authority_dir(server_name: str = "dayz-mcp") -> Path | None:
+    """Default authority-record directory for a registration name, or None."""
+    state_root = state_root_name_for_registration(server_name)
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if state_root is None or not local:
+        return None
+    return Path(local) / state_root / _DAEMON_AUTHORITY_DIR_NAME
+
+
+def _sddl_dacl_restricted(
+    sddl: str, *, require_protected: bool, expected_owner: str | None = None
+) -> bool:
+    if not sddl.startswith("O:"):
+        return False
+    owner_end = min(
+        (index for index in (
+            sddl.find("G:", 2), sddl.find("D:", 2), sddl.find("S:", 2)
+        ) if index != -1),
+        default=len(sddl),
+    )
+    owner = sddl[2:owner_end]
+    if expected_owner is not None and owner != expected_owner:
+        return False
+    dacl_index = sddl.find("D:", owner_end - 1 if owner_end > 0 else 0)
+    if dacl_index == -1:
+        return False
+    dacl = sddl[dacl_index + 2:]
+    first_ace = dacl.find("(")
+    if first_ace == -1:
+        return False
+    flags = dacl[:first_ace]
+    if require_protected and "P" not in flags:
+        return False
+    allowed_sids = {"SY", "OW"}
+    if owner:
+        allowed_sids.add(owner)
+    aces = _SDDL_ACE_RE.findall(dacl)
+    if not aces:
+        return False
+    for ace in aces:
+        fields = ace.split(";")
+        if len(fields) != 6:
+            return False
+        ace_type, _ace_flags, _rights, _object_guid, _inherit_guid, sid = fields
+        if ace_type != "A" or sid not in allowed_sids:
+            return False
+    return True
+
+
+if os.name == "nt":
+    from ctypes import wintypes as _authority_wintypes
+
+    _SE_FILE_OBJECT = 1
+    _OWNER_SECURITY_INFORMATION = 0x00000001
+    _DACL_SECURITY_INFORMATION = 0x00000004
+    _authority_advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    _authority_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _authority_advapi32.GetNamedSecurityInfoW.argtypes = (
+        _authority_wintypes.LPCWSTR,
+        _authority_wintypes.DWORD,
+        _authority_wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    )
+    _authority_advapi32.GetNamedSecurityInfoW.restype = _authority_wintypes.DWORD
+    _authority_advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = (
+        ctypes.c_void_p,
+        _authority_wintypes.DWORD,
+        _authority_wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(_authority_wintypes.ULONG),
+    )
+    _authority_advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = (
+        _authority_wintypes.BOOL
+    )
+    _authority_kernel32.LocalFree.argtypes = (_authority_wintypes.LPVOID,)
+    _authority_kernel32.LocalFree.restype = _authority_wintypes.LPVOID
+    _authority_kernel32.GetCurrentProcess.argtypes = ()
+    _authority_kernel32.GetCurrentProcess.restype = _authority_wintypes.HANDLE
+    _authority_kernel32.CloseHandle.argtypes = (_authority_wintypes.HANDLE,)
+    _authority_kernel32.CloseHandle.restype = _authority_wintypes.BOOL
+    _authority_advapi32.OpenProcessToken.argtypes = (
+        _authority_wintypes.HANDLE,
+        _authority_wintypes.DWORD,
+        ctypes.POINTER(_authority_wintypes.HANDLE),
+    )
+    _authority_advapi32.OpenProcessToken.restype = _authority_wintypes.BOOL
+    _authority_advapi32.GetTokenInformation.argtypes = (
+        _authority_wintypes.HANDLE,
+        ctypes.c_int,
+        _authority_wintypes.LPVOID,
+        _authority_wintypes.DWORD,
+        ctypes.POINTER(_authority_wintypes.DWORD),
+    )
+    _authority_advapi32.GetTokenInformation.restype = _authority_wintypes.BOOL
+    _authority_advapi32.ConvertSidToStringSidW.argtypes = (
+        _authority_wintypes.LPVOID,
+        ctypes.POINTER(_authority_wintypes.LPWSTR),
+    )
+    _authority_advapi32.ConvertSidToStringSidW.restype = _authority_wintypes.BOOL
+
+    class _AuthoritySidAndAttributes(ctypes.Structure):
+        _fields_ = [
+            ("Sid", _authority_wintypes.LPVOID),
+            ("Attributes", _authority_wintypes.DWORD),
+        ]
+
+    class _AuthorityTokenUser(ctypes.Structure):
+        _fields_ = [("User", _AuthoritySidAndAttributes)]
+
+
+_AUTHORITY_USER_SID: str | None = None
+_AUTHORITY_USER_SID_READ = False
+
+
+def _windows_current_user_sid() -> str | None:
+    """The current process user's SID string, or None when unverifiable."""
+    global _AUTHORITY_USER_SID, _AUTHORITY_USER_SID_READ
+    if _AUTHORITY_USER_SID_READ:
+        return _AUTHORITY_USER_SID
+    _AUTHORITY_USER_SID_READ = True
+    token = _authority_wintypes.HANDLE()
+    try:
+        if not _authority_advapi32.OpenProcessToken(
+            _authority_kernel32.GetCurrentProcess(),
+            0x0008,  # TOKEN_QUERY
+            ctypes.byref(token),
+        ):
+            return None
+        size = _authority_wintypes.DWORD(0)
+        _authority_advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        if size.value == 0:
+            return None
+        buffer = ctypes.create_string_buffer(size.value)
+        if not _authority_advapi32.GetTokenInformation(
+            token, 1, buffer, size.value, ctypes.byref(size)
+        ):
+            return None
+        token_user = _AuthorityTokenUser.from_buffer(buffer)
+        text = _authority_wintypes.LPWSTR()
+        if not _authority_advapi32.ConvertSidToStringSidW(
+            token_user.User.Sid, ctypes.byref(text)
+        ):
+            return None
+        try:
+            _AUTHORITY_USER_SID = ctypes.wstring_at(text.value)
+        finally:
+            _authority_kernel32.LocalFree(text)
+        return _AUTHORITY_USER_SID
+    finally:
+        if token.value:
+            _authority_kernel32.CloseHandle(token)
+
+
+def _windows_dacl_is_restricted(path: Path, *, require_protected: bool) -> bool:
+    security_descriptor = ctypes.c_void_p()
+    result = _authority_advapi32.GetNamedSecurityInfoW(
+        str(path),
+        _SE_FILE_OBJECT,
+        _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+        None,
+        None,
+        None,
+        None,
+        ctypes.byref(security_descriptor),
+    )
+    if result != 0 or not security_descriptor.value:
+        return False
+    try:
+        text = ctypes.c_void_p()
+        if not _authority_advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            security_descriptor,
+            1,
+            _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+            ctypes.byref(text),
+            None,
+        ) or not text.value:
+            return False
+        try:
+            sddl = ctypes.wstring_at(text.value)
+        finally:
+            _authority_kernel32.LocalFree(text)
+    finally:
+        _authority_kernel32.LocalFree(security_descriptor)
+    return _sddl_dacl_restricted(
+        sddl,
+        require_protected=require_protected,
+        expected_owner=_windows_current_user_sid(),
+    )
+
+
+def _authority_path_acl_restricted(path: Path, *, directory: bool) -> bool:
+    """True when ``path`` exists with only SYSTEM + owner (or 0700/0600 POSIX)."""
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(metadata.st_mode):
+        return False
+    if directory:
+        if not stat.S_ISDIR(metadata.st_mode):
+            return False
+    elif not stat.S_ISREG(metadata.st_mode):
+        return False
+    if os.name != "nt":
+        return metadata.st_uid == os.getuid() and (metadata.st_mode & 0o077) == 0
+    return _windows_dacl_is_restricted(path, require_protected=directory)
+
+
+def _reject_authority_duplicate_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise HostConfigError("daemon_authority_invalid")
+        result[key] = value
+    return result
+
+
+def _reject_authority_constant(_value: str) -> object:
+    raise HostConfigError("daemon_authority_invalid")
+
+
+def _validate_daemon_authority(
+    value: object, *, server_name: str
+) -> dict[str, object]:
+    if not isinstance(value, dict) or set(value) != _DAEMON_AUTHORITY_KEYS:
+        raise HostConfigError("daemon_authority_invalid")
+    schema = value["schema"]
+    if type(schema) is not int or schema != _DAEMON_AUTHORITY_SCHEMA:
+        raise HostConfigError("daemon_authority_invalid")
+    if value["server_name"] != server_name:
+        raise HostConfigError("daemon_authority_invalid")
+    clients = value["clients"]
+    if (
+        not isinstance(clients, list)
+        or not clients
+        or any(
+            not isinstance(client, str) or client not in _DAEMON_AUTHORITY_CLIENTS
+            for client in clients
+        )
+        or len(set(clients)) != len(clients)
+    ):
+        raise HostConfigError("daemon_authority_invalid")
+    ordered_clients = [c for c in _DAEMON_AUTHORITY_CLIENTS if c in clients]
+    daemon = value["daemon"]
+    if not isinstance(daemon, dict) or set(daemon) != _DAEMON_AUTHORITY_IDENTITY_KEYS:
+        raise HostConfigError("daemon_authority_invalid")
+    launch = daemon["launch_executable"]
+    cwd = daemon["cwd"]
+    keyfile = daemon["keyfile"]
+    argv = daemon["argv"]
+    port = daemon["port"]
+    if not isinstance(launch, str) or not launch or not os.path.isabs(launch):
+        raise HostConfigError("daemon_authority_invalid")
+    if not isinstance(cwd, str) or not cwd or not os.path.isabs(cwd):
+        raise HostConfigError("daemon_authority_invalid")
+    if not isinstance(keyfile, str) or not keyfile or not os.path.isabs(keyfile):
+        raise HostConfigError("daemon_authority_invalid")
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or any(not isinstance(argument, str) or not argument for argument in argv)
+    ):
+        raise HostConfigError("daemon_authority_invalid")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise HostConfigError("daemon_authority_invalid")
+    return {
+        "schema": _DAEMON_AUTHORITY_SCHEMA,
+        "server_name": server_name,
+        "clients": ordered_clients,
+        "daemon": {
+            "launch_executable": launch,
+            "argv": list(argv),
+            "cwd": cwd,
+            "port": port,
+            "keyfile": keyfile,
+        },
+    }
+
+
+def _daemon_identity_from_registration(
+    registration: _ClientRegistration,
+) -> dict[str, object]:
+    from dayz_mcp import daemon_contract
+
+    config = SimpleNamespace(
+        port=registration.port,
+        keyfile=registration.keyfile,
+        expected_game_version=registration.expected_game_version,
+        require_version=registration.require_version,
+        idle_timeout_s=registration.idle_timeout_s,
+        enable_exec_enforce=registration.enable_exec_enforce,
+        exec_allowlist=registration.exec_allowlist,
+        exec_audit_path=registration.exec_audit_path,
+        instance_token=registration.instance_token,
+        game_path=registration.game_path,
+    )
+    argv = daemon_contract.build_daemon_argv(
+        config, python=registration.launch_executable
+    )
+    return {
+        "launch_executable": registration.launch_executable,
+        "argv": list(argv),
+        "cwd": daemon_contract.daemon_runtime_cwd(),
+        "port": registration.port,
+        "keyfile": registration.keyfile,
+    }
+
+
+def build_daemon_authority_record(
+    *,
+    server_name: str,
+    clients: tuple[str, ...],
+    launch_executable: Path,
+    client_args: dict[str, tuple[str, ...]],
+) -> dict[str, object]:
+    """Build the v1 record from the registration args setup is about to write."""
+    requested = list(clients)
+    if (
+        not requested
+        or any(client not in _DAEMON_AUTHORITY_CLIENTS for client in requested)
+        or len(set(requested)) != len(requested)
+    ):
+        raise HostConfigError("daemon_authority_invalid")
+    ordered = [client for client in _DAEMON_AUTHORITY_CLIENTS if client in requested]
+    launch = _canonical_existing_file(str(launch_executable))
+    identity: dict[str, object] | None = None
+    for client in ordered:
+        args = list(client_args[client])
+        if client == "claude":
+            entry: dict[str, object] = {
+                "type": "stdio",
+                "command": launch,
+                "args": args,
+                "timeout": CLAUDE_TIMEOUT_MS,
+            }
+        else:
+            entry = {
+                "command": launch,
+                "args": args,
+                "tool_timeout_sec": CODEX_TIMEOUT_SECONDS,
+            }
+        registration = _registration_from_entry(
+            entry,
+            platform=client,
+            server_name=server_name,
+            expected_command=launch,
+        )
+        current = _daemon_identity_from_registration(registration)
+        if identity is None:
+            identity = current
+        elif current != identity:
+            raise HostConfigError("daemon_provenance_conflict")
+    assert identity is not None
+    return {
+        "schema": _DAEMON_AUTHORITY_SCHEMA,
+        "server_name": server_name,
+        "clients": ordered,
+        "daemon": identity,
+    }
+
+
+def read_daemon_authority(
+    server_name: str = "dayz-mcp",
+    *,
+    authority_dir: Path | None = None,
+) -> dict[str, object] | None:
+    """Return the validated record, or None when no record exists yet.
+
+    A record that exists but is unreadable, malformed, of an unknown schema or
+    world-readable raises daemon_authority_invalid (fail-closed).
+    """
+    directory = (
+        Path(authority_dir) if authority_dir is not None else daemon_authority_dir(server_name)
+    )
+    if directory is None:
+        return None
+    path = directory / _DAEMON_AUTHORITY_FILE_NAME
+    try:
+        metadata = os.lstat(path)
+    except OSError as error:
+        if _is_absent_os_error(error):
+            return None
+        raise HostConfigError("daemon_authority_invalid") from None
+    except ValueError:
+        raise HostConfigError("daemon_authority_invalid") from None
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise HostConfigError("daemon_authority_invalid")
+    if not _authority_path_acl_restricted(directory, directory=True):
+        raise HostConfigError("daemon_authority_invalid")
+    if not _authority_path_acl_restricted(path, directory=False):
+        raise HostConfigError("daemon_authority_invalid")
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raise HostConfigError("daemon_authority_invalid") from None
+    try:
+        value = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_authority_duplicate_pairs,
+            parse_constant=_reject_authority_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, HostConfigError):
+        raise HostConfigError("daemon_authority_invalid") from None
+    return _validate_daemon_authority(value, server_name=server_name)
+
+
+def write_daemon_authority(
+    record: dict[str, object],
+    *,
+    server_name: str | None = None,
+    authority_dir: Path | None = None,
+) -> None:
+    """Publish the record atomically in a DACL-restricted directory.
+
+    Identical existing bytes are left untouched (an idempotent rerun rewrites
+    nothing). Uses a staging file, os.replace and a directory fsync.
+    """
+    if authority_dir is None:
+        selected = server_name
+        if selected is None and isinstance(record, dict):
+            candidate = record.get("server_name")
+            selected = candidate if isinstance(candidate, str) else None
+        authority_dir = daemon_authority_dir(selected or "dayz-mcp")
+    if authority_dir is None:
+        raise HostConfigError("daemon_authority_write_failed")
+    directory = Path(authority_dir)
+    try:
+        _mkdir_restricted(directory)
+    except HostConfigError:
+        raise HostConfigError("daemon_authority_acl_failed") from None
+    except OSError:
+        raise HostConfigError("daemon_authority_write_failed") from None
+    if not _authority_path_acl_restricted(directory, directory=True):
+        raise HostConfigError("daemon_authority_acl_failed")
+    target_server = (
+        server_name
+        if server_name is not None
+        else (record.get("server_name") if isinstance(record, dict) else None)
+    )
+    if not isinstance(target_server, str):
+        raise HostConfigError("daemon_authority_write_failed")
+    try:
+        validated = _validate_daemon_authority(record, server_name=target_server)
+    except HostConfigError:
+        raise HostConfigError("daemon_authority_write_failed") from None
+    payload = (
+        json.dumps(validated, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+    path = directory / _DAEMON_AUTHORITY_FILE_NAME
+    exists = False
+    try:
+        metadata = os.lstat(path)
+        exists = True
+    except OSError as error:
+        if not _is_absent_os_error(error):
+            raise HostConfigError("daemon_authority_write_failed") from None
+    if exists:
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            raise HostConfigError("daemon_authority_write_failed")
+        try:
+            if path.read_bytes() == payload:
+                return
+        except OSError:
+            raise HostConfigError("daemon_authority_write_failed") from None
+    staging = directory / (_DAEMON_AUTHORITY_FILE_NAME + ".staging")
+    try:
+        _write_private(staging, payload)
+        os.replace(staging, path)
+        _fsync_dir_posix(directory)
+    except HostConfigError:
+        raise HostConfigError("daemon_authority_write_failed") from None
+    except OSError:
+        raise HostConfigError("daemon_authority_write_failed") from None
+
+
+def daemon_authority_matches_record(
+    record: dict[str, object],
+    *,
+    launch_executable: str,
+    port: int,
+    keyfile: str,
+    expected_game_version: str | None = None,
+    require_version: bool = False,
+    idle_timeout_s: float = 1800.0,
+    enable_exec_enforce: bool = False,
+    exec_allowlist: str | None = None,
+    exec_audit_path: str | None = None,
+    instance_token: str | None = None,
+    game_path: str | None = None,
+) -> bool:
+    """True when this client registration has exactly the record's daemon identity."""
+    try:
+        record_server = record.get("server_name") if isinstance(record, dict) else None
+        if not isinstance(record_server, str):
+            return False
+        validated = _validate_daemon_authority(record, server_name=record_server)
+        canonical_keyfile = _canonical_existing_file(keyfile)
+        try:
+            launch_text = str(Path(launch_executable).resolve(strict=True))
+        except OSError:
+            launch_text = os.path.abspath(str(launch_executable))
+        allowlist = (
+            _canonical_existing_file(exec_allowlist)
+            if exec_allowlist is not None
+            else None
+        )
+        audit_path = (
+            _canonical_existing_file(exec_audit_path)
+            if exec_audit_path is not None
+            else None
+        )
+    except (HostConfigError, OSError, ValueError):
+        return False
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        return False
+    registration = _ClientRegistration(
+        launch_executable=launch_text,
+        port=port,
+        keyfile=canonical_keyfile,
+        expected_game_version=expected_game_version,
+        require_version=bool(require_version),
+        idle_timeout_s=float(idle_timeout_s),
+        enable_exec_enforce=bool(enable_exec_enforce),
+        exec_allowlist=allowlist,
+        exec_audit_path=audit_path,
+        auto_spawn_daemon=True,
+        instance_token=instance_token,
+        game_path=game_path,
+    )
+    return _daemon_identity_from_registration(registration) == validated["daemon"]
+
+
 def resolve_daemon_provenance(
     *,
     claude_path: Path | None = None,
     codex_path: Path | None = None,
     server_name: str = "dayz-mcp",
+    authority_dir: Path | None = None,
 ) -> DaemonProvenance:
     """Resolve the daemon policy from canonical local registrations."""
     paths = {
@@ -434,50 +1008,84 @@ def resolve_daemon_provenance(
 
         claude = registrations["claude"]
         codex = registrations["codex"]
-        if claude is None and codex is None:
-            raise HostConfigError("daemon_provenance_unavailable")
-        if claude is None:
-            raise HostConfigError("daemon_provenance_incomplete")
-        if codex is None:
-            if handles["codex"] is not None:
+        authority = read_daemon_authority(
+            server_name, authority_dir=authority_dir
+        )
+        if authority is not None:
+            # Installer-owned authority record: the chosen clients must each
+            # have an entry whose daemon identity matches the record; clients
+            # the record does not choose are ignored. Any record problem was
+            # already raised fail-closed by read_daemon_authority.
+            chosen = list(authority["clients"])
+            record_identity = authority["daemon"]
+            matched: dict[str, _ClientRegistration] = {}
+            for platform in chosen:
+                registration = registrations[platform]
+                if handles[platform] is None or registration is None:
+                    raise HostConfigError("daemon_provenance_incomplete")
+                if _daemon_identity_from_registration(registration) != record_identity:
+                    raise HostConfigError("daemon_provenance_conflict")
+                matched[platform] = registration
+            primary = matched[chosen[0]]
+            provenance = DaemonProvenance(
+                launch_executable=str(record_identity["launch_executable"]),
+                native_executable=_local_native_executable(),
+                argv=tuple(str(argument) for argument in record_identity["argv"]),
+                cwd=str(record_identity["cwd"]),
+                port=int(record_identity["port"]),
+                keyfile=str(record_identity["keyfile"]),
+                auto_spawn_daemon=primary.auto_spawn_daemon,
+                instance_token=primary.instance_token,
+                game_path=primary.game_path,
+            )
+            object.__setattr__(provenance, "_codex_present", "codex" in chosen)
+            recheck_platforms: tuple[str, ...] = tuple(chosen)
+        else:
+            if claude is None and codex is None:
+                raise HostConfigError("daemon_provenance_unavailable")
+            if claude is None:
                 raise HostConfigError("daemon_provenance_incomplete")
-            if _pinned_path_exists(paths["codex"]):
+            if codex is None:
+                if handles["codex"] is not None:
+                    raise HostConfigError("daemon_provenance_incomplete")
+                if _pinned_path_exists(paths["codex"]):
+                    raise HostConfigError("daemon_provenance_conflict")
+            elif claude != codex:
                 raise HostConfigError("daemon_provenance_conflict")
-        elif claude != codex:
-            raise HostConfigError("daemon_provenance_conflict")
 
-        # Local import keeps the timeout/config transaction module independently
-        # importable while reusing the one canonical daemon argv/cwd builders.
-        from dayz_mcp import daemon_contract
+            # Local import keeps the timeout/config transaction module independently
+            # importable while reusing the one canonical daemon argv/cwd builders.
+            from dayz_mcp import daemon_contract
 
-        config = SimpleNamespace(
-            port=claude.port,
-            keyfile=claude.keyfile,
-            expected_game_version=claude.expected_game_version,
-            require_version=claude.require_version,
-            idle_timeout_s=claude.idle_timeout_s,
-            enable_exec_enforce=claude.enable_exec_enforce,
-            exec_allowlist=claude.exec_allowlist,
-            exec_audit_path=claude.exec_audit_path,
-            instance_token=claude.instance_token,
-            game_path=claude.game_path,
-        )
-        argv = daemon_contract.build_daemon_argv(
-            config, python=claude.launch_executable
-        )
-        provenance = DaemonProvenance(
-            launch_executable=claude.launch_executable,
-            native_executable=_local_native_executable(),
-            argv=tuple(argv),
-            cwd=daemon_contract.daemon_runtime_cwd(),
-            port=claude.port,
-            keyfile=claude.keyfile,
-            auto_spawn_daemon=claude.auto_spawn_daemon,
-            instance_token=claude.instance_token,
-            game_path=claude.game_path,
-        )
-        object.__setattr__(provenance, "_codex_present", codex is not None)
-        for platform in ("claude", "codex"):
+            config = SimpleNamespace(
+                port=claude.port,
+                keyfile=claude.keyfile,
+                expected_game_version=claude.expected_game_version,
+                require_version=claude.require_version,
+                idle_timeout_s=claude.idle_timeout_s,
+                enable_exec_enforce=claude.enable_exec_enforce,
+                exec_allowlist=claude.exec_allowlist,
+                exec_audit_path=claude.exec_audit_path,
+                instance_token=claude.instance_token,
+                game_path=claude.game_path,
+            )
+            argv = daemon_contract.build_daemon_argv(
+                config, python=claude.launch_executable
+            )
+            provenance = DaemonProvenance(
+                launch_executable=claude.launch_executable,
+                native_executable=_local_native_executable(),
+                argv=tuple(argv),
+                cwd=daemon_contract.daemon_runtime_cwd(),
+                port=claude.port,
+                keyfile=claude.keyfile,
+                auto_spawn_daemon=claude.auto_spawn_daemon,
+                instance_token=claude.instance_token,
+                game_path=claude.game_path,
+            )
+            object.__setattr__(provenance, "_codex_present", codex is not None)
+            recheck_platforms = ("claude", "codex")
+        for platform in recheck_platforms:
             handle = handles[platform]
             if handle is None:
                 if _pinned_path_exists(paths[platform]):
