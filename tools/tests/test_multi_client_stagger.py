@@ -785,5 +785,41 @@ class ConnectLogCounterTest(unittest.TestCase):
         self.assertEqual(counter.count(), 1)
 
 
+    def test_rotated_seeded_name_counts_the_new_file(self) -> None:
+        # Review R2 B1: a log readable at the baseline and then rotated keeps
+        # its name, but the new file under that name is not history.
+        path = self.dir / "script.log"
+        path.write_bytes(_CONNECT_LINE * 2)
+        counter = dayz_test_worker._ConnectLogCounter(str(self.dir))
+        counter.seed_baseline()
+        self.assertEqual(counter.count(), 0)
+        path.rename(self.dir / "script_1.log")
+        (self.dir / "script.log").write_bytes(_CONNECT_LINE)
+        self.assertEqual(counter.count(), 1)
+
+
+class PreviousClientGoneTest(unittest.TestCase):
+    # Review R2 P1: a lifecycle error answer has no "runs" list. It says
+    # nothing about the client, so it must not fail a healthy run.
+    def test_an_error_answer_without_runs_is_not_a_dead_client(self) -> None:
+        for answer in (
+            {"ok": False, "error": "broker_child_failed"},
+            {"ok": False, "error": "lifecycle_timeout"},
+            {},
+        ):
+            with self.subTest(answer=answer):
+                gone, seen = dayz_test_worker._previous_client_gone(
+                    answer, "run-1", "client", True
+                )
+                self.assertFalse(gone)
+                self.assertTrue(seen)
+
+    def test_a_run_list_without_this_run_still_fails(self) -> None:
+        gone, _seen = dayz_test_worker._previous_client_gone(
+            {"ok": True, "runs": []}, "run-1", "client", False
+        )
+        self.assertTrue(gone)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -703,7 +703,7 @@ class _ConnectLogCounter:
 
     `seed_baseline()` marks every log already present as history without
     reading its bytes: its size becomes the starting offset, and a log that
-    could not be stat'ed then is remembered by name so its old lines are
+    could not be stat'ed then is remembered by name (until it gets an offset) so its old lines are
     never rescanned from zero once it becomes readable.
     """
 
@@ -711,7 +711,10 @@ class _ConnectLogCounter:
         self._directory = server_profiles
         self._files: dict[tuple[object, ...], _ConnectLogState] = {}
         self._retired = 0
-        self._seeded_names: frozenset[str] | None = None
+        # Names that could not be stat'ed when the baseline was seeded. A name
+        # leaves the set as soon as its file gets an offset, so a later file
+        # that reuses the name (rotation) is read from its start.
+        self._unreadable_seeded: set[str] = set()
 
     @staticmethod
     def _is_script_log(name: str) -> bool:
@@ -742,14 +745,14 @@ class _ConnectLogCounter:
     def seed_baseline(self) -> None:
         """Record the logs already present as history, sizes only, no reads."""
         names = self._script_log_names()
-        self._seeded_names = frozenset(names)
         for name in names:
             path = ntpath.join(self._directory, name)
             try:
                 size = os.path.getsize(path)
             except OSError:
-                # Unreadable now: `_seeded_names` keeps its old bytes from
+                # Unreadable now: `_unreadable_seeded` keeps its old bytes from
                 # counting if it becomes readable on a later poll.
+                self._unreadable_seeded.add(name)
                 continue
             self._files[self._identity(path, name)] = _ConnectLogState(offset=size)
 
@@ -761,7 +764,7 @@ class _ConnectLogCounter:
             identity = self._identity(path, name)
             live.add(identity)
             state = self._files.get(identity)
-            if state is None and self._seeded_names is not None and name in self._seeded_names:
+            if state is None and name in self._unreadable_seeded:
                 # Present when the baseline was seeded but not readable then:
                 # jump to its current size instead of replaying its history.
                 try:
@@ -769,6 +772,7 @@ class _ConnectLogCounter:
                 except OSError:
                     continue
                 self._files[identity] = _ConnectLogState(offset=size)
+                self._unreadable_seeded.discard(name)
                 continue
             if state is None:
                 state = _ConnectLogState()
@@ -921,7 +925,10 @@ def _previous_client_gone(
     """
     runs = status.get("runs")
     if not isinstance(runs, list):
-        return True, seen_alive
+        # An error answer (broker_child_failed, a lifecycle timeout, ...) says
+        # nothing about the client: keep waiting, as the other readers of
+        # status["runs"] in this module do.
+        return False, seen_alive
     matching = [
         item
         for item in runs
