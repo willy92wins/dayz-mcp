@@ -127,12 +127,22 @@ START_STATUS_POLL_S = 2.0
 # together leaves one connected player. Before spawning client K (K >= 2) the
 # worker waits until the server's script log carries K-1 addon connect lines
 # (`[DayZ_MCP] godmode on=... uid=... reason=connect`, the reliable signal on
-# DayZ 1.30 where the RPT keeps "is connected" in memory), bounded by what is
-# left of the run's server_wait budget and by CLIENT_CONNECT_WAIT_CAP_S.
+# DayZ 1.30 where the RPT keeps "is connected" in memory).
+# Budget rule: each client K >= 2 gets its own deadline, counted from when
+# `_start` of client K-1 returned, of min(CLIENT_CONNECT_WAIT_CAP_S,
+# server_wait_s); the server readiness probe and the earlier client starts
+# never eat into it. The only shared budget is an explicit reserve: when the
+# launch came from a build reservation (`starting_remaining_s`), that
+# remaining_s caps every per-client deadline from the reservation commit, so
+# a reservation never overruns its own window.
 # A connection buys a short pause (CLIENT_CONNECT_PAUSE_S) before the next
 # spawn; a wait that runs out fails the attempt with client_connect_timeout.
+# The lifecycle status is checked about every CLIENT_CONNECT_STATUS_POLL_S
+# (not on every log poll) to fail early when the run is gone or the previous
+# client is dead.
 CLIENT_CONNECT_WAIT_CAP_S = 60.0
 CLIENT_CONNECT_POLL_S = 0.5
+CLIENT_CONNECT_STATUS_POLL_S = 2.0
 CLIENT_CONNECT_PAUSE_S = 1.0
 _CLIENT_CONNECT_LINE = re.compile(
     br"\[DayZ_MCP\] godmode on=[01] uid=[0-9]+ reason=connect\b"
@@ -690,12 +700,18 @@ class _ConnectLogCounter:
     offset: a line split across two writes is counted once when its newline
     arrives, and a rotation that renames the live script log keeps its count
     instead of losing or double-counting it.
+
+    `seed_baseline()` marks every log already present as history without
+    reading its bytes: its size becomes the starting offset, and a log that
+    could not be stat'ed then is remembered by name so its old lines are
+    never rescanned from zero once it becomes readable.
     """
 
     def __init__(self, server_profiles: str) -> None:
         self._directory = server_profiles
         self._files: dict[tuple[object, ...], _ConnectLogState] = {}
         self._retired = 0
+        self._seeded_names: frozenset[str] | None = None
 
     @staticmethod
     def _is_script_log(name: str) -> bool:
@@ -713,21 +729,47 @@ class _ConnectLogCounter:
             return ("id", int(info.st_dev), inode)
         return ("name", name)
 
-    def count(self) -> int:
+    def _script_log_names(self) -> list[str]:
         try:
-            names = sorted(
+            return sorted(
                 name
                 for name in os.listdir(self._directory)
                 if self._is_script_log(name)
             )
         except OSError:
-            names = []
+            return []
+
+    def seed_baseline(self) -> None:
+        """Record the logs already present as history, sizes only, no reads."""
+        names = self._script_log_names()
+        self._seeded_names = frozenset(names)
+        for name in names:
+            path = ntpath.join(self._directory, name)
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                # Unreadable now: `_seeded_names` keeps its old bytes from
+                # counting if it becomes readable on a later poll.
+                continue
+            self._files[self._identity(path, name)] = _ConnectLogState(offset=size)
+
+    def count(self) -> int:
+        names = self._script_log_names()
         live: set[tuple[object, ...]] = set()
         for name in names:
             path = ntpath.join(self._directory, name)
             identity = self._identity(path, name)
             live.add(identity)
             state = self._files.get(identity)
+            if state is None and self._seeded_names is not None and name in self._seeded_names:
+                # Present when the baseline was seeded but not readable then:
+                # jump to its current size instead of replaying its history.
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                self._files[identity] = _ConnectLogState(offset=size)
+                continue
             if state is None:
                 state = _ConnectLogState()
                 self._files[identity] = state
@@ -791,16 +833,24 @@ async def _wait_for_client_connection(
     broker: Broker,
     run_id: str,
     previous_role: str,
+    status_poll_s: float = CLIENT_CONNECT_STATUS_POLL_S,
 ) -> None:
     """Wait until `probe` reports `wanted` new connections from `baseline`.
 
     Respects cancellation, fails with client_connect_timeout when the bounded
-    deadline runs out or when the previous client process was seen alive and
-    then disappeared, and sleeps `pause_s` once the connection is recorded.
+    deadline runs out or when the status proves the previous client can no
+    longer connect (its run is gone, or the verified client_diagnostics row
+    says it is dead), and sleeps `pause_s` once the connection is recorded.
+    The lifecycle status is asked at most once every `status_poll_s` and
+    never once the deadline has run out; the cheaper local log probe keeps
+    its own `poll_s` cadence.
     """
     clock = asyncio.get_running_loop().time
     deadline = clock() + max(0.0, float(timeout_s))
     step = max(0.01, float(poll_s))
+    status_step = max(0.01, float(status_poll_s))
+    next_status = clock()
+    pause_step = 0.05
     seen_alive = False
     while True:
         if cancelled():
@@ -812,18 +862,23 @@ async def _wait_for_client_connection(
             break
         if cancelled():
             raise asyncio.CancelledError
-        # Cheap early exit: the previous client process is already gone, so
-        # its connection line is never coming.
-        try:
-            status = await _lifecycle(broker, "status", run_id=run_id)
-        except DayzTestWorkerError:
-            status = None
-        if status is not None:
-            pids = _running_role_pids(status, run_id, previous_role)
-            if pids:
-                seen_alive = True
-            elif pids is not None and seen_alive:
-                raise _failed("client_connect_timeout")
+        now = clock()
+        # Cheap early exit: the previous client is gone (dead, or its run is
+        # no longer RUNNING), so its connection line is never coming.
+        if now >= next_status and now < deadline:
+            next_status = now + status_step
+            try:
+                status = await _lifecycle(broker, "status", run_id=run_id)
+            except DayzTestWorkerError:
+                status = None
+            if status is not None:
+                gone, seen_alive = _previous_client_gone(
+                    status, run_id, previous_role, seen_alive
+                )
+                if gone:
+                    raise _failed("client_connect_timeout")
+            if cancelled():
+                raise asyncio.CancelledError
         remaining = deadline - clock()
         if remaining <= 0.0:
             raise _failed("client_connect_timeout")
@@ -833,9 +888,67 @@ async def _wait_for_client_connection(
     if cancelled():
         raise asyncio.CancelledError
     if pause_s > 0.0:
-        await asyncio.sleep(float(pause_s))
+        pause_until = clock() + float(pause_s)
+        while True:
+            if cancelled():
+                raise asyncio.CancelledError
+            left = pause_until - clock()
+            if left <= 0.0:
+                break
+            await asyncio.sleep(min(pause_step, left))
         if cancelled():
             raise asyncio.CancelledError
+
+
+def _previous_client_gone(
+    status: dict[str, object],
+    run_id: str,
+    previous_role: str,
+    seen_alive: bool,
+) -> tuple[bool, bool]:
+    """Whether the lifecycle status proves `previous_role` can no longer connect.
+
+    Reads the run's own row on the status:
+    * a missing row or a run that is not RUNNING (reaped EXITED after every
+      process died, STOPPING, ...) fails at once;
+    * a `client_diagnostics` entry for `previous_role` with `current is True`
+      and `state == "dead"` fails at once, even if the client died before the
+      first poll (the entry is identity-verified by the lifecycle, so a
+      recycled PID cannot look dead);
+    * only when the row carries no `client_diagnostics` list (minimal fakes)
+      it falls back to the manifest processes via `_running_role_pids`, where
+      a process seen alive and then vanished also fails.
+    """
+    runs = status.get("runs")
+    if not isinstance(runs, list):
+        return True, seen_alive
+    matching = [
+        item
+        for item in runs
+        if isinstance(item, dict) and item.get("run_id") == run_id
+    ]
+    if len(matching) != 1:
+        return True, seen_alive
+    row = matching[0]
+    if row.get("state") != "RUNNING":
+        return True, seen_alive
+    diagnostics = row.get("client_diagnostics")
+    if isinstance(diagnostics, list):
+        for entry in diagnostics:
+            if (
+                isinstance(entry, dict)
+                and entry.get("role") == previous_role
+                and entry.get("current") is True
+                and entry.get("state") == "dead"
+            ):
+                return True, seen_alive
+        return False, seen_alive
+    pids = _running_role_pids(status, run_id, previous_role)
+    if pids:
+        return False, True
+    if pids is not None and seen_alive:
+        return True, seen_alive
+    return False, seen_alive
 
 
 def _request_instance_token(payload: dict[str, object]) -> str | None:
@@ -2618,11 +2731,11 @@ async def _execute_dayz_test_worker_body(
             if readiness_probe is None:
                 raise _failed("readiness_failed")
             server_wait = int(payload["server_wait_s"])
+            reserve_deadline: float | None = None
             if isinstance(remaining_s, (int, float)) and not isinstance(remaining_s, bool):
-                server_wait = min(server_wait, max(0, int(remaining_s)))
-            # PR #537: the staggered client wait is bounded by what is left of
-            # this run's server_wait budget (the same budget readiness got).
-            run_budget_deadline = asyncio.get_running_loop().time() + max(0, server_wait)
+                reserve_wait = max(0, int(remaining_s))
+                server_wait = min(server_wait, reserve_wait)
+                reserve_deadline = asyncio.get_running_loop().time() + reserve_wait
             readiness = await readiness_probe(
                 run_id,
                 int(payload["port"]),
@@ -2648,10 +2761,16 @@ async def _execute_dayz_test_worker_body(
                 server_profiles_dir = _server_profiles_directory(payload, runtime)
                 if client_connect_probe is None:
                     connect_counter = _ConnectLogCounter(server_profiles_dir)
+                    # PR #537 r2: the baseline only records the size of the
+                    # logs already there; their old bytes are never read.
+                    connect_counter.seed_baseline()
                     connect_probe: Callable[[str], int] = lambda _profiles: connect_counter.count()
+                    connect_baseline: object = 0
                 else:
                     connect_probe = client_connect_probe
-                connect_baseline = connect_probe(server_profiles_dir)
+                    connect_baseline = connect_probe(server_profiles_dir)
+                if type(connect_baseline) is not int:
+                    raise _failed("internal_failure")
             else:
                 # Single-client modes keep exactly the sequence they had.
                 server_profiles_dir = ""
@@ -2662,13 +2781,24 @@ async def _execute_dayz_test_worker_body(
                     raise asyncio.CancelledError
                 client_role = dayz_test_modes.client_role_name(index)
                 if index > 1:
-                    remaining_budget = run_budget_deadline - asyncio.get_running_loop().time()
+                    # PR #537 r2: each client K >= 2 gets its own deadline from
+                    # here, i.e. from when _start of client K-1 returned:
+                    # readiness and the earlier client starts never eat into
+                    # it. min(cap, server_wait_s) bounds one step; only an
+                    # explicit reserve budget (starting_remaining_s) tightens
+                    # it further, from the reservation commit.
+                    client_timeout = float(min(CLIENT_CONNECT_WAIT_CAP_S, server_wait))
+                    if reserve_deadline is not None:
+                        client_timeout = min(
+                            client_timeout,
+                            max(0.0, reserve_deadline - asyncio.get_running_loop().time()),
+                        )
                     await _wait_for_client_connection(
                         probe=connect_probe,
                         server_profiles=server_profiles_dir,
                         wanted=index - 1,
                         baseline=connect_baseline,
-                        timeout_s=min(CLIENT_CONNECT_WAIT_CAP_S, max(0.0, remaining_budget)),
+                        timeout_s=client_timeout,
                         pause_s=client_connect_pause_s,
                         poll_s=client_connect_poll_s,
                         cancelled=cancelled,

@@ -144,6 +144,9 @@ def _raw(**overrides: object) -> bytes:
     return json.dumps(value).encode("utf-8")
 
 
+_DEFAULT_CONNECT_PROBE: object = object()
+
+
 def run_worker(
     raw: bytes,
     broker: _Broker,
@@ -151,7 +154,7 @@ def run_worker(
     readiness_result: object | None = None,
     provide_readiness: bool = True,
     has_assets: bool = True,
-    connect_probe: object | None = None,
+    connect_probe: object = _DEFAULT_CONNECT_PROBE,
     connect_pause_s: float = 0.0,
     connect_poll_s: float = 0.05,
 ) -> dayz_test_worker.WorkerResult:
@@ -185,6 +188,14 @@ def run_worker(
             if dayz_test_modes.is_client_role(process.get("role"))
         )
 
+    if connect_probe is _DEFAULT_CONNECT_PROBE:
+        probe: object | None = default_connect_probe
+    elif connect_probe is None:
+        # Explicit None asks for the worker's real script log reader.
+        probe = None
+    else:
+        probe = connect_probe
+
     return asyncio.run(
         dayz_test_worker.execute_dayz_test_worker(
             parsed.canonical_bytes,
@@ -195,9 +206,7 @@ def run_worker(
             id_fn=lambda: next(ids),
             readiness_probe=readiness if provide_readiness else None,
             has_binarizable_assets=lambda _source: has_assets,
-            client_connect_probe=(
-                default_connect_probe if connect_probe is None else connect_probe
-            ),
+            client_connect_probe=probe,  # type: ignore[arg-type]
             client_connect_pause_s=connect_pause_s,
             client_connect_poll_s=connect_poll_s,
         )
