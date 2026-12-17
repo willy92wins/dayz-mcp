@@ -42,7 +42,7 @@ from dayz_mcp.session_coordination import (
     _Lease,
 )
 from tests.process_lifecycle_helpers import process
-from tests.test_fb_d364_b01b_fault_repair import (
+from tests.fault_repair_helpers import (
     ARMED_AT,
     ELIGIBLE_AT,
     FAULT_ID,
