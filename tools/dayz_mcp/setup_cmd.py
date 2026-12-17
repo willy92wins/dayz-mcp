@@ -15,6 +15,7 @@ from pathlib import Path
 
 import install_mcp
 from dayz_mcp import dayz_tools_paths
+from dayz_mcp.host_config import HostConfigError
 from dayz_mcp.install_layout import installed_venv_root
 from dayz_mcp.runtime_state import RuntimePaths
 from dayz_mcp.server_cli import (
@@ -320,17 +321,25 @@ _PHASE_TWO_REMEDIES: dict[str, str] = {
     ),
     "registration_rollback_config_conflict": (
         "another program changed the Claude or Codex config while the install "
-        "was rolling back, so the previous entry was not rewritten with fewer "
-        "keys and the registration journal was kept under "
-        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction. Put that config "
-        "back to the state the journal records (or restore your backup), then "
-        "run dayz-mcp setup --json again"
+        "was rolling back, so setup did not overwrite it with the pre-install "
+        "snapshot kept in the registration journal under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction. The rollback had "
+        "already re-added the previous dayz-mcp entry through the CLI, which "
+        "drops options the CLI does not know (for example tool_timeout_sec or "
+        "timeout): check that config, put those options back or restore your "
+        "backup, then run dayz-mcp setup --json again. Check no other "
+        "dayz-mcp setup is running (no process holds "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction.lock) before "
+        "touching the journal: the next run restores the snapshot before "
+        "releasing it"
     ),
     "registration_rollback_config_write_failed": (
         "the install could not write back the previous Claude or Codex config "
-        "entry while rolling back. Close the MCP clients, then run "
-        "dayz-mcp setup --json again; the journal is kept under "
-        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction"
+        "while rolling back (the file may be open in another program). Close "
+        "the MCP clients, then run dayz-mcp setup --json again: the "
+        "pre-install snapshot stays in the registration journal under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction and the next run "
+        "restores it before releasing the journal"
     ),
     "registration_config_rollback_failed": (
         "restoring the Claude or Codex config during rollback failed (the file "
@@ -341,16 +350,29 @@ _PHASE_TWO_REMEDIES: dict[str, str] = {
     ),
     "registration_config_rollback_conflict": (
         "another program changed ~/.claude.json or ~/.codex/config.toml while "
-        "setup was rolling back, so that file was left as it is. Compare it "
-        "with your backup and put back the original, then remove the journal "
-        "under %LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction only after the "
-        "files match it, and run dayz-mcp setup --json again"
+        "setup was rolling back the timeout write, so that file was left as it "
+        "is and the journal was kept under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction. Close the MCP "
+        "clients, restore your backup or put the original contents back so the "
+        "files match what the journal recorded; the next dayz-mcp setup "
+        "releases the journal automatically. If you must remove it by hand, "
+        "first check no other dayz-mcp setup is running (no process holds "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction.lock), then delete "
+        "%LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction and run "
+        "dayz-mcp setup --json again"
     ),
     "registration_recovery_conflict": (
-        "an interrupted setup left a journal under " + _JOURNAL_PATHS + " that "
+        "an interrupted setup left a journal under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction (one server "
+        "subfolder) or %LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction that "
         "no longer matches the config files or the registration, so nothing "
-        "was overwritten. Put the files back to what the journal records (or "
-        "remove the stale journal folder once the configs are yours), then run "
+        "was overwritten. Put the files back to what the journal records; the "
+        "next run releases the journal automatically. If you must clear it by "
+        "hand, first check no other dayz-mcp setup is running (no process "
+        "holds %LOCALAPPDATA%\\DayZ_MCP\\registration-transaction.lock), then "
+        "delete only the server's folder under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction and "
+        "%LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction, and run "
         "dayz-mcp setup --json again. See QUICKSTART.md, 'Interrupted install'."
     ),
     "registration_recovery_restore_failed": (
@@ -374,13 +396,23 @@ _PHASE_TWO_REMEDIES: dict[str, str] = {
     "registration_journal_owner_mismatch": (
         "the registration journal under %LOCALAPPDATA%\\DayZ_MCP\\registration-"
         "transaction belongs to another server name or install. Run that "
-        "install again with its own --instance name, or remove the journal "
-        "folder if that install is gone, then run dayz-mcp setup --json again"
+        "install again with its own --instance name; if that install is really "
+        "gone and the journal must go, first check no other dayz-mcp setup is "
+        "running (no process holds "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction.lock), then delete "
+        "only the server's folder under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction and run "
+        "dayz-mcp setup --json again"
     ),
     "registration_journal_cleanup_failed": (
-        "the install finished but its journal could not be removed. Delete "
-        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction after checking no "
-        "other dayz-mcp install is running, then run dayz-mcp setup --json again"
+        "the timeout write failed before any config file was changed, and "
+        "setup could not remove its leftover journal folder under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction. Close the MCP clients, "
+        "check that folder is writable and not open in another program, then "
+        "run dayz-mcp setup --json again. If you must remove it by hand, first "
+        "check no other dayz-mcp setup is running (no process holds "
+        "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction.lock), then delete "
+        "%LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction"
     ),
     "registration_journal_unavailable": (
         "LOCALAPPDATA is missing or not writable, so setup has nowhere to keep "
@@ -674,6 +706,14 @@ _PHASE_TWO_REMEDIES: dict[str, str] = {
         "the installer files are incomplete. Reinstall the dayz-mcp wheel of "
         "this release from a complete download, then run dayz-mcp setup --json again"
     ),
+    "registration_would_drop_options": (
+        "the existing Claude or Codex dayz-mcp registration carries options "
+        "setup does not manage (for example --supervised), and re-registering "
+        "would drop them. Check `claude mcp get dayz-mcp` and `codex mcp get "
+        "dayz-mcp --json`; if you accept losing those options, remove the "
+        "entry (claude mcp remove -s user dayz-mcp; codex mcp remove dayz-mcp), "
+        "then run dayz-mcp setup --json again"
+    ),
 }
 
 _DEFAULT_PHASE_TWO_REMEDY = (
@@ -770,14 +810,16 @@ def _windows_known_profile() -> Path | None:
         return None
 
 
-def _in_packaged_process() -> bool:
+def _in_packaged_process() -> bool | None:
     """True when this process runs inside an MSIX/AppX package.
 
     A packaged app gets ``%LOCALAPPDATA%`` and parts of ``HKCU`` virtualized
     for that app alone: setup would leave the keyfile, journal and registry
     where the daemon and MCP clients outside the package cannot see them.
     ``GetCurrentPackageFullName`` returns ERROR_SUCCESS (0) with a buffer for a
-    packaged process and APPMODEL_ERROR_NO_PACKAGE (15700) otherwise.
+    packaged process and APPMODEL_ERROR_NO_PACKAGE (15700) otherwise. Any
+    other answer, a failed second call or a ``ctypes`` failure returns None
+    (unverifiable): setup fails closed instead of assuming an unpackaged shell.
     """
     if os.name != "nt":
         return False
@@ -800,13 +842,36 @@ def _in_packaged_process() -> bool:
             return True
         if result == 122 and length.value:  # ERROR_INSUFFICIENT_BUFFER
             buffer = ctypes.create_unicode_buffer(length.value)
-            return function(ctypes.byref(length), buffer) == 0
-        return False
-    except (AttributeError, OSError):
-        return False
+            if function(ctypes.byref(length), buffer) == 0:
+                return True
+        return None
+    except (AttributeError, OSError, ValueError):
+        return None
 
 
-def main(
+def _same_path(left: str | os.PathLike[str], right: str | os.PathLike[str]) -> bool:
+    """Compare two paths after canonicalizing both (junction/symlink and 8.3 names)."""
+
+    def canonical(value: str | os.PathLike[str]) -> str:
+        text = os.fspath(value)
+        try:
+            resolved = os.path.realpath(text)
+        except (OSError, ValueError):
+            resolved = os.path.abspath(text)
+        return os.path.normcase(os.path.normpath(resolved))
+
+    return canonical(left) == canonical(right)
+
+
+_HOME_UNVERIFIABLE_REMEDY = (
+    "setup could not determine your user profile folder from USERPROFILE or "
+    "HOME, so it cannot check that the Claude and Codex CLIs will write the "
+    "config files the daemon reads. Run dayz-mcp setup from a normal Windows "
+    "session (cmd.exe or PowerShell) with your own profile, then try again"
+)
+
+
+def _run_setup(
     argv: Sequence[str] | None = None,
     *,
     runner: Callable[..., object] = subprocess.run,
@@ -835,23 +900,42 @@ def main(
         )
     venv_python = root / "Scripts" / "python.exe"
 
-    if _in_packaged_process() and not args.allow_packaged_shell:
-        return _reject(
-            [
-                {
-                    "code": "packaged_shell_unsupported",
-                    "remedy": (
-                        "run dayz-mcp setup from a normal Windows terminal "
-                        "(cmd.exe or PowerShell), outside the packaged app (for "
-                        "example the Claude desktop app): a packaged app "
-                        "virtualizes %LOCALAPPDATA% and part of HKCU, so the "
-                        "daemon and the MCP clients outside cannot see the "
-                        "keyfile, journal or registration it writes. If this "
-                        "process is not packaged, pass --allow-packaged-shell"
-                    ),
-                }
-            ]
-        )
+    if os.name == "nt" and not args.allow_packaged_shell:
+        packaged = _in_packaged_process()
+        if packaged is None:
+            return _reject(
+                [
+                    {
+                        "code": "packaged_shell_unverifiable",
+                        "remedy": (
+                            "Windows did not confirm whether this process runs "
+                            "inside a packaged app (GetCurrentPackageFullName "
+                            "failed), so setup cannot rule out a virtualized "
+                            "%LOCALAPPDATA%. Run dayz-mcp setup from a normal "
+                            "Windows terminal (cmd.exe or PowerShell); if you "
+                            "know this process is not packaged, pass "
+                            "--allow-packaged-shell"
+                        ),
+                    }
+                ]
+            )
+        if packaged:
+            return _reject(
+                [
+                    {
+                        "code": "packaged_shell_unsupported",
+                        "remedy": (
+                            "run dayz-mcp setup from a normal Windows terminal "
+                            "(cmd.exe or PowerShell), outside the packaged app (for "
+                            "example the Claude desktop app): a packaged app "
+                            "virtualizes %LOCALAPPDATA% and part of HKCU, so the "
+                            "daemon and the MCP clients outside cannot see the "
+                            "keyfile, journal or registration it writes. If this "
+                            "process is not packaged, pass --allow-packaged-shell"
+                        ),
+                    }
+                ]
+            )
 
     if not 1 <= port <= 65535:
         return _reject(
@@ -878,7 +962,19 @@ def main(
             ]
         )
 
-    state_root = RuntimePaths.for_token(token).root
+    try:
+        state_root = RuntimePaths.for_token(token).root
+    except RuntimeError as error:
+        if str(error) != "localappdata_unavailable":
+            raise
+        return _reject(
+            [
+                {
+                    "code": "local_app_data_missing",
+                    "remedy": _PHASE_TWO_REMEDIES["local_app_data_missing"],
+                }
+            ]
+        )
     missing: list[dict[str, object]] = []
 
     steam_root: Path | None = None
@@ -1124,12 +1220,15 @@ def main(
                 }
             )
 
+    try:
+        home_dir: Path | None = Path.home()
+    except RuntimeError:
+        home_dir = None
+
     codex_home = os.environ.get("CODEX_HOME")
-    if codex_home:
-        expected_home = Path.home() / ".codex"
-        if os.path.normcase(os.path.abspath(codex_home)) != os.path.normcase(
-            os.path.abspath(expected_home)
-        ):
+    if codex_home and home_dir is not None:
+        expected_home = home_dir / ".codex"
+        if not _same_path(codex_home, expected_home):
             missing.append(
                 {
                     "code": "codex_home_unsupported",
@@ -1139,11 +1238,9 @@ def main(
             )
 
     claude_config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
-    if claude_config_dir:
-        expected_claude_dir = Path.home() / ".claude"
-        if os.path.normcase(os.path.abspath(claude_config_dir)) != os.path.normcase(
-            os.path.abspath(expected_claude_dir)
-        ):
+    if claude_config_dir and home_dir is not None:
+        expected_claude_dir = home_dir / ".claude"
+        if not _same_path(claude_config_dir, expected_claude_dir):
             missing.append(
                 {
                     "code": "claude_config_dir_unsupported",
@@ -1156,12 +1253,10 @@ def main(
         # Codex resolves its home through dirs::home_dir(), which on Windows
         # is SHGetKnownFolderPath(FOLDERID_Profile) and ignores USERPROFILE;
         # setup and host_config.py read Path.home(). If they disagree the CLI
-        # writes a config this run and the daemon never read.
+        # writes a config this run and the daemon never read. Both sides are
+        # canonicalized so a junction or 8.3 spelling of the same profile is
+        # not a false mismatch.
         known_profile = _windows_known_profile()
-        try:
-            current_home: Path | None = Path.home()
-        except RuntimeError:
-            current_home = None
         if known_profile is None:
             missing.append(
                 {
@@ -1176,14 +1271,19 @@ def main(
                     ),
                 }
             )
-        elif current_home is None or os.path.normcase(
-            os.path.abspath(current_home)
-        ) != os.path.normcase(os.path.abspath(known_profile)):
+        elif home_dir is None:
+            missing.append(
+                {
+                    "code": "client_home_unverifiable",
+                    "remedy": _HOME_UNVERIFIABLE_REMEDY,
+                }
+            )
+        elif not _same_path(home_dir, known_profile):
             missing.append(
                 {
                     "code": "client_home_mismatch",
                     "expected": str(known_profile),
-                    "path": str(current_home) if current_home is not None else "",
+                    "path": str(home_dir),
                     "remedy": (
                         "run dayz-mcp setup from a normal Windows session "
                         "without overriding USERPROFILE or HOME: the Claude and "
@@ -1192,10 +1292,17 @@ def main(
                         f"{known_profile}\\.codex\\config.toml and "
                         f"{known_profile}\\.claude.json, while setup and the "
                         "daemon read the paths derived from USERPROFILE/HOME "
-                        f"({current_home}). Remove the override and run it again"
+                        f"({home_dir}). Remove the override and run it again"
                     ),
                 }
             )
+    elif home_dir is None:
+        missing.append(
+            {
+                "code": "client_home_unverifiable",
+                "remedy": _HOME_UNVERIFIABLE_REMEDY,
+            }
+        )
 
     claude_exe = _resolve_cli("claude", args.claude_exe)
     if claude_exe is None:
@@ -1206,12 +1313,17 @@ def main(
                 "role": "claude",
             }
         )
-    codex_config_path = Path.home() / ".codex" / "config.toml"
+    codex_config_path = (
+        home_dir / ".codex" / "config.toml" if home_dir is not None else None
+    )
     codex_exe = _resolve_cli("codex", args.codex_exe)
     claude_only = (
         args.codex_exe is None
         and codex_exe is None
-        and not os.path.lexists(codex_config_path)
+        and (
+            codex_config_path is None
+            or not os.path.lexists(codex_config_path)
+        )
     )
     if codex_exe is None and not claude_only:
         missing.append(
@@ -1259,6 +1371,7 @@ def main(
     except (
         install_mcp.InstallerContractError,
         install_mcp.InstallerExecutionError,
+        HostConfigError,
         OSError,
         ValueError,
     ) as error:
@@ -1287,3 +1400,31 @@ def main(
             "version": str(wheel_version.get("version")),
         }
     )
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runner: Callable[..., object] = subprocess.run,
+    registry: Callable[[str, str, str], str | None] | None = None,
+    token_factory: Callable[[], str] | None = None,
+) -> int:
+    """Run setup; every failure is printed as JSON with a remedy, never a traceback."""
+    try:
+        return _run_setup(
+            argv, runner=runner, registry=registry, token_factory=token_factory
+        )
+    except Exception as error:  # noqa: BLE001 - the setup --json contract
+        code = install_mcp._public_installer_error_code(error)
+        if code == "localappdata_unavailable":
+            code = "local_app_data_missing"
+        remedy = getattr(error, "remedy", None)
+        if not (isinstance(remedy, str) and remedy.strip()):
+            remedy = _phase_two_remedy(code)
+        return _emit(
+            {
+                "error": {"code": code, "remedy": remedy},
+                "missing": [],
+                "ok": False,
+            }
+        )

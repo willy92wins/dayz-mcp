@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -47,10 +48,12 @@ class FakeClientRunner:
         codex_config: Path,
         *,
         fail_next_codex_add: bool = False,
+        on_codex_add_failed: Callable[[], None] | None = None,
     ) -> None:
         self.claude_config = claude_config
         self.codex_config = codex_config
         self.fail_next_codex_add = fail_next_codex_add
+        self.on_codex_add_failed = on_codex_add_failed
         self.calls: list[list[str]] = []
 
     # -- config helpers -------------------------------------------------------
@@ -173,6 +176,8 @@ class FakeClientRunner:
                 rest = rest[1:]
             if self.fail_next_codex_add:
                 self.fail_next_codex_add = False
+                if self.on_codex_add_failed is not None:
+                    self.on_codex_add_failed()
                 return completed(1, "", "codex: failed to write registration\n")
             self._codex_write_entry(server, rest[0], rest[1:])
             return completed(0, f"Added {server}\n", "")

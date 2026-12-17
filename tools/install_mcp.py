@@ -2013,6 +2013,7 @@ def _load_registration_manifest(
     frozenset[str],
     str | None,
     frozenset[str],
+    tuple[str, ...],
 ] | None:
     published, pending, staging = _registration_publication_paths(journal)
     # Check all slots without following symlinks. Regular staging is never
@@ -2063,6 +2064,7 @@ def _load_registration_manifest(
             "status",
         } <= set(value) <= {
             "attempt",
+            "config_snapshots",
             "desired",
             "host_configs",
             "host_journal",
@@ -2116,6 +2118,18 @@ def _load_registration_manifest(
         not isinstance(raw_attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", raw_attempt)
     ):
         raise RegistrationTransactionError("registration_journal_invalid")
+    raw_snapshots = value.get("config_snapshots", [])
+    if (
+        not isinstance(raw_snapshots, list)
+        or any(
+            not isinstance(host_role, str) or host_role not in _HOST_ROLE_NAMES
+            for host_role in raw_snapshots
+        )
+        or len(set(raw_snapshots)) != len(raw_snapshots)
+        or any(_ROLE_BY_HOST[host_role] not in roles for host_role in raw_snapshots)
+        or (raw_snapshots and host_configs is None)
+    ):
+        raise RegistrationTransactionError("registration_journal_invalid")
     raw_desired = value.get("desired")
     if raw_desired is not None and (
         not isinstance(raw_desired, dict) or set(raw_desired) != set(roles)
@@ -2140,6 +2154,7 @@ def _load_registration_manifest(
         frozenset(raw_preserved),
         raw_attempt,
         frozenset(raw_removed),
+        tuple(raw_snapshots),
     )
 
 
@@ -2162,45 +2177,162 @@ def _restore_registered_roles(
 
 
 _HOST_ROLE = {"CLAUDE": "claude", "CODEX": "codex"}
+_HOST_ROLE_NAMES = frozenset(_HOST_ROLE.values())
+_ROLE_BY_HOST = {host: role for role, host in _HOST_ROLE.items()}
 _ROLLBACK_CONFIG_CONFLICT_REMEDY = (
     "another program changed the Claude or Codex config while the install was "
-    "rolling back, so the previous entry was not rewritten with fewer keys and "
-    "the registration journal was kept. Put that config back to the state that "
-    "journal records (or restore your backup of it), then run the install "
-    "again. See QUICKSTART.md, 'Interrupted install'."
+    "rolling back, so setup did not overwrite it with the pre-install snapshot. "
+    "The rollback had already re-added the previous dayz-mcp entry through the "
+    "CLI, which drops options the CLI does not know (for example "
+    "tool_timeout_sec or timeout); check that file, put those options back or "
+    "restore your backup, then run the install again. The registration journal "
+    "under %LOCALAPPDATA%\\DayZ_MCP\\registration-transaction keeps the "
+    "pre-install snapshot until recovery completes; check no other dayz-mcp "
+    "setup is running (no process holds "
+    "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction.lock) before touching "
+    "it. See QUICKSTART.md, 'Interrupted install'."
 )
 _ROLLBACK_CONFIG_WRITE_REMEDY = (
     "the install could not write back the previous Claude or Codex config "
-    "entry while rolling back (it may be open in another program). Close the "
-    "MCP clients, then run the install again; the registration journal under "
-    "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction stays for recovery. "
+    "while rolling back (it may be open in another program). Close the MCP "
+    "clients, then run the install again: the pre-install snapshot stays in "
+    "the registration journal under %LOCALAPPDATA%\\DayZ_MCP\\registration-"
+    "transaction and the next run restores it before releasing the journal. "
     "See QUICKSTART.md, 'Interrupted install'."
 )
+_SNAPSHOT_MISSING_REMEDY = (
+    "the registration journal under %LOCALAPPDATA%\\DayZ_MCP\\registration-"
+    "transaction records a pre-install config snapshot that is missing or "
+    "unreadable, so setup did not release the journal. Close the MCP clients, "
+    "restore your backup of ~/.claude.json and ~/.codex/config.toml, then run "
+    "the install again; if you must clear the journal, first check no other "
+    "dayz-mcp setup is running (no process holds "
+    "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction.lock), then delete "
+    "only the server's folder under "
+    "%LOCALAPPDATA%\\DayZ_MCP\\registration-transaction. See QUICKSTART.md, "
+    "'Interrupted install'."
+)
+_CONFIG_SNAPSHOT_PREFIX = "config-snapshot-"
 
 
-def _config_without_server_entry(platform: str, raw: bytes, server_name: str) -> object:
-    """The parsed config with only ``mcp_servers[server_name]`` removed."""
+def _parsed_config(platform: str, raw: bytes) -> dict[str, object]:
     if platform == "claude":
         value = json.loads(raw.decode("utf-8"))
         if not isinstance(value, dict):
             raise ValueError("config_not_object")
-        servers = value.get("mcpServers")
-        if isinstance(servers, dict):
-            servers.pop(server_name, None)
-            if not servers:
-                value.pop("mcpServers", None)
         return value
     parsed = tomllib.loads(raw.decode("utf-8"))
-    servers = parsed.get("mcp_servers")
-    if isinstance(servers, dict):
-        servers.pop(server_name, None)
-        if not servers:
-            parsed.pop("mcp_servers", None)
+    if not isinstance(parsed, dict):
+        raise ValueError("config_not_object")
     return parsed
 
 
+def _servers_key(platform: str) -> str:
+    return "mcpServers" if platform == "claude" else "mcp_servers"
+
+
+def _without_server_entry(
+    platform: str, value: dict[str, object], server_name: str
+) -> dict[str, object]:
+    key = _servers_key(platform)
+    servers = value.get(key)
+    if isinstance(servers, dict):
+        servers.pop(server_name, None)
+        if not servers:
+            value.pop(key, None)
+    return value
+
+
+def _config_without_server_entry(platform: str, raw: bytes, server_name: str) -> object:
+    """The parsed config with only ``mcp_servers[server_name]`` removed."""
+    return _without_server_entry(platform, _parsed_config(platform, raw), server_name)
+
+
+def _server_entry(platform: str, value: dict[str, object], server_name: str) -> object:
+    servers = value.get(_servers_key(platform))
+    if not isinstance(servers, dict):
+        return None
+    return servers.get(server_name)
+
+
+def _entry_is_rollback_result(
+    platform: str, entry: object, previous: RegistrationSpec
+) -> bool:
+    """True when ``entry`` is exactly what re-adding ``previous`` through the CLI wrote."""
+    if not isinstance(entry, dict):
+        return False
+    allowed = {"command", "args"}
+    if platform == "claude":
+        allowed.add("type")
+    if not set(entry) <= allowed:
+        return False
+    if platform == "claude" and entry.get("type", "stdio") != "stdio":
+        return False
+    command = entry.get("command")
+    arguments = entry.get("args")
+    if not isinstance(command, str) or not isinstance(arguments, list):
+        return False
+    if any(not isinstance(item, str) for item in arguments):
+        return False
+    return RegistrationSpec(Path(command), tuple(arguments)) == previous
+
+
+def _config_snapshot_path(journal: Path, host_role: str) -> Path:
+    return journal / f"{_CONFIG_SNAPSHOT_PREFIX}{host_role}.bin"
+
+
+def _persist_config_snapshots(journal: Path, snapshots: dict[str, bytes]) -> None:
+    """Write pre-install config snapshots inside the registration journal.
+
+    They must survive a failed rollback write or a crash: the next run's
+    journal recovery reads them back and restores the keys the CLI dropped
+    before it releases the journal.
+    """
+    if not snapshots:
+        return
+    from dayz_mcp.host_config import _mkdir_restricted, _write_private
+
+    try:
+        _mkdir_restricted(journal)
+        for host_role, data in snapshots.items():
+            _write_private(_config_snapshot_path(journal, host_role), data)
+    except HostConfigError:
+        raise
+    except OSError as error:
+        raise HostConfigError("registration_journal_write_failed") from error
+
+
+def _read_config_snapshot(journal: Path, host_role: str) -> bytes:
+    path = _config_snapshot_path(journal, host_role)
+    try:
+        status = path.lstat()
+    except OSError:
+        raise _with_remedy(
+            RegistrationRollbackError("registration_recovery_conflict"),
+            _SNAPSHOT_MISSING_REMEDY,
+        ) from None
+    if not stat.S_ISREG(status.st_mode) or (
+        getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise _with_remedy(
+            RegistrationRollbackError("registration_recovery_conflict"),
+            _SNAPSHOT_MISSING_REMEDY,
+        )
+    try:
+        return path.read_bytes()
+    except OSError:
+        raise _with_remedy(
+            RegistrationRollbackError("registration_recovery_conflict"),
+            _SNAPSHOT_MISSING_REMEDY,
+        ) from None
+
+
 def _restore_host_config_snapshot(
-    path: Path, role: str, snapshot: bytes, server_name: str
+    path: Path,
+    role: str,
+    snapshot: bytes,
+    server_name: str,
+    previous: RegistrationSpec,
 ) -> None:
     """Put a user's pre-existing config file back byte for byte after rollback.
 
@@ -2208,9 +2340,12 @@ def _restore_host_config_snapshot(
     ``tool_timeout_sec``, for one) when ``mcp add`` rewrites it, so re-adding
     the previous registration leaves a smaller entry than the user had. The
     snapshot taken before the transaction is written back only when the rest
-    of the file is unchanged; a foreign edit elsewhere refuses with its own
-    code instead of overwriting another writer's bytes.
+    of the file is unchanged and the entry still holds exactly what the
+    rollback re-added through the CLI (``previous``); a foreign edit anywhere,
+    inside or outside the entry, refuses with its own code instead of
+    overwriting another writer's bytes.
     """
+    platform = role.lower()
     try:
         current = path.read_bytes()
     except OSError:
@@ -2220,12 +2355,16 @@ def _restore_host_config_snapshot(
         ) from None
     if current == snapshot:
         return
-    platform = role.lower()
     try:
-        if _config_without_server_entry(
-            platform, current, server_name
-        ) != _config_without_server_entry(platform, snapshot, server_name):
+        current_value = _parsed_config(platform, current)
+        snapshot_value = _parsed_config(platform, snapshot)
+        current_entry = _server_entry(platform, current_value, server_name)
+        if _without_server_entry(
+            platform, current_value, server_name
+        ) != _without_server_entry(platform, snapshot_value, server_name):
             raise ValueError("config_changed_outside_entry")
+        if not _entry_is_rollback_result(platform, current_entry, previous):
+            raise ValueError("config_changed_inside_entry")
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError, tomllib.TOMLDecodeError):
         raise _with_remedy(
             RegistrationRollbackError("registration_rollback_config_conflict"),
@@ -2260,6 +2399,76 @@ def _restore_host_config_snapshot(
             temporary.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _restore_config_snapshots(
+    journal: Path,
+    paths_by_host: dict[str, Path],
+    snapshot_roles: Sequence[str],
+    previous: dict[str, RegistrationSpec | None],
+    preserved: frozenset[str] | set[str] | None,
+    server_name: str,
+    eligible_roles: set[str],
+) -> None:
+    """Restore every snapshot that can be restored, then report the first conflict.
+
+    A conflict in one client's file must not skip restoring the other one:
+    that would leave the other file stripped of the keys the CLI dropped.
+    """
+    first_error: RegistrationRollbackError | None = None
+    for host_role in snapshot_roles:
+        role = host_role.upper()
+        if role not in eligible_roles or (preserved and role in preserved):
+            continue
+        path = paths_by_host.get(host_role)
+        previous_spec = previous.get(role)
+        error: RegistrationRollbackError | None = None
+        if path is None or previous_spec is None:
+            error = _with_remedy(
+                RegistrationRollbackError("registration_rollback_config_conflict"),
+                _ROLLBACK_CONFIG_CONFLICT_REMEDY,
+            )
+        else:
+            try:
+                snapshot = _read_config_snapshot(journal, host_role)
+                _restore_host_config_snapshot(
+                    path, role, snapshot, server_name, previous_spec
+                )
+                continue
+            except RegistrationRollbackError as caught:
+                error = caught
+        if first_error is None:
+            first_error = error
+    if first_error is not None:
+        raise first_error
+
+
+def _restore_recovered_config_snapshots(
+    journal: Path,
+    host_configs: tuple[Path, ...] | None,
+    full_previous: dict[str, RegistrationSpec | None],
+    snapshot_roles: Sequence[str],
+    preserved: frozenset[str] | set[str],
+    server_name: str,
+) -> None:
+    if not snapshot_roles:
+        return
+    roles = tuple(role for role in ("CLAUDE", "CODEX") if role in full_previous)
+    if host_configs is None or len(host_configs) != len(roles):
+        raise _with_remedy(
+            RegistrationRollbackError("registration_recovery_conflict"),
+            _SNAPSHOT_MISSING_REMEDY,
+        )
+    paths_by_host = {_HOST_ROLE[role]: path for role, path in zip(roles, host_configs)}
+    _restore_config_snapshots(
+        journal,
+        paths_by_host,
+        snapshot_roles,
+        full_previous,
+        preserved,
+        server_name,
+        set(full_previous),
+    )
 
 
 def _apply_codex_timeout(path: Path, *, server_name: str = "dayz-mcp") -> None:
@@ -2451,29 +2660,21 @@ def _recover_pending_host_configs(
 def _recover_registration_journal(
     provider: RegistrationProvider,
     journal: Path,
-    loaded: tuple[
-        dict[str, RegistrationSpec | None],
-        bool,
-        str,
-        tuple[Path, ...] | None,
-        Path | None,
-        dict[str, RegistrationSpec | None] | None,
-        frozenset[str],
-        str | None,
-        frozenset[str],
-    ],
+    loaded: tuple[object, ...],
 ) -> None:
     (
         full_previous,
         only_next,
-        _owner,
-        _hosts,
+        owner,
+        host_configs,
         _host_journal,
         desired,
         preserved,
         _attempt,
         _rollback_removed,
+        *loaded_rest,
     ) = loaded
+    snapshot_roles: tuple[str, ...] = tuple(loaded_rest[0]) if loaded_rest else ()
     # A role recorded as preserved holds another writer's entry that the
     # rollback decided to keep: recovery never restores over it.
     previous = {
@@ -2497,6 +2698,14 @@ def _recover_registration_journal(
         and not preserved
         and all(provider.get(role) == previous[role] for role in previous)
     ):
+        _restore_recovered_config_snapshots(
+            journal,
+            host_configs,
+            full_previous,
+            snapshot_roles,
+            preserved,
+            owner,
+        )
         _cleanup_registration_journal(journal)
         return
     if only_next:
@@ -2518,6 +2727,14 @@ def _recover_registration_journal(
             )
     _restore_registered_roles(provider, previous)
     _release_preserved_or_refuse(provider, full_previous, desired, preserved)
+    _restore_recovered_config_snapshots(
+        journal,
+        host_configs,
+        full_previous,
+        snapshot_roles,
+        preserved,
+        owner,
+    )
     _cleanup_registration_journal(journal)
 
 
@@ -2623,6 +2840,7 @@ def _register_transaction_locked(
             _preserved,
             _attempt,
             _rollback_removed,
+            *_loaded_rest,
         ) = loaded
         if owner != server_name:
             # Another instance owns this journal. Do not restore its specs here
@@ -2720,10 +2938,16 @@ def _register_transaction_locked(
             # Nothing to preserve from a file we cannot read here; the existing
             # host-config transaction reports the actual read failure later.
             continue
+    snapshot_roles = tuple(sorted(host_snapshots))
     try:
+        # The snapshots go into the journal before the manifest that names
+        # them, so a failed rollback write or a crash still lets the next run
+        # restore the dropped keys during journal recovery (688d round 2).
+        _persist_config_snapshots(journal, host_snapshots)
         _write_registration_manifest(
             journal,
             {
+                "config_snapshots": list(snapshot_roles),
                 "host_configs": (
                     None
                     if host_configs is None
@@ -2806,13 +3030,15 @@ def _register_transaction_locked(
             _rollback_registrations(
                 provider, previous, touched, ours=ours, preserved=preserved
             )
-            for host_role, snapshot in host_snapshots.items():
-                role = host_role.upper()
-                if role in preserved or role not in touched:
-                    continue
-                _restore_host_config_snapshot(
-                    host_path_by_role[host_role], role, snapshot, server_name
-                )
+            _restore_config_snapshots(
+                journal,
+                host_path_by_role,
+                snapshot_roles,
+                previous,
+                preserved,
+                server_name,
+                {role for role in roles if role in touched},
+            )
             if not preserved:
                 # With a preserved role the journal stays: it is what keeps
                 # the next run from registering over that entry (Sol P1-6).

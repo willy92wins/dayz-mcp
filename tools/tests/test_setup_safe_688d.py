@@ -7,10 +7,12 @@ config files it resolves itself, never the real user's files.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -24,9 +26,123 @@ if str(TOOLS_DIR) not in sys.path:
 
 import install_mcp
 from dayz_mcp import setup_cmd
+from dayz_mcp.host_config import HostConfigError
 from dayz_mcp.server_cli import InstanceSelectionError, reset_instance_context_for_tests
 from tests.pe_helpers import write_fake_x64_pe
 from tests.setup_safe_helpers import FakeClientRunner
+
+# Error codes that host_config.py raises as HostConfigError (not as an
+# installer contract/execution error); setup --json must still print them.
+HOST_CONFIG_ERROR_CODES = frozenset(
+    {
+        "ambiguous_codex_dayz_mcp",
+        "ambiguous_codex_timeout",
+        "daemon_provenance_conflict",
+        "daemon_provenance_incomplete",
+        "daemon_provenance_unavailable",
+        "invalid_claude_config",
+        "invalid_claude_target",
+        "invalid_codex_config",
+        "invalid_codex_target",
+        "local_app_data_missing",
+        "missing_claude_dayz_mcp",
+        "missing_codex_dayz_mcp",
+        "posix_required",
+        "windows_required",
+        "registration_config_busy",
+        "registration_config_concurrent_edit",
+        "registration_config_drift",
+        "registration_config_io_failed",
+        "registration_config_paths_conflict",
+        "registration_config_read_failed",
+        "registration_config_rollback_conflict",
+        "registration_config_rollback_failed",
+        "registration_config_transaction_failed",
+        "registration_config_verify_failed",
+        "registration_journal_acl_failed",
+        "registration_journal_cleanup_failed",
+        "registration_journal_invalid",
+        "registration_journal_write_failed",
+        "registration_recovery_conflict",
+        "registration_recovery_restore_failed",
+    }
+)
+
+ROLLBACK_ERROR_CODES = frozenset(
+    {
+        "registration_rollback_conflict",
+        "registration_rollback_config_conflict",
+        "registration_rollback_config_write_failed",
+        "registration_rollback_failed",
+        "registration_rollback_preserved_foreign_edit",
+        "registration_rollback_verify_failed",
+    }
+)
+
+EXECUTION_ERROR_CODES = frozenset(
+    {
+        "invalid_registration_cli_result",
+        "registration_add_failed",
+        "registration_busy",
+        "registration_journal_invalid",
+        "registration_journal_owner_mismatch",
+        "registration_preserved_foreign_edit",
+        "registration_probe_ambiguous",
+        "registration_probe_failed",
+        "registration_recovery_conflict",
+        "registration_remove_failed",
+        "registration_transaction_failed",
+        "registration_verify_mismatch",
+        "required_command_failed",
+        "runs_backup_gate_failed",
+        "runs_backup_gate_invalid_output",
+        "runtime_install_result_invalid",
+    }
+)
+
+
+def real_failure_for_code(code: str) -> BaseException:
+    """Raise the exception type the installer really uses for ``code``."""
+    if code in HOST_CONFIG_ERROR_CODES:
+        return HostConfigError(code)
+    if code in ROLLBACK_ERROR_CODES:
+        return install_mcp.RegistrationRollbackError(code)
+    if code in EXECUTION_ERROR_CODES:
+        return install_mcp.RegistrationTransactionError(code)
+    if code == "installer_failed":
+        return ValueError("unexpected failure")
+    return install_mcp.InstallerContractError(code)
+
+
+def short_path(path: Path) -> str:
+    buffer = ctypes.create_unicode_buffer(1024)
+    length = ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+    if length == 0 or length >= len(buffer):
+        raise AssertionError(f"GetShortPathNameW failed for {path}")
+    return buffer.value
+
+
+class _FakePackageFunction:
+    """Stands in for kernel32.GetCurrentPackageFullName."""
+
+    def __init__(self, results: list[int], lengths: list[int] | None = None) -> None:
+        self.results = list(results)
+        self.lengths = list(lengths or [])
+        self.calls = 0
+
+    def __call__(self, length_pointer: object, buffer: object) -> int:
+        index = self.calls
+        self.calls += 1
+        if index < len(self.lengths):
+            length_pointer._obj.value = self.lengths[index]  # type: ignore[attr-defined]
+        if index < len(self.results):
+            return self.results[index]
+        return self.results[-1]
+
+
+class _FakeKernel32:
+    def __init__(self, function: _FakePackageFunction) -> None:
+        self.GetCurrentPackageFullName = function
 
 PREVIOUS_CODEX_CONFIG = (
     "[mcp_servers.dayz-mcp]\n"
@@ -232,6 +348,7 @@ class SetupSafeTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self._patch_guard("_windows_known_profile", return_value=self.home)
+        self._real_in_packaged_process = setup_cmd._in_packaged_process
         self._patch_guard("_in_packaged_process", return_value=False)
 
     def _patch_guard(self, name: str, **kwargs: object) -> None:
@@ -322,16 +439,308 @@ class SetupSafeTest(unittest.TestCase):
             'command = "C:\\\\old\\\\python.exe"\n'
             'args = ["-m", "dayz_mcp"]\n'
         ).encode("utf-8")
+        previous = installer.RegistrationSpec(
+            Path("C:\\old\\python.exe"), ("-m", "dayz_mcp")
+        )
         self.codex_config.write_bytes(current)
         with self.assertRaises(installer.RegistrationRollbackError) as raised:
             installer._restore_host_config_snapshot(
-                self.codex_config, "CODEX", snapshot, "dayz-mcp"
+                self.codex_config, "CODEX", snapshot, "dayz-mcp", previous
             )
         self.assertEqual(
             str(raised.exception), "registration_rollback_config_conflict"
         )
         self.assertTrue(str(getattr(raised.exception, "remedy", "")).strip())
         self.assertEqual(self.codex_config.read_bytes(), current)
+
+    def test_rollback_conflict_in_one_role_still_restores_the_other(self) -> None:
+        claude_before = {
+            "numStartups": 1,
+            "mcpServers": {
+                "dayz-mcp": {
+                    "type": "stdio",
+                    "command": "C:\\old\\venv\\Scripts\\python.exe",
+                    "args": ["-m", "dayz_mcp", "--client", "--port", "8765"],
+                    "timeout": 604800000,
+                }
+            },
+        }
+        self.claude_config.write_text(
+            json.dumps(claude_before, indent=2) + "\n", encoding="utf-8"
+        )
+        self.codex_config.write_bytes(PREVIOUS_CODEX_CONFIG.encode("utf-8"))
+        codex_before = self.codex_config.read_bytes()
+
+        def bump_num_startups() -> None:
+            value = json.loads(self.claude_config.read_text(encoding="utf-8"))
+            value["numStartups"] = 2
+            self.claude_config.write_text(
+                json.dumps(value, indent=2) + "\n", encoding="utf-8"
+            )
+
+        runner = FakeClientRunner(
+            self.claude_config,
+            self.codex_config,
+            fail_next_codex_add=True,
+            on_codex_add_failed=bump_num_startups,
+        )
+        code, payload, _text = self.run_setup(runner=runner)
+        self.assertEqual(code, 2)
+        self.assertEqual(
+            payload["error"]["code"], "registration_rollback_config_conflict"
+        )
+        self.assertTrue(str(payload["error"].get("remedy", "")).strip())
+        self.assertEqual(
+            self.codex_config.read_bytes(),
+            codex_before,
+            "a conflict on the Claude config must not skip restoring the Codex one",
+        )
+
+    def test_rollback_snapshot_refuses_a_foreign_edit_inside_the_entry(self) -> None:
+        installer = install_mcp
+        snapshot = (
+            'model = "o4"\n'
+            "[mcp_servers.dayz-mcp]\n"
+            'command = "C:\\\\old\\\\venv\\\\Scripts\\\\python.exe"\n'
+            'args = ["-m", "dayz_mcp", "--client", "--port", "8765"]\n'
+            "tool_timeout_sec = 604800\n"
+        ).encode("utf-8")
+        current = (
+            'model = "o4"\n'
+            "[mcp_servers.dayz-mcp]\n"
+            'command = "C:\\\\foreign\\\\other.exe"\n'
+            'args = ["--foreign"]\n'
+            "enabled = false\n"
+        ).encode("utf-8")
+        previous = installer.RegistrationSpec(
+            Path("C:\\old\\venv\\Scripts\\python.exe"),
+            ("-m", "dayz_mcp", "--client", "--port", "8765"),
+        )
+        self.codex_config.write_bytes(current)
+        with self.assertRaises(installer.RegistrationRollbackError) as raised:
+            installer._restore_host_config_snapshot(
+                self.codex_config, "CODEX", snapshot, "dayz-mcp", previous
+            )
+        self.assertEqual(
+            str(raised.exception), "registration_rollback_config_conflict"
+        )
+        self.assertEqual(self.codex_config.read_bytes(), current)
+
+    def test_rollback_snapshot_restores_when_the_entry_is_what_rollback_wrote(
+        self,
+    ) -> None:
+        installer = install_mcp
+        snapshot = (
+            'model = "o4"\n'
+            "[mcp_servers.dayz-mcp]\n"
+            'command = "C:\\\\old\\\\venv\\\\Scripts\\\\python.exe"\n'
+            'args = ["-m", "dayz_mcp", "--client", "--port", "8765"]\n'
+            "tool_timeout_sec = 604800\n"
+        ).encode("utf-8")
+        current = (
+            'model = "o4"\n'
+            "[mcp_servers.dayz-mcp]\n"
+            'command = "C:\\\\old\\\\venv\\\\Scripts\\\\python.exe"\n'
+            'args = ["-m", "dayz_mcp", "--client", "--port", "8765"]\n'
+        ).encode("utf-8")
+        previous = installer.RegistrationSpec(
+            Path("C:\\old\\venv\\Scripts\\python.exe"),
+            ("-m", "dayz_mcp", "--client", "--port", "8765"),
+        )
+        self.codex_config.write_bytes(current)
+        installer._restore_host_config_snapshot(
+            self.codex_config, "CODEX", snapshot, "dayz-mcp", previous
+        )
+        self.assertEqual(self.codex_config.read_bytes(), snapshot)
+
+    def test_recovery_restores_the_snapshot_before_releasing_the_journal(self) -> None:
+        original = PREVIOUS_CODEX_CONFIG.encode("utf-8")
+        self.codex_config.write_bytes(original)
+        runner = FakeClientRunner(
+            self.claude_config, self.codex_config, fail_next_codex_add=True
+        )
+        real_replace = os.replace
+        failed = {"once": False}
+
+        def flaky_replace(src: object, dst: object, *args: object, **kwargs: object) -> object:
+            if not failed["once"] and os.path.normcase(
+                os.path.abspath(str(dst))
+            ) == os.path.normcase(os.path.abspath(str(self.codex_config))):
+                failed["once"] = True
+                raise PermissionError("config briefly locked")
+            return real_replace(src, dst, *args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(install_mcp.os, "replace", side_effect=flaky_replace):
+            code, payload, _text = self.run_setup(runner=runner)
+        self.assertEqual(code, 2)
+        self.assertEqual(
+            payload["error"]["code"], "registration_rollback_config_write_failed"
+        )
+        journal = self.state / "registration-transaction" / "dayz-mcp"
+        self.assertTrue(journal.is_dir())
+        self.assertTrue(
+            any(entry.name.startswith("config-snapshot-") for entry in journal.iterdir())
+        )
+        runner.fail_next_codex_add = True
+        code, payload, _text = self.run_setup(runner=runner)
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["error"]["code"], "registration_transaction_failed")
+        after = self.codex_config.read_bytes()
+        self.assertIn(b"tool_timeout_sec = 604800", after)
+        self.assertIn(b"startup_timeout_sec = 45", after)
+        self.assertEqual(after, original)
+
+    # -- point 2: Windows junctions and 8.3 short paths ---------------------
+    def test_profile_junction_to_the_same_target_allows_registration(self) -> None:
+        real = self.base / "RealTargetProfile"
+        (real / ".codex").mkdir(parents=True)
+        (real / ".claude").mkdir()
+        junction = self.base / "JunctionProfile"
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction), str(real)],
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runner = FakeClientRunner(
+            junction / ".claude.json", junction / ".codex" / "config.toml"
+        )
+        with mock.patch.object(
+            setup_cmd, "_windows_known_profile", return_value=real.resolve()
+        ), mock.patch.dict(
+            os.environ,
+            {"USERPROFILE": str(junction), "HOME": str(junction)},
+        ):
+            code, payload, _text = self.run_setup(runner=runner)
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+
+    def test_profile_short_path_matches_the_real_profile(self) -> None:
+        real = self.base / "RealTargetProfileLong"
+        (real / ".codex").mkdir(parents=True)
+        (real / ".claude").mkdir()
+        short = short_path(real)
+        if os.path.normcase(short) == os.path.normcase(str(real.resolve())):
+            self.skipTest("8.3 short names are disabled on this volume")
+        runner = FakeClientRunner(
+            Path(short) / ".claude.json", Path(short) / ".codex" / "config.toml"
+        )
+        with mock.patch.object(
+            setup_cmd, "_windows_known_profile", return_value=real.resolve()
+        ), mock.patch.dict(
+            os.environ, {"USERPROFILE": short, "HOME": short}
+        ):
+            code, payload, _text = self.run_setup(runner=runner)
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+
+    def test_claude_config_dir_short_path_passes(self) -> None:
+        (self.home / ".claude").mkdir(parents=True, exist_ok=True)
+        short = short_path(self.home / ".claude")
+        if os.path.normcase(short) == os.path.normcase(
+            str((self.home / ".claude").resolve())
+        ):
+            self.skipTest("8.3 short names are disabled on this volume")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": short}):
+            code, payload, _text = self.run_setup()
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+
+    # -- point 3: packaged shell probe fails closed -------------------------
+    def _call_packaged_probe(
+        self, function: _FakePackageFunction
+    ) -> bool | None:
+        kernel = _FakeKernel32(function)
+        with mock.patch("ctypes.WinDLL", return_value=kernel):
+            return self._real_in_packaged_process()
+
+    def test_packaged_probe_fails_closed_when_ctypes_fails(self) -> None:
+        with mock.patch("ctypes.WinDLL", side_effect=OSError("kernel32 missing")):
+            self.assertIsNone(self._real_in_packaged_process())
+
+    def test_packaged_probe_denied_status_is_unverifiable(self) -> None:
+        self.assertIsNone(self._call_packaged_probe(_FakePackageFunction([5])))
+
+    def test_packaged_probe_insufficient_buffer_twice_is_unverifiable(self) -> None:
+        function = _FakePackageFunction([122, 122], lengths=[32])
+        self.assertIsNone(self._call_packaged_probe(function))
+
+    def test_packaged_probe_clear_answers_are_still_bool(self) -> None:
+        self.assertFalse(
+            self._call_packaged_probe(_FakePackageFunction([15700]))
+        )
+        self.assertTrue(self._call_packaged_probe(_FakePackageFunction([0])))
+
+    def test_denied_package_status_refuses_setup_with_its_own_code(self) -> None:
+        kernel = _FakeKernel32(_FakePackageFunction([5]))
+        with mock.patch.object(
+            setup_cmd, "_in_packaged_process", self._real_in_packaged_process
+        ), mock.patch("ctypes.WinDLL", return_value=kernel):
+            code, payload, _text = self.run_setup()
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "packaged_shell_unverifiable")
+        self.assertTrue(str(payload["error"].get("remedy", "")).strip())
+        self.assert_no_state_writes()
+
+    def test_allow_packaged_shell_overrides_an_unverifiable_probe(self) -> None:
+        args = [
+            "--json",
+            "--allow-packaged-shell",
+            "--dayz",
+            str(self.dayz),
+            "--item",
+            str(self.item),
+            "--claude-exe",
+            str(self.claude_exe),
+            "--codex-exe",
+            str(self.codex_exe),
+        ]
+        with mock.patch.object(
+            setup_cmd, "_in_packaged_process", return_value=None
+        ):
+            code, payload, _text = self.run_setup(args=args)
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+
+    # -- point 4: setup --json never prints a traceback ---------------------
+    def test_host_config_journal_errors_become_json_with_remedy(self) -> None:
+        host_journal = self.state / "host-config-transaction"
+        host_journal.mkdir(parents=True)
+        (host_journal / "manifest.json").write_bytes(b"NOT JSON{{{")
+        code, payload, _text = self.run_setup()
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "registration_journal_invalid")
+        self.assertTrue(str(payload["error"].get("remedy", "")).strip())
+
+    def test_missing_localappdata_becomes_json_with_remedy(self) -> None:
+        with mock.patch.dict(os.environ):
+            os.environ.pop("LOCALAPPDATA", None)
+            code, payload, _text = self.run_setup()
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "local_app_data_missing")
+        self.assertTrue(str(payload["error"].get("remedy", "")).strip())
+
+    def test_missing_home_becomes_json_with_remedy(self) -> None:
+        with mock.patch.dict(os.environ):
+            for name in ("USERPROFILE", "HOME", "HOMEPATH", "HOMEDRIVE"):
+                os.environ.pop(name, None)
+            code, payload, _text = self.run_setup()
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "client_home_unverifiable")
+        self.assertTrue(str(payload["error"].get("remedy", "")).strip())
+
+    def test_any_unexpected_exception_becomes_json_with_remedy(self) -> None:
+        with mock.patch.object(
+            install_mcp, "pin_installer_clis", side_effect=KeyError("boom")
+        ):
+            code, payload, _text = self.run_setup()
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "installer_failed")
+        self.assertTrue(str(payload["error"].get("remedy", "")).strip())
 
     # -- point 3: every error code carries a remedy -------------------------
     def test_instance_selection_error_carries_remedy(self) -> None:
@@ -348,7 +757,10 @@ class SetupSafeTest(unittest.TestCase):
     def test_every_phase_two_error_code_gets_a_remedy(self) -> None:
         for error_code in SETUP_ERROR_CODES:
             with self.subTest(code=error_code):
-                failure = install_mcp.InstallerContractError(error_code)
+                # Each code is raised with the exception type the installer
+                # really uses for it (HostConfigError, RegistrationRollbackError,
+                # RegistrationTransactionError, InstallerContractError).
+                failure = real_failure_for_code(error_code)
                 with mock.patch.object(
                     install_mcp, "pin_installer_clis", side_effect=failure
                 ):
@@ -369,13 +781,57 @@ class SetupSafeTest(unittest.TestCase):
             "registration_recovery_conflict",
         ):
             with self.subTest(code=error_code):
-                failure = install_mcp.InstallerContractError(error_code)
+                failure = real_failure_for_code(error_code)
                 with mock.patch.object(
                     install_mcp, "pin_installer_clis", side_effect=failure
                 ):
                     _code, payload, _text = self.run_setup()
                 remedy = str(payload["error"].get("remedy", ""))
                 self.assertIn("%LOCALAPPDATA%\\DayZ_MCP\\", remedy, error_code)
+
+    def test_phase_two_remedies_cover_every_code(self) -> None:
+        self.assertIn("registration_would_drop_options", setup_cmd._PHASE_TWO_REMEDIES)
+        for error_code in SETUP_ERROR_CODES:
+            with self.subTest(code=error_code):
+                remedy = setup_cmd._phase_two_remedy(error_code)
+                self.assertTrue(remedy.strip(), error_code)
+
+    def test_remedies_never_claim_the_previous_entry_was_not_rewritten(self) -> None:
+        for remedy in (
+            setup_cmd._phase_two_remedy("registration_rollback_config_conflict"),
+            install_mcp._ROLLBACK_CONFIG_CONFLICT_REMEDY,
+        ):
+            lowered = remedy.lower()
+            self.assertNotIn("not rewritten with fewer keys", lowered)
+            self.assertIn("snapshot", lowered)
+
+    def test_journal_deletion_remedies_only_after_checking_for_a_running_install(
+        self,
+    ) -> None:
+        deletion_markers = (
+            "delete %localappdata%\\dayz_mcp\\registration-transaction",
+            "delete %localappdata%\\dayz_mcp\\host-config-transaction",
+            "delete the journal",
+            "delete only the server",
+            "remove the journal",
+            "remove that journal",
+            "remove the stale journal",
+        )
+        check_phrase = "check no other dayz-mcp setup is running"
+        found = 0
+        for code, remedy in setup_cmd._PHASE_TWO_REMEDIES.items():
+            lowered = remedy.lower()
+            positions = [
+                lowered.find(marker) for marker in deletion_markers if marker in lowered
+            ]
+            if not positions:
+                continue
+            found += 1
+            with self.subTest(code=code):
+                check_at = lowered.find(check_phrase)
+                self.assertGreaterEqual(check_at, 0, code)
+                self.assertLess(check_at, min(positions), code)
+        self.assertGreaterEqual(found, 3)
 
     # -- point 4: codex writes where setup and the daemon read --------------
     def test_refuses_when_userprofile_differs_from_the_real_profile(self) -> None:
