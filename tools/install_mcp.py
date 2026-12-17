@@ -2258,16 +2258,38 @@ def _server_entry(platform: str, value: dict[str, object], server_name: str) -> 
 def _entry_is_rollback_result(
     platform: str, entry: object, previous: RegistrationSpec
 ) -> bool:
-    """True when ``entry`` is exactly what re-adding ``previous`` through the CLI wrote."""
+    """True when ``entry`` is what re-adding ``previous`` through the CLI wrote.
+
+    Besides ``command``/``args`` it accepts only what this installer or the
+    client CLI itself writes into the entry: Claude's ``type: stdio`` and empty
+    ``env`` (the same default ``host_config`` accepts), and the pinned budget
+    ``apply_host_timeouts`` writes (``timeout`` on Claude, ``tool_timeout_sec``
+    on Codex). Any other key or value is someone else's edit.
+    """
     if not isinstance(entry, dict):
         return False
     allowed = {"command", "args"}
     if platform == "claude":
-        allowed.add("type")
+        allowed |= {"type", "env", "timeout"}
+    else:
+        allowed.add("tool_timeout_sec")
     if not set(entry) <= allowed:
         return False
     if platform == "claude" and entry.get("type", "stdio") != "stdio":
         return False
+    if "env" in entry and entry["env"] != {}:
+        return False
+    budget_key, budget = (
+        ("timeout", CLAUDE_TIMEOUT_MS)
+        if platform == "claude"
+        else ("tool_timeout_sec", CODEX_TIMEOUT_SECONDS)
+    )
+    if budget_key in entry:
+        value = entry[budget_key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        if value != budget:
+            return False
     command = entry.get("command")
     arguments = entry.get("args")
     if not isinstance(command, str) or not isinstance(arguments, list):

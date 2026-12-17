@@ -156,10 +156,13 @@ class FakeClientRunner:
             value = self._claude_load()
             servers = value.setdefault("mcpServers", {})
             assert isinstance(servers, dict)
+            # The real `claude mcp add -s user` also writes an empty env
+            # (host_config.py accepts it as claude_default_env).
             servers[server] = {
                 "type": "stdio",
                 "command": rest[0],
                 "args": rest[1:],
+                "env": {},
             }
             self._claude_store(value)
             return completed(0, f"Added MCP server {server}\n", "")

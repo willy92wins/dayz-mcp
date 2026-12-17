@@ -553,6 +553,47 @@ class SetupSafeTest(unittest.TestCase):
         )
         self.assertEqual(self.codex_config.read_bytes(), snapshot)
 
+    def test_a_rerun_rollback_accepts_claude_env_and_pinned_timeouts(self) -> None:
+        # Final review: the real Claude CLI writes "env": {} and our own
+        # apply_host_timeouts pins the timeouts, so a rerun whose Codex add
+        # fails must roll back cleanly and the next run must succeed.
+        runner = FakeClientRunner(self.claude_config, self.codex_config)
+        code, payload, _text = self.run_setup(runner=runner)
+        self.assertEqual(code, 0, payload)
+        before = json.loads(self.claude_config.read_text(encoding="utf-8"))
+        self.assertEqual(before["mcpServers"]["dayz-mcp"].get("env"), {})
+        self.assertIn("timeout", before["mcpServers"]["dayz-mcp"])
+        runner.fail_next_codex_add = True
+        args = [
+            "--json", "--dayz", str(self.dayz), "--item", str(self.item),
+            "--claude-exe", str(self.claude_exe), "--codex-exe", str(self.codex_exe),
+            "--port", "9999",
+        ]
+        code, payload, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["error"]["code"], "registration_transaction_failed", payload)
+        after = json.loads(self.claude_config.read_text(encoding="utf-8"))
+        self.assertEqual(after["mcpServers"]["dayz-mcp"], before["mcpServers"]["dayz-mcp"])
+        code, payload, _text = self.run_setup(runner=runner)
+        self.assertEqual(code, 0, payload)
+
+    def test_rollback_result_check_accepts_only_default_env_and_pinned_budgets(self) -> None:
+        import install_mcp as installer
+
+        previous = installer.RegistrationSpec(Path("C:\\p.exe"), ("-m", "dayz_mcp"))
+        base = {"command": "C:\\p.exe", "args": ["-m", "dayz_mcp"]}
+        ok = installer._entry_is_rollback_result
+        self.assertTrue(ok("claude", {**base, "type": "stdio", "env": {}}, previous))
+        self.assertTrue(ok("claude", {**base, "timeout": installer.CLAUDE_TIMEOUT_MS}, previous))
+        self.assertTrue(ok("codex", {**base, "tool_timeout_sec": installer.CODEX_TIMEOUT_SECONDS}, previous))
+        self.assertTrue(ok("codex", {**base, "tool_timeout_sec": float(installer.CODEX_TIMEOUT_SECONDS)}, previous))
+        self.assertFalse(ok("claude", {**base, "env": {"A": "1"}}, previous))
+        self.assertFalse(ok("claude", {**base, "timeout": 5}, previous))
+        self.assertFalse(ok("claude", {**base, "timeout": True}, previous))
+        self.assertFalse(ok("codex", {**base, "tool_timeout_sec": 60}, previous))
+        self.assertFalse(ok("codex", {**base, "env": {}}, previous))
+        self.assertFalse(ok("codex", {**base, "enabled": False}, previous))
+
     def test_recovery_restores_the_snapshot_before_releasing_the_journal(self) -> None:
         original = PREVIOUS_CODEX_CONFIG.encode("utf-8")
         self.codex_config.write_bytes(original)
