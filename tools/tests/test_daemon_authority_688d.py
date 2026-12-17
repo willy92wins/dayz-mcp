@@ -1484,6 +1484,96 @@ class AuthorityDoctorCliTest(unittest.TestCase):
         self.assertIn("setup", str(findings[0].get("remedy", "")))
         self.assertFalse(payload["daemon_authority"]["ok"])
 
+    def run_main_installed(self) -> tuple[int, dict[str, object]]:
+        """doctor.main as on an installed wheel (installed_venv_root set)."""
+
+        def fake_default_sources(
+            policy: object, *, item: object = None, renewal_policy_path: object = None
+        ) -> doctor.DoctorSources:
+            return self.make_sources()
+
+        buffer = io.StringIO()
+        with mock.patch.object(
+            doctor, "installed_venv_root", return_value=self.root / "venv"
+        ), mock.patch.object(
+            doctor, "default_sources", side_effect=fake_default_sources
+        ), redirect_stdout(buffer):
+            code = doctor.main(["--daemon-policy", "normal", "--json"])
+        return code, json.loads(buffer.getvalue())
+
+    def write_stale_unchosen_claude(self) -> None:
+        # setup --clients codex leaves an older Claude entry untouched; it
+        # points at another interpreter.
+        stale = self.root / "old-venv" / "Scripts" / "python.exe"
+        (self.home / ".claude.json").write_text(
+            json.dumps(
+                {"mcpServers": {"dayz-mcp": {"command": str(stale), "args": []}}}
+            ),
+            encoding="utf-8",
+        )
+
+    def test_installed_split_state_is_not_hijacked_by_unchosen_claude(self) -> None:
+        self.write_stale_unchosen_claude()
+        self.write_codex_registration(8766)
+        record = _record(
+            ["codex"],
+            daemon=_daemon_identity(
+                launch=self.command, keyfile=self.keyfile, port=8765, idle="12.5"
+            ),
+        )
+        _write_restricted_record(self.authority_dir, record)
+        code, payload = self.run_main_installed()
+        self.assertEqual(code, 1, payload)
+        codes = [item.get("code") for item in self.findings(payload)]
+        self.assertNotIn("REGISTRATION_POINTS_ELSEWHERE", codes, payload)
+        self.assertIn("DAEMON_AUTHORITY_MISMATCH", codes, payload)
+        self.assertIn("daemon_authority", payload)
+
+    def test_installed_corrupt_record_is_not_hijacked_by_unchosen_claude(self) -> None:
+        self.write_stale_unchosen_claude()
+        self.write_codex_registration(8765)
+        _write_restricted_record(self.authority_dir, b"{corrupt\n")
+        code, payload = self.run_main_installed()
+        self.assertEqual(code, 1, payload)
+        codes = [item.get("code") for item in self.findings(payload)]
+        self.assertNotIn("REGISTRATION_POINTS_ELSEWHERE", codes, payload)
+        self.assertIn("DAEMON_AUTHORITY_INVALID", codes, payload)
+
+    def test_installed_without_record_keeps_registration_elsewhere(self) -> None:
+        # Legacy (no record): the points-elsewhere diagnosis is unchanged.
+        self.write_stale_unchosen_claude()
+        self.write_codex_registration(8765)
+        code, payload = self.run_main_installed()
+        codes = [item.get("code") for item in self.findings(payload)]
+        self.assertEqual(code, 1, payload)
+        self.assertIn("REGISTRATION_POINTS_ELSEWHERE", codes, payload)
+
+    def test_junctioned_authority_dir_main_reports_invalid_not_failure(self) -> None:
+        if os.name != "nt":
+            self.skipTest("NTFS junction test")
+        self.write_codex_registration(8765)
+        target = self.root / "elsewhere-empty"
+        target.mkdir()
+        self.state.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(self.authority_dir), str(target)],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            self.skipTest("could not create a junction")
+        self.addCleanup(lambda: os.path.isdir(self.authority_dir) and os.rmdir(self.authority_dir))
+        code, payload = self.run_main()
+        self.assertEqual(code, 1, payload)
+        self.assertNotEqual(payload.get("error"), "diagnostic_failure", payload)
+        findings = [
+            item
+            for item in self.findings(payload)
+            if item.get("code") == "DAEMON_AUTHORITY_INVALID"
+        ]
+        self.assertEqual(len(findings), 1, payload)
+        self.assertTrue(str(findings[0].get("remedy", "")).strip())
+
 
 if __name__ == "__main__":
     unittest.main()

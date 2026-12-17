@@ -2155,8 +2155,18 @@ def main(argv: list[str] | None = None) -> int:
         policy = daemon_policy.load_daemon_policy(args.daemon_policy)
     except Exception as error:
         elsewhere_payload: dict[str, object] | None = None
-        if isinstance(error, host_config.HostConfigError) and (
-            installed_venv_root(__file__) is not None
+        # An authority failure is diagnosed from the record first: a record
+        # (or an invalid record path, such as a junction where the file
+        # cannot even be seen) owns the diagnosis, so an unchosen client's
+        # stale entry cannot turn it into REGISTRATION_POINTS_ELSEWHERE.
+        authority_failure = isinstance(error, host_config.HostConfigError) and (
+            str(error) == "daemon_authority_invalid"
+            or _authority_record_exists_for_current_instance()
+        )
+        if (
+            not authority_failure
+            and isinstance(error, host_config.HostConfigError)
+            and installed_venv_root(__file__) is not None
         ):
             try:
                 elsewhere_payload = _registration_elsewhere_payload(item=args.item)
@@ -2164,10 +2174,7 @@ def main(argv: list[str] | None = None) -> int:
                 elsewhere_payload = None
         if elsewhere_payload is not None:
             payload, exit_code = elsewhere_payload, 1
-        elif (
-            isinstance(error, host_config.HostConfigError)
-            and _authority_record_exists_for_current_instance()
-        ):
+        elif authority_failure:
             # The authority record is present but the policy could not be
             # loaded from it (corrupt, open ACL, or registrations diverging
             # from the record). Diagnose anyway so the DAEMON_AUTHORITY_*
