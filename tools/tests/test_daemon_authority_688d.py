@@ -412,3 +412,241 @@ class AuthorityBuilderTest(unittest.TestCase):
             "dayz-mcp", authority_dir=self.authority_dir
         )
         self.assertEqual(loaded, record)
+
+
+class AuthoritySetupTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name).resolve()
+        self.local_appdata = self.base / "LocalAppData"
+        self.local_appdata.mkdir()
+        self.state = self.local_appdata / "DayZ_MCP"
+        self.home = self.base / "home"
+        (self.home / ".codex").mkdir(parents=True)
+        self.claude_config = self.home / ".claude.json"
+        self.codex_config = self.home / ".codex" / "config.toml"
+        self.venv_root = self.base / "venv"
+        (self.venv_root / "Scripts").mkdir(parents=True)
+        (self.venv_root / "pyvenv.cfg").write_text("home = C:\\Python\n", encoding="utf-8")
+        self.venv_python = self.venv_root / "Scripts" / "python.exe"
+        write_fake_x64_pe(self.venv_python)
+        self.cli_dir = self.base / "clis"
+        self.cli_dir.mkdir()
+        self.empty_path = self.base / "empty-path"
+        self.empty_path.mkdir()
+        self.claude_exe = self.cli_dir / "claude.exe"
+        self.codex_exe = self.cli_dir / "codex.exe"
+        write_fake_x64_pe(self.claude_exe)
+        write_fake_x64_pe(self.codex_exe)
+        self.dayz = self.base / "DayZ"
+        self.dayz.mkdir()
+        (self.dayz / "DayZ_x64.exe").write_bytes(b"dayz")
+        self.item = self.base / "WorkshopItem"
+        (self.item / "Addons").mkdir(parents=True)
+        self.pbo_bytes = b"fake-pbo-bytes"
+        (self.item / "Addons" / "DayZ_MCP.pbo").write_bytes(self.pbo_bytes)
+        self.pbo_sha = hashlib.sha256(self.pbo_bytes).hexdigest()
+        (self.item / "VERSION.json").write_text(
+            json.dumps({"version": "1.6", "pbo_sha256": self.pbo_sha}),
+            encoding="utf-8",
+        )
+        self.wheel_version_file = self.base / "wheel_VERSION.json"
+        self.wheel_version_file.write_text(
+            json.dumps({"version": "1.6", "pbo_sha256": self.pbo_sha}),
+            encoding="utf-8",
+        )
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "LOCALAPPDATA": str(self.local_appdata),
+                "USERPROFILE": str(self.home),
+                "HOME": str(self.home),
+                "PATH": str(self.empty_path),
+            },
+            clear=True,
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+        self.addCleanup(reset_instance_context_for_tests)
+        for patcher in (
+            mock.patch.object(setup_cmd, "installed_venv_root", return_value=self.venv_root),
+            mock.patch.object(setup_cmd, "_wheel_version_path", return_value=self.wheel_version_file),
+            mock.patch.object(setup_cmd, "_windows_known_profile", return_value=self.home),
+            mock.patch.object(setup_cmd, "_in_packaged_process", return_value=False),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.authority_dir = self.state / "daemon-authority"
+        self.record_path = self.authority_dir / "daemon-authority.json"
+
+    def run_setup(
+        self,
+        args: list[str],
+        runner: FakeClientRunner | None = None,
+    ) -> tuple[int, dict[str, object]]:
+        if runner is None:
+            runner = FakeClientRunner(self.claude_config, self.codex_config)
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = setup_cmd.main(
+                args,
+                runner=runner,  # type: ignore[arg-type]
+                registry=lambda *_args: None,
+                token_factory=lambda: "test-key-123",
+            )
+        return code, json.loads(buffer.getvalue())
+
+    def codex_only_args(self) -> list[str]:
+        return [
+            "--json",
+            "--dayz",
+            str(self.dayz),
+            "--item",
+            str(self.item),
+            "--codex-exe",
+            str(self.codex_exe),
+        ]
+
+    def both_args(self) -> list[str]:
+        return [
+            "--json",
+            "--dayz",
+            str(self.dayz),
+            "--item",
+            str(self.item),
+            "--claude-exe",
+            str(self.claude_exe),
+            "--codex-exe",
+            str(self.codex_exe),
+        ]
+
+    def test_codex_only_host_writes_record_and_daemon_resolves(self) -> None:
+        code, payload = self.run_setup(self.codex_only_args())
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["registered"], ["codex"])
+        self.assertTrue(self.record_path.is_file())
+        self.assertFalse(self.claude_config.exists())
+        record = host_config.read_daemon_authority(
+            "dayz-mcp", authority_dir=self.authority_dir
+        )
+        assert record is not None
+        self.assertEqual(record["clients"], ["codex"])
+        with mock.patch.object(
+            host_config, "_local_launch_executable", return_value=str(self.venv_python.resolve())
+        ):
+            provenance = host_config.resolve_daemon_provenance(
+                claude_path=self.claude_config,
+                codex_path=self.codex_config,
+                authority_dir=self.authority_dir,
+            )
+        self.assertEqual(provenance.port, 8765)
+        self.assertEqual(
+            provenance.launch_executable, str(self.venv_python.resolve())
+        )
+
+    def test_codex_only_failed_registration_creates_no_record(self) -> None:
+        runner = FakeClientRunner(
+            self.claude_config, self.codex_config, fail_next_codex_add=True
+        )
+        code, payload = self.run_setup(self.codex_only_args(), runner=runner)
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "registration_transaction_failed")
+        self.assertFalse(self.authority_dir.exists())
+
+    def test_codex_only_failed_registration_keeps_previous_record(self) -> None:
+        previous = _record(
+            ["claude"],
+            daemon=_daemon_identity(
+                launch=str(self.venv_python.resolve()),
+                keyfile=self.state / "dayz_mcp.key",
+                port=8765,
+                idle="1800.0",
+            ),
+        )
+        _write_restricted_record(self.authority_dir, previous)
+        before = self.record_path.read_bytes()
+        runner = FakeClientRunner(
+            self.claude_config, self.codex_config, fail_next_codex_add=True
+        )
+        code, payload = self.run_setup(self.codex_only_args(), runner=runner)
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["error"]["code"], "registration_transaction_failed")
+        self.assertEqual(self.record_path.read_bytes(), before)
+
+    def test_rerun_leaves_the_record_untouched(self) -> None:
+        code, payload = self.run_setup(self.both_args())
+        self.assertEqual(code, 0, payload)
+        first = self.record_path.stat()
+        first_bytes = self.record_path.read_bytes()
+        code, payload = self.run_setup(self.both_args())
+        self.assertEqual(code, 0, payload)
+        second = self.record_path.stat()
+        self.assertEqual(self.record_path.read_bytes(), first_bytes)
+        self.assertEqual(
+            (first.st_ino, first.st_mtime_ns), (second.st_ino, second.st_mtime_ns)
+        )
+
+    def test_explicit_clients_codex_registers_only_codex(self) -> None:
+        args = [
+            "--json",
+            "--dayz",
+            str(self.dayz),
+            "--item",
+            str(self.item),
+            "--codex-exe",
+            str(self.codex_exe),
+            "--claude-exe",
+            str(self.claude_exe),
+            "--clients",
+            "codex",
+        ]
+        code, payload = self.run_setup(args)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["registered"], ["codex"])
+        self.assertFalse(self.claude_config.exists())
+        record = host_config.read_daemon_authority(
+            "dayz-mcp", authority_dir=self.authority_dir
+        )
+        assert record is not None
+        self.assertEqual(record["clients"], ["codex"])
+
+    def test_explicit_client_without_cli_is_missing_with_remedy(self) -> None:
+        code, payload = self.run_setup(
+            [
+                "--json",
+                "--dayz",
+                str(self.dayz),
+                "--item",
+                str(self.item),
+                "--clients",
+                "claude",
+            ]
+        )
+        self.assertEqual(code, 2)
+        missing = payload["missing"]
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(missing[0]["code"], "installer_cli_missing")
+        self.assertEqual(missing[0]["role"], "claude")
+        self.assertTrue(str(missing[0].get("remedy", "")).strip())
+        self.assertFalse(self.authority_dir.exists())
+
+    def test_invalid_clients_option_is_rejected_with_remedy(self) -> None:
+        code, payload = self.run_setup(
+            [
+                "--json",
+                "--dayz",
+                str(self.dayz),
+                "--item",
+                str(self.item),
+                "--clients",
+                "bogus",
+            ]
+        )
+        self.assertEqual(code, 2)
+        missing = payload["missing"]
+        self.assertEqual(missing[0]["code"], "invalid_clients")
+        self.assertTrue(str(missing[0].get("remedy", "")).strip())
+        self.assertFalse(self.authority_dir.exists())
