@@ -167,6 +167,65 @@ class ZeroPlayersCountdownTests(_NoPlayersBase):
         self.assertEqual(self.h.guard.terminate_calls, [])
         self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
 
+    def test_human_input_during_the_players_requery_aborts_without_closing(
+        self,
+    ) -> None:
+        # P1-4: la pulsación llega mientras se sirve la segunda consulta,
+        # después de la última muestra síncrona y antes de la siguiente
+        # muestra periódica. La marca no está registrada todavía.
+        self.h.abandon()
+        self.zero_players()
+        self.h.enable()
+        warden = self.h.make_warden()
+        original = self.h.bridge.take_result
+        queries: list[str] = []
+
+        def take_result(command_id: int, remove: bool = False):
+            result = original(command_id, remove)
+            if self.h.bridge._cmd.get(command_id) == "query_all_players":
+                queries.append("q")
+                if len(queries) == 2:
+                    warden.sample_input = self.h.human_sample
+            return result
+
+        self.h.bridge.take_result = take_result  # type: ignore[method-assign]
+        self.assertEqual(len(queries), 0)
+        self.assertEqual(warden.run_once(), "countdown_aborted")
+        self.assertEqual(len(queries), 2)
+        self.assertEqual(
+            self.h.commands(), ["query_all_players", "query_all_players"]
+        )
+        self.assertNotIn("notify_players", self.h.commands())
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.guard.terminate_calls, [])
+        self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
+
+    def test_a_binding_that_turns_unreadable_after_the_requery_does_not_close(
+        self,
+    ) -> None:
+        # P1-4: un poll real del binding lo deja en creation_time_unreadable
+        # (bound_instance_token devuelve None) durante la auditoría de
+        # close_run, después de la segunda consulta. La guarda previa al
+        # primer WM_CLOSE debe abortar.
+        self.h.abandon()
+        self.zero_players()
+        sink = self.h.audit
+
+        def audit(event: dict[str, object]) -> bool:
+            ok = sink(event)
+            if event.get("event") == "lifecycle_close":
+                self.h.bridge.token = None
+            return ok
+
+        self.h.lifecycle.audit = audit  # type: ignore[method-assign]
+        self.assertEqual(self.h.drive(), "failed")
+        self.assertEqual(
+            self.h.commands(), ["query_all_players", "query_all_players"]
+        )
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.guard.terminate_calls, [])
+        self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
+
 
 class WarningFailureProjectionTests(_NoPlayersBase):
     def test_query_timeout_stays_warning_failed_with_detail_and_retry(self) -> None:
@@ -208,6 +267,42 @@ class WarningFailureProjectionTests(_NoPlayersBase):
         )
         self.assertEqual(self.h.windows.posted, [])
         self.assertTrue(self.h.lifecycle._warning_blocked_until)
+
+    def test_an_ok_zero_with_empty_players_is_not_zero_players(self) -> None:
+        # P2: una respuesta con ok=0 y players=[] no es evidencia de que no
+        # haya nadie; no debe contar como «cero jugadores».
+        self.h.abandon()
+        self.h.bridge.scripts["query_all_players"] = {"ok": 0, "players": []}
+
+        self.assertEqual(self.h.drive(), "warning_failed")
+
+        row = self.h.row(self.h.wall_value)
+        self.assertEqual(
+            (row["use_state"], row["use_reason"]),
+            ("idle_waiting", "warning_failed"),
+        )
+        self.assertEqual(row.get("use_detail"), "no_players")
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.guard.terminate_calls, [])
+        self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
+        self.assertTrue(self.h.lifecycle._warning_blocked_until)
+
+    def test_an_answer_without_ok_and_empty_players_is_not_zero_players(
+        self,
+    ) -> None:
+        self.h.abandon()
+        self.h.bridge.scripts["query_all_players"] = {"players": []}
+
+        self.assertEqual(self.h.drive(), "warning_failed")
+
+        row = self.h.row(self.h.wall_value)
+        self.assertEqual(
+            (row["use_state"], row["use_reason"]),
+            ("idle_waiting", "warning_failed"),
+        )
+        self.assertEqual(row.get("use_detail"), "no_players")
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
 
 
 if __name__ == "__main__":

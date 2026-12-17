@@ -10195,6 +10195,23 @@ class ProcessLifecycle:
         """
 
         allow_gone = guard.get("allow_gone") is True
+        # P1-4: a guard built by a zero-player close names the binding pin
+        # (BOUND instance/generation/identity) it was authorised with. The pin
+        # must still be the current one right before the first WM_CLOSE; any
+        # other state (creation_time_unreadable, a new instance or generation,
+        # an unreadable pin) refuses the whole operation.
+        if "binding_pin" in guard:
+            probe = guard.get("binding_probe")
+            if not callable(probe):
+                return "binding_unavailable"
+            try:
+                current_pin = probe()
+            except Exception:
+                return "binding_unavailable"
+            if current_pin is None:
+                return "binding_unavailable"
+            if current_pin != guard.get("binding_pin"):
+                return "binding_changed"
         expected = guard.get("expected")
         if not isinstance(expected, tuple):
             return "process_changed"

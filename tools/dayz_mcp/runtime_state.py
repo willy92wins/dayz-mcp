@@ -54,6 +54,7 @@ _FAULT_PHASES = frozenset(
         "compensation_failed",
         "terminal_transition_failed",
         "release_audit_stalled",
+        "repaired_unpersisted",
         "repairing",
         "repaired",
     }
@@ -85,6 +86,12 @@ _FAULT_FAILURES_BY_PHASE = {
     "compensation_failed": frozenset({"compensation_failed"}),
     "terminal_transition_failed": frozenset({"terminal_transition_failed"}),
     "release_audit_stalled": frozenset({"release_audit_stalled"}),
+    # P1-2: a `repaired` marker whose clean snapshot was not persisted (the
+    # daemon died between the CAS and the snapshot write) re-enters as a fault
+    # in this resumable phase. Its original failure is kept, so the same
+    # conditions (and, for a release, the same durable cleanup evidence) are
+    # checked again before the next finalize.
+    "repaired_unpersisted": _FAULT_FAILURES,
 }
 _FAULT_KEYS = frozenset(
     {
@@ -133,7 +140,12 @@ _COORDINATION_FAULT_PROCESS_LOCK = threading.Lock()
 # d0f4: a release whose terminal audit failed latches failure=audit_failed,
 # which is in this allowlist, but only the release-specific policy in
 # coordination_auto_repair may admit it (operation=release + audit_failed);
-# any other release failure keeps its human.
+# any other release failure keeps its human. A release whose cleanup is not
+# durably terminal latches release_audit_stalled, and a `repaired` marker that
+# lost its snapshot crash-recovers into the resumable phase
+# repaired_unpersisted; neither adds a failure to this allowlist: the original
+# failure is kept (release_audit_stalled still needs the operator, and a
+# resumed grant or release is admitted only through the same conditions).
 AUTO_REPAIRABLE_FAILURES = frozenset(
     {
         "audit_failed",
@@ -1994,13 +2006,22 @@ def recover_coordination_startup(
     quarantine_invalid_snapshot()
     state = marker["state"]
     if state == "armed":
+        # P1-1: for a grant, `armed` means the grant died before publishing
+        # anything and nobody can be holding it (the b01b repair case). For a
+        # release the marker is `armed` from before the cleanup starts until
+        # the terminal audit publishes, so an `armed` release at startup proves
+        # nothing about the cleanup: keep it for the operator.
+        if marker.get("operation") == "release":
+            armed_failure = "release_audit_stalled"
+        else:
+            armed_failure = "audit_failed"
         try:
             store.transition(
                 str(marker["fault_id"]),
                 marker_sha,
                 state="fault",
-                phase="audit_failed",
-                failure="audit_failed",
+                phase=armed_failure,
+                failure=armed_failure,
             )
             return recovered(store.load())
         except (RuntimeError, ValueError, OSError):
@@ -2019,6 +2040,7 @@ def recover_coordination_startup(
             except (RuntimeError, ValueError, OSError):
                 return recovered(marker)
         failure = "wal_completion_mismatch"
+        phase = "snapshot_failed"
     else:
         if _repaired_postcondition_matches(snapshot, marker):
             try:
@@ -2026,13 +2048,19 @@ def recover_coordination_startup(
                 return recovered(None)
             except (RuntimeError, ValueError, OSError):
                 return recovered(marker)
-        failure = "repair_failed"
+        # P1-2: the repair reached `repaired` (its audit rows and CAS landed)
+        # but the clean snapshot did not. This is resumable: re-enter as a
+        # fault in the `repaired_unpersisted` phase, keeping the original
+        # failure, so the next tick re-checks every condition before the
+        # finalize persists the snapshot again.
+        failure = str(marker.get("failure") or "repair_failed")
+        phase = "repaired_unpersisted"
     try:
         store.transition(
             str(marker["fault_id"]),
             marker_sha,
             state="fault",
-            phase="snapshot_failed",
+            phase=phase,
             failure=failure,
         )
         return recovered(store.load())

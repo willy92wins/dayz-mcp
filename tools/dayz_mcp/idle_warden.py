@@ -75,9 +75,14 @@ def _player_uids(result: object) -> list[str] | None:
 
 
 def _empty_players_response(result: object) -> bool:
-    """True only for a successful query that listed zero players."""
+    """True only for a successful query that listed zero players.
 
-    if not isinstance(result, dict) or result.get("ok") is False:
+    P2: ``ok`` must be exactly True. A body with ``ok=0`` or no ``ok`` (an
+    error/timeout shim, a partial answer) is not evidence that nobody is in;
+    it keeps the ``warning_failed`` retry instead of allowing the close.
+    """
+
+    if not isinstance(result, dict) or result.get("ok") is not True:
         return False
     if result.get("error"):
         return False
@@ -442,6 +447,17 @@ class IdleWarden:
             recheck = self._recheck_players_before_close(run_id)
             if recheck is not None:
                 return recheck
+            # P1-4: the last input sample was taken before the players
+            # re-query; a keypress can land during that query. Sample the
+            # input again now (a real fresh read, not the marks already on
+            # file) and refuse anything but a clean quiet sample.
+            sample = self._checkpoint(run_id)
+            if sample == "human_input":
+                return self._abort(run_id)
+            if sample is not None:
+                return self._fail(run_id, sample)
+            if self._reacted(run_id):
+                return self._abort(run_id)
         self.lifecycle.arm_idle_retirement(run_id, "orderly")
         off = self._switch_off(run_id)
         if off is not None:
@@ -1113,7 +1129,7 @@ class IdleWarden:
     def _destruction_guard(
         self, run_id: str, operation: str, *, allow_gone: bool
     ) -> dict[str, object]:
-        return {
+        guard: dict[str, object] = {
             "expected": self._baseline,
             "allow_gone": allow_gone,
             "human_at": self.lifecycle.human_input_at(run_id),
@@ -1125,6 +1141,15 @@ class IdleWarden:
             "run_id": run_id,
             "settings_path": str(self.settings_path),
         }
+        # P1-4: a close that skipped the warning because the bound server
+        # named zero players must prove, at the guard immediately before the
+        # first WM_CLOSE, that the binding is still the BOUND pin it started
+        # with (same instance/generation/identity). Any other state, an
+        # unreadable creation time included, has no pin and refuses the close.
+        if operation == "close" and self._no_players and self._warn_pin is not None:
+            guard["binding_pin"] = self._warn_pin
+            guard["binding_probe"] = lambda: self._pin(run_id)
+        return guard
 
     def _named_partial(
         self, run_id: str, outcome: str, payload: dict[str, object]

@@ -459,7 +459,7 @@ class AutoRepairConditionTests(unittest.TestCase):
             fixture = DaemonFixture(
                 Path(root),
                 marker=_grant_fault_marker(
-                    operation="release", failure="release_audit_stalled"
+                    operation="release", failure="snapshot_failed"
                 ),
             )
             verdict = fixture.verdict()
@@ -1705,12 +1705,18 @@ class RoundTwoCrashRepairedTests(unittest.TestCase):
             state2.lifecycle = FakeLifecycle()
             state2.daemon_generation = "gen-2"
 
-            # El core del evento `:auto` ya no cambia con `failure`: escribir la
-            # evidencia del marcador recuperado no puede colisionar.
+            # P1-2: el arranque deja el marcador en una fase reanudable, con
+            # su failure original (`audit_failed`), no en el callejón sin
+            # salida `repair_failed`.
             recovered_marker = store2.load_with_sha()[0]
             self.assertIsNotNone(recovered_marker)
             assert recovered_marker is not None
-            self.assertEqual(recovered_marker["failure"], "repair_failed")
+            self.assertEqual(recovered_marker["state"], "fault")
+            self.assertEqual(recovered_marker["phase"], "repaired_unpersisted")
+            self.assertEqual(recovered_marker["failure"], "audit_failed")
+            # El core del evento `:auto` no incluye `failure` (ni `operation`
+            # en un grant): escribir la evidencia del marcador recuperado no
+            # puede colisionar.
             writer2.write_once(
                 f"{fault_id}:auto",
                 {
@@ -1720,7 +1726,6 @@ class RoundTwoCrashRepairedTests(unittest.TestCase):
                     "decision": "eligible",
                     "fault_id": fault_id,
                     "actor": "auto",
-                    "operation": recovered_marker.get("operation"),
                     "conditions": list(coordination_auto_repair.CONDITIONS),
                     "previous_fault": loopback._previous_fault_evidence(
                         recovered_marker
@@ -1728,14 +1733,13 @@ class RoundTwoCrashRepairedTests(unittest.TestCase):
                 },
             )
 
-            # Y el tick no entra en el bucle `audit_event_id_conflict`: el
-            # failure recuperado no está en la lista blanca y va a un humano.
+            # Y el tick reanuda la reparación: vuelve a comprobar las
+            # precondiciones, reescribe las filas idempotentes y finaliza.
             result = coordination_auto_repair.maybe_repair(
                 state2, now_utc=ELIGIBLE_AT
             )
-            self.assertFalse(result["repaired"], result)
-            self.assertEqual(result["reason"], "failure_not_allowlisted")
-            self.assertEqual(store2.load_with_sha()[0]["state"], "fault")
+            self.assertTrue(result["repaired"], result)
+            self.assertEqual(store2.load_with_sha(), (None, None))
 
 
 class RoundTwoRaceAndOrderTests(unittest.TestCase):

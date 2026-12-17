@@ -12105,20 +12105,24 @@ def _repair_coordination_audit_fault_locked(
                 _catch_up_coordination_snapshot(coordinator)
                 return refused
             if auto_evidence is not None:
-                writer.write_once(
-                    f"{fault_id}:auto",
-                    {
-                        "event": "coordination_audit_auto_repair",
-                        "reason": "auto_audit_repair",
-                        "duration_s": 0.0,
-                        "decision": "eligible",
-                        "fault_id": fault_id,
-                        "actor": "auto",
-                        "operation": marker.get("operation"),
-                        "conditions": list(auto_evidence.get("conditions") or ()),
-                        "previous_fault": _previous_fault_evidence(marker),
-                    },
-                )
+                auto_row: dict[str, object] = {
+                    "event": "coordination_audit_auto_repair",
+                    "reason": "auto_audit_repair",
+                    "duration_s": 0.0,
+                    "decision": "eligible",
+                    "fault_id": fault_id,
+                    "actor": "auto",
+                    "conditions": list(auto_evidence.get("conditions") or ()),
+                    "previous_fault": _previous_fault_evidence(marker),
+                }
+                # P1-3: the `:auto` row of a grant keeps EXACTLY the field set
+                # of 66b5647b (no top-level `operation`): `write_once` compares
+                # the whole core, so a repair begun on that build would fail
+                # every tick with `audit_event_id_conflict`. A release row may
+                # carry its operation.
+                if marker.get("operation") == "release":
+                    auto_row["operation"] = "release"
+                writer.write_once(f"{fault_id}:auto", auto_row)
             writer.write_once(
                 f"{fault_id}:repaired",
                 {

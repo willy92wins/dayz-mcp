@@ -661,9 +661,9 @@ def _audit_fault_next_step(status: dict[str, Any]) -> str | None:
     return (
         f"Coordination audit fault {name} (operation={operation}{reason_text}) needs "
         "the operator: the daemon repairs unattended only a grant with no live lease "
-        "and an empty box, or a release that only lost its audit lines "
-        "(operation=release, failure=audit_failed) with no active lease, no owned run "
-        "and no box claim. "
+        "and an empty box, or a release that only lost its audit lines after a "
+        "terminal cleanup (operation=release, failure=audit_failed) with no active "
+        "lease, no owned run and no box claim. "
         "From tools/, in an interactive console (admin_cli refuses without a TTY), run "
         'python -m dayz_mcp.admin_cli --daemon-policy normal audit-repair --reason '
         f'"audit fault repair" and type REPAIR {name} when asked.'

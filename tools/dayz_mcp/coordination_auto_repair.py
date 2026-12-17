@@ -19,7 +19,13 @@ The seven conditions (all of them, and only the daemon checks them):
    ``failure == "audit_failed"``: a release keeps its human for any other
    failure. A release only lost accounting lines, so its own conditions keep
    the lease, the box claim and ownership strict while letting the ownerless
-   RUNNING_IDLE run it left behind stay in the box.
+   RUNNING_IDLE run it left behind stay in the box. And a release qualifies
+   only with durable evidence that its cleanup reached the terminal state:
+   the coordinator latches ``audit_failed`` after a terminal cleanup and
+   ``release_audit_stalled`` otherwise (cleanup timed out, abandoned, raised,
+   saturated, still running, or an ``armed`` release recovered at startup).
+   ``release_audit_stalled`` is answered ``release_cleanup_not_terminal`` and
+   keeps the operator.
 2. the fault's lease is not live: no active, releasing or granting lease, and
    no pending command for the fault's client session.
 3. a grant's client session has no live run in the manifest; a release has no
@@ -34,7 +40,10 @@ The seven conditions (all of them, and only the daemon checks them):
    repair's single bump lands exactly on
    ``expected_repair_snapshot_revision(fault_id)``.
 7. the WAL marker is coherent: ``state`` is ``fault`` or ``repairing`` and its
-   ``fault_id`` is the public one.
+   ``fault_id`` is the public one. A ``repaired`` marker whose clean snapshot
+   did not survive a crash comes back from startup as ``fault`` in the
+   ``repaired_unpersisted`` phase with its original failure; the next tick
+   re-checks every condition and finalizes again.
 
 Before all of them, the fault must be a *real* grant: its ``failure`` is in
 ``runtime_state.AUTO_REPAIRABLE_FAILURES``, its ``lease_id`` is not ``unknown``,
@@ -400,10 +409,16 @@ def auto_repair_verdict(
         return _verdict(False, "fault_id_missing", fault_id=None)
 
     # 1. a grant that never published a usable turn, or (d0f4) a release
-    # whose only failure was writing its audit lines.
+    # whose only failure was writing its audit lines after a terminal cleanup.
     operation = fault.get("operation")
     if operation == "release":
-        if fault.get("failure") != "audit_failed":
+        failure = fault.get("failure")
+        if failure == "release_audit_stalled":
+            # P1-1: no durable evidence that the cleanup reached its terminal
+            # state (timed out, abandoned, still running, or an `armed` release
+            # recovered at startup). Fail closed: the operator stays.
+            return _verdict(False, "release_cleanup_not_terminal", fault_id=fault_id)
+        if failure != "audit_failed":
             return _verdict(False, "release_failure_not_auto", fault_id=fault_id)
     elif operation != "grant":
         return _verdict(False, "operation_not_grant", fault_id=fault_id)
@@ -421,7 +436,7 @@ def auto_repair_verdict(
         or marker.get("operation") != operation
         or (
             operation == "release"
-            and marker.get("failure") != "audit_failed"
+            and marker.get("failure") != fault.get("failure")
         )
     ):
         return _verdict(False, "wal_marker_incoherent", fault_id=fault_id)

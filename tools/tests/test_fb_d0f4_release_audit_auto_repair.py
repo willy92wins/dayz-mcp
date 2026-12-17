@@ -17,8 +17,10 @@ import itertools
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from typing import Any
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
 for _path in (_TOOLS_DIR, _TOOLS_DIR.parent):
@@ -43,11 +45,13 @@ from tests.process_lifecycle_helpers import process
 from tests.test_fb_d364_b01b_fault_repair import (
     ARMED_AT,
     ELIGIBLE_AT,
+    FAULT_ID,
     MARGIN_S,
     DaemonFixture,
     FakeAuditWriter,
     FakeLifecycle,
     _empty_box,
+    _grant_fault_marker,
 )
 
 RELEASE_FAULT_ID = "fault-release-1"
@@ -81,7 +85,7 @@ def _release_marker(
     armed_at: str = ARMED_AT,
     lease_id: str = "lease-1",
     session: str = "session-a",
-    failure: str = "audit_failed",
+    failure: str | None = "audit_failed",
     reason: str = "owner_release",
 ) -> dict[str, object]:
     return {
@@ -90,7 +94,11 @@ def _release_marker(
         "daemon_generation": "gen-a",
         "state": state,
         "operation": operation,
-        "phase": "repairing" if state == "repairing" else failure,
+        "phase": (
+            "repairing"
+            if state == "repairing"
+            else (failure if failure is not None else "armed")
+        ),
         "lease_id": lease_id,
         "ticket_id": None,
         "client": {
@@ -110,7 +118,9 @@ def _release_marker(
 class ReleaseAuditFixture:
     """Live coordinator whose terminal release audit fails once, then recovers."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self, root: Path, *, cleanup: Any = None, cleanup_timeout_s: float | None = None
+    ) -> None:
         self.paths = _paths(root)
         self.paths.audit_dir.mkdir(parents=True, exist_ok=True)
         self.store = CoordinationFaultStore(self.paths)
@@ -138,7 +148,16 @@ class ReleaseAuditFixture:
             daemon_generation="gen-a",
             utc_now_fn=lambda: ARMED_AT,
             audit=audit,
-            cleanup=lambda _s, _l, _r, _v: {"cancelled": 0},
+            cleanup=(
+                cleanup
+                if cleanup is not None
+                else (lambda _s, _l, _r, _v: {"cancelled": 0})
+            ),
+            **(
+                {"cleanup_timeout_s": cleanup_timeout_s}
+                if cleanup_timeout_s is not None
+                else {}
+            ),
             attached_run_probe=lambda _s, _l: False,
             fault_arm=self.store.arm,
             fault_transition=self.store.transition,
@@ -559,12 +578,28 @@ class ReleaseAuditBlockerTests(unittest.TestCase):
 
     def test_a_release_failure_other_than_audit_failed_needs_the_operator(self) -> None:
         with tempfile.TemporaryDirectory() as root:
-            fixture = self._fixture(root, failure="release_audit_stalled")
+            fixture = self._fixture(root, failure="snapshot_failed")
             verdict = fixture.verdict()
             self.assertFalse(verdict["eligible"])
             self.assertEqual(verdict["reason"], "release_failure_not_auto")
             self.assertFalse(fixture.repair()["repaired"])
             self.assertEqual(fixture.writer.names(), [])
+
+    def test_a_release_without_terminal_cleanup_evidence_needs_the_operator(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            fixture = self._fixture(root, failure="release_audit_stalled")
+            verdict = fixture.verdict()
+            self.assertFalse(verdict["eligible"])
+            self.assertEqual(verdict["reason"], "release_cleanup_not_terminal")
+            self.assertFalse(fixture.repair()["repaired"])
+            self.assertEqual(fixture.writer.names(), [])
+            self.assertEqual(
+                fixture.coordinator.auto_repair_blocker(RELEASE_FAULT_ID, 0),
+                "release_cleanup_not_terminal",
+            )
+            self.assertFalse(fixture.coordinator.catch_up_snapshot())
 
     def test_a_box_claim_blocks_release_auto_repair(self) -> None:
         with tempfile.TemporaryDirectory() as root:
@@ -742,6 +777,396 @@ class ReleaseNextStepTests(unittest.TestCase):
         self.assertIn("failure=audit_failed", blocked)
         self.assertIn("admin_cli", blocked)
         self.assertIn("REPAIR fault-release", blocked)
+
+
+class ReleaseCleanupTerminalTests(unittest.TestCase):
+    """P1-1: a release is repaired unattended only with durable terminal cleanup."""
+
+    def test_a_timed_out_cleanup_with_a_failed_audit_is_not_repaired(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            gate = threading.Event()
+            started = threading.Event()
+
+            def blocked_cleanup(_session: object, _lease: object, _reason: object, _vehicle: object):
+                started.set()
+                gate.wait(10.0)
+                return {"cancelled": 0}
+
+            fixture = ReleaseAuditFixture(
+                Path(root), cleanup=blocked_cleanup, cleanup_timeout_s=0.05
+            )
+            try:
+                owner = _identity("a")
+                acquired = fixture.coordinator.acquire(owner, "drive")
+                self.assertEqual(
+                    (acquired[0], acquired[1].get("status")), (200, "active")
+                )
+                fixture.fail_events.add("session_release_finished")
+                released = fixture.coordinator.release(
+                    owner, acquired[1]["lease_token"]
+                )
+                degraded = list(released[1].get("cleanup_degraded", []))
+                self.assertIn("cleanup_timeout", degraded)
+                self.assertTrue(started.is_set())
+                with fixture.coordinator._condition:
+                    self.assertTrue(
+                        fixture.coordinator._condition.wait_for(
+                            lambda: fixture.coordinator._audit_fault is not None
+                            and fixture.coordinator._release_audit_worker_active == 0,
+                            timeout=5.0,
+                        )
+                    )
+                # The durable marker says the cleanup is not proven terminal.
+                marker = fixture.store.load_with_sha()[0]
+                self.assertIsInstance(marker, dict)
+                assert isinstance(marker, dict)
+                self.assertEqual(marker["operation"], "release")
+                self.assertEqual(marker["failure"], "release_audit_stalled")
+                # ...and the abandoned cleanup worker is still alive.
+                self.assertGreaterEqual(
+                    fixture.coordinator._cleanup_worker_active, 1
+                )
+
+                verdict = fixture.verdict()
+                self.assertFalse(verdict["eligible"], verdict)
+                self.assertEqual(verdict["reason"], "release_cleanup_not_terminal")
+                result = fixture.repair()
+                self.assertFalse(result["repaired"], result)
+                self.assertEqual(fixture.writer.names(), [])
+                other = fixture.coordinator.acquire(_identity("new"), "drive")
+                self.assertNotEqual(other[0], 200)
+
+                # Even once the abandoned worker returns, the operator stays.
+                gate.set()
+                with fixture.coordinator._condition:
+                    self.assertTrue(
+                        fixture.coordinator._condition.wait_for(
+                            lambda: fixture.coordinator._cleanup_worker_active == 0,
+                            timeout=5.0,
+                        )
+                    )
+                again = fixture.verdict()
+                self.assertFalse(again["eligible"], again)
+                self.assertEqual(again["reason"], "release_cleanup_not_terminal")
+                self.assertFalse(fixture.repair()["repaired"])
+                other = fixture.coordinator.acquire(_identity("newer"), "drive")
+                self.assertNotEqual(other[0], 200)
+                self.assertIsNone(fixture.coordinator._active)
+            finally:
+                gate.set()
+                with fixture.coordinator._condition:
+                    fixture.coordinator._condition.wait_for(
+                        lambda: fixture.coordinator._cleanup_worker_active == 0,
+                        timeout=5.0,
+                    )
+
+    def test_a_release_armed_marker_recovered_at_startup_is_not_repaired(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            paths = _paths(Path(root))
+            paths.audit_dir.mkdir(parents=True, exist_ok=True)
+            store = CoordinationFaultStore(paths)
+            snapshots = CoordinationSnapshotStore(paths, "gen-a")
+            snapshots.write_coordination(
+                {"revision": 0, "active": None, "releasing": None, "queue": []}
+            )
+            marker = _release_marker(state="armed", failure=None)
+            marker["phase"] = "armed"
+            store.arm(marker)
+
+            recovery = recover_coordination_startup(
+                paths, store, "gen-a", utc_now_fn=lambda: ARMED_AT
+            )
+            self.assertIsInstance(recovery.audit_fault, dict)
+            assert isinstance(recovery.audit_fault, dict)
+            self.assertEqual(recovery.audit_fault["state"], "fault")
+            self.assertEqual(
+                recovery.audit_fault["failure"], "release_audit_stalled"
+            )
+
+            coordinator: SessionCoordinator = SessionCoordinator(
+                token_fn=lambda: "tok-new",
+                id_fn=lambda: "lease-new",
+                fault_id_fn=lambda: "fault-new",
+                daemon_generation="gen-a",
+                utc_now_fn=lambda: ARMED_AT,
+                audit=lambda _event: True,
+                cleanup=lambda _s, _l, _r, _v: {"cancelled": 0},
+                attached_run_probe=lambda _s, _l: False,
+                fault_arm=store.arm,
+                fault_transition=store.transition,
+                fault_clear=store.clear,
+                persist_snapshot=snapshots.write_coordination,
+                recovered_audit_fault=recovery.audit_fault,
+            )
+            coordinator._box_root = paths.root / "box"  # type: ignore[attr-defined]
+            writer = FakeAuditWriter()
+            state = loopback.ServerState("key")
+            state.coordination = coordinator
+            state.coordination_store = snapshots
+            state.coordination_fault_store = store
+            state.audit_writer = writer
+            state.lifecycle = FakeLifecycle(_empty_box())
+            state.daemon_generation = "gen-a"
+
+            verdict = coordination_auto_repair.auto_repair_verdict(
+                state, now_utc=ELIGIBLE_AT
+            )
+            self.assertFalse(verdict["eligible"], verdict)
+            self.assertEqual(verdict["reason"], "release_cleanup_not_terminal")
+            self.assertFalse(
+                coordination_auto_repair.maybe_repair(
+                    state, now_utc=ELIGIBLE_AT
+                )["repaired"]
+            )
+            self.assertEqual(writer.names(), [])
+            self.assertFalse(coordinator.status(_identity("new"))["claimable"])
+            self.assertEqual(
+                coordinator.acquire(_identity("new"), "drive")[0], 503
+            )
+
+
+class ReleaseRepairedCrashResumeTests(unittest.TestCase):
+    """P1-2: a crash between the CAS to `repaired` and the snapshot resumes."""
+
+    def test_a_release_crash_in_repaired_resumes_on_the_next_tick(self) -> None:
+        fault_id = RELEASE_FAULT_ID
+        with tempfile.TemporaryDirectory() as root:
+            paths = _paths(Path(root))
+            paths.audit_dir.mkdir(parents=True, exist_ok=True)
+            store = CoordinationFaultStore(paths)
+            snapshots = CoordinationSnapshotStore(paths, "gen-a")
+            snapshots.write_coordination(
+                {"revision": 0, "active": None, "releasing": None, "queue": []}
+            )
+            marker = _release_marker(fault_id=fault_id)
+            store.materialize_fault(marker)
+            writer = FakeAuditWriter()
+
+            class Crash(BaseException):
+                pass
+
+            def crash_on_persist(_payload: dict[str, object]) -> bool:
+                raise Crash("killed between the CAS to repaired and the snapshot")
+
+            coordinator = SessionCoordinator(
+                token_fn=lambda: "tok-1",
+                id_fn=lambda: "lease-1",
+                daemon_generation="gen-a",
+                utc_now_fn=lambda: ARMED_AT,
+                audit=lambda _event: True,
+                cleanup=lambda _s, _l, _r, _v: {"cancelled": 0},
+                attached_run_probe=lambda _s, _l: False,
+                fault_arm=store.arm,
+                fault_transition=store.transition,
+                fault_clear=store.clear,
+                persist_snapshot=crash_on_persist,
+                recovered_audit_fault=marker,
+            )
+            coordinator._box_root = paths.root / "box"  # type: ignore[attr-defined]
+            state = loopback.ServerState("key")
+            state.coordination = coordinator
+            state.coordination_store = snapshots
+            state.coordination_fault_store = store
+            state.audit_writer = writer
+            state.lifecycle = FakeLifecycle(_empty_box())
+            state.daemon_generation = "gen-a"
+            with self.assertRaises(Crash):
+                coordination_auto_repair.maybe_repair(state, now_utc=ELIGIBLE_AT)
+            crashed = store.load_with_sha()[0]
+            self.assertIsInstance(crashed, dict)
+            assert isinstance(crashed, dict)
+            self.assertEqual(crashed["state"], "repaired")
+            self.assertEqual(crashed["operation"], "release")
+
+            # Restart: the recovery must not turn it into a dead end.
+            store2 = CoordinationFaultStore(paths)
+            snapshots2 = CoordinationSnapshotStore(paths, "gen-b")
+            recovery = recover_coordination_startup(
+                paths, store2, "gen-b", utc_now_fn=lambda: ARMED_AT
+            )
+            snapshots2.consume_previous_generation(
+                "gen-b", previous_snapshot=recovery.snapshot
+            )
+            self.assertIsInstance(recovery.audit_fault, dict)
+            assert isinstance(recovery.audit_fault, dict)
+            self.assertEqual(recovery.audit_fault["state"], "fault")
+            self.assertEqual(
+                recovery.audit_fault["phase"], "repaired_unpersisted"
+            )
+            self.assertEqual(recovery.audit_fault["failure"], "audit_failed")
+
+            writer2 = FakeAuditWriter()
+            coordinator2 = SessionCoordinator(
+                token_fn=lambda: "tok-2",
+                id_fn=lambda: "lease-2",
+                fault_id_fn=lambda: "fault-new",
+                daemon_generation="gen-b",
+                utc_now_fn=lambda: ARMED_AT,
+                audit=lambda _event: True,
+                cleanup=lambda _s, _l, _r, _v: {"cancelled": 0},
+                attached_run_probe=lambda _s, _l: False,
+                fault_arm=store2.arm,
+                fault_transition=store2.transition,
+                fault_clear=store2.clear,
+                persist_snapshot=snapshots2.ensure_coordination,
+                recovered_audit_fault=recovery.audit_fault,
+            )
+            coordinator2._box_root = paths.root / "box"  # type: ignore[attr-defined]
+            state2 = loopback.ServerState("key")
+            state2.coordination = coordinator2
+            state2.coordination_store = snapshots2
+            state2.coordination_fault_store = store2
+            state2.audit_writer = writer2
+            state2.lifecycle = FakeLifecycle(_empty_box())
+            state2.daemon_generation = "gen-b"
+
+            verdict = coordination_auto_repair.auto_repair_verdict(
+                state2, now_utc=ELIGIBLE_AT
+            )
+            self.assertTrue(verdict["eligible"], verdict)
+            result = coordination_auto_repair.maybe_repair(
+                state2, now_utc=ELIGIBLE_AT
+            )
+            self.assertTrue(result["repaired"], result)
+            self.assertEqual(store2.load_with_sha(), (None, None))
+            status = coordinator2.status(_identity("new"))
+            self.assertIsNone(status["audit_fault"])
+            self.assertTrue(status["claimable"])
+            self.assertEqual(
+                writer2.names(),
+                [
+                    "session_release_reconciled",
+                    "coordination_audit_auto_repair",
+                    "coordination_audit_repaired",
+                ],
+            )
+            auto = writer2.by_name("coordination_audit_auto_repair")[0]
+            self.assertEqual(auto["operation"], "release")
+
+
+class GrantAutoRowCompatibilityTests(unittest.TestCase):
+    """P1-3: the grant `:auto` row keeps the 66b5647b format."""
+
+    def test_a_grant_repair_started_in_the_old_format_finalizes(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            marker = _grant_fault_marker()
+            fixture = DaemonFixture(Path(root), marker=marker)
+            fault_id = str(marker["fault_id"])
+            # A WAL left in `repairing/repair_event`: the compensation row and
+            # the `:auto` row were already written by 66b5647b.
+            repaired_sha = fixture.store.load_with_sha()[1]
+            assert isinstance(repaired_sha, str)
+            fixture.store.transition(
+                fault_id,
+                repaired_sha,
+                state="repairing",
+                phase="repairing",
+                repair_phase="repair_event",
+                expected_snapshot_revision=1,
+            )
+            old_auto = {
+                "event": "coordination_audit_auto_repair",
+                "reason": "auto_audit_repair",
+                "duration_s": 0.0,
+                "decision": "eligible",
+                "fault_id": fault_id,
+                "actor": "auto",
+                "conditions": list(coordination_auto_repair.CONDITIONS),
+                "previous_fault": loopback._previous_fault_evidence(marker),
+            }
+            # The row 66b5647b wrote: no top-level `operation`.
+            self.assertNotIn("operation", old_auto)
+            fixture.writer.write_once(f"{fault_id}:auto", dict(old_auto))
+
+            verdict = fixture.verdict()
+            self.assertTrue(verdict["eligible"], verdict)
+            result = fixture.repair()
+            self.assertTrue(result["repaired"], result)
+            self.assertEqual(fixture.store.load_with_sha(), (None, None))
+            rows = fixture.writer.by_name("coordination_audit_auto_repair")
+            self.assertEqual(len(rows), 1)
+            self.assertNotIn("operation", rows[0])
+            self.assertEqual(rows[0], {**old_auto, "event_id": f"{fault_id}:auto"})
+            self.assertEqual(
+                fixture.writer.names(),
+                ["coordination_audit_auto_repair", "coordination_audit_repaired"],
+            )
+
+    def test_a_new_grant_auto_row_has_no_top_level_operation(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            fixture = DaemonFixture(Path(root))
+            result = fixture.repair()
+            self.assertTrue(result["repaired"], result)
+            auto = fixture.writer.by_name("coordination_audit_auto_repair")[0]
+            self.assertNotIn("operation", auto)
+            self.assertEqual(auto["actor"], "auto")
+            self.assertIn("operation_grant", auto["conditions"])
+
+
+class CoordinatorGateParityTests(unittest.TestCase):
+    """P2: auto_repair_blocker and catch_up_snapshot block like the verdict."""
+
+    def test_a_fifo_claim_blocks_the_coordinator_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            fixture = DaemonFixture(Path(root))
+            fixture.claim_box()
+            self.assertTrue(fixture.coordinator.box_claim_readonly())
+            self.assertEqual(
+                fixture.coordinator.auto_repair_blocker(FAULT_ID, 0), "box_claimed"
+            )
+            before = fixture.paths.coordination_path.read_text(encoding="utf-8")
+            self.assertFalse(fixture.coordinator.catch_up_snapshot())
+            self.assertEqual(
+                fixture.paths.coordination_path.read_text(encoding="utf-8"), before
+            )
+            result = fixture.repair()
+            self.assertFalse(result["repaired"], result)
+            self.assertEqual(result["reason"], "box_claimed")
+
+    def test_a_fifo_claim_blocks_the_release_gates_too(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            fixture = DaemonFixture(Path(root), marker=_release_marker())
+            fixture.claim_box()
+            self.assertEqual(
+                fixture.coordinator.auto_repair_blocker(RELEASE_FAULT_ID, 0),
+                "box_claimed",
+            )
+            self.assertFalse(fixture.coordinator.catch_up_snapshot())
+            result = fixture.repair()
+            self.assertFalse(result["repaired"], result)
+            self.assertEqual(result["reason"], "box_claimed")
+
+    def test_an_owned_run_blocks_the_coordinator_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            rows: list[tuple[object, object, object]] = []
+            fixture = DaemonFixture(Path(root))
+            # The daemon wires this probe to the manifest (daemon.py).
+            fixture.coordinator._auto_repair_runs_probe = lambda: list(rows)  # type: ignore[attr-defined]
+            self.assertIsNone(fixture.coordinator.auto_repair_blocker(FAULT_ID, 0))
+            rows.append(("session-faulted", "lease-other", "RUNNING"))
+            self.assertEqual(
+                fixture.coordinator.auto_repair_blocker(FAULT_ID, 0),
+                "session_run_alive",
+            )
+            self.assertFalse(fixture.coordinator.catch_up_snapshot())
+
+    def test_an_owned_run_blocks_the_release_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            rows: list[tuple[object, object, object]] = []
+            fixture = DaemonFixture(Path(root), marker=_release_marker())
+            fixture.coordinator._auto_repair_runs_probe = lambda: list(rows)  # type: ignore[attr-defined]
+            rows.append(("session-other", "lease-other", "RUNNING_IDLE"))
+            self.assertEqual(
+                fixture.coordinator.auto_repair_blocker(RELEASE_FAULT_ID, 0),
+                "release_run_still_owned",
+            )
+            self.assertFalse(fixture.coordinator.catch_up_snapshot())
+            rows[:] = [(None, None, "RUNNING_IDLE")]
+            self.assertIsNone(
+                fixture.coordinator.auto_repair_blocker(RELEASE_FAULT_ID, 0)
+            )
 
 
 if __name__ == "__main__":

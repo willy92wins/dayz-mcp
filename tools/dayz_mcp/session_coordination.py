@@ -9,7 +9,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable
+from typing import Callable, Mapping
 
 # Loaded with the module so the production import closure is warm in a
 # fresh process (test_server_freshness); the box methods import it again.
@@ -409,6 +409,10 @@ class SessionCoordinator:
         persist_snapshot: PersistSnapshotCallback | None = None,
         attached_run_probe: AttachedRunProbe | None = None,
         idle_hold_probe: IdleHoldProbe | None = None,
+        auto_repair_runs_probe: Callable[
+            [], list[tuple[object, object, object]] | None
+        ]
+        | None = None,
     ) -> None:
         self._time_fn = time_fn
         self._wall_time_fn = wall_time_fn
@@ -438,6 +442,12 @@ class SessionCoordinator:
         )
         self._attached_run_probe = attached_run_probe
         self._idle_hold_probe = idle_hold_probe
+        # P2 (d0f4): read-only view of the registered runs for the lock-held
+        # auto-repair gate (`owner_session_id`, `owner_lease_id`, `state`), so
+        # `auto_repair_blocker`/`catch_up_snapshot` block on a run that still
+        # has an owner exactly like `auto_repair_verdict` does. The daemon
+        # wires it to the manifest; when absent, only the verdict checks runs.
+        self._auto_repair_runs_probe = auto_repair_runs_probe
         if (
             isinstance(cleanup_timeout_s, bool)
             or not isinstance(cleanup_timeout_s, (int, float))
@@ -3329,11 +3339,16 @@ class SessionCoordinator:
             fault = self._audit_fault
             if fault is None or fault.get("fault_id") != fault_id:
                 return "fault_changed"
-            operation = fault.get("operation")
+            operation = str(fault.get("operation") or "")
             if operation == "release":
                 # d0f4: only a release whose terminal audit failed is
                 # accounting. Any other release failure keeps its operator.
-                if fault.get("failure") != "audit_failed":
+                failure = fault.get("failure")
+                if failure == "release_audit_stalled":
+                    # P1-1: no durable evidence that the cleanup reached its
+                    # terminal state; fail closed for the operator.
+                    return "release_cleanup_not_terminal"
+                if failure != "audit_failed":
                     return "release_failure_not_auto"
             elif operation != "grant":
                 return "operation_not_grant"
@@ -3352,15 +3367,72 @@ class SessionCoordinator:
                 or self._grant_inflight is not None
             ):
                 return "lease_active"
+            if operation == "release" and (
+                self._cleanup_worker_active > 0
+                or self._release_audit_worker_active > 0
+            ):
+                # P1-1: a live cleanup or release-audit worker is not durable
+                # evidence that the cleanup finished.
+                return "release_cleanup_not_terminal"
             # A release leaves handoff_pending set until its terminal audit
             # finishes; finalize_audit_repair clears it. A grant keeps its
             # block.
             if self._handoff_pending and operation != "release":
                 return "handoff_pending"
+            extra = self._auto_repair_extra_blocker_locked(operation, fault)
+            if extra is not None:
+                return extra
             expected = self._revision + 1
             if persisted_revision is None or persisted_revision != expected - 1:
                 return "snapshot_revision_mismatch"
             return None
+
+    def _auto_repair_extra_blocker_locked(
+        self, operation: str, fault: Mapping[str, object]
+    ) -> str | None:
+        """P2: the box claim and the registered runs, read under the lock.
+
+        `auto_repair_verdict` blocked on a FIFO claim and on a run that still
+        has an owner, but these lock-held gates did not. ``box_claim_readonly``
+        only looks (no purge, no revision bump). The runs come from the
+        daemon's read-only probe; when no probe is wired, this gate adds
+        nothing and the verdict's own check still blocks the repair.
+        """
+
+        try:
+            claimed = self.box_claim_readonly()
+        except Exception:
+            claimed = None
+        if claimed is None:
+            return "box_unknown"
+        if claimed:
+            return "box_claimed"
+        probe = self._auto_repair_runs_probe
+        if probe is None:
+            return None
+        try:
+            rows = probe()
+        except Exception:
+            rows = None
+        if not isinstance(rows, (list, tuple)):
+            return "runs_unknown"
+        client = fault.get("client")
+        session = client.get("session") if isinstance(client, Mapping) else None
+        for row in rows:
+            if not isinstance(row, (tuple, list)) or len(row) != 3:
+                return "runs_unknown"
+            owner_session, owner_lease, state = row
+            if operation == "release":
+                if owner_session is not None or owner_lease is not None:
+                    return "release_run_still_owned"
+            elif (
+                isinstance(session, str)
+                and session
+                and owner_session == session
+                and state != "EXITED"
+            ):
+                return "session_run_alive"
+        return None
 
     def catch_up_snapshot(self) -> bool:
         """Persist the current state unchanged so the durable revision keeps up.
@@ -3380,7 +3452,7 @@ class SessionCoordinator:
             fault = self._audit_fault
             if fault is None:
                 return False
-            operation = fault.get("operation")
+            operation = str(fault.get("operation") or "")
             if operation == "release":
                 if fault.get("failure") != "audit_failed":
                     return False
@@ -3391,6 +3463,15 @@ class SessionCoordinator:
                 or self._releasing is not None
                 or self._grant_inflight is not None
                 or (self._handoff_pending and operation != "release")
+                or (
+                    operation == "release"
+                    and (
+                        self._cleanup_worker_active > 0
+                        or self._release_audit_worker_active > 0
+                    )
+                )
+                or self._auto_repair_extra_blocker_locked(operation, fault)
+                is not None
             ):
                 return False
             marker = self._wal_marker
@@ -3844,6 +3925,27 @@ class SessionCoordinator:
         self._condition.notify_all()
 
         durable_degraded = self._unique(degraded)
+        # P1-1: durable evidence that the cleanup itself reached its terminal
+        # state. Only then may a failed release audit be repaired unattended:
+        # a timed-out or abandoned cleanup, a cleanup that raised, a saturated
+        # worker or a fenced cleanup that never reached `terminal_safe` is kept
+        # for the operator (`release_audit_stalled`).
+        cleanup_terminal = (
+            bool(cleanup_slot)
+            and cleanup_box.get("finished") is True
+            and "error" not in cleanup_box
+            and not cleanup_timed_out
+            and not any(
+                token in degraded
+                for token in (
+                    "cleanup_timeout",
+                    "cleanup_failed",
+                    "cleanup_worker_saturated",
+                    "lifecycle_cleanup_pending",
+                    "lifecycle_cleanup_ambiguous",
+                )
+            )
+        )
         audit_wait_s = max(
             0.0,
             min(
@@ -3861,6 +3963,7 @@ class SessionCoordinator:
             cleanup_degraded=durable_degraded,
             expired_tickets=expired_tickets,
             wait_s=audit_wait_s,
+            cleanup_terminal=cleanup_terminal,
         )
         # cleanup_degraded is the observed-fault bag (audit_failed,
         # cleanup_failed, snapshot_failed). A wait expiry while the worker
@@ -3952,6 +4055,7 @@ class SessionCoordinator:
         cleanup_degraded: list[str],
         expired_tickets: list[_Ticket],
         wait_s: float,
+        cleanup_terminal: bool = True,
     ) -> str:
         if not self._release_audit_worker_slots.acquire(blocking=False):
             # Slot exhausted: no worker starts, so callers must apply the
@@ -4031,9 +4135,16 @@ class SessionCoordinator:
                     else:
                         if self._fault_arm is None:
                             self._handoff_audit_failed = True
-                        else:
+                        elif cleanup_terminal:
                             self._latch_wal_fault_locked(
                                 "audit_failed", "audit_failed"
+                            )
+                        else:
+                            # P1-1: a failed audit of a release whose cleanup
+                            # is not durably terminal is not accounting: it
+                            # keeps the operator (`release_audit_stalled`).
+                            self._latch_wal_fault_locked(
+                                "release_audit_stalled", "release_audit_stalled"
                             )
                     self._release_audit_worker_active -= 1
                     self._condition.notify_all()
