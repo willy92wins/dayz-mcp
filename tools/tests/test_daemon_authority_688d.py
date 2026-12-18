@@ -31,6 +31,12 @@ import install_mcp
 from dayz_mcp import doctor, host_config, setup_cmd
 from dayz_mcp.daemon_policy import AccreditedDaemonPolicy
 from dayz_mcp.server_cli import reset_instance_context_for_tests
+from tests.authority_owner_helpers import (
+    create_administrators_directory,
+    create_administrators_file,
+    elevated_default_owner,
+    owner_sid,
+)
 from tests.pe_helpers import write_fake_x64_pe
 from tests.setup_safe_helpers import FakeClientRunner
 
@@ -937,6 +943,54 @@ class AuthoritySetupTest(unittest.TestCase):
         assert repaired is not None
         self.assertEqual(repaired["daemon"]["port"], 8766)
 
+    # -- owner independent of elevation -------------------------------------
+    def _assert_owned_by_current_user(self, path: Path) -> None:
+        self.assertEqual(owner_sid(path), host_config._windows_current_user_sid(), path)
+
+    def test_setup_under_elevated_default_owner_writes_user_owned_record(
+        self,
+    ) -> None:
+        """An elevated token owns new objects as Administrators; setup must
+        still publish a record owned by the user."""
+        if os.name != "nt":
+            self.skipTest("Windows owner SID test")
+        with elevated_default_owner():
+            code, payload = self.run_setup(self.codex_only_args())
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self._assert_owned_by_current_user(self.authority_dir)
+        self._assert_owned_by_current_user(self.record_path)
+        record = host_config.read_daemon_authority(
+            "dayz-mcp", authority_dir=self.authority_dir
+        )
+        assert record is not None
+        self.assertEqual(record["clients"], ["codex"])
+
+    def test_setup_repairs_administrators_owned_directory_and_record(self) -> None:
+        """A folder and record left by an earlier elevated run are repaired in
+        place (owner = user, restricted ACL) and setup succeeds."""
+        if os.name != "nt":
+            self.skipTest("Windows owner SID test")
+        create_administrators_directory(self.authority_dir)
+        create_administrators_file(self.record_path, b"{}\n")
+        self.assertEqual(owner_sid(self.authority_dir), "BA")
+        self.assertEqual(owner_sid(self.record_path), "BA")
+        code, payload = self.run_setup(self.codex_only_args())
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self._assert_owned_by_current_user(self.authority_dir)
+        self._assert_owned_by_current_user(self.record_path)
+        self.assertTrue(
+            host_config._authority_path_acl_restricted(
+                self.authority_dir, directory=True
+            )
+        )
+        record = host_config.read_daemon_authority(
+            "dayz-mcp", authority_dir=self.authority_dir
+        )
+        assert record is not None
+        self.assertEqual(record["clients"], ["codex"])
+
 
 CLAUDE_AUTHORITY_TEMPLATE = """dayz-mcp:
   Type: stdio
@@ -1573,6 +1627,51 @@ class AuthorityDoctorCliTest(unittest.TestCase):
         ]
         self.assertEqual(len(findings), 1, payload)
         self.assertTrue(str(findings[0].get("remedy", "")).strip())
+
+
+class AuthorityOwnerTest(unittest.TestCase):
+    """The restricted folder and private file are born owned by the user."""
+
+    def setUp(self) -> None:
+        temp = TemporaryDirectory(prefix="daemon-authority-owner-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    def test_mkdir_restricted_creates_folder_owned_by_current_user(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows owner SID test")
+        target = self.root / "restricted"
+        host_config._mkdir_restricted(target)
+        self.assertEqual(
+            owner_sid(target), host_config._windows_current_user_sid()
+        )
+        self.assertTrue(
+            host_config._authority_path_acl_restricted(target, directory=True)
+        )
+
+    def test_mkdir_restricted_under_elevated_default_owner_is_user_owned(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows owner SID test")
+        target = self.root / "elevated-default"
+        with elevated_default_owner():
+            host_config._mkdir_restricted(target)
+        self.assertEqual(
+            owner_sid(target), host_config._windows_current_user_sid()
+        )
+
+    def test_write_private_under_elevated_default_owner_is_user_owned(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows owner SID test")
+        target = self.root / "record.staging"
+        with elevated_default_owner():
+            host_config._write_private(target, b"payload")
+        self.assertEqual(target.read_bytes(), b"payload")
+        self.assertEqual(
+            owner_sid(target), host_config._windows_current_user_sid()
+        )
+        self.assertTrue(
+            host_config._authority_path_acl_restricted(target, directory=False)
+        )
 
 
 if __name__ == "__main__":
