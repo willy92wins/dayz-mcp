@@ -659,17 +659,59 @@ def _windows_current_user_sid() -> str | None:
             _authority_kernel32.CloseHandle(token)
 
 
-def _windows_restricted_sddl(dacl_sddl: str) -> str:
+def _windows_restricted_sddl(dacl_sddl: str) -> str | None:
     """Restricted DACL SDDL with the current user as explicit owner.
 
     An elevated token makes Windows give new objects (and leaves repaired
     ones) owned by BUILTIN\\Administrators, which the fail-closed owner check
     rejects.  Prefixing ``O:<sid>`` makes creation and repair independent of
     elevation: a user may always set itself as owner.  Without a verifiable
-    SID the DACL-only SDDL is kept and the owner check still fails closed.
+    SID no SDDL is produced at all: creation fails closed before touching the
+    disk and repair refuses before changing any security descriptor.
     """
     sid = _windows_current_user_sid()
-    return f"O:{sid}{dacl_sddl}" if sid else dacl_sddl
+    return f"O:{sid}{dacl_sddl}" if sid else None
+
+
+def _handle_owner_sid(handle: object) -> str | None:
+    """Owner SID formatted from an open handle, or None when unverifiable."""
+    descriptor = ctypes.c_void_p()
+    result = _authority_advapi32.GetSecurityInfo(
+        handle,
+        _SE_FILE_OBJECT,
+        _OWNER_SECURITY_INFORMATION,
+        None,
+        None,
+        None,
+        None,
+        ctypes.byref(descriptor),
+    )
+    if result != 0 or not descriptor.value:
+        return None
+    try:
+        text = ctypes.c_void_p()
+        if not _authority_advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            1,
+            _OWNER_SECURITY_INFORMATION,
+            ctypes.byref(text),
+            None,
+        ) or not text.value:
+            return None
+        try:
+            sddl = ctypes.wstring_at(text.value)
+        finally:
+            _authority_kernel32.LocalFree(text)
+    finally:
+        _authority_kernel32.LocalFree(descriptor)
+    if not sddl.startswith("O:"):
+        return None
+    owner = sddl[2:]
+    for delimiter in ("G:", "D:", "S:"):
+        index = owner.find(delimiter)
+        if index != -1:
+            owner = owner[:index]
+    return owner
 
 
 def _windows_dacl_is_restricted(path: Path, *, require_protected: bool) -> bool:
@@ -914,18 +956,39 @@ def read_daemon_authority(
 
 def _repair_authority_directory_acl(directory: Path) -> bool:
     """Put the current user as owner and the protected SYSTEM + owner DACL on an
-    existing authority dir."""
+    existing authority dir.
+
+    A directory already owned by the user whose DACL grants neither WRITE_DAC
+    nor WRITE_OWNER rejects the first open: in that case the open is retried
+    with READ_CONTROL + WRITE_DAC and the protected DACL is applied without
+    the owner flag, only when the handle's owner is already the current user.
+    """
+    share = _FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE
     try:
         pinned = _PinnedAuthorityPath(
             directory,
             directory=True,
             access=_READ_CONTROL | _WRITE_DAC | _WRITE_OWNER,
-            share=_FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE,
+            share=share,
         )
-    except (_PinnedConfigMissing, HostConfigError, OSError, ValueError):
+        set_owner = True
+    except (HostConfigError, OSError) as error:
+        if os.name != "nt" or getattr(error, "winerror", None) != _WIN_ACCESS_DENIED:
+            return False
+        try:
+            pinned = _PinnedAuthorityPath(
+                directory,
+                directory=True,
+                access=_READ_CONTROL | _WRITE_DAC,
+                share=share,
+            )
+        except (_PinnedConfigMissing, HostConfigError, OSError, ValueError):
+            return False
+        set_owner = False
+    except (_PinnedConfigMissing, ValueError):
         return False
     try:
-        return pinned.apply_restricted_directory_dacl()
+        return pinned.apply_restricted_directory_dacl(set_owner=set_owner)
     finally:
         pinned.close()
 
@@ -984,8 +1047,16 @@ def write_daemon_authority(
         )
     except _PinnedConfigMissing:
         existing = None
-    except (HostConfigError, OSError, ValueError):
-        raise HostConfigError("daemon_authority_write_failed") from None
+    except (HostConfigError, OSError, ValueError) as error:
+        if (
+            getattr(error, "winerror", None) == _WIN_ACCESS_DENIED
+            and _is_regular_plain_file(path)
+        ):
+            # A record left by an elevated run can deny read access while the
+            # repaired directory still allows replacing it through staging.
+            existing = None
+        else:
+            raise HostConfigError("daemon_authority_write_failed") from None
     if existing is not None:
         try:
             same = existing.read() == payload
@@ -1342,6 +1413,7 @@ if os.name == "nt":
 
     _GENERIC_READ = 0x80000000
     _GENERIC_WRITE = 0x40000000
+    _CREATE_NEW = 1
     _CREATE_ALWAYS = 2
     _OPEN_EXISTING = 3
     _FILE_ATTRIBUTE_NORMAL = 0x80
@@ -1622,6 +1694,8 @@ _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 _RESTRICTED_DIRECTORY_SDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)"
 _RESTRICTED_FILE_SDDL = "D:P(A;;FA;;;SY)(A;;FA;;;OW)"
 _WIN_ABSENT_ERRORS = frozenset({2, 3})
+_WIN_ACCESS_DENIED = 5
+_WIN_FILE_EXISTS = 80
 _POSIX_ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR})
 
 if os.name == "nt":
@@ -1673,6 +1747,23 @@ def _win_file_attributes(path: Path) -> tuple[int, int]:
     if attributes == _INVALID_FILE_ATTRIBUTES:
         return attributes, int(ctypes.get_last_error())
     return attributes, 0
+
+
+def _is_regular_plain_file(path: Path) -> bool:
+    """True when ``path`` is an existing regular file and not a reparse point."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    if os.name == "nt":
+        attributes, _error = _win_file_attributes(path)
+        if attributes == _INVALID_FILE_ATTRIBUTES:
+            return False
+        if attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+    return True
 
 
 def _assert_no_reparse_parents_win(absolute: Path) -> None:
@@ -1998,8 +2089,12 @@ class _PinnedAuthorityPath:
             expected_owner=_windows_current_user_sid(),
         )
 
-    def apply_restricted_directory_dacl(self) -> bool:
-        """Set the current user as owner and the protected SYSTEM + owner DACL."""
+    def apply_restricted_directory_dacl(self, *, set_owner: bool = True) -> bool:
+        """Set the current user as owner and the protected SYSTEM + owner DACL.
+
+        With ``set_owner=False`` only the DACL is replaced, and only when the
+        handle's owner is already exactly the current user.
+        """
         if not self.directory:
             return False
         if os.name != "nt":
@@ -2008,9 +2103,16 @@ class _PinnedAuthorityPath:
             except OSError:
                 return False
             return True
+        sddl = _windows_restricted_sddl(_RESTRICTED_DIRECTORY_SDDL)
+        if sddl is None:
+            return False
+        if not set_owner:
+            current_sid = _windows_current_user_sid()
+            if current_sid is None or _handle_owner_sid(self.handle) != current_sid:
+                return False
         descriptor = ctypes.c_void_p()
         if not _authority_advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            _windows_restricted_sddl(_RESTRICTED_DIRECTORY_SDDL),
+            sddl,
             1,
             ctypes.byref(descriptor),
             None,
@@ -2039,7 +2141,9 @@ class _PinnedAuthorityPath:
                 _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION
             )
             owner_sid: object = None
-            if owner.value:
+            if set_owner:
+                if not owner.value:
+                    return False
                 security_info |= _OWNER_SECURITY_INFORMATION
                 owner_sid = owner.value
             result = _authority_advapi32.SetSecurityInfo(
@@ -2132,8 +2236,10 @@ def _makedirs_durable(path: Path) -> None:
         _fsync_dir_posix(directory.parent)
 
 
-def _windows_create_restricted_directory(path: Path, sddl: str) -> None:
+def _windows_create_restricted_directory(path: Path, sddl: str | None) -> None:
     """CreateDirectoryW with an explicit security descriptor (owner and DACL)."""
+    if sddl is None:
+        raise HostConfigError("registration_journal_acl_failed")
     descriptor = wintypes.LPVOID()
     if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         sddl, 1, ctypes.byref(descriptor), None
@@ -2149,15 +2255,18 @@ def _windows_create_restricted_directory(path: Path, sddl: str) -> None:
         _kernel32.LocalFree(descriptor)
 
 
-def _windows_create_private_file(path: Path, sddl: str) -> int:
-    """Create or truncate ``path`` with an explicit security descriptor.
+def _windows_create_private_file(path: Path, sddl: str | None) -> int:
+    """Create ``path`` exclusively (CREATE_NEW) with an explicit SD.
 
-    Returns a CRT file descriptor for the new handle.  The owner is named in
-    the SDDL so an elevated token cannot make BUILTIN\\Administrators the owner
-    of the file.
+    CREATE_ALWAYS ignores lpSecurityAttributes when the file already exists
+    and keeps the stale owner and DACL.  A regular non-reparse leftover (a
+    staging file after a crash) is removed and creation retried once; any
+    other existing entry fails closed.  Returns a CRT file descriptor.
     """
     import msvcrt
 
+    if sddl is None:
+        raise HostConfigError("registration_journal_write_failed")
     descriptor = wintypes.LPVOID()
     if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         sddl, 1, ctypes.byref(descriptor), None
@@ -2167,19 +2276,33 @@ def _windows_create_private_file(path: Path, sddl: str) -> int:
         attributes = _SECURITY_ATTRIBUTES(
             ctypes.sizeof(_SECURITY_ATTRIBUTES), descriptor, False
         )
-        handle = _kernel32.CreateFileW(
-            str(path),
-            _GENERIC_WRITE,
-            0,
-            ctypes.byref(attributes),
-            _CREATE_ALWAYS,
-            _FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
+        for attempt in range(2):
+            handle = _kernel32.CreateFileW(
+                str(path),
+                _GENERIC_WRITE,
+                0,
+                ctypes.byref(attributes),
+                _CREATE_NEW,
+                _FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            if handle != _INVALID_HANDLE_VALUE:
+                break
+            error = ctypes.get_last_error()
+            if (
+                error != _WIN_FILE_EXISTS
+                or attempt
+                or not _is_regular_plain_file(path)
+            ):
+                raise HostConfigError("registration_journal_write_failed")
+            try:
+                os.unlink(path)
+            except OSError:
+                raise HostConfigError(
+                    "registration_journal_write_failed"
+                ) from None
     finally:
         _kernel32.LocalFree(descriptor)
-    if handle == _INVALID_HANDLE_VALUE:
-        raise HostConfigError("registration_journal_write_failed")
     try:
         return msvcrt.open_osfhandle(
             handle, os.O_WRONLY | getattr(os, "O_BINARY", 0)
@@ -2187,6 +2310,9 @@ def _windows_create_private_file(path: Path, sddl: str) -> int:
     except OSError:
         _kernel32.CloseHandle(handle)
         raise HostConfigError("registration_journal_write_failed") from None
+    except BaseException:
+        _kernel32.CloseHandle(handle)
+        raise
 
 
 def _mkdir_restricted(path: Path) -> None:
