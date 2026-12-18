@@ -17,7 +17,7 @@ import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Collection, Protocol, Sequence
 
 # Floor matches pyproject.toml requires-python; host_config imports tomllib.
 MIN_PYTHON = (3, 11)
@@ -134,6 +134,17 @@ _RETRY_PROBE_REMEDY = (
     "See QUICKSTART.md, 'Interrupted install'."
 )
 
+
+# #543 F2: another program edited a key of the client config that is not the
+# dayz-mcp entry while the tool timeouts were written. Nothing of that edit was
+# overwritten and no journal that would wedge later runs was left.
+_HOST_CONFIG_EDIT_REMEDY = (
+    "another program changed the client config file while --register wrote the "
+    "tool timeouts. Its edit was kept as it is and nothing was overwritten: the "
+    "registration was rolled back to the one you had, and the journal that "
+    "recorded the timeouts write was released. Run the install again. "
+    "See QUICKSTART.md, 'Interrupted install'."
+)
 
 _RETRY_PROBE_CODES = frozenset({"registration_probe_failed", "unsupported_codex_registration"})
 
@@ -1740,18 +1751,30 @@ def _foreign_registration_roles(
     roles: Sequence[str],
     previous: dict[str, RegistrationSpec | None],
     ours: dict[str, set[RegistrationSpec | None]],
+    *,
+    added: Collection[str] = frozenset(),
 ) -> set[str]:
     """Roles whose live entry is neither the previous one nor one we wrote.
 
     Fix-forward #465 round 2 (Sol P1-3): an entry another writer changed while
     the transaction ran (apply_host_timeouts keeps such an edit) is preserved,
-    never replaced by the previous registration. None counts as ours: the
-    transaction removed the entry before adding its own.
+    never replaced by the previous registration.
+
+    A missing entry is ours only while this transaction can still be the one
+    that removed it: before this transaction's own add of that role returns,
+    the entry is gone because the transaction removed the previous one. Once
+    that add has returned (``added``) the transaction saw its own spec in
+    place, so an entry that is gone afterwards was removed by another writer:
+    putting the previous registration back would undo that removal (#543 P1).
     """
     foreign: set[str] = set()
     for role in roles:
         current = provider.get(role)
-        if current is None or current == previous[role] or current in ours.get(role, set()):
+        if current is None:
+            if role in added and previous[role] is not None:
+                foreign.add(role)
+            continue
+        if current == previous[role] or current in ours.get(role, set()):
             continue
         foreign.add(role)
     return foreign
@@ -2377,21 +2400,32 @@ def _restore_host_config_snapshot(
         ) from None
     if current == snapshot:
         return
+    reason = "invalid"
+    entry_is_rollback = False
     try:
         current_value = _parsed_config(platform, current)
         snapshot_value = _parsed_config(platform, snapshot)
         current_entry = _server_entry(platform, current_value, server_name)
+        entry_is_rollback = _entry_is_rollback_result(platform, current_entry, previous)
         if _without_server_entry(
             platform, current_value, server_name
         ) != _without_server_entry(platform, snapshot_value, server_name):
-            raise ValueError("config_changed_outside_entry")
-        if not _entry_is_rollback_result(platform, current_entry, previous):
-            raise ValueError("config_changed_inside_entry")
+            reason = "outside_entry"
+            raise ValueError(reason)
+        if not entry_is_rollback:
+            reason = "inside_entry"
+            raise ValueError(reason)
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError, tomllib.TOMLDecodeError):
-        raise _with_remedy(
+        error = _with_remedy(
             RegistrationRollbackError("registration_rollback_config_conflict"),
             _ROLLBACK_CONFIG_CONFLICT_REMEDY,
-        ) from None
+        )
+        # #543 F2: callers that are releasing a timeouts journal tied to this
+        # attempt keep another writer's outside-entry edit instead of refusing;
+        # they need to know why this snapshot could not be restored.
+        setattr(error, "rollback_conflict_reason", reason)
+        setattr(error, "rollback_conflict_entry_is_rollback", entry_is_rollback)
+        raise error from None
     temporary = path.with_name(path.name + ".dayz-mcp.tmp")
     try:
         with temporary.open("wb") as handle:
@@ -2431,11 +2465,21 @@ def _restore_config_snapshots(
     preserved: frozenset[str] | set[str] | None,
     server_name: str,
     eligible_roles: set[str],
+    *,
+    tolerate_outside_roles: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     """Restore every snapshot that can be restored, then report the first conflict.
 
     A conflict in one client's file must not skip restoring the other one:
     that would leave the other file stripped of the keys the CLI dropped.
+
+    ``tolerate_outside_roles`` (fix-forward #543 F2) names roles whose file was
+    changed by another writer outside the dayz-mcp entry while the install
+    rolled back a timeouts journal tied to this attempt. Their snapshot cannot
+    be restored without overwriting that edit, so it is skipped; the caller
+    releases the journals instead of refusing forever. The entry itself must
+    still be exactly what the rollback wrote, so an inside-entry edit is never
+    tolerated.
     """
     first_error: RegistrationRollbackError | None = None
     for host_role in snapshot_roles:
@@ -2458,6 +2502,15 @@ def _restore_config_snapshots(
                 )
                 continue
             except RegistrationRollbackError as caught:
+                if (
+                    role in tolerate_outside_roles
+                    and getattr(caught, "rollback_conflict_reason", None)
+                    == "outside_entry"
+                    and getattr(
+                        caught, "rollback_conflict_entry_is_rollback", False
+                    )
+                ):
+                    continue
                 error = caught
         if first_error is None:
             first_error = error
@@ -2472,6 +2525,8 @@ def _restore_recovered_config_snapshots(
     snapshot_roles: Sequence[str],
     preserved: frozenset[str] | set[str],
     server_name: str,
+    *,
+    tolerate_outside_roles: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     if not snapshot_roles:
         return
@@ -2490,6 +2545,7 @@ def _restore_recovered_config_snapshots(
         preserved,
         server_name,
         set(full_previous),
+        tolerate_outside_roles=tolerate_outside_roles,
     )
 
 
@@ -2651,10 +2707,19 @@ def _recover_pending_host_configs(
     by_host_role = {host: role for role, host in _HOST_ROLE.items()}
     if attempt is None or host_attempt != attempt:
         raise refuse(conflict, _OTHER_JOURNAL_REMEDY)
-    if not kept or any(by_host_role[host] not in preserved for host in kept):
+    if not kept:
         raise refuse(conflict, _RECOVERY_CONFLICT_REMEDY)
+    # Fix-forward #543 P1: the direct release inside the outer rollback can
+    # fail transiently (another program holds the config file:
+    # registration_config_busy) or be cut by a crash, and that rollback keeps
+    # this registration journal with ``preserved`` empty. A kept file whose
+    # role is not preserved holds another program's edit of another key, and
+    # its dayz-mcp entry is what that attempt's own rollback left there.
+    # Refusing that state here wedged every later --register on a lock that
+    # was already gone. Each kept role is checked below exactly like a
+    # restored one, so a foreign dayz-mcp entry still refuses.
     _release_preserved_or_refuse(provider, full_previous, desired, preserved)
-    for host in restored:
+    for host in dict.fromkeys(restored + kept):
         role = by_host_role[host]
         if role in preserved:
             continue
@@ -2677,6 +2742,108 @@ def _recover_pending_host_configs(
             RegistrationTransactionError("registration_recovery_conflict"),
             _RECOVERY_CONFLICT_REMEDY,
         ) from error
+
+
+# Outcomes of _release_host_journal_after_rollback: no timeouts journal to
+# consider, ours released without writes, ours left for recovery (so the
+# registration journal must be kept with it).
+_HOST_JOURNAL_NONE = "none"
+_HOST_JOURNAL_RELEASED = "released"
+_HOST_JOURNAL_KEPT = "kept"
+
+
+def _host_journal_conflict(
+    host_configs: tuple[Path, ...] | None,
+    host_journal_root: Path | None,
+    roles: Sequence[str],
+) -> tuple[Path, str | None, tuple[str, ...], tuple[str, ...]] | None:
+    """The terminal restore_conflict host journal of this install, and its roles.
+
+    Returns (journal path, attempt, restored host roles, kept host roles) or
+    None when no terminal restore_conflict journal exists. A Codex-only
+    install never writes the Claude-first journal checked here.
+    """
+    if host_configs is None:
+        return None
+    paths = {str(role).lower(): path for role, path in zip(roles, host_configs)}
+    if "claude" not in paths:
+        return None
+    from dayz_mcp.host_config import _default_journal_root, restore_conflict_state
+
+    host_journal = (
+        Path(host_journal_root) if host_journal_root is not None else _default_journal_root()
+    )
+    if not host_journal.exists():
+        return None
+    state = restore_conflict_state(host_journal)
+    if state is None:
+        return None
+    host_attempt, restored, kept = state
+    return host_journal, host_attempt, restored, kept
+
+
+def _release_host_journal_after_rollback(
+    host_configs: tuple[Path, ...] | None,
+    host_journal_root: Path | None,
+    roles: Sequence[str],
+    attempt: str,
+    provider: RegistrationProvider,
+    previous: dict[str, RegistrationSpec | None],
+) -> str:
+    """Release the timeouts journal this attempt left in restore_conflict.
+
+    Fix-forward #543 F2. Another program that edits a key of the client config
+    while the timeouts are written leaves that journal in restore_conflict: the
+    file holds its edit, so nothing of ours may be written back over it. The
+    registration journal is what ties the timeouts journal to this attempt, and
+    a rollback with no preserved registration used to delete it, orphaning the
+    timeouts journal: every later --register refused with
+    registration_recovery_conflict, and the way out the remedy names (put the
+    file back as that install recorded it) needs the intermediate bytes only
+    that install knew.
+
+    The caller reaches this with an empty preserved set and after its own
+    rollback restored every registration to its previous spec. Releasing writes
+    nothing: it stops the file from being restored, which would overwrite that
+    edit, and drops the record of our own timeout write. A journal of another
+    attempt, one that is not a terminal restore_conflict, a registration that
+    no longer holds what the rollback left, or a busy file is left for recovery
+    and the registration journal is kept with it, so the tie survives:
+    fail-closed, with the documented way out.
+    """
+    if host_configs is None:
+        return _HOST_JOURNAL_NONE
+    paths = {str(role).lower(): path for role, path in zip(roles, host_configs)}
+    claude = paths.get("claude")
+    if claude is None:
+        # A Codex-only install writes no timeouts journal (_apply_codex_timeout).
+        return _HOST_JOURNAL_NONE
+    from dayz_mcp.host_config import (
+        _default_journal_root,
+        _recover_if_needed,
+        restore_conflict_state,
+    )
+
+    host_journal = (
+        Path(host_journal_root) if host_journal_root is not None else _default_journal_root()
+    )
+    if not host_journal.exists():
+        return _HOST_JOURNAL_NONE
+    state = restore_conflict_state(host_journal)
+    if state is None or state[0] != attempt:
+        return _HOST_JOURNAL_KEPT
+    try:
+        if any(provider.get(role) != previous.get(role) for role in roles):
+            return _HOST_JOURNAL_KEPT
+    except Exception:
+        return _HOST_JOURNAL_KEPT
+    try:
+        _recover_if_needed(
+            Path(claude), paths.get("codex"), host_journal, release_attempt=attempt
+        )
+    except HostConfigError:
+        return _HOST_JOURNAL_KEPT
+    return _HOST_JOURNAL_RELEASED
 
 
 def _recover_registration_journal(
@@ -2756,6 +2923,11 @@ def _recover_registration_journal(
         snapshot_roles,
         preserved,
         owner,
+        # Fix-forward #543 F2: when another writer changed a key outside the
+        # dayz-mcp entry during a timeouts write, its edit is kept; the
+        # snapshot is skipped instead of refusing recovery forever. Only safe
+        # when the entry is exactly what the rollback left (checked inside).
+        tolerate_outside_roles=set(previous),
     )
     _cleanup_registration_journal(journal)
 
@@ -2911,6 +3083,9 @@ def _register_transaction_locked(
     # The transaction only wrote the desired spec. A different readback
     # is not evidence that we own it and must not authorize its rollback.
     ours: dict[str, set[RegistrationSpec | None]] = {role: {desired[role]} for role in roles}
+    # Roles whose own add has returned. Until it does, a missing entry can still
+    # be the one this transaction removed; afterwards it cannot (#543 P1).
+    added: set[str] = set()
     try:
         for role in roles:
             previous[role] = provider.get(role)
@@ -2997,11 +3172,15 @@ def _register_transaction_locked(
         for role in roles:
             touched.add(role)
             provider.add(role, desired[role])
+            added.add(role)
             if fault_injector is not None:
                 fault_injector(f"after_add_{role}")
         for role in roles:
             observed = provider.get(role)
             if observed != desired[role]:
+                # #543 F1: the observed value is never recorded as ours unless
+                # it is the one we wrote, so a foreign edit is kept by the
+                # rollback below and named instead of restored over.
                 raise RegistrationTransactionError("registration_verify_mismatch")
         if host_configs is not None:
             timeout_kwargs: dict[str, Any] = {}
@@ -3032,19 +3211,29 @@ def _register_transaction_locked(
     except RegistrationCrash:
         raise
     except Exception as error:
+        preserved: set[str] = set()
+        host_outcome = _HOST_JOURNAL_NONE
         try:
             preserved = _foreign_registration_roles(
-                provider, tuple(role for role in roles if role in touched), previous, ours
+                provider,
+                tuple(role for role in roles if role in touched),
+                previous,
+                ours,
+                added=added,
             )
-            if preserved:
-                # Record the decision before acting on it, so a crash during
-                # this rollback is recovered the same way (Sol P1-3).
-                manifest = json.loads(
-                    _registration_publication_paths(journal)[0].read_bytes()
-                )
-                manifest["preserved"] = sorted(preserved)
-                # Roles the rollback below may remove and add back: recorded
-                # before it acts, so a cut between the two is recognised.
+            # Record the decision before acting on it, so a crash during
+            # this rollback is recovered the same way (Sol P1-3).
+            # Roles the rollback below may remove and add back are recorded
+            # even when nothing is preserved (#543), so a cut between remove
+            # and add is recognised by the next run.
+            manifest_path = _registration_publication_paths(journal)[0]
+            try:
+                manifest = json.loads(manifest_path.read_bytes())
+            except (OSError, ValueError):
+                manifest = None
+            if manifest is not None:
+                if preserved:
+                    manifest["preserved"] = sorted(preserved)
                 manifest["rollback_removed"] = sorted(
                     role for role in roles if role in touched and role not in preserved
                 )
@@ -3052,6 +3241,15 @@ def _register_transaction_locked(
             _rollback_registrations(
                 provider, previous, touched, ours=ours, preserved=preserved
             )
+            host_conflict = _host_journal_conflict(host_configs, host_journal_root, roles)
+            tolerate: frozenset[str] = frozenset()
+            if host_conflict is not None:
+                _journal_path, _host_attempt, _restored, kept = host_conflict
+                tolerate = frozenset(
+                    _ROLE_BY_HOST[host]
+                    for host in kept
+                    if _ROLE_BY_HOST[host] not in preserved
+                )
             _restore_config_snapshots(
                 journal,
                 host_path_by_role,
@@ -3060,11 +3258,20 @@ def _register_transaction_locked(
                 preserved,
                 server_name,
                 {role for role in roles if role in touched},
+                tolerate_outside_roles=tolerate,
             )
             if not preserved:
-                # With a preserved role the journal stays: it is what keeps
-                # the next run from registering over that entry (Sol P1-6).
-                _cleanup_registration_journal(journal)
+                # A timeouts journal this attempt left in restore_conflict is
+                # released first (#543 F2): it holds another program's edit of
+                # another key, and deleting the registration journal under it
+                # would orphan it and wedge every later --register.
+                host_outcome = _release_host_journal_after_rollback(
+                    host_configs, host_journal_root, roles, attempt, provider, previous
+                )
+                if host_outcome != _HOST_JOURNAL_KEPT:
+                    # With a preserved role the journal stays: it is what keeps
+                    # the next run from registering over that entry (Sol P1-6).
+                    _cleanup_registration_journal(journal)
         except RegistrationRollbackError:
             raise
         except Exception as rollback_error:
@@ -3073,6 +3280,11 @@ def _register_transaction_locked(
             raise _with_remedy(
                 RegistrationRollbackError("registration_rollback_preserved_foreign_edit"),
                 _PRESERVED_REMEDY,
+            ) from error
+        if host_outcome == _HOST_JOURNAL_RELEASED:
+            raise _with_remedy(
+                RegistrationTransactionError("registration_host_config_foreign_edit"),
+                _HOST_CONFIG_EDIT_REMEDY,
             ) from error
         raise RegistrationTransactionError("registration_transaction_failed") from error
 
