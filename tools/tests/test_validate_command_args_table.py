@@ -1439,6 +1439,58 @@ _COMMAND_CASES: dict[str, tuple[_Case, ...]] = {
         ("extra_key", {"extra": None}, (False, "bad_args")),
         ("uid_not_string", {"uid": 1}, (False, "bad_args")),
     ),
+    # weapon_load (#547): uid is required and a real uid; magazine is a
+    # classname; ammo travels only beside ammo_set: true (0 is a request, not
+    # an absence), and 2147483647 is the last count the deserializer takes.
+    "weapon_load": (
+        ("valid_uid_only", {"uid": "player-1"}, (True, None)),
+        (
+            "valid_with_magazine",
+            {"uid": "player-1", "magazine": "Mag_STANAG_30Rnd"},
+            (True, None),
+        ),
+        ("valid_ammo", {"uid": "player-1", "ammo": 30, "ammo_set": True}, (True, None)),
+        ("valid_ammo_zero", {"uid": "player-1", "ammo": 0, "ammo_set": True}, (True, None)),
+        (
+            "valid_ammo_max",
+            {"uid": "player-1", "ammo": 2147483647, "ammo_set": True},
+            (True, None),
+        ),
+        ("missing_uid", {"magazine": "Mag_STANAG_30Rnd"}, (False, "bad_args")),
+        ("empty_uid", {"uid": ""}, (False, "bad_args")),
+        ("uid_not_string", {"uid": 1}, (False, "bad_args")),
+        ("empty_magazine", {"uid": "player-1", "magazine": ""}, (False, "bad_args")),
+        (
+            "magazine_with_space",
+            {"uid": "player-1", "magazine": "Mag STANAG"},
+            (False, "bad_args"),
+        ),
+        ("magazine_not_string", {"uid": "player-1", "magazine": 1}, (False, "bad_args")),
+        ("ammo_without_flag", {"uid": "player-1", "ammo": 30}, (False, "bad_args")),
+        (
+            "ammo_set_not_true",
+            {"uid": "player-1", "ammo": 30, "ammo_set": 1},
+            (False, "bad_args"),
+        ),
+        (
+            "ammo_set_false",
+            {"uid": "player-1", "ammo": 30, "ammo_set": False},
+            (False, "bad_args"),
+        ),
+        (
+            "ammo_negative",
+            {"uid": "player-1", "ammo": -1, "ammo_set": True},
+            (False, "bad_args"),
+        ),
+        (
+            "ammo_above_int_max",
+            {"uid": "player-1", "ammo": 2147483648, "ammo_set": True},
+            (False, "bad_args"),
+        ),
+        ("ammo_bool", {"uid": "player-1", "ammo": True, "ammo_set": True}, (False, "bad_args")),
+        ("ammo_float", {"uid": "player-1", "ammo": 1.5, "ammo_set": True}, (False, "bad_args")),
+        ("extra_key", {"uid": "player-1", "extra": None}, (False, "bad_args")),
+    ),
     # loadout_get / loadout_apply / loadout_clear (fb99, 220f): loadout_get
     # takes uid or object_id or neither; loadout_apply / loadout_clear take a
     # non-empty uid or an object_id, never both and never neither (B2).

@@ -1509,17 +1509,27 @@ _ASSET_PATH = re.compile(
 
 # The reparse points Windows follows as links. A OneDrive placeholder is a
 # reparse point too, under a cloud tag: a file or a folder like any other.
-_LINK_REPARSE_TAGS = frozenset(
-    {stat.IO_REPARSE_TAG_MOUNT_POINT, stat.IO_REPARSE_TAG_SYMLINK}
-)
+_LINK_REPARSE_TAGS: frozenset[int] | None = None
+
+
+def _link_reparse_tags() -> frozenset[int]:
+    global _LINK_REPARSE_TAGS
+    if _LINK_REPARSE_TAGS is None:
+        _LINK_REPARSE_TAGS = frozenset(
+            {
+                getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+                getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+            }
+        )
+    return _LINK_REPARSE_TAGS
 
 
 def _is_link(info: os.stat_result) -> bool:
     """True for the lstat of a junction or a symbolic link, to a folder or a file."""
-    return (
-        stat.S_ISLNK(info.st_mode)
-        or getattr(info, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
-    )
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    tag = getattr(info, "st_reparse_tag", 0)
+    return bool(tag) and tag in _link_reparse_tags()
 
 
 def _scan_tree(
@@ -1759,7 +1769,19 @@ def _staged_build_source(source: str) -> Iterator[str]:
             _remove_build_stage(stage, junctions)
 
 
-_KERNEL32 = win32_fileinfo.bind_common_kernel32()
+class _LazyKernel32:
+    """Resolve kernel32 on first use, after a POSIX import (fails closed)."""
+
+    def __init__(self) -> None:
+        self._bound = None
+
+    def __getattr__(self, name: str):
+        if self._bound is None:
+            self._bound = win32_fileinfo.bind_common_kernel32()
+        return getattr(self._bound, name)
+
+
+_KERNEL32 = win32_fileinfo.bind_common_kernel32() if os.name == "nt" else _LazyKernel32()
 
 
 class _PrefixPin:

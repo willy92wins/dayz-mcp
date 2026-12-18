@@ -357,7 +357,18 @@ class EnforceSourceTest(unittest.TestCase):
         self.assertEqual(CLIENT_CAPABILITY_BITS[46], COMMAND)
         self.assertEqual(CLIENT_CAPABILITY_BITS[47:], ("ui_menu_set", "ui_map_set"))
         self.assertEqual(SERVER_CAPABILITY_BITS[:48], SERVER_BITS)
-        self.assertEqual(SERVER_CAPABILITY_BITS[48:], ("player_set_stance", "players_kinematics", "players_los_cone", "loot_los_cone"))
+        # #547 appended weapon_load after the 5ad8 tail; append-only, so the
+        # earlier slots keep their index (and the mask its bits).
+        self.assertEqual(
+            SERVER_CAPABILITY_BITS[48:],
+            (
+                "player_set_stance",
+                "players_kinematics",
+                "players_los_cone",
+                "loot_los_cone",
+                "weapon_load",
+            ),
+        )
         self.assertEqual(SERVER_ARG_CONTRACT, SERVER_CONTRACT)
         self.assertEqual(server_arg_contract_hash(), "359ffbbe4f75e398")
         self.assertEqual(bridge_readiness.EXPECTED_SERVER_ARG_CONTRACT_HASH, "359ffbbe4f75e398")

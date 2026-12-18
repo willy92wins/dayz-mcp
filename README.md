@@ -1,7 +1,7 @@
 # DayZ-MCP
 
 **An MCP server that puts an agent's hands on a running DayZ: build a mod, launch the
-game, put the world into a state, act, and read back what the engine did — 102 typed
+game, put the world into a state, act, and read back what the engine did — 103 typed
 tools, server-authoritative, no keyboard, no OCR.**
 
 Two things fall out of that, and both are new for this game:
@@ -20,7 +20,7 @@ Two things fall out of that, and both are new for this game:
   and an audit trail. Point an agent at a server and it can *operate* it, not just
   query it.
 
-The 102 tools are also useful one at a time — spawn a car and read its telemetry, grab a
+The 103 tools are also useful one at a time — spawn a car and read its telemetry, grab a
 frame, raycast a placement, record a 20 Hz drive trace as a regression fixture. The
 full surface is in [the tool reference](docs/TOOLS.md).
 
@@ -29,14 +29,27 @@ full surface is in [the tool reference](docs/TOOLS.md).
 - Windows, with DayZ and DayZ Tools installed (the server talks to `DayZDiag_x64`).
 - DayZ 1.30 (v1.6 is verified on 1.30.164289).
 - Python **3.11 or newer**.
-- **Claude Code or Codex**, installed as a native Windows executable. The
-  installer registers whichever it finds. A Codex-only host registers but the
-  daemon's provenance check still requires a Claude Code registration, so see
-  [the provenance note](docs/INSTALL.md#partial-registrations-and-the-provenance-gate).
+- **Claude Code**, installed as a native Windows executable (`claude.exe`).
+  The Workshop + release install (`dayz-mcp setup`) requires it today: a
+  Codex-only host stops with `installer_cli_missing` for the claude role, and
+  Codex-only support comes later. When a native `codex.exe` is present,
+  `setup` registers Codex as well. The clone installer described below
+  registers whichever client it finds; a Codex-only clone registration still
+  needs a Claude Code registration for the daemon's provenance check (see
+  [the provenance note](docs/INSTALL.md#partial-registrations-and-the-provenance-gate)).
 - A DayZ server you are allowed to run mods on. The daemon binds `127.0.0.1` only,
   on the same machine as the game it drives: there is no remote mode.
 
 ## Install
+
+Subscribe to the [DayZ-MCP Workshop item](https://steamcommunity.com/sharedfiles/filedetails/?id=3846741037)
+for the mod; the Python half comes from the v1.6 GitHub release as a wheel
+installed with `uv` into a persistent venv outside any clone, finished with
+`dayz-mcp.exe setup --json`. [llms-install.md](llms-install.md) has the exact
+commands for a person or an AI agent, and [QUICKSTART.md](QUICKSTART.md) is the
+short form.
+
+### Development install from a clone
 
 From a clone, in `tools`:
 
@@ -74,9 +87,8 @@ The installer registers every client with `--supervised`, so `server_reload` and
 the lease survive a worker recycle. The installer's `--pin-clis` selection and
 the full host setup — server config, profiles, storage
 ([docs/STORAGE_RECOVERY.md](docs/STORAGE_RECOVERY.md)), the Steam and app-shell
-traps — are in [the install reference](docs/INSTALL.md). An AI agent can follow
-[llms-install.md](llms-install.md); the five steps from a fresh clone are in
-[QUICKSTART.md](QUICKSTART.md).
+traps — are in [the install reference](docs/INSTALL.md). The clone quickstart is
+in [QUICKSTART.md](QUICKSTART.md).
 
 ## First run
 
@@ -85,13 +97,17 @@ Once your server is running with the PBO loaded, ask the agent for
 two means the tools are live — try `query_all_players`, then `logs_since`. If it is
 not ready, `reason` names the cause: `no_run` (no server seen), `server_poll_stale`
 (mod loaded but not polling — check `dayz_mcp.json` landed in the profiles folder the
-server actually uses), or `version_mismatch` (repack the PBO).
+server actually uses), `legacy_unbound` (a game launched by hand: its poll has no
+`inst=`, so it is not bound to a run and mutations are refused), or
+`version_mismatch` (the game loaded a different PBO than the wheel: close the game
+and start it again with the `-mod=` and `-profiles=` arguments that
+`dayz-mcp setup --json` prints).
 
 ## Where everything lives
 
 | Was in this README | Now |
 |---|---|
-| The development loop as tools, `server_only_mods`, camera paths, the 102-name tool list | [docs/TOOLS.md](docs/TOOLS.md) |
+| The development loop as tools, `server_only_mods`, camera paths, the 103-name tool list | [docs/TOOLS.md](docs/TOOLS.md) |
 | Install details, pinning, the supervisor, run modes, pre-flight host checks, Steam and app-shell traps, tests | [docs/INSTALL.md](docs/INSTALL.md) |
 | Engine-native control, the two halves, leases, security model | [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) |
 | In-game numbers, what this cannot do and why, what is still untested | [docs/LIMITS.md](docs/LIMITS.md) |

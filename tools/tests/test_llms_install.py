@@ -23,9 +23,19 @@ RELEASE_ASSET_URL_RE = re.compile(
     r"https://github.com/willy92wins/dayz-mcp/releases/download/"
     r"v[0-9][^/\s\"'`)]+/[A-Za-z0-9._+-]+"
 )
-UNPUBLISHED_NO_CLONE_ASSET_RE = re.compile(
-    r"https://github.com/willy92wins/dayz-mcp/releases/download/"
-    r"v[0-9][^/\s\"'`)]+/(?:dayz-mcp-requirements\.txt|[^/\s\"'`)]+\.whl)"
+# Release assets the user guides name on purpose now that the wheel path is
+# public: the hashed requirements and the checksum list must be real files of
+# the cited release, so test_documented_release_assets_return_http_200 GETs them.
+PUBLISHED_WHEEL_ASSETS = (
+    "SHA256SUMS.txt",
+    "dayz-mcp-requirements.txt",
+    "VERSION.json",
+)
+STALE_CLONE_ONLY_PHRASES = (
+    "does not use those assets yet",
+    "still uses the clone path",
+    "do not invent a `releases/download/...` url",
+    "unused here",
 )
 
 
@@ -237,7 +247,7 @@ def _extract_fenced_blocks(
 class LlmsInstallDocsTest(unittest.TestCase):
     """llms-install.md, its pointers, and docs/RELEASE.md must match the tree."""
 
-    def _commands_block(self) -> tuple[str, list[str]]:
+    def _commands_blocks(self) -> list[tuple[str, list[str]]]:
         section = _extract_h2_section(
             _read("llms-install.md"), "## Commands", doc_name="llms-install.md"
         )
@@ -246,91 +256,298 @@ class LlmsInstallDocsTest(unittest.TestCase):
         )
         self.assertEqual(
             len(blocks),
-            1,
-            "llms-install.md '## Commands' section must contain exactly 1 fenced "
-            f"code block, found {len(blocks)}",
+            2,
+            "llms-install.md '## Commands' section must contain exactly 2 fenced "
+            "code blocks (block 1: uv + Python 3.14; block 2: release assets, venv "
+            f"and setup), found {len(blocks)}",
         )
-        return blocks[0]
+        return blocks
 
     def _commands_block_text(self) -> str:
-        _opener, body = self._commands_block()
-        return "\n".join(body)
-
-    def test_commands_section_has_one_powershell_block_with_bounded_lines(self) -> None:
-        opener, body = self._commands_block()
-        self.assertEqual(
-            opener,
-            "```powershell",
-            "llms-install.md '## Commands' block opener is "
-            f"{opener!r}; expected '```powershell'",
+        return "\n".join(
+            "\n".join(body) for _opener, body in self._commands_blocks()
         )
-        non_empty = [line for line in body if line.strip()]
+
+    def test_commands_section_has_bounded_powershell_blocks(self) -> None:
+        blocks = self._commands_blocks()
+        for index, (opener, body) in enumerate(blocks, start=1):
+            with self.subTest(block=index):
+                self.assertEqual(
+                    opener,
+                    "```powershell",
+                    f"llms-install.md '## Commands' block {index} opener is "
+                    f"{opener!r}; expected '```powershell'",
+                )
+                non_empty = [line for line in body if line.strip()]
+                self.assertTrue(
+                    1 <= len(non_empty) <= 20,
+                    f"llms-install.md '## Commands' block {index} has "
+                    f"{len(non_empty)} non-empty lines; expected between 1 and 20",
+                )
+
+    def test_commands_blocks_stop_on_first_error(self) -> None:
+        block_text = self._commands_block_text()
+        self.assertIn(
+            "$ErrorActionPreference = 'Stop'",
+            block_text,
+            "llms-install.md '## Commands' blocks must set "
+            "$ErrorActionPreference = 'Stop'",
+        )
+        for index, (_opener, body) in enumerate(self._commands_blocks(), start=1):
+            joined = "\n".join(body)
+            with self.subTest(block=index):
+                self.assertIn(
+                    "& {",
+                    joined,
+                    f"block {index} must be wrapped in '& {{ ... }}' so a block "
+                    "pasted into a console aborts on the first throw instead of "
+                    "running the next pasted line",
+                )
+                self.assertTrue(
+                    joined.rstrip().endswith("}"),
+                    f"block {index} must close its '& {{ ... }}' wrapper",
+                )
+
+    def test_every_native_command_checks_last_exit_code(self) -> None:
+        native_invocations = (
+            re.compile(r"\bwinget\s+install\b"),
+            re.compile(r"\buv\s+python\s+(?:install|find)\b"),
+            re.compile(r"\buv\s+pip\s+install\b"),
+            re.compile(r"&\s*\$Python\b"),
+            re.compile(r'&\s*"\$Venv\\Scripts\\dayz-mcp\.exe"\s+setup\b'),
+        )
+        found = 0
+        for index, (_opener, body) in enumerate(self._commands_blocks(), start=1):
+            non_empty = [line for line in body if line.strip()]
+            for pos, line in enumerate(non_empty):
+                match = None
+                for pattern in native_invocations:
+                    candidate = pattern.search(line)
+                    if candidate and (match is None or candidate.start() < match.start()):
+                        match = candidate
+                if match is None:
+                    continue
+                found += 1
+                tail = line[match.end() :]
+                next_line = non_empty[pos + 1] if pos + 1 < len(non_empty) else ""
+                with self.subTest(block=index, line=line.strip()):
+                    self.assertTrue(
+                        "if ($LASTEXITCODE" in tail
+                        or "if ($LASTEXITCODE" in next_line,
+                        "native command is not followed by an explicit "
+                        f"$LASTEXITCODE check: {line.strip()!r}",
+                    )
+        self.assertGreaterEqual(
+            found,
+            6,
+            "expected at least 6 native invocations in the '## Commands' blocks "
+            "(winget, uv python install, uv python find, python -m venv, "
+            f"uv pip install, dayz-mcp.exe setup); found {found}",
+        )
+
+    def test_installed_version_json_is_compared_before_setup(self) -> None:
+        block_text = self._commands_block_text()
+        check_pos = block_text.find(
+            'Get-FileHash "$Venv\\Lib\\site-packages\\dayz_mcp\\VERSION.json"'
+        )
+        self.assertNotEqual(
+            check_pos,
+            -1,
+            "llms-install.md '## Commands' must compare the installed "
+            "$Venv\\Lib\\site-packages\\dayz_mcp\\VERSION.json with the "
+            "downloaded one before running setup",
+        )
+        setup_pos = block_text.find('dayz-mcp.exe" setup --json')
+        self.assertNotEqual(setup_pos, -1)
+        self.assertLess(
+            check_pos,
+            setup_pos,
+            "the VERSION.json comparison must run before 'setup'",
+        )
+
+    def test_setup_is_invoked_by_absolute_venv_path(self) -> None:
+        block_text = self._commands_block_text()
+        self.assertIn(
+            '& "$Venv\\Scripts\\dayz-mcp.exe" setup --json',
+            block_text,
+            "the recipe must invoke setup by the venv's absolute dayz-mcp.exe path",
+        )
+        self.assertNotIn(
+            'cd "$Venv\\Scripts"',
+            block_text,
+            "the recipe must not cd into Scripts and rely on a relative dayz-mcp.exe",
+        )
+        self.assertNotIn(".\\dayz-mcp.exe setup", block_text)
+
+    def test_block_two_installs_python_before_finding_it(self) -> None:
+        # Resuming in a new console after block 1 stopped on a missing uv
+        # skipped `uv python install`, so `uv python find` came back empty.
+        blocks = self._commands_blocks()
+        self.assertEqual(len(blocks), 2)
+        second = "\n".join(blocks[1][1])
+        install = second.find("uv python install 3.14")
+        find = second.find("uv python find")
+        self.assertNotEqual(install, -1, "block 2 must run uv python install 3.14")
+        self.assertNotEqual(find, -1)
+        self.assertLess(install, find)
+
+    def test_profile_trim_keeps_a_drive_root(self) -> None:
+        # `"C:\\".TrimEnd('\\')` is `C:`, a relative path that setup resolved
+        # against the working directory.
+        for doc_name in ("llms-install.md", "QUICKSTART.md"):
+            body = _read(doc_name)
+            for variable in ("$ServerProfiles", "$ClientProfiles"):
+                with self.subTest(doc=doc_name, variable=variable):
+                    self.assertIn(
+                        f"if ({variable} -match '^[A-Za-z]:$') {{ {variable} += '\\' }}",
+                        body,
+                    )
+
+    def test_profile_paths_trim_trailing_backslash(self) -> None:
+        block_text = self._commands_block_text()
+        for variable in ("$ServerProfiles", "$ClientProfiles"):
+            with self.subTest(variable=variable):
+                self.assertRegex(
+                    block_text,
+                    rf"{re.escape(variable)}\s*=\s*\"[^\"]*\"\.TrimEnd\('\\'\)",
+                    "llms-install.md must strip a trailing backslash from "
+                    f"{variable} with .TrimEnd('\\') before passing it to setup "
+                    "(PowerShell 5.1 drops the closing quote of a path ending "
+                    'in a backslash and delivers client")',
+                )
+
+    def test_quickstart_public_steps_do_not_promise_game_reads(self) -> None:
+        body = _read("QUICKSTART.md")
+        public, separator, _clone = body.partition(
+            "## Development install from a clone"
+        )
         self.assertTrue(
-            1 <= len(non_empty) <= 6,
-            "llms-install.md '## Commands' powershell block has "
-            f"{len(non_empty)} non-empty lines; expected between 1 and 6",
+            separator,
+            "QUICKSTART.md lost the '## Development install from a clone' heading",
+        )
+        self.assertNotRegex(
+            public,
+            r"(?i)have an agent read live state|read live state (?:out of|from) your server",
+            "the public Quickstart must not promise live game-state reads",
+        )
+        self.assertIn(
+            "**5 — Check the installation and connectivity.**",
+            public,
+            "Quickstart step 5 must be presented as an installation and "
+            "connectivity check",
+        )
+        self.assertNotIn("**5 — Check it.**", public)
+        self.assertNotRegex(
+            public,
+            r"ready\.ready`?\s*(?:is\s*)?`?true",
+            "the public Quickstart must not promise ready.ready true",
+        )
+        step5 = public[public.index("**5 —") :]
+        self.assertIn("legacy_unbound", step5)
+        self.assertIn("dayz_test_run", step5)
+        self.assertRegex(step5, r"(?i)does not read live game")
+        self.assertIn(
+            "TrimEnd('\\')",
+            body,
+            "Quickstart step 3 must also strip a trailing backslash from the "
+            "profile paths before calling setup",
         )
 
-    def test_commands_block_is_the_clone_path(self) -> None:
+    def test_commands_block_is_the_release_wheel_path(self) -> None:
         block_text = self._commands_block_text()
         required_tokens = (
-            "git clone https://github.com/willy92wins/dayz-mcp.git",
-            "cd dayz-mcp\\tools",
-            ".\\install-mcp.ps1",
-            "-ServerProfiles",
-            "-ClientProfiles",
-            "-Register",
+            "uv python install 3.14",
+            "uv pip install",
+            "--require-hashes",
+            "--link-mode=copy",
+            "SHA256SUMS.txt",
+            "dayz-mcp-requirements.txt",
+            "VERSION.json",
+            "setup --json",
+            "--server-profiles",
+            "--client-profiles",
         )
         for token in required_tokens:
             self.assertIn(
                 token,
                 block_text,
                 f"llms-install.md '## Commands' block omits required token "
-                f"{token!r} from the clone-path recipe",
+                f"{token!r} from the release-wheel recipe",
             )
-        self.assertIsNone(
-            re.search(
-                r"https://github.com/willy92wins/dayz-mcp/releases/download/",
-                block_text,
-            ),
-            "llms-install.md '## Commands' block must not advertise a "
-            "releases/download URL until a release publishes that asset",
+        urls = RELEASE_ASSET_URL_RE.findall(block_text)
+        self.assertTrue(
+            urls,
+            "llms-install.md '## Commands' block names no concrete "
+            "releases/download/v.../ asset URL",
         )
+        for asset in PUBLISHED_WHEEL_ASSETS:
+            self.assertTrue(
+                any(url.endswith(f"/{asset}") for url in urls),
+                f"llms-install.md '## Commands' block omits the release URL "
+                f"for {asset}",
+            )
+        for token in ("git clone", "install-mcp.ps1", "uvx", "pip install --user"):
+            self.assertNotIn(
+                token,
+                block_text,
+                f"llms-install.md '## Commands' block still carries {token!r}",
+            )
+        for line in block_text.splitlines():
+            if "pip install" in line:
+                self.assertIn(
+                    "--require-hashes",
+                    line,
+                    "llms-install.md '## Commands' block runs pip without "
+                    f"--require-hashes: {line!r}",
+                )
         self.assertIsNone(
             re.search(r"\buv\s+venv\b", block_text),
-            "llms-install.md '## Commands' block uses forbidden 'uv venv'",
+            "llms-install.md '## Commands' block uses forbidden 'uv venv': "
+            "its launcher starts from another directory, which makes the "
+            "installed daemon block other instances; use python -m venv",
         )
 
-    def test_guide_does_not_sell_an_unpublished_no_clone_path(self) -> None:
+    def test_guide_sells_the_published_wheel_path(self) -> None:
+        body = _read("llms-install.md")
+        lowered = body.casefold()
+        self.assertNotIn("no clone.", lowered)
+        self.assertNotIn("without a clone", lowered)
+        self.assertNotIn("sin clonar", lowered)
+        self.assertIn(
+            "https://github.com/willy92wins/dayz-mcp/releases/download/"
+            "v1.6/dayz-mcp-requirements.txt",
+            body,
+            "llms-install.md must point at the published v1.6 requirements "
+            "asset that the wheel install consumes",
+        )
+        for phrase in STALE_CLONE_ONLY_PHRASES:
+            self.assertNotIn(
+                phrase,
+                lowered,
+                f"llms-install.md still carries the stale phrase {phrase!r}",
+            )
         for doc_name in USER_GUIDE_DOCS:
-            body = _read(doc_name)
+            other = _read(doc_name).casefold()
             with self.subTest(doc=doc_name):
-                self.assertIsNone(
-                    UNPUBLISHED_NO_CLONE_ASSET_RE.search(body),
-                    f"{doc_name} still advertises an unpublished wheel or "
-                    "dayz-mcp-requirements.txt download URL",
-                )
-                lowered = body.casefold()
-                self.assertNotIn("no clone.", lowered)
-                self.assertNotIn("without a clone", lowered)
-                self.assertNotIn("sin clonar", lowered)
+                for phrase in STALE_CLONE_ONLY_PHRASES:
+                    self.assertNotIn(
+                        phrase,
+                        other,
+                        f"{doc_name} still carries the stale phrase {phrase!r}",
+                    )
 
-    def test_register_requires_python_311_and_native_claude_and_codex(self) -> None:
+    def test_setup_requires_python_311_and_native_claude_code(self) -> None:
         body = _read("llms-install.md")
         lowered = body.casefold()
         self.assertNotIn("codex is optional", lowered)
         self.assertIn("Python 3.11", body)
-        self.assertIn("-Register", body)
-        self.assertIn("Claude", body)
+        self.assertIn("Claude Code", body)
         self.assertIn("Codex", body)
         self.assertIn("native", lowered)
-        self.assertIn("registration check failed for Codex", body)
-        self.assertRegex(
-            body,
-            r"-Register.{0,160}(Claude.{0,80}Codex|Codex.{0,80}Claude)"
-            r"|(Claude.{0,80}Codex|Codex.{0,80}Claude).{0,160}-Register",
-            "llms-install.md must say -Register requires both Claude and Codex",
-        )
+        self.assertIn("claude.exe", body)
+        self.assertIn("requires Claude Code", body)
+        self.assertIn("Codex-only", body)
+        self.assertIn("installer_cli_missing", body)
 
     def test_guide_documents_workshop_mod_and_client_profiles(self) -> None:
         body = _read("llms-install.md")
@@ -343,16 +560,18 @@ class LlmsInstallDocsTest(unittest.TestCase):
         )
         self.assertIn("-mod=", body)
         self.assertIn("-profiles=", body)
-        self.assertIn("-ClientProfiles", body)
-        self.assertIn("-ClientProfiles", self._commands_block_text())
+        self.assertIn("--client-profiles", body)
+        self.assertIn("--client-profiles", self._commands_block_text())
+        self.assertIn("--server-profiles", self._commands_block_text())
+        self.assertIn("mod_arg", body)
+        self.assertIn("server_profiles_arg", body)
+        self.assertIn("client_profiles_arg", body)
         self.assertRegex(
             body,
-            r"does not print.{0,40}-mod=|-mod=.{0,40}does not print",
-        )
-        self.assertRegex(
-            body,
-            r"Without `-ClientProfiles`.{0,120}dayz_mcp\.json"
-            r"|without `-ClientProfiles`.{0,120}dayz_mcp\.json",
+            r"Without `--client-profiles`.{0,120}dayz_mcp\.json"
+            r"|without `--client-profiles`.{0,120}dayz_mcp\.json",
+            "llms-install.md must say that without --client-profiles setup "
+            "writes dayz_mcp.json into its own default profiles folder",
         )
 
     def test_doctor_check_uses_doctor_module_and_daemon_policy(self) -> None:
@@ -499,7 +718,10 @@ class LlmsInstallDocsTest(unittest.TestCase):
         self.assertRegex(body, r"(?i)historical")
 
     def test_quickstart_and_readme_register_require_claude_and_codex(self) -> None:
-        for doc_name in ("QUICKSTART.md", "README.md", "llms-install.md"):
+        # llms-install.md now installs the release wheel through `dayz-mcp
+        # setup`; the clone installer's -Register pre-check lives in the two
+        # development guides that still document it.
+        for doc_name in ("QUICKSTART.md", "README.md"):
             body = _read(doc_name)
             with self.subTest(doc=doc_name):
                 lowered = body.casefold()

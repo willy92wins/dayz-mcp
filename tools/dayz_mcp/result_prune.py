@@ -250,6 +250,12 @@ OWNED_SCALAR_FIELDS: dict[str, frozenset[str]] = {
     # inventory_give reads it back from the item it created (71c9).
     "weapon_without_fsm": frozenset({"inventory_give"}),
     "count_total": frozenset({"entities_query"}),
+    # weapon_load (#547): whether this call attached the magazine, and whether
+    # the current muzzle holds a round once it ran. Both false are answers on
+    # weapon_load (nothing attached, nothing chambered) and the flat default
+    # everywhere else.
+    "magazine_created": frozenset({"weapon_load"}),
+    "chambered": frozenset({"weapon_load"}),
     # vehicle_enter answers from its seat job (PostSeatSuccess), vehicle_get_in_client
     # from its vehicle_get_in job (MCP_PostJobSuccess).
     "seated": frozenset({"vehicle_enter", "vehicle_get_in_client", "vehicle_telemetry"}),
