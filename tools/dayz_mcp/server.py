@@ -12403,7 +12403,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "A PBO that answers success without a positive object_id still "
             "created the item: the receipt is returned with "
             "object_id_unavailable true. Do not retry that call; a second give "
-            "creates another item."
+            "creates another item. Attaching a magazine does not chamber a "
+            "round, in any dest: the weapon is left loaded but with an empty "
+            "chamber unless one was already chambered, and weapon_fire refuses "
+            "with chamber_empty. Call "
+            "weapon_load for the weapon in hands to leave it chambered."
         )
     )
     async def inventory_give(
@@ -12653,6 +12657,93 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             args["uid"] = uid
         async with runtime.tool_lock:
             return await runtime.call_bridge("weapon_state", args, "server", _timeout(timeout_s))
+
+    @app.tool(
+        description=(
+            f"{LEASE_TOOL_LINE} Load the weapon in a player's hands on the "
+            "server and chamber a round: the one call that leaves a weapon "
+            "weapon_fire accepts. It reads the item the server's player holds, "
+            "which is the copy weapon_fire runs its own checks on, attaches a "
+            "magazine with Weapon_Base.SpawnAttachedMagazine when none is "
+            "attached, fills it with Magazine.ServerSetAmmoCount, then "
+            "chambers it with Weapon_Base.FillChamber (which ends in "
+            "Synchronize, so the owner's client sees the round). A spent "
+            "casing in the chamber is ejected first, because it blocks the "
+            "fill and is not a loaded chamber. uid is "
+            "required and never falls back to the first human. magazine names "
+            "a magazine classname; empty reuses the attached one, or takes "
+            "the weapon's highest-capacity magazine when none is attached "
+            "(GetMaxMagazineTypeName). ammo is how many rounds to leave in "
+            "the magazine: omitted fills it to capacity, and 0 leaves it empty "
+            "and chambers nothing, removing a round already in the chamber. "
+            "An attached magazine is never swapped: "
+            "naming another type is magazine_mismatch, and refilling it sets "
+            "its count, it does not add to it. A weapon with an internal "
+            "magazine is filled through that magazine, so naming a magazine or "
+            "a round count on one is refused with internal_magazine. A "
+            "direct-load weapon with no magazine slot at all (chamberSize 1, "
+            "magazines[] = {}, such as Izh18) takes one round in the chamber "
+            "from a bare call; naming a magazine or a count on one is "
+            "no_magazine_slot. Refusals "
+            "before anything changed are ok=false: no_weapon_in_hands, "
+            "internal_magazine, no_magazine_slot, unknown_magazine, "
+            "magazine_mismatch, ammo_above_capacity, magazine_attach_failed, "
+            "magazine_fill_failed (an internal magazine that took no rounds). "
+            "The reply is what the call did plus the read-back weapon_state "
+            "answers: type, classname (the magazine attached now, \"\" for an "
+            "internal, direct-load or unloaded one), magazine_created (this "
+            "call attached it; a retry "
+            "attaches nothing and only refills), chambered (the current muzzle "
+            "holds a live round now; a spent casing is not one) and "
+            "weapon_state. A call that meant to load but left the chamber "
+            "empty, a magazine that attached without chambering or a "
+            "direct-load weapon that took no round, answers ok=true with "
+            "error=chamber_failed and the "
+            "read-back shows chamber_empty, so the caller knows what did "
+            "change. An ammo=0 that could not take the round out of the "
+            "chamber answers ok=true with error=chamber_not_emptied and the "
+            "read-back still shows chambered, because the count did change. "
+            "A damaged or jammed weapon stays as it is: this "
+            "loads, it does not repair. Nothing is raised or sighted; call "
+            "weapon_raise before weapon_fire. This is the server-side "
+            "alternative to action_use FirearmActionAttachMagazineQuick, which "
+            "depends on a client action."
+        )
+    )
+    async def weapon_load(
+        uid: StrictStr,
+        magazine: StrictStr = "",
+        ammo: StrictInt | None = None,
+        timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
+    ) -> dict[str, Any]:
+        if not isinstance(uid, str) or not uid.strip():
+            raise ToolError(_bad_args("uid", uid, "be a non-empty string"))
+        if not isinstance(magazine, str):
+            raise ToolError(_bad_args("magazine", magazine, "be a string"))
+        args: dict[str, Any] = {"uid": uid}
+        if magazine != "":
+            if any(character.isspace() for character in magazine):
+                raise ToolError(
+                    _bad_args(
+                        "magazine",
+                        magazine,
+                        "be a classname: a non-empty string without whitespace",
+                    )
+                )
+            args["magazine"] = magazine
+        if ammo is not None:
+            if isinstance(ammo, bool) or not isinstance(ammo, int):
+                raise ToolError(_bad_args("ammo", ammo, "be an integer of 0 or more"))
+            if ammo < 0:
+                raise ToolError(_bad_args("ammo", ammo, "be an integer of 0 or more"))
+            if ammo > 2147483647:
+                raise ToolError(_bad_args("ammo", ammo, "be at most 2147483647"))
+            args["ammo"] = ammo
+            args["ammo_set"] = True
+        async with runtime.tool_lock:
+            return await runtime.call_bridge(
+                "weapon_load", args, "server", _timeout(timeout_s)
+            )
 
     @app.tool(
         description=(
@@ -12963,7 +13054,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "and never falls back to the first human: give a non-empty uid "
             "or an object_id above 0, not both. Quantity, health and other "
             "item state are not "
-            "set. ok is 0 and warnings includes loadout_incomplete when the "
+            "set. Attaching a magazine does not chamber a round: the weapon is "
+            "left loaded but with an empty chamber unless one was already "
+            "chambered, and weapon_fire refuses "
+            "with chamber_empty. Call weapon_load for the hands item after "
+            "this apply to leave it chambered (its read-back says whether the "
+            "chamber is loaded). ok is 0 and warnings includes "
+            "loadout_incomplete when the "
             "answer cannot be read: the apply may have run, so read the target "
             "with loadout_get before applying again. Errors: bad_args, not_found, "
             "bad_target, no_players, player_not_found, busy (a clear_first on "

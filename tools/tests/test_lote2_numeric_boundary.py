@@ -163,7 +163,9 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         # the merged ones keep one row per shared parameter (http_capture,
         # session_ticket, npc_drive and bot, plus the new fields of action_use,
         # inventory_give, ui_menu_set and world_spawn).
-        self.assertEqual(len(rows), 238)
+        # + 2 from #547 (weapon_load ammo/timeout_s; uid and magazine are
+        # strings, not in this census).
+        self.assertEqual(len(rows), 240)
         self.assertIn(("loot_los_cone", "radius_m", "float"), rows)
         self.assertIn(("loot_los_cone", "half_yaw_deg", "float"), rows)
         self.assertIn(("loot_los_cone", "timeout_s", "float"), rows)
@@ -198,6 +200,8 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("object_set_health", "timeout_s", "float"), rows)
         self.assertIn(("vehicle_telemetry", "pos", "vector"), rows)
         self.assertIn(("player_view_set", "timeout_s", "float"), rows)
+        self.assertIn(("weapon_load", "ammo", "int"), rows)
+        self.assertIn(("weapon_load", "timeout_s", "float"), rows)
         for tool in ("loadout_get", "loadout_apply"):
             self.assertIn((tool, "object_id", "int"), rows)
             self.assertIn((tool, "timeout_s", "float"), rows)

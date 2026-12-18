@@ -136,6 +136,9 @@ SERVER_COMMANDS = {
     "hands_take",
     "hands_attach",
     "weapon_state",
+    # Server mutation (issue #547): load and chamber the weapon a player
+    # holds. No other verb can leave a weapon weapon_fire accepts.
+    "weapon_load",
     "action_cursor_ids",
     # Server reads: frame rate and entity counts, a navmesh path, and which
     # players could see a point. None of them writes the world.
@@ -918,6 +921,17 @@ def _is_non_empty_string(value: object) -> bool:
 
 def _is_uid(value: object) -> bool:
     return isinstance(value, str) and value.strip() != ""
+
+
+def _is_classname(value: object) -> bool:
+    # A config classname: non-empty and without whitespace (no CfgMagazines
+    # entry has a space in its name). The tool refuses one too, so a garbage
+    # token never reaches the bridge's ConfigIsExisting lookup.
+    return (
+        isinstance(value, str)
+        and value != ""
+        and not any(character.isspace() for character in value)
+    )
 
 
 _ACTION_HOLD_SELECTORS = frozenset({"world", "hands", "self", "door", "component"})
@@ -1703,6 +1717,9 @@ _CAPABILITY_ADMISSION_COMMANDS = frozenset({
     "players_kinematics",
     "players_los_cone",
     "loot_los_cone",
+    # weapon_load (#547): a new verb, so a stale PBO must be refused by its
+    # census (bridge_capability_missing), not by unknown_command after an id.
+    "weapon_load",
     "players_visibility",
     "world_spawn_batch",
     "scene_entities",
@@ -2439,6 +2456,34 @@ _COMMAND_ARG_SCHEMAS: dict[str, _CommandSchema] = {
             optional=("uid",),
             validators={"uid": _is_string},
         )
+    ),
+    # weapon_load (issue #547): load and chamber the weapon a player holds.
+    # uid is required and is a real uid, never the first human (a load is a
+    # mutation, and weapon_state's empty-uid read default must not leak into
+    # it). magazine is a classname or absent; ammo travels only with its
+    # presence flag, as inventory_give's does (fb-20260930-065425-8779), and 0
+    # is a request: an empty magazine and nothing chambered.
+    "weapon_load": _command_schema(
+        _schema_variant(
+            required=("uid",),
+            optional=("magazine",),
+            validators={
+                "uid": _is_uid,
+                "magazine": _is_classname,
+            },
+        ),
+        _schema_variant(
+            required=("uid", "ammo", "ammo_set"),
+            optional=("magazine",),
+            validators={
+                "uid": _is_uid,
+                "magazine": _is_classname,
+                # Enforce int is 32-bit signed: a larger count never reaches
+                # the deserializer.
+                "ammo": _integer_in_range(minimum=0, maximum=_ENFORCE_INT_MAX),
+                "ammo_set": _is_true,
+            },
+        ),
     ),
     # loadout_get / loadout_apply / loadout_clear (fb99, 220f): the target is
     # a connected player by uid (loadout_get only: absent is the first human;

@@ -1,7 +1,7 @@
 # DayZ-MCP
 
 **An MCP server that puts an agent's hands on a running DayZ: build a mod, launch the
-game, put the world into a state, act, and read back what the engine did — 102 typed
+game, put the world into a state, act, and read back what the engine did — 103 typed
 tools, server-authoritative, no keyboard, no OCR.**
 
 Two things fall out of that, and both are new for this game:
@@ -20,7 +20,7 @@ Two things fall out of that, and both are new for this game:
   and an audit trail. Point an agent at a server and it can *operate* it, not just
   query it.
 
-The 102 tools are also useful one at a time — spawn a car and read its telemetry, grab a
+The 103 tools are also useful one at a time — spawn a car and read its telemetry, grab a
 frame, raycast a placement, record a 20 Hz drive trace as a regression fixture. The
 full surface is in [the tool reference](docs/TOOLS.md).
 
@@ -91,7 +91,7 @@ server actually uses), or `version_mismatch` (repack the PBO).
 
 | Was in this README | Now |
 |---|---|
-| The development loop as tools, `server_only_mods`, camera paths, the 102-name tool list | [docs/TOOLS.md](docs/TOOLS.md) |
+| The development loop as tools, `server_only_mods`, camera paths, the 103-name tool list | [docs/TOOLS.md](docs/TOOLS.md) |
 | Install details, pinning, the supervisor, run modes, pre-flight host checks, Steam and app-shell traps, tests | [docs/INSTALL.md](docs/INSTALL.md) |
 | Engine-native control, the two halves, leases, security model | [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) |
 | In-game numbers, what this cannot do and why, what is still untested | [docs/LIMITS.md](docs/LIMITS.md) |
