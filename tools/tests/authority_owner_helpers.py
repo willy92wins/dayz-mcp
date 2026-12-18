@@ -113,13 +113,13 @@ def _descriptor(sddl: str) -> ctypes.c_void_p:
     return descriptor
 
 
-def create_administrators_directory(path: Path) -> Path:
-    """Create ``path`` owned by BUILTIN\\Administrators with the restricted DACL."""
+def create_directory_with_sddl(path: Path, sddl: str) -> Path:
+    """Create ``path`` with ``sddl`` as its security descriptor."""
     if os.name != "nt":
         raise RuntimeError("Windows only")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = _descriptor(_ADMINISTRATORS_DIRECTORY_SDDL)
+    descriptor = _descriptor(sddl)
     try:
         attributes = _SecurityAttributes(
             ctypes.sizeof(_SecurityAttributes), descriptor, False
@@ -129,6 +129,11 @@ def create_administrators_directory(path: Path) -> Path:
     finally:
         _kernel32.LocalFree(descriptor)
     return path
+
+
+def create_administrators_directory(path: Path) -> Path:
+    """Create ``path`` owned by BUILTIN\\Administrators with the restricted DACL."""
+    return create_directory_with_sddl(path, _ADMINISTRATORS_DIRECTORY_SDDL)
 
 
 def create_administrators_file(path: Path, payload: bytes) -> Path:
@@ -207,6 +212,41 @@ def owner_sid(path: Path) -> str:
         if index != -1:
             owner = owner[:index]
     return owner
+
+
+def security_sddl(path: Path) -> str:
+    """Owner + DACL SDDL of ``path`` as Windows formats it."""
+    if os.name != "nt":
+        raise RuntimeError("Windows only")
+    descriptor = ctypes.c_void_p()
+    result = _advapi32.GetNamedSecurityInfoW(
+        str(Path(path)),
+        _SE_FILE_OBJECT,
+        _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+        None,
+        None,
+        None,
+        None,
+        ctypes.byref(descriptor),
+    )
+    if result != 0 or not descriptor.value:
+        raise OSError(result, f"cannot read security of {path}")
+    try:
+        text = ctypes.c_void_p()
+        if not _advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            1,
+            _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+            ctypes.byref(text),
+            None,
+        ) or not text.value:
+            raise OSError(ctypes.get_last_error(), f"cannot format SD of {path}")
+        try:
+            return ctypes.wstring_at(text.value)
+        finally:
+            _kernel32.LocalFree(text)
+    finally:
+        _kernel32.LocalFree(descriptor)
 
 
 def _elevated_default_convert(real):
