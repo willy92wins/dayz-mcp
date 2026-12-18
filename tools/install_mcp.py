@@ -183,6 +183,11 @@ class InstallerOptions:
     # None means "whichever are found": every client this installer can resolve
     # as a native executable.
     clients: tuple[str, ...] | None = None
+    # True when the caller (setup) publishes the daemon authority record right
+    # after this registration commits. The authority record supersedes the old
+    # "every client must match" rule, so a client left out of this run is left
+    # untouched and does not block the registration.
+    daemon_authority: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -3464,9 +3469,13 @@ def register_clients(
     # A client left out of this run whose registration already differs is the
     # one case the warnings below do not cover: the daemon would refuse both
     # at startup. Refuse here, before the registration transaction runs.
-    _refuse_divergent_client_registrations(
-        options, venv_python, selected, server_name, host_paths
-    )
+    # With the installer-owned authority record (setup), the unchosen client
+    # is ignored by the daemon and its entry is left untouched, so the legacy
+    # rule does not apply.
+    if not options.daemon_authority:
+        _refuse_divergent_client_registrations(
+            options, venv_python, selected, server_name, host_paths
+        )
     warnings: list[dict[str, str]] = []
     # The daemon resolves its provenance from the two host registrations and
     # refuses without the Claude one (sealed host_config); with a Codex

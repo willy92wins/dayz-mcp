@@ -14,7 +14,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import install_mcp
-from dayz_mcp import dayz_tools_paths
+from dayz_mcp import dayz_tools_paths, host_config
 from dayz_mcp.host_config import HostConfigError
 from dayz_mcp.install_layout import installed_venv_root
 from dayz_mcp.runtime_state import RuntimePaths
@@ -246,6 +246,36 @@ def _resolve_cli(role: str, explicit: str | None) -> Path | None:
     return candidate.resolve()
 
 
+_CLIENT_ORDER = ("claude", "codex")
+
+
+def _parse_clients_option(value: str) -> tuple[str, ...] | None:
+    """Parse ``--clients`` (claude, codex, claude,codex) into canonical order."""
+    requested: list[str] = []
+    for raw in value.split(","):
+        client = raw.strip().casefold()
+        if not client or client not in _CLIENT_ORDER:
+            return None
+        if client not in requested:
+            requested.append(client)
+    if not requested:
+        return None
+    return tuple(client for client in _CLIENT_ORDER if client in requested)
+
+
+def _claude_entry_present(home_dir: Path | None, server_name: str) -> bool:
+    """True when ~/.claude.json already carries a dayz-mcp entry for this server."""
+    if home_dir is None:
+        return False
+    path = home_dir / ".claude.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+        return False
+    servers = payload.get("mcpServers") if isinstance(payload, dict) else None
+    return isinstance(servers, dict) and server_name in servers
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dayz-mcp setup", allow_abbrev=False)
     parser.add_argument("--json", action="store_true")
@@ -258,6 +288,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--client-profiles", default=None)
     parser.add_argument("--claude-exe", default=None)
     parser.add_argument("--codex-exe", default=None)
+    parser.add_argument(
+        "--clients",
+        default=None,
+        help=(
+            "Comma-separated MCP clients to register: claude, codex or "
+            "claude,codex. Omitted: every client whose CLI or config entry is found."
+        ),
+    )
     parser.add_argument(
         "--allow-packaged-shell",
         action="store_true",
@@ -549,6 +587,25 @@ _PHASE_TWO_REMEDIES: dict[str, str] = {
         "a native Claude Code or Codex CLI was not found. Install the missing "
         "CLI, or pass --claude-exe PATH / --codex-exe PATH, then run "
         "dayz-mcp setup --json again"
+    ),
+    "invalid_clients": (
+        "the --clients list is not valid. Pass a comma-separated subset of "
+        "claude and codex (for example --clients codex or --clients "
+        "claude,codex), then run dayz-mcp setup --json again"
+    ),
+    "daemon_authority_write_failed": (
+        "setup could not write the daemon authority record under "
+        "%LOCALAPPDATA%\\DayZ_MCP\\daemon-authority. Check the folder is "
+        "writable and not open in another program, then run "
+        "dayz-mcp setup --json again"
+    ),
+    "daemon_authority_acl_failed": (
+        "setup could not restrict permissions on the daemon authority folder "
+        "(SYSTEM and your user only), so the daemon will not trust a record "
+        "written there. Delete the folder "
+        "%LOCALAPPDATA%\\DayZ_MCP\\daemon-authority (or, for a named "
+        "instance, %LOCALAPPDATA%\\DayZ_MCP_<instance>\\daemon-authority) "
+        "and then run dayz-mcp setup --json again"
     ),
     "installer_no_clients": (
         "no MCP client was found. Install Claude Code or Codex (or pass "
@@ -1304,8 +1361,41 @@ def _run_setup(
             }
         )
 
+    codex_config_path = (
+        home_dir / ".codex" / "config.toml" if home_dir is not None else None
+    )
     claude_exe = _resolve_cli("claude", args.claude_exe)
-    if claude_exe is None:
+    codex_exe = _resolve_cli("codex", args.codex_exe)
+    selected_clients: tuple[str, ...]
+    if args.clients is not None:
+        requested_clients = _parse_clients_option(args.clients)
+        if requested_clients is None:
+            missing.append(
+                {
+                    "code": "invalid_clients",
+                    "remedy": _PHASE_TWO_REMEDIES["invalid_clients"],
+                }
+            )
+            selected_clients = ()
+        else:
+            selected_clients = requested_clients
+    else:
+        claude_wanted = claude_exe is not None or _claude_entry_present(
+            home_dir, registration_name(token)
+        )
+        codex_wanted = codex_exe is not None or (
+            codex_config_path is not None and os.path.lexists(codex_config_path)
+        )
+        selected_clients = tuple(
+            client
+            for client, wanted in (("claude", claude_wanted), ("codex", codex_wanted))
+            if wanted
+        )
+        if not selected_clients:
+            # Keep the historical "install the claude CLI" report when nothing
+            # at all is installed.
+            selected_clients = ("claude",)
+    if "claude" in selected_clients and claude_exe is None:
         missing.append(
             {
                 "code": "installer_cli_missing",
@@ -1313,19 +1403,7 @@ def _run_setup(
                 "role": "claude",
             }
         )
-    codex_config_path = (
-        home_dir / ".codex" / "config.toml" if home_dir is not None else None
-    )
-    codex_exe = _resolve_cli("codex", args.codex_exe)
-    claude_only = (
-        args.codex_exe is None
-        and codex_exe is None
-        and (
-            codex_config_path is None
-            or not os.path.lexists(codex_config_path)
-        )
-    )
-    if codex_exe is None and not claude_only:
+    if "codex" in selected_clients and codex_exe is None:
         missing.append(
             {
                 "code": "installer_cli_missing",
@@ -1339,12 +1417,17 @@ def _run_setup(
 
     # Phase 2: pin, key, configs, registration.
     assert item_root is not None and wheel_version is not None
-    assert claude_exe is not None
-    assert claude_only or codex_exe is not None
+    assert selected_clients
+    assert claude_exe is not None or "claude" not in selected_clients
+    assert codex_exe is not None or "codex" not in selected_clients
     keyfile = state_root / "dayz_mcp.key"
+    server_name = registration_name(token)
     try:
         install_mcp.pin_installer_clis(
-            claude_exe=claude_exe, codex_exe=codex_exe, runner=runner
+            claude_exe=claude_exe if "claude" in selected_clients else None,
+            codex_exe=codex_exe if "codex" in selected_clients else None,
+            clients=selected_clients,
+            runner=runner,
         )
         key = install_mcp._load_or_create_key(keyfile, key_factory)
         payload_text = install_mcp.config_payload(port, key)
@@ -1366,8 +1449,39 @@ def _run_setup(
             tools_root=Path(install_mcp.__file__).resolve().parent,
             skip_knowledge_pack=True,
             instance_token=token,
+            clients=selected_clients,
+            daemon_authority=True,
         )
-        install_mcp.register_clients(options, venv_python, runner=runner)
+        report = install_mcp.register_clients(options, venv_python, runner=runner)
+        reported = report.get("clients") if isinstance(report, dict) else None
+        if isinstance(reported, list) and all(
+            isinstance(client, str) for client in reported
+        ):
+            registered_clients = tuple(
+                client for client in _CLIENT_ORDER if client in reported
+            )
+        else:
+            registered_clients = selected_clients
+        if not registered_clients:
+            raise install_mcp.InstallerContractError("installer_no_clients")
+        # The authority record is the installer's own root of trust for the
+        # daemon. It is published only after the client registration committed;
+        # a rolled-back registration never reaches this point and leaves the
+        # previous record (or none) exactly as it was.
+        authority_record = host_config.build_daemon_authority_record(
+            server_name=server_name,
+            clients=registered_clients,
+            launch_executable=venv_python,
+            client_args={
+                client: tuple(install_mcp.build_client_args(options, client))
+                for client in registered_clients
+            },
+        )
+        host_config.write_daemon_authority(
+            authority_record,
+            server_name=server_name,
+            authority_dir=state_root / "daemon-authority",
+        )
     except (
         install_mcp.InstallerContractError,
         install_mcp.InstallerExecutionError,
@@ -1394,8 +1508,8 @@ def _run_setup(
             "ok": True,
             "port": port,
             "python": str(venv_python),
-            "registered": ["claude"] if claude_only else ["claude", "codex"],
-            "server_name": registration_name(token),
+            "registered": list(registered_clients),
+            "server_name": server_name,
             "server_profiles_arg": f"-profiles={server_profiles}",
             "version": str(wheel_version.get("version")),
         }
