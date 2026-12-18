@@ -115,7 +115,9 @@ def _write_restricted_record(authority_dir: Path, record: object) -> Path:
     payload = record if isinstance(record, bytes) else (
         json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
     ).encode("utf-8")
-    path.write_bytes(payload)
+    # Same writer as production: a plain write_bytes under an elevated token
+    # leaves BUILTIN\Administrators as owner and the reader rejects it.
+    host_config._write_private(path, payload)
     return path
 
 

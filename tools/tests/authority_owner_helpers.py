@@ -15,7 +15,7 @@ import os
 from ctypes import wintypes
 from pathlib import Path
 from typing import Iterator
-from unittest import mock
+from unittest import SkipTest, mock
 
 _ADMINISTRATORS_SDDL = "O:BA"
 _ADMINISTRATORS_DIRECTORY_SDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)"
@@ -28,6 +28,18 @@ _GENERIC_WRITE = 0x40000000
 _CREATE_ALWAYS = 2
 _FILE_ATTRIBUTE_NORMAL = 0x80
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_ERROR_INVALID_OWNER = 1307
+
+
+def _fixture_create_failed(path: Path) -> OSError:
+    """An account that may not name Administrators as owner cannot build the fixture."""
+    error = ctypes.get_last_error()
+    if error == _ERROR_INVALID_OWNER:
+        raise SkipTest(
+            "this account may not create Administrators-owned objects "
+            "(ERROR_INVALID_OWNER); the fixture runs on admin-group accounts"
+        )
+    return OSError(error, f"cannot create {path}")
 
 if os.name == "nt":
     _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -113,7 +125,7 @@ def create_administrators_directory(path: Path) -> Path:
             ctypes.sizeof(_SecurityAttributes), descriptor, False
         )
         if not _kernel32.CreateDirectoryW(str(path), ctypes.byref(attributes)):
-            raise OSError(ctypes.get_last_error(), f"cannot create {path}")
+            raise _fixture_create_failed(path)
     finally:
         _kernel32.LocalFree(descriptor)
     return path
@@ -142,7 +154,7 @@ def create_administrators_file(path: Path, payload: bytes) -> Path:
     finally:
         _kernel32.LocalFree(descriptor)
     if handle == _INVALID_HANDLE_VALUE:
-        raise OSError(ctypes.get_last_error(), f"cannot create {path}")
+        raise _fixture_create_failed(path)
     try:
         written = wintypes.DWORD()
         if payload and not _kernel32.WriteFile(
