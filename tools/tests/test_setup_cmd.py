@@ -175,6 +175,12 @@ class SetupCmdTest(unittest.TestCase):
             mock.patch.object(
                 install_mcp, "register_transaction", side_effect=self._fake_register
             ),
+            mock.patch.object(
+                setup_cmd, "_windows_known_profile", return_value=self.home
+            ),
+            mock.patch.object(
+                setup_cmd, "_in_packaged_process", return_value=False
+            ),
         ]
         for patcher in self._patches:
             patcher.start()
@@ -567,7 +573,12 @@ class SetupCmdTest(unittest.TestCase):
     def test_reject_instance_selection_error_alone(self) -> None:
         self.assert_rejected(
             ["--json", "--instance", "Invalid_Token"],
-            [{"code": "invalid_instance_token"}],
+            [
+                {
+                    "code": "invalid_instance_token",
+                    "remedy": setup_cmd._INSTANCE_REMEDIES["invalid_instance_token"],
+                }
+            ],
         )
 
     def test_reject_instance_error_from_the_environment_check(self) -> None:
@@ -578,7 +589,14 @@ class SetupCmdTest(unittest.TestCase):
         ) as check:
             self.assert_rejected(
                 self.good_args(),
-                [{"code": "instance_environment_conflict"}],
+                [
+                    {
+                        "code": "instance_environment_conflict",
+                        "remedy": setup_cmd._INSTANCE_REMEDIES[
+                            "instance_environment_conflict"
+                        ],
+                    }
+                ],
             )
         check.assert_called_once_with(None, 8765)
 
@@ -972,7 +990,12 @@ class SetupCmdTest(unittest.TestCase):
         self.runner.fail_gate = True
         code, payload, text = self.run_setup(self.good_args())
         expected = {
-            "error": {"code": "runs_backup_gate_failed"},
+            "error": {
+                "code": "runs_backup_gate_failed",
+                "remedy": setup_cmd._PHASE_TWO_REMEDIES[
+                    "runs_backup_gate_failed"
+                ],
+            },
             "missing": [],
             "ok": False,
         }
