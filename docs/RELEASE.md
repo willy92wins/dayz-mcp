@@ -516,6 +516,56 @@ the new `.bikey` in `tools/release` and in the Workshop item, re-sign the PBO
 and publish again; every server must replace the `.bikey` in its `keys` folder
 with the new one.
 
+## Clean-room install check
+
+`tools/release/cleanroom.py` reproduces the install a new user gets from the
+published release without touching the operator's Claude/Codex profile. Run it
+before every release, once the assets are staged or published, and when a user
+reports that `dayz-mcp setup` failed. It is standard-library Python (>= 3.11):
+
+[EXACT]
+
+```powershell
+python tools/release/cleanroom.py `
+  --assets <assets-folder | vX.Y> `
+  --root <empty-folder> `
+  --clients claude,codex `
+  --claude-exe <path\to\claude.exe> --codex-exe <path\to\codex.exe> `
+  --out <report.json>
+```
+
+`--clients` takes `claude,codex`, `claude`, `codex` or `none`; `--claude-exe`
+and `--codex-exe` are passed to `setup` only for the clients requested.
+`--assets` is either a folder holding the five release assets or a tag such as
+`v1.6`, which downloads them from the GitHub release.
+
+Everything runs inside the empty `--root`: `USERPROFILE`, `HOME`, `APPDATA`,
+`LOCALAPPDATA` and `TEMP`/`TMP` point into it, and `CODEX_HOME` /
+`CLAUDE_CONFIG_DIR` are removed from the child environment. The script builds
+a minimal Steam library (`steamapps\libraryfolders.vdf`,
+`steamapps\common\DayZ\DayZ_x64.exe`, and the Workshop item
+`steamapps\workshop\content\221100\3846741037` extracted from
+`DayZ_MCP-vX.Y-addon.zip`), then runs the recipe of section 7: pinned `uv`
+(from PATH or downloaded with its published sha256), `uv python install 3.14`,
+a `--without-pip` venv, `uv pip install --require-hashes`, and the
+`VERSION.json` comparison. It then runs `dayz-mcp.exe setup --json` against the
+fixture paths and checks the isolated `.claude.json` / `config.toml`
+registrations for the requested clients, the keyfile, and `dayz_mcp.json` with
+a `127.0.0.1` host in both profile folders.
+
+The report lists every step (command, exit code, duration, redacted JSON
+output; no keys, tokens or Steam IDs) and, on failure, the first failed step
+with the `code` and `remedy` from `setup`. Before any registering step it
+aborts with `cleanroom_isolation_failed` if a config path to be written falls
+outside `--root`. It records the sha256 of the real `~/.claude.json` and
+`~/.codex/config.toml` before and after the run and sets `real_config_touched`
+if they changed. The exit code is 0 only when every requested step passed and
+the real config stayed untouched; otherwise it is 2. The offline tests live in
+`tools/tests/test_release_cleanroom.py`.
+
+This is a profile-level clean room on the current Windows host. A true clean
+room (Windows Sandbox or a fresh Windows user) remains a later step.
+
 ## Development tools (`tools/dev/`)
 
 Tools for working on this repository and promoting a build; each documents its
