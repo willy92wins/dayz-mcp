@@ -659,6 +659,46 @@ def _windows_current_user_sid() -> str | None:
             _authority_kernel32.CloseHandle(token)
 
 
+def _windows_current_user_sddl_owner() -> str | None:
+    """The current user SID as SDDL renders it in an owner field.
+
+    SDDL prints some account SIDs as aliases: the built-in Administrator
+    (RID 500, the renamed account on many cloud and CI images) comes back
+    as ``O:LA`` and Guest (RID 501) as ``O:LG``, never as the
+    ``S-1-5-21-...`` string ``ConvertSidToStringSidW`` returns.  Owner
+    comparisons against SDDL text must use this round-tripped form or
+    such an account never matches its own objects.  None when the SID or
+    the round trip is unverifiable, so the owner check stays fail-closed.
+    """
+    sid = _windows_current_user_sid()
+    if sid is None:
+        return None
+    descriptor = ctypes.c_void_p()
+    if not _authority_advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        f"O:{sid}", 1, ctypes.byref(descriptor), None
+    ) or not descriptor.value:
+        return None
+    try:
+        text = ctypes.c_void_p()
+        if not _authority_advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            1,
+            _OWNER_SECURITY_INFORMATION,
+            ctypes.byref(text),
+            None,
+        ) or not text.value:
+            return None
+        try:
+            sddl = ctypes.wstring_at(text.value)
+        finally:
+            _authority_kernel32.LocalFree(text)
+    finally:
+        _authority_kernel32.LocalFree(descriptor)
+    if not sddl.startswith("O:") or len(sddl) <= 2:
+        return None
+    return sddl[2:]
+
+
 def _windows_restricted_sddl(dacl_sddl: str) -> str | None:
     """Restricted DACL SDDL with the current user as explicit owner.
 
@@ -2086,7 +2126,7 @@ class _PinnedAuthorityPath:
         return _sddl_dacl_restricted(
             sddl,
             require_protected=require_protected,
-            expected_owner=_windows_current_user_sid(),
+            expected_owner=_windows_current_user_sddl_owner(),
         )
 
     def apply_restricted_directory_dacl(self, *, set_owner: bool = True) -> bool:
@@ -2107,7 +2147,7 @@ class _PinnedAuthorityPath:
         if sddl is None:
             return False
         if not set_owner:
-            current_sid = _windows_current_user_sid()
+            current_sid = _windows_current_user_sddl_owner()
             if current_sid is None or _handle_owner_sid(self.handle) != current_sid:
                 return False
         descriptor = ctypes.c_void_p()

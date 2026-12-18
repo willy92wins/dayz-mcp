@@ -280,5 +280,57 @@ class UnreadableRecordReplacementTest(_WindowsAuthorityCase):
         self.assertEqual(owner_sid(path), self.sid)
 
 
+
+@unittest.skipUnless(os.name == "nt", "Windows SDDL aliases")
+class BuiltinAccountAliasOwnerTest(unittest.TestCase):
+    """SDDL prints RID 500/501 owners as LA/LG, not as their S-1-5-21 SID.
+
+    GitHub's Windows runners run as the renamed built-in Administrator, so an
+    owner check against the raw SID string rejected every correctly owned
+    object there (daemon_authority_acl_failed in CI).
+    """
+
+    def setUp(self) -> None:
+        sid = host_config._windows_current_user_sid()
+        self.assertIsNotNone(sid)
+        self.domain = sid.rsplit("-", 1)[0]
+
+    def _owner_for(self, sid: str | None) -> str | None:
+        with mock.patch.object(
+            host_config, "_windows_current_user_sid", return_value=sid
+        ):
+            return host_config._windows_current_user_sddl_owner()
+
+    def test_builtin_administrator_owner_is_the_la_alias(self) -> None:
+        self.assertEqual(self._owner_for(self.domain + "-500"), "LA")
+
+    def test_builtin_guest_owner_is_the_lg_alias(self) -> None:
+        self.assertEqual(self._owner_for(self.domain + "-501"), "LG")
+
+    def test_ordinary_account_owner_is_the_full_sid(self) -> None:
+        sid = self.domain + "-1001"
+        self.assertEqual(self._owner_for(sid), sid)
+
+    def test_unknown_sid_stays_fail_closed(self) -> None:
+        self.assertIsNone(self._owner_for(None))
+
+    def test_la_owned_restricted_dacl_matches_the_builtin_administrator(self) -> None:
+        expected = self._owner_for(self.domain + "-500")
+        self.assertTrue(
+            host_config._sddl_dacl_restricted(
+                "O:LAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)",
+                require_protected=True,
+                expected_owner=expected,
+            )
+        )
+        self.assertFalse(
+            host_config._sddl_dacl_restricted(
+                "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)",
+                require_protected=True,
+                expected_owner=expected,
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
