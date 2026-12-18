@@ -211,6 +211,15 @@ def owner_sid(path: Path) -> str:
         index = owner.find(delimiter)
         if index != -1:
             owner = owner[:index]
+    # SDDL renders the built-in Administrator (RID 500) and Guest (RID 501)
+    # as ``LA``/``LG``.  When that alias is the current user, report the
+    # full SID so tests can compare against ``_windows_current_user_sid()``.
+    from dayz_mcp import host_config
+
+    if owner == host_config._windows_current_user_sddl_owner():
+        current = host_config._windows_current_user_sid()
+        if current:
+            return current
     return owner
 
 
