@@ -910,6 +910,23 @@ class RealBindingTest(unittest.TestCase):
             ref._obj.flags = 3
             return 1
 
+        def client_rect(hwnd, ref) -> int:
+            ref._obj.left, ref._obj.top = 0, 0
+            ref._obj.right, ref._obj.bottom = 640, 480
+            return 1
+
+        def client_to_screen(hwnd, ref) -> int:
+            ref._obj.x += 10
+            ref._obj.y += 20
+            return 1
+
+        def gui_thread_info(thread, ref) -> int:
+            self.assertEqual(
+                ref._obj.cbSize, ctypes.sizeof(launch_focus.GUITHREADINFO)
+            )
+            ref._obj.hwndCapture = 5
+            return 1
+
         user32 = SimpleNamespace(
             GetForegroundWindow=_Call(0x51),
             GetWindowThreadProcessId=_Call(thread_pid),
@@ -928,6 +945,10 @@ class RealBindingTest(unittest.TestCase):
             GetSystemMetrics=_Call(system_metric),
             GetWindowRect=_Call(window_rect),
             GetCursorInfo=_Call(cursor_info),
+            GetClientRect=_Call(client_rect),
+            ClientToScreen=_Call(client_to_screen),
+            GetGUIThreadInfo=_Call(gui_thread_info),
+            PostMessageW=_Call(1),
         )
         kernel32 = SimpleNamespace(GetTickCount=_Call(3500))
         libraries = {"user32": user32, "kernel32": kernel32}
@@ -981,6 +1002,19 @@ class RealBindingTest(unittest.TestCase):
                 ),
                 "GetCursorInfo": (
                     [ctypes.POINTER(launch_focus.CURSORINFO)],
+                    wintypes.BOOL,
+                ),
+                "GetClientRect": (
+                    [hwnd, ctypes.POINTER(launch_focus.RECT)],
+                    wintypes.BOOL,
+                ),
+                "ClientToScreen": ([hwnd, ctypes.POINTER(wintypes.POINT)], wintypes.BOOL),
+                "GetGUIThreadInfo": (
+                    [wintypes.DWORD, ctypes.POINTER(launch_focus.GUITHREADINFO)],
+                    wintypes.BOOL,
+                ),
+                "PostMessageW": (
+                    [hwnd, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM],
                     wintypes.BOOL,
                 ),
             },
@@ -1048,6 +1082,49 @@ class RealBindingTest(unittest.TestCase):
         self.assertEqual(bound.cursor_flags(), 3)
         self.assertIs(bound.release_clip(), True)
         self.assertEqual(user32.ClipCursor.args, [(None,)])
+        # The recenter reads of 62f0: the cursor, the client area in screen
+        # coordinates, the GUI thread's capture and the posted deactivation.
+        self.assertEqual(bound.cursor_pos(), (40, 50))
+        self.assertEqual(bound.client_rect(5), (10, 20, 650, 500))
+        self.assertEqual(bound.thread_capture(5), 5)
+        self.assertEqual([args[0] for args in user32.GetGUIThreadInfo.args], [77])
+        self.assertIs(bound.post_deactivate(5, True, lambda: True), "sent")
+        self.assertEqual(
+            [args[1] for args in user32.PostMessageW.args],
+            [
+                launch_focus.WM_CANCELMODE,
+                launch_focus.WM_ACTIVATE,
+                launch_focus.WM_ACTIVATEAPP,
+                launch_focus.WM_KILLFOCUS,
+            ],
+        )
+        # The front is asked before every message; the first post reactivates
+        # DayZ, so the rest of the sequence is not posted.
+        user32.PostMessageW.args.clear()
+        allowed = {"ok": True}
+
+        def reactivate(_hwnd, _message, _wparam, _lparam) -> int:
+            allowed["ok"] = False
+            return 1
+
+        user32.PostMessageW.answer = reactivate
+        self.assertEqual(
+            bound.post_deactivate(5, False, lambda: allowed["ok"]), "aborted"
+        )
+        self.assertEqual(len(user32.PostMessageW.args), 1)
+        user32.PostMessageW.answer = 1
+        user32.PostMessageW.args.clear()
+        self.assertEqual(bound.post_deactivate(5, False, lambda: True), "sent")
+        self.assertEqual(
+            [args[1] for args in user32.PostMessageW.args],
+            [
+                launch_focus.WM_ACTIVATE,
+                launch_focus.WM_ACTIVATEAPP,
+                launch_focus.WM_KILLFOCUS,
+            ],
+        )
+        user32.PostMessageW.answer = 0
+        self.assertEqual(bound.post_deactivate(5, False, lambda: True), "failed")
         user32.GetClipCursor.answer = 0
         self.assertIsNone(bound.clip_rect())
         user32.GetWindowRect.answer = 0
