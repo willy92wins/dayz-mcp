@@ -208,6 +208,10 @@ this on its own.
 (`claude mcp remove -s user dayz-mcp`, `codex mcp remove dayz-mcp`; a named
 instance uses its own name) or put back the registration you had before, then
 run the install again: it releases that attempt's journals and registers.
+If another program edits a *different* key of the same config file while the
+installer writes the tool timeouts, that edit is kept too and the run stops
+with `registration_host_config_foreign_edit`; nothing was overwritten and no
+journal is left, so simply run the install again.
 `registration_recovery_conflict` means an interrupted run left a journal that
 no longer matches the files or the registration, and nothing was overwritten.
 Its remedy says which case applies: remove the changed entry and put back the
