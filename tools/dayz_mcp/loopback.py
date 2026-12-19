@@ -6781,7 +6781,11 @@ class ServerState:
         if client_refusal is not None:
             return (409, {"error": client_refusal}), None, None, None
         pin = None
-        if peer == "client" and not internal:
+        # 37da: every connected player of a run is gated, not only the first
+        # client. The pin names the exact bound destination (instance, pid,
+        # creation time), so the lifecycle verdict is about that player's own
+        # process record and a dead second player is refused like a dead first.
+        if is_client_peer(peer) and not internal:
             pin = self._client_gate_pin_locked(fence_instance)
         return None, queue, fence_instance, pin
 

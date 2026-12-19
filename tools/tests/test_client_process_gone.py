@@ -26,8 +26,13 @@ from tests.lifecycle_helpers import (
 
 RUN_ID = "run-d17ca"
 INST_CLIENT_2 = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
-BOUND_PIDS = {"server": PID_SERVER, "client": PID_CLIENT}
-BOUND_INSTANCES = {"server": INST_SERVER, "client": INST_CLIENT}
+PID_CLIENT_2 = 41903
+BOUND_PIDS = {"server": PID_SERVER, "client": PID_CLIENT, "client2": PID_CLIENT_2}
+BOUND_INSTANCES = {
+    "server": INST_SERVER,
+    "client": INST_CLIENT,
+    "client2": INST_CLIENT_2,
+}
 # A complete native snapshot that answers process_not_found (exit_code 4).
 GONE = {"error": "process_not_found", "exit_code": 4}
 # A guard that reads nothing answers unknown, never a death.
@@ -536,6 +541,74 @@ class ControlsTest(unittest.TestCase):
         # ...while the same dead box still refuses the client verb.
         gone, refused = state.enqueue_command("camera_get", {}, peer="client")
         self.assertEqual((gone, refused.get("error")), (409, "client_process_gone"))
+
+
+class MultiPlayerGateTest(unittest.TestCase):
+    """37da: the dead-process gate covers every connected player, not client only."""
+
+    def test_a_dead_second_player_is_refused_before_publication(self) -> None:
+        state, fixture, records = _gate_state(roles=("server", "client", "client2"))
+        self.addCleanup(fixture.close)
+        first, second = records[1], records[2]
+        fixture.guard.snapshots[first.pid] = guard_identity(first)
+        fixture.guard.snapshots[second.pid] = dict(GONE)
+        status, payload = state.enqueue_command("camera_get", {}, peer="client2")
+        self.assertEqual(
+            (status, payload.get("error")), (409, "client_process_gone")
+        )
+        self.assertEqual(payload.get("run_id"), RUN_ID)
+        self.assertEqual(state._bound_queues[INST_CLIENT_2], [])
+        self.assertEqual(state._bound_queues[INST_CLIENT], [])
+        # The live first player of the same run is still admitted: the verdict
+        # is about the destination's own player record.
+        status, payload = state.enqueue_command("camera_get", {}, peer="client")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            [c["cmd"] for c in state._bound_queues[INST_CLIENT]], ["camera_get"]
+        )
+        self.assertEqual(state._bound_queues[INST_CLIENT_2], [])
+
+    def test_a_live_first_player_does_not_mask_a_dead_second(self) -> None:
+        records = [
+            process_record(PID_SERVER, role="server"),
+            process_record(PID_CLIENT, role="client"),
+            process_record(PID_CLIENT_2, role="client2"),
+        ]
+        fixture = LifecycleFixtureContext()
+        self.addCleanup(fixture.close)
+        fixture.store.add(
+            RunRecord(
+                RUN_ID,
+                IDENTITY.session_id,
+                fixture.lease_id,
+                "RUNNING",
+                "gate",
+                "",
+                "",
+                "",
+                records,
+            )
+        )
+        fixture.guard.snapshots[records[1].pid] = guard_identity(records[1])
+        fixture.guard.snapshots[records[2].pid] = dict(GONE)
+        classify = fixture.lifecycle.classify_registered_client_liveness
+        # Without a destination the aggregate over the run is still alive...
+        self.assertEqual(classify(RUN_ID), "alive")
+        # ...but each pinned destination reads only its own player record.
+        self.assertEqual(
+            classify(
+                RUN_ID,
+                destination=(records[1].pid, records[1].creation_time_utc),
+            ),
+            "alive",
+        )
+        self.assertEqual(
+            classify(
+                RUN_ID,
+                destination=(records[2].pid, records[2].creation_time_utc),
+            ),
+            "dead",
+        )
 
 
 class HelperContractTest(unittest.TestCase):

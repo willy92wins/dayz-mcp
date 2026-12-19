@@ -331,6 +331,16 @@ class DaemonMultiPeerTest(unittest.TestCase):
             set(payload["version_state"]), {"server", "client", "client2"}
         )
 
+        # La misma fila llega por el /status que sirve el daemon (status_provider
+        # con core.build_status), que es el que lee bridge_status sobre HTTP.
+        from dayz_mcp import daemon
+
+        provider = daemon.make_status_provider(ServerConfig(), self.state)
+        served = provider()
+        self.assertIn("client2_peer", served)
+        self.assertEqual(served["client2_peer"]["version_state"], "ok")
+        self.assertEqual(served["client2_peer"]["run_id"], RUN_ID)
+
         # Con un tercer jugador lanzado, su fila aparece sin tocar nada más.
         self.state.install_bound_peer(
             instance=INST_THIRD, role="client3", pid=PID_THIRD, run_id=RUN_ID

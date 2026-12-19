@@ -8171,7 +8171,10 @@ class ProcessLifecycle:
         record is published, so a clone taken inside that window still lists
         only the superseded client. A pinned destination absent from the
         snapshot reads unknown instead of inheriting the replaced client's
-        death.
+        death. 37da: in a multi-player run the destination also selects the
+        one player record the verdict is about, so a live first client never
+        masks a dead client2 (or the reverse). Without a destination the
+        verdict covers every player record of the run.
         """
         if not isinstance(run_id, str) or not run_id:
             return "unknown"
@@ -8184,25 +8187,33 @@ class ProcessLifecycle:
         processes = getattr(run, "processes", None)
         if not isinstance(processes, list):
             return "unknown"
-        records: list[ProcessRecord] = []
-        observed: list[tuple[int, str]] = []
+        all_records: list[ProcessRecord] = []
         for item in processes:
             if not dayz_test_modes.is_player_role(getattr(item, "role", None)):
                 continue
             if not isinstance(item, ProcessRecord):
                 return "unknown"
-            records.append(item)
-            observed.append((item.pid, item.creation_time_utc))
-        if not records:
+            all_records.append(item)
+        if not all_records:
             return "none"
-        verdicts = [
-            self._classify_registered_process(record)[0] for record in records
+        observed = [
+            ((record.pid, record.creation_time_utc), self._classify_registered_process(record)[0])
+            for record in all_records
         ]
+        if destination is not None:
+            # 37da: a pinned destination names one player of a multi run. Only
+            # that player's record speaks for it; the other players of the same
+            # run (alive or dead) are not its process. A destination absent
+            # from the snapshot stays doubt, never a death inherited from the
+            # records that were there.
+            verdicts = [verdict for identity, verdict in observed if identity == destination]
+            if not verdicts:
+                return "unknown"
+        else:
+            verdicts = [verdict for _identity, verdict in observed]
         if "owned" in verdicts:
             return "alive"
         if "unknown" in verdicts:
-            return "unknown"
-        if destination is not None and destination not in observed:
             return "unknown"
         return "dead"
 
