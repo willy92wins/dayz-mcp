@@ -108,7 +108,10 @@ class MCPChatLog
 			}
 			if (lead >= 0 && lead < 128)
 			{
-				cleaned = cleaned + leadChar;
+				if (removed)
+				{
+					cleaned = cleaned + leadChar;
+				}
 				index = index + 1;
 			}
 			else
@@ -176,15 +179,28 @@ class MCPChatLog
 				}
 				if (seqValid)
 				{
-					cleaned = cleaned + value.Substring(index, seqLen);
+					if (removed)
+					{
+						cleaned = cleaned + value.Substring(index, seqLen);
+					}
 					index = index + seqLen;
 				}
 				else
 				{
+					// The prefix before the first rejected byte is already valid.
+					if (!removed && index > 0)
+					{
+						cleaned = value.Substring(0, index);
+					}
 					removed = true;
 					index = index + 1;
 				}
 			}
+		}
+		if (!removed)
+		{
+			// Every byte was checked; the input already is the sanitized result.
+			cleaned = value;
 		}
 		return cleaned;
 	}
