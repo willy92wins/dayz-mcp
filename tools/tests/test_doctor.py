@@ -257,6 +257,12 @@ class DoctorTest(unittest.TestCase):
                     }
                 ],
                 "summary": {"fail": 0, "warn": 0},
+                "daemon_authority": {
+                    "present": False,
+                    "ok": True,
+                    "clients": [],
+                    "remedy": None,
+                },
             },
         )
 

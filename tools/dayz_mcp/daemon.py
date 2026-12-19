@@ -866,12 +866,32 @@ def _activate_server_coordination(
             window_s,
         )
 
+    def auto_repair_runs_probe() -> list[tuple[object, object, object]] | None:
+        # P2 (d0f4): read-only run ownership for the coordinator's lock-held
+        # auto-repair gate, so it blocks on an owned run like the verdict.
+        lifecycle = lifecycle_holder.get("service")
+        manifest = getattr(lifecycle, "manifest", None)
+        if manifest is None:
+            return None
+        try:
+            return [
+                (
+                    getattr(run, "owner_session_id", None),
+                    getattr(run, "owner_lease_id", None),
+                    getattr(run, "state", None),
+                )
+                for run in manifest.list_runs()
+            ]
+        except Exception:
+            return None
+
     coordinator = bounded_io(
         SessionCoordinator,
         audit=audit_writer.write,
         cleanup=cleanup,
         attached_run_probe=attached_run_probe,
         idle_hold_probe=lease_idle_hold_probe,
+        auto_repair_runs_probe=auto_repair_runs_probe,
         recovered_audit_fault=recovered_audit_fault,
         recovered_lifecycle_fault=recovered_lifecycle_fault,
         daemon_generation=daemon_generation,

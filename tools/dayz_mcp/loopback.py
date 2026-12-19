@@ -137,6 +137,9 @@ SERVER_COMMANDS = {
     "hands_take",
     "hands_attach",
     "weapon_state",
+    # Server mutation (issue #547): load and chamber the weapon a player
+    # holds. No other verb can leave a weapon weapon_fire accepts.
+    "weapon_load",
     "action_cursor_ids",
     # Server reads: frame rate and entity counts, a navmesh path, and which
     # players could see a point. None of them writes the world.
@@ -996,6 +999,17 @@ def _is_uid(value: object) -> bool:
     return isinstance(value, str) and value.strip() != ""
 
 
+def _is_classname(value: object) -> bool:
+    # A config classname: non-empty and without whitespace (no CfgMagazines
+    # entry has a space in its name). The tool refuses one too, so a garbage
+    # token never reaches the bridge's ConfigIsExisting lookup.
+    return (
+        isinstance(value, str)
+        and value != ""
+        and not any(character.isspace() for character in value)
+    )
+
+
 _ACTION_HOLD_SELECTORS = frozenset({"world", "hands", "self", "door", "component"})
 _ACTION_HOLD_KEYS = frozenset(
     {
@@ -1779,6 +1793,9 @@ _CAPABILITY_ADMISSION_COMMANDS = frozenset({
     "players_kinematics",
     "players_los_cone",
     "loot_los_cone",
+    # weapon_load (#547): a new verb, so a stale PBO must be refused by its
+    # census (bridge_capability_missing), not by unknown_command after an id.
+    "weapon_load",
     "players_visibility",
     "world_spawn_batch",
     "scene_entities",
@@ -2515,6 +2532,34 @@ _COMMAND_ARG_SCHEMAS: dict[str, _CommandSchema] = {
             optional=("uid",),
             validators={"uid": _is_string},
         )
+    ),
+    # weapon_load (issue #547): load and chamber the weapon a player holds.
+    # uid is required and is a real uid, never the first human (a load is a
+    # mutation, and weapon_state's empty-uid read default must not leak into
+    # it). magazine is a classname or absent; ammo travels only with its
+    # presence flag, as inventory_give's does (fb-20260930-065425-8779), and 0
+    # is a request: an empty magazine and nothing chambered.
+    "weapon_load": _command_schema(
+        _schema_variant(
+            required=("uid",),
+            optional=("magazine",),
+            validators={
+                "uid": _is_uid,
+                "magazine": _is_classname,
+            },
+        ),
+        _schema_variant(
+            required=("uid", "ammo", "ammo_set"),
+            optional=("magazine",),
+            validators={
+                "uid": _is_uid,
+                "magazine": _is_classname,
+                # Enforce int is 32-bit signed: a larger count never reaches
+                # the deserializer.
+                "ammo": _integer_in_range(minimum=0, maximum=_ENFORCE_INT_MAX),
+                "ammo_set": _is_true,
+            },
+        ),
     ),
     # loadout_get / loadout_apply / loadout_clear (fb99, 220f): the target is
     # a connected player by uid (loadout_get only: absent is the first human;
@@ -11632,10 +11677,20 @@ class Handler(BaseHTTPRequestHandler):
                     "before": incomplete.before,
                     "after": incomplete.after,
                     "next_step": (
-                        "The bundle is new and the registry still names the old "
-                        "one. Rerun replace-dayz-test-v1 --expected-sha256 "
-                        f"{incomplete.after or incomplete.before} with the "
-                        "exclusive lock free (no live run)."
+                        # phase=verify is the post-build rejection: the candidate
+                        # was never registered, and renew-native after a rebuild
+                        # answers already_fresh. The shared helper names the
+                        # replace with the registry sha (1214 r10).
+                        native_bundle_renewal._updater.verify_rejection_next_step(
+                            incomplete.after or incomplete.before
+                        )
+                        if incomplete.phase == "verify"
+                        else (
+                            "The bundle is new and the registry still names the old "
+                            "one. Rerun replace-dayz-test-v1 --expected-sha256 "
+                            f"{incomplete.after or incomplete.before} with the "
+                            "exclusive lock free (no live run)."
+                        )
                     ),
                 },
             )
@@ -12406,19 +12461,24 @@ def _repair_coordination_audit_fault_locked(
                 _catch_up_coordination_snapshot(coordinator)
                 return refused
             if auto_evidence is not None:
-                writer.write_once(
-                    f"{fault_id}:auto",
-                    {
-                        "event": "coordination_audit_auto_repair",
-                        "reason": "auto_audit_repair",
-                        "duration_s": 0.0,
-                        "decision": "eligible",
-                        "fault_id": fault_id,
-                        "actor": "auto",
-                        "conditions": list(auto_evidence.get("conditions") or ()),
-                        "previous_fault": _previous_fault_evidence(marker),
-                    },
-                )
+                auto_row: dict[str, object] = {
+                    "event": "coordination_audit_auto_repair",
+                    "reason": "auto_audit_repair",
+                    "duration_s": 0.0,
+                    "decision": "eligible",
+                    "fault_id": fault_id,
+                    "actor": "auto",
+                    "conditions": list(auto_evidence.get("conditions") or ()),
+                    "previous_fault": _previous_fault_evidence(marker),
+                }
+                # P1-3: the `:auto` row of a grant keeps EXACTLY the field set
+                # of 66b5647b (no top-level `operation`): `write_once` compares
+                # the whole core, so a repair begun on that build would fail
+                # every tick with `audit_event_id_conflict`. A release row may
+                # carry its operation.
+                if marker.get("operation") == "release":
+                    auto_row["operation"] = "release"
+                writer.write_once(f"{fault_id}:auto", auto_row)
             writer.write_once(
                 f"{fault_id}:repaired",
                 {

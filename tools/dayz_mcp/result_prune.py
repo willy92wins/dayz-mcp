@@ -15,8 +15,10 @@ Two deliberate limits:
    `players: []` is a verified success (in-game 2026-07-29) and must survive.
    Such pairs live in SEMANTIC_EMPTY_FIELDS and are never pruned.
    The test is whether the consumer reads the container as the answer.
-   `query_all_players` has no scalar beside `players`: prune its array and
-   the answer is gone with it. `entities_query` does report `count_total`,
+   `query_all_players` has no scalar that carries the census itself -- since
+   550 it also answers `server_time_ms` and `server_id`, neither of which says
+   who is connected -- so prune its array and the answer is gone with it.
+   `entities_query` does report `count_total`,
    but its description promises `entities: []` and an agent indexes by
    that key (ficha 59d9), so the empty list stays too.
 
@@ -248,6 +250,12 @@ OWNED_SCALAR_FIELDS: dict[str, frozenset[str]] = {
     # inventory_give reads it back from the item it created (71c9).
     "weapon_without_fsm": frozenset({"inventory_give"}),
     "count_total": frozenset({"entities_query"}),
+    # weapon_load (#547): whether this call attached the magazine, and whether
+    # the current muzzle holds a round once it ran. Both false are answers on
+    # weapon_load (nothing attached, nothing chambered) and the flat default
+    # everywhere else.
+    "magazine_created": frozenset({"weapon_load"}),
+    "chambered": frozenset({"weapon_load"}),
     # vehicle_enter answers from its seat job (PostSeatSuccess), vehicle_get_in_client
     # from its vehicle_get_in job (MCP_PostJobSuccess).
     "seated": frozenset({"vehicle_enter", "vehicle_get_in_client", "vehicle_telemetry"}),
@@ -310,6 +318,11 @@ OWNED_SCALAR_FIELDS: dict[str, frozenset[str]] = {
         "action_use_component",
         "action_hold",
     }),
+    # 550: query_all_players answers the server's own clock and this session's
+    # id in the same result as the presence census. The flat MCPResult sends
+    # the unassigned default on every other verb, so they are dropped there.
+    "server_time_ms": frozenset({"query_all_players"}),
+    "server_id": frozenset({"query_all_players"}),
 }
 
 # Scalars MCPResult declares and no command assigns (dde3). Every result carries

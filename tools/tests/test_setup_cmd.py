@@ -18,7 +18,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import install_mcp
-from dayz_mcp import entry, setup_cmd
+from dayz_mcp import entry, host_config, setup_cmd
 from dayz_mcp.server_cli import InstanceSelectionError, reset_instance_context_for_tests
 from tests.pe_helpers import write_fake_x64_pe
 
@@ -174,6 +174,12 @@ class SetupCmdTest(unittest.TestCase):
             mock.patch.object(setup_cmd, "WORKSHOP_ITEM_ID", "123"),
             mock.patch.object(
                 install_mcp, "register_transaction", side_effect=self._fake_register
+            ),
+            mock.patch.object(
+                setup_cmd, "_windows_known_profile", return_value=self.home
+            ),
+            mock.patch.object(
+                setup_cmd, "_in_packaged_process", return_value=False
             ),
         ]
         for patcher in self._patches:
@@ -369,6 +375,8 @@ class SetupCmdTest(unittest.TestCase):
                 tools_root=Path(install_mcp.__file__).resolve().parent,
                 skip_knowledge_pack=True,
                 instance_token=None,
+                clients=("claude", "codex"),
+                daemon_authority=True,
             ),
         )
 
@@ -567,7 +575,12 @@ class SetupCmdTest(unittest.TestCase):
     def test_reject_instance_selection_error_alone(self) -> None:
         self.assert_rejected(
             ["--json", "--instance", "Invalid_Token"],
-            [{"code": "invalid_instance_token"}],
+            [
+                {
+                    "code": "invalid_instance_token",
+                    "remedy": setup_cmd._INSTANCE_REMEDIES["invalid_instance_token"],
+                }
+            ],
         )
 
     def test_reject_instance_error_from_the_environment_check(self) -> None:
@@ -578,7 +591,14 @@ class SetupCmdTest(unittest.TestCase):
         ) as check:
             self.assert_rejected(
                 self.good_args(),
-                [{"code": "instance_environment_conflict"}],
+                [
+                    {
+                        "code": "instance_environment_conflict",
+                        "remedy": setup_cmd._INSTANCE_REMEDIES[
+                            "instance_environment_conflict"
+                        ],
+                    }
+                ],
             )
         check.assert_called_once_with(None, 8765)
 
@@ -844,21 +864,23 @@ class SetupCmdTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(payload, self.expected_success())
 
-    def test_reject_installer_cli_missing_claude(self) -> None:
+    def test_codex_only_host_registers_without_the_claude_cli(self) -> None:
+        # Ticket 688d step 4: a host with only Codex (no claude.exe and no
+        # ~/.claude.json entry) registers Codex and writes the authority record.
         empty = self.base / "empty-path"
         empty.mkdir()
         args = ["--json", "--codex-exe", str(self.codex_exe)]
         with mock.patch.dict(os.environ, {"PATH": str(empty)}):
-            self.assert_rejected(
-                args,
-                [
-                    {
-                        "code": "installer_cli_missing",
-                        "remedy": "install the native claude CLI, or pass --claude-exe PATH",
-                        "role": "claude",
-                    }
-                ],
-            )
+            code, payload, _text = self.run_setup(args)
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["registered"], ["codex"])
+        self.assertFalse((self.home / ".claude.json").exists())
+        record = host_config.read_daemon_authority(
+            "dayz-mcp", authority_dir=self.state / "daemon-authority"
+        )
+        assert record is not None
+        self.assertEqual(record["clients"], ["codex"])
 
     def test_reject_installer_cli_missing_codex(self) -> None:
         empty = self.base / "empty-path"
@@ -907,11 +929,6 @@ class SetupCmdTest(unittest.TestCase):
                 "code": "codex_home_unsupported",
                 "path": str(elsewhere),
                 "remedy": "unset CODEX_HOME or set it to %USERPROFILE%\\.codex: the daemon reads only that Codex config",
-            },
-            {
-                "code": "installer_cli_missing",
-                "remedy": "install the native claude CLI, or pass --claude-exe PATH",
-                "role": "claude",
             },
         ]
         with mock.patch.dict(
@@ -972,7 +989,12 @@ class SetupCmdTest(unittest.TestCase):
         self.runner.fail_gate = True
         code, payload, text = self.run_setup(self.good_args())
         expected = {
-            "error": {"code": "runs_backup_gate_failed"},
+            "error": {
+                "code": "runs_backup_gate_failed",
+                "remedy": setup_cmd._PHASE_TWO_REMEDIES[
+                    "runs_backup_gate_failed"
+                ],
+            },
             "missing": [],
             "ok": False,
         }

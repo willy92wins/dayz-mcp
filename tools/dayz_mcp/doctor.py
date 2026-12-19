@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -105,6 +105,7 @@ DIAGNOSTIC_CHECKS = frozenset(
         "daemon_policy",
         "sources",
         "registrations",
+        "daemon_authority",
         "listeners",
         "daemon_status",
         "processes",
@@ -151,6 +152,11 @@ class DoctorSources:
     item_root: Path | None = None
     wheel_version_path: Path | None = None
     codex_expected: bool = True
+    claude_expected: bool = True
+    # The policy document the renewal diagnosis must compare, when the operator
+    # names one (doctor's --policy). None keeps the argument > env > host
+    # default chain renewal.classify() uses.
+    renewal_policy_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -161,6 +167,7 @@ class _DaemonPolicy:
     enable_exec_enforce: bool
     exec_allowlist: str | None
     exec_audit_path: str | None = None
+    auto_spawn_daemon: bool = True
     instance_token: str | None = None
     game_path: str | None = None
 
@@ -280,9 +287,12 @@ def _read_daemon_status(
 
 
 def default_sources(
-    policy: AccreditedDaemonPolicy, *, item: str | Path | None = None
+    policy: AccreditedDaemonPolicy | None,
+    *,
+    item: str | Path | None = None,
+    renewal_policy_path: str | Path | None = None,
 ) -> DoctorSources:
-    if type(policy) is not AccreditedDaemonPolicy:
+    if policy is not None and type(policy) is not AccreditedDaemonPolicy:
         raise ValueError("invalid_daemon_policy")
     guard = NativeProcessGuard()
     from dayz_mcp.instance_context import (
@@ -291,10 +301,25 @@ def default_sources(
     )
 
     selected_name = registration_name(current_instance_token())
+    runtime_paths = RuntimePaths.for_token(current_instance_token())
+    runtime_root = getattr(runtime_paths, "root", None)
+    authority_clients: set[str] | None = None
+    if isinstance(runtime_root, Path):
+        try:
+            authority_record = host_config.read_daemon_authority(
+                selected_name,
+                authority_dir=runtime_root / "daemon-authority",
+            )
+        except host_config.HostConfigError:
+            authority_record = None
+        if authority_record is not None:
+            authority_clients = {str(client) for client in authority_record["clients"]}
     knowledge_pack_dir = resolve_pack_dir()
     installed = installed_venv_root(__file__) is not None
 
     def daemon_status(port: int, keyfile: str) -> dict[str, object]:
+        if policy is None:
+            raise _DaemonStatusError("status_unavailable")
         policy.revalidate()
         if port != policy.port or not _same_path(keyfile, policy.keyfile):
             raise ValueError("daemon_policy_drift")
@@ -390,7 +415,18 @@ def default_sources(
                 [codex, "mcp", "get", selected_name, "--json"]
             )
 
-    return DoctorSources(
+    claude_expected = True
+    if authority_clients is not None:
+        claude_expected = "claude" in authority_clients
+        codex_expected = "codex" in authority_clients
+        if not claude_expected:
+            claude_config = None
+        if not codex_expected:
+            codex_config = None
+    if not installed and codex_config is None:
+        codex_expected = False
+
+    sources = DoctorSources(
         claude_config=claude_config,
         codex_config=codex_config,
         listener_pid=_listener_pid_resilient,
@@ -398,7 +434,7 @@ def default_sources(
         daemon_status=daemon_status,
         process_snapshot=orphan_guard.snapshot_processes_by_name,
         process_identity=guard.snapshot,
-        runtime_paths=RuntimePaths.for_token(current_instance_token()),
+        runtime_paths=runtime_paths,
         scan_roots=() if installed else (Path(__file__).resolve().parents[3],),
         expected_command=sys.executable,
         knowledge_pack_dir=knowledge_pack_dir,
@@ -408,7 +444,13 @@ def default_sources(
         item_root=item_root,
         wheel_version_path=wheel_version_path,
         codex_expected=codex_expected,
+        claude_expected=claude_expected,
     )
+    # Not passed as None: the field's default is what "the operator named no
+    # document" means, and an explicit None would read as a value (1213 r5).
+    if renewal_policy_path is None:
+        return sources
+    return replace(sources, renewal_policy_path=Path(renewal_policy_path))
 
 
 def _strip_outer_quotes(value: str) -> str:
@@ -515,6 +557,7 @@ def _policy_from_options(options: dict[str, str | None]) -> _DaemonPolicy:
         enable_exec_enforce="--enable-exec-enforce" in options,
         exec_allowlist=allowlist,
         exec_audit_path=audit_path,
+        auto_spawn_daemon="--no-daemon-autospawn" not in options,
         instance_token=options.get("--instance"),
         game_path=options.get("--game-path"),
     )
@@ -655,23 +698,33 @@ def _stat_external_file(path: str) -> tuple[int, str] | None:
     return len(data), hashlib.sha256(data).hexdigest()
 
 
-def _renewal_diagnosis(root: Path) -> dict[str, object]:
+def _renewal_diagnosis(
+    root: Path, *, policy_path: str | Path | None = None
+) -> dict[str, object]:
     """Advisory, read-only: could the daemon renew this bundle?
 
     Not a promise. Doctor runs in whatever process it was started in and does
     not see the daemon's live runs or the caller's lease, so ``renewable`` here
     means "no reason found in the closure itself". It never builds or writes.
+    ``policy_path`` is the document to compare, when the operator named one.
     """
     try:
         from dayz_mcp import native_bundle_renewal
 
-        verdict = native_bundle_renewal.classify(
-            root, stability_interval_s=0.0
-        )
+        # The kwarg is passed only when the operator named a document: with no
+        # path, classify() must see the argument ABSENT so it can fall through
+        # to the environment and the host default (1213 r5).
+        if policy_path is None:
+            verdict = native_bundle_renewal.classify(root, stability_interval_s=0.0)
+        else:
+            verdict = native_bundle_renewal.classify(
+                root, stability_interval_s=0.0, policy_path=policy_path
+            )
     except Exception as error:
         return {
             "renewable": None,
             "renewal_reasons": ["diagnosis_unavailable"],
+            "renewal_policy": None,
             "next_step": (
                 "Run the renewal by hand: "
                 "python -m dayz_mcp.launcher_registry_update renew-native --dry-run"
@@ -683,12 +736,24 @@ def _renewal_diagnosis(root: Path) -> dict[str, object]:
         if isinstance(reasons, list)
         else []
     )
+    # Which document, and which bytes of it, the policy check compared: the
+    # refusal names it, and a human can diff the two policies (1213).
+    policy = verdict.get("policy")
+    policy_report = policy if isinstance(policy, dict) else None
     if verdict.get("renewable"):
         next_step = (
             "Call dayz_test_run again (it renews by itself) or launcher_renew."
         )
     elif reason_list:
         next_step = "Renewal refuses: " + ", ".join(reason_list)
+        if "policy_changed" in reason_list and policy_report is not None:
+            next_step += (
+                ". Compared policy: {path} (sha256 {sha256}, source {source})".format(
+                    path=policy_report.get("path") or "unresolved",
+                    sha256=policy_report.get("sha256") or "unreadable",
+                    source=policy_report.get("source"),
+                )
+            )
     else:
         next_step = (
             "Run it by hand: "
@@ -697,6 +762,7 @@ def _renewal_diagnosis(root: Path) -> dict[str, object]:
     return {
         "renewable": verdict.get("renewable"),
         "renewal_reasons": reason_list,
+        "renewal_policy": policy_report,
         "next_step": next_step,
     }
 
@@ -739,8 +805,15 @@ def _check_native_bundle_closure(
             ]
             if drift_findings:
                 # Advisory only, and after the plain drift report: doctor must
-                # stay read-only, so this classifies and never builds.
-                diagnosis = _renewal_diagnosis(opened.root)
+                # stay read-only, so this classifies and never builds. The
+                # policy kwarg is passed only when the operator named one, so
+                # the diagnosis keeps the resolver's env/default chain (1213 r5).
+                policy_path = sources.renewal_policy_path
+                diagnosis = (
+                    _renewal_diagnosis(opened.root)
+                    if policy_path is None
+                    else _renewal_diagnosis(opened.root, policy_path=policy_path)
+                )
                 for item in drift_findings:
                     item.update(diagnosis)
     except Exception:
@@ -1581,6 +1654,88 @@ def _registration_elsewhere_payload(
     return _summarize(findings)
 
 
+def _check_daemon_authority(
+    sources: DoctorSources,
+    registrations: dict[str, _Registration],
+    findings: list[dict[str, object]],
+) -> dict[str, object]:
+    """Report the installer-owned daemon authority record and whether it is met.
+
+    Absence is the historical (legacy) mode and adds no finding; a record that
+    exists but is invalid or not met is a FAIL finding with a remedy.
+    """
+    remedy = "dayz-mcp setup --json"
+    server_name = host_config.registration_name_for_state_root(
+        sources.runtime_paths.root.name
+    ) or "dayz-mcp"
+    authority_dir = sources.runtime_paths.root / "daemon-authority"
+    try:
+        record = host_config.read_daemon_authority(
+            server_name, authority_dir=authority_dir
+        )
+    except host_config.HostConfigError as error:
+        findings.append(
+            _finding(
+                "DAEMON_AUTHORITY_INVALID",
+                detail=str(error),
+                remedy=remedy,
+            )
+        )
+        return {
+            "present": True,
+            "ok": False,
+            "clients": [],
+            "remedy": remedy,
+            "detail": str(error),
+        }
+    if record is None:
+        return {
+            "present": False,
+            "ok": True,
+            "clients": [],
+            "remedy": None,
+        }
+    clients = [str(client) for client in record["clients"]]
+    mismatched: list[dict[str, str]] = []
+    for client in clients:
+        registration = registrations.get(client)
+        if registration is None:
+            mismatched.append({"client": client, "reason": "registration_missing"})
+            continue
+        policy = registration.policy
+        if not host_config.daemon_authority_matches_record(
+            record,
+            launch_executable=sources.expected_command,
+            port=registration.port,
+            keyfile=registration.keyfile,
+            expected_game_version=policy.expected_game_version,
+            require_version=policy.require_version,
+            idle_timeout_s=policy.idle_timeout,
+            enable_exec_enforce=policy.enable_exec_enforce,
+            exec_allowlist=policy.exec_allowlist,
+            exec_audit_path=policy.exec_audit_path,
+            auto_spawn_daemon=policy.auto_spawn_daemon,
+            instance_token=policy.instance_token,
+            game_path=policy.game_path,
+        ):
+            mismatched.append({"client": client, "reason": "identity_mismatch"})
+    for item in mismatched:
+        findings.append(
+            _finding(
+                "DAEMON_AUTHORITY_MISMATCH",
+                client=item["client"],
+                reason=item["reason"],
+                remedy=remedy,
+            )
+        )
+    return {
+        "present": True,
+        "ok": not mismatched,
+        "clients": clients,
+        "remedy": remedy if mismatched else None,
+    }
+
+
 def _diagnose(
     sources: DoctorSources,
     *,
@@ -1593,11 +1748,36 @@ def _diagnose(
     step[0] = "registrations"
     findings: list[dict[str, object]] = []
     registrations: dict[str, _Registration] = {}
+    authority_server = (
+        host_config.registration_name_for_state_root(sources.runtime_paths.root.name)
+        or "dayz-mcp"
+    )
+    authority_clients: set[str] | None = None
+    try:
+        current_record = host_config.read_daemon_authority(
+            authority_server,
+            authority_dir=sources.runtime_paths.root / "daemon-authority",
+        )
+    except host_config.HostConfigError:
+        current_record = None
+    if current_record is not None:
+        authority_clients = {str(client) for client in current_record["clients"]}
+    claude_expected = (
+        "claude" in authority_clients
+        if authority_clients is not None
+        else bool(sources.claude_expected)
+    )
+    codex_expected = (
+        "codex" in authority_clients
+        if authority_clients is not None
+        else bool(sources.codex_expected)
+    )
     for platform, source in (
         ("claude", sources.claude_config),
         ("codex", sources.codex_config),
     ):
-        if platform == "codex" and source is None and not sources.codex_expected:
+        expected = claude_expected if platform == "claude" else codex_expected
+        if not expected:
             continue
         if source is None and sources.installed:
             findings.append(
@@ -1607,6 +1787,8 @@ def _diagnose(
                     remedy="dayz-mcp setup --json",
                 )
             )
+            continue
+        if source is None and authority_clients is not None:
             continue
         try:
             registration = _parse_registration(
@@ -1643,6 +1825,8 @@ def _diagnose(
         ):
             findings.append(_finding("CONFIG_MISMATCH", platform="shared"))
 
+    step[0] = "daemon_authority"
+    authority_report = _check_daemon_authority(sources, registrations, findings)
     step[0] = "listeners"
     listeners: dict[int, tuple[int, _Registration]] = {}
     checked_ports: set[int] = set()
@@ -1803,7 +1987,22 @@ def _diagnose(
         )
 
     step[0] = "summary"
-    return _summarize(findings)
+    payload = _summarize(findings)
+    payload["daemon_authority"] = authority_report
+    return payload
+
+
+def _authority_record_exists_for_current_instance() -> bool:
+    from dayz_mcp.instance_context import current_instance_token, registration_name
+
+    try:
+        selected = registration_name(current_instance_token())
+        directory = host_config.daemon_authority_dir(selected)
+    except Exception:
+        return False
+    if directory is None:
+        return False
+    return os.path.lexists(directory / "daemon-authority.json")
 
 
 def _diagnostic_failure(check: str, error: BaseException) -> dict[str, object]:
@@ -1835,6 +2034,7 @@ def execute(
     require_clean: bool = False,
     policy: AccreditedDaemonPolicy | None = None,
     item: str | Path | None = None,
+    policy_path: str | Path | None = None,
 ) -> tuple[dict[str, object], int]:
     step = ["daemon_policy"]
     try:
@@ -1842,7 +2042,14 @@ def execute(
             if type(policy) is not AccreditedDaemonPolicy:
                 raise ValueError("missing_daemon_policy")
             step[0] = "sources"
-            sources = default_sources(policy, item=item)
+            # Forward the policy document only when the operator named one, so
+            # the default call shape stays exactly default_sources(policy, item=item).
+            if policy_path is None:
+                sources = default_sources(policy, item=item)
+            else:
+                sources = default_sources(
+                    policy, item=item, renewal_policy_path=policy_path
+                )
         payload = _diagnose(sources, require_clean=require_clean, step=step)
     except Exception as error:
         return _diagnostic_failure(step[0], error), 2
@@ -1866,6 +2073,18 @@ def render_human(payload: dict[str, object]) -> str:
                 if isinstance(message, str) and message:
                     line += f": {message}"
             lines.append(line)
+            policy = finding.get("renewal_policy")
+            if isinstance(policy, dict) and policy.get("path"):
+                # Which document, and which bytes of it, the renewal compared:
+                # the same report the JSON carries, on one more line, so a
+                # human does not have to rerun with --json to see it (1213).
+                lines.append(
+                    "    renewal policy: {path} (sha256 {sha256}, source {source})".format(
+                        path=policy.get("path"),
+                        sha256=policy.get("sha256") or "unreadable",
+                        source=policy.get("source"),
+                    )
+                )
     if payload.get("error"):
         line = "[ERROR] diagnostic_failure"
         cause = " ".join(
@@ -1901,6 +2120,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--instance", default="")
     parser.add_argument("--game-path", default="")
     parser.add_argument("--item", default=None)
+    parser.add_argument(
+        "--policy",
+        default=None,
+        help=(
+            "Launcher policy document the renewal diagnosis compares "
+            "(default: DAYZ_MCP_LAUNCHER_POLICY, then the host policy)"
+        ),
+    )
     raw = list(sys.argv[1:] if argv is None else argv)
     args = None
     selection_error: InstanceSelectionError | None = None
@@ -1928,8 +2155,18 @@ def main(argv: list[str] | None = None) -> int:
         policy = daemon_policy.load_daemon_policy(args.daemon_policy)
     except Exception as error:
         elsewhere_payload: dict[str, object] | None = None
-        if isinstance(error, host_config.HostConfigError) and (
-            installed_venv_root(__file__) is not None
+        # An authority failure is diagnosed from the record first: a record
+        # (or an invalid record path, such as a junction where the file
+        # cannot even be seen) owns the diagnosis, so an unchosen client's
+        # stale entry cannot turn it into REGISTRATION_POINTS_ELSEWHERE.
+        authority_failure = isinstance(error, host_config.HostConfigError) and (
+            str(error) == "daemon_authority_invalid"
+            or _authority_record_exists_for_current_instance()
+        )
+        if (
+            not authority_failure
+            and isinstance(error, host_config.HostConfigError)
+            and installed_venv_root(__file__) is not None
         ):
             try:
                 elsewhere_payload = _registration_elsewhere_payload(item=args.item)
@@ -1937,17 +2174,53 @@ def main(argv: list[str] | None = None) -> int:
                 elsewhere_payload = None
         if elsewhere_payload is not None:
             payload, exit_code = elsewhere_payload, 1
+        elif authority_failure:
+            # The authority record is present but the policy could not be
+            # loaded from it (corrupt, open ACL, or registrations diverging
+            # from the record). Diagnose anyway so the DAEMON_AUTHORITY_*
+            # finding and its remedy reach the operator instead of a bare
+            # diagnostic_failure.
+            try:
+                source_kwargs: dict[str, object] = {}
+                if args.item is not None:
+                    source_kwargs["item"] = args.item
+                if args.policy is not None:
+                    source_kwargs["renewal_policy_path"] = args.policy
+                sources = default_sources(None, **source_kwargs)  # type: ignore[arg-type]
+                payload, exit_code = execute(
+                    sources=sources, require_clean=args.require_clean
+                )
+            except Exception:
+                payload, exit_code = _diagnostic_failure("daemon_policy", error), 2
         else:
             payload, exit_code = _diagnostic_failure("daemon_policy", error), 2
     else:
         # execute() turns every exception into its own diagnostic_failure.
-        if args.item is None:
+        # The item and the policy document are forwarded only when given, so
+        # the plain --daemon-policy invocations keep their exact call shape.
+        if args.item is None and args.policy is None:
             payload, exit_code = execute(
-                require_clean=args.require_clean, policy=policy
+                require_clean=args.require_clean,
+                policy=policy,
+            )
+        elif args.policy is None:
+            payload, exit_code = execute(
+                require_clean=args.require_clean,
+                policy=policy,
+                item=args.item,
+            )
+        elif args.item is None:
+            payload, exit_code = execute(
+                require_clean=args.require_clean,
+                policy=policy,
+                policy_path=args.policy,
             )
         else:
             payload, exit_code = execute(
-                require_clean=args.require_clean, policy=policy, item=args.item
+                require_clean=args.require_clean,
+                policy=policy,
+                item=args.item,
+                policy_path=args.policy,
             )
     print(render_json(payload) if args.json else render_human(payload))
     return exit_code

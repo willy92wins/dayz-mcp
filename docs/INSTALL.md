@@ -2,8 +2,10 @@
 
 DayZ-MCP runs on Windows, next to the game it drives. This page is the
 reference: the steps, what the installer does, and the host problems that fail
-closed. The short version is [QUICKSTART.md](../QUICKSTART.md); an AI agent can
-follow [llms-install.md](../llms-install.md).
+closed. The user install — Workshop item plus the v1.6 release wheel, finished
+with `dayz-mcp setup --json` — is [llms-install.md](../llms-install.md); the
+short version is [QUICKSTART.md](../QUICKSTART.md). The clone path described
+below is the development install.
 
 ## What you need
 
@@ -15,6 +17,9 @@ follow [llms-install.md](../llms-install.md).
   installer registers whichever you have. A host with only Codex registers and
   then stops at startup: the daemon's provenance check still requires a Claude
   Code registration (see "Partial registrations and the provenance gate" below).
+  The installed wheel path (`dayz-mcp setup`) requires Claude Code today and
+  does not support a Codex-only host yet; see
+  [llms-install.md](../llms-install.md).
 - A DayZ server you are allowed to run mods on. The daemon binds `127.0.0.1`
   only and sits on the same machine as the game it drives — there is no remote
   mode and no multi-user mode, by design. The reference deployment is a local
@@ -45,10 +50,11 @@ machine, run those installers yourself first.
 
 ## Install from a clone
 
-An AI agent can follow [llms-install.md](../llms-install.md), which still
-installs from a clone (the v1.6 GitHub release already carries the wheel and
-`dayz-mcp-requirements.txt`; the guide does not use them yet). The rest of this
-section is that clone path.
+This is the development path: the Python environment is built from the checkout
+and the addon is packed from `addon/`. The user path does not need a clone:
+subscribe to the Workshop item, install the release wheel with `uv`, and finish
+with `dayz-mcp setup --json`, as in [llms-install.md](../llms-install.md). The
+rest of this section is the clone path.
 
 ```powershell
 cd tools
@@ -156,6 +162,50 @@ you add `--allow-option-removal`. `.\install-mcp.ps1 -Register` only adds
 `dayz-mcp` when the selected clients do not already have it, and that path
 never removes a name. If one of them does, the check cannot be read, or the
 name appears before the add, the script stops.
+
+### Pack and load the addon from the clone
+
+The addon source is `addon/` in the checkout. DayZ Tools resolve it through `P:\`,
+and `$PBOPREFIX$` is read relative to it; point `P:` at the folder that contains
+`addon`:
+
+```powershell
+subst P: "C:\path\to\the\clone"
+```
+
+Pack it into `<DayZ>\!Workshop\@DayZ_MCP\Addons\DayZ_MCP.pbo`. Set
+`DAYZ_TOOLS_PATH` if DayZ Tools are not under `C:\Program Files (x86)`; the script
+names every path it tried before failing. It packs the git-tracked `addon/` of the
+commit named by `-Ref` (default `HEAD`) through a stage folder under
+`P:\temp\dayz-pack-stage`, so commit first: uncommitted edits and untracked files
+are not packed. `-Source <folder>` packs a plain folder instead and copies every
+file except editor backups and Markdown:
+
+```powershell
+.\pack-addon.ps1 -ModName DayZ_MCP
+```
+
+If AddonBuilder logs `[ERROR]: DayZ Tools path is unknown, Steam must be running
+or specify -toolsDirectory.` and exits 0 without writing the PBO, add
+`-toolsDirectory=<DayZ Tools folder>` (the folder containing
+`Bin\AddonBuilder\AddonBuilder.exe`); writing the
+`HKCU\Software\Bohemia Interactive\Dayz Tools` registry key does not fix this on
+its own. `pack-addon.ps1` passes `-toolsDirectory` itself, so packing works from
+a session that cannot see a running Steam (SSH, a service, another logon session).
+
+Load the PBO with `-mod=<DayZ>\!Workshop\@DayZ_MCP` on the existing server command
+line; nothing else changes. Retail works for everything here; `DayZDiag_x64.exe`
+is only needed for `-filePatching`. If the path contains spaces (the default Steam
+location does), quote **the whole argument**:
+`"-mod=C:\Program Files (x86)\Steam\steamapps\common\DayZ\!Workshop\@DayZ_MCP"`.
+To load the addon only on the server, see [SERVERMOD.md](SERVERMOD.md)
+(`-serverMod=`). The Visual C++ runtimes AddonBuilder needs are listed under
+"What you need" above.
+
+The optional paired installer under "Choose the setup" also installs the
+[DayZ Modding Knowledge Pack](https://github.com/willy92wins/DayZ-Modding-Knowledge-Pack)
+by default; pass `-SkipKnowledgePack` to opt out. The same clone steps, in short
+form, are in [QUICKSTART.md](../QUICKSTART.md).
 
 ## Run modes
 

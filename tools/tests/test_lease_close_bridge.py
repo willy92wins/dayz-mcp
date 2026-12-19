@@ -1333,6 +1333,9 @@ class LeaseCloseCensusTests(unittest.TestCase):
             def MCPStanceActiveNow(self):
                 return state["stance"]
 
+            def MCPStanceCancelDebtNow(self):
+                return bool(flags.get("stance_debt", False))
+
             def GetActionManager(self):
                 return _Mgr()
 
@@ -1410,6 +1413,7 @@ class LeaseCloseCensusTests(unittest.TestCase):
             ({"jobs": ("spawn",)}, "jobs", "residue"),
             ({"flags": {"move": True}}, "move_copy", "residue"),
             ({"flags": {"stance": True}}, "stance_copy", "residue"),
+            ({"flags": {"stance_debt": True}}, "stance_copy", "unverified"),
             ({"flags": {"weapon": True}}, "weapon", "residue"),
             ({"flags": {"bots": True}}, "bots", "residue"),
             ({"flags": {"survivor_drive": True}}, "survivor_drive", "residue"),

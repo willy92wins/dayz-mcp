@@ -180,6 +180,9 @@ def _minimal_args(cmd: str) -> dict:
         return {"loadout_items": [], "uid": "player-1"}
     if cmd == "inventory_move":
         return {"item_object_id": 1, "op": "to_hands", "uid": "player-1"}
+    if cmd == "weapon_load":
+        # uid is the whole required argument; magazine and ammo are optional.
+        return {"uid": "player-1"}
     if cmd == "world_spawn_batch":
         return {"items": [{"type": "Item", "pos": [0.0, 0.0, 0.0], "flags": 0, "rotation": 0}]}
     if cmd in {"scene_entities", "scene_clear"}:

@@ -20,7 +20,26 @@ else:
     fcntl = None  # type: ignore[assignment]
 
 
-INBOX_DIR = Path(os.environ["LOCALAPPDATA"]) / "DayZ_MCP" / "inbox"
+def _localappdata_root() -> str:
+    """LOCALAPPDATA root without initializing Windows APIs on POSIX.
+
+    Windows keeps the direct read (missing LOCALAPPDATA is a KeyError). On
+    POSIX resolve the same fallback linux_compat.install() would install, but
+    without mutating os.environ.
+    """
+    if os.name == "nt":
+        return os.environ["LOCALAPPDATA"]
+    current = os.environ.get("LOCALAPPDATA", "").strip()
+    if not current:
+        xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+        if xdg_state and os.path.isabs(xdg_state):
+            current = xdg_state
+        else:
+            current = os.path.join(os.path.expanduser("~"), ".local", "state")
+    return current
+
+
+INBOX_DIR = Path(_localappdata_root()) / "DayZ_MCP" / "inbox"
 
 
 def inbox_directory() -> Path:
@@ -30,7 +49,7 @@ def inbox_directory() -> Path:
     token = current_instance_token()
     if token is None:
         return INBOX_DIR
-    return Path(os.environ["LOCALAPPDATA"]) / state_root_name(token) / "inbox"
+    return Path(_localappdata_root()) / state_root_name(token) / "inbox"
 
 
 FEEDBACK_PATH = INBOX_DIR / "feedback.jsonl"

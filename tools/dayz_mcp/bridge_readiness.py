@@ -517,6 +517,8 @@ SERVER_CAPABILITY_BITS: tuple[str, ...] = (
     "players_kinematics",
     "players_los_cone",
     "loot_los_cone",
+    # Issue #547: the server-side load and chamber. Appended, never reordered.
+    "weapon_load",
 )
 CLIENT_CAPABILITY_BITS: tuple[str, ...] = (
     "action_cursor",
@@ -723,6 +725,7 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
         "vehicle_enter": "vehicle_enter",
         "vehicle_prepare_fixture": "vehicle_prepare_fixture",
         "weapon_state": "weapon_state",
+        "weapon_load": "weapon_load",
         "action_cursor_ids": None,
         "world_spawn": "world_spawn",
         "world_spawn_batch": None,  # sent by world_spawn with items

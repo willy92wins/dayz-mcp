@@ -62,7 +62,7 @@ EXPECTED_SERVER_CAPS = (
     "player_teleport,players_kinematics,players_los_cone,players_visibility,query_all_players,query_get_in_condition,query_player_state,"
     "scene_clear,scene_entities,scene_raycast,server_perf,surface_query,survivor_drive,"
     "survivor_drive_release,telemetry_read,vehicle_door,vehicle_enter,vehicle_prepare_fixture,"
-    "weapon_state,world_spawn,world_spawn_batch,world_time_get,world_time_set,world_weather_set"
+    "weapon_load,weapon_state,world_spawn,world_spawn_batch,world_time_get,world_time_set,world_weather_set"
 )
 EXPECTED_CLIENT_CAPS = (
     "action_cursor,action_hold,action_hold_cancel,action_use,action_use_component,action_use_door,"

@@ -318,11 +318,15 @@ class ClassifyTest(unittest.TestCase):
         self.assertFalse(verdict["renewable"])
 
     def test_a_journal_row_from_another_manifest_does_not_count(self) -> None:
+        # Rows bound to another seal are not a baseline for this one: the
+        # refusal is "nothing was observed here", not "this file is missing
+        # from a baseline that exists" (1213).
         self.fixture.drift("game.exe")
         verdict = _classify(
             self.fixture, journal=self.fixture.journal(manifest="99" * 32)
         )
-        self.assertEqual(verdict["reason"], "signer_unknown")
+        self.assertEqual(verdict["reason"], "no_signer_baseline")
+        self.assertFalse(verdict["renewable"])
 
     def test_a_file_that_moves_between_two_reads_is_volatile(self) -> None:
         self.fixture.drift("game.exe")
@@ -483,21 +487,29 @@ class ClassifyTest(unittest.TestCase):
                 "launcher.cpp": _sha(b"launcher"),
             },
         }
-        self.assertIsNone(renewal._default_build_contract(contract, tools))
+        self.assertEqual(renewal._default_build_contract(contract, tools), [])
         (tools / "build_native_launcher.py").write_bytes(b"builder-2")
         self.assertEqual(
-            renewal._default_build_contract(contract, tools), "builder_changed"
+            renewal._default_build_contract(contract, tools), ["builder_changed"]
         )
         (tools / "build_native_launcher.py").write_bytes(b"builder")
         (tools / "dependency-lock.json").write_bytes(b"lock-2")
         self.assertEqual(
             renewal._default_build_contract(contract, tools),
-            "dependency_lock_changed",
+            ["dependency_lock_changed"],
         )
         (tools / "dependency-lock.json").write_bytes(b"lock")
         (src / "launcher.cpp").write_bytes(b"launcher-2")
         self.assertEqual(
-            renewal._default_build_contract(contract, tools), "sources_changed"
+            renewal._default_build_contract(contract, tools), ["sources_changed"]
+        )
+        # Both at once: the builder rebuilt AND the C++ moved. Reporting only
+        # the first hid the second deploy (1213).
+        (tools / "build_native_launcher.py").write_bytes(b"builder-2")
+        (src / "app_main.py").write_bytes(b"app-main-2")
+        self.assertEqual(
+            renewal._default_build_contract(contract, tools),
+            ["builder_changed", "sources_changed"],
         )
 
 

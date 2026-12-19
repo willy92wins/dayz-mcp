@@ -50,7 +50,19 @@ class _FILE_ID_INFO(ctypes.Structure):
     ]
 
 
-_kernel32 = bind_common_kernel32()
+class _LazyKernel32:
+    """Resolve kernel32 on first use, after a POSIX import (fails closed)."""
+
+    def __init__(self) -> None:
+        self._bound = None
+
+    def __getattr__(self, name: str):
+        if self._bound is None:
+            self._bound = bind_common_kernel32()
+        return getattr(self._bound, name)
+
+
+_kernel32 = bind_common_kernel32() if os.name == "nt" else _LazyKernel32()
 
 # Windows pins every directory through a CreateFileW handle and compares
 # GetFinalPathNameByHandleW and FILE_ID_INFO. Elsewhere the same walk uses an

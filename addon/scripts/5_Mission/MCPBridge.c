@@ -118,14 +118,14 @@ class MCPBridge : Managed
 	// sent on the poll: the poll sends SERVER_CAPABILITIES_MASK instead.
 	// Short literals joined by + (the vanilla form for a const string built from
 	// pieces); the longest single literal in the vanilla scripts is about 240 chars.
-	protected const string SERVER_CAPABILITIES = "action_cursor_ids,bot_start,bot_stop,entities_query,exec_enforce,hands_attach,hands_take,infected_drive,inventory_attach,inventory_give,inventory_move," + "lease_close,loadout_apply,loadout_clear,loadout_get,loot_los_cone,nav_path_query,notify_players,object_anim,object_delete,object_doors,object_inspect," + "object_resolve,object_set_health,player_godmode,player_heal,player_kill,player_set_stance,player_teleport," + "players_kinematics,players_los_cone,players_visibility,query_all_players,query_get_in_condition,query_player_state," + "scene_clear,scene_entities,scene_raycast,server_perf,surface_query,survivor_drive,survivor_drive_release," + "telemetry_read,vehicle_door,vehicle_enter,vehicle_prepare_fixture,weapon_state,world_spawn," + "world_spawn_batch,world_time_get,world_time_set,world_weather_set";
+	protected const string SERVER_CAPABILITIES = "action_cursor_ids,bot_start,bot_stop,entities_query,exec_enforce,hands_attach,hands_take,infected_drive,inventory_attach,inventory_give,inventory_move," + "lease_close,loadout_apply,loadout_clear,loadout_get,loot_los_cone,nav_path_query,notify_players,object_anim,object_delete,object_doors,object_inspect," + "object_resolve,object_set_health,player_godmode,player_heal,player_kill,player_set_stance,player_teleport," + "players_kinematics,players_los_cone,players_visibility,query_all_players,query_get_in_condition,query_player_state," + "scene_clear,scene_entities,scene_raycast,server_perf,surface_query,survivor_drive,survivor_drive_release," + "telemetry_read,vehicle_door,vehicle_enter,vehicle_prepare_fixture,weapon_load,weapon_state,world_spawn," + "world_spawn_batch,world_time_get,world_time_set,world_weather_set";
 	// Compact announcement sent on every poll as cm=<epoch>.<hex>: the census
 	// above as a bitmask. Bit order is bridge_readiness.SERVER_CAPABILITY_BITS
 	// in tools/dayz_mcp/bridge_readiness.py (append only, never reorder);
 	// bit i set means the census name at index i is dispatched. Precomputed:
 	// no runtime code computes it, and the tests tie it bit for bit to
 	// SERVER_CAPABILITIES and to Dispatch().
-	protected const string SERVER_CAPABILITIES_MASK = "1.fffffffffffff";
+	protected const string SERVER_CAPABILITIES_MASK = "1.1fffffffffffff";
 	// Arg-contract hash (fb-20260924-235528-0878). 16-hex sha256 prefix of the
 	// canonical server arg contract; must equal EXPECTED_SERVER_ARG_CONTRACT_HASH
 	// in tools/dayz_mcp/server.py. Announced as poll ach= so a stale PBO that
@@ -181,6 +181,11 @@ class MCPBridge : Managed
 	protected int m_Tick;
 	protected int m_TickPollSent;
 	protected int m_TickPollCallback;
+	// 550: this server session's id, answered by query_all_players next to the
+	// presence census and the server clock. One draw per script load (0 until
+	// the first answer), so it stays the same while this server runs and
+	// differs after a restart. Nothing of a player's identity goes into it.
+	protected static int s_ServerSessionId;
 	protected bool m_PollInFlight;
 	// Empty poll that stayed in flight long enough for the daemon to have held it.
 	protected bool m_RepollNow;
@@ -799,7 +804,13 @@ class MCPBridge : Managed
 		}
 		else if (command.cmd == "query_all_players")
 		{
+			// 550: presence, the server's own clock and this session's id in
+			// the same result, so a client driver can bind itself to a server
+			// from one answer. GetGame().GetTime() is the server's ms counter,
+			// not the daemon's _server.t_* (loopback.py, Python clock).
 			result.players = BuildAllPlayers();
+			result.server_time_ms = GetGame().GetTime();
+			result.server_id = ServerSessionId();
 			result.ok = true;
 		}
 		else if (command.cmd == "world_spawn")
@@ -972,6 +983,10 @@ class MCPBridge : Managed
 		else if (command.cmd == "weapon_state")
 		{
 			postNow = DispatchWeaponState(command, result);
+		}
+		else if (command.cmd == "weapon_load")
+		{
+			postNow = DispatchWeaponLoad(command, result);
 		}
 		else if (command.cmd == "action_cursor_ids")
 		{
@@ -3437,6 +3452,299 @@ class MCPBridge : Managed
 			i = i + 1;
 		}
 		return state;
+	}
+
+	// Server mutation (issue #547): leave the weapon a player holds loaded and
+	// chambered. SpawnAttachedMagazine and FillChamber are vanilla
+	// (weapon_base.c:791, :949), but neither does the whole job on its own: the
+	// spawn fills no magazine outside QUANTITY_RNG (:824) and chambers only
+	// under CHAMBER (:838-843), and CreateAttachmentEx, which loadout_apply and
+	// inventory_give use (CreateLoadoutItem, DispatchInventoryAttach), does
+	// neither. That is the empty chamber weapon_fire then refuses with
+	// (MCP_Weapon.c FireRefusal, :574-577). So this handler attaches with NONE,
+	// sets the count with ServerSetAmmoCount (magazine.c:70) and chambers with
+	// FillChamber, whose Synchronize (weapon_base.c:1001) is what the owner's
+	// client copy reads. Two states would make that a lie, so both are handled
+	// before the fill: a spent casing, which IsChamberEmpty counts as full and
+	// blocks FillSpecificChamber (:1008), is ejected with the fire cycle's own
+	// PopCartridgeFromChamber, and an explicit ammo=0 pops a live round out of
+	// the chamber, because a round left there still fires. A weapon with no
+	// magazine slot (a direct-load Izh18) has only the chamber, which is what
+	// FillChamber with "" fills. Every refusal before a change is ok=false and
+	// names the reason; the one failure after the magazine did change keeps
+	// ok=true, because the read-back is the only thing that says what happened.
+	protected bool DispatchWeaponLoad(MCPCommand command, MCPResult result)
+	{
+		if (!command.args)
+		{
+			result.ok = false;
+			result.error = "bad_args";
+			return true;
+		}
+
+		if (command.args.ammo_set && command.args.ammo < 0)
+		{
+			result.ok = false;
+			result.error = "bad_args";
+			return true;
+		}
+
+		string playerError = "";
+		PlayerBase player = ResolvePlayer(command.args, playerError);
+		if (!player)
+		{
+			result.ok = false;
+			result.error = playerError;
+			return true;
+		}
+
+		// The item the server's player holds, which is the copy weapon_fire
+		// runs its own checks on (MCP_Weapon.c FireRefusal).
+		Weapon_Base weapon = Weapon_Base.Cast(player.GetEntityInHands());
+		if (!weapon || weapon.GetMuzzleCount() < 1)
+		{
+			result.ok = false;
+			result.error = "no_weapon_in_hands";
+			return true;
+		}
+
+		// The muzzle weapon_state reports as current and weapon_fire fires
+		// from; FillChamber fills the rest (weapon_base.c:971-993).
+		int muzzle = weapon.GetCurrentMuzzle();
+		if (muzzle < 0)
+		{
+			muzzle = 0;
+		}
+
+		bool created = false;
+		bool loaded = false;
+		// An ammo=0 that could not take the round out: the magazine count did
+		// change, so this is named in the receipt and not a refusal.
+		bool chamberClearFailed = false;
+		// A direct-load weapon (Izh18: chamberSize 1, magazines[] = {}): no
+		// magazine slot and nothing to attach, so FillChamber is the whole load.
+		bool directLoad = false;
+		string magazineType = command.args.magazine;
+		Magazine magazine = null;
+
+		if (weapon.HasInternalMagazine(-1))
+		{
+			// A weapon that loads through an internal magazine (weapon.c:106)
+			// has no magazine class and no settable round count, so a magazine
+			// or a count named for one cannot be honoured: refuse before
+			// touching it instead of ignoring either.
+			if (magazineType != "" || command.args.ammo_set)
+			{
+				result.ok = false;
+				result.error = "internal_magazine";
+				return true;
+			}
+
+			if (!weapon.IsInternalMagazineFull(muzzle))
+			{
+				weapon.FillInnerMagazine("", WeaponWithAmmoFlags.NONE);
+				// FillInnerMagazine returns "did something", which counts an
+				// attempted push: read the counter that actually holds the
+				// rounds instead (weapon.c:113).
+				loaded = weapon.GetInternalMagazineCartridgeCount(muzzle) > 0;
+				if (!loaded)
+				{
+					// Nothing was added, so nothing changed: a refusal, not an
+					// ok reply that leaves the chamber empty without saying why.
+					result.ok = false;
+					result.error = "magazine_fill_failed";
+					return true;
+				}
+			}
+			else
+			{
+				loaded = weapon.GetInternalMagazineCartridgeCount(muzzle) > 0;
+			}
+		}
+		else
+		{
+			magazine = weapon.GetMagazine(muzzle);
+			if (magazine)
+			{
+				// An attached magazine is never swapped, so naming another
+				// type is a refusal and not a replacement.
+				if (magazineType != "" && magazine.GetType() != magazineType)
+				{
+					result.ok = false;
+					result.error = "magazine_mismatch";
+					return true;
+				}
+
+				magazineType = magazine.GetType();
+			}
+			else
+			{
+				// Nothing attached. No magazine type registered either means
+				// a direct-load weapon (Izh18: chamberSize 1, magazines[] =
+				// {}), which vanilla loads through FillChamber alone
+				// (weapon_base.c:778). There is nothing to attach there, so a
+				// magazine or a count named for one is refused instead of
+				// reaching CreateAttachment and failing as attach_failed.
+				if (weapon.GetMagazineTypeCount(0) == 0)
+				{
+					if (magazineType != "" || command.args.ammo_set)
+					{
+						result.ok = false;
+						result.error = "no_magazine_slot";
+						return true;
+					}
+
+					directLoad = true;
+					loaded = true;
+				}
+				else
+				{
+					if (magazineType == "")
+					{
+						// Highest capacity, the one MAX_CAPACITY_MAG picks
+						// (weapon_base.c:803-804), and not the random one.
+						magazineType = weapon.GetMaxMagazineTypeName(0);
+					}
+
+					if (magazineType == "")
+					{
+						result.ok = false;
+						result.error = "no_magazine_slot";
+						return true;
+					}
+
+					if (!GetGame().ConfigIsExisting("CfgMagazines " + magazineType))
+					{
+						result.ok = false;
+						result.error = "unknown_magazine";
+						return true;
+					}
+				}
+			}
+
+			if (!directLoad)
+			{
+				// The capacity inventory_give already validates against
+				// (DispatchInventoryGive), read before anything is created.
+				int capacity = GetGame().ConfigGetInt("CfgMagazines " + magazineType + " count");
+				if (magazine)
+				{
+					capacity = magazine.GetAmmoMax();
+				}
+
+				if (capacity < 1)
+				{
+					result.ok = false;
+					result.error = "unknown_magazine";
+					return true;
+				}
+
+				int wanted = capacity;
+				if (command.args.ammo_set)
+				{
+					wanted = command.args.ammo;
+					if (wanted > capacity)
+					{
+						result.ok = false;
+						result.error = "ammo_above_capacity";
+						return true;
+					}
+				}
+
+				if (!magazine)
+				{
+					// NONE carries neither CHAMBER (:838) nor QUANTITY_RNG (:824),
+					// so the count set just below is the only one it ever has.
+					// Null means CreateAttachment created nothing (:809-814).
+					magazine = weapon.SpawnAttachedMagazine(magazineType, WeaponWithAmmoFlags.NONE);
+					if (!magazine)
+					{
+						result.ok = false;
+						result.error = "magazine_attach_failed";
+						return true;
+					}
+
+					created = true;
+				}
+
+				// A count of 0 (an explicit ammo=0) is a request for an empty
+				// magazine, and chambers nothing.
+				magazine.ServerSetAmmoCount(wanted);
+				loaded = wanted > 0;
+				if (command.args.ammo_set && wanted == 0 && !weapon.IsChamberEmpty(muzzle))
+				{
+					// ammo=0 promises nothing left to fire: a round already in
+					// the chamber, live or spent, is removed, or the weapon still
+					// fires after an ok reply that said the magazine was empty.
+					float poppedDamage;
+					string poppedType;
+					weapon.PopCartridgeFromChamber(muzzle, poppedDamage, poppedType);
+					if (weapon.IsChamberEmpty(muzzle))
+					{
+						// The pop is the change: FSM and the owner's copy learn
+						// it the way FillChamber tells them (:999-1001).
+						weapon.RandomizeFSMState();
+						weapon.Synchronize();
+					}
+					else
+					{
+						chamberClearFailed = true;
+					}
+				}
+			}
+		}
+
+		if (loaded)
+		{
+			// A spent casing counts as a full chamber to IsChamberEmpty and
+			// blocks the fill (FillSpecificChamber returns false on a
+			// non-empty chamber, weapon_base.c:1008), so the fire cycle's own
+			// eject goes first; without it the round never goes in and the
+			// read-back would call a casing chambered.
+			if (weapon.IsChamberFiredOut(muzzle))
+			{
+				float spentDamage;
+				string spentType;
+				weapon.PopCartridgeFromChamber(muzzle, spentDamage, spentType);
+			}
+
+			// The magazine classname converts to its ammo type (:962); "" lets
+			// vanilla pick a chamberable one (:967).
+			weapon.FillChamber(magazineType, WeaponWithAmmoFlags.CHAMBER);
+		}
+
+		// A fired-out chamber is not a loaded one: FireRefusal refuses it with
+		// chamber_fired_out (MCP_Weapon.c:577).
+		bool chambered = !weapon.IsChamberEmpty(muzzle) && !weapon.IsChamberFiredOut(muzzle);
+		result.type = weapon.GetType();
+		result.classname = "";
+		if (magazine)
+		{
+			result.classname = magazine.GetType();
+		}
+
+		result.magazine_created = created;
+		result.chambered = chambered;
+		result.found = true;
+		result.weapon_state = BuildWeaponState(weapon);
+		result.ok = true;
+		result.error = "";
+		if (loaded && !chambered)
+		{
+			// The magazine did change, so this is not a refusal before the
+			// world: the read-back above says what changed and what did not.
+			// A direct-load weapon that took no round lands here too.
+			result.error = "chamber_failed";
+		}
+		if (chamberClearFailed)
+		{
+			// The magazine is empty but the round stayed in the chamber: the
+			// count did change, so the receipt names what is left, and the
+			// read-back still shows chambered.
+			result.error = "chamber_not_emptied";
+		}
+
+		return true;
 	}
 
 	protected bool DispatchNotifyPlayers(MCPCommand command, MCPResult result)
@@ -10480,6 +10788,7 @@ class MCPBridge : Managed
 		bool weaponActive = false;
 		bool lookActive = false;
 		bool stanceActive = false;
+		bool stanceDebt = false;
 		bool holdActive = false;
 		m_Players.Clear();
 		GetGame().GetPlayers(m_Players);
@@ -10519,6 +10828,10 @@ class MCPBridge : Managed
 				{
 					stanceActive = true;
 				}
+				if (player.MCPStanceCancelDebtNow())
+				{
+					stanceDebt = true;
+				}
 
 				// §2.7 step 3: census only, no new interrupt from the server.
 				ActionManagerServer holdManager = ActionManagerServer.Cast(player.GetActionManager());
@@ -10534,7 +10847,14 @@ class MCPBridge : Managed
 		AddCloseEntry(census, "survivor_drive", MCPSurvivorDrive.LeaseCloseBusy(), "survivor_drive");
 		AddCloseEntry(census, "move_copy", moveActive, "move_copy");
 		AddCloseEntry(census, "look_copy", lookActive, "look_copy");
-		AddCloseEntry(census, "stance_copy", stanceActive, "stance_copy");
+		if (stanceActive)
+		{
+			AddCloseEntry(census, "stance_copy", true, "stance_copy");
+		}
+		else
+		{
+			AddCloseDebt(census, "stance_copy", stanceDebt, "stance_copy");
+		}
 		AddCloseEntry(census, "weapon", weaponActive, "weapon");
 		AddCloseEntry(census, "action_hold", holdActive, "action_hold");
 		bool jobsActive = false;
@@ -10778,6 +11098,19 @@ class MCPBridge : Managed
 		closeJob.deadline_s = m_ElapsedS + 25.0;
 		m_Jobs.Insert(closeJob.id, closeJob);
 		return false;
+	}
+
+	// 550: the id query_all_players reports as server_id. One random draw per
+	// script load, 1..int.MAX-1: constant while this server runs, different
+	// after a restart, and derived from nothing a player owns. It is never
+	// logged with a player's identity.
+	protected int ServerSessionId()
+	{
+		if (s_ServerSessionId == 0)
+		{
+			s_ServerSessionId = Math.RandomIntInclusive(1, int.MAX - 1);
+		}
+		return s_ServerSessionId;
 	}
 
 	protected array<ref MCPAllPlayer> BuildAllPlayers()

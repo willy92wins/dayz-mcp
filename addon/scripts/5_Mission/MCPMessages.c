@@ -260,6 +260,11 @@ class MCPArgs
 	// absent key arrives as, leaves it as created (see the class comment).
 	int ammo;
 	bool ammo_set;
+	// weapon_load (#547): the magazine to attach, a classname. Empty takes the
+	// weapon's own highest-capacity one (GetMaxMagazineTypeName, weapon.c:274).
+	// ammo and ammo_set above carry the round count to leave in it, and 0 is
+	// an answer: an empty magazine and nothing chambered.
+	string magazine;
 	// F3.6 object_inspect — memory-point / bounding_center names
 	ref array<string> want;
 	// anim_timeline: animation source names read from the item in hands.
@@ -1851,6 +1856,16 @@ class MCPResult
 	int tick_poll_sent;
 	int tick_poll_callback;
 	int tick_dispatch;
+	// 550: query_all_players answers operator presence, the server's own
+	// clock and this session's id in ONE result. server_time_ms is
+	// GetGame().GetTime() read in that dispatch (ms since the engine
+	// started, not the Python clock). server_id is 1..int.MAX-1, drawn once
+	// per script load and constant for the life of the server; no player
+	// identity, uid or name enters it. Unassigned on other commands, whose
+	// results the daemon prunes both keys from (result_prune.py), so their
+	// default 0 is never an answer there.
+	int server_time_ms;
+	int server_id;
 	// F3.1 surface_query — y is SurfaceGetType's return (surface hit Y + out type).
 	float y;
 	ref array<float> normal;
@@ -1913,6 +1928,13 @@ class MCPResult
 	bool accepted;
 	bool confirmed;
 	ref MCPWeaponState weapon_state;
+	// weapon_load (#547): magazine_created is true when this call attached the
+	// magazine; a retry attaches none and only sets its count. chambered is
+	// true when the current muzzle holds a round once it ran. Both false are
+	// answers on weapon_load, and the unassigned default on every other
+	// command.
+	bool magazine_created;
+	bool chambered;
 	// input_describe. Unassigned on other commands.
 	ref MCPInputDescribe input_describe;
 	// object_doors. Unassigned on other commands.
