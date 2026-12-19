@@ -415,14 +415,16 @@ class Fixture:
         path.write_bytes(raw)
         return path
 
-    def reseal_current(self, *, policy: Path | None = None) -> str:
-        """Reseal the manifest from the externals as they are NOW.
+    def reseal_at(
+        self, root: Path, *, policy: Path | None = None
+    ) -> str:
+        """Reseal the closure manifest of ``root`` from the externals as they are NOW.
 
         What a real build publishes: it records the bytes it finds, it does not
         write them. ``policy`` swaps the two document hashes, which is how a
         policy edited while the build ran shows up in the published manifest.
         """
-        manifest = json.loads((self.root / "closure-manifest.json").read_bytes())
+        manifest = json.loads((root / "closure-manifest.json").read_bytes())
         entries = manifest["entries"]
         assert isinstance(entries, list)
         for item in entries:
@@ -441,9 +443,30 @@ class Fixture:
             manifest["request_policy_sha256"] = _sha(request_policy)
             manifest["worker_runtime_sha256"] = _sha(worker_runtime)
         raw = _canonical(manifest)
-        (self.root / "closure-manifest.json").write_bytes(raw)
+        (root / "closure-manifest.json").write_bytes(raw)
         self.manifest_sha = _sha(raw)
         return self.manifest_sha
+
+    def reseal_current(self, *, policy: Path | None = None) -> str:
+        """Reseal the active fixture bundle (see ``reseal_at``)."""
+        return self.reseal_at(self.root, policy=policy)
+
+    def candidate_at(self, destination: Path) -> Path:
+        """A copy of the active bundle at ``destination``, as a build would publish."""
+        shutil.copytree(self.root, destination)
+        # The real bundle carries the PE and the two policy documents; the
+        # lightweight renewal fixture only needs the manifest. A staging build
+        # copy gets placeholders so the builder's artifact fingerprint can read
+        # every member it names.
+        for name, placeholder in (
+            ("dayz-test-launcher.exe", b"MZ placeholder\n"),
+            ("request-policy.json", b"{}\n"),
+            ("worker-runtime.json", b"{}\n"),
+        ):
+            path = destination / name
+            if not path.exists():
+                path.write_bytes(placeholder)
+        return destination
 
     # -- journals ---------------------------------------------------------
 

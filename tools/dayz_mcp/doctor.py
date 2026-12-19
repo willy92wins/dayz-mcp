@@ -708,6 +708,12 @@ def _renewal_diagnosis(
     means "no reason found in the closure itself". It never builds or writes.
     ``policy_path`` is the document to compare, when the operator named one.
     """
+    def _local_cli(policy: str | Path | None) -> str:
+        command = "python -m dayz_mcp.launcher_registry_update renew-native --dry-run"
+        if policy is not None:
+            command += f" --policy {policy}"
+        return command
+
     try:
         from dayz_mcp import native_bundle_renewal
 
@@ -726,8 +732,7 @@ def _renewal_diagnosis(
             "renewal_reasons": ["diagnosis_unavailable"],
             "renewal_policy": None,
             "next_step": (
-                "Run the renewal by hand: "
-                "python -m dayz_mcp.launcher_registry_update renew-native --dry-run"
+                "Run the renewal by hand: " + _local_cli(policy_path)
             ),
         }
     reasons = verdict.get("reasons")
@@ -741,9 +746,20 @@ def _renewal_diagnosis(
     policy = verdict.get("policy")
     policy_report = policy if isinstance(policy, dict) else None
     if verdict.get("renewable"):
-        next_step = (
-            "Call dayz_test_run again (it renews by itself) or launcher_renew."
-        )
+        if policy_path is not None:
+            # The daemon resolves its own policy (argument > env > host
+            # default) and never receives this --policy: point the operator at
+            # the local CLI with the same document instead.
+            next_step = (
+                "The daemon renewal resolves its own policy and would not use "
+                "--policy. Renew locally with this document: "
+                "python -m dayz_mcp.launcher_registry_update renew-native "
+                f"--policy {policy_path} (add --dry-run to check first)."
+            )
+        else:
+            next_step = (
+                "Call dayz_test_run again (it renews by itself) or launcher_renew."
+            )
     elif reason_list:
         next_step = "Renewal refuses: " + ", ".join(reason_list)
         if "policy_changed" in reason_list and policy_report is not None:
@@ -755,10 +771,7 @@ def _renewal_diagnosis(
                 )
             )
     else:
-        next_step = (
-            "Run it by hand: "
-            "python -m dayz_mcp.launcher_registry_update renew-native --dry-run"
-        )
+        next_step = "Run it by hand: " + _local_cli(policy_path)
     return {
         "renewable": verdict.get("renewable"),
         "renewal_reasons": reason_list,

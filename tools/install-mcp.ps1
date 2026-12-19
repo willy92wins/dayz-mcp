@@ -254,6 +254,57 @@ function Get-PythonFileVersion {
   }
 }
 
+# Mirrors native_bundle_renewal._policy_temp_usable_for (CVE-2024-4030): on
+# Windows, mkdtemp inherits the parent ACL before 3.11.10 / 3.12.4, so the
+# "private" policy directory is not private and renewal is refused at the first
+# drift. The decision is by version: the 3.13 fix shipped in 3.13.0b1 and
+# 3.14+ forked after it, so those branches' later pre-releases carry it.
+function Test-PolicyTempPythonVersion {
+  param(
+    [version]$Version,
+    [string]$ReleaseLevel = 'final'
+  )
+  if ($Version.Major -gt 3) { return $true }
+  if ($Version.Major -ne 3) { return $false }
+  if ($Version.Minor -gt 14) { return $true }
+  if ($Version.Minor -lt 11) { return $false }
+  $ranks = @{ alpha = 0; beta = 1; candidate = 2; final = 3 }
+  if (-not $ranks.ContainsKey($ReleaseLevel)) { return $false }
+  $rank = [int]$ranks[$ReleaseLevel]
+  switch ($Version.Minor) {
+    11 { $floorMicro = 10; $floorRank = 3 }
+    12 { $floorMicro = 4; $floorRank = 3 }
+    13 { $floorMicro = 0; $floorRank = 1 }
+    14 { $floorMicro = 0; $floorRank = 0 }
+  }
+  if ($Version.Build -gt $floorMicro) { return $true }
+  if ($Version.Build -lt $floorMicro) { return $false }
+  return ($rank -ge $floorRank)
+}
+
+function Assert-PolicyTempPython {
+  param([string]$Exe)
+  if (-not $Exe) { return }
+  $previous = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out = & $Exe -c "import sys; print('%d.%d.%d %s' % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.version_info.releaselevel))" 2>$null
+    if ($LASTEXITCODE -ne 0) { $out = $null }
+  } finally {
+    $ErrorActionPreference = $previous
+  }
+  $text = if ($out -is [array]) { [string]$out[-1] } else { [string]$out }
+  $text = if ($null -eq $text) { '' } else { $text.Trim() }
+  $match = [regex]::Match($text, '^(\d+)\.(\d+)\.(\d+) (alpha|beta|candidate|final)$')
+  if (-not $match.Success) {
+    throw "Python at $Exe could not report its version for the renewal policy temporary directory check."
+  }
+  $ver = [version]("{0}.{1}.{2}" -f $match.Groups[1].Value, $match.Groups[2].Value, $match.Groups[3].Value)
+  if (-not (Test-PolicyTempPythonVersion -Version $ver -ReleaseLevel $match.Groups[4].Value)) {
+    throw "Python at $Exe reports $text; the launcher renewal needs the private policy temporary directory (CVE-2024-4030): install Python 3.11.10, 3.12.4, 3.13.0b1 or newer (3.14+ for the latest branch)."
+  }
+}
+
 function Resolve-HostPython {
   $py = Get-Command py -ErrorAction SilentlyContinue
   if ($py) {
@@ -266,6 +317,7 @@ function Resolve-HostPython {
     if ($null -eq $ver -or $ver -lt $MinPythonVersion) {
       throw "Python at $exe is below the required $MinPythonVersion floor."
     }
+    Assert-PolicyTempPython -Exe $exe
     return $exe
   }
   $python = Get-Command python -ErrorAction SilentlyContinue
@@ -277,6 +329,7 @@ function Resolve-HostPython {
     $shown = if ($null -eq $ver) { "unreadable" } else { "$ver" }
     throw "python.exe reports $shown; Python $MinPythonVersion or newer is required."
   }
+  Assert-PolicyTempPython -Exe $python.Source
   return $python.Source
 }
 

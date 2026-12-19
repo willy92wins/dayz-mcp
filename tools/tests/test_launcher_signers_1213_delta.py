@@ -106,6 +106,13 @@ class _Base(unittest.TestCase):
         self.base = Path(self._temp.name)
         self.addCleanup(self._temp.cleanup)
         renewal._reset_cooldown()
+        # The policy temp tree lives under LOCALAPPDATA on Windows: keep it in
+        # this test's scratch directory, never the host's real profile.
+        self._localappdata = patch.dict(
+            os.environ, {"LOCALAPPDATA": str(self.base / "localappdata")}
+        )
+        self._localappdata.start()
+        self.addCleanup(self._localappdata.stop)
 
 
 def _classify(fixture: Fixture, **overrides: Any) -> dict[str, Any]:
@@ -171,6 +178,11 @@ class _RenewBase(_Base):
         with ExitStack() as stack:
             for item in self.fixture.patches():
                 stack.enter_context(item)
+            stack.enter_context(
+                patch.dict(
+                    os.environ, {"LOCALAPPDATA": str(self.fixture.local)}
+                )
+            )
             return renewal.renew(**kwargs)  # type: ignore[arg-type]
 
     def renew_ready(self) -> None:
@@ -536,8 +548,15 @@ class VerifiedPolicyBytesTest(_RenewBase):
         self.captured["environment"] = kwargs.get("env")
         # The operator edits the document while the build runs.
         self.iso_policy.write_bytes(self.other_policy.read_bytes())
-        # What a build publishes: the documents of the file it read.
-        self.fixture.reseal_current(policy=policy_path)
+        # What a build publishes: the documents of the file it read. A staging
+        # build (``--output``) writes the candidate there and leaves the active
+        # bundle untouched.
+        if "--output" in command:
+            output = Path(command[command.index("--output") + 1])
+            self.fixture.candidate_at(output)
+            self.fixture.reseal_at(output, policy=policy_path)
+        else:
+            self.fixture.reseal_current(policy=policy_path)
         return subprocess.CompletedProcess(command, 0, "", "")
 
     def _renew_through_the_child(self, **overrides: Any) -> dict[str, Any]:
@@ -872,11 +891,18 @@ class PolicyTempGuardTest(_Base):
         self.assertTrue(usable((3, 12, 4, "final"), "nt"))
         self.assertTrue(usable((3, 13, 0, "final"), "nt"))
         self.assertTrue(usable((3, 14, 3, "final"), "nt"))
-        # A pre-release is refused on Windows whatever its micro says: the
-        # branch's fixes are only promised from the final release on.
+        # The decision is by version, not by release level: the 3.13 fix
+        # shipped in 3.13.0b1, so 3.13.0b2 carries it; 3.14 forked after the
+        # fix, so its pre-releases do too. An alpha before the fix still does
+        # not, and 3.12.4 was final-only.
+        self.assertTrue(usable((3, 13, 0, "beta"), "nt"))
+        self.assertTrue(usable((3, 14, 3, "beta"), "nt"))
+        self.assertTrue(usable((3, 14, 0, "alpha"), "nt"))
         self.assertFalse(usable((3, 13, 0, "alpha"), "nt"))
         self.assertFalse(usable((3, 12, 4, "candidate"), "nt"))
-        self.assertFalse(usable((3, 14, 3, "beta"), "nt"))
+        self.assertFalse(usable((3, 11, 10, "candidate"), "nt"))
+        # 3.10.15 received the fix but is below the package floor.
+        self.assertFalse(usable((3, 10, 15, "final"), "nt"))
         # POSIX honours the mode, so the version never enters into it --
         # pre-releases included.
         for releaselevel in ("final", "alpha", "candidate"):

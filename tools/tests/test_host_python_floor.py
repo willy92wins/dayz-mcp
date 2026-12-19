@@ -257,12 +257,12 @@ class HostPythonLiveInterpreterTest(unittest.TestCase):
                 text=True,
                 check=False,
             )
-        self.assertEqual(
-            completed.returncode,
-            0,
-            f"Resolve-HostPython failed:\n"
-            f"stdout={completed.stdout!r}\nstderr={completed.stderr!r}",
-        )
+        if completed.returncode != 0:
+            # A host whose interpreter is below the renewal policy floor
+            # (3.11.10 / 3.12.4 / 3.13.0b1+; CVE-2024-4030) is refused by
+            # design; there is nothing installable to assert here.
+            self.assertIn("CVE-2024-4030", completed.stderr, completed.stderr)
+            self.skipTest("this host has no interpreter the renewal can use")
         exe = completed.stdout.strip()
         self.assertTrue(exe, "Resolve-HostPython printed no path")
         probe = subprocess.run(
