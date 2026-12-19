@@ -37,6 +37,8 @@ HOST_CONFIG_ERROR_CODES = frozenset(
     {
         "ambiguous_codex_dayz_mcp",
         "ambiguous_codex_timeout",
+        "daemon_authority_acl_failed",
+        "daemon_authority_write_failed",
         "daemon_provenance_conflict",
         "daemon_provenance_incomplete",
         "daemon_provenance_unavailable",
@@ -181,6 +183,8 @@ SETUP_ERROR_CODES = (
     "ambiguous_codex_dayz_mcp",
     "ambiguous_codex_timeout",
     "config_write_failed",
+    "daemon_authority_acl_failed",
+    "daemon_authority_write_failed",
     "daemon_provenance_conflict",
     "daemon_provenance_incomplete",
     "daemon_provenance_unavailable",

@@ -501,6 +501,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                     {"code": "DAEMON_NOT_RUNNING", "severity": "INFO", "port": 8765}
                 ],
                 "summary": {"fail": 0, "warn": 0},
+                "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
             },
         )
 
@@ -522,6 +523,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                     }
                 ],
                 "summary": {"fail": 1, "warn": 0},
+                "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
             },
         )
 
@@ -547,6 +549,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                             self.daemon_ok(),
                         ],
                         "summary": {"fail": 1, "warn": 0},
+                        "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
                     },
                 )
 
@@ -559,6 +562,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                 "ok": True,
                 "findings": [self.daemon_ok()],
                 "summary": {"fail": 0, "warn": 0},
+                "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
             },
         )
 
@@ -571,6 +575,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                 "ok": True,
                 "findings": [self.daemon_ok()],
                 "summary": {"fail": 0, "warn": 0},
+                "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
             },
         )
 
@@ -579,6 +584,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
             "ok": False,
             "findings": [self.daemon_ok(), finding],
             "summary": {"fail": 1, "warn": 0},
+            "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
         }
 
     def test_halves_mismatch_item_ahead(self) -> None:
@@ -912,6 +918,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                 "ok": True,
                 "findings": [self.daemon_ok()],
                 "summary": {"fail": 0, "warn": 0},
+                "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
             },
         )
 
@@ -922,6 +929,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
             "ok": True,
             "findings": [],
             "summary": {"fail": 0, "warn": 0},
+            "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
         }
         with mock.patch.object(
             doctor, "default_sources", return_value=object()
@@ -986,6 +994,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                     },
                 ],
                 "summary": {"fail": 0, "warn": 1},
+                "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
             },
         )
         self.assertNotIn(
@@ -1046,6 +1055,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                     },
                 ],
                 "summary": {"fail": 1, "warn": 0},
+                "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
             },
         )
         self.assertNotIn(
@@ -1087,6 +1097,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                     },
                 ],
                 "summary": {"fail": 2, "warn": 1},
+                "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
             },
         )
 
@@ -1127,6 +1138,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                     },
                 ],
                 "summary": {"fail": 3, "warn": 0},
+                "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
             },
         )
 
@@ -1181,6 +1193,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                     },
                 ],
                 "summary": {"fail": 1, "warn": 1},
+                "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
             },
         )
         self.assertNotIn(
@@ -1216,6 +1229,7 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                     },
                 ],
                 "summary": {"fail": 3, "warn": 0},
+                "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
             },
         )
 

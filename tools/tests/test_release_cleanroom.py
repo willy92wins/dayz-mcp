@@ -381,7 +381,7 @@ class RedactionTests(CleanroomTestBase):
         root = self.tmp / "cell"
         secret_key = "SUPERSECRETKEY1234567890"
         secret_token = "tok_live_ABCDEF1234567890"
-        steam_id = "76561198123456789"
+        steam_id = "76561198000000003"
         setup_output = json.dumps(
             {
                 "ok": True,
