@@ -282,6 +282,13 @@ class DependencyLockTest(unittest.TestCase):
         self.assertNotIn("dayz-test.ps1", REGISTRY_PATH.read_text(encoding="utf-8").casefold())
         static_inspection_exclusions = {
             "dayz_mcp/doctor.py": {"dayz-test.ps1"},
+            "dayz_mcp/setup_cmd.py": {
+                "localappdata is not set. run setup from a normal windows session (cmd.exe or powershell) where %localappdata% is %userprofile%\\appdata\\local",
+                "run dayz-mcp setup from a normal windows terminal (cmd.exe or powershell), outside the packaged app (for example the claude desktop app): a packaged app virtualizes %localappdata% and part of hkcu, so the daemon and the mcp clients outside cannot see the keyfile, journal or registration it writes. if this process is not packaged, pass --allow-packaged-shell",
+                "setup could not determine your user profile folder from userprofile or home, so it cannot check that the claude and codex clis will write the config files the daemon reads. run dayz-mcp setup from a normal windows session (cmd.exe or powershell) with your own profile, then try again",
+                "windows did not confirm whether this process runs inside a packaged app (getcurrentpackagefullname failed), so setup cannot rule out a virtualized %localappdata%. run dayz-mcp setup from a normal windows terminal (cmd.exe or powershell); if you know this process is not packaged, pass --allow-packaged-shell",
+                "windows did not report the user profile folder (shgetknownfolderpath failed), so setup cannot prove the claude and codex clis will write the config files the daemon reads. run dayz-mcp setup from a normal windows session (cmd.exe or powershell) with your own profile, then try again",
+            },
         }
         for source_path in (TOOLS_DIR / "dayz_mcp").rglob("*.py"):
             relative = source_path.relative_to(TOOLS_DIR).as_posix()
@@ -313,6 +320,32 @@ class DependencyLockTest(unittest.TestCase):
                             for ancestor in ancestors
                         )
                     )
+                elif relative == "dayz_mcp/setup_cmd.py":
+                    # Remedy text naming the terminal a user may run setup
+                    # from, never an argument of a shell launch.
+                    for ancestor in ancestors:
+                        if not isinstance(ancestor, ast.Call):
+                            continue
+                        func = ancestor.func
+                        name = (
+                            func.attr
+                            if isinstance(func, ast.Attribute)
+                            else getattr(func, "id", "")
+                        )
+                        self.assertNotIn(
+                            name.casefold(),
+                            {
+                                "run",
+                                "popen",
+                                "call",
+                                "check_call",
+                                "check_output",
+                                "system",
+                                "startfile",
+                                "spawnl",
+                                "spawnv",
+                            },
+                        )
                 else:
                     self.fail(f"unscoped powershell mention in {relative}")
 
