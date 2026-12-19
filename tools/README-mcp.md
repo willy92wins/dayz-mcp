@@ -547,10 +547,14 @@ After the build and before the replace, the new `closure-manifest.json` must sea
 the signer the journal recorded; otherwise nothing is replaced, the registry keeps the old row
 and the journal is not refreshed (`build_sealed_unapproved_externals`, phase `verify`).
 
-The signer baseline lives in `%LOCALAPPDATA%\DayZ_MCP\launcher-signers.json` and is written by
-the first successful load of each manifest. A bundle installed before this feature has no
-baseline: the first refusal is `no_signer_baseline`, and one successful `dayz_test_run` records
-it so the next Steam update can be renewed automatically.
+The signer baseline lives in `<tools>\launcher-signers.json`, beside the
+`approved-launchers.json` of the tools tree that owns the bundle, and is written by
+the first successful load of each manifest. The old global journal in
+`%LOCALAPPDATA%\DayZ_MCP\launcher-signers.json` is a read-only migration source: rows
+bound to the current manifest are still read from it when the per-tree journal has
+none, and nothing writes it anymore. A bundle installed before this feature has no
+baseline: the first refusal is `no_signer_baseline`, and one successful `dayz_test_run`
+records it in the per-tree journal so the next Steam update can be renewed automatically.
 
 Each project may also carry `server_extra_args` and `client_extra_args` (optional lists, empty by default): DayZDiag arguments the host adds to that project's managed server and client launches, after every argument the launcher sets and in the order given. The offline role gets neither list. Only this file sets them: no `dayz_test_run` argument and no request-v1 field can name them, and `request-policy.json` does not carry them. A non-empty list is sealed in `worker-runtime.json`, whose sha256 the closure manifest pins, so it changes only through a rebuild and the registry renewal of step 9. For example:
 

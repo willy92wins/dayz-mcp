@@ -34,7 +34,7 @@ from dayz_mcp import loopback
 from dayz_mcp import native_bundle_renewal as renewal
 from tests.session_http_helpers import _http
 
-_COMMAND = re.compile(r"replace-dayz-test-v1 --expected-sha256 ([0-9A-F]{64})")
+_COMMAND = re.compile(r"replace-dayz-test-v1 --expected-sha256 ([0-9A-F]{64})(?![0-9A-Fa-f])")
 _SHA = "DD" * 32
 
 
@@ -59,6 +59,32 @@ class NextStepTextTest(unittest.TestCase):
                 step = updater.verify_rejection_next_step(value)
                 self.assertNotIn("--expected-sha256", step)
                 self.assertNotRegex(step, r"[<>]")
+
+    def test_the_command_regex_requires_an_argument_boundary(self) -> None:
+        # P3: a 65-hex argument is not a valid 64-hex sha with a suffix; the
+        # capture must not silently take its first 64 characters.
+        self.assertIsNone(_COMMAND.search("replace-dayz-test-v1 --expected-sha256 " + "A" * 65))
+        self.assertIsNone(_COMMAND.search("replace-dayz-test-v1 --expected-sha256 " + "G" * 64))
+        self.assertIsNotNone(
+            _COMMAND.search("replace-dayz-test-v1 --expected-sha256 " + _SHA + ".")
+        )
+        # A 64-character non-hex value is refused and prints no command.
+        step = updater.verify_rejection_next_step("G" * 64)
+        self.assertNotIn("--expected-sha256", step)
+        self.assertIsNone(_COMMAND.search(step))
+
+    def test_the_real_validator_rejects_a_bundle_that_is_not_verified(self) -> None:
+        # P2: the walk below patches _validated_entry to return the rebuilt
+        # row. If the real validator accepted any directory, that walk would
+        # say nothing about a bundle rejected for policy. Here the real
+        # validator must raise on the walk's minimal bundle (no PE, no loadable
+        # closure) rather than hand back a row.
+        with TemporaryDirectory() as directory:
+            bundle = Path(directory) / "not-a-bundle"
+            bundle.mkdir()
+            (bundle / "dayz-test-launcher.exe").write_bytes(b"MZ not a PE")
+            with self.assertRaises((OSError, RuntimeError, ValueError)):
+                updater._validated_entry(bundle)
 
     def test_the_cli_and_the_daemon_helper_are_the_same_text(self) -> None:
         incomplete = renewal.RenewalIncomplete(
