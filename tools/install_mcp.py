@@ -1792,13 +1792,20 @@ def _rollback_registrations(
     *,
     ours: dict[str, set[RegistrationSpec | None]] | None = None,
     preserved: set[str] | frozenset[str] = frozenset(),
-) -> None:
+    added: Collection[str] = frozenset(),
+) -> set[str]:
     roles = tuple(role for role in ("CLAUDE", "CODEX") if role in previous)
+    newly_preserved: set[str] = set()
     for role in roles:
         if role not in touched or role in preserved:
             continue
         current = provider.get(role)
         if current == previous[role]:
+            continue
+        if current is None and role in added and previous[role] is not None:
+            # #543 P1: our own add returned for this role, so a missing entry
+            # was removed by another writer after that: preserve the removal.
+            newly_preserved.add(role)
             continue
         if ours is not None and not (current is None or current in ours.get(role, set())):
             raise RegistrationRollbackError("registration_rollback_conflict")
@@ -1808,10 +1815,11 @@ def _rollback_registrations(
         if original is not None:
             provider.add(role, original)
     for role in roles:
-        if role in preserved:
+        if role in preserved or role in newly_preserved:
             continue
         if provider.get(role) != previous[role]:
             raise RegistrationRollbackError("registration_rollback_verify_failed")
+    return newly_preserved
 
 
 def _option_names(spec: RegistrationSpec) -> set[str]:
@@ -2012,6 +2020,51 @@ def _write_registration_manifest(journal: Path, manifest: dict[str, object]) -> 
 def _cleanup_registration_journal(journal: Path) -> None:
     if journal.exists():
         shutil.rmtree(journal)
+
+
+def _read_rollback_manifest(journal: Path) -> dict[str, object] | None:
+    manifest_path = _registration_publication_paths(journal)[0]
+    try:
+        manifest = json.loads(manifest_path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    return manifest
+
+
+def _record_rollback_manifest(
+    journal: Path,
+    roles: Sequence[str],
+    touched: set[str],
+    preserved: Collection[str],
+) -> None:
+    """Publish the rollback decision before acting on it (Sol P1-3)."""
+    manifest = _read_rollback_manifest(journal)
+    if manifest is None:
+        return
+    if preserved:
+        manifest["preserved"] = sorted(preserved)
+    manifest["rollback_removed"] = sorted(
+        role for role in roles if role in touched and role not in preserved
+    )
+    _write_registration_manifest(journal, manifest)
+
+
+def _finish_rollback_manifest(journal: Path, preserved: Collection[str]) -> None:
+    """The rollback already restored every non-preserved role (#543 P1).
+
+    An absent entry after this point is another writer's removal, not a cut
+    between the rollback's own remove and add, so recovery must not accept it
+    as ours nor put the previous registration back (#543 P1).
+    """
+    manifest = _read_rollback_manifest(journal)
+    if manifest is None:
+        return
+    if preserved:
+        manifest["preserved"] = sorted(preserved)
+    manifest["rollback_removed"] = []
+    _write_registration_manifest(journal, manifest)
 
 
 def _registration_publication_exists(path: Path) -> bool:
@@ -2377,12 +2430,66 @@ def _read_config_snapshot(journal: Path, host_role: str) -> bytes:
         ) from None
 
 
+def _toml_server_section(text: str, server_name: str) -> tuple[int, int]:
+    header = re.compile(
+        r"(?m)^[ \t]*\[mcp_servers\."
+        + re.escape(server_name)
+        + r"\][ \t]*(?:#[^\r\n]*)?\r?$"
+    )
+    matches = list(header.finditer(text))
+    if len(matches) != 1:
+        raise ValueError("ambiguous_codex_entry")
+    start = matches[0].start()
+    next_header = re.search(r"(?m)^[ \t]*\[", text[matches[0].end():])
+    end = matches[0].end() + next_header.start() if next_header is not None else len(text)
+    return start, end
+
+
+def _merge_snapshot_entry(
+    platform: str, current: bytes, snapshot: bytes, server_name: str
+) -> bytes:
+    """Current file with only ``server_name``'s entry taken from the snapshot.
+
+    Used when another writer changed a key outside the dayz-mcp entry (#543
+    P1): the CLI dropped the keys it does not know when the rollback re-added
+    the entry, so the snapshot entry is put back without touching that edit.
+    """
+    current_value = _parsed_config(platform, current)
+    snapshot_value = _parsed_config(platform, snapshot)
+    snapshot_entry = _server_entry(platform, snapshot_value, server_name)
+    if not isinstance(snapshot_entry, dict):
+        raise ValueError("snapshot_missing_entry")
+    if platform == "claude":
+        servers = current_value.get("mcpServers")
+        if not isinstance(servers, dict):
+            servers = {}
+            current_value["mcpServers"] = servers
+        servers[server_name] = snapshot_entry
+        return (
+            json.dumps(current_value, indent=2, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+    current_text = current.decode("utf-8")
+    snapshot_text = snapshot.decode("utf-8")
+    current_start, current_end = _toml_server_section(current_text, server_name)
+    snapshot_start, snapshot_end = _toml_server_section(snapshot_text, server_name)
+    section = snapshot_text[snapshot_start:snapshot_end]
+    if not section.endswith("\n") and current_text[current_end:]:
+        section += "\n"
+    merged_text = current_text[:current_start] + section + current_text[current_end:]
+    parsed = tomllib.loads(merged_text)
+    if _server_entry(platform, parsed, server_name) != snapshot_entry:
+        raise ValueError("merged_codex_entry_mismatch")
+    return merged_text.encode("utf-8")
+
+
 def _restore_host_config_snapshot(
     path: Path,
     role: str,
     snapshot: bytes,
     server_name: str,
     previous: RegistrationSpec,
+    *,
+    tolerate_outside_entry: bool = False,
 ) -> None:
     """Put a user's pre-existing config file back byte for byte after rollback.
 
@@ -2407,19 +2514,25 @@ def _restore_host_config_snapshot(
         return
     reason = "invalid"
     entry_is_rollback = False
+    target = snapshot
     try:
         current_value = _parsed_config(platform, current)
         snapshot_value = _parsed_config(platform, snapshot)
         current_entry = _server_entry(platform, current_value, server_name)
         entry_is_rollback = _entry_is_rollback_result(platform, current_entry, previous)
-        if _without_server_entry(
+        outside_changed = _without_server_entry(
             platform, current_value, server_name
-        ) != _without_server_entry(platform, snapshot_value, server_name):
+        ) != _without_server_entry(platform, snapshot_value, server_name)
+        if outside_changed and not tolerate_outside_entry:
             reason = "outside_entry"
             raise ValueError(reason)
         if not entry_is_rollback:
             reason = "inside_entry"
             raise ValueError(reason)
+        if outside_changed:
+            # #543 P1: keep the other writer's outside-entry edit, but give the
+            # entry back the keys the CLI dropped when the rollback re-added it.
+            target = _merge_snapshot_entry(platform, current, snapshot, server_name)
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError, tomllib.TOMLDecodeError):
         error = _with_remedy(
             RegistrationRollbackError("registration_rollback_config_conflict"),
@@ -2434,7 +2547,7 @@ def _restore_host_config_snapshot(
     temporary = path.with_name(path.name + ".dayz-mcp.tmp")
     try:
         with temporary.open("wb") as handle:
-            handle.write(snapshot)
+            handle.write(target)
             handle.flush()
             os.fsync(handle.fileno())
         if path.read_bytes() != current:
@@ -2443,7 +2556,7 @@ def _restore_host_config_snapshot(
                 _ROLLBACK_CONFIG_CONFLICT_REMEDY,
             )
         os.replace(temporary, path)
-        if path.read_bytes() != snapshot:
+        if path.read_bytes() != target:
             raise _with_remedy(
                 RegistrationRollbackError("registration_rollback_config_write_failed"),
                 _ROLLBACK_CONFIG_WRITE_REMEDY,
@@ -2500,6 +2613,7 @@ def _restore_config_snapshots(
                 _ROLLBACK_CONFIG_CONFLICT_REMEDY,
             )
         else:
+            snapshot: bytes | None = None
             try:
                 snapshot = _read_config_snapshot(journal, host_role)
                 _restore_host_config_snapshot(
@@ -2509,14 +2623,27 @@ def _restore_config_snapshots(
             except RegistrationRollbackError as caught:
                 if (
                     role in tolerate_outside_roles
+                    and snapshot is not None
                     and getattr(caught, "rollback_conflict_reason", None)
                     == "outside_entry"
                     and getattr(
                         caught, "rollback_conflict_entry_is_rollback", False
                     )
                 ):
-                    continue
-                error = caught
+                    try:
+                        _restore_host_config_snapshot(
+                            path,
+                            role,
+                            snapshot,
+                            server_name,
+                            previous_spec,
+                            tolerate_outside_entry=True,
+                        )
+                        continue
+                    except RegistrationRollbackError as kept_conflict:
+                        error = kept_conflict
+                else:
+                    error = caught
         if first_error is None:
             first_error = error
     if first_error is not None:
@@ -3219,9 +3346,10 @@ def _register_transaction_locked(
         preserved: set[str] = set()
         host_outcome = _HOST_JOURNAL_NONE
         try:
+            touched_roles = tuple(role for role in roles if role in touched)
             preserved = _foreign_registration_roles(
                 provider,
-                tuple(role for role in roles if role in touched),
+                touched_roles,
                 previous,
                 ours,
                 added=added,
@@ -3231,21 +3359,30 @@ def _register_transaction_locked(
             # Roles the rollback below may remove and add back are recorded
             # even when nothing is preserved (#543), so a cut between remove
             # and add is recognised by the next run.
-            manifest_path = _registration_publication_paths(journal)[0]
-            try:
-                manifest = json.loads(manifest_path.read_bytes())
-            except (OSError, ValueError):
-                manifest = None
-            if manifest is not None:
-                if preserved:
-                    manifest["preserved"] = sorted(preserved)
-                manifest["rollback_removed"] = sorted(
-                    role for role in roles if role in touched and role not in preserved
-                )
-                _write_registration_manifest(journal, manifest)
-            _rollback_registrations(
-                provider, previous, touched, ours=ours, preserved=preserved
+            _record_rollback_manifest(journal, roles, touched, preserved)
+            # A removal made while the manifest above was written is another
+            # writer's edit too: preserve it instead of undoing it (#543 P1).
+            current_preserved = _foreign_registration_roles(
+                provider,
+                touched_roles,
+                previous,
+                ours,
+                added=added,
             )
+            if current_preserved != preserved:
+                preserved = current_preserved
+                _record_rollback_manifest(journal, roles, touched, preserved)
+            newly_preserved = _rollback_registrations(
+                provider,
+                previous,
+                touched,
+                ours=ours,
+                preserved=preserved,
+                added=added,
+            )
+            if newly_preserved:
+                preserved |= newly_preserved
+            _finish_rollback_manifest(journal, preserved)
             host_conflict = _host_journal_conflict(host_configs, host_journal_root, roles)
             tolerate: frozenset[str] = frozenset()
             if host_conflict is not None:

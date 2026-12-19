@@ -329,6 +329,81 @@ class _CliConfigCase(unittest.TestCase):
 
         return real_apply, apply
 
+    # -- P1: a tolerated outside-entry edit still restores the entry -----
+
+    def test_p1_a_tolerated_outside_edit_keeps_the_snapshot_entry_keys(self) -> None:
+        import install_mcp
+
+        document = json.loads(self.claude.read_bytes())
+        document["mcpServers"]["dayz-mcp"]["timeout"] = 604800000
+        self.claude.write_bytes(_document_bytes(document))
+
+        _real, apply = self._f2_stub()
+        with patch.object(install_mcp, "apply_host_timeouts", apply):
+            with self.assertRaisesRegex(
+                install_mcp.InstallerExecutionError,
+                "^registration_host_config_foreign_edit$",
+            ):
+                self._register(
+                    host_configs=(self.claude,), host_journal_root=self.host_journal
+                )
+        document = json.loads(self.claude.read_bytes())
+        entry = document["mcpServers"]["dayz-mcp"]
+        self.assertEqual(entry["timeout"], 604800000)
+        self.assertEqual(entry["command"], "/opt/venv/bin/python")
+        self.assertEqual(entry["args"], ["-m", "dayz_mcp", "--client"])
+        self.assertEqual(document["mcpServers"][FOREIGN]["command"], "/bin/true")
+        self.assertFalse(self.host_journal.exists())
+        self.assertFalse(self.journal.exists())
+
+        self._register(
+            host_configs=(self.claude,), host_journal_root=self.host_journal
+        )
+        entry = self._entry()
+        self.assertEqual(entry["command"], str(Path("/opt/new/bin/python")))
+        self.assertIn("timeout", entry)
+        self.assertEqual(
+            json.loads(self.claude.read_bytes())["mcpServers"][FOREIGN]["command"],
+            "/bin/true",
+        )
+        self.assertFalse(self.host_journal.exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_p1_a_foreign_removal_during_the_rollback_manifest_is_preserved(
+        self,
+    ) -> None:
+        import install_mcp
+
+        def fail(phase: str) -> None:
+            if phase == "after_add_CLAUDE":
+                raise RuntimeError("cut into the rollback")
+
+        real_write = install_mcp._write_registration_manifest
+        removed = {"done": False}
+
+        def write_and_remove(journal, manifest):
+            if not removed["done"] and manifest.get("rollback_removed"):
+                removed["done"] = True
+                self._remove_entry()
+            real_write(journal, manifest)
+
+        with patch.object(
+            install_mcp, "_write_registration_manifest", write_and_remove
+        ):
+            with self.assertRaisesRegex(
+                install_mcp.InstallerExecutionError,
+                "^registration_rollback_preserved_foreign_edit$",
+            ):
+                self._register(fault_injector=fail)
+        self.assertTrue(removed["done"])
+        self.assertNotIn("dayz-mcp", json.loads(self.claude.read_bytes())["mcpServers"])
+        manifest = json.loads((self.journal / "manifest.json").read_bytes())
+        self.assertEqual(manifest["preserved"], ["CLAUDE"])
+        self.assertEqual(manifest["rollback_removed"], [])
+        self._register()
+        self.assertEqual(self._entry()["command"], str(Path("/opt/new/bin/python")))
+        self.assertFalse(self.journal.exists())
+
     def test_f2_a_stubbed_restore_conflict_releases_both_journals(self) -> None:
         import install_mcp
 
@@ -371,7 +446,7 @@ class _CliConfigCase(unittest.TestCase):
                     host_configs=(self.claude,), host_journal_root=self.host_journal
                 )
         self.assertEqual(
-            self._entry()["command"], str(Path("/opt/venv/bin/python"))
+            Path(self._entry()["command"]), Path("/opt/venv/bin/python")
         )
         self.assertTrue(self.host_journal.exists())
         self.assertTrue(self.journal.exists())
@@ -551,6 +626,55 @@ class _CliConfigCase(unittest.TestCase):
         self.assertFalse(self.host_journal.exists())
         self.assertFalse(self.journal.exists())
 
+    def test_p1_b_a_removal_after_the_rollback_is_not_reactivated_by_the_retry(
+        self,
+    ) -> None:
+        import install_mcp
+        from dayz_mcp import host_config
+
+        _real, apply = self._f2_stub()
+        real_open_both = host_config._open_both
+        state = {"busy": 0}
+        host_activity = {"armed": False}
+
+        def tracking_open_both(paths, *args, **kwargs):
+            if host_activity["armed"] and state["busy"] == 0:
+                state["busy"] = 1
+                raise host_config.HostConfigError("registration_config_busy")
+            return real_open_both(paths, *args, **kwargs)
+
+        def apply_arming(claude_path, codex_path=None, **kwargs):
+            host_activity["armed"] = True
+            return apply(claude_path, codex_path, **kwargs)
+
+        with patch.object(install_mcp, "apply_host_timeouts", apply_arming), patch.object(
+            host_config, "_open_both", tracking_open_both
+        ):
+            with self.assertRaises(install_mcp.InstallerExecutionError):
+                self._register(
+                    host_configs=(self.claude,), host_journal_root=self.host_journal
+                )
+        self.assertEqual(state["busy"], 1)
+        self.assertTrue(self.host_journal.exists())
+        self.assertTrue(self.journal.exists())
+        self.assertEqual(
+            Path(self._entry()["command"]), Path("/opt/venv/bin/python")
+        )
+
+        # Another program removes the restored entry after the rollback
+        # completed; the retry must not put the previous registration back.
+        self._remove_entry()
+        with self.assertRaisesRegex(
+            install_mcp.InstallerExecutionError,
+            "^registration_recovery_conflict$",
+        ):
+            self._register(
+                host_configs=(self.claude,), host_journal_root=self.host_journal
+            )
+        self.assertNotIn("dayz-mcp", json.loads(self.claude.read_bytes())["mcpServers"])
+        self.assertTrue(self.host_journal.exists())
+        self.assertTrue(self.journal.exists())
+
     # -- Dual client: one file conflicts, the other keeps its snapshot -----
 
     @unittest.skipUnless(POSIX, "the POSIX host-config transaction")
@@ -605,9 +729,16 @@ class _CliConfigCase(unittest.TestCase):
                 fault_injector=edit,
             )
         # Claude's pre-install snapshot came back (including the timeout key),
-        # Codex keeps the foreign server, and no journal is left.
+        # Codex keeps the foreign server and its snapshot timeout key, and no
+        # journal is left.
         self.assertEqual(self.claude.read_bytes(), claude_before)
-        self.assertIn("[mcp_servers.foreign-server]", codex.read_text(encoding="utf-8"))
+        codex_text = codex.read_text(encoding="utf-8")
+        codex_document = tomllib.loads(codex_text)
+        self.assertEqual(
+            codex_document["mcp_servers"]["dayz-mcp"]["tool_timeout_sec"], 604800
+        )
+        self.assertIn("foreign-server", codex_document["mcp_servers"])
+        self.assertIn("[mcp_servers.foreign-server]", codex_text)
         self.assertFalse(self.host_journal.exists())
         self.assertFalse(self.journal.exists())
 
