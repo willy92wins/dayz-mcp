@@ -234,7 +234,7 @@ seat-verification channel is needed to support live deletion safely.
    `condition_failed` (see "The exit reality"). Confirm the client exit via
    `vehicle_telemetry` (`seated=false`) before `object_delete` of the fixture.
    `vehicle_control(release=True)` only aborts the trace and clears drive-control state
-   (`MCPClientBridge.c:3505-3511`); it is not a get-out. Stop the ladder on a
+   (`MCPClientBridge.c:3580-3586`); it is not a get-out. Stop the ladder on a
    refused exit, `vehicle_seat_unverified`, `vehicle_client_seated` or
    `vehicle_eject_failed`, retaining the fixture id
    for retry. After a successful deletion verify continued client polling,
@@ -323,7 +323,7 @@ server replica is.
    the server side follows the client-owned car.
 7. Tear down as the client ladder does: confirm the client exit before
    `object_delete` of the registered fixture id. `vehicle_control(release=True)`
-   only clears trace/control (`MCPClientBridge.c:3505-3511`); server-visible
+   only clears trace/control (`MCPClientBridge.c:3580-3586`); server-visible
    occupants still go through the bridge's eject guard. Verify via telemetry
    (`seated=false`) and continued
    client polling, then `restore_gameplay` and the session release. Stop the

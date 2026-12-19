@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from dayz_mcp import dayz_test_modes
 from dayz_mcp.agent_loop import next_step
 from dayz_mcp.peer_liveness import (
     PEER_STALE_S,
@@ -143,7 +144,9 @@ def _server_caps_not_ready(server: dict[str, Any]) -> str | None:
     return "capabilities_unknown"
 
 
-def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
+def compute_bridge_ready(
+    status: dict[str, Any], *, client_peer: str = "client"
+) -> dict[str, Any]:
     """Return {ready, reason} for a bridge_status snapshot. Additive field.
 
     Version reasons are used only when that peer has polled at least once.
@@ -152,11 +155,20 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
     A BOUND peer with no accredited poll this generation is binding_not_ready,
     not server_poll_stale: leftover last_poll_age_s from a dead pre-launch
     peer must not look like a failed live server (fb-20260917-100411-5edf).
+
+    37da: ``client_peer`` names the client row the verdict reads. The default
+    is the first player, so every existing caller (and every existing reason
+    string) is unchanged; a read aimed at the second player passes "client2"
+    and is judged on that player's own bridge plus the server.
     """
     if status.get("no_bridge") is True:
         return {"ready": False, "reason": "bridge_disabled"}
     server = status.get("server_peer") if isinstance(status.get("server_peer"), dict) else {}
-    client = status.get("client_peer") if isinstance(status.get("client_peer"), dict) else {}
+    client = (
+        status.get(peer_status_key(client_peer))
+        if isinstance(status.get(peer_status_key(client_peer)), dict)
+        else {}
+    )
     s_age = server.get("last_poll_age_s")
     c_age = client.get("last_poll_age_s")
     s_live = _peer_is_live(server)
@@ -190,7 +202,14 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
     if not s_live:
         return {"ready": False, "reason": "server_poll_stale"}
     if not c_live:
-        return {"ready": False, "reason": "client_not_polling"}
+        return {
+            "ready": False,
+            "reason": (
+                "client_not_polling"
+                if client_peer == "client"
+                else f"{client_peer}_not_polling"
+            ),
+        }
     if c_age is not None and c_state == "legacy_blocked":
         return {"ready": False, "reason": "client_legacy_blocked"}
     if (
@@ -251,9 +270,10 @@ def _world_read_not_ready(
     """
     if cmd not in _BRIDGE_WORLD_READ_COMMANDS:
         return None
-    verdict = (
-        _server_read_ready(status) if peer == "server" else compute_bridge_ready(status)
-    )
+    if peer == "server":
+        verdict = _server_read_ready(status)
+    else:
+        verdict = compute_bridge_ready(status, client_peer=peer)
     if verdict["ready"]:
         return None
     reason = str(verdict["reason"])
@@ -558,6 +578,18 @@ CAPABILITY_MASK_TABLES: dict[str, dict[int, tuple[str, ...]]] = {
 _CAPABILITY_MASK = re.compile(r"\A([1-9][0-9]{0,2})\.([0-9a-f]+)\Z")
 
 
+def _capability_table_peer(peer: str) -> str:
+    """The table key for a peer: every connected player runs the client bridge.
+
+    37da fase 3: client2..clientN announce the same census as the first client,
+    so they are judged against the same tables instead of an empty one.
+    """
+
+    if peer in CAPABILITY_MASK_TABLES:
+        return peer
+    return "client" if is_client_peer_name(peer) else peer
+
+
 def encode_capability_mask(peer: str, names) -> str:
     """Encode a census as ``"<epoch>.<hex>"`` for *peer* at the current epoch.
 
@@ -565,7 +597,7 @@ def encode_capability_mask(peer: str, names) -> str:
     side sends a precomputed constant; this encoder is for tests and docs.
     """
 
-    tables = CAPABILITY_MASK_TABLES.get(peer)
+    tables = CAPABILITY_MASK_TABLES.get(_capability_table_peer(peer))
     if tables is None:
         raise ValueError(f"unknown capability-mask peer: {peer!r}")
     table = tables[CAPABILITY_MASK_EPOCH]
@@ -596,7 +628,7 @@ def parse_capability_mask(peer: str, raw: str | None) -> tuple[tuple[str, ...] |
     if len(hex_part) > 1 and hex_part.startswith("0"):
         return None, "malformed"
     epoch = int(match.group(1))
-    tables = CAPABILITY_MASK_TABLES.get(peer) or {}
+    tables = CAPABILITY_MASK_TABLES.get(_capability_table_peer(peer)) or {}
     table = tables.get(epoch)
     if table is None:
         return None, "unknown_epoch"
@@ -797,7 +829,8 @@ def _compare_bridge_capabilities(
     """
 
     block = capabilities if isinstance(capabilities, dict) else {}
-    mapping = _BRIDGE_COMMAND_TOOLS.get(peer, {})
+    table_peer = _capability_table_peer(peer)
+    mapping = _BRIDGE_COMMAND_TOOLS.get(table_peer, {})
     expected_tools = {tool for tool in mapping.values() if tool}
     intended_bridge_tools = (
         expected_tools
@@ -834,7 +867,7 @@ def _compare_bridge_capabilities(
     # The other rows are commands that used to front their own tool and are
     # now sent by a surviving one: a bridge that does not announce the command
     # still shows up as that tool not announced.
-    for tool, commands in _TOOL_NEEDS_COMMAND.get(peer, {}).items():
+    for tool, commands in _TOOL_NEEDS_COMMAND.get(table_peer, {}).items():
         if not announced_set.issuperset(commands):
             announced_tools.discard(tool)
     optional_tools = {
@@ -896,7 +929,12 @@ def _with_capability_comparison(
     intended_tools: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     enriched = dict(payload)
-    for peer, key in (("server", "server_peer"), ("client", "client_peer")):
+    # 37da: every peer row the status carries, not a fixed pair. A row that is
+    # not a dict is left as it came.
+    for key in payload:
+        if not isinstance(key, str) or not key.endswith("_peer"):
+            continue
+        peer = key[: -len("_peer")]
         block = enriched.get(key)
         if not isinstance(block, dict):
             continue
@@ -971,14 +1009,38 @@ def _with_ready(status: dict[str, Any]) -> dict[str, Any]:
     return _front_key(payload, "ready")
 
 
+def peer_status_key(peer: str) -> str:
+    """Key of a peer row in the /status payload (server -> server_peer, ...).
+
+    37da: every connected player of the run has a row of its own (client2,
+    client3, ..., published by core.build_status), and the key is the same
+    "<peer>_peer" for all of them.
+    """
+    return f"{peer}_peer"
+
+
+def is_client_peer_name(peer: object) -> bool:
+    """A row this module may judge as a connected player's."""
+
+    return dayz_test_modes.is_client_role(peer)
+
+
 def _game_not_ready_reason(
     status: dict[str, Any] | None,
     peer: str | None = None,
 ) -> str:
-    if isinstance(status, dict) and peer in {"server", "client"}:
-        key = "client_peer" if peer == "client" else "server_peer"
+    if (
+        isinstance(status, dict)
+        and isinstance(peer, str)
+        and (peer == "server" or is_client_peer_name(peer))
+    ):
+        key = peer_status_key(peer)
         if not _peer_is_live(status.get(key)):
-            return "client_not_polling" if peer == "client" else "server_poll_stale"
+            if peer == "client":
+                return "client_not_polling"
+            if peer == "server":
+                return "server_poll_stale"
+            return f"{peer}_not_polling"
     if not isinstance(status, dict):
         return "no_run"
     reason = compute_bridge_ready(status)["reason"]
@@ -994,8 +1056,8 @@ def _target_peer_down(
     """True when the command's target peer is not live (same rule as embedded)."""
     if not isinstance(status_snapshot, dict):
         return False
-    if peer in {"server", "client"}:
-        key = "client_peer" if peer == "client" else "server_peer"
+    if isinstance(peer, str) and (peer == "server" or is_client_peer_name(peer)):
+        key = peer_status_key(peer)
         return not _peer_is_live(status_snapshot.get(key))
     return not _peer_is_live(status_snapshot.get("server_peer")) and not _peer_is_live(
         status_snapshot.get("client_peer")

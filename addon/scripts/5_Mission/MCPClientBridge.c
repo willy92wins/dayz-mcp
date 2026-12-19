@@ -492,6 +492,9 @@ class MCPClientBridge extends MCPJobRunnerOwner
 	protected string m_Url;
 	protected string m_Key;
 	protected string m_PeerInstance;
+	//! 37da: the peer this client announces (poll?peer=...). Empty keeps the
+	//! historical "client"; ClientPeerName decides which names are honoured.
+	protected string m_Peer;
 	protected string m_PollVersion;
 	// Set once from CLIENT_POLL_CAPS_MASK (sent as is, no encoding); key and inst are not cached.
 	protected string m_PollCapabilities;
@@ -590,6 +593,20 @@ class MCPClientBridge extends MCPJobRunnerOwner
 	//! pointer only exists so the next reload can Unlink the previous one.
 	protected Widget m_UiPreviewRoot;
 
+	//! 37da: the peer names a client bridge may announce. The daemon accepts
+	//! exactly the same names on /poll (tools/dayz_mcp/loopback.py
+	//! is_valid_peer), and "server" is deliberately not one of them: a client
+	//! announcing it would take the server peer's single binding.
+	//!
+	//! `client` is the first connected player. `clientK` (K >= 2, decimal, no
+	//! leading zero) is the K-th player of a run launched with more than one
+	//! client; the launcher writes that name into this bridge's profile config.
+	//! The digit width (9) is what both sides parse, not a cap on players.
+	protected const string CLIENT_PEER_DEFAULT = "client";
+	protected const string CLIENT_PEER_PREFIX = "client";
+	protected const int CLIENT_PEER_MIN_LENGTH = 7;
+	protected const int CLIENT_PEER_MAX_LENGTH = 15;
+
 	void MCPClientBridge()
 	{
 		m_PollHz = 5.0;
@@ -603,6 +620,7 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		m_PollVersion = "";
 		m_PollCapabilities = CLIENT_POLL_CAPS_MASK;
 		m_PeerInstance = "";
+		m_Peer = "";
 		m_PollInFlight = false;
 		m_PollInFlightS = 0.0;
 		m_RepollNow = false;
@@ -870,6 +888,7 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		{
 			m_PeerInstance = cfg.instance;
 		}
+		m_Peer = ClientPeerName(cfg.peer);
 		if (cfg.pollHz > 0.0)
 		{
 			m_PollHz = cfg.pollHz;
@@ -892,7 +911,63 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		m_Configured = true;
 		m_Backoff = 0.0;
 		m_Accum = 0.0;
-		Log("client config loaded path=" + path + " url=" + m_Url + " keylen=" + m_Key.Length() + " instlen=" + m_PeerInstance.Length() + " poll_hz=" + m_PollHz);
+		Log("client config loaded path=" + path + " url=" + m_Url + " keylen=" + m_Key.Length() + " instlen=" + m_PeerInstance.Length() + " peer=" + PeerName() + " poll_hz=" + m_PollHz);
+	}
+
+	//! 37da: the advertised peer name, closed to the names the daemon knows.
+	//! `client` and `clientK` with K >= 2 written as a decimal without a leading
+	//! zero (and a bounded width, the same one the daemon parses). Empty,
+	//! unknown and out-of-format values keep "client": a config that predates
+	//! the field (or names something else) must not change what this bridge
+	//! sends, and the loaded line above is where a rejected name shows up.
+	protected string ClientPeerName(string configured)
+	{
+		int length = configured.Length();
+		int index = 7;
+		int code = 0;
+
+		if (length < CLIENT_PEER_MIN_LENGTH || length > CLIENT_PEER_MAX_LENGTH)
+		{
+			return CLIENT_PEER_DEFAULT;
+		}
+		if (configured.Substring(0, 6) != CLIENT_PEER_PREFIX)
+		{
+			return CLIENT_PEER_DEFAULT;
+		}
+		// The first digit is 1..9: no leading zero, and "0" alone is not an
+		// index. "client1" is the first player written the long way and keeps
+		// the historical name.
+		code = configured.Substring(6, 1).ToAscii();
+		if (code < 49 || code > 57)
+		{
+			return CLIENT_PEER_DEFAULT;
+		}
+		if (length == CLIENT_PEER_MIN_LENGTH && code == 49)
+		{
+			return CLIENT_PEER_DEFAULT;
+		}
+		while (index < length)
+		{
+			code = configured.Substring(index, 1).ToAscii();
+			if (code < 48 || code > 57)
+			{
+				return CLIENT_PEER_DEFAULT;
+			}
+			index = index + 1;
+		}
+
+		return configured;
+	}
+
+	//! The name a poll announces. Never empty.
+	protected string PeerName()
+	{
+		if (m_Peer == "")
+		{
+			return CLIENT_PEER_DEFAULT;
+		}
+
+		return m_Peer;
 	}
 
 	protected string LoadCounterQuery()
@@ -968,7 +1043,7 @@ class MCPClientBridge extends MCPJobRunnerOwner
 
 		EnsurePollCallback();
 		HoldPollCallback();
-		string request = "poll?peer=client&key=" + m_Key;
+		string request = "poll?peer=" + PeerName() + "&key=" + m_Key;
 		request = request + "&ver=" + GetPollVersion();
 		if (m_PeerInstance != "")
 		{
@@ -10616,7 +10691,7 @@ class MCPClientBridge extends MCPJobRunnerOwner
 	protected MCPLeaseCloseCensus BuildLeaseCloseCensus(MCPArgs closeArgs)
 	{
 		MCPLeaseCloseCensus census = new MCPLeaseCloseCensus();
-		census.peer = "client";
+		census.peer = PeerName();
 		if (closeArgs)
 		{
 			census.generation = closeArgs.close_generation;

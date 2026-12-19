@@ -14,7 +14,7 @@ class DayzTestModesTests(unittest.TestCase):
 
         self.assertEqual(
             tuple(record.name for record in records),
-            ("all", "server", "client", "offline"),
+            ("all", "duo", "multi", "server", "client", "offline"),
         )
         expected = {
             "all": {
@@ -27,6 +27,35 @@ class DayzTestModesTests(unittest.TestCase):
                     ("start", "server", "_server", "new", None),
                     ("readiness", None, None, "current", None),
                     ("start", "client", "_client", "current", None),
+                ),
+            },
+            # 37da: the second connected player.
+            "duo": {
+                "public": True,
+                "request_visible": True,
+                "roots": ("_server", "_client", "_client2"),
+                "starts_client": True,
+                "default": False,
+                "steps": (
+                    ("start", "server", "_server", "new", None),
+                    ("readiness", None, None, "current", None),
+                    ("start", "client", "_client", "current", None),
+                    ("start", "client2", "_client2", "current", None),
+                ),
+            },
+            # 37da fase 3: N jugadores. El registro nombra solo la parte fija;
+            # los pasos y las raices de cada jugador los genera
+            # mode_start_steps / mode_artifact_roots con el `clients` del
+            # request (mode=duo es este modo con clients=2).
+            "multi": {
+                "public": True,
+                "request_visible": True,
+                "roots": ("_server",),
+                "starts_client": True,
+                "default": False,
+                "steps": (
+                    ("start", "server", "_server", "new", None),
+                    ("readiness", None, None, "current", None),
                 ),
             },
             "server": {
@@ -81,10 +110,37 @@ class DayzTestModesTests(unittest.TestCase):
                 contract["steps"],
             )
 
-        self.assertEqual(self.modes.public_mode_names(), ("all", "server", "client"))
+        self.assertEqual(
+            self.modes.public_mode_names(),
+            ("all", "duo", "multi", "server", "client"),
+        )
         self.assertEqual(
             self.modes.request_mode_names(),
-            ("all", "server", "client", "offline"),
+            ("all", "duo", "multi", "server", "client", "offline"),
+        )
+        # El numero de jugadores sale de la autoridad, no de una lista fija.
+        duo_steps = self.modes.mode_start_steps("duo")
+        self.assertEqual(
+            [step.role for step in duo_steps if step.kind == "start"],
+            ["server", "client", "client2"],
+        )
+        three = self.modes.mode_start_steps("multi", 3)
+        self.assertEqual(
+            [(step.role, step.root) for step in three if step.kind == "start"],
+            [
+                ("server", "_server"),
+                ("client", "_client"),
+                ("client2", "_client2"),
+                ("client3", "_client3"),
+            ],
+        )
+        self.assertEqual(
+            self.modes.mode_artifact_roots("multi", 3),
+            ("_server", "_client", "_client2", "_client3"),
+        )
+        self.assertEqual(
+            self.modes.mode_artifact_roots("duo"),
+            ("_server", "_client", "_client2"),
         )
         self.assertEqual(self.modes.resolve_default_mode().name, "all")
         self.assertTrue(dataclasses.is_dataclass(records[0]))
@@ -143,13 +199,18 @@ class DayzTestModesTests(unittest.TestCase):
         self.assertEqual(self.modes.resolve_default_mode(alternate).name, "server")
 
     def test_supplied_view_replaces_order_steps_roots_and_run_id_source(self) -> None:
-        records = self.modes.mode_records()
+        by_name = {record.name: record for record in self.modes.mode_records()}
         altered_all = dataclasses.replace(
-            records[0],
+            by_name["all"],
             steps=(self.modes.start("client", "_alternate", "supplied"),),
             artifact_roots=("_alternate",),
         )
-        alternate = (records[1], altered_all, records[2], records[3])
+        alternate = (
+            by_name["server"],
+            altered_all,
+            by_name["client"],
+            by_name["offline"],
+        )
 
         resolved = self.modes.resolve_mode("all", alternate)
         looked_up = self.modes.lookup_mode("all", alternate)

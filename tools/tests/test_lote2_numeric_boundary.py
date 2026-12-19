@@ -165,7 +165,10 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         # inventory_give, ui_menu_set and world_spawn).
         # + 2 from #547 (weapon_load ammo/timeout_s; uid and magazine are
         # strings, not in this census).
-        self.assertEqual(len(rows), 240)
+        # + 6 from 37da (dayz_test_run clients, plus the player selector on
+        # vehicle_enter, player_move, engine_set, vehicle_control and
+        # vehicle_telemetry; all six are StrictInt).
+        self.assertEqual(len(rows), 246)
         self.assertIn(("loot_los_cone", "radius_m", "float"), rows)
         self.assertIn(("loot_los_cone", "half_yaw_deg", "float"), rows)
         self.assertIn(("loot_los_cone", "timeout_s", "float"), rows)
@@ -202,6 +205,9 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("player_view_set", "timeout_s", "float"), rows)
         self.assertIn(("weapon_load", "ammo", "int"), rows)
         self.assertIn(("weapon_load", "timeout_s", "float"), rows)
+        self.assertIn(("dayz_test_run", "clients", "int"), rows)
+        for tool in ("vehicle_enter", "player_move", "engine_set", "vehicle_control", "vehicle_telemetry"):
+            self.assertIn((tool, "player", "int"), rows)
         for tool in ("loadout_get", "loadout_apply"):
             self.assertIn((tool, "object_id", "int"), rows)
             self.assertIn((tool, "timeout_s", "float"), rows)

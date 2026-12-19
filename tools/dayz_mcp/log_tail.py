@@ -239,7 +239,8 @@ def is_allowed_profiles_dir(value: object) -> bool:
     caller argument -- but it still decides which host directory gets read, so it
     is validated rather than trusted. The admitted leaf is the bound instance's
     leaf (`profiles`, or `profiles-<token>`). Another token and the legacy leaf
-    of a named instance are refused. The parent is still `_server` or `_client`.
+    of a named instance are refused. The parent is `_server`, `_client` or a
+    `_clientK` (37da fase 3: every connected player keeps its own root).
     """
     if not isinstance(value, str) or not value:
         return False
@@ -249,15 +250,17 @@ def is_allowed_profiles_dir(value: object) -> bool:
         return False
     if not path.is_absolute() or ".." in path.parts:
         return False
+    from dayz_mcp import dayz_test_modes
     from dayz_mcp.server_cli import InstanceSelectionError, bound_instance_token, profile_leaf_name
 
     try:
         leaf = profile_leaf_name(bound_instance_token())
     except InstanceSelectionError:
         return False
-    return (
-        path.name.casefold() == leaf.casefold()
-        and path.parent.name.casefold() in {"_server", "_client"}
+    parent_name = path.parent.name.casefold()
+    return path.name.casefold() == leaf.casefold() and (
+        parent_name in {"_server", "_client"}
+        or dayz_test_modes.role_for_profile_root(parent_name) is not None
     )
 
 

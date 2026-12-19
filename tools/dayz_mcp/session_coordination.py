@@ -13,7 +13,7 @@ from typing import Callable, Mapping
 
 # Loaded with the module so the production import closure is warm in a
 # fresh process (test_server_freshness); the box methods import it again.
-from dayz_mcp import shared_box_queue  # noqa: F401
+from dayz_mcp import dayz_test_modes, shared_box_queue  # noqa: F401
 from dayz_mcp.runtime_state import (
     auto_repair_identity_blocker,
     bounded_text,
@@ -1932,10 +1932,17 @@ class SessionCoordinator:
         with self._condition:
             return self._peer_registry.get((run_id, peer)) == instance
 
+    def _registered_peers_locked(self, run_id: str) -> tuple[str, ...]:
+        """The peers this run has registered (37da: its players, whatever N is)."""
+
+        return tuple(
+            peer for (registered_run, peer) in self._peer_registry if registered_run == run_id
+        )
+
     def note_processes_gone(self, run_id: str, role: str | None) -> None:
         run_id = self._require_lease_end_id(run_id, "run_id")
-        peers = self._peers_for_role(role)
         with self._condition:
+            peers = self._peers_for_role(role, self._registered_peers_locked(run_id))
             self._expire_rows_locked()
             changed = False
             for peer in peers:
@@ -5834,7 +5841,7 @@ class SessionCoordinator:
             applied = self._apply_owed_clean_locked(row, outcome)
         else:
             return False
-        if applied and peer == "client" and outcome.get("floor") is not None:
+        if applied and dayz_test_modes.is_client_role(peer) and outcome.get("floor") is not None:
             self._late_floor_check_locked(run_id, outcome.get("floor"))
         return applied
 
@@ -6060,7 +6067,10 @@ class SessionCoordinator:
 
     @staticmethod
     def _require_peer(value: object) -> str:
-        if value not in {"server", "client"}:
+        # 37da: every connected player is a peer of its own (its own binding, its
+        # own lease close): "client" and any well-formed "clientK" (K >= 2). The
+        # registry, the lease-end rows and their reports name it.
+        if not dayz_test_modes.is_client_role(value) and value != "server":
             raise ValueError("invalid_peer")
         return str(value)
 
@@ -6071,11 +6081,30 @@ class SessionCoordinator:
         return value
 
     @staticmethod
-    def _peers_for_role(role: str | None) -> tuple[str, ...]:
-        if role is None or role == "offline":
+    def _peers_for_role(role: str | None, peers: object = None) -> tuple[str, ...]:
+        """The peers a role covers.
+
+        37da fase 3: None means every process of the run is gone. Which peers
+        that is depends on the run (its clients are as many as it launched), so
+        the caller hands the peers it knows (`peers`, e.g. from the registry);
+        without them the two every run has. An offline run is a single client
+        bridge and never has a second player.
+        """
+
+        if role is None:
+            known = {
+                peer
+                for peer in (peers if isinstance(peers, (list, tuple, set, frozenset)) else ())
+                if isinstance(peer, str)
+            }
+            names = {"server", "client"} | known
+            return tuple(
+                sorted(names, key=lambda name: (name == "server", name))
+            )
+        if role == "offline":
             return ("server", "client")
-        if role in {"server", "client"}:
-            return (role,)
+        if dayz_test_modes.is_client_role(role) or role == "server":
+            return (str(role),)
         raise ValueError("invalid_role")
 
     @staticmethod

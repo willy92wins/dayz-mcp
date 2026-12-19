@@ -94,6 +94,35 @@ def _list_projects_path(payload: bytes | BaseException) -> type:
 
 
 class DayzTestToolRequestTest(unittest.TestCase):
+    def test_a_multi_launch_seals_and_reparses(self) -> None:
+        # P3_R1 P1: mode=multi (versión 5) se sella y se vuelve a parsear, sin
+        # importar que el constructor omita project_mod_override y el parser
+        # exija el booleano: el defecto de la v5 es False, como en la v3/v4.
+        policy = _policy()
+        plain, _ = dayz_test_tool.build_run_request(
+            _sealed(policy), project=policy.mod, mode="multi", clients=3
+        )
+        explicit, _ = dayz_test_tool.build_run_request(
+            _sealed(policy),
+            project=policy.mod,
+            mode="multi",
+            clients=3,
+            project_mod_override=False,
+        )
+        for label, raw in (("omitted", plain), ("explicit false", explicit)):
+            with self.subTest(project_mod_override=label):
+                parsed = dayz_test_request.parse_dayz_test_request(
+                    raw, policies=(policy,)
+                )
+                self.assertEqual(parsed.payload["version"], 5)
+                self.assertEqual(parsed.payload["clients"], 3)
+                self.assertNotIn("project_mod_override", parsed.payload)
+                again = dayz_test_request.parse_dayz_test_request(
+                    parsed.canonical_bytes, policies=(policy,)
+                )
+                self.assertEqual(again.sha256, parsed.sha256)
+                self.assertEqual(again.canonical_bytes, raw)
+
     def test_server_only_bridge_suppresses_shared_default(self) -> None:
         for project in ("ExampleMod", "DayZ_MCP"):
             policy = _policy(mod=project)
@@ -1271,6 +1300,10 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "display_timeout_s",
                 "server_boot",
                 "client_exit",
+                # 37da: always present, null included (mode=duo's second player).
+                "second_player_alive",
+                # 37da fase 3: players_alive sólo se nombra cuando el run
+                # lanza un cliente; este modo no lo hace.
                 "build_completed",
                 "focus",
             },
@@ -1434,6 +1467,10 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "display_timeout_s",
                 "server_boot",
                 "client_exit",
+                # 37da: always present, null included (mode=duo's second player).
+                "second_player_alive",
+                # 37da fase 3: players_alive sólo se nombra cuando el run
+                # lanza un cliente; este modo no lo hace.
                 "build_completed",
                 "focus",
             },
@@ -1528,6 +1565,10 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "display_timeout_s",
                 "server_boot",
                 "client_exit",
+                # 37da: always present, null included (mode=duo's second player).
+                "second_player_alive",
+                # 37da fase 3: players_alive sólo se nombra cuando el run
+                # lanza un cliente; este modo no lo hace.
                 "build_completed",
             },
         )
@@ -1612,6 +1653,10 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "display_timeout_s",
                 "server_boot",
                 "client_exit",
+                # 37da: always present, null included (mode=duo's second player).
+                "second_player_alive",
+                # 37da fase 3: players_alive sólo se nombra cuando el run
+                # lanza un cliente; este modo no lo hace.
                 "build_completed",
             },
         )

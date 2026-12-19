@@ -65,8 +65,9 @@ class ModeAuthorityDerivationTest(unittest.TestCase):
     def test_mode_expected_error_is_built_from_the_authority(self) -> None:
         """The rejection names the public modes in the order the records declare.
 
-        The literal below is the authority's order (MODE_RECORDS: all, server,
-        client), not the mirrored "server|all|client" the tool used to carry.
+        The literal below is the authority's order (MODE_RECORDS: all, duo,
+        server, client), not the mirrored "server|all|client" the tool used to
+        carry.
         """
 
         with self.assertRaises(dayz_test_tool.DayzTestToolError) as caught:
@@ -78,7 +79,7 @@ class ModeAuthorityDerivationTest(unittest.TestCase):
             )
         self.assertEqual(
             caught.exception.code,
-            "bad_dayz_test_request:mode expected all|server|client",
+            "bad_dayz_test_request:mode expected all|duo|multi|server|client",
         )
 
         with patch.object(dayz_test_modes, "MODE_RECORDS", _renamed_authority()):
@@ -126,7 +127,7 @@ class ModeAuthorityDerivationTest(unittest.TestCase):
                 )
         self.assertEqual(
             caught.exception.code,
-            "bad_dayz_test_request:mode expected all|server|client",
+            "bad_dayz_test_request:mode expected all|duo|multi|server|client",
         )
 
     def test_starts_client_projection_follows_the_authority(self) -> None:
@@ -252,7 +253,7 @@ class ModeAuthorityExecutionTest(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertEqual(
             caught.exception.code,
-            "bad_dayz_test_request:mode expected all|server|client",
+            "bad_dayz_test_request:mode expected all|duo|multi|server|client",
         )
         opened.assert_not_called()
 
@@ -287,7 +288,7 @@ class ModeAuthorityExecutionTest(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertEqual(
             caught.exception.code,
-            "bad_dayz_test_request:mode expected all|server|client",
+            "bad_dayz_test_request:mode expected all|duo|multi|server|client",
         )
         opened.assert_not_called()
 
@@ -618,19 +619,39 @@ class ModeContractM19Test(unittest.IsolatedAsyncioTestCase):
 
 
 class ArtifactRootsTest(unittest.TestCase):
-    """The profile roots are the record's artifact_roots, resolved exactly."""
+    """The profile roots are the mode's roots, resolved exactly."""
 
     def test_every_record_reports_its_own_roots(self) -> None:
         policy = _policy()
         for record in dayz_test_modes.MODE_RECORDS:
             with self.subTest(mode=record.name):
+                # 37da fase 3: una raiz por jugador conectado. El registro de
+                # `multi` nombra solo la parte fija; la lista completa sale de
+                # mode_artifact_roots con el numero de clientes del request.
                 self.assertEqual(
                     dayz_test_tool._artifact_paths(policy, record.name),
                     [
                         ntpath.join(policy.dev_root, root, "profiles")
-                        for root in record.artifact_roots
+                        for root in dayz_test_modes.mode_artifact_roots(record.name)
                     ],
                 )
+
+    def test_a_multi_run_reports_one_root_per_player(self) -> None:
+        policy = _policy()
+        self.assertEqual(
+            dayz_test_tool._artifact_paths(policy, "multi", 3),
+            [
+                ntpath.join(policy.dev_root, root, "profiles")
+                for root in ("_server", "_client", "_client2", "_client3")
+            ],
+        )
+        self.assertEqual(
+            dayz_test_tool._artifact_paths(policy, "duo"),
+            [
+                ntpath.join(policy.dev_root, root, "profiles")
+                for root in ("_server", "_client", "_client2")
+            ],
+        )
 
     def test_the_roots_follow_a_substituted_authority(self) -> None:
         """A renamed record keeps its roots; a moved root moves the answer."""
@@ -661,7 +682,7 @@ class ArtifactRootsTest(unittest.TestCase):
             dayz_test_tool._artifact_paths(policy, "not-a-mode")
         self.assertEqual(
             caught.exception.code,
-            "bad_dayz_test_request:mode expected all|server|client",
+            "bad_dayz_test_request:mode expected all|duo|multi|server|client",
         )
         self.assertNotIn("_client", caught.exception.code)
 

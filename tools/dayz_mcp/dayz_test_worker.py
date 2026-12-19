@@ -19,6 +19,7 @@ from typing import Protocol
 
 from dayz_mcp import (
     dayz_test_attestation,
+    dayz_test_modes,
     dayz_test_readiness,
     dayz_test_request,
     dayz_test_storage,
@@ -86,6 +87,11 @@ WORKER_ERROR_CODES = frozenset(
         "build_source_link_outside",
         "build_source_unavailable",
         "build_stage_unavailable",
+        # PR #537: multi-client launch. Before spawning client K the worker
+        # waits for the server to record client K-1's connection; the bounded
+        # wait (time left in the run) ran out, or the previous client process
+        # died before its connection appeared.
+        "client_connect_timeout",
         "internal_failure",
         "operation_cancelled",
         "readiness_failed",
@@ -114,6 +120,33 @@ START_ANSWER_WAIT_S = 235.0
 # once its turn comes, ahead of what the worker asks next: the worker asks for a commit again only once the status shows
 # the run RUNNING, for a direct start not at all, and for an ack not at all.
 START_STATUS_POLL_S = 2.0
+
+# PR #537: multi-client launch (mode=multi/duo) staggers the clients. All of
+# them use the same Steam account, and the server refuses a second login of
+# that SteamID while the first is still pending (kick 179), so spawning them
+# together leaves one connected player. Before spawning client K (K >= 2) the
+# worker waits until the server's script log carries K-1 addon connect lines
+# (`[DayZ_MCP] godmode on=... uid=... reason=connect`, the reliable signal on
+# DayZ 1.30 where the RPT keeps "is connected" in memory).
+# Budget rule: each client K >= 2 gets its own deadline, counted from when
+# `_start` of client K-1 returned, of min(CLIENT_CONNECT_WAIT_CAP_S,
+# server_wait_s); the server readiness probe and the earlier client starts
+# never eat into it. The only shared budget is an explicit reserve: when the
+# launch came from a build reservation (`starting_remaining_s`), that
+# remaining_s caps every per-client deadline from the reservation commit, so
+# a reservation never overruns its own window.
+# A connection buys a short pause (CLIENT_CONNECT_PAUSE_S) before the next
+# spawn; a wait that runs out fails the attempt with client_connect_timeout.
+# The lifecycle status is checked about every CLIENT_CONNECT_STATUS_POLL_S
+# (not on every log poll) to fail early when the run is gone or the previous
+# client is dead.
+CLIENT_CONNECT_WAIT_CAP_S = 60.0
+CLIENT_CONNECT_POLL_S = 0.5
+CLIENT_CONNECT_STATUS_POLL_S = 2.0
+CLIENT_CONNECT_PAUSE_S = 1.0
+_CLIENT_CONNECT_LINE = re.compile(
+    br"\[DayZ_MCP\] godmode on=[01] uid=[0-9]+ reason=connect\b"
+)
 
 
 _BUILD_COMPLETED: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -652,10 +685,281 @@ def _accredited_build_lock_wait_s(payload: dict[str, object]) -> float:
     return float(value)
 
 
+@dataclass
+class _ConnectLogState:
+    offset: int = 0
+    pending: bytes = b""
+    matches: int = 0
+
+
+class _ConnectLogCounter:
+    """Cumulative count of addon connect lines in the server script logs.
+
+    Every `script*.log` in the server profiles folder counts (crash logs and
+    any other log are ignored). State is kept per file identity and byte
+    offset: a line split across two writes is counted once when its newline
+    arrives, and a rotation that renames the live script log keeps its count
+    instead of losing or double-counting it.
+
+    `seed_baseline()` marks every log already present as history without
+    reading its bytes: its size becomes the starting offset, and a log that
+    could not be stat'ed then is remembered by name (until it gets an offset) so its old lines are
+    never rescanned from zero once it becomes readable.
+    """
+
+    def __init__(self, server_profiles: str) -> None:
+        self._directory = server_profiles
+        self._files: dict[tuple[object, ...], _ConnectLogState] = {}
+        self._retired = 0
+        # Names that could not be stat'ed when the baseline was seeded. A name
+        # leaves the set as soon as its file gets an offset, so a later file
+        # that reuses the name (rotation) is read from its start.
+        self._unreadable_seeded: set[str] = set()
+
+    @staticmethod
+    def _is_script_log(name: str) -> bool:
+        folded = name.casefold()
+        return folded.startswith("script") and folded.endswith(".log")
+
+    @staticmethod
+    def _identity(path: str, name: str) -> tuple[object, ...]:
+        try:
+            info = os.stat(path)
+        except OSError:
+            return ("name", name)
+        inode = int(getattr(info, "st_ino", 0))
+        if inode:
+            return ("id", int(info.st_dev), inode)
+        return ("name", name)
+
+    def _script_log_names(self) -> list[str]:
+        try:
+            return sorted(
+                name
+                for name in os.listdir(self._directory)
+                if self._is_script_log(name)
+            )
+        except OSError:
+            return []
+
+    def seed_baseline(self) -> None:
+        """Record the logs already present as history, sizes only, no reads."""
+        names = self._script_log_names()
+        for name in names:
+            path = ntpath.join(self._directory, name)
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                # Unreadable now: `_unreadable_seeded` keeps its old bytes from
+                # counting if it becomes readable on a later poll.
+                self._unreadable_seeded.add(name)
+                continue
+            self._files[self._identity(path, name)] = _ConnectLogState(offset=size)
+
+    def count(self) -> int:
+        names = self._script_log_names()
+        live: set[tuple[object, ...]] = set()
+        for name in names:
+            path = ntpath.join(self._directory, name)
+            identity = self._identity(path, name)
+            live.add(identity)
+            state = self._files.get(identity)
+            if state is None and name in self._unreadable_seeded:
+                # Present when the baseline was seeded but not readable then:
+                # jump to its current size instead of replaying its history.
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                self._files[identity] = _ConnectLogState(offset=size)
+                self._unreadable_seeded.discard(name)
+                continue
+            if state is None:
+                state = _ConnectLogState()
+                self._files[identity] = state
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            if size < state.offset:
+                # The same file was truncated in place: keep what it gave.
+                self._retired += state.matches
+                state.offset = 0
+                state.pending = b""
+                state.matches = 0
+            if size <= state.offset:
+                continue
+            try:
+                with open(path, "rb") as handle:
+                    handle.seek(state.offset)
+                    chunk = handle.read(size - state.offset)
+            except OSError:
+                continue
+            if not chunk:
+                continue
+            state.offset += len(chunk)
+            buffer = state.pending + chunk
+            lines = buffer.split(b"\n")
+            state.pending = lines[-1]
+            for line in lines[:-1]:
+                if _CLIENT_CONNECT_LINE.search(line) is not None:
+                    state.matches += 1
+        for identity in list(self._files):
+            if identity not in live:
+                self._retired += self._files.pop(identity).matches
+        return self._retired + sum(state.matches for state in self._files.values())
+
+
+def _server_profiles_directory(
+    payload: dict[str, object], runtime: WorkerRuntimePolicy
+) -> str:
+    """The server profile folder, where the server's script logs live."""
+    from dayz_mcp.server_cli import profile_leaf_name
+
+    server_root = ntpath.join(
+        runtime.dev_root,
+        dayz_test_modes.role_profile_root("server") or "_server",
+    )
+    profile_name = profile_leaf_name(_request_instance_token(payload))
+    return ntpath.join(server_root, profile_name)
+
+
+async def _wait_for_client_connection(
+    *,
+    probe: Callable[[str], int],
+    server_profiles: str,
+    wanted: int,
+    baseline: int,
+    timeout_s: float,
+    pause_s: float,
+    poll_s: float,
+    cancelled: Callable[[], bool],
+    broker: Broker,
+    run_id: str,
+    previous_role: str,
+    status_poll_s: float = CLIENT_CONNECT_STATUS_POLL_S,
+) -> None:
+    """Wait until `probe` reports `wanted` new connections from `baseline`.
+
+    Respects cancellation, fails with client_connect_timeout when the bounded
+    deadline runs out or when the status proves the previous client can no
+    longer connect (its run is gone, or the verified client_diagnostics row
+    says it is dead), and sleeps `pause_s` once the connection is recorded.
+    The lifecycle status is asked at most once every `status_poll_s` and
+    never once the deadline has run out; the cheaper local log probe keeps
+    its own `poll_s` cadence.
+    """
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + max(0.0, float(timeout_s))
+    step = max(0.01, float(poll_s))
+    status_step = max(0.01, float(status_poll_s))
+    next_status = clock()
+    pause_step = 0.05
+    seen_alive = False
+    while True:
+        if cancelled():
+            raise asyncio.CancelledError
+        current = probe(server_profiles)
+        if type(current) is not int:
+            raise _failed("internal_failure")
+        if current - baseline >= wanted:
+            break
+        if cancelled():
+            raise asyncio.CancelledError
+        now = clock()
+        # Cheap early exit: the previous client is gone (dead, or its run is
+        # no longer RUNNING), so its connection line is never coming.
+        if now >= next_status and now < deadline:
+            next_status = now + status_step
+            try:
+                status = await _lifecycle(broker, "status", run_id=run_id)
+            except DayzTestWorkerError:
+                status = None
+            if status is not None:
+                gone, seen_alive = _previous_client_gone(
+                    status, run_id, previous_role, seen_alive
+                )
+                if gone:
+                    raise _failed("client_connect_timeout")
+            if cancelled():
+                raise asyncio.CancelledError
+        remaining = deadline - clock()
+        if remaining <= 0.0:
+            raise _failed("client_connect_timeout")
+        if cancelled():
+            raise asyncio.CancelledError
+        await asyncio.sleep(min(step, remaining))
+    if cancelled():
+        raise asyncio.CancelledError
+    if pause_s > 0.0:
+        pause_until = clock() + float(pause_s)
+        while True:
+            if cancelled():
+                raise asyncio.CancelledError
+            left = pause_until - clock()
+            if left <= 0.0:
+                break
+            await asyncio.sleep(min(pause_step, left))
+        if cancelled():
+            raise asyncio.CancelledError
+
+
+def _previous_client_gone(
+    status: dict[str, object],
+    run_id: str,
+    previous_role: str,
+    seen_alive: bool,
+) -> tuple[bool, bool]:
+    """Whether the lifecycle status proves `previous_role` can no longer connect.
+
+    Reads the run's own row on the status:
+    * a missing row or a run that is not RUNNING (reaped EXITED after every
+      process died, STOPPING, ...) fails at once;
+    * a `client_diagnostics` entry for `previous_role` with `current is True`
+      and `state == "dead"` fails at once, even if the client died before the
+      first poll (the entry is identity-verified by the lifecycle, so a
+      recycled PID cannot look dead);
+    * only when the row carries no `client_diagnostics` list (minimal fakes)
+      it falls back to the manifest processes via `_running_role_pids`, where
+      a process seen alive and then vanished also fails.
+    """
+    runs = status.get("runs")
+    if not isinstance(runs, list):
+        # An error answer (broker_child_failed, a lifecycle timeout, ...) says
+        # nothing about the client: keep waiting, as the other readers of
+        # status["runs"] in this module do.
+        return False, seen_alive
+    matching = [
+        item
+        for item in runs
+        if isinstance(item, dict) and item.get("run_id") == run_id
+    ]
+    if len(matching) != 1:
+        return True, seen_alive
+    row = matching[0]
+    if row.get("state") != "RUNNING":
+        return True, seen_alive
+    diagnostics = row.get("client_diagnostics")
+    if isinstance(diagnostics, list):
+        for entry in diagnostics:
+            if (
+                isinstance(entry, dict)
+                and entry.get("role") == previous_role
+                and entry.get("current") is True
+                and entry.get("state") == "dead"
+            ):
+                return True, seen_alive
+        return False, seen_alive
+    pids = _running_role_pids(status, run_id, previous_role)
+    if pids:
+        return False, True
+    if pids is not None and seen_alive:
+        return True, seen_alive
+    return False, seen_alive
+
+
 def _request_instance_token(payload: dict[str, object]) -> str | None:
     """The accredited request's token, or None when the request omits it.
-
-    A present malformed token fails. The worker environment is not consulted.
     """
     from dayz_mcp.server_cli import InstanceSelectionError, profile_leaf_name
 
@@ -680,9 +984,15 @@ def _start_core(
 ) -> dict[str, object]:
     _reject_override_alias(payload, runtime)
     mission = _mission(payload, runtime)
-    server_root = ntpath.join(runtime.dev_root, "_server")
-    client_root = ntpath.join(runtime.dev_root, "_client")
+    # 37da: the root follows the role, so each client keeps its own profiles
+    # folder (its own RPT and script log) beside the others. From ficha 37da
+    # fase 3 the K-th client is `clientK` in `_clientK`, generated by
+    # dayz_test_modes.role_profile_root.
     from dayz_mcp.server_cli import profile_leaf_name
+
+    role_root = dayz_test_modes.role_profile_root(role)
+    server_root = ntpath.join(runtime.dev_root, dayz_test_modes.role_profile_root("server") or "_server")
+    client_root = ntpath.join(runtime.dev_root, dayz_test_modes.role_profile_root("client") or "_client")
 
     # The sealed request carries the selector. The worker environment does not.
     profile_name = profile_leaf_name(_request_instance_token(payload))
@@ -727,14 +1037,25 @@ def _start_core(
             )
         argv.extend(runtime.server_extra_args)
         profiles = server_profiles
-    elif role == "client":
+    elif dayz_test_modes.is_client_role(role):
+        # 37da: every client is the same DayZDiag client on the same server, with
+        # its own profiles root and its own -name, so N clients run as N
+        # connected players with N identities. Each announces the peer its role
+        # names (peer=clientK, read from the dayz_mcp.json the daemon writes into
+        # <dev_root>\_clientK\<leaf>), so the harness drives all of them with the
+        # same client verbs.
+        index = dayz_test_modes.client_role_index(role) or 1
+        profiles = ntpath.join(
+            runtime.dev_root, role_root or "_client", profile_name
+        )
+        name = dayz_test_modes.player_name_for(str(payload["player_name"]), index)
         argv = [
             runtime.diag_executable,
             "-mod=" + mod_string,
             "-connect=" + str(payload.get("connect_host") or "127.0.0.1"),
             f"-port={port}",
-            "-profiles=" + client_profiles,
-            "-name=" + str(payload["player_name"]),
+            "-profiles=" + profiles,
+            "-name=" + name,
             "-window",
             f"-x={int(payload['width'])}",
             f"-y={int(payload['height'])}",
@@ -743,7 +1064,6 @@ def _start_core(
         if not payload["no_file_patching"]:
             argv.append("-filePatching")
         argv.extend(runtime.client_extra_args)
-        profiles = client_profiles
     elif role == "offline":
         argv = [
             runtime.diag_executable,
@@ -774,7 +1094,7 @@ def _start_core(
         "role": role,
         "window_style": "normal",
     }
-    if role in {"client", "offline"}:
+    if dayz_test_modes.is_player_role(role):
         core["auto_remediate_steam"] = payload.get("auto_remediate_steam", False)
     if run_id is not None:
         core["run_id"] = run_id
@@ -839,7 +1159,7 @@ def _effective_directories(
 ) -> tuple[str, ...]:
     """Directories the requested roles actually load, including -serverMod."""
     directories = list(_mod_entries(payload, runtime))
-    if payload.get("mode") in {"server", "all"}:
+    if payload.get("mode") in dayz_test_modes.SERVER_MODES:
         directories.extend(
             _mod_path(value, runtime)
             for value in (
@@ -931,6 +1251,7 @@ def assess_preflight(
         boundaries_by_role={},
         pending=True,
         token=_request_instance_token(payload),
+        clients=payload.get("clients"),
     )
     document = dayz_test_attestation.report(
         attestation,
@@ -964,6 +1285,7 @@ def _attest_artifacts_or_raise(
             boundaries_by_role={},
             pending=True,
             token=_request_instance_token(payload),
+            clients=payload.get("clients"),
         )
         document = dayz_test_attestation.report(
             attestation,
@@ -1001,6 +1323,7 @@ async def _attest_initialization(
             boundaries_by_role=boundaries,
             pending=False,
             token=_request_instance_token(payload),
+            clients=payload.get("clients"),
         )
         document = dayz_test_attestation.report(
             attestation,
@@ -1275,6 +1598,49 @@ def _phase_envelope(
     return _canonical(body)
 
 
+def _client_profiles_folder(
+    core: dict[str, object], dev_root: str, role: str
+) -> str | None:
+    """Create `<dev_root>\\_clientK\\<leaf>` before that client starts.
+
+    37da: every client beyond the first runs a bridge instance of its own, and
+    the daemon writes its `dayz_mcp.json` (with `peer: "clientK"`) into the
+    folder the process will use as `-profiles` -- but only if that folder's role
+    root already exists, which is the same precondition the first client meets
+    with `_client` (it ships with any installed box; `_clientK` does not).
+    DayZDiag creates its profile tree, not the root above it, so this is the one
+    thing the launch has to provide.
+
+    Closed on purpose: only `<dev_root>\\_clientK`, where the root is a sibling
+    of `_server`/`_client` under the dev root this launch is configured with,
+    and only that folder. The root name is the one this role's own root maps to
+    (dayz_test_modes.role_profile_root), and the leaf is the request's token
+    (`profile_leaf_name`), the same one the daemon validates. Nothing here writes
+    the bridge config or a key.
+
+    Returns None when the folder is there, or the launch error code: a client
+    whose folder cannot be created cannot be prepared either, and saying so here
+    is better than the daemon's instance_config_missing later.
+    """
+
+    expected = dayz_test_modes.role_profile_root(role)
+    profiles = core.get("profiles")
+    if not isinstance(profiles, str) or not profiles or expected is None:
+        return "instance_config_missing"
+    root = ntpath.dirname(profiles)
+    if ntpath.basename(root).casefold() != expected.casefold():
+        return "instance_config_missing"
+    try:
+        if os.path.normcase(os.path.normpath(ntpath.dirname(root))) != os.path.normcase(
+            os.path.normpath(dev_root)
+        ):
+            return "instance_config_missing"
+        os.makedirs(profiles, exist_ok=True)
+    except OSError:
+        return "instance_config_missing"
+    return None
+
+
 async def _start(
     broker: Broker,
     payload: dict[str, object],
@@ -1287,6 +1653,12 @@ async def _start(
     remaining_out: list[object] | None = None,
 ) -> tuple[str, bool, str | None]:
     core = _start_core(payload, runtime, role=role, run_id=existing_run_id)
+    if dayz_test_modes.is_client_role(role) and role != dayz_test_modes.client_role_name(1):
+        # 37da: every client beyond the first needs its profiles folder before
+        # the daemon prepares its bridge instance in it (see the helper).
+        problem = _client_profiles_folder(core, runtime.dev_root, role)
+        if problem is not None:
+            raise _failed(problem)
     operation_id: str | None = None
     new_run_id: str | None = None
     if reserved is not None:
@@ -1965,6 +2337,9 @@ async def execute_dayz_test_worker(
         [str], contextlib.AbstractContextManager[str]
     ] = _staged_build_source,
     cancel_event: asyncio.Event | None = None,
+    client_connect_probe: Callable[[str], int] | None = None,
+    client_connect_pause_s: float = CLIENT_CONNECT_PAUSE_S,
+    client_connect_poll_s: float = CLIENT_CONNECT_POLL_S,
 ) -> WorkerResult:
     completed_token = _BUILD_COMPLETED.set(False)
     try:
@@ -1979,6 +2354,9 @@ async def execute_dayz_test_worker(
             has_binarizable_assets=has_binarizable_assets,
             stage_build_source=stage_build_source,
             cancel_event=cancel_event,
+            client_connect_probe=client_connect_probe,
+            client_connect_pause_s=client_connect_pause_s,
+            client_connect_poll_s=client_connect_poll_s,
         )
     finally:
         _BUILD_COMPLETED.reset(completed_token)
@@ -2001,6 +2379,9 @@ async def _execute_dayz_test_worker_body(
         [str], contextlib.AbstractContextManager[str]
     ] = _staged_build_source,
     cancel_event: asyncio.Event | None = None,
+    client_connect_probe: Callable[[str], int] | None = None,
+    client_connect_pause_s: float = CLIENT_CONNECT_PAUSE_S,
+    client_connect_poll_s: float = CLIENT_CONNECT_POLL_S,
 ) -> WorkerResult:
     if (
         type(canonical_request) is not bytes
@@ -2104,7 +2485,11 @@ async def _execute_dayz_test_worker_body(
         remote_client = mode_now == "client" and run_id is None and _remote_client_without_run(payload)
         if (
             run_id is None
-            and (mode_now in {"server", "all", "offline"} or remote_client)
+            and (
+                mode_now
+                in dayz_test_modes.SERVER_MODES | {"offline"}
+                or remote_client
+            )
         ):
             if mode_now == "offline":
                 reserve_role = "offline"
@@ -2288,6 +2673,7 @@ async def _execute_dayz_test_worker_body(
                 boundaries_by_role=boundaries,
                 pending=True,
                 token=_request_instance_token(payload),
+                clients=payload.get("clients"),
             )
             document = dayz_test_attestation.report(
                 attestation,
@@ -2360,7 +2746,7 @@ async def _execute_dayz_test_worker_body(
             if supplied_run_id is None:
                 created_run_id = run_id
                 attempt_operation_id = operation
-        elif mode == "all":
+        elif mode in dayz_test_modes.SERVER_MODES - {"server"}:
             capture("server")
             commit_remaining: list[object] = []
             run_id, _acknowledged, attempt_operation_id = await _start(
@@ -2374,8 +2760,11 @@ async def _execute_dayz_test_worker_body(
             if readiness_probe is None:
                 raise _failed("readiness_failed")
             server_wait = int(payload["server_wait_s"])
+            reserve_deadline: float | None = None
             if isinstance(remaining_s, (int, float)) and not isinstance(remaining_s, bool):
-                server_wait = min(server_wait, max(0, int(remaining_s)))
+                reserve_wait = max(0, int(remaining_s))
+                server_wait = min(server_wait, reserve_wait)
+                reserve_deadline = asyncio.get_running_loop().time() + reserve_wait
             readiness = await readiness_probe(
                 run_id,
                 int(payload["port"]),
@@ -2387,12 +2776,69 @@ async def _execute_dayz_test_worker_body(
                 if readiness.error_code not in dayz_test_readiness.READINESS_ERROR_CODES:
                     raise _failed("readiness_failed")
                 raise _failed(readiness.error_code)
-            if cancelled():
-                raise asyncio.CancelledError
-            capture("client")
-            run_id, _acknowledged, _operation = await _start(
-                broker, payload, runtime, role="client", existing_run_id=run_id, id_fn=id_fn
-            )
+            # 37da fase 3: one client per connected player, in index order. The
+            # first one keeps the sequence a single-client launch always had;
+            # the rest join the same run, and a failure in any of them is this
+            # attempt's (its cleanup already closes the whole run).
+            # PR #537: every client uses the same Steam account, so before
+            # launching client K (K >= 2) the server must have logged client
+            # K-1's connection (kick 179 otherwise). Counts are new addon
+            # connect lines since the batch started, not distinct uids: all
+            # clients share one uid.
+            client_total = dayz_test_modes.clients_for_mode(mode, payload.get("clients"))
+            if client_total > 1:
+                server_profiles_dir = _server_profiles_directory(payload, runtime)
+                if client_connect_probe is None:
+                    connect_counter = _ConnectLogCounter(server_profiles_dir)
+                    # PR #537 r2: the baseline only records the size of the
+                    # logs already there; their old bytes are never read.
+                    connect_counter.seed_baseline()
+                    connect_probe: Callable[[str], int] = lambda _profiles: connect_counter.count()
+                    connect_baseline: object = 0
+                else:
+                    connect_probe = client_connect_probe
+                    connect_baseline = connect_probe(server_profiles_dir)
+                if type(connect_baseline) is not int:
+                    raise _failed("internal_failure")
+            else:
+                # Single-client modes keep exactly the sequence they had.
+                server_profiles_dir = ""
+                connect_probe = lambda _profiles: 0
+                connect_baseline = 0
+            for index in range(1, client_total + 1):
+                if cancelled():
+                    raise asyncio.CancelledError
+                client_role = dayz_test_modes.client_role_name(index)
+                if index > 1:
+                    # PR #537 r2: each client K >= 2 gets its own deadline from
+                    # here, i.e. from when _start of client K-1 returned:
+                    # readiness and the earlier client starts never eat into
+                    # it. min(cap, server_wait_s) bounds one step; only an
+                    # explicit reserve budget (starting_remaining_s) tightens
+                    # it further, from the reservation commit.
+                    client_timeout = float(min(CLIENT_CONNECT_WAIT_CAP_S, server_wait))
+                    if reserve_deadline is not None:
+                        client_timeout = min(
+                            client_timeout,
+                            max(0.0, reserve_deadline - asyncio.get_running_loop().time()),
+                        )
+                    await _wait_for_client_connection(
+                        probe=connect_probe,
+                        server_profiles=server_profiles_dir,
+                        wanted=index - 1,
+                        baseline=connect_baseline,
+                        timeout_s=client_timeout,
+                        pause_s=client_connect_pause_s,
+                        poll_s=client_connect_poll_s,
+                        cancelled=cancelled,
+                        broker=broker,
+                        run_id=run_id,
+                        previous_role=dayz_test_modes.client_role_name(index - 1),
+                    )
+                capture(client_role)
+                run_id, _acknowledged, _operation = await _start(
+                    broker, payload, runtime, role=client_role, existing_run_id=run_id, id_fn=id_fn
+                )
         else:
             raise _failed("runtime_policy_invalid")
         if attestation is not None:
