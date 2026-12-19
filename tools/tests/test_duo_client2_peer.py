@@ -245,6 +245,15 @@ class DaemonMultiPeerTest(unittest.TestCase):
                 )
         self.assertEqual(self.state._legacy_queues.get("client3") or [], [])
 
+    def test_the_player_absent_refusal_reaches_the_caller_by_name(self) -> None:
+        # El código que emite el enqueue del daemon para un clientK no
+        # lanzado viaja con su nombre (no como remote_error).
+        self.assertIn("player_absent", server._REMOTE_ERROR_CODES)
+        self.assertEqual(
+            server._public_enqueue_error({"error": "player_absent", "player": 3}),
+            "player_absent",
+        )
+
     def test_a_player_that_never_polled_reads_an_empty_block(self) -> None:
         # P3_R1 P1: un jugador con binding pero sin contadores todavía (la fila
         # nace en prepare o en el bind) leía `/status` con KeyError porque su

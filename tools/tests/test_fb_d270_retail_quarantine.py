@@ -1365,6 +1365,7 @@ _GOLDEN_OTHER_CAUSE: dict[str, object] = {'artifacts_paths': ['P:\\ExampleMod_Su
  'reason': None,
  'remediation': None,
  'run_id': None,
+ 'second_player_alive': None,
  'server_alive': None,
  'server_boot': None,
  'session_idle_s': None,

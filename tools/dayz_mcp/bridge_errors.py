@@ -77,6 +77,9 @@ _REMOTE_ERROR_CODES = frozenset({
     # d17c-a: client-peer admission refused because the exact destination's
     # registered client process is known dead. Process absence, not a crash.
     "client_process_gone",
+    # 37da fase 3: the enqueue route refused a clientK peer this run never
+    # launched (loopback._enqueue_command); the edge names the same code.
+    "player_absent",
     "exec_not_allowed",
     # Broker admission refusal for every adapter verb (plan 2.2). Its detail
     # travels beside it; see _EXPANSION_UNAVAILABLE_DETAILS.
