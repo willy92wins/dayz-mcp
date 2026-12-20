@@ -14,7 +14,6 @@ import struct
 import subprocess
 import sys
 import time
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
@@ -27,6 +26,10 @@ if sys.version_info < MIN_PYTHON:
         f"this interpreter is {sys.version_info[0]}.{sys.version_info[1]}\n"
     )
     raise SystemExit(2)
+
+# Imported after the floor check: tomllib is 3.11+, and importing it first
+# turned the refusal above into a ModuleNotFoundError (exit 1) on 3.10.
+import tomllib  # noqa: E402
 
 from dayz_mcp.host_config import (
     CLAUDE_TIMEOUT_MS,
