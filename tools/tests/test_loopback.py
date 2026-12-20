@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import select
 import socket
 import threading
 import time
@@ -434,6 +435,74 @@ class LoopbackTest(unittest.TestCase):
         )
         self.assertEqual(status, 401)
         self.assertEqual(body, {"error": "unauthorized"})
+
+    def _keyless_post_head(self, length: int) -> bytes:
+        host, port = self.httpd.server_address
+        return (
+            f"POST /enqueue HTTP/1.1\r\nHost: {host}:{port}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {length}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii")
+
+    @staticmethod
+    def _read_until_close(sock: socket.socket) -> bytes:
+        data = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                return data
+            data += chunk
+
+    def test_keyless_post_answers_401_after_a_late_body(self) -> None:
+        # http.client sends the headers and the body in two send() calls
+        # (fb-20261220-172511-ff2a). On a loaded box the server could read
+        # the headers alone, answer 401 and close; the body then arrived at
+        # a closed socket and Windows aborted the connection (WinError
+        # 10053) before the client read the 401. The pause gives that order
+        # every time: the server must not answer until it has the body.
+        payload = json.dumps({"cmd": "object_delete", "args": {"object_id": 7}}).encode()
+        sock = socket.create_connection(self.httpd.server_address, timeout=5.0)
+        try:
+            sock.sendall(self._keyless_post_head(len(payload)))
+            readable, _, _ = select.select([sock], [], [], 0.5)
+            self.assertEqual(readable, [], "answered before the body was read")
+            sock.sendall(payload)
+            raw = self._read_until_close(sock)
+        finally:
+            sock.close()
+        self.assertTrue(raw.startswith(b"HTTP/1.0 401 ") or raw.startswith(b"HTTP/1.1 401 "), raw[:80])
+        self.assertTrue(raw.endswith(b'{"error":"unauthorized"}'), raw[-80:])
+        # _read_until_close returned, so the server closed; it never offers keep-alive.
+        self.assertNotIn(b"keep-alive", raw.lower())
+
+    def test_keyless_post_over_the_body_cap_is_refused_unread(self) -> None:
+        # A declared length over MAX_BODY_BYTES is not read, as on the 413
+        # path: the 401 comes back without the client sending any of it.
+        sock = socket.create_connection(self.httpd.server_address, timeout=5.0)
+        try:
+            sock.sendall(self._keyless_post_head(loopback.MAX_BODY_BYTES + 1))
+            raw = self._read_until_close(sock)
+        finally:
+            sock.close()
+        self.assertIn(b" 401 ", raw.split(b"\r\n", 1)[0])
+        self.assertTrue(raw.endswith(b'{"error":"unauthorized"}'), raw[-80:])
+
+    def test_keyless_post_body_read_ends_at_the_connection_deadline(self) -> None:
+        # A client that never sends the body it declared holds the worker
+        # only until the connection's own timeout; then the 401 goes out.
+        with mock.patch.object(loopback.Handler, "timeout", 0.3):
+            sock = socket.create_connection(self.httpd.server_address, timeout=5.0)
+            try:
+                started = time.monotonic()
+                sock.sendall(self._keyless_post_head(10))
+                raw = self._read_until_close(sock)
+                elapsed = time.monotonic() - started
+            finally:
+                sock.close()
+        self.assertIn(b" 401 ", raw.split(b"\r\n", 1)[0])
+        self.assertTrue(raw.endswith(b'{"error":"unauthorized"}'), raw[-80:])
+        self.assertGreaterEqual(elapsed, 0.25)
+        self.assertLess(elapsed, 3.0)
 
     def test_vehicle_tramo_a_commands_route_to_client_peer(self) -> None:
         # The payload each tool sends; since 6ce4 the ingress checks it.
