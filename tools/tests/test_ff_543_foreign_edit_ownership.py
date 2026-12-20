@@ -18,6 +18,20 @@ P1-B: the release of the timeouts journal can fail transiently (another
 program holds the config file: registration_config_busy) or be cut by a crash.
 Both journals are kept tied to the same attempt, and the next run completes
 the release instead of refusing with registration_recovery_conflict forever.
+
+Sol round 1 P1s:
+- recovery after the timeouts journal was released honours the completed
+  rollback (rollback_removed empty) and refuses instead of putting the
+  previous registration back over another writer's removal;
+- recovery accepts the snapshot entry a previous rollback already merged
+  into the file next to a foreign outside-entry edit;
+- the Codex merge accepts a snapshot TOML section whose server name is
+  quoted (``[mcp_servers."dayz-mcp"]`` or single-quoted).
+
+Orphan timeouts journal without a registration journal (left by an older
+installer): current behaviour pinned by a test -- it is not released
+automatically, recovery refuses with registration_recovery_conflict and keeps
+it for the documented put-back way out.
 """
 
 from __future__ import annotations
@@ -134,6 +148,65 @@ class TwoFileProvider:
             f"args = [{quoted}]\n"
         )
         self.codex.write_text(existing + section, encoding="utf-8")
+
+
+class QuotedCodexProvider:
+    """A Codex CLI stand-in over TOML that may quote the server name."""
+
+    def __init__(self, path: Path, name: str = "dayz-mcp") -> None:
+        self.path = path
+        self.name = name
+
+    def _section_pattern(self) -> re.Pattern[str]:
+        quoted = re.escape(self.name)
+        table = "(?:mcp_servers|\"mcp_servers\"|'mcp_servers')"
+        server = "(?:" + "|".join(
+            (quoted, '"' + quoted + '"', "'" + quoted + "'")
+        ) + ")"
+        return re.compile(
+            r"(?ms)^[ \t]*\[[ \t]*" + table + r"[ \t]*\.[ \t]*" + server
+            + r"[ \t]*\][ \t]*(?:#[^\r\n]*)?$.*?(?=^[ \t]*\[|\Z)"
+        )
+
+    def get(self, role: str):
+        from install_mcp import RegistrationSpec
+
+        entry = tomllib.loads(self.path.read_text(encoding="utf-8")).get(
+            "mcp_servers", {}
+        ).get(self.name)
+        if not isinstance(entry, dict):
+            return None
+        return RegistrationSpec(Path(entry["command"]), tuple(entry["args"]))
+
+    def remove(self, role: str) -> None:
+        text = (
+            self.path.read_bytes().decode("utf-8")
+            if self.path.exists()
+            else ""
+        )
+        updated = self._section_pattern().sub("", text).rstrip("\n")
+        self.path.write_bytes(
+            (updated + ("\n" if updated else "")).encode("utf-8")
+        )
+
+    def add(self, role: str, spec) -> None:
+        self.remove(role)
+        existing = (
+            self.path.read_bytes().decode("utf-8")
+            if self.path.exists()
+            else ""
+        )
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        if existing and not existing.endswith("\n\n"):
+            existing += "\n"
+        quoted = ", ".join(json.dumps(arg) for arg in spec.arguments)
+        section = (
+            f"[mcp_servers.{self.name}]\n"
+            f"command = {json.dumps(str(spec.command))}\n"
+            f"args = [{quoted}]\n"
+        )
+        self.path.write_bytes((existing + section).encode("utf-8"))
 
 
 class _CliConfigCase(unittest.TestCase):
@@ -464,6 +537,32 @@ class _CliConfigCase(unittest.TestCase):
             "/bin/true",
         )
 
+    def test_a_timeouts_journal_without_a_registration_journal_is_not_released(
+        self,
+    ) -> None:
+        import install_mcp
+
+        # An older installer left only the timeouts journal in restore_conflict;
+        # there is no registration journal tying it to an attempt.
+        self._leave_restore_conflict(self.claude, journal_root=self.host_journal)
+        self.assertFalse(self.journal.exists())
+        with self.assertRaisesRegex(
+            install_mcp.InstallerExecutionError, "^registration_recovery_conflict$"
+        ) as raised:
+            self._register(
+                host_configs=(self.claude,), host_journal_root=self.host_journal
+            )
+        self.assertEqual(
+            getattr(raised.exception, "remedy", ""),
+            install_mcp._RECOVERY_CONFLICT_REMEDY,
+        )
+        self.assertTrue(self.host_journal.exists())
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(
+            json.loads(self.claude.read_bytes())["mcpServers"][FOREIGN]["command"],
+            "/bin/true",
+        )
+
     # -- P1-A: a removal made after our add returned ----------------------
 
     def test_p1_a_removal_made_after_our_add_is_not_undone_by_the_rollback(self) -> None:
@@ -674,6 +773,219 @@ class _CliConfigCase(unittest.TestCase):
         self.assertNotIn("dayz-mcp", json.loads(self.claude.read_bytes())["mcpServers"])
         self.assertTrue(self.host_journal.exists())
         self.assertTrue(self.journal.exists())
+
+    # -- Sol round 1 P1s ---------------------------------------------------
+
+    def test_p1_recovery_after_the_timeouts_release_keeps_a_removed_entry(
+        self,
+    ) -> None:
+        import install_mcp
+
+        _real, apply = self._f2_stub()
+        real_cleanup = install_mcp._cleanup_registration_journal
+        crashed = {"once": False}
+
+        def cut_after_release(journal):
+            if not crashed["once"]:
+                crashed["once"] = True
+                raise install_mcp.RegistrationCrash("cut before registration cleanup")
+            return real_cleanup(journal)
+
+        with patch.object(install_mcp, "apply_host_timeouts", apply), patch.object(
+            install_mcp, "_cleanup_registration_journal", cut_after_release
+        ):
+            with self.assertRaises(install_mcp.RegistrationCrash):
+                self._register(
+                    host_configs=(self.claude,), host_journal_root=self.host_journal
+                )
+        # The timeouts journal is already released; only the registration
+        # journal of the completed rollback is left.
+        self.assertFalse(self.host_journal.exists())
+        self.assertTrue(self.journal.exists())
+        manifest = json.loads((self.journal / "manifest.json").read_bytes())
+        self.assertEqual(manifest["rollback_removed"], [])
+
+        self._remove_entry()
+        with self.assertRaisesRegex(
+            install_mcp.InstallerExecutionError,
+            "^registration_recovery_conflict$",
+        ):
+            self._register(
+                host_configs=(self.claude,), host_journal_root=self.host_journal
+            )
+        self.assertNotIn("dayz-mcp", json.loads(self.claude.read_bytes())["mcpServers"])
+        self.assertTrue(self.journal.exists())
+
+    def test_p1_recovery_accepts_the_snapshot_entry_the_rollback_merged(self) -> None:
+        import install_mcp
+
+        document = json.loads(self.claude.read_bytes())
+        document["mcpServers"]["dayz-mcp"]["startup_timeout_sec"] = 30
+        self.claude.write_bytes(_document_bytes(document))
+
+        _real, apply = self._f2_stub()
+        real_release = install_mcp._release_host_journal_after_rollback
+        crashed = {"once": False}
+
+        def cut_release(*args, **kwargs):
+            if not crashed["once"]:
+                crashed["once"] = True
+                raise install_mcp.RegistrationCrash("cut after the snapshot merge")
+            return real_release(*args, **kwargs)
+
+        with patch.object(install_mcp, "apply_host_timeouts", apply), patch.object(
+            install_mcp, "_release_host_journal_after_rollback", cut_release
+        ):
+            with self.assertRaises(install_mcp.RegistrationCrash):
+                self._register(
+                    host_configs=(self.claude,), host_journal_root=self.host_journal
+                )
+        self.assertTrue(self.host_journal.exists())
+        self.assertTrue(self.journal.exists())
+        entry = self._entry()
+        self.assertEqual(entry.get("startup_timeout_sec"), 30)
+        self.assertEqual(entry["command"], "/opt/venv/bin/python")
+        self.assertEqual(
+            json.loads(self.claude.read_bytes())["mcpServers"][FOREIGN]["command"],
+            "/bin/true",
+        )
+
+        # The next run must accept the merged snapshot entry, not demand the
+        # reduced CLI form the rollback replaced it with.
+        self._register(
+            host_configs=(self.claude,), host_journal_root=self.host_journal
+        )
+        entry = self._entry()
+        self.assertEqual(entry["command"], str(Path("/opt/new/bin/python")))
+        self.assertIn("timeout", entry)
+        self.assertEqual(
+            json.loads(self.claude.read_bytes())["mcpServers"][FOREIGN]["command"],
+            "/bin/true",
+        )
+        self.assertFalse(self.host_journal.exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_p1_codex_merge_accepts_a_quoted_server_section(self) -> None:
+        import install_mcp
+
+        for header in (
+            '[mcp_servers."dayz-mcp"]',
+            "[mcp_servers.'dayz-mcp']",
+            '[ mcp_servers . "dayz-mcp" ]',
+        ):
+            with self.subTest(header=header):
+                snapshot = (
+                    header
+                    + '\ncommand = "/opt/venv/bin/python"\n'
+                    + 'args = ["-m", "dayz_mcp", "--client"]\n'
+                    + "startup_timeout_sec = 30\n"
+                ).encode("utf-8")
+                current = (
+                    "[mcp_servers.dayz-mcp]\n"
+                    'command = "/opt/venv/bin/python"\n'
+                    'args = ["-m", "dayz_mcp", "--client"]\n'
+                    "\n[mcp_servers.foreign-server]\n"
+                    'command = "/bin/true"\n'
+                ).encode("utf-8")
+                merged = install_mcp._merge_snapshot_entry(
+                    "codex", current, snapshot, "dayz-mcp"
+                )
+                parsed = tomllib.loads(merged.decode("utf-8"))
+                self.assertEqual(
+                    parsed["mcp_servers"]["dayz-mcp"]["startup_timeout_sec"], 30
+                )
+                self.assertEqual(
+                    parsed["mcp_servers"]["foreign-server"]["command"], "/bin/true"
+                )
+
+    def test_p1_recovery_merges_a_quoted_codex_snapshot(self) -> None:
+        import install_mcp
+        from dayz_mcp.host_config import HostConfigError
+
+        codex = self.root / "codex.toml"
+        codex.write_bytes(
+            (
+                '[mcp_servers."dayz-mcp"]\n'
+                'command = "/opt/venv/bin/python"\n'
+                'args = ["-m", "dayz_mcp", "--client"]\n'
+                "startup_timeout_sec = 30\n"
+            ).encode("utf-8")
+        )
+        provider = QuotedCodexProvider(codex)
+        desired = {
+            "CODEX": install_mcp.RegistrationSpec(
+                Path("/opt/new/bin/python"), ("-m", "dayz_mcp", "--client")
+            )
+        }
+
+        def add_foreign_and_fail(path, *, server_name="dayz-mcp"):
+            text = path.read_bytes().decode("utf-8")
+            path.write_bytes(
+                (
+                    text
+                    + '\n[mcp_servers.foreign-server]\ncommand = "/bin/true"\n'
+                ).encode("utf-8")
+            )
+            raise HostConfigError("registration_config_busy")
+
+        with patch.object(
+            install_mcp, "_apply_codex_timeout", add_foreign_and_fail
+        ):
+            with self.assertRaisesRegex(
+                install_mcp.InstallerExecutionError,
+                "^registration_rollback_config_conflict$",
+            ):
+                install_mcp.register_transaction(
+                    provider,
+                    desired,
+                    host_configs=(codex,),
+                    journal_root=self.root / "reg-journal",
+                    host_journal_root=self.host_journal,
+                )
+        self.assertTrue(self.journal.exists())
+        parsed = tomllib.loads(codex.read_text(encoding="utf-8"))
+        self.assertNotIn("startup_timeout_sec", parsed["mcp_servers"]["dayz-mcp"])
+        self.assertIn("foreign-server", parsed["mcp_servers"])
+
+        loaded = install_mcp._load_registration_manifest(self.journal)
+        self.assertIsNotNone(loaded)
+        from typing import cast
+
+        install_mcp._recover_registration_journal(
+            provider,
+            self.journal,
+            cast("tuple[object, ...]", loaded),
+        )
+        parsed = tomllib.loads(codex.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["mcp_servers"]["dayz-mcp"]["startup_timeout_sec"], 30)
+        self.assertEqual(
+            Path(parsed["mcp_servers"]["dayz-mcp"]["command"]),
+            Path("/opt/venv/bin/python"),
+        )
+        self.assertEqual(
+            parsed["mcp_servers"]["foreign-server"]["command"], "/bin/true"
+        )
+        self.assertFalse(self.journal.exists())
+
+        # With the journal released, a later install registers normally.
+        install_mcp.register_transaction(
+            provider,
+            desired,
+            host_configs=(codex,),
+            journal_root=self.root / "reg-journal",
+            host_journal_root=self.host_journal,
+        )
+        parsed = tomllib.loads(codex.read_text(encoding="utf-8"))
+        self.assertEqual(
+            Path(parsed["mcp_servers"]["dayz-mcp"]["command"]),
+            Path("/opt/new/bin/python"),
+        )
+        self.assertEqual(
+            parsed["mcp_servers"]["dayz-mcp"]["tool_timeout_sec"], 604800
+        )
+        self.assertEqual(
+            parsed["mcp_servers"]["foreign-server"]["command"], "/bin/true"
+        )
 
     # -- Dual client: one file conflicts, the other keeps its snapshot -----
 

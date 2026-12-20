@@ -2095,6 +2095,7 @@ def _load_registration_manifest(
     str | None,
     frozenset[str],
     tuple[str, ...],
+    bool,
 ] | None:
     published, pending, staging = _registration_publication_paths(journal)
     # Check all slots without following symlinks. Regular staging is never
@@ -2225,6 +2226,11 @@ def _load_registration_manifest(
         desired = {
             role: _registration_spec_from_payload(raw_desired[role]) for role in roles
         }
+    # #543 P1: rollback_removed is published before the rollback acts and
+    # rewritten empty once the rollback restored every non-preserved role. An
+    # older installer wrote no key at all, so only an explicit empty list
+    # means the rollback already finished.
+    rollback_completed = "rollback_removed" in value and not raw_removed
     return (
         previous,
         only_next,
@@ -2236,6 +2242,7 @@ def _load_registration_manifest(
         raw_attempt,
         frozenset(raw_removed),
         tuple(raw_snapshots),
+        rollback_completed,
     )
 
 
@@ -2431,10 +2438,15 @@ def _read_config_snapshot(journal: Path, host_role: str) -> bytes:
 
 
 def _toml_server_section(text: str, server_name: str) -> tuple[int, int]:
+    quoted = re.escape(server_name)
+    table_key = "(?:mcp_servers|\"mcp_servers\"|'mcp_servers')"
+    server_key = "(?:" + "|".join((quoted, f'"{quoted}"', f"'{quoted}'")) + ")"
     header = re.compile(
-        r"(?m)^[ \t]*\[mcp_servers\."
-        + re.escape(server_name)
-        + r"\][ \t]*(?:#[^\r\n]*)?\r?$"
+        r"(?m)^[ \t]*\[[ \t]*"
+        + table_key
+        + r"[ \t]*\.[ \t]*"
+        + server_key
+        + r"[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$"
     )
     matches = list(header.finditer(text))
     if len(matches) != 1:
@@ -2519,7 +2531,17 @@ def _restore_host_config_snapshot(
         current_value = _parsed_config(platform, current)
         snapshot_value = _parsed_config(platform, snapshot)
         current_entry = _server_entry(platform, current_value, server_name)
-        entry_is_rollback = _entry_is_rollback_result(platform, current_entry, previous)
+        snapshot_entry = _server_entry(platform, snapshot_value, server_name)
+        # #543 P1: a previous rollback may already have merged the snapshot
+        # entry into the file while keeping a foreign outside-entry edit. That
+        # entry is the snapshot entry, not the reduced CLI form, and accepting
+        # it keeps the next run from refusing a state the rollback created.
+        entry_matches_snapshot = (
+            isinstance(snapshot_entry, dict) and current_entry == snapshot_entry
+        )
+        entry_is_rollback = _entry_is_rollback_result(
+            platform, current_entry, previous
+        ) or entry_matches_snapshot
         outside_changed = _without_server_entry(
             platform, current_value, server_name
         ) != _without_server_entry(platform, snapshot_value, server_name)
@@ -2996,6 +3018,7 @@ def _recover_registration_journal(
         *loaded_rest,
     ) = loaded
     snapshot_roles: tuple[str, ...] = tuple(loaded_rest[0]) if loaded_rest else ()
+    rollback_completed = bool(loaded_rest[1]) if len(loaded_rest) > 1 else False
     # A role recorded as preserved holds another writer's entry that the
     # rollback decided to keep: recovery never restores over it.
     previous = {
@@ -3014,6 +3037,17 @@ def _recover_registration_journal(
                 _OTHER_JOURNAL_REMEDY,
             )
     provider = _recovery_provider(provider)
+    if rollback_completed and any(
+        previous[role] is not None and provider.get(role) is None
+        for role in previous
+    ):
+        # #543 P1: the rollback already restored every non-preserved role (the
+        # manifest records rollback_removed empty), so an absent entry now is
+        # another writer's removal. Never put the previous registration back.
+        raise _with_remedy(
+            RegistrationTransactionError("registration_recovery_conflict"),
+            _RECOVERY_CONFLICT_REMEDY,
+        )
     if (
         only_next
         and not preserved
