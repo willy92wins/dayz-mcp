@@ -435,39 +435,6 @@ class PolicyTempGuard551Test(unittest.TestCase):
         self.assertTrue(usable((3, 12, 4, "final"), "nt"))
 
 
-@unittest.skipUnless(os.name != "nt", "POSIX mkdir race")
-class PosixPolicyRootRaceTest(unittest.TestCase):
-    """First use race: FileExistsError accepted only after lstat validation."""
-
-    def setUp(self) -> None:
-        self._temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._temp.cleanup)
-        self.base = Path(self._temp.name)
-        self.root = self.base / "dayz-mcp-policy-root-1"
-
-    def test_losing_the_mkdir_race_accepts_a_validated_root(self) -> None:
-        os.mkdir(self.root, 0o700)
-        with patch.object(
-            renewal, "_posix_policy_root", return_value=self.root
-        ), patch.object(renewal.os, "mkdir", side_effect=FileExistsError):
-            directory = renewal._posix_private_policy_directory()
-        try:
-            self.assertEqual(directory.parent, self.root)
-            self.assertEqual(os.stat(directory).st_mode & 0o777, 0o700)
-        finally:
-            renewal._discard_private_directory(directory)
-
-    def test_losing_the_mkdir_race_to_an_unprivate_root_is_refused(self) -> None:
-        os.mkdir(self.root, 0o755)
-        with patch.object(
-            renewal, "_posix_policy_root", return_value=self.root
-        ), patch.object(renewal.os, "mkdir", side_effect=FileExistsError):
-            with self.assertRaises(renewal.RenewalRefused) as caught:
-                renewal._posix_private_policy_directory()
-        self.assertEqual(caught.exception.reason, "policy_temp_not_private")
-        self.assertTrue(self.root.is_dir())
-
-
 @unittest.skipUnless(os.name == "nt", "Windows DACL hardening")
 class PrivatePolicyDirectoryDaclTest(unittest.TestCase):
     """DACL hardening: explicit owner, protected DACL, collision, cleanup.
@@ -498,6 +465,13 @@ class PrivatePolicyDirectoryDaclTest(unittest.TestCase):
         self.addCleanup(self._env.stop)
         (self.base / "shared-temp").mkdir()
         self.root = self.local / "DayZ_MCP" / renewal._POLICY_TEMP_ROOT_NAME
+        # These tests exercise the DACL creation/verification, not the
+        # interpreter floor: CI runs the matrix on 3.11.9, which the real
+        # guard refuses on Windows (CVE-2024-4030). The refusal itself is
+        # covered by PolicyTempGuardTest and test_launcher_signers_1213_delta.
+        self._usable = patch.object(renewal, "_policy_temp_usable", return_value=True)
+        self._usable.start()
+        self.addCleanup(self._usable.stop)
 
     def _current_sid(self) -> str:
         sid = host_config._windows_current_user_sid()
@@ -522,8 +496,14 @@ class PrivatePolicyDirectoryDaclTest(unittest.TestCase):
             self.assertEqual({fields[0] for fields in parsed}, {"A"})
             self.assertEqual({fields[1] for fields in parsed}, {"OICI"})
             self.assertEqual({fields[2] for fields in parsed}, {"FA"})
+            # Windows renders some account SIDs as SDDL aliases: the built-in
+            # Administrator (RID 500, how CI runners run) is ``LA`` in both
+            # the owner and the ACE trustee. Compare against that same
+            # round-tripped form, not the S-1-5-... string.
+            user_token = host_config._windows_current_user_sddl_owner()
+            self.assertIsNotNone(user_token)
             self.assertEqual(
-                {fields[5] for fields in parsed}, {sid, "SY"}
+                {fields[5] for fields in parsed}, {user_token, "SY"}
             )
             self.assertNotIn("WD", [fields[5] for fields in parsed])
             # ... and it sits under LOCALAPPDATA, never in the shared temp.

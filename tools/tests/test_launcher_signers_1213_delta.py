@@ -37,8 +37,9 @@ build's outcome, and what it cannot confirm gone is named by a bare token.
 
 Round 9 keeps the release level in that comparison: 3.13.0a6 reports micro 0,
 so a guard that reads only (major, minor, micro) admits a build that predates
-the branch's first fix (3.13.0b1). On Windows every non-final interpreter is
-refused, before ``mkdtemp``; POSIX stays open to pre-releases.
+the branch's first fix (3.13.0b1). The guard is by version: 3.13.0a* is
+refused, 3.13.0b1+ and every 3.14 release (pre-releases included) are admitted,
+and POSIX stays open to pre-releases.
 
 The fixture is the shared one (tests/native_bundle_helpers.py): a tools root,
 the bundle under it and the two DayZ externals, all in a temporary directory.
@@ -799,8 +800,9 @@ class PolicyTempGuardTest(_Base):
 
     Round 9 closes the same hole from the other side: a pre-release reports the
     micro of its branch (3.13.0a6 says micro 0), so the micro table alone would
-    admit it although the branch's first fixed build is 3.13.0b1. On Windows,
-    only ``releaselevel == "final"`` is admitted; POSIX still takes anything.
+    admit it although the branch's first fixed build is 3.13.0b1. The decision
+    is by version: 3.13.0a* and 3.12.4 candidates are refused, 3.13.0b1+ and
+    3.14 pre-releases are admitted; POSIX still takes anything.
     """
 
     @contextmanager
