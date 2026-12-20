@@ -1818,7 +1818,12 @@ def _rollback_registrations(
         if role in preserved or role in newly_preserved:
             continue
         if provider.get(role) != previous[role]:
-            raise RegistrationRollbackError("registration_rollback_verify_failed")
+            # #543 P1: another writer removed or changed the entry after the
+            # rollback restored it. Preserve that state instead of failing the
+            # verification, because the next run's recovery would otherwise
+            # treat the missing entry as a cut into the rollback and put the
+            # previous registration back.
+            newly_preserved.add(role)
     return newly_preserved
 
 
@@ -2043,8 +2048,12 @@ def _record_rollback_manifest(
     manifest = _read_rollback_manifest(journal)
     if manifest is None:
         return
-    if preserved:
-        manifest["preserved"] = sorted(preserved)
+    # #543 P1: publish the complete decision. A preserved role that went back
+    # to the previous entry between the two reads must clear the preserved key
+    # written by the first publication, or the manifest would list the same
+    # role as both preserved and rollback_removed and every retry would reject
+    # it as registration_journal_invalid.
+    manifest["preserved"] = sorted(preserved)
     manifest["rollback_removed"] = sorted(
         role for role in roles if role in touched and role not in preserved
     )
@@ -2061,8 +2070,7 @@ def _finish_rollback_manifest(journal: Path, preserved: Collection[str]) -> None
     manifest = _read_rollback_manifest(journal)
     if manifest is None:
         return
-    if preserved:
-        manifest["preserved"] = sorted(preserved)
+    manifest["preserved"] = sorted(preserved)
     manifest["rollback_removed"] = []
     _write_registration_manifest(journal, manifest)
 
@@ -2452,8 +2460,29 @@ def _toml_server_section(text: str, server_name: str) -> tuple[int, int]:
     if len(matches) != 1:
         raise ValueError("ambiguous_codex_entry")
     start = matches[0].start()
-    next_header = re.search(r"(?m)^[ \t]*\[", text[matches[0].end():])
-    end = matches[0].end() + next_header.start() if next_header is not None else len(text)
+    # #543 P1: the server's section includes every subtable of that same
+    # server table (``[mcp_servers.dayz-mcp.env]``, quoted variants, deeper
+    # nesting). Only a header for another table closes the section.
+    subtable_prefix = re.compile(
+        r"^[ \t]*\[\[?[ \t]*"
+        + table_key
+        + r"[ \t]*\.[ \t]*"
+        + server_key
+        + r"[ \t]*\."
+    )
+    any_header = re.compile(r"(?m)^[ \t]*\[")
+    end = len(text)
+    position = matches[0].end()
+    while True:
+        next_header = any_header.search(text, position)
+        if next_header is None:
+            break
+        line_end = text.find("\n", next_header.start())
+        line_stop = len(text) if line_end == -1 else line_end
+        if not subtable_prefix.match(text[next_header.start():line_stop]):
+            end = next_header.start()
+            break
+        position = line_stop + 1 if line_end != -1 else line_stop
     return start, end
 
 
@@ -2850,6 +2879,7 @@ def _recover_pending_host_configs(
     host_attempt, restored, kept = state
     full_previous, desired, preserved, attempt = loaded[0], loaded[5], loaded[6], loaded[7]
     rollback_removed = loaded[8]
+    rollback_completed = bool(loaded[10]) if len(loaded) > 10 else False
     available = getattr(getattr(provider, "manifest", None), "entries", None)
     if isinstance(available, dict) and any(
         role not in available
@@ -2877,14 +2907,20 @@ def _recover_pending_host_configs(
         role = by_host_role[host]
         if role in preserved:
             continue
-        accepted = {full_previous.get(role)}
-        if desired is not None:
-            accepted.add(desired.get(role))
-        if role in rollback_removed:
-            # The outer rollback recorded that it removes this entry before
-            # adding the previous one back: a cut in between leaves it empty
-            # (fix-forward #465 follow-up, Sol r5).
-            accepted.add(None)
+        if rollback_completed:
+            # #543 P1: the outer rollback already restored every non-preserved
+            # role, so only the previous entry may be live now; any other
+            # registration is another writer's and keeps both journals.
+            accepted = {full_previous.get(role)}
+        else:
+            accepted = {full_previous.get(role)}
+            if desired is not None:
+                accepted.add(desired.get(role))
+            if role in rollback_removed:
+                # The outer rollback recorded that it removes this entry before
+                # adding the previous one back: a cut in between leaves it empty
+                # (fix-forward #465 follow-up, Sol r5).
+                accepted.add(None)
         if provider.get(role) not in accepted:
             raise refuse(conflict, _RELEASE_REFUSED_REMEDY)
     try:
@@ -3038,12 +3074,12 @@ def _recover_registration_journal(
             )
     provider = _recovery_provider(provider)
     if rollback_completed and any(
-        previous[role] is not None and provider.get(role) is None
-        for role in previous
+        provider.get(role) != previous[role] for role in previous
     ):
         # #543 P1: the rollback already restored every non-preserved role (the
-        # manifest records rollback_removed empty), so an absent entry now is
-        # another writer's removal. Never put the previous registration back.
+        # manifest records rollback_removed empty), so any other live entry is
+        # another writer's registration or removal. Never overwrite it by
+        # putting the previous registration back.
         raise _with_remedy(
             RegistrationTransactionError("registration_recovery_conflict"),
             _RECOVERY_CONFLICT_REMEDY,

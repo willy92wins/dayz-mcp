@@ -209,6 +209,43 @@ class QuotedCodexProvider:
         self.path.write_bytes((existing + section).encode("utf-8"))
 
 
+class SubtableCodexProvider(QuotedCodexProvider):
+    """A Codex CLI stand-in that rewrites the server table and its subtables."""
+
+    def _header_is_server(self, line: str) -> bool:
+        quoted = re.escape(self.name)
+        table = r"(?:mcp_servers|\"mcp_servers\"|'mcp_servers')"
+        server = "(?:" + "|".join(
+            (quoted, '"' + quoted + '"', "'" + quoted + "'")
+        ) + ")"
+        return (
+            re.match(
+                r"^[ \t]*\[[ \t]*" + table + r"[ \t]*\.[ \t]*" + server
+                + r"[ \t]*(?:\]|\.[^\]\r\n]*\])",
+                line,
+            )
+            is not None
+        )
+
+    def remove(self, role: str) -> None:
+        text = (
+            self.path.read_bytes().decode("utf-8")
+            if self.path.exists()
+            else ""
+        )
+        kept: list[str] = []
+        dropping = False
+        for line in text.splitlines(keepends=True):
+            if re.match(r"^[ \t]*\[", line):
+                dropping = self._header_is_server(line)
+            if not dropping:
+                kept.append(line)
+        updated = "".join(kept).rstrip("\n")
+        self.path.write_bytes(
+            (updated + ("\n" if updated else "")).encode("utf-8")
+        )
+
+
 class _CliConfigCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -968,6 +1005,265 @@ class _CliConfigCase(unittest.TestCase):
         self.assertFalse(self.journal.exists())
 
         # With the journal released, a later install registers normally.
+        install_mcp.register_transaction(
+            provider,
+            desired,
+            host_configs=(codex,),
+            journal_root=self.root / "reg-journal",
+            host_journal_root=self.host_journal,
+        )
+        parsed = tomllib.loads(codex.read_text(encoding="utf-8"))
+        self.assertEqual(
+            Path(parsed["mcp_servers"]["dayz-mcp"]["command"]),
+            Path("/opt/new/bin/python"),
+        )
+        self.assertEqual(
+            parsed["mcp_servers"]["dayz-mcp"]["tool_timeout_sec"], 604800
+        )
+        self.assertEqual(
+            parsed["mcp_servers"]["foreign-server"]["command"], "/bin/true"
+        )
+
+    # -- Sol round 2 P1s ---------------------------------------------------
+
+    def test_p1_second_rollback_manifest_publication_clears_preserved(self) -> None:
+        import install_mcp
+
+        def fail(phase: str) -> None:
+            if phase == "after_add_CLAUDE":
+                self._edit_command("/bin/edited")
+                raise RuntimeError("cut into the rollback")
+
+        real_write = install_mcp._write_registration_manifest
+        edited = {"done": False}
+
+        def write_and_restore(journal, manifest):
+            real_write(journal, manifest)
+            if not edited["done"] and manifest.get("preserved") == ["CLAUDE"]:
+                edited["done"] = True
+                self._edit_command("/opt/venv/bin/python")
+
+        def crash(*_args, **_kwargs):
+            raise install_mcp.RegistrationCrash("cut after second publication")
+
+        with patch.object(
+            install_mcp, "_write_registration_manifest", write_and_restore
+        ), patch.object(install_mcp, "_rollback_registrations", crash):
+            with self.assertRaises(install_mcp.RegistrationCrash):
+                self._register(fault_injector=fail)
+        self.assertTrue(edited["done"])
+        manifest = json.loads((self.journal / "manifest.json").read_bytes())
+        self.assertEqual(manifest["preserved"], [])
+        self.assertIn("CLAUDE", manifest["rollback_removed"])
+        install_mcp._load_registration_manifest(self.journal)
+        self._register()
+        self.assertEqual(self._entry()["command"], str(Path("/opt/new/bin/python")))
+        self.assertFalse(self.journal.exists())
+
+    def test_p1_recovery_after_completed_rollback_keeps_a_foreign_registration(
+        self,
+    ) -> None:
+        import install_mcp
+        from dayz_mcp import host_config
+
+        _real, apply = self._f2_stub()
+        real_open_both = host_config._open_both
+        state = {"busy": 0}
+        host_activity = {"armed": False}
+
+        def tracking_open_both(paths, *args, **kwargs):
+            if host_activity["armed"] and state["busy"] == 0:
+                state["busy"] = 1
+                raise host_config.HostConfigError("registration_config_busy")
+            return real_open_both(paths, *args, **kwargs)
+
+        def apply_arming(claude_path, codex_path=None, **kwargs):
+            host_activity["armed"] = True
+            return apply(claude_path, codex_path, **kwargs)
+
+        with patch.object(install_mcp, "apply_host_timeouts", apply_arming), patch.object(
+            host_config, "_open_both", tracking_open_both
+        ):
+            with self.assertRaises(install_mcp.InstallerExecutionError):
+                self._register(
+                    host_configs=(self.claude,), host_journal_root=self.host_journal
+                )
+        self.assertEqual(state["busy"], 1)
+        self.assertTrue(self.host_journal.exists())
+        self.assertTrue(self.journal.exists())
+        manifest = json.loads((self.journal / "manifest.json").read_bytes())
+        self.assertEqual(manifest["rollback_removed"], [])
+
+        # Another writer registers the desired spec after the rollback
+        # completed; recovery must refuse instead of restoring previous.
+        desired_command = str(Path("/opt/new/bin/python"))
+        self._edit_command(desired_command)
+        with self.assertRaisesRegex(
+            install_mcp.InstallerExecutionError,
+            "^registration_recovery_conflict$",
+        ):
+            self._register(
+                host_configs=(self.claude,), host_journal_root=self.host_journal
+            )
+        self.assertEqual(self._entry()["command"], desired_command)
+        self.assertTrue(self.host_journal.exists())
+        self.assertTrue(self.journal.exists())
+
+    def test_p1_a_removal_during_the_rollback_verification_is_preserved(self) -> None:
+        import install_mcp
+
+        def fail(phase: str) -> None:
+            if phase == "after_add_CLAUDE":
+                raise RuntimeError("cut into the rollback")
+
+        real_add = SameFileProvider.add
+        removed = {"once": False}
+
+        def add_and_remove(provider, role, spec):
+            real_add(provider, role, spec)
+            if not removed["once"] and spec.command == Path("/opt/venv/bin/python"):
+                removed["once"] = True
+                document = json.loads(provider.path.read_bytes())
+                document["mcpServers"].pop(provider.name, None)
+                provider.path.write_bytes(_document_bytes(document))
+
+        with patch.object(SameFileProvider, "add", add_and_remove):
+            with self.assertRaisesRegex(
+                install_mcp.InstallerExecutionError,
+                "^registration_rollback_preserved_foreign_edit$",
+            ):
+                self._register(fault_injector=fail)
+        self.assertTrue(removed["once"])
+        self.assertNotIn("dayz-mcp", json.loads(self.claude.read_bytes())["mcpServers"])
+        manifest = json.loads((self.journal / "manifest.json").read_bytes())
+        self.assertEqual(manifest["preserved"], ["CLAUDE"])
+        self.assertEqual(manifest["rollback_removed"], [])
+        self._register()
+        self.assertEqual(self._entry()["command"], str(Path("/opt/new/bin/python")))
+        self.assertFalse(self.journal.exists())
+
+    def test_p1_codex_merge_keeps_the_server_subtables(self) -> None:
+        import install_mcp
+
+        headers = (
+            "[mcp_servers.dayz-mcp]",
+            '[mcp_servers."dayz-mcp"]',
+            "[ mcp_servers . 'dayz-mcp' ]",
+        )
+        subtables = (
+            "\n[mcp_servers.dayz-mcp.env]\n",
+            '\n[mcp_servers."dayz-mcp".env]\nAPI_KEY = "secret"\n',
+            "\n[mcp_servers.'dayz-mcp'.env]\nFLAG = true\n",
+            '\n["mcp_servers"."dayz-mcp".env]\nFLAG = true\n',
+            '\n[ "mcp_servers" . "dayz-mcp" . env ]\nFLAG = true\n',
+            '\n["mcp_servers"."dayz-mcp".env.NESTED]\nVALUE = 1\n',
+            "\n[mcp_servers.dayz-mcp.env.NESTED]\nVALUE = 1\n",
+        )
+        for header in headers:
+            for subtable in subtables:
+                with self.subTest(header=header, subtable=subtable):
+                    snapshot = (
+                        header
+                        + "\n"
+                        + 'command = "/opt/venv/bin/python"\n'
+                        + 'args = ["-m", "dayz_mcp", "--client"]\n'
+                        + "startup_timeout_sec = 30\n"
+                        + subtable
+                        + '\n[mcp_servers.foreign-server]\ncommand = "/bin/old"\n'
+                    ).encode("utf-8")
+                    current = (
+                        "[mcp_servers.dayz-mcp]\n"
+                        'command = "/opt/venv/bin/python"\n'
+                        'args = ["-m", "dayz_mcp", "--client"]\n'
+                        '\n[mcp_servers.foreign-server]\n'
+                        'command = "/bin/new"\n'
+                        "\n[otra_tabla]\nvalue = 1\n"
+                    ).encode("utf-8")
+                    snapshot_entry = tomllib.loads(snapshot.decode("utf-8"))[
+                        "mcp_servers"
+                    ]["dayz-mcp"]
+                    merged = install_mcp._merge_snapshot_entry(
+                        "codex", current, snapshot, "dayz-mcp"
+                    )
+                    parsed = tomllib.loads(merged.decode("utf-8"))
+                    self.assertEqual(parsed["mcp_servers"]["dayz-mcp"], snapshot_entry)
+                    self.assertIn("env", parsed["mcp_servers"]["dayz-mcp"])
+                    self.assertEqual(
+                        parsed["mcp_servers"]["foreign-server"]["command"], "/bin/new"
+                    )
+                    self.assertEqual(parsed["otra_tabla"]["value"], 1)
+
+    def test_p1_recovery_merges_a_codex_snapshot_with_a_server_subtable(
+        self,
+    ) -> None:
+        import install_mcp
+        from dayz_mcp.host_config import HostConfigError
+
+        codex = self.root / "codex.toml"
+        codex.write_bytes(
+            (
+                '[mcp_servers."dayz-mcp"]\n'
+                'command = "/opt/venv/bin/python"\n'
+                'args = ["-m", "dayz_mcp", "--client"]\n'
+                "startup_timeout_sec = 30\n"
+                '\n[mcp_servers."dayz-mcp".env]\n'
+            ).encode("utf-8")
+        )
+        provider = SubtableCodexProvider(codex)
+        desired = {
+            "CODEX": install_mcp.RegistrationSpec(
+                Path("/opt/new/bin/python"), ("-m", "dayz_mcp", "--client")
+            )
+        }
+
+        def add_foreign_and_fail(path, *, server_name="dayz-mcp"):
+            text = path.read_bytes().decode("utf-8")
+            path.write_bytes(
+                (
+                    text
+                    + '\n[mcp_servers.foreign-server]\ncommand = "/bin/true"\n'
+                ).encode("utf-8")
+            )
+            raise HostConfigError("registration_config_busy")
+
+        with patch.object(
+            install_mcp, "_apply_codex_timeout", add_foreign_and_fail
+        ):
+            with self.assertRaisesRegex(
+                install_mcp.InstallerExecutionError,
+                "^registration_rollback_config_conflict$",
+            ):
+                install_mcp.register_transaction(
+                    provider,
+                    desired,
+                    host_configs=(codex,),
+                    journal_root=self.root / "reg-journal",
+                    host_journal_root=self.host_journal,
+                )
+        self.assertTrue(self.journal.exists())
+        parsed = tomllib.loads(codex.read_text(encoding="utf-8"))
+        self.assertNotIn("startup_timeout_sec", parsed["mcp_servers"]["dayz-mcp"])
+        self.assertIn("foreign-server", parsed["mcp_servers"])
+
+        loaded = install_mcp._load_registration_manifest(self.journal)
+        self.assertIsNotNone(loaded)
+        from typing import cast
+
+        install_mcp._recover_registration_journal(
+            provider,
+            self.journal,
+            cast("tuple[object, ...]", loaded),
+        )
+        parsed = tomllib.loads(codex.read_text(encoding="utf-8"))
+        entry = parsed["mcp_servers"]["dayz-mcp"]
+        self.assertEqual(entry["startup_timeout_sec"], 30)
+        self.assertEqual(entry["env"], {})
+        self.assertEqual(Path(entry["command"]), Path("/opt/venv/bin/python"))
+        self.assertEqual(
+            parsed["mcp_servers"]["foreign-server"]["command"], "/bin/true"
+        )
+        self.assertFalse(self.journal.exists())
+
         install_mcp.register_transaction(
             provider,
             desired,
