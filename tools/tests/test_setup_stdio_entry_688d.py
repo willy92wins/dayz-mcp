@@ -345,5 +345,19 @@ class SetupStdioEntryTest(unittest.TestCase):
         self.assertNotIn("stdio_entry", text)
 
 
+class SetupStdioEntryDocsTest(unittest.TestCase):
+    def test_guides_and_changelog_describe_stdio_entry_and_the_client_requirement(self) -> None:
+        repo = Path(__file__).resolve().parents[2]
+        for name in ("QUICKSTART.md", "llms-install.md", "CHANGELOG.md"):
+            with self.subTest(doc=name):
+                body = (repo / name).read_text(encoding="utf-8")
+                self.assertIn("stdio_entry", body)
+        for name in ("QUICKSTART.md", "llms-install.md"):
+            with self.subTest(doc=name):
+                body = (repo / name).read_text(encoding="utf-8")
+                self.assertIn("mcpServers", body)
+                self.assertIn("installer_no_clients", body)
+
+
 if __name__ == "__main__":
     unittest.main()
