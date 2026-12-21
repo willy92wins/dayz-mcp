@@ -48,6 +48,14 @@ $ClientProfiles = "<client profiles>".TrimEnd('\'); if ($ClientProfiles -match '
 It checks the Workshop PBO against the wheel's `VERSION.json`, writes
 `dayz_mcp.json` into both folders, pins the native CLIs and registers the server.
 Its JSON returns `mod_arg`, `server_profiles_arg` and `client_profiles_arg`.
+It also returns the informational `dayz_test_run` object (`ready`,
+`prerequisites` with `ok`/`path`/`remedy`, `missing`, `next_steps`, `policy`);
+those checks never change `ok`. Pass `--project-mod <Name> --project-source <dir>`
+(optionally `--project-dev-root <dir>`) to have setup write
+`%LOCALAPPDATA%\DayZ_MCP\launcher-policy.json` once (`written`, or `existing`
+without touching the file; `needs_project` without the flags; `blocked` when a
+path prerequisite is missing). Building and registering the native launcher is
+a separate step: [tools/README-mcp.md#native-launcher-host-policy](tools/README-mcp.md#native-launcher-host-policy).
 Restart the MCP client after it succeeds.
 
 **4 — Start the server and the client** with the `-mod=` and `-profiles=` arguments
@@ -64,8 +72,8 @@ a game started by hand is not bound to a run, so it reports `ready.ready` false
 with `reason` `legacy_unbound`, and mutating calls are refused with
 `legacy_unbound`; that still confirms the daemon is up and where the server's poll
 stands. That is expected today; reading live state (players, logs) needs a run
-started by `dayz_test_run`, which `setup` does not prepare yet and comes in a
-later step. Other reasons are `no_run` (no server seen), `server_poll_stale` (mod
+started by `dayz_test_run`, which `setup` reports on (its `dayz_test_run`
+object and `policy`) but does not build yet. Other reasons are `no_run` (no server seen), `server_poll_stale` (mod
 loaded but not polling — check `dayz_mcp.json` landed in the profiles folder the
 server actually uses) and `version_mismatch` (the Workshop item and the wheel are
 different releases; run `setup --json` again and follow its `remedy`).
@@ -182,8 +190,13 @@ For lease cadences (heartbeat 45 s vs TTL 120 s) and coordination details, see [
 
 If you need the installer `--client` on stdin/stdout instead of the host MCP channel, spawn that registered process (plan B) and close it at handoff: [tools/README-mcp.md#host-vsock-failure-official-stdio-plan-b](tools/README-mcp.md#host-vsock-failure-official-stdio-plan-b). Host-only policy (when a host transport is dead for the rest of a session) lives in the host runbook, not here.
 
-Not needed for any of this: the native launcher, `dayz_test_run`, and the launcher
-registry — those let the agent *start* the game itself. [docs/README.md](docs/README.md)
+The installation steps above do not build the native launcher or the launcher
+registry: `setup` reports what `dayz_test_run` still needs (the `dayz_test_run`
+object) and can write the launcher policy with `--project-mod` and
+`--project-source`, but building and registering the launcher is a separate step
+([tools/README-mcp.md#native-launcher-host-policy](tools/README-mcp.md#native-launcher-host-policy),
+[docs/INSTALL.md](docs/INSTALL.md)). Those pieces let the agent *start* the game
+itself. [docs/README.md](docs/README.md)
 indexes the run modes, the security model, the tool surface and what this project
 cannot do.
 
