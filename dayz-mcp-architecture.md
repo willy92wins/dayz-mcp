@@ -71,9 +71,9 @@ Todas con cita `file:line`. Guard: `—` = unguarded (vanilla); `DIAG` = requier
 
 **Llegar a un player controlable** (CONTROL):
 - `proto native int Connect(UIScriptedMenu parent, string IpAddress, int port, string password)` — game.c:251 `—`
-- `OnClientNewEvent(PlayerIdentity, vector pos, ParamsReadContext)` — missionserver.c:549 `—`
-- `CreateCharacter(PlayerIdentity, vector pos, ParamsReadContext, string name)` — missionserver.c:499 `—`
-- `InvokeOnConnect(PlayerBase, PlayerIdentity)` — missionserver.c:435 `—` (gate de "controlable")
+- `OnClientNewEvent(PlayerIdentity, vector pos, ParamsReadContext)` — missionserver.c:569 `—`
+- `CreateCharacter(PlayerIdentity, vector pos, ParamsReadContext, string name)` — missionserver.c:519 `—`
+- `InvokeOnConnect(PlayerBase, PlayerIdentity)` — missionserver.c:455 `—` (gate de "controlable")
 
 **Escenario** (CONTROL):
 - `CreateObjectEx(string type, vector pos, int iFlags, int iRotation)` — game.c:702 `—`
@@ -238,7 +238,7 @@ Default sin `save_fullres` devuelve un único `Image` (ahora JPEG) — backward-
 ## 7. Seguridad — fail-closed desde el día 1 (no fase final)
 
 `RestApi` habla con URLs arbitrarias **sin auth**, y el send-path de `ExecuteEnforceScript`
-(playerbase.c:5982) ejecuta Enforce arbitrario server-side. Combinado = agujero de
+(playerbase.c:5987) ejecuta Enforce arbitrario server-side. Combinado = agujero de
 server-takeover. Por R6 (fail-closed), de salida:
 
 - **Bind 127.0.0.1** (nunca 0.0.0.0); fallar si no se puede constatar el binding.

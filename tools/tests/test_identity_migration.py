@@ -5,11 +5,13 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext, redirect_stderr
+from contextlib import contextmanager, nullcontext, redirect_stderr
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
+from typing import Iterator
 
+from dayz_mcp import byte_lock
 from dayz_mcp.identity_migration import (
     RunsBackupGateError,
     _loggable_basename,
@@ -1320,6 +1322,85 @@ class DaemonStartupElectionTest(unittest.TestCase):
                 scan_dayz_mcp_processes(
                     allowed_current, ancestor, psutil_module=processes, guard=guard
                 )
+
+
+@contextmanager
+def _byte_held_by_another_descriptor(lock: Path) -> Iterator[None]:
+    """Hold byte 0 of ``lock`` through a descriptor of its own.
+
+    What a candidate sees when another one got there first: the byte is taken,
+    and the file may still be empty, because the first candidate writes the byte
+    once it holds the lock.
+    """
+    holder = os.open(lock, os.O_RDWR | getattr(os, "O_BINARY", 0))
+    try:
+        byte_lock.try_lock(holder, 0)
+        try:
+            yield
+        finally:
+            byte_lock.unlock(holder, 0)
+    finally:
+        os.close(holder)
+
+
+class DaemonStartupElectionFirstByteTest(unittest.TestCase):
+    """The election is byte 0 of a lock file that stays on disk, and the first
+    candidate on a runtime root writes that byte. Two candidates that reach a new
+    root can both find the file empty. The one that comes second must lose the
+    election, not fail it: on Windows a write into a byte that another handle
+    holds is refused. So nothing is written into the file before its byte is held
+    (fb-20261221-172214-7a1f)."""
+
+    def _runtime(self, temporary: str) -> tuple[RuntimePaths, Path]:
+        root = Path(temporary) / "DayZ_MCP"
+        root.mkdir()
+        paths = RuntimePaths(
+            root,
+            root / "audit",
+            root / "coordination.json",
+            root / "runs.json",
+        )
+        return paths, root / ".daemon-startup.lock"
+
+    def test_a_candidate_that_finds_the_file_empty_and_its_byte_taken_loses(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            paths, lock = self._runtime(temporary)
+            lock.write_bytes(b"")
+
+            with _byte_held_by_another_descriptor(lock):
+                with daemon_startup_election(paths) as elected:
+                    self.assertIs(elected, False)
+                # The byte is written by whoever holds the lock, not by a loser.
+                self.assertEqual(lock.stat().st_size, 0)
+
+            with daemon_startup_election(paths) as elected:
+                self.assertIs(elected, True)
+            self.assertEqual(lock.read_bytes(), b"\0")
+
+    def test_a_candidate_that_finds_the_byte_written_and_taken_loses(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            paths, lock = self._runtime(temporary)
+            lock.write_bytes(b"\0")
+
+            with _byte_held_by_another_descriptor(lock):
+                with daemon_startup_election(paths) as elected:
+                    self.assertIs(elected, False)
+
+            self.assertEqual(lock.read_bytes(), b"\0")
+
+    def test_a_candidate_alone_wins_and_leaves_exactly_one_byte(self) -> None:
+        for case in ("missing", "empty"):
+            with self.subTest(lock_file=case), tempfile.TemporaryDirectory() as temporary:
+                paths, lock = self._runtime(temporary)
+                if case == "empty":
+                    lock.write_bytes(b"")
+
+                with daemon_startup_election(paths) as elected:
+                    self.assertIs(elected, True)
+                    # Written before the winner goes on, while it holds the lock.
+                    self.assertEqual(lock.stat().st_size, 1)
+
+                self.assertEqual(lock.read_bytes(), b"\0")
 
 
 if __name__ == "__main__":

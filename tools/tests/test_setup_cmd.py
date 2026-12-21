@@ -257,8 +257,34 @@ class SetupCmdTest(unittest.TestCase):
     def expected_success(self) -> dict[str, object]:
         server = self.state / "profiles" / "server"
         client = self.state / "profiles" / "client"
+        missing = [
+            "dayz_tools",
+            "dayz_diag",
+            "steam_client",
+            "dayz_server_missions",
+            "msvc",
+            "windows_sdk",
+        ]
+        remedies = {
+            name: setup_cmd._DAYZ_TEST_RUN_REMEDIES[name] for name in missing
+        }
         return {
             "client_profiles_arg": f"-profiles={client}",
+            "dayz_test_run": {
+                "missing": missing,
+                "next_steps": [remedies[name] for name in missing]
+                + [setup_cmd._LAUNCHER_BUILD_STEP],
+                "policy": {
+                    "path": str(self.state / "launcher-policy.json"),
+                    "remedy": setup_cmd._POLICY_NEEDS_PROJECT_REMEDY,
+                    "state": "needs_project",
+                },
+                "prerequisites": {
+                    name: {"ok": False, "path": None, "remedy": remedies[name]}
+                    for name in missing
+                },
+                "ready": False,
+            },
             "item": str(self.item),
             "keyfile": str(self.state / "dayz_mcp.key"),
             "missing": [],

@@ -14,12 +14,13 @@ import struct
 import subprocess
 import sys
 import time
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Collection, Protocol, Sequence
 
-# Floor matches pyproject.toml requires-python; host_config imports tomllib.
+# Floor matches pyproject.toml requires-python; host_config imports tomllib, and so does
+# this file, so tomllib is imported only after the guard: on a below-floor Python the
+# import would die with ModuleNotFoundError (exit 1) before the guard can explain (exit 2).
 MIN_PYTHON = (3, 11)
 if sys.version_info < MIN_PYTHON:
     sys.stderr.write(
@@ -27,6 +28,8 @@ if sys.version_info < MIN_PYTHON:
         f"this interpreter is {sys.version_info[0]}.{sys.version_info[1]}\n"
     )
     raise SystemExit(2)
+
+import tomllib
 
 from dayz_mcp.host_config import (
     CLAUDE_TIMEOUT_MS,
