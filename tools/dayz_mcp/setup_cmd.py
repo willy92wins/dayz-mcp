@@ -401,6 +401,13 @@ _PHASE_TWO_REMEDIES: dict[str, str] = {
         "touching the journal: the next run restores the snapshot before "
         "releasing it"
     ),
+    "registration_host_config_foreign_edit": (
+        "another program changed the client config file while setup wrote the "
+        "tool timeouts. Its edit was kept as it is and nothing was "
+        "overwritten; the registration was rolled back to the one you had and "
+        "the stale journals were released. Run dayz-mcp setup --json again. "
+        "See QUICKSTART.md, 'Interrupted install'."
+    ),
     "registration_rollback_config_write_failed": (
         "the install could not write back the previous Claude or Codex config "
         "while rolling back (the file may be open in another program). Close "
