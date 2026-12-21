@@ -31,7 +31,7 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable
 
-from dayz_mcp import core, input_activity, launch_focus, orphan_guard, wmi_host
+from dayz_mcp import core, input_activity, launch_focus, orphan_guard, stuck_box, wmi_host
 from dayz_mcp.daemon_contract import build_daemon_argv, daemon_runtime_cwd
 from dayz_mcp.identity_migration import (
     RunsBackupGateError,
@@ -980,6 +980,8 @@ def _activate_server_coordination(
         bridge_probe=_lifecycle_bridge_probe(state),
         daemon_generation=daemon_generation,
         focus_fns=_launch_focus_fns(),
+        # Windows only: detect and close a stuck DayZ (dialog, hang, reporter).
+        stuck_fns=stuck_box.real_win32(),
     )
     if recovered_lifecycle_fault is None:
         # fb-20260904-200821-dae1 part 2 (A1-F7): first, so a process the
@@ -1408,6 +1410,18 @@ def install_run_reaper(
                     on_tick()
                 except Exception as exc:  # b01b: a repair tick never kills the reaper
                     log(f"REAPER: repair tick failed: {exc}")
+            sweep = getattr(lifecycle, "sweep_stuck_processes", None)
+            if callable(sweep):
+                try:
+                    closed = sweep()
+                except Exception as exc:  # a stuck pass never kills the reaper
+                    log(f"REAPER: stuck sweep failed: {exc}")
+                else:
+                    if closed:
+                        log(
+                            "REAPER: stuck processes closed "
+                            f"{[item.get('pid') for item in closed]}"
+                        )
             if stop is not None:
                 if stop.wait(interval_s):
                     return
