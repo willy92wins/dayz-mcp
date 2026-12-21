@@ -1331,5 +1331,73 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertFalse(self.policy_path().exists())
 
 
+    def test_existing_policy_read_runs_under_the_probe_deadline(self) -> None:
+        self.install_prerequisites()
+        path = self.policy_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        sentinel = b'{"sentinel": true}\n'
+        path.write_bytes(sentinel)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        real_lexists = os.path.lexists
+        target = os.path.normcase(os.path.normpath(str(path)))
+
+        def hanging_lexists(candidate: object) -> bool:
+            if os.path.normcase(os.path.normpath(str(candidate))) == target:
+                release.wait(2.0)
+            return real_lexists(str(candidate))
+
+        started = time.monotonic()
+        with mock.patch.object(
+            setup_cmd.os.path, "lexists", side_effect=hanging_lexists
+        ):
+            code, payload, _text = self.run_setup(
+                self.policy_args(), launcher_probe=True, probe_timeout_s=0.15
+            )
+        elapsed = time.monotonic() - started
+        release.set()
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy.get("error"), "probe_timeout")
+        self.assertEqual(policy.get("path"), str(path))
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(path.read_bytes(), sentinel)
+        for name in ("mods", "mods-store", "build-temp", "dayz-test-dev"):
+            self.assertFalse(os.path.lexists(str(self.state / name)))
+
+    def test_policy_layout_read_runs_under_the_probe_deadline(self) -> None:
+        self.install_prerequisites()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        real_physical = setup_cmd._physical_path
+        source_folded = os.path.normcase(str(self.source))
+
+        def hanging_physical(path: Path) -> str | None:
+            if os.path.normcase(str(path)) == source_folded:
+                release.wait(2.0)
+            return real_physical(path)
+
+        started = time.monotonic()
+        with mock.patch.object(
+            setup_cmd, "_physical_path", side_effect=hanging_physical
+        ):
+            code, payload, _text = self.run_setup(
+                self.policy_args(),
+                launcher_probe=True,
+                probe_timeout_s=0.15,
+            )
+        elapsed = time.monotonic() - started
+        release.set()
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy.get("error"), "probe_timeout")
+        self.assertLess(elapsed, 1.5)
+        self.assertFalse(self.policy_path().exists())
+        self.assertFalse(os.path.lexists(str(self.state / "build-temp")))
+        self.assertFalse(os.path.lexists(str(self.state / "mods")))
+
 if __name__ == "__main__":
     unittest.main()

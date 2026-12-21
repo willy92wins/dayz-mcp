@@ -1354,9 +1354,9 @@ def _probe_with_deadline(
     A probe that outlives the deadline is reported as probe_timeout without
     waiting for its blocked I/O; an exception is probe_failed. Neither ever
     reaches setup's ok/exit contract. Once the budget is spent the remaining
-    probes answer probe_timeout at once (no thread is started). Preparation
-    that writes (junctions, dev_root, policy) never runs here: it stays on
-    the main thread after the probes (review R2).
+    probes answer probe_timeout at once (no thread is started). Writes
+    (junctions, dev_root, policy) never run here: they stay on the main
+    thread after the read-only probes and policy planning (review R2/R3).
     """
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -2099,16 +2099,41 @@ def _launcher_policy_report(
     project_source: str | None,
     project_dev_root: str | None,
     local_appdata: str | None,
+    probe_timeout_s: float = _DAYZ_TEST_RUN_PROBE_TIMEOUT_S,
 ) -> dict[str, object]:
-    plan = _plan_launcher_policy(
-        environ=environ,
-        prerequisites=prerequisites,
-        item_root=item_root,
-        project_mod=project_mod,
-        project_source=project_source,
-        project_dev_root=project_dev_root,
-        local_appdata=local_appdata,
+    """Plan the policy under the probe deadline and write it on this thread.
+
+    The read-only planning (policy existence check and the whole write rule
+    included) runs in a bounded daemon thread, like the probes; when the
+    budget expires it answers blocked with error probe_timeout without
+    writing anything. The planned writes run afterwards on the main thread
+    (review R3).
+    """
+    try:
+        policy_path_text: str | None = str(_resolve_launcher_policy_path(environ))
+    except ValueError:
+        policy_path_text = None
+    deadline = time.monotonic() + max(0.0, probe_timeout_s)
+    plan, error = _probe_with_deadline(
+        lambda: _plan_launcher_policy(
+            environ=environ,
+            prerequisites=prerequisites,
+            item_root=item_root,
+            project_mod=project_mod,
+            project_source=project_source,
+            project_dev_root=project_dev_root,
+            local_appdata=local_appdata,
+        ),
+        deadline,
     )
+    if error is not None:
+        return {"state": "blocked", "path": policy_path_text, "error": error}
+    if not isinstance(plan, dict):
+        return {
+            "state": "blocked",
+            "path": policy_path_text,
+            "error": _PROBE_FAILED_ERROR,
+        }
     if "encoded" not in plan:
         return plan
     return _execute_launcher_policy_write(plan)
@@ -2136,10 +2161,12 @@ def _dayz_test_run_report(
     Every read-only probe runs in its own daemon thread bounded by the shared
     deadline; a timeout or exception is reported in that prerequisite as
     ``{"ok": false, "error": "probe_timeout"|"probe_failed"}`` and never
-    changes setup's ok/exit contract. Preparation that writes (junctions,
-    dev_root, policy) runs on the main thread without a deadline, after the
-    probes, so a timed-out probe can never abandon a writer still running
-    (review R2 P1-5).
+    changes setup's ok/exit contract. Policy planning (existence check,
+    layout reads and the single write rule) runs the same way under its own
+    probe_timeout_s budget; preparation that writes (junctions, dev_root,
+    policy) runs on the main thread without a deadline, after the probes and
+    planning, so a timed-out read can never abandon a writer still running
+    (review R2/R3).
     """
     deadline = time.monotonic() + max(0.0, probe_timeout_s)
     launcher_value, launcher_error = _probe_with_deadline(launcher_probe, deadline)
@@ -2205,6 +2232,7 @@ def _dayz_test_run_report(
             project_source=project_source,
             project_dev_root=project_dev_root,
             local_appdata=environ.get("LOCALAPPDATA"),
+            probe_timeout_s=probe_timeout_s,
         )
     except Exception:  # noqa: BLE001 - an informative report never fails setup
         policy = {
