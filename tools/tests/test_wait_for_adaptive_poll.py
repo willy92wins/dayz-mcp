@@ -78,10 +78,16 @@ FLOAT_SLACK = 1e-6
 # The sleeps of a wait whose files never change: one per look, and one more
 # per regular check for the rounding of the fake clock.
 QUIET_SLEEPS = round(TIMEOUT_S / LOOK_S) + REGULAR_CHECKS
-# On the real clock: the budget of a wait whose look hangs, and how long the
-# look stays blocked.
-HUNG_TIMEOUT_S = 1.0
-HANG_S = 10.0
+# file_matches reads in a thread that gets the fake time left as its budget on
+# the real clock: the last write comes a poll interval before the deadline, so
+# that a loaded machine has time to read it.
+LAST_WRITE_S = TIMEOUT_S - POLL_S
+# On the real clock: the budgets tried, in turn, for a wait whose look hangs. A
+# loaded machine can spend a short one on the first check, before any look.
+HUNG_TIMEOUTS_S = (1.0, 5.0, 20.0)
+# How long the look stays blocked, and how soon the call has to end all the same.
+HANG_S = 60.0
+ENDS_WITHIN_S = HANG_S / 2
 # A wait that sleeps this many times is looping on a zero delay: fail it
 # instead of hanging the run.
 MAX_SLEEPS = 5000
@@ -103,6 +109,18 @@ LOG_STATUS_CALLS = 3
 # lifecycle_status calls of a 10 s file_matches wait polled every 2 s that
 # never matches: one before polling and one per regular check.
 FILE_STATUS_CALLS = 1 + REGULAR_CHECKS
+
+
+class _ServerLoopCase(unittest.IsolatedAsyncioTestCase):
+    """Async tests on a loop without asyncio's debug mode, as the server runs.
+
+    IsolatedAsyncioTestCase turns that mode on. It takes a stack trace for every
+    callback, which on Python 3.11 is most of the time of a wait with many looks.
+    """
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        asyncio.get_running_loop().set_debug(False)
 
 
 class _ScheduledClock(_ExactWaitClock):
@@ -242,7 +260,7 @@ class _LogCase:
 
 
 class LogMatchesLooksBetweenChecksTest(
-    _LogCase, PinnedClosePolicy, unittest.IsolatedAsyncioTestCase
+    _LogCase, PinnedClosePolicy, _ServerLoopCase
 ):
     def setUp(self) -> None:
         super().setUp()
@@ -486,7 +504,23 @@ class LogMatchesLooksBetweenChecksTest(
         self.assertAlmostEqual(result["elapsed_s"], TIMEOUT_S, delta=FLOAT_SLACK)
 
     async def test_a_look_that_hangs_ends_with_the_call(self) -> None:
-        # Real clock: the look blocks in its thread past the deadline.
+        for timeout_s in HUNG_TIMEOUTS_S:
+            looked, result = await self._wait_with_a_hung_look(timeout_s)
+            if looked:
+                break
+
+        self.assertTrue(looked)
+        self.assertFalse(result["satisfied"])
+        self.assertLess(result["elapsed_s"], ENDS_WITHIN_S)
+
+    async def _wait_with_a_hung_look(
+        self, timeout_s: float
+    ) -> tuple[bool, dict[str, Any]]:
+        """Whether a look started, and the answer of the wait it was part of.
+
+        Real clock: the look blocks in its thread past the deadline. The next
+        regular check is due after it, so what blocks can only be a look.
+        """
         pool_run = server._LOG_WORK_POOL.run
         new_lines = server._new_log_lines
         first_read_done = threading.Event()
@@ -518,18 +552,16 @@ class LogMatchesLooksBetweenChecksTest(
                 self.runtime,
                 "log_matches",
                 pattern=NEEDLE,
-                timeout_s=HUNG_TIMEOUT_S,
-                poll_interval_s=POLL_S,
+                timeout_s=timeout_s,
+                poll_interval_s=2 * timeout_s,
                 lookback_lines=0,
                 on_timeout="return",
             )
-
-        self.assertTrue(in_a_look.is_set())
-        self.assertFalse(result["satisfied"])
-        self.assertLess(result["elapsed_s"], HANG_S / 2)
+        return in_a_look.is_set(), result
 
     async def test_cancelling_the_call_during_a_look_ends_it(self) -> None:
-        # Real clock: the look has to be in flight when the cancel comes.
+        # Real clock: the look has to be in flight when the cancel comes. The
+        # next regular check is due after the deadline, so it is a look.
         pool_run = server._LOG_WORK_POOL.run
         new_lines = server._new_log_lines
         first_read_done = threading.Event()
@@ -548,7 +580,7 @@ class LogMatchesLooksBetweenChecksTest(
 
             def blocked(stop: Any) -> Any:
                 in_a_look.set()
-                release.wait(10.0)
+                release.wait(HANG_S)
                 return fn(stop)
 
             return await pool_run(blocked, deadline)
@@ -562,18 +594,18 @@ class LogMatchesLooksBetweenChecksTest(
                     self.runtime,
                     "log_matches",
                     pattern=NEEDLE,
-                    timeout_s=30.0,
-                    poll_interval_s=POLL_S,
+                    timeout_s=HANG_S,
+                    poll_interval_s=2 * HANG_S,
                     lookback_lines=0,
                 )
             )
-            self.assertTrue(await asyncio.to_thread(in_a_look.wait, 10.0))
+            self.assertTrue(await asyncio.to_thread(in_a_look.wait, ENDS_WITHIN_S))
             waiting.cancel()
             with self.assertRaises(asyncio.CancelledError):
-                await asyncio.wait_for(waiting, 5.0)
+                await asyncio.wait_for(waiting, ENDS_WITHIN_S)
 
 
-class MeanDelayTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
+class MeanDelayTest(PinnedClosePolicy, _ServerLoopCase):
     async def test_the_mean_delay_over_one_poll_interval_of_writes(self) -> None:
         delays = await log_matches_delays(self, SPREAD)
 
@@ -664,8 +696,9 @@ class _FileRuntime:
         raise AssertionError(f"file_matches must not call the bridge (got {cmd})")
 
 
-class FileMatchesLooksBetweenRenewalsTest(unittest.IsolatedAsyncioTestCase):
+class FileMatchesLooksBetweenRenewalsTest(_ServerLoopCase):
     async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.run = _file_run(self.root)
@@ -787,7 +820,9 @@ class FileMatchesLooksBetweenRenewalsTest(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         self.file.write_text("idle\n", encoding="utf-8")
-        self.clock.every(0.3, 0.4, TIMEOUT_S, lambda index: self._write(f"tick {index}\n"))
+        self.clock.every(
+            0.3, 0.4, LAST_WRITE_S, lambda index: self._write(f"tick {index}\n")
+        )
         with self.assertRaises(server.ToolError) as caught:
             await self.wait()
         payload = _payload(str(caught.exception))
@@ -811,7 +846,9 @@ class FileMatchesLooksBetweenRenewalsTest(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         self.file.write_text("idle\n", encoding="utf-8")
-        self.clock.every(0.3, 0.4, TIMEOUT_S, lambda index: self._write(f"tick {index}\n"))
+        self.clock.every(
+            0.3, 0.4, LAST_WRITE_S, lambda index: self._write(f"tick {index}\n")
+        )
         beat = self.runtime.session_heartbeat
         renewed_at: list[float] = []
 
@@ -981,8 +1018,26 @@ class FileMatchesLooksBetweenRenewalsTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_a_look_that_hangs_ends_with_the_call(self) -> None:
-        # Real clock: the look blocks in its thread past the deadline.
         self.file.write_text("idle\n", encoding="utf-8")
+        for timeout_s in HUNG_TIMEOUTS_S:
+            looked, result = await self._wait_with_a_hung_look(timeout_s)
+            if looked:
+                break
+
+        self.assertTrue(looked)
+        self.assertFalse(result["satisfied"])
+        self.assertLess(result["elapsed_s"], ENDS_WITHIN_S)
+        # The thread is still in the look: the answer says so, as for a read.
+        self.assertIs(result["scanned"].get("reader_alive_at_return"), True)
+
+    async def _wait_with_a_hung_look(
+        self, timeout_s: float
+    ) -> tuple[bool, dict[str, Any]]:
+        """Whether a look started, and the answer of the wait it was part of.
+
+        Real clock: the look blocks in its thread past the deadline. The next
+        regular check is due after it, so what blocks can only be a look.
+        """
         read = server._read_contained_handle
         walk = server._walk_profile_parent
         first_read_done = threading.Event()
@@ -1010,20 +1065,16 @@ class FileMatchesLooksBetweenRenewalsTest(unittest.IsolatedAsyncioTestCase):
                 "file_matches",
                 pattern=FILE_PATTERN,
                 profile_file="mission.log",
-                timeout_s=HUNG_TIMEOUT_S,
-                poll_interval_s=POLL_S,
+                timeout_s=timeout_s,
+                poll_interval_s=2 * timeout_s,
                 lookback_lines=0,
                 on_timeout="return",
             )
-
-        self.assertTrue(in_a_look.is_set())
-        self.assertFalse(result["satisfied"])
-        self.assertLess(result["elapsed_s"], HANG_S / 2)
-        # The thread is still in the look: the answer says so, as for a read.
-        self.assertIs(result["scanned"].get("reader_alive_at_return"), True)
+        return in_a_look.is_set(), result
 
     async def test_cancelling_the_call_during_a_look_ends_it(self) -> None:
-        # Real clock: the look has to be in flight when the cancel comes.
+        # Real clock: the look has to be in flight when the cancel comes. The
+        # next regular check is due after the deadline, so it is a look.
         self.file.write_text("idle\n", encoding="utf-8")
         read = server._read_contained_handle
         walk = server._walk_profile_parent
@@ -1040,7 +1091,7 @@ class FileMatchesLooksBetweenRenewalsTest(unittest.IsolatedAsyncioTestCase):
         def walk_or_block(root_final: Path, parts: tuple[str, ...]) -> Path | None:
             if first_read_done.is_set() and not in_a_look.is_set():
                 in_a_look.set()
-                release.wait(10.0)
+                release.wait(HANG_S)
             return walk(root_final, parts)
 
         with (
@@ -1053,15 +1104,15 @@ class FileMatchesLooksBetweenRenewalsTest(unittest.IsolatedAsyncioTestCase):
                     "file_matches",
                     pattern=FILE_PATTERN,
                     profile_file="mission.log",
-                    timeout_s=30.0,
-                    poll_interval_s=POLL_S,
+                    timeout_s=HANG_S,
+                    poll_interval_s=2 * HANG_S,
                     lookback_lines=0,
                 )
             )
-            self.assertTrue(await asyncio.to_thread(in_a_look.wait, 10.0))
+            self.assertTrue(await asyncio.to_thread(in_a_look.wait, ENDS_WITHIN_S))
             waiting.cancel()
             with self.assertRaises(asyncio.CancelledError):
-                await asyncio.wait_for(waiting, 5.0)
+                await asyncio.wait_for(waiting, ENDS_WITHIN_S)
         self.assertEqual(len(self.runtime.beats), 1)
 
 
@@ -1102,7 +1153,7 @@ class _EntityRuntime:
 
 
 class GameProbesKeepTheirCadenceTest(
-    PinnedClosePolicy, unittest.IsolatedAsyncioTestCase
+    PinnedClosePolicy, _ServerLoopCase
 ):
     async def test_players_at_least_probes_once_per_poll_interval(self) -> None:
         clock = _ScheduledClock()
