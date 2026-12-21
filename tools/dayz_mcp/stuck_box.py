@@ -716,6 +716,13 @@ def detect_stuck(
     return {"known": True, "stuck": stuck}
 
 
+def managed_run_hint(run_id: object) -> str | None:
+    """The hint for a stuck run of the manifest: its owner stops it."""
+    if isinstance(run_id, str) and run_id:
+        return f"call dayz_test_stop(run_id={run_id})"
+    return None
+
+
 def stuck_box_hint(box: object) -> str | None:
     """One clear ``stuck: <reason> ...`` sentence per stuck row, or None."""
     if not isinstance(box, dict):
@@ -746,11 +753,13 @@ def stuck_box_hint(box: object) -> str | None:
         if detail:
             sentence += f' "{detail}"'
         auto_close = row.get("auto_close_at_utc")
-        sentence += f"; next: dayz_test_unstick(pid={pid})"
-        if row.get("leased") is True:
-            sentence += " (leased run: its owner uses dayz_test_stop)"
-        elif isinstance(auto_close, str) and auto_close:
-            sentence += f" (daemon closes it at {auto_close})"
+        managed_hint = row.get("hint")
+        if isinstance(managed_hint, str) and managed_hint:
+            sentence += f"; next: {managed_hint}"
+        else:
+            sentence += f"; next: dayz_test_unstick(pid={pid})"
+            if isinstance(auto_close, str) and auto_close:
+                sentence += f" (daemon closes it at {auto_close})"
         parts.append(sentence)
     return "; ".join(parts) if parts else None
 
@@ -831,6 +840,7 @@ def close_stuck_process(
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
     still_stuck: Callable[[], bool] | None = None,
+    managed_now: Callable[[], bool] | None = None,
     deadline: float | None = None,
 ) -> dict[str, object]:
     """Run the stuck close sequence for a foreign process, on captured evidence.
@@ -844,9 +854,12 @@ def close_stuck_process(
 
     ``still_stuck()`` re-validates the stuck condition before the first message
     and before each destructive step; a recovered process, or one whose reason
-    changed, stops the sequence with ``"not_stuck"``.  ``deadline`` is an
-    absolute ``monotonic()`` instant: once reached, no action is taken and the
-    sequence answers ``"deferred"``.
+    changed, stops the sequence with ``"not_stuck"``.  ``managed_now()`` is
+    re-read immediately before every posted message and before
+    TerminateProcess; when the pid+creation is registered in a run of the
+    manifest the sequence answers ``"managed_run"`` and stops without that
+    effect.  ``deadline`` is an absolute ``monotonic()`` instant: once
+    reached, no action is taken and the sequence answers ``"deferred"``.
     """
     api = fns if fns is not None else real_win32()
     if api is None:
@@ -884,6 +897,16 @@ def close_stuck_process(
             return "not_stuck"
         return None
 
+    def became_managed() -> bool:
+        # The lifecycle re-reads the manifest here: a PID (and creation) that
+        # is registered in a run is never closed by the stuck module.
+        if managed_now is None:
+            return False
+        try:
+            return bool(managed_now())
+        except Exception:
+            return True
+
     def action_blocker() -> str | None:
         """Why the next destructive action must not run now, or None."""
         if expired():
@@ -893,9 +916,13 @@ def close_stuck_process(
             return state_now
         if expired():
             return "deferred"
+        if became_managed():
+            return "managed_run"
         stopped = stop_reason()
         if stopped is not None:
             return stopped
+        if became_managed():
+            return "managed_run"
         if expired():
             return "deferred"
         return None
@@ -922,6 +949,7 @@ def close_stuck_process(
         rows = captured if isinstance(captured, (list, tuple)) else ()
         reporters: list[dict[str, object]] = []
         closed: list[int] = []
+        managed_hit = False
         for row in rows:
             if not isinstance(row, Mapping):
                 continue
@@ -947,9 +975,13 @@ def close_stuck_process(
                 expected_create: str = expected_create,
                 expected_path: str = expected_path,
             ) -> bool:
+                nonlocal managed_hit
                 if target != rpid:
                     return False
                 if expired():
+                    return False
+                if became_managed():
+                    managed_hit = True
                     return False
                 ident = read_process_identity(rpid, api)
                 if ident is None:
@@ -977,6 +1009,8 @@ def close_stuck_process(
             if not entry_row["alive_after"]:
                 closed.append(rpid)
         steps.append({"step": "crash_reporters", "reporters": reporters})
+        if managed_hit:
+            steps.append({"step": "managed_revalidation", "result": "managed_run"})
         outcome["closed_reporters"] = closed
 
     def finish(status: str, *, close_reporters_after: bool = True) -> dict[str, object]:
@@ -993,11 +1027,17 @@ def close_stuck_process(
         return finish(state, close_reporters_after=False)
     if expired():
         return finish("deferred", close_reporters_after=False)
+    if became_managed():
+        steps.append({"step": "managed_revalidation", "result": "managed_run"})
+        return finish("managed_run", close_reporters_after=False)
 
     stopped = stop_reason()
     if stopped is not None:
         steps.append({"step": "stuck_revalidation", "result": stopped})
         return finish(stopped, close_reporters_after=False)
+    if became_managed():
+        steps.append({"step": "managed_revalidation", "result": "managed_run"})
+        return finish("managed_run", close_reporters_after=False)
     if expired():
         return finish("deferred", close_reporters_after=False)
 
@@ -1023,6 +1063,8 @@ def close_stuck_process(
                 step["result"] = blocker
             elif not dialog_still_matches(hwnd, pid, api):
                 step["result"] = "dialog_changed"
+            elif became_managed():
+                step["result"] = "managed_run"
             else:
                 step["command_posted"] = bool(
                     api.post_message(hwnd, WM_COMMAND, IDABORT, BN_CLICKED)
@@ -1032,6 +1074,8 @@ def close_stuck_process(
                     step["result"] = blocker
                 elif not dialog_still_matches(hwnd, pid, api):
                     step["result"] = "dialog_changed"
+                elif became_managed():
+                    step["result"] = "managed_run"
                 else:
                     step["close_posted"] = bool(
                         api.post_message(hwnd, WM_CLOSE, 0, 0)
@@ -1042,6 +1086,7 @@ def close_stuck_process(
             "identity_changed",
             "identity_unavailable",
             "dialog_changed",
+            "managed_run",
             "not_stuck",
             "revalidation_failed",
             "deferred",
@@ -1107,6 +1152,8 @@ def close_stuck_process(
                         terminate_step["result"] = stopped
                     elif expired():
                         terminate_step["result"] = "deferred"
+                    elif became_managed():
+                        terminate_step["result"] = "managed_run"
                     elif api.terminate_process(handle):
                         terminate_step["result"] = "terminated"
                         outcome["terminated"] = True
@@ -1121,7 +1168,7 @@ def close_stuck_process(
     if terminate_step["result"] in {
         "identity_changed",
         "identity_unavailable",
-        "run_leased",
+        "managed_run",
         "not_stuck",
         "revalidation_failed",
         "deferred",

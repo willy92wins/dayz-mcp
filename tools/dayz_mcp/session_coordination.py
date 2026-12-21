@@ -518,8 +518,6 @@ class SessionCoordinator:
         *,
         priority: str = PRIORITY_NORMAL,
         priority_reason: str | None = None,
-        queue: bool = True,
-        owner_check: Callable[[], tuple[str | None, str | None]] | None = None,
     ) -> tuple[int, dict]:
         try:
             priority, priority_reason = validate_ticket_priority(
@@ -560,29 +558,6 @@ class SessionCoordinator:
                     return 503, self._tombstone_saturated_error_locked()
                 if self._client_has_other_operation_locked(client, operation_id):
                     return 409, {"error": "operation_conflict"}
-            if owner_check is not None:
-                # One section under the coordinator lock: read the run's owner
-                # pair fresh, refuse while that lease is current, and report a
-                # stale pair instead of releasing it from here.
-                owner_session, owner_lease = owner_check()
-                if (
-                    isinstance(owner_session, str)
-                    and owner_session
-                    and isinstance(owner_lease, str)
-                    and owner_lease
-                ):
-                    if self._lease_pair_active_locked(owner_session, owner_lease):
-                        return 409, self._payload_with_degradation(
-                            {"error": "run_leased"}, degraded
-                        )
-                    return 409, self._payload_with_degradation(
-                        {
-                            "error": "stale_owner",
-                            "owner_session_id": owner_session,
-                            "owner_lease_id": owner_lease,
-                        },
-                        degraded,
-                    )
             if (
                 self._grant_inflight is not None
                 and self._grant_inflight.lease.client == client
@@ -944,12 +919,6 @@ class SessionCoordinator:
                     if degraded:
                         payload = self._merge_cleanup_degraded(payload, degraded)
                     return 200, payload
-
-            if not queue:
-                # Immediate turn only: never leave a ticket behind.
-                return 409, self._payload_with_degradation(
-                    {"error": "box_busy"}, degraded
-                )
 
             if self._queue_capacity_locked() >= MAX_SESSION_QUEUE:
                 return 429, self._payload_with_degradation(
@@ -5304,29 +5273,6 @@ class SessionCoordinator:
         ):
             return self._active, ""
         return None, "lease_invalid"
-
-    def lease_is_active(self, owner_session_id: str, lease_id: str) -> bool:
-        """True while that exact lease is the active one and its clock has not run out.
-
-        A read-only look at the effective expiry: nothing expires, nothing is
-        audited and no cleanup runs.  A malformed or missing pair is False.
-        """
-        if not isinstance(owner_session_id, str) or not owner_session_id:
-            return False
-        if not isinstance(lease_id, str) or not lease_id:
-            return False
-        with self._condition:
-            return self._lease_pair_active_locked(owner_session_id, lease_id)
-
-    def _lease_pair_active_locked(self, owner_session_id: str, lease_id: str) -> bool:
-        lease = self._active
-        if (
-            lease is None
-            or lease.client.session_id != owner_session_id
-            or lease.lease_id != lease_id
-        ):
-            return False
-        return self._time_fn() < lease.effective_expiry()
 
     def lease_purpose(self, owner_session_id: str, lease_id: str) -> str | None:
         """The purpose of that exact lease, or None. A read: nothing expires here.

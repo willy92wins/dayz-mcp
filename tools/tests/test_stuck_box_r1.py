@@ -337,58 +337,31 @@ class LeaseOwnershipTest(LifecycleFixture):
         box = self.lifecycle.box_occupancy(now=1000.0)
         row = box["stuck"][0]
         self.assertIs(row["leased"], True)
+        self.assertEqual(row["hint"], "call dayz_test_stop(run_id=run-lease)")
         self.assertEqual(
             self.lifecycle.sweep_stuck_processes(now=1000.0 + 500.0), []
         )
         self.assertEqual(self.fake.posts, [])
         self.assertEqual(self.fake.terminated, [])
-        self.assertEqual(self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=1001.0)["status"], "run_leased")
+        result = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=1001.0)
+        self.assertEqual(result["status"], "managed_run")
+        self.assertEqual(result["hint"], "call dayz_test_stop(run_id=run-lease)")
         self.assertEqual(self.fake.posts, [])
         self.assertEqual(self.fake.terminated, [])
+        self.assertEqual(self.guard.terminate_calls, [])
 
-    def test_unstick_returns_run_leased_for_a_leased_run(self) -> None:
+    def test_unstick_returns_managed_run_for_a_leased_run(self) -> None:
         self.take_lease()
         self.managed_run()
         self.lifecycle.box_occupancy(now=1000.0)
         result = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=1001.0)
-        self.assertEqual(result["status"], "run_leased")
+        self.assertEqual(result["status"], "managed_run")
+        self.assertEqual(result["hint"], "call dayz_test_stop(run_id=run-lease)")
         self.assertEqual(self.fake.posts, [])
         self.assertEqual(self.fake.terminated, [])
+        self.assertEqual(self.guard.terminate_calls, [])
         journal = self.paths.root / stuck_box.STUCK_JOURNAL_NAME
         self.assertFalse(journal.exists())
-
-    def test_lease_taken_before_the_action_blocks_the_destructive_step(self) -> None:
-        # R3 decision 2 + R4 decision 3: a managed row goes through the stop_run
-        # route; another session holding the box lease with an ownerless run
-        # answers box_busy and leaves nothing in the queue.
-        record = process_at(MANAGED_PID, stuck_box.iso_utc(CREATE_TIME), "server")
-        run = RunRecord(
-            run_id="run-stuck",
-            owner_session_id=None,
-            owner_lease_id=None,
-            state="RUNNING_IDLE",
-            label="mod",
-            mod="@Mod",
-            profiles="profiles",
-            mission="mission",
-            processes=[record],
-        )
-        self.store.add(run)
-        self.guard.snapshots[MANAGED_PID] = snapshot(record)
-        self.diag.append({"pid": MANAGED_PID, "name": "DayZDiag_x64.exe"})
-        self.fake.add_process(MANAGED_PID, GAME_PATH, CREATE_TIME)
-        self.fake.add_dialog(MANAGED_PID, 700, title="Compile error", text="boom")
-        self.lifecycle.restore_ownerless_since("run-stuck", 1.0)
-        box = self.lifecycle.box_occupancy(now=1000.0)
-        self.assertIs(box["stuck"][0]["leased"], False)
-        self.assertEqual(self.take_lease(), "lease-A")
-        result = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=1001.0)
-        self.assertEqual(result["status"], "box_busy")
-        self.assertEqual(self.guard.terminate_calls, [])
-        self.assertEqual(self.fake.terminated, [])
-        self.assertEqual(self.fake.posts, [])
-        self.assertEqual(self.store.get("run-stuck").state, "RUNNING_IDLE")
-        self.assertEqual(self.coordinator.queued_session_ids(), ())
 
 
 class StuckRevalidationTest(LifecycleFixture):

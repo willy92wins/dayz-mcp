@@ -7810,106 +7810,13 @@ class ProcessLifecycle:
             run, list(survivors) + fresh, keep_parents=scan is not None
         )
 
-    def _reporter_captured(self, pid: int, captured: list[object]) -> bool:
-        """True when the live CrashReporter matches a captured full identity."""
-        entries = [
-            item
-            for item in captured
-            if isinstance(item, Mapping) and item.get("pid") == pid
-        ]
-        if not entries:
-            return False
-        fns = self._stuck_fns()
-        if not isinstance(fns, stuck_box.StuckWin32Fns):
-            return False
-        ident = stuck_box.read_process_identity(int(pid), fns)
-        if ident is None:
-            return False
-        if not stuck_box.is_crash_reporter_image(ident.get("image")):
-            return False
-        for item in entries:
-            if not stuck_box.same_creation_time(
-                item.get("create_time"), ident.get("create_time")
-            ):
-                continue
-            if stuck_box._norm_path(item.get("image_path")) != stuck_box._norm_path(
-                ident.get("image_path")
-            ):
-                continue
-            return True
-        return False
-
-    def _reporter_record_captured(
-        self, record: ProcessRecord, captured_reporters: list[object]
-    ) -> bool:
-        for item in captured_reporters:
-            if not isinstance(item, Mapping):
-                continue
-            if item.get("pid") != record.pid:
-                continue
-            if stuck_box.same_creation_time(
-                item.get("create_time"), record.creation_time_utc
-            ):
-                return True
-        return False
-
-    def _note_pending_record(
-        self, pending_out: list[dict[str, object]] | None, record: ProcessRecord
-    ) -> None:
-        if pending_out is None:
-            return
-        if any(
-            item.get("pid") == record.pid
-            and item.get("create_time") == record.creation_time_utc
-            for item in pending_out
-        ):
-            return
-        pending_out.append(
-            {
-                "pid": record.pid,
-                "name": "CrashReporter.exe",
-                "create_time": record.creation_time_utc,
-            }
-        )
-
-    def _note_pending_reporter(
-        self, pending_out: list[dict[str, object]] | None, row: Mapping[str, object]
-    ) -> None:
-        """Publish a reporter found after the capture as pending (not closed)."""
-        if pending_out is None:
-            return
-        pid = row.get("pid")
-        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-            return
-        if any(item.get("pid") == pid for item in pending_out):
-            return
-        entry: dict[str, object] = {"pid": int(pid), "name": row.get("name")}
-        fns = self._stuck_fns()
-        if isinstance(fns, stuck_box.StuckWin32Fns):
-            ident = stuck_box.read_process_identity(int(pid), fns)
-            if ident is not None:
-                entry["create_time"] = str(ident.get("create_time"))
-                entry["image_path"] = str(ident.get("image_path"))
-        pending_out.append(entry)
-
-    def _register_crash_reporters_locked(
-        self,
-        run: RunRecord,
-        *,
-        captured_reporters: list[object] | None = None,
-        pending_out: list[dict[str, object]] | None = None,
-    ) -> str | None:
+    def _register_crash_reporters_locked(self, run: RunRecord) -> str | None:
         """Attach matching CrashReporter.exe children to the run.
 
         Caller holds _operation_lock. A row that fails a gate is neither
         registered nor killed (inbox 7417). None, or why the run may not be
         stopped or reaped yet: the scan is unknown, or the new records could
         not be written.
-
-        ``captured_reporters`` limits a stop started by unstick to the reporter
-        identities captured in its evidence (PID + creation time + image path).
-        A reporter found by the scan that does not match them is not registered
-        and not terminated: it is appended to ``pending_out`` as pending.
         """
         self._release_parent_anchors_locked()
         self._anchor_parents_locked(run)
@@ -7989,11 +7896,6 @@ class ProcessLifecycle:
             for row in rows:
                 pid = int(row["pid"])
                 ppid = int(row["ppid"])
-                if captured_reporters is not None and not self._reporter_captured(
-                    pid, captured_reporters
-                ):
-                    self._note_pending_reporter(pending_out, row)
-                    continue
                 existing = [
                     record
                     for record in run.processes
@@ -8558,39 +8460,7 @@ class ProcessLifecycle:
         finally:
             self._finish_committed(authority, command_id)
 
-    @contextmanager
-    def _operation_lock_until(self, deadline: float | None):
-        """Take ``_operation_lock``, waiting at most until ``deadline``.
-
-        ``deadline`` is an absolute ``self._stuck_monotonic()`` instant.  Yields
-        whether the lock was taken; when it was not, nothing was done.
-        """
-        held = False
-        if deadline is None:
-            self._operation_lock.acquire()
-            held = True
-        else:
-            remaining = deadline - self._stuck_monotonic()
-            if remaining > 0.0 and self._operation_lock.acquire(timeout=remaining):
-                if self._stuck_monotonic() < deadline:
-                    held = True
-                else:
-                    self._operation_lock.release()
-        try:
-            yield held
-        finally:
-            if held:
-                self._operation_lock.release()
-
-    def stop_run(
-        self,
-        client: ClientIdentity,
-        token: str | None,
-        run_id: object,
-        *,
-        deadline: float | None = None,
-        stuck_evidence: Mapping[str, object] | None = None,
-    ) -> dict[str, object]:
+    def stop_run(self, client: ClientIdentity, token: str | None, run_id: object) -> dict[str, object]:
         """Stop the run; see _stop_run.
 
         ah-starting-spawn-20261110 (review 5dff34ab SHOULD-1): a same-session
@@ -8604,26 +8474,11 @@ class ProcessLifecycle:
         _stop_run has let go of it, that lease ends here, before the answer, as
         the abort ended it before: else the server of a launch that nobody
         confirmed kept the box until somebody asked.
-
-        ``deadline`` bounds the wait for ``_operation_lock`` to the remaining
-        batch budget (expired answers deferred, no effect).  ``stuck_evidence``
-        is the captured stuck row when the stop is started by unstick: the
-        terminal reason and the process identity are verified against its
-        ProcessRecord just before the first effect, and only the captured
-        CrashReporter children may be terminated.
         """
         pending: list[str] = []
         owed: list[str] = []
         try:
-            result = self._stop_run(
-                client,
-                token,
-                run_id,
-                pending,
-                owed,
-                deadline=deadline,
-                stuck_evidence=stuck_evidence,
-            )
+            result = self._stop_run(client, token, run_id, pending, owed)
         finally:
             if pending and isinstance(run_id, str):
                 self._end_start_stop(run_id, pending[0])
@@ -8645,9 +8500,6 @@ class ProcessLifecycle:
         run_id: object,
         pending: list[str],
         owed: list[str],
-        *,
-        deadline: float | None = None,
-        stuck_evidence: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         """Stop the run. Ordinary callers are unchanged.
 
@@ -8710,9 +8562,7 @@ class ProcessLifecycle:
                     return self._reject_reserved(
                         authority, command, "run_not_adopted"
                     )
-                with self._operation_lock_until(deadline) as locked:
-                    if not locked:
-                        return self._reject_reserved(authority, command, "deferred")
+                with self._operation_lock:
                     current = self.manifest.get(run_id)
                     if (
                         current is None
@@ -8758,9 +8608,7 @@ class ProcessLifecycle:
                     return self._cancelled_stop_outcome(
                         client, authority, command, run_id, cancel
                     )
-        with self._operation_lock_until(deadline) as locked:
-            if not locked:
-                return self._reject_reserved(authority, command, "deferred")
+        with self._operation_lock:
             if not self._reservation_active(authority, command):
                 return self._error("lease_invalid", 409)
             if self._quarantined():
@@ -8795,22 +8643,6 @@ class ProcessLifecycle:
                 or run.state != "RUNNING"
             ):
                 return self._reject_reserved(authority, command, "run_not_adopted")
-            if stuck_evidence is not None:
-                # Re-verify the captured reason and identity against the run's
-                # ProcessRecord just before the first effect.
-                stuck_problem = self._stuck_evidence_problem(stuck_evidence, run)
-                if stuck_problem is not None:
-                    return self._reject_reserved(authority, command, stuck_problem)
-            captured_reporters: list[object] | None = None
-            stuck_pending: list[dict[str, object]] | None = None
-            if stuck_evidence is not None:
-                raw_reporters = stuck_evidence.get("reporters")
-                captured_reporters = (
-                    list(raw_reporters)
-                    if isinstance(raw_reporters, (list, tuple))
-                    else []
-                )
-                stuck_pending = []
             # ah-starting-spawn-20261110: the same owner and lease, and the
             # launcher has not acknowledged the start yet. This covers both
             # races of the STARTING window: the stop that reached the daemon
@@ -8830,28 +8662,13 @@ class ProcessLifecycle:
                 refusal = self._idle_destruction_refusal(run, stop_guard)
                 if refusal is not None:
                     return self._reject_reserved(authority, command, refusal)
-            child_scan = self._register_crash_reporters_locked(
-                run,
-                captured_reporters=captured_reporters,
-                pending_out=stuck_pending,
-            )
+            child_scan = self._register_crash_reporters_locked(run)
             if child_scan is not None:
                 return self._reject_reserved(authority, command, child_scan)
             owned: list[ProcessRecord] = []
             gone_pids: list[int] = []
             foreign_pids: list[int] = []
             for record in run.processes:
-                if (
-                    captured_reporters is not None
-                    and record.role == "crash_reporter"
-                    and not self._reporter_record_captured(
-                        record, captured_reporters
-                    )
-                ):
-                    # A reporter not in the captured evidence is never
-                    # terminated by the stuck stop: it stays pending.
-                    self._note_pending_record(stuck_pending, record)
-                    continue
                 kind, reason = self._classify_registered_process(record)
                 if kind == "owned":
                     owned.append(record)
@@ -9125,11 +8942,7 @@ class ProcessLifecycle:
                     before_scan = {
                         (item.pid, item.creation_time_utc) for item in run.processes
                     }
-                    late_child_scan = self._register_crash_reporters_locked(
-                        run,
-                        captured_reporters=captured_reporters,
-                        pending_out=stuck_pending,
-                    )
+                    late_child_scan = self._register_crash_reporters_locked(run)
                     if late_child_scan is not None:
                         # A reporter this scan registered was neither killed
                         # nor found gone: the run keeps it.
@@ -9174,15 +8987,6 @@ class ProcessLifecycle:
                     unknown_extra: str | None = None
                     for record in run.processes:
                         if (record.pid, record.creation_time_utc) in handled:
-                            continue
-                        if (
-                            captured_reporters is not None
-                            and record.role == "crash_reporter"
-                            and not self._reporter_record_captured(
-                                record, captured_reporters
-                            )
-                        ):
-                            self._note_pending_record(stuck_pending, record)
                             continue
                         kind, classify_reason = self._classify_registered_process(
                             record
@@ -9314,11 +9118,7 @@ class ProcessLifecycle:
                         (item.pid, item.creation_time_utc)
                         for item in run.processes
                     }
-                    warden_scan = self._register_crash_reporters_locked(
-                        run,
-                        captured_reporters=captured_reporters,
-                        pending_out=stuck_pending,
-                    )
+                    warden_scan = self._register_crash_reporters_locked(run)
                     fresh = [
                         item
                         for item in run.processes
@@ -9487,8 +9287,6 @@ class ProcessLifecycle:
                     "stop_method": stop_method,
                     "exit_metrics_valid": False,
                 }
-                if stuck_pending:
-                    result["pending_reporters"] = list(stuck_pending)
                 return self._terminal_outcome(
                     result,
                     retire_event,
@@ -11269,14 +11067,7 @@ class ProcessLifecycle:
             self._drop_open_adoption()
             return protection_fields(None)
 
-    def adopt_run(
-        self,
-        client: ClientIdentity,
-        token: str | None,
-        run_id: object,
-        *,
-        deadline: float | None = None,
-    ) -> dict[str, object]:
+    def adopt_run(self, client: ClientIdentity, token: str | None, run_id: object) -> dict[str, object]:
         if isinstance(run_id, str) and run_id:
             self.note_launcher_request(client, run_id)
         legacy_error = self._legacy_identity_error()
@@ -11291,9 +11082,7 @@ class ProcessLifecycle:
             return self._error("lease_required", 403)
         committed = False
         try:
-            with self._operation_lock_until(deadline) as locked:
-                if not locked:
-                    return self._reject_reserved(authority, command, "deferred")
+            with self._operation_lock:
                 if not self._reservation_active(authority, command):
                     return self._error("lease_invalid", 409)
                 if self._quarantined():
@@ -12470,11 +12259,12 @@ class ProcessLifecycle:
             return ()
         return tuple(row for row in rows if isinstance(row, dict))
 
-    def _run_lease_blocks(self, row: Mapping[str, object]) -> bool:
-        """True when a managed stuck row still belongs to an active lease.
+    def _run_is_leased(self, row: Mapping[str, object]) -> bool:
+        """Whether a managed row's run holds the active lease right now.
 
-        Fail closed: when the run owns a lease but the coordinator cannot be
-        asked, the caller is told to leave the process alone.
+        A non-blocking read: it never takes the coordinator lock nor waits on a
+        manifest checkpoint.  A run named by its owner pair without that exact
+        lease is not leased.
         """
         if row.get("owner") != "managed":
             return False
@@ -12487,18 +12277,23 @@ class ProcessLifecycle:
             return True
         if run is None or run.state == "EXITED":
             return False
-        owner_session_id = run.owner_session_id
-        owner_lease_id = run.owner_lease_id
-        if not owner_session_id or not owner_lease_id:
+        owner_session = run.owner_session_id
+        owner_lease = run.owner_lease_id
+        if not owner_session or not owner_lease:
             return False
-        # Called directly: security_runtime_audit flags a getattr-resolved call
-        # with this shape, and an AttributeError is the fail-closed answer.
         try:
-            return bool(
-                self.coordinator.lease_is_active(  # type: ignore[attr-defined]
-                    owner_session_id, owner_lease_id
-                )
-            )
+            coordinator = self.coordinator
+            lease = getattr(coordinator, "_active", None)
+            if lease is None:
+                return False
+            client = getattr(lease, "client", None)
+            if getattr(client, "session_id", None) != owner_session:
+                return False
+            if getattr(lease, "lease_id", None) != owner_lease:
+                return False
+            time_fn = coordinator._time_fn if hasattr(coordinator, "_time_fn") else None
+            now = time_fn() if callable(time_fn) else self._stuck_monotonic()
+            return bool(now < lease.effective_expiry())
         except Exception:
             return True
 
@@ -12533,16 +12328,22 @@ class ProcessLifecycle:
         trigger: str,
         now: float,
         status: str,
+        hint: str | None = None,
     ) -> dict[str, object]:
-        return {
-            **self._stuck_evidence(row, trigger=trigger, now=now),
-            "outcome": {
-                "status": status,
-                "steps": [],
-                "closed_reporters": [],
-                "terminated": False,
-            },
+        outcome: dict[str, object] = {
+            "status": status,
+            "steps": [],
+            "closed_reporters": [],
+            "terminated": False,
         }
+        record = {
+            **self._stuck_evidence(row, trigger=trigger, now=now),
+            "outcome": outcome,
+        }
+        if hint is not None:
+            outcome["hint"] = hint
+            record["hint"] = hint
+        return record
 
     def _fresh_stuck_row(
         self, pid: int, create_time: str, now: float
@@ -12561,61 +12362,25 @@ class ProcessLifecycle:
                 return row
         return None
 
-    def _stuck_evidence_problem(
-        self, evidence: Mapping[str, object], run: RunRecord
-    ) -> str | None:
-        """Why the captured evidence no longer authorizes stopping, or None.
+    def _pid_in_manifest(self, pid: int, create_time: object = None) -> bool:
+        """True when a run registers this PID and creation time.
 
-        Called with ``_operation_lock`` held, just before the first effect of
-        the stop started by unstick.  The terminal reason must still be the
-        same for that exact process and the process must match its
-        ProcessRecord (PID + creation time + image path).
+        A record left by the same PID with another creation time is a recycled
+        PID, not a registration of this process.
         """
-        raw_pid = evidence.get("pid")
-        if not isinstance(raw_pid, int) or isinstance(raw_pid, bool):
-            return "not_stuck"
-        pid = int(raw_pid)
-        create_time = str(evidence.get("create_time") or "")
-        reason = str(evidence.get("reason") or "")
-        image_path = str(evidence.get("image_path") or "")
-        if (
-            pid <= 0
-            or not create_time
-            or not image_path
-            or not stuck_box.is_terminal_reason(reason)
-        ):
-            return "not_stuck"
-        record = next((item for item in run.processes if item.pid == pid), None)
-        if record is None:
-            return "not_stuck"
-        evidence_epoch = stuck_box._iso_to_epoch(create_time)
-        record_epoch = _utc_epoch(record.creation_time_utc)
-        if (
-            evidence_epoch is None
-            or record_epoch is None
-            or abs(evidence_epoch - record_epoch) > 1e-3
-        ):
-            return "not_stuck"
-        fresh = self._fresh_stuck_row(pid, create_time, time.time())
-        if fresh is None:
-            return "not_stuck"
-        if str(fresh.get("reason")) != reason:
-            return "not_stuck"
-        if fresh.get("owner") != "managed" or fresh.get("run_id") != run.run_id:
-            return "not_stuck"
-        if stuck_box._norm_path(fresh.get("image_path")) != stuck_box._norm_path(
-            image_path
-        ):
-            return "not_stuck"
-        hwnd = evidence.get("hwnd")
-        if (
-            reason == stuck_box.ENGINE_DIALOG_REASON
-            and isinstance(hwnd, int)
-            and not isinstance(hwnd, bool)
-            and fresh.get("hwnd") != hwnd
-        ):
-            return "not_stuck"
-        return None
+        try:
+            runs = list(self.manifest.list_runs())
+        except Exception:
+            return True
+        for run in runs:
+            for record in run.processes:
+                if record.pid != pid:
+                    continue
+                if create_time is None or stuck_box.same_creation_time(
+                    record.creation_time_utc, create_time
+                ):
+                    return True
+        return False
 
     def _observe_stuck(
         self, rows: object, now: float
@@ -12623,15 +12388,16 @@ class ProcessLifecycle:
         """Stamp first_seen, auto_close_at and lease ownership for current rows.
 
         Read without the operation lock: publishing a box never waits for a
-        launch or a stop.  A diagnostic row (``dialog``) is published with its
-        evidence and no ``auto_close_at_utc``: it has no grace and never
-        closes on its own.
+        launch or a stop.  Only a foreign terminal row gets an auto_close_at:
+        a diagnostic row (``dialog``) has no grace and a run of the manifest is
+        never closed by the daemon (only its owner stops it), so both are only
+        published; the managed row carries its ``hint`` for its owner.
         """
         prepared: list[tuple[dict[str, object], bool]] = []
         if isinstance(rows, list):
             for row in rows:
                 if isinstance(row, dict):
-                    prepared.append((row, self._run_lease_blocks(row)))
+                    prepared.append((row, self._run_is_leased(row)))
         observed: list[dict[str, object]] = []
         current: set[tuple[int, str, str]] = set()
         with self._stuck_lock:
@@ -12650,13 +12416,19 @@ class ProcessLifecycle:
                 decorated = dict(row)
                 decorated["first_seen_utc"] = stuck_box.iso_utc(first)
                 decorated["leased"] = bool(leased)
-                grace = stuck_box.grace_for_reason(reason)
-                if grace is None:
+                if row.get("owner") == "managed":
                     self._stuck_deadlines.pop(key, None)
+                    hint = stuck_box.managed_run_hint(row.get("run_id"))
+                    if hint is not None:
+                        decorated["hint"] = hint
                 else:
-                    deadline = first + grace
-                    self._stuck_deadlines[key] = deadline
-                    decorated["auto_close_at_utc"] = stuck_box.iso_utc(deadline)
+                    grace = stuck_box.grace_for_reason(reason)
+                    if grace is None:
+                        self._stuck_deadlines.pop(key, None)
+                    else:
+                        deadline = first + grace
+                        self._stuck_deadlines[key] = deadline
+                        decorated["auto_close_at_utc"] = stuck_box.iso_utc(deadline)
                 current.add(key)
                 self._stuck_rows[key] = decorated
                 observed.append(decorated)
@@ -12676,19 +12448,23 @@ class ProcessLifecycle:
         wait_s: float | None = None,
         deadline: float | None = None,
     ) -> dict[str, object]:
-        """Journal the evidence and close the stuck row by its owner.
+        """Journal the evidence and close a foreign stuck row.
 
-        Foreign rows run the stuck close sequence (dialog, windows, terminate,
-        captured reporters).  A row of a managed run never terminates anything
-        itself: without a current lease it closes through the existing
-        stop_run route (lease, adoption and registry); with one it answers
-        run_leased and touches nothing.
+        Only a foreign process is closed here (dialog, windows, terminate,
+        captured reporters).  A managed run of the manifest is never closed by
+        this module: it is published with its hint and left to its owner.
         """
         evidence = self._stuck_evidence(row, trigger=trigger, now=now)
-        if self._run_lease_blocks(row):
-            return self._blocked_stuck_record(
-                row, trigger=trigger, now=now, status="run_leased"
-            )
+        if row.get("owner") != "foreign":
+            return {
+                **evidence,
+                "outcome": {
+                    "status": "not_foreign",
+                    "steps": [],
+                    "closed_reporters": [],
+                    "terminated": False,
+                },
+            }
         if deadline is not None and self._stuck_monotonic() >= deadline:
             return self._blocked_stuck_record(
                 row, trigger=trigger, now=now, status="deferred"
@@ -12701,22 +12477,9 @@ class ProcessLifecycle:
                 "terminated": False,
             }
             return {**evidence, "outcome": outcome}
-        owner = row.get("owner")
-        if owner == "managed":
-            outcome = self._close_managed_stuck(
-                row, now=now, deadline=deadline, evidence=evidence
-            )
-        elif owner == "foreign":
-            outcome = self._close_foreign_stuck(
-                row, now=now, wait_s=wait_s, deadline=deadline
-            )
-        else:
-            outcome = {
-                "status": "not_foreign",
-                "steps": [],
-                "closed_reporters": [],
-                "terminated": False,
-            }
+        outcome = self._close_foreign_stuck(
+            row, now=now, wait_s=wait_s, deadline=deadline
+        )
         self._invalidate_box_cache()
         record = {**evidence, "outcome": outcome}
         self._append_stuck_journal({"event": "stuck_closed", **record})
@@ -12735,26 +12498,6 @@ class ProcessLifecycle:
                 self._stuck_deadlines.pop(key, None)
                 self._stuck_rows.pop(key, None)
         return record
-
-    def _pid_in_manifest(self, pid: int, create_time: object = None) -> bool:
-        """True when a run registers this PID and creation time.
-
-        A record left by the same PID with another creation time is a recycled
-        PID (decision 6), not a registration of this process.
-        """
-        try:
-            runs = list(self.manifest.list_runs())
-        except Exception:
-            return True
-        for run in runs:
-            for record in run.processes:
-                if record.pid != pid:
-                    continue
-                if create_time is None or stuck_box.same_creation_time(
-                    record.creation_time_utc, create_time
-                ):
-                    return True
-        return False
 
     def _close_foreign_stuck(
         self,
@@ -12775,10 +12518,8 @@ class ProcessLifecycle:
         want_reason = str(row.get("reason"))
 
         def still_stuck() -> bool:
-            # The current row must still be the same terminal reason, with the
-            # same identity, and still a foreign process.  The manifest is read
-            # again after the scan: a PID registered at any moment before the
-            # effect is not foreign any more.
+            # The current row must still be the same terminal reason and the
+            # same foreign identity.
             if want_pid <= 0:
                 return False
             fresh = self._fresh_stuck_row(want_pid, want_create_time, now)
@@ -12788,9 +12529,14 @@ class ProcessLifecycle:
                 return False
             if fresh.get("owner") != "foreign":
                 return False
-            if self._pid_in_manifest(want_pid, want_create_time):
-                return False
             return True
+
+        def managed_now() -> bool:
+            # Re-read the manifest right before an effect: a PID registered
+            # there is a managed run of the MCP and is never closed here.
+            return want_pid > 0 and self._pid_in_manifest(
+                want_pid, want_create_time
+            )
 
         return stuck_box.close_stuck_process(
             dict(row),
@@ -12800,193 +12546,14 @@ class ProcessLifecycle:
             sleep=self._stuck_sleep,
             monotonic=self._stuck_monotonic,
             still_stuck=still_stuck,
+            managed_now=managed_now,
             deadline=deadline,
         )
-
-    def _managed_outcome(
-        self, status: str, *, error: str | None = None
-    ) -> dict[str, object]:
-        outcome: dict[str, object] = {
-            "status": status,
-            "steps": [],
-            "closed_reporters": [],
-            "terminated": False,
-            "via": "stop_run",
-        }
-        if error is not None:
-            outcome["error"] = error
-        return outcome
-
-    def _stuck_stop_identity(self, run_id: str, now: float) -> ClientIdentity:
-        return ClientIdentity(
-            "unknown",
-            os.getpid(),
-            os.getppid(),
-            stuck_box.iso_utc(now),
-            f"stuck-close-{run_id}",
-            "stuck_close",
-        )
-
-    def _managed_run_owner(self, run_id: str) -> tuple[str | None, str | None]:
-        """Fresh owner pair of the run for the coordinator's atomic section."""
-        current = self.manifest.get(run_id)
-        if current is None or current.state == "EXITED":
-            return (None, None)
-        return (current.owner_session_id, current.owner_lease_id)
-
-    def _close_managed_stuck(
-        self,
-        row: Mapping[str, object],
-        *,
-        now: float,
-        deadline: float | None = None,
-        evidence: Mapping[str, object] | None = None,
-    ) -> dict[str, object]:
-        """Close a managed stuck run through the existing stop_run route.
-
-        The current lease, the run's owner pair and taking the box lease are
-        decided in ONE section under the coordinator lock (``owner_check`` +
-        ``queue=False``): an active owner answers run_leased and a busy box
-        answers box_busy, both without effects and without leaving a ticket.
-        A verified stale owner pair is released and the atomic section retried.
-        A PID registered meanwhile never keeps a foreign label; the evidence
-        goes to stop_run so it re-verifies reason and identity just before the
-        first effect.
-        """
-        run_id = row.get("run_id")
-        if not isinstance(run_id, str) or not run_id:
-            return self._managed_outcome("run_not_found")
-        if self._run_lease_blocks(row):
-            return self._managed_outcome("run_leased")
-        if deadline is not None and self._stuck_monotonic() >= deadline:
-            return self._managed_outcome("deferred")
-        client = self._stuck_stop_identity(run_id, now)
-        granted: dict[str, object] | None = None
-        for _attempt in range(3):
-            try:
-                lease_status, payload = self.coordinator.acquire(
-                    client,
-                    "stuck_close",
-                    queue=False,
-                    owner_check=lambda: self._managed_run_owner(run_id),
-                )
-            except Exception:
-                return self._managed_outcome(
-                    "stop_failed", error="coordination_unavailable"
-                )
-            error = payload.get("error") if isinstance(payload, dict) else None
-            if error == "run_leased":
-                return self._managed_outcome("run_leased")
-            if error == "box_busy":
-                return self._managed_outcome("box_busy")
-            if error == "stale_owner":
-                owner_session = payload.get("owner_session_id")
-                owner_lease = payload.get("owner_lease_id")
-                if not isinstance(owner_session, str) or not isinstance(owner_lease, str):
-                    return self._managed_outcome(
-                        "stop_failed", error="lease_unavailable"
-                    )
-                # The coordinator checked this exact pair is not the active
-                # lease while holding its lock: safe to quiesce the stale owner.
-                try:
-                    self.release_owner(owner_session, owner_lease)
-                except Exception:
-                    pass
-                continue
-            if lease_status == 200:
-                granted = payload
-                break
-            if lease_status == 202 or (
-                isinstance(payload, dict) and payload.get("status") == "queued"
-            ):
-                return self._managed_outcome("run_leased")
-            return self._managed_outcome(
-                "stop_failed",
-                error=(
-                    str(error)
-                    if isinstance(error, str) and error
-                    else "lease_unavailable"
-                ),
-            )
-        if granted is None:
-            return self._managed_outcome("box_busy")
-        token = granted.get("lease_token") if isinstance(granted, dict) else None
-        if not isinstance(token, str) or not token:
-            return self._managed_outcome("stop_failed", error="lease_unavailable")
-        lease_id = granted.get("lease_id") if isinstance(granted, dict) else None
-        adopted_here = False
-        ok = False
-        try:
-            run = self.manifest.get(run_id)
-            if run is None or run.state == "EXITED":
-                return self._managed_outcome("gone")
-            if deadline is not None and self._stuck_monotonic() >= deadline:
-                return self._managed_outcome("deferred")
-            if run.owner_session_id is None:
-                adopted = self.adopt_run(client, token, run_id, deadline=deadline)
-                if not isinstance(adopted, dict) or adopted.get("ok") is not True:
-                    error = (
-                        adopted.get("error")
-                        if isinstance(adopted, dict)
-                        else None
-                    )
-                    if error == "deferred":
-                        status = "deferred"
-                    elif error == "run_protected":
-                        status = "run_leased"
-                    else:
-                        status = "stop_failed"
-                    return self._managed_outcome(
-                        status,
-                        error=(
-                            str(error)
-                            if isinstance(error, str) and error
-                            else "adopt_failed"
-                        ),
-                    )
-                adopted_here = True
-            stopped = self.stop_run(
-                client,
-                token,
-                run_id,
-                deadline=deadline,
-                stuck_evidence=evidence,
-            )
-            ok = isinstance(stopped, dict) and stopped.get("ok") is True
-            error = (
-                str(stopped.get("error"))
-                if isinstance(stopped, dict) and stopped.get("error")
-                else ("stop_failed" if not ok else None)
-            )
-            if ok:
-                outcome = self._managed_outcome("closed")
-            elif error in {"not_stuck", "deferred"}:
-                outcome = self._managed_outcome(error, error=error)
-            else:
-                outcome = self._managed_outcome("stop_failed", error=error)
-            if isinstance(stopped, dict):
-                outcome["terminated"] = bool(stopped.get("terminated"))
-                outcome["state"] = stopped.get("state")
-                pending = stopped.get("pending_reporters")
-                if isinstance(pending, list) and pending:
-                    outcome["pending_reporters"] = list(pending)
-            return outcome
-        finally:
-            try:
-                self.coordinator.release(client, token, "owner_release")
-            except Exception:
-                pass
-            if adopted_here and not ok and isinstance(lease_id, str) and lease_id:
-                # The stop did not happen: leave the ownerless run ownerless.
-                try:
-                    self.release_owner(client.session_id, lease_id)
-                except Exception:
-                    pass
 
     def sweep_stuck_processes(
         self, *, now: float | None = None
     ) -> list[dict[str, object]]:
-        """Daemon housekeeping: close stuck processes past their grace."""
+        """Daemon housekeeping: close stuck foreign processes past their grace."""
         if not stuck_box.supported():
             return []
         clock = time.time() if now is None else float(now)
@@ -13000,8 +12567,8 @@ class ProcessLifecycle:
         due.sort(key=lambda item: item[0])
         closed: list[dict[str, object]] = []
         for _key, row in due:
-            # A run with a live lease belongs to its owner (dayz_test_stop).
-            if self._run_lease_blocks(row):
+            # A run of the manifest belongs to its owner: never reaped here.
+            if row.get("owner") != "foreign":
                 continue
             closed.append(self._close_stuck(row, trigger="auto", now=clock))
         return closed
@@ -13009,7 +12576,7 @@ class ProcessLifecycle:
     def unstick_stuck(
         self, pid: object = None, *, now: float | None = None
     ) -> dict[str, object]:
-        """Manual dayz_test_unstick: close a process stuck right now, no grace."""
+        """Manual dayz_test_unstick: close a stuck foreign process right now."""
         if not stuck_box.supported():
             return {"status": "unsupported", "pid": pid, "steps": [], "results": []}
         if pid is not None and (
@@ -13032,10 +12599,21 @@ class ProcessLifecycle:
         rows.sort(key=lambda row: (int(row["pid"]), str(row["reason"])))
         results: list[dict[str, object]] = []
         for row in rows:
-            if self._run_lease_blocks(row):
+            if row.get("owner") == "managed":
                 results.append(
                     self._blocked_stuck_record(
-                        row, trigger="unstick", now=clock, status="run_leased"
+                        row,
+                        trigger="unstick",
+                        now=clock,
+                        status="managed_run",
+                        hint=stuck_box.managed_run_hint(row.get("run_id")),
+                    )
+                )
+                continue
+            if row.get("owner") != "foreign":
+                results.append(
+                    self._blocked_stuck_record(
+                        row, trigger="unstick", now=clock, status="not_foreign"
                     )
                 )
                 continue
@@ -13054,7 +12632,7 @@ class ProcessLifecycle:
         first = results[0]
         statuses = [result["outcome"]["status"] for result in results]
         status = statuses[0] if len(set(statuses)) == 1 else "mixed"
-        return {
+        payload: dict[str, object] = {
             "status": status,
             "pid": pid if pid is not None else first.get("pid"),
             "evidence": {
@@ -13079,6 +12657,10 @@ class ProcessLifecycle:
             "close": first["outcome"],
             "results": results,
         }
+        hint = first.get("hint")
+        if isinstance(hint, str) and hint:
+            payload["hint"] = hint
+        return payload
 
     def box_occupancy(self, *, now: float | None = None) -> dict[str, object]:
         """The box is derived from one snapshot; live state is never re-read after it.

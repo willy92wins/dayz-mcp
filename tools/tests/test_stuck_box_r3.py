@@ -322,76 +322,8 @@ class PublicationLockTest(R3Fixture):
         self.assertIn("leased", managed)
 
 
-class ManagedStopRouteTest(R3Fixture):
-    """Decision 2: managed runs are closed through the stop_run route."""
-
-    def _run(self) -> RunRecord:
-        return self.store.get("run-stuck")
-
-    def test_auto_close_of_a_managed_stuck_run_uses_stop_run(self) -> None:
-        self.managed_run()
-        box = self.lifecycle.box_occupancy(now=2000.0)
-        self.assertEqual(box["stuck"][0]["owner"], "managed")
-        self.assertEqual(box["stuck"][0]["run_id"], "run-stuck")
-
-        actions = self.lifecycle.sweep_stuck_processes(now=2000.0 + 1000.0)
-        self.assertEqual(len(actions), 1)
-        outcome = actions[0]["outcome"]
-        self.assertEqual(outcome["status"], "closed")
-        self.assertEqual(outcome.get("via"), "stop_run")
-        # The stuck module never touched the managed process itself.
-        self.assertEqual(self.fake.terminated, [])
-        self.assertEqual(self.fake.posts, [])
-        # The stop_run route terminated it through the process guard.
-        self.assertEqual(
-            [record.pid for record in self.guard.terminate_calls], [MANAGED_PID]
-        )
-        self.assertEqual(self._run().state, "EXITED")
-
-    def test_unstick_of_a_managed_stuck_run_uses_stop_run_and_keeps_evidence(self) -> None:
-        self.managed_run()
-        self.lifecycle.box_occupancy(now=2000.0)
-        result = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=2001.0)
-        self.assertEqual(result["status"], "closed")
-        self.assertEqual(result["evidence"]["pid"], MANAGED_PID)
-        self.assertEqual(result["evidence"]["hwnd"], 700)
-        self.assertIn("reporters", result["evidence"])
-        self.assertEqual(self.fake.terminated, [])
-        self.assertEqual(self.fake.posts, [])
-        self.assertEqual(
-            [record.pid for record in self.guard.terminate_calls], [MANAGED_PID]
-        )
-        self.assertEqual(self._run().state, "EXITED")
-
-    def test_managed_run_with_active_lease_is_never_touched(self) -> None:
-        self.assertEqual(self.take_lease(), "lease-A")
-        self.managed_run(
-            owner_session="A", owner_lease="lease-A", state="RUNNING", abandon=False
-        )
-        box = self.lifecycle.box_occupancy(now=2000.0)
-        self.assertIs(box["stuck"][0]["leased"], True)
-        self.assertEqual(
-            self.lifecycle.sweep_stuck_processes(now=2000.0 + 1000.0), []
-        )
-        result = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=2001.0)
-        self.assertEqual(result["status"], "run_leased")
-        self.assertEqual(self.guard.terminate_calls, [])
-        self.assertEqual(self.fake.terminated, [])
-        self.assertEqual(self.fake.posts, [])
-        self.assertEqual(self._run().state, "RUNNING")
-
-    def test_managed_run_when_another_session_holds_the_box_lease_is_box_busy(self) -> None:
-        self.managed_run()
-        self.lifecycle.box_occupancy(now=2000.0)
-        self.assertEqual(self.take_lease(), "lease-A")
-        result = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=2001.0)
-        self.assertEqual(result["status"], "box_busy")
-        self.assertEqual(self.guard.terminate_calls, [])
-        self.assertEqual(self.fake.terminated, [])
-        self.assertEqual(self.fake.posts, [])
-        self.assertEqual(self._run().state, "RUNNING_IDLE")
-        self.assertEqual(self.coordinator.queued_session_ids(), ())
-        self.assertEqual(self.coordinator.box_queue_public(), [])
+class ManagedRowNeverClosedTest(R3Fixture):
+    """Decision 2: a managed row is published and never closed by stuck."""
 
     def test_managed_crash_reporter_run_is_not_closed_by_the_stuck_module(self) -> None:
         self.fake.add_process(
@@ -408,11 +340,20 @@ class ManagedStopRouteTest(R3Fixture):
         self.store.replace(run)
         self.guard.snapshots[REPORTER_PID] = snapshot(run.processes[-1])
         box = self.lifecycle.box_occupancy(now=2000.0)
-        self.assertEqual(box["stuck"][0]["reason"], "crash_reporter")
-        actions = self.lifecycle.sweep_stuck_processes(now=2000.0 + 1000.0)
-        self.assertEqual(actions[0]["outcome"]["status"], "closed")
+        row = box["stuck"][0]
+        self.assertEqual(row["reason"], "crash_reporter")
+        self.assertEqual(row["owner"], "managed")
+        self.assertEqual(row["hint"], "call dayz_test_stop(run_id=run-stuck)")
+        self.assertEqual(
+            self.lifecycle.sweep_stuck_processes(now=2000.0 + 1000.0), []
+        )
+        result = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=2001.0)
+        self.assertEqual(result["status"], "managed_run")
+        self.assertEqual(result["hint"], "call dayz_test_stop(run_id=run-stuck)")
         self.assertEqual(self.fake.terminated, [])
-        self.assertEqual([post for post in self.fake.posts if post[0] == 800], [])
+        self.assertEqual(self.fake.posts, [])
+        self.assertEqual(self.guard.terminate_calls, [])
+        self.assertEqual(self.store.get("run-stuck").state, "RUNNING_IDLE")
 
 
 class ForeignRowReclassifiedTest(R3Fixture):
@@ -443,7 +384,7 @@ class ForeignRowReclassifiedTest(R3Fixture):
 
         self.fake.on_post.append(register_run)
         result = self.lifecycle.unstick_stuck(pid=FOREIGN_PID, now=1001.0)
-        self.assertEqual(result["status"], "not_stuck")
+        self.assertEqual(result["status"], "managed_run")
         self.assertEqual(self.fake.terminated, [])
         self.assertEqual(
             [post for post in self.fake.posts if post[1] == stuck_box.WM_CLOSE], []

@@ -507,7 +507,7 @@ class StuckBoxLifecycleTest(unittest.TestCase):
         self.assertEqual(self.fake.posts, [])
         self.assertEqual(self.fake.terminated, [])
 
-    def test_managed_run_stuck_is_closed_and_retired(self) -> None:
+    def test_managed_run_stuck_is_published_and_never_closed_by_this_module(self) -> None:
         record = process_at(MANAGED_PID, stuck_box.iso_utc(CREATE_TIME), "server")
         run = RunRecord(
             run_id="run-stuck",
@@ -528,15 +528,23 @@ class StuckBoxLifecycleTest(unittest.TestCase):
         self.lifecycle.restore_ownerless_since("run-stuck", 1.0)
 
         box = self._box(2000.0)
-        self.assertEqual(box["stuck"][0]["owner"], "managed")
-        self.assertEqual(box["stuck"][0]["run_id"], "run-stuck")
-        actions = self.lifecycle.sweep_stuck_processes(now=2000.0 + 1000.0)
-        self.assertEqual(actions[0]["outcome"]["status"], "closed")
-        self.assertEqual(actions[0]["outcome"].get("via"), "stop_run")
-        self.assertEqual(self.store.get("run-stuck").state, "EXITED")
-        # The stuck module does not terminate a managed process itself.
+        row = box["stuck"][0]
+        self.assertEqual(row["owner"], "managed")
+        self.assertEqual(row["run_id"], "run-stuck")
+        self.assertEqual(row["reason"], "engine_dialog")
+        self.assertEqual(row["text"], "boom")
+        self.assertEqual(row["hint"], "call dayz_test_stop(run_id=run-stuck)")
+        self.assertEqual(
+            self.lifecycle.sweep_stuck_processes(now=2000.0 + 1000.0), []
+        )
+        result = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=2001.0)
+        self.assertEqual(result["status"], "managed_run")
+        self.assertEqual(result["hint"], "call dayz_test_stop(run_id=run-stuck)")
+        self.assertEqual(self.store.get("run-stuck").state, "RUNNING_IDLE")
+        # The stuck module neither terminates nor posts to a managed process.
         self.assertEqual(self.fake.terminated, [])
-        self.assertEqual([record.pid for record in self.guard.terminate_calls], [MANAGED_PID])
+        self.assertEqual(self.fake.posts, [])
+        self.assertEqual(self.guard.terminate_calls, [])
 
     def test_loopback_route_and_derive_box_publish_stuck(self) -> None:
         self.assertEqual(loopback.LIFECYCLE_ROUTES.get("/lifecycle/unstick"), "unstick")

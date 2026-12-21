@@ -1462,8 +1462,8 @@ def install_run_reaper(
                 except Exception as exc:  # a stuck pass never kills the reaper
                     _safe_log(f"REAPER: stuck sweep failed: {exc}")
                 else:
-                    # Only records that actually closed something: run_leased,
-                    # box_busy, deferred and the like are not closures.
+                    # Only records that actually closed something: managed_run,
+                    # deferred and the like are not closures.
                     done = [
                         item
                         for item in (closed or ())
