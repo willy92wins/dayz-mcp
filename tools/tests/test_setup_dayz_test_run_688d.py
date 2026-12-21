@@ -675,8 +675,8 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.builder.validate_launcher_policy_source(document)
         mods_dir = self.state / "mods"
         bridge = mods_dir / "@DayZ_MCP"
-        self.assertTrue(os.path.isjunction(mods_dir))
-        self.assertTrue(os.path.isjunction(bridge))
+        self.assertTrue(setup_cmd._is_junction(mods_dir))
+        self.assertTrue(setup_cmd._is_junction(bridge))
         self.assertEqual(Path(mods_dir).resolve(), (self.state / "mods-store").resolve())
         self.assertEqual(Path(bridge).resolve(), self.item.resolve())
         project = document["projects"][0]
@@ -720,7 +720,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         policy = payload["dayz_test_run"]["policy"]
         self.assertEqual(policy["state"], "blocked")
         self.assertIn("mods_root_junction", policy["missing"])
-        self.assertFalse(os.path.isjunction(mods_dir))
+        self.assertFalse(setup_cmd._is_junction(mods_dir))
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
         self.assertFalse((mods_dir / "@DayZ_MCP").exists())
         self.assertFalse(self.policy_path().exists())
@@ -1031,8 +1031,8 @@ class SetupDayzTestRunTest(unittest.TestCase):
         code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
         self.assertEqual(code, 0, payload)
         self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "written")
-        self.assertTrue(os.path.isjunction(mods))
-        self.assertTrue(os.path.isjunction(mods / "@DayZ_MCP"))
+        self.assertTrue(setup_cmd._is_junction(mods))
+        self.assertTrue(setup_cmd._is_junction(mods / "@DayZ_MCP"))
         self.assertEqual(Path(mods / "@DayZ_MCP").resolve(), self.item.resolve())
 
     # -- R2 P1: a build must not target the bridge PBO -------------------------
@@ -1410,6 +1410,20 @@ class SetupDayzTestRunTest(unittest.TestCase):
             _winapi.CreateJunction(str(target), str(link))
         except (ImportError, AttributeError, OSError) as error:
             self.skipTest(f"cannot create a real junction in this temporary: {error}")
+
+    def test_directory_link_detects_a_real_junction_without_os_path_isjunction(
+        self,
+    ) -> None:
+        # Python 3.11 has no os.path.isjunction; a rerun must still see the
+        # junctions setup made, or it blocks a valid layout.
+        target = self.state / "junction-target"
+        target.mkdir(parents=True)
+        link = self.state / "junction-link"
+        self._create_real_junction_or_skip(link, target)
+        with mock.patch.object(setup_cmd.os.path, "isjunction", None, create=True):
+            self.assertTrue(setup_cmd._is_junction(link))
+            self.assertTrue(setup_cmd._is_directory_link(link))
+            self.assertFalse(setup_cmd._is_directory_link(target))
 
     def test_build_output_under_mods_store_junction_into_the_workshop_item_is_blocked(
         self,

@@ -1511,8 +1511,7 @@ def _is_directory_link(path: Path) -> bool:
     try:
         if os.path.islink(path):
             return True
-        is_junction = getattr(os.path, "isjunction", None)
-        return bool(is_junction is not None and is_junction(path))
+        return _is_junction(path)
     except OSError:
         return False
 
