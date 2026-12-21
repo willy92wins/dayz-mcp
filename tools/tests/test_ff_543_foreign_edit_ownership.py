@@ -1329,6 +1329,49 @@ class _CliConfigCase(unittest.TestCase):
         self.assertEqual(self._entry()["command"], str(Path("/opt/new/bin/python")))
         self.assertFalse(self.journal.exists())
 
+    def test_p1_recovery_publishes_completion_before_cleanup(self) -> None:
+        import install_mcp
+
+        def cut_after_add(phase: str) -> None:
+            if phase == "after_add_CLAUDE":
+                raise install_mcp.RegistrationCrash("cut before the rollback")
+
+        with self.assertRaises(install_mcp.RegistrationCrash):
+            self._register(fault_injector=cut_after_add)
+        self.assertEqual(self._entry()["command"], str(Path("/opt/new/bin/python")))
+        self.assertTrue(self.journal.exists())
+
+        real_cleanup = install_mcp._cleanup_registration_journal
+        cut = {"pending": True}
+
+        def cut_cleanup(journal):
+            if cut["pending"]:
+                cut["pending"] = False
+                raise install_mcp.RegistrationCrash("cut before cleaning the journal")
+            real_cleanup(journal)
+
+        with patch.object(install_mcp, "_cleanup_registration_journal", cut_cleanup):
+            with self.assertRaises(install_mcp.RegistrationCrash):
+                self._register()
+        # The first recovery restored the previous entry and published that
+        # completion before it was cut, as the normal rollback does.
+        self.assertEqual(
+            Path(self._entry()["command"]), Path("/opt/venv/bin/python")
+        )
+        self.assertTrue(self.journal.exists())
+        manifest = json.loads((self.journal / "manifest.json").read_bytes())
+        self.assertEqual(manifest["rollback_removed"], [])
+
+        # Another program removes the entry while the installer is stopped.
+        self._remove_entry()
+        with self.assertRaisesRegex(
+            install_mcp.InstallerExecutionError,
+            "^registration_recovery_conflict$",
+        ):
+            self._register()
+        self.assertNotIn("dayz-mcp", json.loads(self.claude.read_bytes())["mcpServers"])
+        self.assertTrue(self.journal.exists())
+
     def test_p1_a_journal_of_the_previous_version_still_loads(self) -> None:
         import install_mcp
 

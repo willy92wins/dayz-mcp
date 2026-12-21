@@ -3160,6 +3160,10 @@ def _recover_registration_journal(
                 _RECOVERY_CONFLICT_REMEDY,
             )
     _restore_registered_roles(provider, previous)
+    # #570 P1: publish the completion before clearing the journal, as the
+    # normal rollback does. A retry cut after restoring the roles then never
+    # re-adds a previous entry that another program removed in between.
+    _finish_rollback_manifest(journal, preserved)
     _release_preserved_or_refuse(provider, full_previous, desired, preserved)
     _restore_recovered_config_snapshots(
         journal,
