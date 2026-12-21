@@ -2395,6 +2395,36 @@ def _dayz_test_run_report(
     return report
 
 
+def _stdio_entry(
+    *,
+    server_name: str,
+    venv_python: Path,
+    options: install_mcp.InstallerOptions,
+    registered_clients: Sequence[str],
+) -> dict[str, object]:
+    """The stdio process a generic MCP client (Cursor, Cline...) must launch.
+
+    The arguments come from the same ``install_mcp.build_client_args`` call the
+    real registration used, for a client platform that was actually registered:
+    ``--client-platform`` only accepts ``claude`` or ``codex`` there
+    (``install_mcp.py``), the server CLI also accepts ``unknown``/``grok`` but
+    the daemon authority record only knows ``claude`` and ``codex``
+    (``host_config._DAEMON_AUTHORITY_CLIENTS``) and its registration check
+    requires ``--client-platform`` to equal the registered platform
+    (``host_config._registration_from_entry``). Reusing a registered client's
+    argv keeps the daemon provenance match intact without widening any list.
+    """
+    platform = "claude" if "claude" in registered_clients else registered_clients[0]
+    command = str(venv_python)
+    args = list(install_mcp.build_client_args(options, platform))
+    return {
+        "name": server_name,
+        "command": command,
+        "args": list(args),
+        "mcpServers": {server_name: {"command": command, "args": list(args)}},
+    }
+
+
 def _run_setup(
     argv: Sequence[str] | None = None,
     *,
@@ -2952,6 +2982,12 @@ def _run_setup(
             server_name=server_name,
             authority_dir=state_root / "daemon-authority",
         )
+        stdio_entry = _stdio_entry(
+            server_name=server_name,
+            venv_python=venv_python,
+            options=options,
+            registered_clients=registered_clients,
+        )
     except (
         install_mcp.InstallerContractError,
         install_mcp.InstallerExecutionError,
@@ -3008,6 +3044,7 @@ def _run_setup(
             "registered": list(registered_clients),
             "server_name": server_name,
             "server_profiles_arg": f"-profiles={server_profiles}",
+            "stdio_entry": stdio_entry,
             "version": str(wheel_version.get("version")),
         }
     )

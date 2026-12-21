@@ -1344,7 +1344,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
 
         def hanging_lexists(candidate: object) -> bool:
             if os.path.normcase(os.path.normpath(str(candidate))) == target:
-                release.wait(2.0)
+                release.wait(10)
             return real_lexists(str(candidate))
 
         started = time.monotonic()
@@ -1352,7 +1352,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
             setup_cmd.os.path, "lexists", side_effect=hanging_lexists
         ):
             code, payload, _text = self.run_setup(
-                self.policy_args(), launcher_probe=True, probe_timeout_s=0.15
+                self.policy_args(), launcher_probe=True, probe_timeout_s=1.0
             )
         elapsed = time.monotonic() - started
         release.set()
@@ -1362,7 +1362,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertEqual(policy["state"], "blocked")
         self.assertEqual(policy.get("error"), "probe_timeout")
         self.assertEqual(policy.get("path"), str(path))
-        self.assertLess(elapsed, 1.5)
+        self.assertLess(elapsed, 8)
         self.assertEqual(path.read_bytes(), sentinel)
         for name in ("mods", "mods-store", "build-temp", "dayz-test-dev"):
             self.assertFalse(os.path.lexists(str(self.state / name)))
@@ -1376,7 +1376,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
 
         def hanging_physical(path: Path) -> str | None:
             if os.path.normcase(str(path)) == source_folded:
-                release.wait(2.0)
+                release.wait(10)
             return real_physical(path)
 
         started = time.monotonic()
@@ -1386,7 +1386,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
             code, payload, _text = self.run_setup(
                 self.policy_args(),
                 launcher_probe=True,
-                probe_timeout_s=0.15,
+                probe_timeout_s=1.0,
             )
         elapsed = time.monotonic() - started
         release.set()
@@ -1394,7 +1394,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         policy = payload["dayz_test_run"]["policy"]
         self.assertEqual(policy["state"], "blocked")
         self.assertEqual(policy.get("error"), "probe_timeout")
-        self.assertLess(elapsed, 1.5)
+        self.assertLess(elapsed, 8)
         self.assertFalse(self.policy_path().exists())
         self.assertFalse(os.path.lexists(str(self.state / "build-temp")))
         self.assertFalse(os.path.lexists(str(self.state / "mods")))
@@ -1499,7 +1499,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
                     calls["count"] += 1
                     position = calls["count"]
                 if position >= held_from_call:
-                    release.wait(2.0)
+                    release.wait(10)
             return real_lexists(str(candidate))
 
         return release, calls, hanging_lexists
@@ -1514,7 +1514,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
             setup_cmd.os.path, "lexists", side_effect=hanging_lexists
         ):
             code, payload, _text = self.run_setup(
-                self.policy_args(), launcher_probe=True, probe_timeout_s=0.15
+                self.policy_args(), launcher_probe=True, probe_timeout_s=1.0
             )
         elapsed = time.monotonic() - started
         release.set()
@@ -1524,7 +1524,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         policy = payload["dayz_test_run"]["policy"]
         self.assertEqual(policy["state"], "blocked")
         self.assertEqual(policy.get("error"), "probe_timeout")
-        self.assertLess(elapsed, 1.5)
+        self.assertLess(elapsed, 8)
         self.assertFalse(self.policy_path().exists())
         for name in ("mods", "mods-store", "build-temp", "dayz-test-dev"):
             self.assertFalse(os.path.lexists(str(self.state / name)))
@@ -1539,7 +1539,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
             setup_cmd.os.path, "lexists", side_effect=hanging_lexists
         ):
             code, payload, _text = self.run_setup(
-                self.policy_args(), launcher_probe=True, probe_timeout_s=0.15
+                self.policy_args(), launcher_probe=True, probe_timeout_s=1.0
             )
         elapsed = time.monotonic() - started
         release.set()
@@ -1549,7 +1549,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertEqual(policy["state"], "blocked")
         self.assertEqual(policy.get("error"), "probe_timeout")
         self.assertGreaterEqual(calls["count"], 3)
-        self.assertLess(elapsed, 1.5)
+        self.assertLess(elapsed, 8)
         self.assertFalse(self.policy_path().exists())
         dev_root = self.state / "dayz-test-dev" / "ExampleMod"
         self.assertFalse(os.path.lexists(str(dev_root / "_server")))

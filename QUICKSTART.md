@@ -48,6 +48,12 @@ $ClientProfiles = "<client profiles>".TrimEnd('\'); if ($ClientProfiles -match '
 It checks the Workshop PBO against the wheel's `VERSION.json`, writes
 `dayz_mcp.json` into both folders, pins the native CLIs and registers the server.
 Its JSON returns `mod_arg`, `server_profiles_arg` and `client_profiles_arg`.
+It also returns `stdio_entry` (`name`, `command`, `args` and the ready-to-paste
+`mcpServers` fragment) for MCP clients other than Claude Code and Codex such as
+Cursor or Cline: the process is the one setup registered, and its args carry the
+keyfile path, never the key. Setup still requires a supported client
+(`installer_no_clients` otherwise), so the entry adds another client on a machine
+that already has one.
 It also returns the informational `dayz_test_run` object (`ready`,
 `prerequisites` with `ok`/`path`/`remedy` and `error` when a probe timed out
 or failed, `missing`, `next_steps`, `policy`); those checks run under a 10 s
