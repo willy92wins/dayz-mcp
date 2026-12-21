@@ -90,6 +90,8 @@ jobs:
   # the Windows jobs skip, and the process-creation audit of the launcher closure.
   # Not the whole suite: most of it tests Windows behaviour and fails off Windows.
   # What needs a game, Steam or Proton is not covered here.
+  # tests.test_audit_append is not part of the port and runs on Windows too: here
+  # it runs the POSIX side of the audit log's writer (OFD byte locks, O_NOFOLLOW).
   linux:
     name: unittest, Linux port (ubuntu, Python ${{ matrix.python }})
     runs-on: ubuntu-latest
@@ -135,6 +137,7 @@ jobs:
           tests.test_ff_465_txn_ownership_and_journal_fsync
           tests.test_proton_client
           tests.test_security_runtime_audit
+          tests.test_audit_append
 
   fast:
     name: unittest, fast tier (windows, Python ${{ matrix.python }})
