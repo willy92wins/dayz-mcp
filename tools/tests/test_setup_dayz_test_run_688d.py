@@ -8,12 +8,14 @@ touches the real machine's Steam, DayZ, toolchain or launcher registry.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import io
 import json
 import os
 import sys
+import threading
 import unittest
-from contextlib import contextmanager, redirect_stdout
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -74,13 +76,6 @@ class FakeRunner:
                 "Error: No MCP server named 'p0s-absent-fixture-do-not-create' found.\n",
             )
         raise AssertionError(f"unexpected runner command: {command!r}")
-
-
-@contextmanager
-def _opener(root: Path | None, error: BaseException | None = None):
-    if error is not None:
-        raise error
-    yield SimpleNamespace(root=root)
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires Windows")
@@ -251,6 +246,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         args: list[str] | None = None,
         *,
         launcher_probe: object = False,
+        **kwargs: object,
     ) -> tuple[int, dict[str, object], str]:
         if args is None:
             args = []
@@ -264,6 +260,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
                 registry=self.fake_registry,  # type: ignore[arg-type]
                 token_factory=lambda: "test-key-123",
                 launcher_probe=probe,  # type: ignore[arg-type]
+                **kwargs,  # type: ignore[arg-type]
             )
         text = buffer.getvalue()
         return code, json.loads(text), text
@@ -471,6 +468,9 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.builder.validate_launcher_policy_source(document)
         self.assertEqual(document["projects"][0]["dev_root"]["path"], str(dev_root))
         self.assertTrue(dev_root.is_dir())
+        self.assertTrue((dev_root / "_server" / "profiles").is_dir())
+        self.assertTrue((dev_root / "_client" / "profiles").is_dir())
+        self.assertTrue((dev_root / "_server" / "serverDZ.cfg").is_file())
 
     def test_dev_root_equal_to_source_is_blocked(self) -> None:
         self.install_prerequisites()
@@ -546,40 +546,296 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertIn("dayz_diag", policy["missing"])
         self.assertFalse(self.policy_path().exists())
 
-    # -- launcher bundle readiness -------------------------------------------
+    # -- policy publication (review R1 P1-1, P2 residual temp) ----------------
 
-    def test_launcher_bundle_ready_requires_the_sealed_request_policy(self) -> None:
-        bundle = self.base / "bundle"
-        bundle.mkdir()
-        policy_bytes = b'{"format_version":1,"projects":[{"mod":"ExampleMod"}]}'
-        digest = hashlib.sha256(policy_bytes).hexdigest().upper()
-        (bundle / "request-policy.json").write_bytes(policy_bytes)
-        manifest = bundle / "closure-manifest.json"
-        manifest.write_text(
-            json.dumps({"request_policy_sha256": digest}), encoding="utf-8"
-        )
-        seen: list[str] = []
+    def test_policy_publish_is_create_only_when_another_writer_wins_the_race(self) -> None:
+        directory = self.base / "publish"
+        directory.mkdir()
+        target = directory / "launcher-policy.json"
+        target.write_bytes(b"winner\n")
+        # Another writer published between the existence check and the publish.
+        with mock.patch.object(setup_cmd.os.path, "lexists", return_value=False):
+            result = setup_cmd._write_policy_create_only(target, b"loser\n")
+        written = result[0] if isinstance(result, tuple) else result
+        self.assertFalse(written)
+        self.assertEqual(target.read_bytes(), b"winner\n")
+        self.assertEqual([entry.name for entry in directory.iterdir()], [target.name])
 
-        def recording_opener(launcher_id: str):
-            seen.append(launcher_id)
-            return _opener(bundle)
+    def test_policy_publish_reports_a_temp_cleanup_failure(self) -> None:
+        directory = self.base / "publish-cleanup"
+        directory.mkdir()
+        target = directory / "launcher-policy.json"
+        with mock.patch.object(
+            setup_cmd.os, "unlink", side_effect=PermissionError("denied")
+        ):
+            result = setup_cmd._write_policy_create_only(target, b"payload\n")
+        self.assertTrue(target.is_file())
+        self.assertEqual(target.read_bytes(), b"payload\n")
+        self.assertEqual(result, (True, True))
 
-        self.assertTrue(setup_cmd._launcher_bundle_ready(opener=recording_opener))
-        self.assertEqual(seen, ["dayz-test-v1"])
-        manifest.write_text(
-            json.dumps({"request_policy_sha256": "0" * 64}), encoding="utf-8"
+    def test_policy_report_surfaces_the_temp_cleanup_failure(self) -> None:
+        self.install_prerequisites()
+        with mock.patch.object(
+            setup_cmd, "_write_policy_create_only", return_value=(True, True)
+        ):
+            code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(
+            payload["dayz_test_run"]["policy"],
+            {
+                "state": "written",
+                "path": str(self.policy_path()),
+                "temp_cleanup_failed": True,
+            },
         )
-        self.assertFalse(setup_cmd._launcher_bundle_ready(opener=lambda _id: _opener(bundle)))
-        manifest.write_text(
-            json.dumps({"request_policy_sha256": digest}), encoding="utf-8"
+
+    # -- informative probes: deadline and isolation (review R1 P1-2) ----------
+
+    def test_probe_timeout_is_reported_per_prerequisite_and_keeps_ok(self) -> None:
+        self.install_prerequisites()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hanging_toolchain():
+            release.wait(10)
+            return (None, None)
+
+        code, payload, _text = self.run_setup(
+            launcher_probe=True,
+            toolchain_probe=hanging_toolchain,
+            probe_timeout_s=1.0,
         )
-        (bundle / "request-policy.json").unlink()
-        self.assertFalse(setup_cmd._launcher_bundle_ready(opener=lambda _id: _opener(bundle)))
-        self.assertFalse(
-            setup_cmd._launcher_bundle_ready(
-                opener=lambda _id: _opener(None, ValueError("launcher_not_approved"))
+        release.set()
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        obj = payload["dayz_test_run"]
+        self.assertFalse(obj["ready"])
+        for name in ("msvc", "windows_sdk"):
+            self.assertEqual(
+                obj["prerequisites"][name],
+                {
+                    "ok": False,
+                    "path": None,
+                    "remedy": setup_cmd._DAYZ_TEST_RUN_REMEDIES[name],
+                    "error": "probe_timeout",
+                },
             )
+        self.assertTrue(obj["prerequisites"]["dayz_tools"]["ok"])
+        self.assertTrue(obj["prerequisites"]["steam_client"]["ok"])
+
+    def test_probe_exception_is_diagnosed_and_keeps_ok(self) -> None:
+        self.install_prerequisites()
+
+        def broken_toolchain():
+            raise RuntimeError("boom")
+
+        code, payload, _text = self.run_setup(
+            launcher_probe=True, toolchain_probe=broken_toolchain
         )
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        obj = payload["dayz_test_run"]
+        self.assertFalse(obj["ready"])
+        for name in ("msvc", "windows_sdk"):
+            self.assertFalse(obj["prerequisites"][name]["ok"])
+            self.assertEqual(obj["prerequisites"][name]["error"], "probe_failed")
+        self.assertTrue(obj["prerequisites"]["dayz_tools"]["ok"])
+
+    def test_launcher_probe_failure_is_diagnosed_and_keeps_ok(self) -> None:
+        self.install_prerequisites()
+
+        def broken_launcher():
+            raise RuntimeError("registry down")
+
+        code, payload, _text = self.run_setup(launcher_probe=broken_launcher)
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        obj = payload["dayz_test_run"]
+        self.assertFalse(obj["ready"])
+        self.assertEqual(obj.get("launcher"), {"ok": False, "error": "probe_failed"})
+        self.assertEqual(obj["next_steps"][-1], LAUNCHER_BUILD_STEP)
+
+    # -- bridge junction and consumer accreditation (review R1 P1-3) -----------
+
+    def test_policy_bridge_junction_is_accredited_by_the_consumer(self) -> None:
+        from dayz_mcp import (
+            dayz_test_request,
+            dayz_test_tool,
+            native_bundle,
+            request_path_authority,
+        )
+
+        self.install_prerequisites()
+        code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "written")
+        document = json.loads(self.policy_path().read_text(encoding="utf-8"))
+        self.builder.validate_launcher_policy_source(document)
+        mods_dir = self.state / "mods"
+        bridge = mods_dir / "@DayZ_MCP"
+        self.assertTrue(os.path.isjunction(mods_dir))
+        self.assertTrue(os.path.isjunction(bridge))
+        self.assertEqual(Path(mods_dir).resolve(), (self.state / "mods-store").resolve())
+        self.assertEqual(Path(bridge).resolve(), self.item.resolve())
+        project = document["projects"][0]
+        self.assertEqual(
+            project["mod_roots"],
+            [
+                {"path": str(mods_dir), "allow_root_junction": True},
+                {"path": str(self.item), "allow_root_junction": False},
+            ],
+        )
+        self.assertEqual(project["mods_root"], str(mods_dir))
+        self.assertEqual(project["default_base_mods"], [str(self.item)])
+        # The consumer's own sealing, request composer and accreditation
+        # (dayz_test_tool._execute_preflight calls accredit_request_paths)
+        # over the policy setup wrote, without launching anything.
+        sealed = self.builder.seal_request_policy(document)
+        sealed_policies = native_bundle._parse_policy(sealed)
+        canonical, _policy = dayz_test_tool.build_run_request(
+            sealed_policies, project="ExampleMod", mode="all", preflight=True
+        )
+        self.assertEqual(json.loads(canonical)["extra_mods"], ["@DayZ_MCP"])
+        parsed = dayz_test_request.parse_dayz_test_request(
+            canonical, policies=tuple(entry.policy for entry in sealed_policies)
+        )
+        with request_path_authority.accredit_request_paths(
+            parsed, policies=sealed_policies
+        ) as accredited:
+            self.assertEqual(
+                accredited.identities["extra_mods"],
+                accredited.identities["base_mods"],
+            )
+
+    def test_existing_plain_mods_directory_is_blocked_not_replaced(self) -> None:
+        self.install_prerequisites()
+        mods_dir = self.state / "mods"
+        mods_dir.mkdir(parents=True)
+        sentinel = mods_dir / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("mods_root_junction", policy["missing"])
+        self.assertFalse(os.path.isjunction(mods_dir))
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+        self.assertFalse((mods_dir / "@DayZ_MCP").exists())
+        self.assertFalse(self.policy_path().exists())
+
+    # -- dev root workspace resources (review R1 P1-4) -------------------------
+
+    def test_setup_creates_dev_root_profiles_and_server_config(self) -> None:
+        self.install_prerequisites()
+        code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "written")
+        dev_root = self.state / "dayz-test-dev" / "ExampleMod"
+        self.assertTrue((dev_root / "_server" / "profiles").is_dir())
+        self.assertTrue((dev_root / "_client" / "profiles").is_dir())
+        config = dev_root / "_server" / "serverDZ.cfg"
+        self.assertTrue(config.is_file())
+        self.assertEqual(
+            config.read_bytes(),
+            b"allowFilePatching = 1;\nvppDisablePassword = 1;\n",
+        )
+
+    def test_setup_never_overwrites_existing_dev_root_files(self) -> None:
+        self.install_prerequisites()
+        dev_root = self.state / "dayz-test-dev" / "ExampleMod"
+        for role in ("_server", "_client"):
+            profiles = dev_root / role / "profiles"
+            profiles.mkdir(parents=True)
+            (profiles / "keep.txt").write_text("keep", encoding="utf-8")
+        config = dev_root / "_server" / "serverDZ.cfg"
+        config.write_text("sentinel = 1;\n", encoding="ascii")
+        code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "written")
+        self.assertEqual(config.read_text(encoding="ascii"), "sentinel = 1;\n")
+        for role in ("_server", "_client"):
+            self.assertEqual(
+                (dev_root / role / "profiles" / "keep.txt").read_text(encoding="utf-8"),
+                "keep",
+            )
+
+    # -- launcher bundle readiness (review R1 P1-5, P2 registry lock) ---------
+
+    def _write_loadable_launcher_registry(self):
+        from dayz_mcp import launcher_registry, native_bundle
+        from tests.native_bundle_helpers import write_loadable_bundle
+
+        bundle_root = self.base / "bundle"
+        externals = write_loadable_bundle(bundle_root, self.base / "sealed-externals")
+        entry = launcher_registry._create_registry_entry_for_test(
+            "dayz-test-v1", bundle_root, "dayz-test-launcher.exe"
+        )
+        registry_dir = self.base / "registry"
+        registry_dir.mkdir()
+        registry = registry_dir / "approved-launchers.json"
+        registry.write_text(
+            json.dumps({"format_version": 1, "launchers": [entry]}), encoding="utf-8"
+        )
+        return bundle_root, externals, registry, launcher_registry, native_bundle
+
+    def test_launcher_bundle_ready_requires_the_verified_closure(self) -> None:
+        bundle_root, externals, registry, launcher_registry, native_bundle = (
+            self._write_loadable_launcher_registry()
+        )
+        externals_set = frozenset(os.path.normcase(str(path)) for path in externals)
+        with mock.patch.object(
+            launcher_registry, "_CANONICAL_REGISTRY", registry
+        ), mock.patch.object(
+            native_bundle, "_external_paths", return_value=externals_set
+        ), mock.patch.object(
+            native_bundle,
+            "_resolve_addon_tree_steam_directory",
+            return_value=None,
+        ):
+            self.assertTrue(setup_cmd._launcher_bundle_ready())
+            self.assertFalse(
+                (self.base / "launcher-signers.json").exists(),
+                "the read-only probe must not write the signer journal",
+            )
+            self.assertTrue(setup_cmd._launcher_bundle_ready(project_mod="Example"))
+            self.assertFalse(setup_cmd._launcher_bundle_ready(project_mod="OtherMod"))
+            # Sol's P1-5: the manifest, PE and request-policy still match, but
+            # worker-runtime.json is gone -> the consumer refuses the closure.
+            (bundle_root / "worker-runtime.json").unlink()
+            self.assertFalse(setup_cmd._launcher_bundle_ready())
+
+    def test_registry_query_does_not_create_the_lock_file(self) -> None:
+        from dayz_mcp import launcher_registry
+
+        registry_dir = self.base / "registry-query"
+        registry_dir.mkdir()
+        registry = registry_dir / "approved-launchers.json"
+        with mock.patch.object(launcher_registry, "_CANONICAL_REGISTRY", registry):
+            with self.assertRaises(ValueError):
+                launcher_registry.read_approved_launcher("dayz-test-v1")
+        self.assertEqual(list(registry_dir.iterdir()), [])
+
+    def test_setup_probe_never_takes_the_registry_lock(self) -> None:
+        from dayz_mcp import launcher_registry
+
+        calls: list[str] = []
+
+        def forbidden_open(launcher_id: str):
+            calls.append(launcher_id)
+            raise AssertionError("open_approved_launcher must not be called")
+
+        registry_dir = self.base / "registry-missing"
+        registry_dir.mkdir()
+        with mock.patch.object(
+            launcher_registry, "open_approved_launcher", forbidden_open
+        ), mock.patch.object(
+            launcher_registry,
+            "_CANONICAL_REGISTRY",
+            registry_dir / "approved-launchers.json",
+        ):
+            self.assertFalse(setup_cmd._launcher_bundle_ready())
+        self.assertEqual(calls, [])
+        self.assertEqual(list(registry_dir.iterdir()), [])
 
     # -- toolchain detection seams -------------------------------------------
 
