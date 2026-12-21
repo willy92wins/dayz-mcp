@@ -9,6 +9,7 @@ import ntpath
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1012,6 +1013,14 @@ _POLICY_NEEDS_PROJECT_REMEDY = (
     "--project-dev-root <dir>) to write the launcher policy once; setup "
     "never overwrites an existing policy file"
 )
+# Review R2: --project-mod must never name the @DayZ_MCP bridge; its build
+# output would be Addons of the sealed Workshop item.
+_BRIDGE_PROJECT_MOD_NAMES = frozenset({"dayz_mcp", "@dayz_mcp"})
+_BRIDGE_PROJECT_MOD_REMEDY = (
+    "pass --project-mod <YourModFolder> for your own project; the DayZ_MCP "
+    "bridge is the Workshop item and its Addons directory must never be a "
+    "build output"
+)
 # Global budget for the whole dayz_test_run probe block (review R1 P1-2).
 _DAYZ_TEST_RUN_PROBE_TIMEOUT_S = 10.0
 _PROBE_TIMEOUT_ERROR = "probe_timeout"
@@ -1306,8 +1315,9 @@ def _launcher_bundle_ready(
     (secure_launcher.load_verified_bundle delegates to
     native_bundle.load_verified_bundle) with the signer-journal write turned
     off, so the probe leaves no trace. When project_mod is given it must also
-    appear in the bundle's sealed request policy (otherwise the consumer
-    answers bad_project).
+    select exactly one policy, with the same requirement as the consumer
+    (dayz_test_tool._selected_policy: two sealed projects with the same name
+    answer bad_project).
     """
     try:
         if opener is None:
@@ -1321,25 +1331,32 @@ def _launcher_bundle_ready(
                 opened, record_signers=False
             ) as bundle:
                 policies = tuple(bundle.sealed_policies)
+                if project_mod is not None:
+                    from dayz_mcp.dayz_test_tool import (
+                        DayzTestToolError,
+                        _selected_policy,
+                    )
+
+                    try:
+                        _selected_policy(policies, project_mod)
+                    except DayzTestToolError:
+                        return False
     except Exception:  # noqa: BLE001 - an informative check never fails setup
         return False
-    if project_mod is None:
-        return True
-    return any(
-        getattr(getattr(item, "policy", None), "mod", None) == project_mod
-        for item in policies
-    )
+    return True
 
 
 def _probe_with_deadline(
     probe: Callable[[], object], deadline: float
 ) -> tuple[object, str | None]:
-    """Run one informative probe in a daemon thread inside the global budget.
+    """Run one read-only probe in a daemon thread inside the global budget.
 
     A probe that outlives the deadline is reported as probe_timeout without
     waiting for its blocked I/O; an exception is probe_failed. Neither ever
     reaches setup's ok/exit contract. Once the budget is spent the remaining
-    probes answer probe_timeout at once (no thread is started).
+    probes answer probe_timeout at once (no thread is started). Preparation
+    that writes (junctions, dev_root, policy) never runs here: it stays on
+    the main thread after the probes (review R2).
     """
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -1406,14 +1423,40 @@ def _valid_policy_path(value: object) -> bool:
     )
 
 
+def _publish_temp_create_only(temp_name: str, path: Path) -> bool:
+    """Publish a complete temp file without replacing an existing destination.
+
+    Windows: os.rename fails with FileExistsError when the destination exists
+    (atomic create-only). POSIX: os.link fails the same way (rename would
+    replace it). If the volume offers neither operation, raise OSError so the
+    caller reports blocked instead of writing the destination directly
+    (review R2 P1-6).
+    """
+    operations: tuple[Callable[[str, str], None], ...] = (
+        (os.rename, os.link) if os.name == "nt" else (os.link,)
+    )
+    last_error: OSError | None = None
+    for operation in operations:
+        try:
+            operation(temp_name, str(path))
+            return True
+        except FileExistsError:
+            return False
+        except OSError as error:
+            last_error = error
+    assert last_error is not None
+    raise last_error
+
+
 def _write_policy_create_only(path: Path, payload: bytes) -> tuple[bool, bool]:
     """Publish ``payload`` create-only; returns (written, temp_cleanup_failed).
 
-    The fully written and fsynced temp file is hard-linked onto the
-    destination: os.link fails with FileExistsError when the destination
-    exists, so two concurrent writers cannot replace each other's file (no
-    lexists+replace window). A filesystem without hard links falls back to an
-    exclusive create (O_EXCL) that writes and fsyncs the destination itself.
+    The full payload is written and fsynced to a temp file first, then
+    published atomically without replacing an existing destination
+    (_publish_temp_create_only). The destination itself is never opened for
+    direct writing, so a failed write or fsync cannot leave a partial policy
+    that a retry would treat as existing; a volume without a create-only
+    publish primitive raises OSError and the caller reports blocked.
     """
     descriptor, temp_name = tempfile.mkstemp(
         prefix=".launcher-policy.", suffix=".tmp", dir=str(path.parent)
@@ -1425,20 +1468,7 @@ def _write_policy_create_only(path: Path, payload: bytes) -> tuple[bool, bool]:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        try:
-            os.link(temp_name, str(path))
-            written = True
-        except FileExistsError:
-            written = False
-        except OSError:
-            try:
-                with open(path, "xb") as target:
-                    target.write(payload)
-                    target.flush()
-                    os.fsync(target.fileno())
-                written = True
-            except FileExistsError:
-                written = False
+        written = _publish_temp_create_only(temp_name, path)
     finally:
         try:
             os.unlink(temp_name)
@@ -1475,6 +1505,115 @@ def _create_directory_link(link: Path, target: Path) -> bool:
     return True
 
 
+def _is_junction(path: Path) -> bool:
+    """True only for a directory junction (Windows mount point)."""
+    is_junction = getattr(os.path, "isjunction", None)
+    if is_junction is not None:
+        try:
+            return bool(is_junction(path))
+        except OSError:
+            return False
+    try:
+        return os.lstat(str(path)).st_reparse_tag == 0xA0000003
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        info = os.lstat(str(path))
+    except OSError:
+        return False
+    return bool(getattr(info, "st_reparse_tag", 0)) or stat.S_ISLNK(info.st_mode)
+
+
+def _is_junction_link(path: Path) -> bool:
+    if os.name == "nt":
+        return _is_junction(path)
+    return _is_directory_link(path)
+
+
+def _physical_path(path: Path) -> str | None:
+    try:
+        return ntpath.normcase(os.path.realpath(str(path)))
+    except OSError:
+        return None
+
+
+def _same_physical_path(first: Path, second: Path) -> bool:
+    first_real = _physical_path(first)
+    second_real = _physical_path(second)
+    return first_real is not None and first_real == second_real
+
+
+def _same_or_nested_path(first: str, second: str) -> bool:
+    folded_first = ntpath.normcase(first)
+    folded_second = ntpath.normcase(second)
+    try:
+        common = ntpath.commonpath((folded_first, folded_second))
+    except ValueError:
+        return False
+    return common in (folded_first, folded_second)
+
+
+def _mod_root_layout_problem(mods_dir: Path, item_root: Path) -> str | None:
+    """Name the first mods-root layout problem, or None (review R2 P1-2).
+
+    mods-store must be a plain directory, mods must be a junction whose
+    physical destination is exactly mods-store, and an existing @DayZ_MCP
+    bridge must be a junction whose physical destination is exactly the
+    Workshop item. Anything else blocks the policy before a child is created.
+    """
+    store = mods_dir.parent / _MODS_STORE_DIR
+    if os.path.lexists(str(store)):
+        if _is_reparse_point(store) or not _is_dir(store):
+            return "mods_store"
+    if os.path.lexists(str(mods_dir)):
+        if (
+            not _is_junction_link(mods_dir)
+            or not _is_dir(mods_dir)
+            or not _same_physical_path(mods_dir, store)
+        ):
+            return "mods_root_junction"
+    bridge = mods_dir / _BRIDGE_MOD_DIR
+    if os.path.lexists(str(bridge)):
+        if (
+            not _is_junction_link(bridge)
+            or not _is_dir(bridge)
+            or not _same_physical_path(bridge, item_root)
+        ):
+            return "mods_bridge_junction"
+    return None
+
+
+def _dev_root_layout_blocked(dev_root: Path, source: Path) -> bool:
+    """True when dev_root or an existing component is a reparse point or
+    its physical path overlaps the source tree in either direction.
+
+    Runs before the first mkdir (review R2 P1-4): a lexical check alone let an
+    existing _server junction create profiles/serverDZ.cfg inside the source.
+    """
+    source_real = _physical_path(source)
+    if source_real is None:
+        return True
+    components = (
+        dev_root,
+        dev_root / "_server",
+        dev_root / "_client",
+        dev_root / "_server" / "profiles",
+        dev_root / "_client" / "profiles",
+    )
+    for component in components:
+        if not os.path.lexists(str(component)):
+            continue
+        if _is_reparse_point(component):
+            return True
+        real = _physical_path(component)
+        if real is None or _same_or_nested_path(real, source_real):
+            return True
+    return False
+
+
 def _prepare_mod_root(mods_dir: Path, item_root: Path) -> bool:
     """Create the mods root junction and the @DayZ_MCP bridge junction.
 
@@ -1486,21 +1625,64 @@ def _prepare_mod_root(mods_dir: Path, item_root: Path) -> bool:
     blocked instead of replacing it.
     """
     store = mods_dir.parent / _MODS_STORE_DIR
-    if not os.path.lexists(str(mods_dir)):
+    if not os.path.lexists(str(store)):
         try:
             store.mkdir(parents=True, exist_ok=True)
         except OSError:
             return False
+    if _is_reparse_point(store) or not _is_dir(store):
+        return False
+    if not os.path.lexists(str(mods_dir)):
         if not _create_directory_link(mods_dir, store):
             return False
-    elif not _is_directory_link(mods_dir):
-        return False
-    if not _is_dir(mods_dir):
+    if (
+        not _is_junction_link(mods_dir)
+        or not _is_dir(mods_dir)
+        or not _same_physical_path(mods_dir, store)
+    ):
         return False
     bridge = mods_dir / _BRIDGE_MOD_DIR
     if os.path.lexists(str(bridge)):
-        return _is_dir(bridge)
-    return _create_directory_link(bridge, item_root)
+        return (
+            _is_junction_link(bridge)
+            and _is_dir(bridge)
+            and _same_physical_path(bridge, item_root)
+        )
+    if not _create_directory_link(bridge, item_root):
+        return False
+    return (
+        _is_junction_link(bridge)
+        and _is_dir(bridge)
+        and _same_physical_path(bridge, item_root)
+    )
+
+
+def _write_file_create_only(path: Path, payload: bytes) -> bool:
+    """Publish payload to a new file atomically, never overwriting.
+
+    Same complete-temp + fsync + create-only publish as the policy (review R2
+    P1-6); False means the destination already existed or the write could not
+    be published, and no partial destination is ever created.
+    """
+    try:
+        descriptor, temp_name = tempfile.mkstemp(
+            prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent)
+        )
+    except OSError:
+        return False
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return _publish_temp_create_only(temp_name, path)
+    except OSError:
+        return False
+    finally:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
 
 
 def _prepare_dev_root(dev_root: Path) -> bool:
@@ -1523,16 +1705,11 @@ def _prepare_dev_root(dev_root: Path) -> bool:
     config = server / _SERVER_CONFIG_NAME
     if os.path.lexists(str(config)):
         return config.is_file()
-    try:
-        with open(config, "xb") as handle:
-            handle.write(_SERVER_CONFIG_BYTES)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except FileExistsError:
-        return _is_file(config)
-    except OSError:
-        return False
-    return True
+    if _write_file_create_only(config, _SERVER_CONFIG_BYTES):
+        return True
+    # A concurrent writer may have published the file after lexists; accept
+    # only a real file, never a partial one of our own.
+    return _is_file(config)
 
 
 def _prerequisite_entry(
@@ -1584,7 +1761,11 @@ def _launcher_policy_report(
     ):
         if not prerequisites[name]["ok"]:
             blocked.append(name)
-    if _PROJECT_MOD_RE.fullmatch(project_mod) is None:
+    bridge_named_mod = (
+        isinstance(project_mod, str)
+        and project_mod.casefold() in _BRIDGE_PROJECT_MOD_NAMES
+    )
+    if bridge_named_mod or _PROJECT_MOD_RE.fullmatch(project_mod) is None:
         blocked.append("project_mod")
     source_text: str | None = None
     if isinstance(project_source, str):
@@ -1602,6 +1783,8 @@ def _launcher_policy_report(
             dev_path = Path(candidate)
         else:
             blocked.append("project_dev_root")
+    elif bridge_named_mod:
+        dev_path = None
     elif _PROJECT_MOD_RE.fullmatch(project_mod) is not None and isinstance(
         local_appdata, str
     ) and local_appdata:
@@ -1624,11 +1807,14 @@ def _launcher_policy_report(
         if inside_source:
             blocked.append("project_dev_root")
     if blocked:
-        return {
+        blocked_result: dict[str, object] = {
             "state": "blocked",
             "path": str(policy_path),
             "missing": blocked,
         }
+        if bridge_named_mod:
+            blocked_result["remedy"] = _BRIDGE_PROJECT_MOD_REMEDY
+        return blocked_result
     if os.path.lexists(str(policy_path)):
         return {"state": "existing", "path": str(policy_path)}
     if item_root is None:
@@ -1687,6 +1873,23 @@ def _launcher_policy_report(
     encoded = (
         json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     ).encode("utf-8")
+    # Check the existing mods-root layout and the dev_root physical paths
+    # before the first mkdir, so a wrong junction destination or a component
+    # that resolves into the source blocks the policy without touching
+    # anything (review R2 P1-2/P1-4).
+    mod_problem = _mod_root_layout_problem(mods_dir, Path(item_text))
+    if mod_problem is not None:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": [mod_problem],
+        }
+    if _dev_root_layout_blocked(dev_path, Path(source_text)):
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": ["project_dev_root"],
+        }
     try:
         temp_dir.mkdir(parents=True, exist_ok=True)
         dev_path.mkdir(parents=True, exist_ok=True)
@@ -1743,10 +1946,13 @@ def _dayz_test_run_report(
 ) -> dict[str, object]:
     """Informational dayz_test_run report under one global probe deadline.
 
-    Every probe runs in its own daemon thread bounded by the shared deadline;
-    a timeout or exception is reported in that prerequisite as
+    Every read-only probe runs in its own daemon thread bounded by the shared
+    deadline; a timeout or exception is reported in that prerequisite as
     ``{"ok": false, "error": "probe_timeout"|"probe_failed"}`` and never
-    changes setup's ok/exit contract.
+    changes setup's ok/exit contract. Preparation that writes (junctions,
+    dev_root, policy) runs on the main thread without a deadline, after the
+    probes, so a timed-out probe can never abandon a writer still running
+    (review R2 P1-5).
     """
     deadline = time.monotonic() + max(0.0, probe_timeout_s)
     launcher_value, launcher_error = _probe_with_deadline(launcher_probe, deadline)
@@ -1799,8 +2005,12 @@ def _dayz_test_run_report(
     next_steps = [str(prerequisites[name]["remedy"]) for name in missing]
     if not launcher_ok:
         next_steps.append(_LAUNCHER_BUILD_STEP)
-    policy_value, policy_error = _probe_with_deadline(
-        lambda: _launcher_policy_report(
+    try:
+        policy_path_text: str | None = str(_resolve_launcher_policy_path(environ))
+    except ValueError:
+        policy_path_text = None
+    try:
+        policy_value = _launcher_policy_report(
             environ=environ,
             prerequisites=prerequisites,
             item_root=item_root,
@@ -1808,22 +2018,22 @@ def _dayz_test_run_report(
             project_source=project_source,
             project_dev_root=project_dev_root,
             local_appdata=environ.get("LOCALAPPDATA"),
-        ),
-        deadline,
-    )
-    if policy_error is None and isinstance(policy_value, dict):
-        policy = policy_value
-    else:
-        policy_error = policy_error or _PROBE_FAILED_ERROR
-        try:
-            policy_path_text: str | None = str(_resolve_launcher_policy_path(environ))
-        except ValueError:
-            policy_path_text = None
+        )
+    except Exception:  # noqa: BLE001 - an informative report never fails setup
         policy = {
             "state": "blocked",
             "path": policy_path_text,
-            "missing": [policy_error],
+            "missing": [_PROBE_FAILED_ERROR],
         }
+    else:
+        if isinstance(policy_value, dict):
+            policy = policy_value
+        else:
+            policy = {
+                "state": "blocked",
+                "path": policy_path_text,
+                "missing": [_PROBE_FAILED_ERROR],
+            }
     report: dict[str, object] = {
         "ready": ready,
         "prerequisites": prerequisites,

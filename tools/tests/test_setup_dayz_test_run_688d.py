@@ -7,6 +7,7 @@ touches the real machine's Steam, DayZ, toolchain or launcher registry.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib
 import io
@@ -15,7 +16,7 @@ import os
 import sys
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -886,6 +887,328 @@ class SetupDayzTestRunTest(unittest.TestCase):
             setup_cmd._discover_windows_sdk([self.program_files, self.program_files_x86])
         )
 
+
+    # -- review round 2 (SOL-R2.md) -------------------------------------------
+
+    # -- P1-5: duplicate project names in the sealed bundle --------------------
+
+    def test_launcher_bundle_ready_rejects_duplicate_project_names(self) -> None:
+        from dayz_mcp import dayz_test_tool, native_bundle
+        from dayz_mcp.dayz_test_request import RequestProjectPolicy
+
+        dev_a = str(self.base / "dev-a")
+        dev_b = str(self.base / "dev-b")
+        dev_c = str(self.base / "dev-c")
+        roots = (r"C:\Windows",)
+
+        def policy(mod: str, dev_root: str) -> RequestProjectPolicy:
+            return RequestProjectPolicy(
+                mod=mod,
+                dev_root=dev_root,
+                default_source=r"C:\Windows",
+                default_base_mods=(),
+                mission_roots=roots,
+                mod_roots=roots,
+            )
+
+        sealed = (
+            SimpleNamespace(policy=policy("Sample", dev_a)),
+            SimpleNamespace(policy=policy("Sample", dev_b)),
+            SimpleNamespace(policy=policy("Unique", dev_c)),
+        )
+
+        @contextmanager
+        def fake_loader(_opened: object, *, record_signers: bool = True):
+            yield SimpleNamespace(sealed_policies=sealed)
+
+        class _Opened:
+            def __enter__(self) -> object:
+                return object()
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        with mock.patch.object(
+            native_bundle, "load_verified_bundle", side_effect=fake_loader
+        ):
+            self.assertFalse(
+                setup_cmd._launcher_bundle_ready(
+                    opener=lambda _launcher_id: _Opened(), project_mod="Sample"
+                )
+            )
+            self.assertTrue(
+                setup_cmd._launcher_bundle_ready(
+                    opener=lambda _launcher_id: _Opened(), project_mod="Unique"
+                )
+            )
+        # The consumer refuses the same document with bad_project.
+        with self.assertRaises(dayz_test_tool.DayzTestToolError) as raised:
+            dayz_test_tool._selected_policy(sealed, "Sample")
+        self.assertIn("bad_project", str(raised.exception))
+
+    # -- R2 P1: junction type and physical destination -------------------------
+
+    def test_mods_junction_to_a_foreign_destination_is_blocked(self) -> None:
+        self.install_prerequisites()
+        self.state.mkdir(parents=True, exist_ok=True)
+        foreign = self.base / "Datos"
+        foreign.mkdir()
+        self.assertTrue(
+            setup_cmd._create_directory_link(self.state / "mods", foreign)
+        )
+        code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("mods_root_junction", policy["missing"])
+        self.assertFalse((foreign / "@DayZ_MCP").exists())
+        self.assertEqual([entry.name for entry in foreign.iterdir()], [])
+        self.assertFalse(self.policy_path().exists())
+
+    def test_mods_store_reparse_point_is_blocked(self) -> None:
+        self.install_prerequisites()
+        self.state.mkdir(parents=True, exist_ok=True)
+        foreign = self.base / "StoreTarget"
+        foreign.mkdir()
+        self.assertTrue(
+            setup_cmd._create_directory_link(self.state / "mods-store", foreign)
+        )
+        code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("mods_store", policy["missing"])
+        self.assertFalse(os.path.lexists(str(self.state / "mods")))
+        self.assertEqual([entry.name for entry in foreign.iterdir()], [])
+        self.assertFalse(self.policy_path().exists())
+
+    def test_bridge_junction_to_a_foreign_destination_is_blocked(self) -> None:
+        self.install_prerequisites()
+        self.state.mkdir(parents=True, exist_ok=True)
+        store = self.state / "mods-store"
+        store.mkdir()
+        mods = self.state / "mods"
+        self.assertTrue(setup_cmd._create_directory_link(mods, store))
+        foreign = self.base / "OtherBridge"
+        foreign.mkdir()
+        self.assertTrue(
+            setup_cmd._create_directory_link(mods / "@DayZ_MCP", foreign)
+        )
+        code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("mods_bridge_junction", policy["missing"])
+        self.assertEqual([entry.name for entry in foreign.iterdir()], [])
+        self.assertFalse(self.policy_path().exists())
+
+    def test_existing_plain_bridge_directory_is_blocked(self) -> None:
+        self.install_prerequisites()
+        self.state.mkdir(parents=True, exist_ok=True)
+        store = self.state / "mods-store"
+        store.mkdir()
+        mods = self.state / "mods"
+        self.assertTrue(setup_cmd._create_directory_link(mods, store))
+        (mods / "@DayZ_MCP").mkdir()
+        code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("mods_bridge_junction", policy["missing"])
+        self.assertFalse(self.policy_path().exists())
+
+    def test_valid_existing_mods_layout_is_reused(self) -> None:
+        self.install_prerequisites()
+        self.state.mkdir(parents=True, exist_ok=True)
+        store = self.state / "mods-store"
+        store.mkdir()
+        mods = self.state / "mods"
+        self.assertTrue(setup_cmd._create_directory_link(mods, store))
+        self.assertTrue(
+            setup_cmd._create_directory_link(mods / "@DayZ_MCP", self.item)
+        )
+        code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "written")
+        self.assertTrue(os.path.isjunction(mods))
+        self.assertTrue(os.path.isjunction(mods / "@DayZ_MCP"))
+        self.assertEqual(Path(mods / "@DayZ_MCP").resolve(), self.item.resolve())
+
+    # -- R2 P1: a build must not target the bridge PBO -------------------------
+
+    def test_project_mod_named_like_the_bridge_is_blocked_with_remedy(self) -> None:
+        self.install_prerequisites()
+        for name in ("DayZ_MCP", "dayz_mcp", "@DayZ_MCP"):
+            with self.subTest(project_mod=name):
+                code, payload, _text = self.run_setup(
+                    ["--project-mod", name, "--project-source", str(self.source)],
+                    launcher_probe=True,
+                )
+                self.assertEqual(code, 0, payload)
+                policy = payload["dayz_test_run"]["policy"]
+                self.assertEqual(policy["state"], "blocked")
+                self.assertIn("project_mod", policy["missing"])
+                self.assertIsInstance(policy.get("remedy"), str)
+                self.assertTrue(policy["remedy"].strip())
+                self.assertFalse(self.policy_path().exists())
+                self.assertFalse(os.path.lexists(str(self.state / "mods")))
+
+    # -- R2 P1: dev_root/junctions never reach inside the source ---------------
+
+    def test_dev_root_server_component_junction_inside_source_is_blocked(self) -> None:
+        self.install_prerequisites()
+        dev_root = self.base / "DevRoot"
+        dev_root.mkdir()
+        self.assertTrue(
+            setup_cmd._create_directory_link(dev_root / "_server", self.source)
+        )
+        code, payload, _text = self.run_setup(
+            self.policy_args() + ["--project-dev-root", str(dev_root)],
+            launcher_probe=True,
+        )
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("project_dev_root", policy["missing"])
+        self.assertFalse((self.source / "profiles").exists())
+        self.assertFalse((self.source / "serverDZ.cfg").exists())
+        self.assertEqual([entry.name for entry in self.source.iterdir()], [])
+        self.assertFalse((dev_root / "_client").exists())
+        self.assertFalse(self.policy_path().exists())
+
+    def test_dev_root_reparse_point_is_blocked(self) -> None:
+        self.install_prerequisites()
+        real = self.base / "RealDev"
+        real.mkdir()
+        link = self.base / "DevLink"
+        self.assertTrue(setup_cmd._create_directory_link(link, real))
+        code, payload, _text = self.run_setup(
+            self.policy_args() + ["--project-dev-root", str(link)],
+            launcher_probe=True,
+        )
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("project_dev_root", policy["missing"])
+        self.assertEqual([entry.name for entry in real.iterdir()], [])
+        self.assertFalse(self.policy_path().exists())
+
+    def test_dev_root_that_contains_the_source_is_blocked(self) -> None:
+        self.install_prerequisites()
+        code, payload, _text = self.run_setup(
+            self.policy_args() + ["--project-dev-root", str(self.base)],
+            launcher_probe=True,
+        )
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("project_dev_root", policy["missing"])
+        self.assertFalse(self.policy_path().exists())
+
+    # -- R2 P1: preparation runs on the main thread, no write in a probe thread -
+
+    def test_policy_preparation_runs_in_main_thread_after_probe_timeout(self) -> None:
+        self.install_prerequisites()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hanging_toolchain() -> tuple[object, object]:
+            release.wait(10)
+            return (None, None)
+
+        threads: list[bool] = []
+        real_write = setup_cmd._write_policy_create_only
+
+        def recording_write(path: Path, payload: bytes):
+            threads.append(threading.current_thread() is threading.main_thread())
+            return real_write(path, payload)
+
+        with mock.patch.object(
+            setup_cmd, "_write_policy_create_only", side_effect=recording_write
+        ):
+            code, payload, _text = self.run_setup(
+                self.policy_args(),
+                launcher_probe=True,
+                toolchain_probe=hanging_toolchain,
+                probe_timeout_s=1.0,
+            )
+        release.set()
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["prerequisites"]["msvc"]["error"], "probe_timeout")
+        self.assertEqual(obj["policy"]["state"], "written")
+        self.assertTrue(self.policy_path().is_file())
+        self.assertEqual(threads, [True])
+
+    # -- R2 P1: no partial destination on a failed publication -----------------
+
+    def test_policy_publication_never_leaves_a_partial_destination(self) -> None:
+        directory = self.base / "publish-partial"
+        directory.mkdir()
+        target = directory / "launcher-policy.json"
+        payload = b'{"format_version":1,"projects":[]}\n'
+        real_fsync = os.fsync
+        calls = {"count": 0}
+
+        def flaky_fsync(descriptor: int) -> None:
+            calls["count"] += 1
+            if calls["count"] >= 2:
+                raise OSError(errno.ENOSPC, "no space left on device")
+            real_fsync(descriptor)
+
+        with mock.patch.object(
+            setup_cmd.os,
+            "link",
+            side_effect=OSError(errno.EOPNOTSUPP, "no hard links"),
+        ), mock.patch.object(setup_cmd.os, "fsync", side_effect=flaky_fsync):
+            try:
+                result = setup_cmd._write_policy_create_only(target, payload)
+            except OSError:
+                self.assertFalse(
+                    os.path.lexists(str(target)),
+                    "a failed publication left a partial policy behind",
+                )
+            else:
+                self.assertTrue(result[0])
+                self.assertEqual(target.read_bytes(), payload)
+        written, _cleanup = setup_cmd._write_policy_create_only(target, payload)
+        self.assertEqual(json.loads(target.read_bytes().decode("utf-8")),
+                         {"format_version": 1, "projects": []})
+        self.assertFalse(written)
+        self.assertEqual([entry.name for entry in directory.iterdir()], [target.name])
+
+    def test_policy_publication_without_create_only_primitive_raises(self) -> None:
+        directory = self.base / "publish-unsupported"
+        directory.mkdir()
+        target = directory / "launcher-policy.json"
+        unsupported = OSError(errno.EOPNOTSUPP, "operation not supported")
+        with mock.patch.object(
+            setup_cmd.os, "rename", side_effect=unsupported
+        ), mock.patch.object(
+            setup_cmd.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "no links")
+        ):
+            with self.assertRaises(OSError):
+                setup_cmd._write_policy_create_only(target, b"{}\n")
+        self.assertFalse(os.path.lexists(str(target)))
+        self.assertEqual(list(directory.iterdir()), [])
+
+    def test_server_config_publication_never_leaves_a_partial_file(self) -> None:
+        dev_root = self.base / "DevCfg"
+        with mock.patch.object(
+            setup_cmd.os,
+            "fsync",
+            side_effect=OSError(errno.ENOSPC, "no space left on device"),
+        ):
+            ok = setup_cmd._prepare_dev_root(dev_root)
+        self.assertFalse(ok)
+        config = dev_root / "_server" / "serverDZ.cfg"
+        self.assertFalse(os.path.lexists(str(config)))
+        leftovers = [
+            entry.name for entry in (dev_root / "_server").iterdir()
+            if entry.name != "profiles"
+        ]
+        self.assertEqual(leftovers, [])
 
 if __name__ == "__main__":
     unittest.main()
