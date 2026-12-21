@@ -49,12 +49,15 @@ It checks the Workshop PBO against the wheel's `VERSION.json`, writes
 `dayz_mcp.json` into both folders, pins the native CLIs and registers the server.
 Its JSON returns `mod_arg`, `server_profiles_arg` and `client_profiles_arg`.
 It also returns the informational `dayz_test_run` object (`ready`,
-`prerequisites` with `ok`/`path`/`remedy`, `missing`, `next_steps`, `policy`);
-those checks never change `ok`. Pass `--project-mod <Name> --project-source <dir>`
+`prerequisites` with `ok`/`path`/`remedy` and `error` when a probe timed out
+or failed, `missing`, `next_steps`, `policy`); those checks run under a 10 s
+global deadline and never change `ok`. Pass `--project-mod <Name> --project-source <dir>`
 (optionally `--project-dev-root <dir>`) to have setup write
 `%LOCALAPPDATA%\DayZ_MCP\launcher-policy.json` once (`written`, or `existing`
 without touching the file; `needs_project` without the flags; `blocked` when a
-path prerequisite is missing). Building and registering the native launcher is
+path prerequisite is missing), create the run workspace (`dev_root\_server\profiles`,
+`dev_root\_client\profiles`, `dev_root\_server\serverDZ.cfg`, create-only) and
+link the `@DayZ_MCP` bridge into `mods`. Building and registering the native launcher is
 a separate step: [tools/README-mcp.md#native-launcher-host-policy](tools/README-mcp.md#native-launcher-host-policy).
 Restart the MCP client after it succeeds.
 
