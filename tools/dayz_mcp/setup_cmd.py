@@ -1556,65 +1556,112 @@ def _same_or_nested_path(first: str, second: str) -> bool:
     return common in (folded_first, folded_second)
 
 
-def _mod_root_layout_problem(mods_dir: Path, item_root: Path) -> str | None:
-    """Name the first mods-root layout problem, or None (review R2 P1-2).
+def _fold_path(text: str) -> str:
+    return ntpath.normcase(ntpath.normpath(text))
 
-    mods-store must be a plain directory, mods must be a junction whose
-    physical destination is exactly mods-store, and an existing @DayZ_MCP
-    bridge must be a junction whose physical destination is exactly the
-    Workshop item. Anything else blocks the policy before a child is created.
+
+def _write_destination_problem(
+    destination: Path,
+    *,
+    protected: Sequence[Path] = (),
+    allowed_links: Mapping[Path, Path] | None = None,
+    directory: bool = True,
+) -> str | None:
+    """Return the path that breaks setup's single write rule, or None.
+
+    Before creating any directory, junction or file, setup walks the
+    destination's existing path components from the existing ancestor down:
+    none of them may be a reparse point, with two exceptions verified by
+    physical destination (``mods`` -> ``mods-store`` and ``mods\\@DayZ_MCP`` ->
+    the Workshop item). The physical path that will result (resolved ancestor
+    plus pending components) must not be inside the project source or the
+    Workshop item, nor contain them. The offending path is returned so the
+    caller can report ``blocked`` naming it before touching anything.
     """
-    store = mods_dir.parent / _MODS_STORE_DIR
-    if os.path.lexists(str(store)):
-        if _is_reparse_point(store) or not _is_dir(store):
-            return "mods_store"
-    if os.path.lexists(str(mods_dir)):
-        if (
-            not _is_junction_link(mods_dir)
-            or not _is_dir(mods_dir)
-            or not _same_physical_path(mods_dir, store)
-        ):
-            return "mods_root_junction"
-    bridge = mods_dir / _BRIDGE_MOD_DIR
-    if os.path.lexists(str(bridge)):
-        if (
-            not _is_junction_link(bridge)
-            or not _is_dir(bridge)
-            or not _same_physical_path(bridge, item_root)
-        ):
-            return "mods_bridge_junction"
-    return None
-
-
-def _dev_root_layout_blocked(dev_root: Path, source: Path) -> bool:
-    """True when dev_root or an existing component is a reparse point or
-    its physical path overlaps the source tree in either direction.
-
-    Runs before the first mkdir (review R2 P1-4): a lexical check alone let an
-    existing _server junction create profiles/serverDZ.cfg inside the source.
-    """
-    source_real = _physical_path(source)
-    if source_real is None:
-        return True
-    components = (
-        dev_root,
-        dev_root / "_server",
-        dev_root / "_client",
-        dev_root / "_server" / "profiles",
-        dev_root / "_client" / "profiles",
-    )
-    for component in components:
-        if not os.path.lexists(str(component)):
+    normalized = ntpath.normpath(str(destination))
+    allowed = {
+        _fold_path(str(link)): target
+        for link, target in (allowed_links or {}).items()
+    }
+    drive, tail = ntpath.splitdrive(normalized)
+    root = drive + "\\" if drive else ntpath.sep
+    prefixes = [root]
+    current = root
+    for part in (piece for piece in tail.split("\\") if piece):
+        current = ntpath.join(current, part)
+        prefixes.append(current)
+    existing: list[str] = []
+    for prefix in prefixes:
+        if os.path.lexists(prefix):
+            existing.append(prefix)
+        else:
+            break
+    destination_exists = len(existing) == len(prefixes)
+    destination_allowed = _fold_path(normalized) in allowed
+    for prefix in existing:
+        prefix_path = Path(prefix)
+        folded = _fold_path(prefix)
+        if folded in allowed:
+            if not (
+                _is_junction_link(prefix_path)
+                and _is_dir(prefix_path)
+                and _same_physical_path(prefix_path, allowed[folded])
+            ):
+                return prefix
             continue
-        if _is_reparse_point(component):
-            return True
-        real = _physical_path(component)
-        if real is None or _same_or_nested_path(real, source_real):
-            return True
-    return False
+        if _is_reparse_point(prefix_path):
+            return prefix
+        if prefix != existing[-1] and not _is_dir(prefix_path):
+            return prefix
+    if destination_exists and not destination_allowed:
+        if directory != _is_dir(Path(existing[-1])):
+            return existing[-1]
+
+    def overlaps(physical: str) -> bool:
+        for root_path in protected:
+            root_real = _physical_path(root_path)
+            if root_real is None or _same_or_nested_path(physical, root_real):
+                return True
+        return False
+
+    if destination_allowed:
+        # The two junctions are exempt by physical destination; still require
+        # their parent chain not to live inside a protected tree.
+        if not protected:
+            return None
+        if destination_exists and len(existing) >= 2:
+            anchor = existing[-2]
+        elif not destination_exists and existing:
+            anchor = existing[-1]
+        else:
+            anchor = None
+        anchor_physical = _physical_path(Path(anchor)) if anchor is not None else None
+        if anchor_physical is None or overlaps(anchor_physical):
+            return normalized
+        return None
+    if destination_exists:
+        physical = _physical_path(Path(normalized))
+    else:
+        if not existing:
+            return normalized
+        resolved = _physical_path(Path(existing[-1]))
+        if resolved is None:
+            return normalized
+        physical = resolved
+        for prefix in prefixes[len(existing):]:
+            physical = ntpath.join(physical, ntpath.basename(prefix))
+    if physical is None:
+        return normalized
+    return normalized if overlaps(physical) else None
 
 
-def _prepare_mod_root(mods_dir: Path, item_root: Path) -> bool:
+def _prepare_mod_root(
+    mods_dir: Path,
+    item_root: Path,
+    *,
+    protected: Sequence[Path] = (),
+    allowed_links: Mapping[Path, Path] | None = None,
+) -> bool:
     """Create the mods root junction and the @DayZ_MCP bridge junction.
 
     request_path_authority only accredits a leaf mount point under a root
@@ -1622,9 +1669,25 @@ def _prepare_mod_root(mods_dir: Path, item_root: Path) -> bool:
     junction to a plain store directory beside it and mods_dir\\@DayZ_MCP a
     junction to the Workshop item. Both are create-only: an existing plain
     mods directory (not a junction) is left untouched and the policy is
-    blocked instead of replacing it.
+    blocked instead of replacing it. Every destination passes the single
+    write rule before anything is created.
     """
     store = mods_dir.parent / _MODS_STORE_DIR
+    bridge = mods_dir / _BRIDGE_MOD_DIR
+    links: dict[Path, Path] = {
+        mods_dir: store,
+        bridge: item_root,
+    }
+    if allowed_links is not None:
+        links.update(allowed_links)
+    for destination in (store, mods_dir, bridge):
+        if (
+            _write_destination_problem(
+                destination, protected=protected, allowed_links=links
+            )
+            is not None
+        ):
+            return False
     if not os.path.lexists(str(store)):
         try:
             store.mkdir(parents=True, exist_ok=True)
@@ -1685,7 +1748,12 @@ def _write_file_create_only(path: Path, payload: bytes) -> bool:
             pass
 
 
-def _prepare_dev_root(dev_root: Path) -> bool:
+def _prepare_dev_root(
+    dev_root: Path,
+    *,
+    protected: Sequence[Path] = (),
+    allowed_links: Mapping[Path, Path] | None = None,
+) -> bool:
     """Create the run workspace resources create-only, never overwriting.
 
     docs/INSTALL.md:228-231 and tools/README-mcp.md:225 require
@@ -1695,6 +1763,22 @@ def _prepare_dev_root(dev_root: Path) -> bool:
     """
     server = dev_root / "_server"
     client = dev_root / "_client"
+    destinations = (
+        (server / "profiles", True),
+        (client / "profiles", True),
+        (server / _SERVER_CONFIG_NAME, False),
+    )
+    for destination, directory in destinations:
+        if (
+            _write_destination_problem(
+                destination,
+                protected=protected,
+                allowed_links=allowed_links,
+                directory=directory,
+            )
+            is not None
+        ):
+            return False
     try:
         for directory in (server / "profiles", client / "profiles"):
             directory.mkdir(parents=True, exist_ok=True)
@@ -1732,7 +1816,43 @@ def _probe_entry(
     return entry
 
 
-def _launcher_policy_report(
+def _policy_write_destinations(
+    dev_path: Path,
+    mods_dir: Path,
+    temp_dir: Path,
+    policy_path: Path,
+    project_mod: str,
+) -> tuple[tuple[Path, str, bool], ...]:
+    """Every destination setup writes, with its blocked key and kind."""
+    return (
+        (temp_dir, "build_temp_root", True),
+        (dev_path, "project_dev_root", True),
+        (dev_path / "_server" / "profiles", "project_dev_root", True),
+        (dev_path / "_client" / "profiles", "project_dev_root", True),
+        (dev_path / "_server" / _SERVER_CONFIG_NAME, "project_dev_root", False),
+        (mods_dir.parent / _MODS_STORE_DIR, "mods_store", True),
+        (mods_dir, "mods_root_junction", True),
+        (mods_dir / _BRIDGE_MOD_DIR, "mods_bridge_junction", True),
+        (policy_path.parent, "policy_write", True),
+        (policy_path, "policy_write", False),
+        (mods_dir / ("@" + project_mod), "build_output", True),
+        (mods_dir / ("@" + project_mod) / "Addons", "build_output", True),
+    )
+
+
+def _blocked_destination(
+    policy_path: Path, key: str, problem_path: str, destination: Path
+) -> dict[str, object]:
+    return {
+        "state": "blocked",
+        "path": str(policy_path),
+        "missing": [key],
+        "blocked_path": problem_path,
+        "blocked_destination": str(destination),
+    }
+
+
+def _plan_launcher_policy(
     *,
     environ: Mapping[str, str],
     prerequisites: dict[str, dict[str, object]],
@@ -1742,6 +1862,14 @@ def _launcher_policy_report(
     project_dev_root: str | None,
     local_appdata: str | None,
 ) -> dict[str, object]:
+    """Read-only planning for the launcher policy.
+
+    Validates the flags and prerequisites, decides existing/needs_project or
+    builds a write plan; every read (policy existence, is_dir, the single
+    write rule) happens here so the caller can bound it with the probe
+    deadline (review R3). Returns either a final policy report (state) or the
+    write plan (encoded) for _execute_launcher_policy_write.
+    """
     try:
         policy_path = _resolve_launcher_policy_path(environ)
     except ValueError:
@@ -1792,20 +1920,6 @@ def _launcher_policy_report(
         dev_text = ntpath.normpath(str(dev_path))
     else:
         blocked.append("project_dev_root")
-    if dev_text is not None and source_text is not None:
-        # dev_root is written by the worker (_server, _client, serverDZ.cfg,
-        # profiles) while default_source is the read-only build input; keep
-        # them disjoint so runtime state never lands inside the source tree.
-        folded_dev = ntpath.normcase(dev_text)
-        folded_source = ntpath.normcase(source_text)
-        try:
-            inside_source = (
-                ntpath.commonpath((folded_dev, folded_source)) == folded_source
-            )
-        except ValueError:
-            inside_source = False
-        if inside_source:
-            blocked.append("project_dev_root")
     if blocked:
         blocked_result: dict[str, object] = {
             "state": "blocked",
@@ -1873,23 +1987,68 @@ def _launcher_policy_report(
     encoded = (
         json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     ).encode("utf-8")
-    # Check the existing mods-root layout and the dev_root physical paths
-    # before the first mkdir, so a wrong junction destination or a component
-    # that resolves into the source blocks the policy without touching
-    # anything (review R2 P1-2/P1-4).
-    mod_problem = _mod_root_layout_problem(mods_dir, Path(item_text))
-    if mod_problem is not None:
-        return {
-            "state": "blocked",
-            "path": str(policy_path),
-            "missing": [mod_problem],
-        }
-    if _dev_root_layout_blocked(dev_path, Path(source_text)):
-        return {
-            "state": "blocked",
-            "path": str(policy_path),
-            "missing": ["project_dev_root"],
-        }
+    # One write rule for every destination: existing components (no reparse
+    # except the two junctions verified by physical destination) and the
+    # resulting physical path (not inside source/item, nor containing them)
+    # are checked before the first mkdir (review R3).
+    protected = (Path(source_text), Path(item_text))
+    allowed = {
+        mods_dir: local_base / _MODS_STORE_DIR,
+        mods_dir / _BRIDGE_MOD_DIR: Path(item_text),
+    }
+    for destination, key, directory in _policy_write_destinations(
+        dev_path, mods_dir, temp_dir, policy_path, project_mod
+    ):
+        problem = _write_destination_problem(
+            destination,
+            protected=protected,
+            allowed_links=allowed,
+            directory=directory,
+        )
+        if problem is not None:
+            return _blocked_destination(policy_path, key, problem, destination)
+    return {
+        "policy_path": policy_path,
+        "encoded": encoded,
+        "dev_path": dev_path,
+        "mods_dir": mods_dir,
+        "temp_dir": temp_dir,
+        "item_root": Path(item_text),
+        "source_path": Path(source_text),
+        "project_mod": project_mod,
+    }
+
+
+def _execute_launcher_policy_write(plan: dict[str, object]) -> dict[str, object]:
+    """Run the planned writes on the calling (main) thread, after the reads."""
+    policy_path = plan["policy_path"]
+    encoded = plan["encoded"]
+    dev_path = plan["dev_path"]
+    mods_dir = plan["mods_dir"]
+    temp_dir = plan["temp_dir"]
+    item_root = plan["item_root"]
+    source_path = plan["source_path"]
+    project_mod = plan["project_mod"]
+    assert isinstance(policy_path, Path) and isinstance(encoded, bytes)
+    assert isinstance(dev_path, Path) and isinstance(mods_dir, Path)
+    assert isinstance(temp_dir, Path) and isinstance(item_root, Path)
+    assert isinstance(source_path, Path) and isinstance(project_mod, str)
+    protected = (source_path, item_root)
+    allowed = {
+        mods_dir: mods_dir.parent / _MODS_STORE_DIR,
+        mods_dir / _BRIDGE_MOD_DIR: item_root,
+    }
+    for destination, key, directory in _policy_write_destinations(
+        dev_path, mods_dir, temp_dir, policy_path, project_mod
+    ):
+        problem = _write_destination_problem(
+            destination,
+            protected=protected,
+            allowed_links=allowed,
+            directory=directory,
+        )
+        if problem is not None:
+            return _blocked_destination(policy_path, key, problem, destination)
     try:
         temp_dir.mkdir(parents=True, exist_ok=True)
         dev_path.mkdir(parents=True, exist_ok=True)
@@ -1900,13 +2059,15 @@ def _launcher_policy_report(
             "path": str(policy_path),
             "missing": ["policy_write"],
         }
-    if not _prepare_mod_root(mods_dir, Path(item_text)):
+    if not _prepare_mod_root(
+        mods_dir, item_root, protected=protected, allowed_links=allowed
+    ):
         return {
             "state": "blocked",
             "path": str(policy_path),
             "missing": ["mods_root_junction"],
         }
-    if not _prepare_dev_root(dev_path):
+    if not _prepare_dev_root(dev_path, protected=protected, allowed_links=allowed):
         return {
             "state": "blocked",
             "path": str(policy_path),
@@ -1927,6 +2088,32 @@ def _launcher_policy_report(
     if cleanup_failed:
         result["temp_cleanup_failed"] = True
     return result
+
+
+def _launcher_policy_report(
+    *,
+    environ: Mapping[str, str],
+    prerequisites: dict[str, dict[str, object]],
+    item_root: Path | None,
+    project_mod: str | None,
+    project_source: str | None,
+    project_dev_root: str | None,
+    local_appdata: str | None,
+) -> dict[str, object]:
+    plan = _plan_launcher_policy(
+        environ=environ,
+        prerequisites=prerequisites,
+        item_root=item_root,
+        project_mod=project_mod,
+        project_source=project_source,
+        project_dev_root=project_dev_root,
+        local_appdata=local_appdata,
+    )
+    if "encoded" not in plan:
+        return plan
+    return _execute_launcher_policy_write(plan)
+
+
 
 
 def _dayz_test_run_report(

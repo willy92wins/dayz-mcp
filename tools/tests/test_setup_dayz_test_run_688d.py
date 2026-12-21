@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import threading
+import time
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
@@ -1209,6 +1210,126 @@ class SetupDayzTestRunTest(unittest.TestCase):
             if entry.name != "profiles"
         ]
         self.assertEqual(leftovers, [])
+
+    # -- review round 3 (SOL-R3.md) -------------------------------------------
+
+    def _install_valid_mods_layout(self) -> Path:
+        self.state.mkdir(parents=True, exist_ok=True)
+        store = self.state / "mods-store"
+        store.mkdir()
+        mods = self.state / "mods"
+        self.assertTrue(setup_cmd._create_directory_link(mods, store))
+        return mods
+
+    def test_build_output_addons_junction_into_the_workshop_item_is_blocked(self) -> None:
+        self.install_prerequisites()
+        mods = self._install_valid_mods_layout()
+        (mods / "@Sample").mkdir()
+        self.assertTrue(
+            setup_cmd._create_directory_link(
+                mods / "@Sample" / "Addons", self.item / "Addons"
+            )
+        )
+        code, payload, _text = self.run_setup(
+            ["--project-mod", "Sample", "--project-source", str(self.source)],
+            launcher_probe=True,
+        )
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("build_output", policy["missing"])
+        self.assertTrue(str(policy.get("blocked_path", "")).strip())
+        self.assertFalse(self.policy_path().exists())
+        self.assertFalse(os.path.lexists(str(self.state / "build-temp")))
+        self.assertFalse(os.path.lexists(str(self.state / "dayz-test-dev")))
+
+    def test_build_output_project_junction_into_the_workshop_item_is_blocked(self) -> None:
+        self.install_prerequisites()
+        mods = self._install_valid_mods_layout()
+        self.assertTrue(setup_cmd._create_directory_link(mods / "@Sample", self.item))
+        code, payload, _text = self.run_setup(
+            ["--project-mod", "Sample", "--project-source", str(self.source)],
+            launcher_probe=True,
+        )
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("build_output", policy["missing"])
+        self.assertFalse(self.policy_path().exists())
+        self.assertFalse(os.path.lexists(str(self.state / "build-temp")))
+
+    def test_dev_root_under_a_junction_alias_into_the_source_is_blocked(self) -> None:
+        self.install_prerequisites()
+        alias = self.base / "Alias"
+        self.assertTrue(setup_cmd._create_directory_link(alias, self.source))
+        dev_root = alias / "Dev"
+        self.assertFalse(os.path.lexists(str(dev_root)))
+        code, payload, _text = self.run_setup(
+            self.policy_args() + ["--project-dev-root", str(dev_root)],
+            launcher_probe=True,
+        )
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("project_dev_root", policy["missing"])
+        self.assertEqual(
+            os.path.normcase(str(alias)),
+            os.path.normcase(str(policy.get("blocked_path"))),
+        )
+        self.assertFalse(os.path.lexists(str(dev_root)))
+        self.assertEqual([entry.name for entry in self.source.iterdir()], [])
+        self.assertFalse(self.policy_path().exists())
+
+    def test_policy_destination_under_a_junction_alias_into_the_source_is_blocked(self) -> None:
+        self.install_prerequisites()
+        alias = self.base / "Alias"
+        self.assertTrue(setup_cmd._create_directory_link(alias, self.source))
+        dev_root = self.base / "DevOutside"
+        custom_policy = alias / "out" / "launcher-policy.json"
+        with mock.patch.dict(
+            os.environ, {"DAYZ_MCP_LAUNCHER_POLICY": str(custom_policy)}
+        ):
+            code, payload, _text = self.run_setup(
+                self.policy_args() + ["--project-dev-root", str(dev_root)],
+                launcher_probe=True,
+            )
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("policy_write", policy["missing"])
+        self.assertEqual(
+            os.path.normcase(str(alias)),
+            os.path.normcase(str(policy.get("blocked_path"))),
+        )
+        self.assertFalse(self.policy_path().exists())
+        self.assertEqual([entry.name for entry in self.source.iterdir()], [])
+        self.assertFalse(os.path.lexists(str(dev_root)))
+        self.assertFalse(os.path.lexists(str(self.state / "build-temp")))
+        self.assertFalse(os.path.lexists(str(self.state / "mods")))
+
+    def test_build_temp_root_junction_into_the_source_blocks_before_any_write(self) -> None:
+        self.install_prerequisites()
+        self.state.mkdir(parents=True, exist_ok=True)
+        temp_dir = self.state / "build-temp"
+        self.assertTrue(setup_cmd._create_directory_link(temp_dir, self.source))
+        dev_root = self.base / "DevOutside"
+        code, payload, _text = self.run_setup(
+            self.policy_args() + ["--project-dev-root", str(dev_root)],
+            launcher_probe=True,
+        )
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("build_temp_root", policy["missing"])
+        self.assertEqual(
+            os.path.normcase(str(temp_dir)),
+            os.path.normcase(str(policy.get("blocked_path"))),
+        )
+        self.assertEqual([entry.name for entry in self.source.iterdir()], [])
+        self.assertFalse(os.path.lexists(str(dev_root)))
+        self.assertFalse(os.path.lexists(str(self.state / "mods")))
+        self.assertFalse(self.policy_path().exists())
+
 
 if __name__ == "__main__":
     unittest.main()
