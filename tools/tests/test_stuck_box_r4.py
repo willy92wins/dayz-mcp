@@ -184,8 +184,8 @@ class AtomicLeaseSectionTest(R4Fixture):
     """Decision 2: a foreign PID registered during the rescan is not closed."""
 
     def test_foreign_pid_registered_during_the_rescan_is_not_closed(self) -> None:
-        # SOL-R3 P1-3 startup: the fresh scan takes the manifest photo before
-        # the probes; a run registering the PID during the probe must stop the
+        # SOL-R3 P1-3 startup: the scan takes the manifest photo before the
+        # probes; a run registering the PID during the probe must stop the
         # close as a managed run instead of acting on a registered PID.
         self.foreign_dialog()
         self.lifecycle.box_occupancy(now=1000.0)
@@ -193,7 +193,7 @@ class AtomicLeaseSectionTest(R4Fixture):
 
         def probing() -> dict[str, object]:
             calls["n"] += 1
-            if calls["n"] == 3:
+            if calls["n"] == 1:
                 record = process_at(FOREIGN_PID, stuck_box.iso_utc(CREATE_TIME), "server")
                 self.store.add(
                     _run(

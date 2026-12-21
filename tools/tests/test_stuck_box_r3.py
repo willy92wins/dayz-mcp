@@ -540,7 +540,7 @@ class TerminalDialogTargetTest(R3Fixture):
             sleep=clock.sleep,
             monotonic=clock.monotonic,
         )
-        self.assertEqual(outcome["status"], "dialog_changed")
+        self.assertEqual(outcome["status"], "not_stuck")
         self.assertEqual(fake.posts, [])
         self.assertEqual(fake.terminated, [])
 
@@ -560,7 +560,7 @@ class TerminalDialogTargetTest(R3Fixture):
             sleep=clock.sleep,
             monotonic=clock.monotonic,
         )
-        self.assertEqual(outcome["status"], "dialog_changed")
+        self.assertEqual(outcome["status"], "not_stuck")
         self.assertEqual(fake.posts, [])
         self.assertEqual(fake.terminated, [])
 
@@ -710,9 +710,13 @@ class DeadlineTest(R3Fixture):
     def test_unstick_returns_deferred_at_the_absolute_deadline_not_after_waiting(
         self,
     ) -> None:
-        # SOL-R2 P1-5: a probe that advances 5 s per scan, a persistent dialog,
-        # accepted messages and a live PID used to terminate at t=65 s.
+        # SOL-R2 P1-5: a persistent dialog, accepted messages and a live PID
+        # used to terminate after the budget.  The wait after the soft close
+        # spans the whole batch budget.
         self.foreign_dialog(FOREIGN_PID, hwnd=700)
+        self.lifecycle = self.make_lifecycle(
+            wait_s=stuck_box.UNSTICK_BATCH_BUDGET_S
+        )
         self.lifecycle.diag_probe = self._advancing_probe(5.0)
         started = self.clock.now
         result = self.lifecycle.unstick_stuck(pid=FOREIGN_PID, now=1000.0)
@@ -723,6 +727,9 @@ class DeadlineTest(R3Fixture):
         self.assertLessEqual(elapsed, stuck_box.UNSTICK_BATCH_BUDGET_S + 5.0)
 
     def test_batch_reports_deferred_for_what_it_did_not_reach(self) -> None:
+        self.lifecycle = self.make_lifecycle(
+            wait_s=stuck_box.UNSTICK_BATCH_BUDGET_S
+        )
         for pid, hwnd in ((FOREIGN_PID, 700), (FOREIGN_PID_B, 701), (FOREIGN_PID_C, 702)):
             self.foreign_dialog(pid, hwnd=hwnd)
         self.lifecycle.diag_probe = self._advancing_probe(5.0)

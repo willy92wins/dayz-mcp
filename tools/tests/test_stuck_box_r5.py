@@ -280,13 +280,12 @@ class ManifestBeforeSendTest(R5Fixture):
     ) -> None:
         self.foreign_dialog()
         self.lifecycle.box_occupancy(now=1000.0)
-        original = stuck_box.dialog_still_matches
+        original_list_runs = self.store.list_runs
         calls = {"n": 0}
 
-        def register_then_confirm(hwnd: int, pid: int, fns) -> bool:
-            confirmed = original(hwnd, pid, fns)
+        def list_runs_then_register() -> list[RunRecord]:
             calls["n"] += 1
-            if calls["n"] == 1:
+            if calls["n"] == 2:
                 record = process_at(
                     FOREIGN_PID, stuck_box.iso_utc(CREATE_TIME), "server"
                 )
@@ -300,13 +299,14 @@ class ManifestBeforeSendTest(R5Fixture):
                     )
                 )
                 self.guard.snapshots[FOREIGN_PID] = snapshot(record)
-            return confirmed
+            return original_list_runs()
 
         with patch.object(
-            stuck_box, "dialog_still_matches", side_effect=register_then_confirm
+            self.store, "list_runs", side_effect=list_runs_then_register
         ):
             result = self.lifecycle.unstick_stuck(pid=FOREIGN_PID, now=1001.0)
         self.assertEqual(result["status"], "managed_run")
+        self.assertEqual(result["hint"], "call dayz_test_stop(run_id=run-late)")
         self._assert_no_effects(check_journal=False)
         self.assertEqual(self.store.get("run-late").state, "RUNNING")
 

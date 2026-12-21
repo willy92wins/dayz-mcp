@@ -12345,33 +12345,19 @@ class ProcessLifecycle:
             record["hint"] = hint
         return record
 
-    def _fresh_stuck_row(
-        self, pid: int, create_time: str, now: float
-    ) -> Mapping[str, object] | None:
-        """Scan the box now and return the row for that exact process, if stuck."""
-        box = self.box_occupancy(now=now)
-        rows = box.get("stuck")
-        if not isinstance(rows, list):
-            return None
-        for row in rows:
-            if (
-                isinstance(row, dict)
-                and row.get("pid") == pid
-                and str(row.get("create_time")) == create_time
-            ):
-                return row
-        return None
-
-    def _pid_in_manifest(self, pid: int, create_time: object = None) -> bool:
-        """True when a run registers this PID and creation time.
+    def _manifest_run_for(
+        self, pid: int, create_time: object = None
+    ) -> str | None:
+        """Run id that registers this PID and creation time, or None.
 
         A record left by the same PID with another creation time is a recycled
-        PID, not a registration of this process.
+        PID, not a registration of this process.  An unreadable manifest
+        answers ``""``: fail closed, treated as a managed run with no hint.
         """
         try:
             runs = list(self.manifest.list_runs())
         except Exception:
-            return True
+            return ""
         for run in runs:
             for record in run.processes:
                 if record.pid != pid:
@@ -12379,8 +12365,8 @@ class ProcessLifecycle:
                 if create_time is None or stuck_box.same_creation_time(
                     record.creation_time_utc, create_time
                 ):
-                    return True
-        return False
+                    return str(run.run_id) if run.run_id else ""
+        return None
 
     def _observe_stuck(
         self, rows: object, now: float
@@ -12465,10 +12451,6 @@ class ProcessLifecycle:
                     "terminated": False,
                 },
             }
-        if deadline is not None and self._stuck_monotonic() >= deadline:
-            return self._blocked_stuck_record(
-                row, trigger=trigger, now=now, status="deferred"
-            )
         if not self._append_stuck_journal({"event": "stuck_evidence", **evidence}):
             outcome: dict[str, object] = {
                 "status": "journal_failed",
@@ -12478,7 +12460,7 @@ class ProcessLifecycle:
             }
             return {**evidence, "outcome": outcome}
         outcome = self._close_foreign_stuck(
-            row, now=now, wait_s=wait_s, deadline=deadline
+            row, wait_s=wait_s, deadline=deadline
         )
         self._invalidate_box_cache()
         record = {**evidence, "outcome": outcome}
@@ -12503,41 +12485,11 @@ class ProcessLifecycle:
         self,
         row: Mapping[str, object],
         *,
-        now: float,
         wait_s: float | None,
         deadline: float | None,
     ) -> dict[str, object]:
         """The stuck close sequence for a foreign process only."""
         fns = self._stuck_fns()
-        try:
-            want_pid = int(row["pid"])
-            want_create_time = str(row["create_time"])
-        except (KeyError, TypeError, ValueError):
-            want_pid = -1
-            want_create_time = ""
-        want_reason = str(row.get("reason"))
-
-        def still_stuck() -> bool:
-            # The current row must still be the same terminal reason and the
-            # same foreign identity.
-            if want_pid <= 0:
-                return False
-            fresh = self._fresh_stuck_row(want_pid, want_create_time, now)
-            if fresh is None:
-                return False
-            if str(fresh.get("reason")) != want_reason:
-                return False
-            if fresh.get("owner") != "foreign":
-                return False
-            return True
-
-        def managed_now() -> bool:
-            # Re-read the manifest right before an effect: a PID registered
-            # there is a managed run of the MCP and is never closed here.
-            return want_pid > 0 and self._pid_in_manifest(
-                want_pid, want_create_time
-            )
-
         return stuck_box.close_stuck_process(
             dict(row),
             fns=fns,  # type: ignore[arg-type]
@@ -12545,8 +12497,7 @@ class ProcessLifecycle:
             poll_s=self._stuck_poll_s,
             sleep=self._stuck_sleep,
             monotonic=self._stuck_monotonic,
-            still_stuck=still_stuck,
-            managed_now=managed_now,
+            manifest_run=self._manifest_run_for,
             deadline=deadline,
         )
 
@@ -12617,13 +12568,6 @@ class ProcessLifecycle:
                     )
                 )
                 continue
-            if self._stuck_monotonic() >= deadline:
-                results.append(
-                    self._blocked_stuck_record(
-                        row, trigger="unstick", now=clock, status="deferred"
-                    )
-                )
-                continue
             results.append(
                 self._close_stuck(
                     row, trigger="unstick", now=clock, deadline=deadline
@@ -12658,6 +12602,9 @@ class ProcessLifecycle:
             "results": results,
         }
         hint = first.get("hint")
+        if not (isinstance(hint, str) and hint):
+            close = first.get("outcome")
+            hint = close.get("hint") if isinstance(close, Mapping) else None
         if isinstance(hint, str) and hint:
             payload["hint"] = hint
         return payload

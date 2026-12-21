@@ -798,17 +798,73 @@ def _same_identity(entry: Mapping[str, object], ident: Mapping[str, object] | No
     )
 
 
+def _reporter_alive_with_identity(
+    row: Mapping[str, object], fns: StuckWin32Fns
+) -> bool:
+    """True while this captured CrashReporter is alive with its own identity."""
+    rpid = row.get("pid")
+    expected_create = row.get("create_time")
+    expected_path = row.get("image_path")
+    if (
+        not isinstance(rpid, int)
+        or isinstance(rpid, bool)
+        or rpid <= 0
+        or not isinstance(expected_create, str)
+        or not expected_create
+        or not isinstance(expected_path, str)
+        or not expected_path
+    ):
+        return False
+    if not fns.process_alive(int(rpid)):
+        return False
+    ident = read_process_identity(int(rpid), fns)
+    if ident is None:
+        return False
+    if not is_crash_reporter_image(ident.get("image")):
+        return False
+    if str(ident.get("create_time")) != expected_create:
+        return False
+    return _norm_path(ident.get("image_path")) == _norm_path(expected_path)
+
+
+def _parent_reason_holds(evidence: Mapping[str, object], fns: StuckWin32Fns) -> bool:
+    """Fresh local read of the evidence reason: no process scan, no UDP probe."""
+    reason = evidence.get("reason")
+    try:
+        parent_pid = int(evidence.get("pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    if parent_pid <= 0:
+        return False
+    if reason == NOT_RESPONDING_REASON:
+        return is_not_responding(parent_pid, fns)
+    if reason == ENGINE_DIALOG_REASON:
+        hwnd = evidence.get("hwnd")
+        if not isinstance(hwnd, int) or isinstance(hwnd, bool) or hwnd <= 0:
+            return False
+        return dialog_still_matches(hwnd, parent_pid, fns)
+    if reason == CRASH_REPORTER_REASON:
+        reporters = evidence.get("reporters")
+        rows = reporters if isinstance(reporters, (list, tuple)) else ()
+        return any(
+            isinstance(row, Mapping) and _reporter_alive_with_identity(row, fns)
+            for row in rows
+        )
+    return False
+
+
 def _close_windows_for(
     pid: int,
     fns: StuckWin32Fns,
     *,
-    before_post: Callable[[int], bool],
+    before_post: Callable[[], bool],
 ) -> dict[str, int]:
     """Post WM_CLOSE to the visible non-dialog windows of pid.
 
     Dialogs are not touched here: only the captured terminal dialog of the
     evidence is posted to, and any other dialog of the process is left alone.
-    ``before_post(pid)`` gates every post.
+    ``before_post`` is the final gate of ``post_wm_close``: it runs after that
+    helper's PID read and immediately before PostMessageW.
     """
     handles: list[int] = []
 
@@ -822,10 +878,11 @@ def _close_windows_for(
     for hwnd in handles:
         if fns.class_name(hwnd) == DIALOG_CLASS:
             continue
-        if not before_post(int(pid)):
-            continue
         if window_close.post_wm_close(
-            hwnd, fns=fns, expected_pid=int(pid)  # type: ignore[arg-type]
+            hwnd,
+            fns=fns,  # type: ignore[arg-type]
+            expected_pid=int(pid),
+            before_post=before_post,
         ):
             posted += 1
     return {"windows_found": len(handles), "windows_posted": posted}
@@ -839,27 +896,20 @@ def close_stuck_process(
     poll_s: float = STOP_POLL_S,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
-    still_stuck: Callable[[], bool] | None = None,
-    managed_now: Callable[[], bool] | None = None,
+    manifest_run: Callable[[int, object], str | None] | None = None,
     deadline: float | None = None,
 ) -> dict[str, object]:
     """Run the stuck close sequence for a foreign process, on captured evidence.
 
     Steps: the captured terminal dialog (WM_COMMAND IDABORT, then WM_CLOSE on
-    its captured hwnd after checking it still belongs to the process and still
-    carries a terminal marker), wait, WM_CLOSE to its windows, wait,
-    TerminateProcess on a handle whose identity was verified, then WM_CLOSE to
-    the CrashReporter children captured in the evidence (no report is sent).
-    Another dialog of the process is never touched.
-
-    ``still_stuck()`` re-validates the stuck condition before the first message
-    and before each destructive step; a recovered process, or one whose reason
-    changed, stops the sequence with ``"not_stuck"``.  ``managed_now()`` is
-    re-read immediately before every posted message and before
-    TerminateProcess; when the pid+creation is registered in a run of the
-    manifest the sequence answers ``"managed_run"`` and stops without that
-    effect.  ``deadline`` is an absolute ``monotonic()`` instant: once
-    reached, no action is taken and the sequence answers ``"deferred"``.
+    its captured hwnd), wait, WM_CLOSE to its windows, wait, TerminateProcess
+    on a handle whose identity was verified, then WM_CLOSE to the CrashReporter
+    children captured in the evidence (no report is sent).  Another dialog of
+    the process is never touched.  Every destructive step is preceded by
+    ``authorize_effect``; ``manifest_run(pid, create_time)`` re-reads the
+    manifest and returns the run id registering that process, or None (an
+    empty string means the manifest could not be read: fail closed).
+    ``deadline`` is an absolute ``monotonic()`` instant checked last.
     """
     api = fns if fns is not None else real_win32()
     if api is None:
@@ -886,44 +936,67 @@ def close_stuck_process(
     def identity() -> str:
         return _verify_identity(pid, entry, api)
 
-    def stop_reason() -> str | None:
-        if still_stuck is None:
-            return None
+    def authorize_effect(recipient, evidence, deadline):
+        """Authorize ONE effect immediately before it is executed.
+
+        Fixed order:
+        a. re-read the manifest for PID+creation of the recipient and of the
+           stuck parent (both when the recipient is a CrashReporter); a match
+           answers ``"managed_run"`` with its hint (and sets ``outcome["hint"]``).
+        b. check the reason with a fresh local read, no UDP probe: the
+           recipient identity still matches its captured evidence, then
+           ``IsHungAppWindow`` for ``not_responding``, captured
+           ``hwnd``+PID+terminal marker for ``engine_dialog``, or a captured
+           reporter alive with its own captured identity for ``crash_reporter``.
+           A reason that no longer holds answers ``"not_stuck"``.  When the
+           stuck parent already exited through our own close, the reason for
+           its captured CrashReporter recipients is their own captured
+           identity (the parent dialog or hang no longer exists to re-read).
+        c. last, the deadline answers ``"deferred"``.
+        """
         try:
-            stuck_now = bool(still_stuck())
-        except Exception:
-            return "revalidation_failed"
-        if not stuck_now:
+            recipient_pid = int(recipient.get("pid") or 0)
+            parent_pid = int(evidence.get("pid") or 0)
+        except (TypeError, ValueError):
             return "not_stuck"
-        return None
-
-    def became_managed() -> bool:
-        # The lifecycle re-reads the manifest here: a PID (and creation) that
-        # is registered in a run is never closed by the stuck module.
-        if managed_now is None:
-            return False
-        try:
-            return bool(managed_now())
-        except Exception:
-            return True
-
-    def action_blocker() -> str | None:
-        """Why the next destructive action must not run now, or None."""
-        if expired():
-            return "deferred"
-        state_now = identity()
-        if state_now != "ok":
-            return state_now
-        if expired():
-            return "deferred"
-        if became_managed():
-            return "managed_run"
-        stopped = stop_reason()
-        if stopped is not None:
-            return stopped
-        if became_managed():
-            return "managed_run"
-        if expired():
+        targets = [recipient]
+        if recipient_pid != parent_pid:
+            targets.append(evidence)
+        if manifest_run is not None:
+            for target in targets:
+                raw_pid = target.get("pid")
+                if (
+                    not isinstance(raw_pid, int)
+                    or isinstance(raw_pid, bool)
+                    or raw_pid <= 0
+                ):
+                    continue
+                try:
+                    run_id = manifest_run(int(raw_pid), target.get("create_time"))
+                except Exception:
+                    run_id = ""
+                if run_id is not None:
+                    if run_id:
+                        hint = managed_run_hint(run_id)
+                        if hint is not None:
+                            outcome["hint"] = hint
+                    return "managed_run"
+        if recipient_pid == parent_pid:
+            recipient_state = _verify_identity(recipient_pid, recipient, api)
+            if recipient_state != "ok":
+                return recipient_state
+            if not _parent_reason_holds(evidence, api):
+                return "not_stuck"
+        else:
+            if not _reporter_alive_with_identity(recipient, api):
+                return "not_stuck"
+            parent_state = _verify_identity(parent_pid, evidence, api)
+            if parent_state == "ok":
+                if not _parent_reason_holds(evidence, api):
+                    return "not_stuck"
+            elif parent_state != "gone":
+                return "not_stuck"
+        if deadline is not None and monotonic() >= deadline:
             return "deferred"
         return None
 
@@ -944,12 +1017,12 @@ def close_stuck_process(
             limit = local_deadline if deadline is None else min(local_deadline, deadline)
             sleep(min(poll_s, max(0.0, limit - now)))
 
-    def close_reporters() -> None:
+    def close_reporters() -> str | None:
         captured = entry.get("reporters")
         rows = captured if isinstance(captured, (list, tuple)) else ()
         reporters: list[dict[str, object]] = []
         closed: list[int] = []
-        managed_hit = False
+        first_blocker: str | None = None
         for row in rows:
             if not isinstance(row, Mapping):
                 continue
@@ -968,129 +1041,85 @@ def close_stuck_process(
                 continue
             if not api.process_alive(rpid):
                 continue
+            blocked: list[str] = []
 
-            def reporter_allowed(
-                target: int,
-                rpid: int = rpid,
-                expected_create: str = expected_create,
-                expected_path: str = expected_path,
+            def reporter_gate(
+                row: Mapping[str, object] = row, blocked: list[str] = blocked
             ) -> bool:
-                nonlocal managed_hit
-                if target != rpid:
-                    return False
-                if expired():
-                    return False
-                if became_managed():
-                    managed_hit = True
-                    return False
-                ident = read_process_identity(rpid, api)
-                if ident is None:
-                    return False
-                if not is_crash_reporter_image(ident.get("image")):
-                    return False
-                if str(ident.get("create_time")) != expected_create:
-                    return False
-                if _norm_path(ident.get("image_path")) != _norm_path(expected_path):
+                blocker = authorize_effect(row, entry, deadline)
+                if blocker is not None:
+                    blocked.append(blocker)
                     return False
                 return True
 
-            counts = window_close.close_visible_windows(
-                (rpid,),
-                fns=api,  # type: ignore[arg-type]
-                before_post=reporter_allowed,
-            ).get(rpid) or {}
+            listed = window_close.list_visible_top_level_windows(
+                (rpid,), fns=api  # type: ignore[arg-type]
+            )
+            posted = 0
+            for hwnd, _owner in listed:
+                if window_close.post_wm_close(
+                    hwnd,
+                    fns=api,  # type: ignore[arg-type]
+                    expected_pid=int(rpid),
+                    before_post=reporter_gate,
+                ):
+                    posted += 1
+                if blocked:
+                    break
+            if blocked and first_blocker is None:
+                first_blocker = blocked[0]
             entry_row = {
                 "pid": rpid,
-                "windows_found": int(counts.get("windows_found", 0)),
-                "windows_posted": int(counts.get("windows_posted", 0)),
+                "windows_found": len(listed),
+                "windows_posted": posted,
                 "alive_after": bool(api.process_alive(rpid)),
             }
             reporters.append(entry_row)
             if not entry_row["alive_after"]:
                 closed.append(rpid)
         steps.append({"step": "crash_reporters", "reporters": reporters})
-        if managed_hit:
-            steps.append({"step": "managed_revalidation", "result": "managed_run"})
         outcome["closed_reporters"] = closed
+        return first_blocker
 
     def finish(status: str, *, close_reporters_after: bool = True) -> dict[str, object]:
-        if close_reporters_after and status in {"closed", "still_alive"}:
-            close_reporters()
         outcome["status"] = status
+        if close_reporters_after and status in {"closed", "still_alive"}:
+            reporter_blocker = close_reporters()
+            if reporter_blocker in {"managed_run", "deferred"}:
+                outcome["status"] = reporter_blocker
         return outcome
-
-    state = identity()
-    steps.append({"step": "identity", "result": state})
-    if state == "gone":
-        return finish("gone", close_reporters_after=False)
-    if state != "ok":
-        return finish(state, close_reporters_after=False)
-    if expired():
-        return finish("deferred", close_reporters_after=False)
-    if became_managed():
-        steps.append({"step": "managed_revalidation", "result": "managed_run"})
-        return finish("managed_run", close_reporters_after=False)
-
-    stopped = stop_reason()
-    if stopped is not None:
-        steps.append({"step": "stuck_revalidation", "result": stopped})
-        return finish(stopped, close_reporters_after=False)
-    if became_managed():
-        steps.append({"step": "managed_revalidation", "result": "managed_run"})
-        return finish("managed_run", close_reporters_after=False)
-    if expired():
-        return finish("deferred", close_reporters_after=False)
 
     posted_dialog = False
     if reason == ENGINE_DIALOG_REASON:
         raw_hwnd = entry.get("hwnd")
         hwnd = (
             raw_hwnd
-            if isinstance(raw_hwnd, int) and not isinstance(raw_hwnd, bool)
-            else None
+            if isinstance(raw_hwnd, int) and not isinstance(raw_hwnd, bool) and raw_hwnd > 0
+            else 0
         )
         step: dict[str, object] = {
             "step": "dialog",
-            "hwnd": hwnd,
+            "hwnd": hwnd or None,
             "command_posted": False,
             "close_posted": False,
         }
-        if hwnd is None or hwnd <= 0:
-            step["result"] = "dialog_changed"
+        blocker = authorize_effect(entry, entry, deadline)
+        if blocker is not None:
+            step["result"] = blocker
         else:
-            blocker = action_blocker()
+            step["command_posted"] = bool(
+                api.post_message(hwnd, WM_COMMAND, IDABORT, BN_CLICKED)
+            )
+            blocker = authorize_effect(entry, entry, deadline)
             if blocker is not None:
                 step["result"] = blocker
-            elif not dialog_still_matches(hwnd, pid, api):
-                step["result"] = "dialog_changed"
-            elif became_managed():
-                step["result"] = "managed_run"
             else:
-                step["command_posted"] = bool(
-                    api.post_message(hwnd, WM_COMMAND, IDABORT, BN_CLICKED)
+                step["close_posted"] = bool(
+                    api.post_message(hwnd, WM_CLOSE, 0, 0)
                 )
-                blocker = action_blocker()
-                if blocker is not None:
-                    step["result"] = blocker
-                elif not dialog_still_matches(hwnd, pid, api):
-                    step["result"] = "dialog_changed"
-                elif became_managed():
-                    step["result"] = "managed_run"
-                else:
-                    step["close_posted"] = bool(
-                        api.post_message(hwnd, WM_CLOSE, 0, 0)
-                    )
         posted_dialog = bool(step["command_posted"] or step["close_posted"])
         steps.append(step)
-        if step.get("result") in {
-            "identity_changed",
-            "identity_unavailable",
-            "dialog_changed",
-            "managed_run",
-            "not_stuck",
-            "revalidation_failed",
-            "deferred",
-        }:
+        if step.get("result") is not None:
             return finish(str(step["result"]), close_reporters_after=False)
 
     if posted_dialog:
@@ -1103,22 +1132,19 @@ def close_stuck_process(
         if state == "gone":
             return finish("closed")
 
-    blocker = action_blocker()
-    if blocker is not None:
-        steps.append({"step": "stuck_revalidation", "result": blocker})
-        return finish(blocker, close_reporters_after=False)
+    window_blocker: list[str] = []
 
-    def window_allowed(target: int) -> bool:
-        if target != pid:
+    def window_gate() -> bool:
+        blocker = authorize_effect(entry, entry, deadline)
+        if blocker is not None:
+            window_blocker.append(blocker)
             return False
-        return action_blocker() is None
+        return True
 
-    windows = _close_windows_for(pid, api, before_post=window_allowed)
+    windows = _close_windows_for(pid, api, before_post=window_gate)
     steps.append({"step": "wm_close_windows", **windows})
-    blocked = action_blocker()
-    if blocked is not None:
-        steps.append({"step": "stuck_revalidation", "result": blocked})
-        return finish(blocked, close_reporters_after=False)
+    if window_blocker:
+        return finish(window_blocker[0], close_reporters_after=False)
     if windows["windows_posted"] > 0:
         state, waited = wait_for_exit(wait_s)
         steps.append(
@@ -1130,40 +1156,30 @@ def close_stuck_process(
             return finish("closed")
 
     terminate_step: dict[str, object] = {"step": "terminate", "result": "not_attempted"}
-    blocker = action_blocker()
-    if blocker is not None:
-        terminate_step["result"] = blocker
+    handle = api.open_process(pid)
+    if handle is None:
+        terminate_step["result"] = (
+            "gone" if not api.process_alive(pid) else "identity_unavailable"
+        )
     else:
-        handle = api.open_process(pid)
-        if handle is None:
-            terminate_step["result"] = (
-                "gone" if not api.process_alive(pid) else "identity_unavailable"
-            )
-        else:
-            try:
-                ident = _identity_from_handle(handle, api)
-                if not _same_identity(entry, ident):
-                    terminate_step["result"] = "identity_changed"
-                elif expired():
-                    terminate_step["result"] = "deferred"
+        try:
+            ident = _identity_from_handle(handle, api)
+            if not _same_identity(entry, ident):
+                terminate_step["result"] = "identity_changed"
+            else:
+                blocker = authorize_effect(entry, entry, deadline)
+                if blocker is not None:
+                    terminate_step["result"] = blocker
+                elif api.terminate_process(handle):
+                    terminate_step["result"] = "terminated"
+                    outcome["terminated"] = True
                 else:
-                    stopped = stop_reason()
-                    if stopped is not None:
-                        terminate_step["result"] = stopped
-                    elif expired():
-                        terminate_step["result"] = "deferred"
-                    elif became_managed():
-                        terminate_step["result"] = "managed_run"
-                    elif api.terminate_process(handle):
-                        terminate_step["result"] = "terminated"
-                        outcome["terminated"] = True
-                    else:
-                        terminate_step["result"] = "failed"
-            finally:
-                try:
-                    api.close_handle(handle)
-                except Exception:
-                    pass
+                    terminate_step["result"] = "failed"
+        finally:
+            try:
+                api.close_handle(handle)
+            except Exception:
+                pass
     steps.append(terminate_step)
     if terminate_step["result"] in {
         "identity_changed",

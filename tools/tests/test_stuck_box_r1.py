@@ -387,11 +387,22 @@ class StuckRevalidationTest(LifecycleFixture):
         fake = FakeStuckWin32()
         fake.add_process(FOREIGN_PID, GAME_PATH, CREATE_TIME)
         fake.add_dialog(FOREIGN_PID, 700)
+        fns = fake.as_fns()
+        entry = stuck_box.detect_stuck(
+            [{"pid": FOREIGN_PID, "owner": "foreign"}], fns=fns
+        )["stuck"][0]
+        # The dialog recovers (loses its terminal marker) before the close.
+        for window in fake.windows:
+            if window["hwnd"] == 700:
+                window["text"] = "Confirm"
+                window["children"] = [
+                    (7001, "Static", "Do you want to continue?"),
+                    (70099, "Button", "OK"),
+                ]
         clock = FakeClock()
         outcome = stuck_box.close_stuck_process(
-            _entry(),
-            fns=fake.as_fns(),
-            still_stuck=lambda: False,
+            entry,
+            fns=fns,
             wait_s=1.0,
             poll_s=0.5,
             sleep=clock.sleep,
