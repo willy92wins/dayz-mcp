@@ -43,6 +43,7 @@ from tests.process_lifecycle_helpers import (
     FakeLauncher,
     IDENTITY_A,
     process,
+    process_at,
     snapshot,
 )
 
@@ -258,7 +259,7 @@ class R3Fixture(unittest.TestCase):
         abandon: bool = True,
         dialog: bool = True,
     ) -> RunRecord:
-        record = process(MANAGED_PID, role)
+        record = process_at(MANAGED_PID, stuck_box.iso_utc(CREATE_TIME), role)
         run = RunRecord(
             run_id=run_id,
             owner_session_id=owner_session,
@@ -379,25 +380,31 @@ class ManagedStopRouteTest(R3Fixture):
         self.assertEqual(self.fake.posts, [])
         self.assertEqual(self._run().state, "RUNNING")
 
-    def test_managed_run_when_another_session_holds_the_box_lease_is_run_leased(self) -> None:
+    def test_managed_run_when_another_session_holds_the_box_lease_is_box_busy(self) -> None:
         self.managed_run()
         self.lifecycle.box_occupancy(now=2000.0)
         self.assertEqual(self.take_lease(), "lease-A")
         result = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=2001.0)
-        self.assertEqual(result["status"], "run_leased")
+        self.assertEqual(result["status"], "box_busy")
         self.assertEqual(self.guard.terminate_calls, [])
         self.assertEqual(self.fake.terminated, [])
         self.assertEqual(self.fake.posts, [])
         self.assertEqual(self._run().state, "RUNNING_IDLE")
+        self.assertEqual(self.coordinator.queued_session_ids(), ())
+        self.assertEqual(self.coordinator.box_queue_public(), [])
 
     def test_managed_crash_reporter_run_is_not_closed_by_the_stuck_module(self) -> None:
-        self.fake.add_process(REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5)
+        self.fake.add_process(
+            REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5, ppid=MANAGED_PID
+        )
         self.children.append(
             {"pid": REPORTER_PID, "ppid": MANAGED_PID, "name": "CrashReporter.exe"}
         )
         self.fake.add_window(800, REPORTER_PID, "#32770", text="Crash Reporter")
         run = self.managed_run(dialog=False)
-        run.processes.append(process(REPORTER_PID, "crash_reporter"))
+        run.processes.append(
+            process_at(REPORTER_PID, stuck_box.iso_utc(CREATE_TIME + 5), "crash_reporter")
+        )
         self.store.replace(run)
         self.guard.snapshots[REPORTER_PID] = snapshot(run.processes[-1])
         box = self.lifecycle.box_occupancy(now=2000.0)
@@ -418,7 +425,7 @@ class ForeignRowReclassifiedTest(R3Fixture):
         def register_run(hwnd, msg, *_rest) -> None:
             if msg != stuck_box.WM_COMMAND:
                 return
-            record = process(FOREIGN_PID, "server")
+            record = process_at(FOREIGN_PID, stuck_box.iso_utc(CREATE_TIME), "server")
             run = RunRecord(
                 run_id="run-late",
                 owner_session_id="A",
@@ -448,7 +455,9 @@ class CapturedReporterIdentityTest(R3Fixture):
 
     def test_detection_captures_the_reporter_identity_in_row_and_evidence(self) -> None:
         self.foreign_dialog()
-        self.fake.add_process(REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5)
+        self.fake.add_process(
+            REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5, ppid=FOREIGN_PID
+        )
         self.children.append(
             {"pid": REPORTER_PID, "ppid": FOREIGN_PID, "name": "CrashReporter.exe"}
         )
@@ -485,7 +494,9 @@ class CapturedReporterIdentityTest(R3Fixture):
         # SOL-R2 P1-1: the original child exits; another CrashReporter.exe of
         # another instance receives the same PID during the wait.
         self.foreign_dialog()
-        self.fake.add_process(REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5)
+        self.fake.add_process(
+            REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5, ppid=FOREIGN_PID
+        )
         self.children.append(
             {"pid": REPORTER_PID, "ppid": FOREIGN_PID, "name": "CrashReporter.exe"}
         )
@@ -529,7 +540,9 @@ class CapturedReporterIdentityTest(R3Fixture):
         def spawn_reporter(hwnd, msg, *_rest) -> None:
             if msg == stuck_box.WM_COMMAND and not self.children:
                 # A CrashReporter child appears only after detection.
-                self.fake.add_process(REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5)
+                self.fake.add_process(
+                    REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5, ppid=FOREIGN_PID
+                )
                 self.children.append(
                     {
                         "pid": REPORTER_PID,
@@ -691,7 +704,9 @@ class ForeignTerminalReasonsTest(R3Fixture):
     def test_foreign_crash_reporter_auto_close_closes_only_captured_reporters(self) -> None:
         self.diag.append({"pid": FOREIGN_PID, "name": "DayZDiag_x64.exe"})
         self.fake.add_process(FOREIGN_PID, GAME_PATH, CREATE_TIME)
-        self.fake.add_process(REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5)
+        self.fake.add_process(
+            REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5, ppid=FOREIGN_PID
+        )
         self.children.append(
             {"pid": REPORTER_PID, "ppid": FOREIGN_PID, "name": "CrashReporter.exe"}
         )

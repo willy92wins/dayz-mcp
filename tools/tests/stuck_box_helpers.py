@@ -47,11 +47,13 @@ class FakeStuckWin32:
         create_time: float,
         *,
         alive: bool = True,
+        ppid: int | None = None,
     ) -> None:
         self.processes[pid] = {
             "image_path": image_path,
             "create_time": create_time,
             "alive": alive,
+            "ppid": ppid,
         }
 
     def add_window(
@@ -173,6 +175,15 @@ class FakeStuckWin32:
                 return None
             return str(self._identity(pid).get("image_path", ""))
 
+        def process_parent_pid(handle: int) -> int | None:
+            pid = self.handles.get(handle)
+            if pid is None:
+                return None
+            ppid = self._identity(pid).get("ppid")
+            if isinstance(ppid, int) and not isinstance(ppid, bool) and ppid > 0:
+                return ppid
+            return None
+
         def terminate_process(handle: int) -> bool:
             pid = self.handles.get(handle)
             if pid is None or pid not in self.processes:
@@ -188,20 +199,24 @@ class FakeStuckWin32:
             record = self.processes.get(pid)
             return bool(record and record.get("alive"))
 
-        return StuckWin32Fns(
-            enum_windows=enum_windows,
-            window_pid=window_pid,
-            is_visible=is_visible,
-            class_name=class_name,
-            window_text=window_text,
-            enum_child_windows=enum_child_windows,
-            is_hung=is_hung,
-            post_message=post_message,
-            open_process=open_process,
-            process_create_time=process_create_time,
-            process_image_path=process_image_path,
-            terminate_process=terminate_process,
-            close_handle=close_handle,
-            process_alive=process_alive,
-        )
+        kwargs: dict[str, object] = {
+            "enum_windows": enum_windows,
+            "window_pid": window_pid,
+            "is_visible": is_visible,
+            "class_name": class_name,
+            "window_text": window_text,
+            "enum_child_windows": enum_child_windows,
+            "is_hung": is_hung,
+            "post_message": post_message,
+            "open_process": open_process,
+            "process_create_time": process_create_time,
+            "process_image_path": process_image_path,
+            "terminate_process": terminate_process,
+            "close_handle": close_handle,
+            "process_alive": process_alive,
+        }
+        fields = getattr(StuckWin32Fns, "__dataclass_fields__", {})
+        if "process_parent_pid" in fields:
+            kwargs["process_parent_pid"] = process_parent_pid
+        return StuckWin32Fns(**kwargs)  # type: ignore[arg-type]
 

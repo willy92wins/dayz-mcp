@@ -39,6 +39,7 @@ from tests.process_lifecycle_helpers import (
     FakeLauncher,
     IDENTITY_A,
     process,
+    process_at,
     snapshot,
 )
 from tests.stuck_box_helpers import (
@@ -160,7 +161,9 @@ class StuckBoxModuleTest(unittest.TestCase):
     def test_crash_reporter_child_is_detected(self) -> None:
         fake = FakeStuckWin32()
         fake.add_process(FOREIGN_PID, GAME_PATH, CREATE_TIME)
-        fake.add_process(REPORTER_PID, r"C:\DayZ\CrashReporter.exe", CREATE_TIME + 5)
+        fake.add_process(
+            REPORTER_PID, r"C:\DayZ\CrashReporter.exe", CREATE_TIME + 5, ppid=FOREIGN_PID
+        )
         rows = [{"pid": REPORTER_PID, "ppid": FOREIGN_PID, "name": "CrashReporter.exe"}]
         result = stuck_box.detect_stuck(
             [{"pid": FOREIGN_PID, "owner": "foreign"}],
@@ -215,7 +218,9 @@ class StuckBoxModuleTest(unittest.TestCase):
     def test_close_closes_crash_reporter_children_by_wm_close_only(self) -> None:
         fake = FakeStuckWin32()
         fake.add_process(FOREIGN_PID, GAME_PATH, CREATE_TIME)
-        fake.add_process(REPORTER_PID, r"C:\DayZ\CrashReporter.exe", CREATE_TIME + 5)
+        fake.add_process(
+            REPORTER_PID, r"C:\DayZ\CrashReporter.exe", CREATE_TIME + 5, ppid=FOREIGN_PID
+        )
         fake.add_window(800, REPORTER_PID, "#32770", text="Crash Reporter")
         fake.add_dialog(FOREIGN_PID, 700)
         # WM_CLOSE ends the reporter; the fake only models one post.
@@ -503,7 +508,7 @@ class StuckBoxLifecycleTest(unittest.TestCase):
         self.assertEqual(self.fake.terminated, [])
 
     def test_managed_run_stuck_is_closed_and_retired(self) -> None:
-        record = process(MANAGED_PID, "server")
+        record = process_at(MANAGED_PID, stuck_box.iso_utc(CREATE_TIME), "server")
         run = RunRecord(
             run_id="run-stuck",
             owner_session_id=None,

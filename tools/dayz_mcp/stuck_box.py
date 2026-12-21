@@ -135,12 +135,37 @@ def is_terminal_dialog(dialog: Mapping[str, object]) -> bool:
 
 
 def _iso_to_epoch(value: object) -> float | None:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    if "." in text:
+        head, rest = text.split(".", 1)
+        digits = ""
+        suffix = rest
+        for offset, char in enumerate(rest):
+            if char.isdigit():
+                digits += char
+                continue
+            suffix = rest[offset:]
+            break
+        else:
+            suffix = ""
+        text = f"{head}.{(digits + '000000')[:6]}{suffix}"
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        return datetime.fromisoformat(text).timestamp()
     except ValueError:
         return None
+
+
+def same_creation_time(left: object, right: object) -> bool:
+    """True when two ISO creation stamps name the same instant."""
+    left_epoch = _iso_to_epoch(left)
+    right_epoch = _iso_to_epoch(right)
+    if left_epoch is not None and right_epoch is not None:
+        return abs(left_epoch - right_epoch) <= 1e-3
+    return str(left) == str(right)
 
 
 def _cap(text: object, limit: int) -> str:
@@ -170,10 +195,11 @@ def iso_utc(epoch: float) -> str:
     )
 
 
-def _identity_from_handle(handle: object, fns: "StuckWin32Fns") -> dict[str, object] | None:
+def _identity_from_handle(handle: int, fns: "StuckWin32Fns") -> dict[str, object] | None:
     try:
         create_time = fns.process_create_time(handle)
         image_path = fns.process_image_path(handle)
+        parent_pid = fns.process_parent_pid(handle)
     except Exception:
         return None
     if (
@@ -184,11 +210,19 @@ def _identity_from_handle(handle: object, fns: "StuckWin32Fns") -> dict[str, obj
         or not image_path
     ):
         return None
+    ppid = (
+        int(parent_pid)
+        if isinstance(parent_pid, int)
+        and not isinstance(parent_pid, bool)
+        and parent_pid > 0
+        else None
+    )
     return {
         "create_time": iso_utc(float(create_time)),
         "create_time_epoch": float(create_time),
         "image_path": image_path,
         "image": _image_name(image_path),
+        "parent_pid": ppid,
     }
 
 
@@ -222,6 +256,7 @@ class StuckWin32Fns:
     open_process: Callable[[int], int | None]
     process_create_time: Callable[[int], float | None]
     process_image_path: Callable[[int], str | None]
+    process_parent_pid: Callable[[int], int | None]
     terminate_process: Callable[[int], bool]
     close_handle: Callable[[int], None]
     process_alive: Callable[[int], bool]
@@ -368,6 +403,40 @@ def bind_real_win32() -> StuckWin32Fns:
             return None
         return buffer.value[: length.value] or None
 
+    ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+
+    class _ProcessBasicInformation(ctypes.Structure):
+        _fields_ = [
+            ("Reserved1", ctypes.c_void_p),
+            ("PebBaseAddress", ctypes.c_void_p),
+            ("Reserved2", ctypes.c_void_p * 2),
+            ("UniqueProcessId", ctypes.c_void_p),
+            ("InheritedFromUniqueProcessId", ctypes.c_void_p),
+        ]
+
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+
+    def process_parent_pid(handle: int) -> int | None:
+        info = _ProcessBasicInformation()
+        status = ntdll.NtQueryInformationProcess(
+            int(handle),
+            0,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+            None,
+        )
+        if status != 0:
+            return None
+        parent = int(info.InheritedFromUniqueProcessId or 0)
+        return parent if parent > 0 else None
+
     def terminate_process(handle: int) -> bool:
         return bool(kernel32.TerminateProcess(handle, 1))
 
@@ -395,6 +464,7 @@ def bind_real_win32() -> StuckWin32Fns:
         open_process=open_process,
         process_create_time=process_create_time,
         process_image_path=process_image_path,
+        process_parent_pid=process_parent_pid,
         terminate_process=terminate_process,
         close_handle=close_handle,
         process_alive=process_alive,
@@ -491,18 +561,20 @@ def crash_reporter_children(
 ) -> list[dict[str, object]]:
     """CrashReporter children of ``pid``, with identity verified.
 
-    A probe row naming a CrashReporter is not enough: the PID may already
-    belong to another image (the owner's ``DayZ_x64.exe``), or an orphan
-    reporter may have had its PPID reassigned to a healthy process.  The
-    child's own image must be a CrashReporter image and it must have been
-    created at or after its parent.  Without injected Win32 or the parent's
-    creation time nothing is attributed (fail closed).
+    The PID/PPID list only proposes candidates.  For each one the candidate's
+    handle is opened first and its PPID, creation time and image path are read
+    from that same handle: a snapshot row can outlive its process and a new
+    CrashReporter.exe can reuse the PID with another parent and another
+    creation time.  Only a handle whose PPID is ``pid`` and whose creation is
+    at or after the parent's is a child.  Without injected Win32 or the
+    parent's creation time nothing is attributed (fail closed).
     """
     if fns is None or not isinstance(parent_create_time, (int, float)):
         return []
     if isinstance(parent_create_time, bool):
         return []
     found: list[dict[str, object]] = []
+    seen: set[int] = set()
     for row in child_rows or ():
         if not isinstance(row, Mapping):
             continue
@@ -513,13 +585,27 @@ def crash_reporter_children(
         child_pid = row.get("pid")
         if not isinstance(child_pid, int) or isinstance(child_pid, bool) or child_pid <= 0:
             continue
-        ident = read_process_identity(int(child_pid), fns)
+        if child_pid in seen:
+            continue
+        handle = fns.open_process(int(child_pid))
+        if handle is None:
+            continue
+        try:
+            ident = _identity_from_handle(handle, fns)
+        finally:
+            try:
+                fns.close_handle(handle)
+            except Exception:
+                pass
         if ident is None:
+            continue
+        if ident.get("parent_pid") != int(pid):
             continue
         if not is_crash_reporter_image(ident.get("image")):
             continue
         if float(ident["create_time_epoch"]) < float(parent_create_time):
             continue
+        seen.add(child_pid)
         found.append(
             {
                 "pid": int(child_pid),
@@ -600,6 +686,17 @@ def detect_stuck(
             continue
         run_id = candidate.get("run_id")
         owner = candidate.get("owner")
+        expected_create = candidate.get("create_time")
+        if (
+            owner == "managed"
+            and isinstance(expected_create, str)
+            and expected_create
+            and not same_creation_time(ident["create_time"], expected_create)
+        ):
+            # A registered PID now belongs to another process (recycled PID):
+            # it is foreign, never attributed to the run that lost it.
+            owner = "foreign"
+            run_id = None
         stuck.append(
             {
                 "pid": pid,

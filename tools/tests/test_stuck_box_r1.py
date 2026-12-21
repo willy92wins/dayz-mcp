@@ -44,6 +44,7 @@ from tests.process_lifecycle_helpers import (
     FakeLauncher,
     IDENTITY_A,
     process,
+    process_at,
     snapshot,
 )
 
@@ -70,7 +71,7 @@ class ChildIdentityTest(unittest.TestCase):
     def test_control_a_real_reporter_child_is_still_detected(self) -> None:
         fake = FakeStuckWin32()
         fake.add_process(FOREIGN_PID, GAME_PATH, CREATE_TIME)
-        fake.add_process(REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5)
+        fake.add_process(REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5, ppid=FOREIGN_PID)
         rows = [{"pid": REPORTER_PID, "ppid": FOREIGN_PID, "name": "CrashReporter.exe"}]
         result = stuck_box.detect_stuck(
             [{"pid": FOREIGN_PID, "owner": "foreign"}],
@@ -98,7 +99,7 @@ class ChildIdentityTest(unittest.TestCase):
         fake.add_process(FOREIGN_PID, GAME_PATH, CREATE_TIME)
         # An orphan reporter whose ppid now reads this healthy DayZDiag was
         # created before it: it cannot be its child.
-        fake.add_process(REPORTER_PID, REPORTER_PATH, CREATE_TIME - 50)
+        fake.add_process(REPORTER_PID, REPORTER_PATH, CREATE_TIME - 50, ppid=FOREIGN_PID)
         rows = [{"pid": REPORTER_PID, "ppid": FOREIGN_PID, "name": "CrashReporter.exe"}]
         result = stuck_box.detect_stuck(
             [{"pid": FOREIGN_PID, "owner": "foreign"}],
@@ -111,7 +112,7 @@ class ChildIdentityTest(unittest.TestCase):
         fake = FakeStuckWin32()
         fake.add_process(FOREIGN_PID, GAME_PATH, CREATE_TIME)
         fake.add_dialog(FOREIGN_PID, 700, title="Compile error", text="boom")
-        fake.add_process(REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5)
+        fake.add_process(REPORTER_PID, REPORTER_PATH, CREATE_TIME + 5, ppid=FOREIGN_PID)
         fake.add_window(800, REPORTER_PID, "#32770", text="Crash Reporter")
 
         def reuse_reporter_pid(hwnd, msg, *_rest) -> None:
@@ -268,7 +269,7 @@ class LifecycleFixture(unittest.TestCase):
         self.fake.add_dialog(pid, hwnd, title=title, text=text)
 
     def managed_run(self, *, run_id: str = "run-lease", state: str = "RUNNING") -> RunRecord:
-        record = process(MANAGED_PID, "client")
+        record = process_at(MANAGED_PID, stuck_box.iso_utc(CREATE_TIME), "client")
         run = RunRecord(
             run_id=run_id,
             owner_session_id="A",
@@ -357,9 +358,10 @@ class LeaseOwnershipTest(LifecycleFixture):
         self.assertFalse(journal.exists())
 
     def test_lease_taken_before_the_action_blocks_the_destructive_step(self) -> None:
-        # R3 decision 2: a managed row goes through the stop_run route, which
-        # resolves the lease; another session holding the box answers run_leased.
-        record = process(MANAGED_PID, "server")
+        # R3 decision 2 + R4 decision 3: a managed row goes through the stop_run
+        # route; another session holding the box lease with an ownerless run
+        # answers box_busy and leaves nothing in the queue.
+        record = process_at(MANAGED_PID, stuck_box.iso_utc(CREATE_TIME), "server")
         run = RunRecord(
             run_id="run-stuck",
             owner_session_id=None,
@@ -381,11 +383,12 @@ class LeaseOwnershipTest(LifecycleFixture):
         self.assertIs(box["stuck"][0]["leased"], False)
         self.assertEqual(self.take_lease(), "lease-A")
         result = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=1001.0)
-        self.assertEqual(result["status"], "run_leased")
+        self.assertEqual(result["status"], "box_busy")
         self.assertEqual(self.guard.terminate_calls, [])
         self.assertEqual(self.fake.terminated, [])
         self.assertEqual(self.fake.posts, [])
         self.assertEqual(self.store.get("run-stuck").state, "RUNNING_IDLE")
+        self.assertEqual(self.coordinator.queued_session_ids(), ())
 
 
 class StuckRevalidationTest(LifecycleFixture):

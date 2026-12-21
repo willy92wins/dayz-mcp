@@ -1462,10 +1462,19 @@ def install_run_reaper(
                 except Exception as exc:  # a stuck pass never kills the reaper
                     _safe_log(f"REAPER: stuck sweep failed: {exc}")
                 else:
-                    if closed:
+                    # Only records that actually closed something: run_leased,
+                    # box_busy, deferred and the like are not closures.
+                    done = [
+                        item
+                        for item in (closed or ())
+                        if isinstance(item, dict)
+                        and isinstance(item.get("outcome"), dict)
+                        and item["outcome"].get("status") == "closed"
+                    ]
+                    if done:
                         _safe_log(
                             "REAPER: stuck processes closed "
-                            f"{[item.get('pid') for item in closed]}"
+                            f"{[item.get('pid') for item in done]}"
                         )
             if stop is not None:
                 if stop.wait(interval_s):
