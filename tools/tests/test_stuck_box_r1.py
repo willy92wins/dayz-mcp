@@ -28,7 +28,16 @@ from dayz_mcp.process_lifecycle import (
 )
 from dayz_mcp.runtime_state import RuntimePaths
 from dayz_mcp.session_coordination import SessionCoordinator
-from tests import test_stuck_box as base
+from tests.stuck_box_helpers import (
+    CREATE_TIME,
+    FakeClock,
+    FakeStuckWin32,
+    FOREIGN_PID,
+    GAME_PATH,
+    MANAGED_PID,
+    OWNER_GAME_PATH,
+    REPORTER_PID,
+)
 from tests.process_lifecycle_helpers import (
     AuditSink,
     FakeGuard,
@@ -38,17 +47,9 @@ from tests.process_lifecycle_helpers import (
     snapshot,
 )
 
-FOREIGN_PID = base.FOREIGN_PID
 FOREIGN_PID_B = 4343
 FOREIGN_PID_C = 4444
-MANAGED_PID = base.MANAGED_PID
-REPORTER_PID = base.REPORTER_PID
-GAME_PATH = base.GAME_PATH
-OWNER_GAME_PATH = base.OWNER_GAME_PATH
 REPORTER_PATH = r"C:\DayZ\CrashReporter.exe"
-CREATE_TIME = base.CREATE_TIME
-FakeStuckWin32 = base.FakeStuckWin32
-FakeClock = base.FakeClock
 
 
 def _entry(pid: int = FOREIGN_PID, reason: str = "engine_dialog") -> dict[str, object]:

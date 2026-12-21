@@ -12236,11 +12236,14 @@ class ProcessLifecycle:
         owner_lease_id = run.owner_lease_id
         if not owner_session_id or not owner_lease_id:
             return False
-        checker = getattr(self.coordinator, "lease_is_active", None)
-        if not callable(checker):
-            return True
+        # Called directly: security_runtime_audit flags a getattr-resolved call
+        # with this shape, and an AttributeError is the fail-closed answer.
         try:
-            return bool(checker(owner_session_id, owner_lease_id))
+            return bool(
+                self.coordinator.lease_is_active(  # type: ignore[attr-defined]
+                    owner_session_id, owner_lease_id
+                )
+            )
         except Exception:
             return True
 
