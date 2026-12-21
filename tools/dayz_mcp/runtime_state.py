@@ -398,6 +398,10 @@ class JsonlAuditWriter:
                             continue
                         if self._canonical_core(existing) != wanted_core:
                             raise ValueError("audit_event_id_conflict")
+                        # The row may come from a writer that died after its
+                        # write and before its flush. Confirming it is only
+                        # safe once the file that holds it is on disk.
+                        _sync_audit_file(path)
                         return True
                 self._append_payload_locked(payload)
         return True
@@ -660,6 +664,16 @@ def _settle_audit_tail(path: Path) -> int:
         os.ftruncate(descriptor, keep)
         os.fsync(descriptor)
         return keep
+    finally:
+        os.close(descriptor)
+
+
+def _sync_audit_file(path: Path) -> None:
+    """Flush an audit file to disk without changing a byte of it."""
+
+    descriptor = _open_pinned_audit_file(path, create=False)
+    try:
+        os.fsync(descriptor)
     finally:
         os.close(descriptor)
 

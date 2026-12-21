@@ -8,6 +8,8 @@ append has to keep and what it adds:
 - a row costs its own bytes, whatever the size of the file;
 - the bytes on disk, the rotation rule, the flush to disk and the refusal of a
   reparse point are the ones the rewriting writer had;
+- a repeated write_once confirms a row only after flushing the file that holds
+  it, whether that file is the log or one of its backups;
 - a row is written whole or not at all, also when the write or the flush fails;
 - a row that a dead writer left half-written is set aside before anything else,
   so it neither swallows the next row, nor reaches a backup, nor poisons
@@ -568,6 +570,79 @@ class AuditAppendSafetyTest(unittest.TestCase):
             self.assertEqual(outside.read_bytes(), b"outside-evidence\n")
             self.assertEqual(writer.current_path.read_bytes(), seed)
             self.assertEqual(_torn_sidecars(writer), [])
+
+
+class AuditDedupeDurabilityTest(unittest.TestCase):
+    """A repeated write_once confirms a row only once the file holding it is on
+    disk. A harness that dies between its write and its flush leaves a whole
+    row that is not yet flushed; the retry that finds it flushes it, whether
+    the row is still in the log or has already been rotated into a backup."""
+
+    @staticmethod
+    def _writing_fsyncs(
+        flushed: list[tuple[int, int, int]],
+    ) -> Any:
+        real_fsync = os.fsync
+
+        def record(descriptor: int) -> None:
+            value = os.fstat(descriptor)
+            flushed.append((value.st_dev, value.st_ino, value.st_size))
+            real_fsync(descriptor)
+
+        return patch.object(os, "fsync", record)
+
+    def test_a_repeated_write_once_flushes_the_current_file(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            writer = _writer(temp_dir)
+            self.assertTrue(writer.write_once("fault-1:repaired", _event(8)))
+            flushed: list[tuple[int, int, int]] = []
+
+            with self._writing_fsyncs(flushed):
+                self.assertTrue(writer.write_once("fault-1:repaired", _event(8)))
+
+            after = os.stat(writer.current_path)
+            self.assertIn((after.st_dev, after.st_ino, after.st_size), flushed)
+
+    def test_a_repeated_write_once_flushes_the_backup_that_holds_the_row(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as temp_dir:
+            writer = _writer(temp_dir)
+            self.assertTrue(writer.write_once("fault-1:repaired", _event(8)))
+            row = _row(_event(8, event_id="fault-1:repaired"))
+            backup = Path(f"{writer.current_path}.1")
+            with patch.object(runtime_state, "AUDIT_MAX_BYTES", len(row) + 1):
+                self.assertTrue(writer.write(_event(9)))
+            self.assertEqual(backup.read_bytes(), row)
+            flushed: list[tuple[int, int, int]] = []
+
+            with self._writing_fsyncs(flushed):
+                self.assertTrue(writer.write_once("fault-1:repaired", _event(8)))
+
+            after = os.stat(backup)
+            self.assertIn((after.st_dev, after.st_ino, after.st_size), flushed)
+
+    def test_a_failed_flush_of_a_confirmed_row_is_raised_and_changes_nothing(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as temp_dir:
+            writer = _writer(temp_dir)
+            self.assertTrue(writer.write_once("fault-1:repaired", _event(8)))
+            before = writer.current_path.read_bytes()
+            was = os.stat(writer.current_path)
+
+            with patch.object(
+                os, "fsync", side_effect=OSError("simulated fsync failure")
+            ):
+                with self.assertRaisesRegex(OSError, "simulated fsync failure"):
+                    writer.write_once("fault-1:repaired", _event(8))
+
+            self.assertEqual(writer.current_path.read_bytes(), before)
+            now = os.stat(writer.current_path)
+            self.assertEqual(
+                (now.st_dev, now.st_ino, now.st_size),
+                (was.st_dev, was.st_ino, was.st_size),
+            )
 
 
 class AuditHardLinkTest(unittest.TestCase):
