@@ -1761,6 +1761,7 @@ def _foreign_registration_roles(
     ours: dict[str, set[RegistrationSpec | None]],
     *,
     added: Collection[str] = frozenset(),
+    remove_intent: frozenset[str] | None = None,
 ) -> set[str]:
     """Roles whose live entry is neither the previous one nor one we wrote.
 
@@ -1774,12 +1775,21 @@ def _foreign_registration_roles(
     that add has returned (``added``) the transaction saw its own spec in
     place, so an entry that is gone afterwards was removed by another writer:
     putting the previous registration back would undo that removal (#543 P1).
+
+    #570 P1: a role whose deletion this transaction recorded in the journal
+    before invoking the client CLI (``remove_intent``) is ours while its add
+    has not returned, even if the CLI failed or timed out after deleting the
+    entry. Only a missing role without our recorded intention is a foreign
+    removal.
     """
     foreign: set[str] = set()
     for role in roles:
         current = provider.get(role)
         if current is None:
-            if role in added and previous[role] is not None:
+            if previous[role] is not None and (
+                role in added
+                or (remove_intent is not None and role not in remove_intent)
+            ):
                 foreign.add(role)
             continue
         if current == previous[role] or current in ours.get(role, set()):
@@ -1796,6 +1806,7 @@ def _rollback_registrations(
     ours: dict[str, set[RegistrationSpec | None]] | None = None,
     preserved: set[str] | frozenset[str] = frozenset(),
     added: Collection[str] = frozenset(),
+    remove_intent: frozenset[str] | None = None,
 ) -> set[str]:
     roles = tuple(role for role in ("CLAUDE", "CODEX") if role in previous)
     newly_preserved: set[str] = set()
@@ -1805,9 +1816,13 @@ def _rollback_registrations(
         current = provider.get(role)
         if current == previous[role]:
             continue
-        if current is None and role in added and previous[role] is not None:
+        if current is None and previous[role] is not None and (
+            role in added
+            or (remove_intent is not None and role not in remove_intent)
+        ):
             # #543 P1: our own add returned for this role, so a missing entry
             # was removed by another writer after that: preserve the removal.
+            # #570 P1: a role with no recorded deletion intention is the same.
             newly_preserved.add(role)
             continue
         if ours is not None and not (current is None or current in ours.get(role, set())):
@@ -2107,6 +2122,7 @@ def _load_registration_manifest(
     frozenset[str],
     tuple[str, ...],
     bool,
+    frozenset[str] | None,
 ] | None:
     published, pending, staging = _registration_publication_paths(journal)
     # Check all slots without following symlinks. Regular staging is never
@@ -2163,6 +2179,7 @@ def _load_registration_manifest(
             "host_journal",
             "preserved",
             "previous",
+            "remove_intent",
             "rollback_removed",
             "schema",
             "server_name",
@@ -2206,6 +2223,17 @@ def _load_registration_manifest(
         or set(raw_removed) & set(raw_preserved)
     ):
         raise RegistrationTransactionError("registration_journal_invalid")
+    # #570 P1: optional and only written by this installer version. A journal
+    # of the previous version has no key and stays readable; None keeps the
+    # old semantics (a missing entry is ours until our add returns).
+    raw_intent = value.get("remove_intent")
+    if raw_intent is not None and (
+        not isinstance(raw_intent, list)
+        or any(role not in roles for role in raw_intent)
+        or len(set(raw_intent)) != len(raw_intent)
+    ):
+        raise RegistrationTransactionError("registration_journal_invalid")
+    remove_intent = frozenset(raw_intent) if raw_intent is not None else None
     raw_attempt = value.get("attempt")
     if raw_attempt is not None and (
         not isinstance(raw_attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", raw_attempt)
@@ -2254,6 +2282,7 @@ def _load_registration_manifest(
         frozenset(raw_removed),
         tuple(raw_snapshots),
         rollback_completed,
+        remove_intent,
     )
 
 
@@ -3058,6 +3087,11 @@ def _recover_registration_journal(
     ) = loaded
     snapshot_roles: tuple[str, ...] = tuple(loaded_rest[0]) if loaded_rest else ()
     rollback_completed = bool(loaded_rest[1]) if len(loaded_rest) > 1 else False
+    # #570 P1: None for a journal of the previous version (no key).
+    raw_remove_intent = loaded_rest[2] if len(loaded_rest) > 2 else None
+    remove_intent = (
+        raw_remove_intent if isinstance(raw_remove_intent, frozenset) else None
+    )
     # A role recorded as preserved holds another writer's entry that the
     # rollback decided to keep: recovery never restores over it.
     previous = {
@@ -3112,7 +3146,13 @@ def _recover_registration_journal(
         _fsync_dir_posix(journal)
     if desired is not None:
         ours = {role: {desired[role]} for role in previous if role in desired}
-        if _foreign_registration_roles(provider, tuple(previous), previous, ours):
+        if _foreign_registration_roles(
+            provider,
+            tuple(previous),
+            previous,
+            ours,
+            remove_intent=remove_intent,
+        ):
             # Another writer's entry: keep it and keep the journal, so nothing
             # restores the previous spec over it (fix-forward #465 round 2).
             raise _with_remedy(
@@ -3341,6 +3381,14 @@ def _register_transaction_locked(
             # host-config transaction reports the actual read failure later.
             continue
     snapshot_roles = tuple(sorted(host_snapshots))
+    # #570 P1: record the intention to delete each existing registration
+    # before invoking any client CLI. A CLI timeout that deleted the entry,
+    # or a crash cut inside the removal, is then known to be ours (rollback
+    # and recovery restore the previous entry and the snapshot) instead of a
+    # foreign removal to preserve.
+    remove_intent = frozenset(
+        role for role in roles if previous.get(role) is not None
+    )
     try:
         # The snapshots go into the journal before the manifest that names
         # them, so a failed rollback write or a crash still lets the next run
@@ -3364,6 +3412,7 @@ def _register_transaction_locked(
                 "previous": {
                     role: _registration_spec_payload(previous[role]) for role in roles
                 },
+                "remove_intent": sorted(remove_intent),
                 "attempt": attempt,
                 "schema": _REGISTRATION_JOURNAL_SCHEMA,
                 "server_name": server_name,
@@ -3372,8 +3421,10 @@ def _register_transaction_locked(
         )
         for role in roles:
             if previous[role] is not None:
-                provider.remove(role)
+                # Owned before the CLI runs: touched so the rollback restores
+                # it even when remove() raises after deleting the entry.
                 touched.add(role)
+                provider.remove(role)
         for role in roles:
             touched.add(role)
             provider.add(role, desired[role])
@@ -3426,6 +3477,7 @@ def _register_transaction_locked(
                 previous,
                 ours,
                 added=added,
+                remove_intent=remove_intent,
             )
             # Record the decision before acting on it, so a crash during
             # this rollback is recovered the same way (Sol P1-3).
@@ -3441,6 +3493,7 @@ def _register_transaction_locked(
                 previous,
                 ours,
                 added=added,
+                remove_intent=remove_intent,
             )
             if current_preserved != preserved:
                 preserved = current_preserved
@@ -3452,6 +3505,7 @@ def _register_transaction_locked(
                 ours=ours,
                 preserved=preserved,
                 added=added,
+                remove_intent=remove_intent,
             )
             if newly_preserved:
                 preserved |= newly_preserved

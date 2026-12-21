@@ -1283,6 +1283,91 @@ class _CliConfigCase(unittest.TestCase):
             parsed["mcp_servers"]["foreign-server"]["command"], "/bin/true"
         )
 
+    # -- Sol round 3 P1s: own remove, recovery completion, Codex merge ----
+
+    def test_p1_own_remove_timeout_is_not_a_foreign_removal(self) -> None:
+        import install_mcp
+
+        document = json.loads(self.claude.read_bytes())
+        document["mcpServers"]["dayz-mcp"]["startup_timeout_sec"] = 30
+        self.claude.write_bytes(_document_bytes(document))
+        snapshot_entry = document["mcpServers"]["dayz-mcp"]
+
+        real_remove = SameFileProvider.remove
+        state = {"removed": False, "intent": None}
+
+        def remove_then_timeout(provider, role):
+            manifest_path = self.journal / "manifest.json"
+            if manifest_path.exists():
+                state["intent"] = json.loads(manifest_path.read_bytes()).get(
+                    "remove_intent"
+                )
+            real_remove(provider, role)
+            if not state["removed"]:
+                state["removed"] = True
+                raise TimeoutError("mcp remove timed out after deleting the entry")
+
+        with patch.object(SameFileProvider, "remove", remove_then_timeout):
+            with self.assertRaisesRegex(
+                install_mcp.InstallerExecutionError,
+                "^registration_transaction_failed$",
+            ):
+                self._register(
+                    host_configs=(self.claude,), host_journal_root=self.host_journal
+                )
+        self.assertTrue(state["removed"])
+        # The intention to delete was in the journal before the CLI ran.
+        self.assertEqual(state["intent"], ["CLAUDE"])
+        # The removal is ours: the previous entry and the snapshot come back.
+        self.assertEqual(self._entry(), snapshot_entry)
+        self.assertFalse(self.journal.exists())
+
+        with patch.object(install_mcp, "apply_host_timeouts", lambda *a, **k: None):
+            self._register(
+                host_configs=(self.claude,), host_journal_root=self.host_journal
+            )
+        self.assertEqual(self._entry()["command"], str(Path("/opt/new/bin/python")))
+        self.assertFalse(self.journal.exists())
+
+    def test_p1_a_journal_of_the_previous_version_still_loads(self) -> None:
+        import install_mcp
+
+        manifest = {
+            "attempt": "a" * 32,
+            "config_snapshots": [],
+            "desired": {
+                "CLAUDE": {
+                    "arguments": ["-m", "dayz_mcp", "--client"],
+                    "command": "/opt/new/bin/python",
+                }
+            },
+            "host_configs": None,
+            "host_journal": None,
+            "preserved": [],
+            "previous": {
+                "CLAUDE": {
+                    "arguments": ["-m", "dayz_mcp", "--client"],
+                    "command": "/opt/venv/bin/python",
+                }
+            },
+            "rollback_removed": [],
+            "schema": 1,
+            "server_name": "dayz-mcp",
+            "status": "prepared",
+        }
+        self.journal.mkdir(parents=True)
+        (self.journal / "manifest.json").write_bytes(
+            (json.dumps(manifest, sort_keys=True) + "\n").encode("utf-8")
+        )
+        loaded = install_mcp._load_registration_manifest(self.journal)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        previous = loaded[0]["CLAUDE"]
+        self.assertIsNotNone(previous)
+        assert previous is not None
+        self.assertEqual(previous.command, Path("/opt/venv/bin/python"))
+        self.assertIsNone(loaded[11])
+
     # -- Dual client: one file conflicts, the other keeps its snapshot -----
 
     @unittest.skipUnless(POSIX, "the POSIX host-config transaction")
