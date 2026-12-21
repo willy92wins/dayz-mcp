@@ -97,6 +97,19 @@ def legacy_process(pid: int, role: str = "client") -> ProcessRecord:
     )
 
 
+def process_at(pid: int, creation_time_utc: str, role: str = "client") -> ProcessRecord:
+    """ProcessRecord with an explicit creation stamp (for Win32 identity matches)."""
+    template = process(pid, role)
+    return ProcessRecord(
+        pid,
+        creation_time_utc,
+        template.executable_sha256,
+        template.command_line_sha256,
+        role,
+        identity_scheme=template.identity_scheme,
+    )
+
+
 def snapshot(record: ProcessRecord) -> dict[str, object]:
     return {
         "pid": record.pid,

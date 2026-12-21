@@ -31,7 +31,7 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable
 
-from dayz_mcp import core, input_activity, launch_focus, orphan_guard, wmi_host
+from dayz_mcp import core, input_activity, launch_focus, orphan_guard, stuck_box, wmi_host
 from dayz_mcp.daemon_contract import build_daemon_argv, daemon_runtime_cwd
 from dayz_mcp.identity_migration import (
     RunsBackupGateError,
@@ -75,6 +75,49 @@ _CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 # How often the daemon retires runs whose processes are all confirmed dead, so a
 # crashed DayZ never permanently blocks the box (latency of auto-heal, not correctness).
 REAP_INTERVAL_S = 30.0
+def _stuck_candidates_probe() -> dict[str, object]:
+    """The stuck detector's own process scan (candidate image patterns)."""
+    entries = orphan_guard._snapshot_all_process_entries()
+    if entries is None:
+        return {"known": False, "processes": []}
+    return {"known": True, "processes": stuck_box.stuck_candidate_rows(entries)}
+
+
+def _stuck_children_probe() -> dict[str, object]:
+    """The stuck detector's own CrashReporter* child scan with parent pid."""
+    entries = orphan_guard._snapshot_all_process_entries_with_parent()
+    if entries is None:
+        return {"known": False, "processes": []}
+    return {
+        "known": True,
+        "processes": stuck_box.crash_reporter_child_rows(entries),
+    }
+
+
+def _box_name_probes() -> dict[str, object]:
+    """Name-based box probes for the lifecycle.
+
+    Admission, stop and reap keep the exact image names of main.  The stuck
+    detector needs DayZServer*_x64.exe (retail/QA builds) and CrashReporter*.exe,
+    so it gets its own separate probes.
+    """
+    # fb-20260904-114520-6927: a dedicated server that has not bound its port
+    # yet is only visible by name, so the name probe lists it too.
+    diag_probe=lambda: orphan_guard.snapshot_processes_by_name(
+        # Off Windows the dedicated server is the native DayZServer binary.
+        ["DayZDiag_x64.exe", "DayZServer_x64.exe", *(() if os.name == "nt" else ("DayZServer",))]
+    )
+    child_probe=lambda: orphan_guard.snapshot_processes_with_parent(
+        ["CrashReporter.exe"]
+    )
+    return {
+        "diag_probe": diag_probe,
+        "child_probe": child_probe,
+        "stuck_probe": _stuck_candidates_probe,
+        "stuck_child_probe": _stuck_children_probe,
+    }
+
+
 DAEMON_STARTUP_CONTENDED = 75
 # fb-20260823-040320-8575: the interpreter is not <tools>/.venv-mcp/Scripts/
 # python.exe. 78 is EX_CONFIG in sysexits.h, as 75 above is EX_TEMPFAIL. The
@@ -951,18 +994,12 @@ def _activate_server_coordination(
         audit=audit_writer.write,
         guard=guard,
         retail_probe=orphan_guard.snapshot_retail_processes,
-        # fb-20260904-114520-6927: a dedicated server that has not bound its
-        # port yet is only visible by name, so the name probe lists it too.
-        diag_probe=lambda: orphan_guard.snapshot_processes_by_name(
-            # Off Windows the dedicated server is the native DayZServer binary.
-            ["DayZDiag_x64.exe", "DayZServer_x64.exe", *(() if os.name == "nt" else ("DayZServer",))]
-        ),
+        # Ordinary scans keep the exact names of main; the stuck detector has
+        # its own wildcard probes in _box_name_probes().
+        **_box_name_probes(),
         # fb-20260904-114520-6927: the socket table is the second witness of
         # the box; a DayZ image holding a UDP port occupies it without a run.
         port_probe=orphan_guard.snapshot_udp_port_holders,
-        child_probe=lambda: orphan_guard.snapshot_processes_with_parent(
-            ["CrashReporter.exe"]
-        ),
         # fb-20261103-194855-5394: a DayZ of another install does not hold the
         # reap of a run here.
         image_path_of=orphan_guard.full_image_path_of,
@@ -980,6 +1017,8 @@ def _activate_server_coordination(
         bridge_probe=_lifecycle_bridge_probe(state),
         daemon_generation=daemon_generation,
         focus_fns=_launch_focus_fns(),
+        # Windows only: detect and close a stuck DayZ (dialog, hang, reporter).
+        stuck_fns=stuck_box.real_win32(),
     )
     if recovered_lifecycle_fault is None:
         # fb-20260904-200821-dae1 part 2 (A1-F7): first, so a process the
@@ -1383,9 +1422,17 @@ def install_run_reaper(
     never kills the reaper.
     ``stop`` and ``interval_s`` are injectable for deterministic tests."""
 
+    def _safe_log(message: str) -> None:
+        # A failing log sink must never end the reaper thread.
+        try:
+            log(message)
+        except Exception:
+            pass
+
     def _loop() -> None:
         while stop is None or not stop.is_set():
             took: list[str] = []
+            reaped: list[str] = []
             try:
                 reaped = lifecycle.reap_dead_runs()
                 took = list(reaped or [])
@@ -1396,18 +1443,39 @@ def install_run_reaper(
                 if callable(refresh):
                     refresh()
             except Exception as exc:  # never let a bad pass kill the reaper thread
-                log(f"REAPER: pass failed: {exc}")
+                _safe_log(f"REAPER: pass failed: {exc}")
                 reaped = []
             if reaped:
-                log(f"REAPER: retired dead runs {reaped}")
+                _safe_log(f"REAPER: retired dead runs {reaped}")
             if took:
                 # Out of the try: what fails after the reap does not keep the lease.
-                _expire_ended_leases(lifecycle, log)
+                _expire_ended_leases(lifecycle, _safe_log)
             if on_tick is not None:
                 try:
                     on_tick()
                 except Exception as exc:  # b01b: a repair tick never kills the reaper
-                    log(f"REAPER: repair tick failed: {exc}")
+                    _safe_log(f"REAPER: repair tick failed: {exc}")
+            sweep = getattr(lifecycle, "sweep_stuck_processes", None)
+            if callable(sweep):
+                try:
+                    closed = sweep()
+                except Exception as exc:  # a stuck pass never kills the reaper
+                    _safe_log(f"REAPER: stuck sweep failed: {exc}")
+                else:
+                    # Only records that actually closed something: managed_run,
+                    # deferred and the like are not closures.
+                    done = [
+                        item
+                        for item in (closed or ())
+                        if isinstance(item, dict)
+                        and isinstance(item.get("outcome"), dict)
+                        and item["outcome"].get("status") == "closed"
+                    ]
+                    if done:
+                        _safe_log(
+                            "REAPER: stuck processes closed "
+                            f"{[item.get('pid') for item in done]}"
+                        )
             if stop is not None:
                 if stop.wait(interval_s):
                     return

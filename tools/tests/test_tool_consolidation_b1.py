@@ -68,6 +68,7 @@ EXPECTED_TOOLS = frozenset(
         "dayz_test_foreground",
         "dayz_test_run",
         "dayz_test_stop",
+        "dayz_test_unstick",
         "dev_free_camera_set",
         "engine_set",
         "entities_query",
@@ -229,8 +230,8 @@ class ToolSurfaceTest(unittest.TestCase):
         )
         cls.tools = {tool.name: tool for tool in app._tool_manager.list_tools()}
 
-    def test_build_app_registers_exactly_the_103_tools(self) -> None:
-        self.assertEqual(len(EXPECTED_TOOLS), 103)
+    def test_build_app_registers_exactly_the_104_tools(self) -> None:
+        self.assertEqual(len(EXPECTED_TOOLS), 104)
         self.assertEqual(set(self.tools), EXPECTED_TOOLS)
         self.assertEqual(REMOVED_TOOLS & set(self.tools), set())
 
