@@ -1766,7 +1766,9 @@ def _verify_app(stream: BinaryIO, source_bytes: dict[str, bytes]) -> None:
         stream.seek(0)
 
 
-def load_verified_bundle(opened_launcher: object) -> VerifiedNativeBundle:
+def load_verified_bundle(
+    opened_launcher: object, *, record_signers: bool = True
+) -> VerifiedNativeBundle:
     if os.name != "nt" and type(opened_launcher).__name__ == "LinuxOpenedLauncher":
         # No signed PE outside Windows: launcher_registry opened the installed
         # Linux bundle (same app.pyz and policy documents); linux_launcher
@@ -2033,14 +2035,17 @@ def load_verified_bundle(opened_launcher: object) -> VerifiedNativeBundle:
         # effort by contract: the journal never decides whether a bundle loads.
         # One journal per tools tree (1213): the row belongs to THIS tree's
         # manifest, so a refresh must never land in the shared global journal.
-        try:
-            refresh_signer_journal(
-                manifest_sha256,
-                [str(item["path"]) for item in entries if item["kind"] == "external"],
-                path=signer_journal_path(launcher_tools_root(root)),
-            )
-        except Exception:
-            pass
+        # record_signers=False is the strictly read-only probe (setup): it
+        # verifies the same closure and writes nothing.
+        if record_signers:
+            try:
+                refresh_signer_journal(
+                    manifest_sha256,
+                    [str(item["path"]) for item in entries if item["kind"] == "external"],
+                    path=signer_journal_path(launcher_tools_root(root)),
+                )
+            except Exception:
+                pass
         return VerifiedNativeBundle(
             sealed_policies,
             manifest_sha256,

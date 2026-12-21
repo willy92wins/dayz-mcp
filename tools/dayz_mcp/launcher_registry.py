@@ -425,6 +425,23 @@ async def open_approved_launcher_async(
         opened.close()
 
 
+def read_approved_launcher(launcher_id: str) -> _OpenedLauncher:
+    """Open an approved launcher without taking or creating the registry lock.
+
+    Read-only query for informational probes (setup): it never creates
+    ``approved-launchers.lock`` beside the package and holds no lock. The
+    canonical registry read still checks the file identity before and after
+    (_read_canonical_registry), so a concurrent replace fails validation
+    instead of certifying a torn file. Callers that act on the launcher use
+    open_approved_launcher, which holds the shared lock while they do.
+    """
+    if os.name != "nt":
+        return _open_linux_launcher(launcher_id)
+    validated = _validate_id(launcher_id)
+    approved = _read_canonical_registry()
+    return _open_from_approved(approved, validated)
+
+
 def try_open_approved_launcher(launcher_id: str) -> _OpenedLauncher:
     """Open without waiting for the registry lock (A3 FIX 5).
 
