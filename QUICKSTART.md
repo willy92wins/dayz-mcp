@@ -48,6 +48,12 @@ $ClientProfiles = "<client profiles>".TrimEnd('\'); if ($ClientProfiles -match '
 It checks the Workshop PBO against the wheel's `VERSION.json`, writes
 `dayz_mcp.json` into both folders, pins the native CLIs and registers the server.
 Its JSON returns `mod_arg`, `server_profiles_arg` and `client_profiles_arg`.
+It also returns `stdio_entry` (`name`, `command`, `args` and the ready-to-paste
+`mcpServers` fragment) for MCP clients other than Claude Code and Codex such as
+Cursor or Cline: the process is the one setup registered, and its args carry the
+keyfile path, never the key. Setup still requires a supported client
+(`installer_no_clients` otherwise), so the entry adds another client on a machine
+that already has one.
 It also returns the informational `dayz_test_run` object (`ready`,
 `prerequisites` with `ok`/`path`/`remedy` and `error` when a probe timed out
 or failed, `missing`, `next_steps`, `policy`); those checks run under a 10 s
@@ -224,6 +230,10 @@ this on its own.
 (`claude mcp remove -s user dayz-mcp`, `codex mcp remove dayz-mcp`; a named
 instance uses its own name) or put back the registration you had before, then
 run the install again: it releases that attempt's journals and registers.
+If another program edits a *different* key of the same config file while the
+installer writes the tool timeouts, that edit is kept too and the run stops
+with `registration_host_config_foreign_edit`; nothing was overwritten and no
+journal is left, so simply run the install again.
 `registration_recovery_conflict` means an interrupted run left a journal that
 no longer matches the files or the registration, and nothing was overwritten.
 Its remedy says which case applies: remove the changed entry and put back the

@@ -165,7 +165,8 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         # inventory_give, ui_menu_set and world_spawn).
         # + 2 from #547 (weapon_load ammo/timeout_s; uid and magazine are
         # strings, not in this census).
-        self.assertEqual(len(rows), 240)
+        # + 1 from dayz_test_unstick pid (StrictInt | None).
+        self.assertEqual(len(rows), 241)
         self.assertIn(("loot_los_cone", "radius_m", "float"), rows)
         self.assertIn(("loot_los_cone", "half_yaw_deg", "float"), rows)
         self.assertIn(("loot_los_cone", "timeout_s", "float"), rows)
@@ -271,6 +272,7 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("dayz_test_run", "client_start_budget_s", "float"), rows)
         self.assertIn(("dayz_test_close", "graceful_timeout_s", "float"), rows)
         self.assertIn(("dayz_test_foreground", "hold_s", "float"), rows)
+        self.assertIn(("dayz_test_unstick", "pid", "int"), rows)
         self.assertIn(("inventory_give", "pos", "vector"), rows)
         self.assertIn(("inventory_give", "object_id", "int"), rows)
         self.assertIn(("inventory_give", "timeout_s", "float"), rows)

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Iterator
 
 from dayz_mcp import accredited_daemon_transport as transport
-from dayz_mcp import daemon_credential, host_config, window_foreground
+from dayz_mcp import daemon_credential, host_config, stuck_box, window_foreground
 from dayz_mcp.daemon_policy_contract import AccreditedDaemonPolicy
 from dayz_mcp.session_coordination import public_audit_stage, validate_ticket_priority
 
@@ -640,6 +640,17 @@ class ControlClient:
         if isinstance(token, str) and token:
             payload["lease_token"] = token
         return await self._session_call("/lifecycle/reap", payload)
+
+    async def lifecycle_unstick(self, pid: int | None = None) -> dict[str, object]:
+        """Close a stuck DayZ process now. No lease: read-only identity check."""
+        payload: dict[str, object] = {}
+        if pid is not None:
+            payload["pid"] = pid
+        return await self._session_call(
+            "/lifecycle/unstick",
+            payload,
+            timeout_s=stuck_box.UNSTICK_CLIENT_TIMEOUT_S,
+        )
 
     async def renew_native_launcher(
         self,

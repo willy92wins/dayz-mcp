@@ -397,12 +397,6 @@ def daemon_startup_election(paths: RuntimePaths) -> Iterator[bool]:
         named = _assert_regular_path(lock_path, "daemon_startup_lock_unavailable")
         if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
             raise RunsBackupGateError("daemon_startup_lock_unavailable")
-        if opened.st_size == 0:
-            if os.write(descriptor, b"\0") != 1:
-                raise OSError("short_lock_write")
-            os.fsync(descriptor)
-            if os.fstat(descriptor).st_size < 1:
-                raise OSError("short_lock_write")
         os.lseek(descriptor, 0, os.SEEK_SET)
         try:
             byte_lock.try_lock(descriptor, 0)
@@ -412,6 +406,16 @@ def daemon_startup_election(paths: RuntimePaths) -> Iterator[bool]:
                 yield False
                 return
             raise RunsBackupGateError("daemon_startup_lock_unavailable") from error
+        # The first byte is written only with the lock held. A candidate that
+        # found the file empty while another one took its byte loses above;
+        # writing first, Windows would refuse its write and it would fail
+        # instead. The size from before the lock may be stale: measure again.
+        if os.fstat(descriptor).st_size == 0:
+            if os.write(descriptor, b"\0") != 1:
+                raise OSError("short_lock_write")
+            os.fsync(descriptor)
+            if os.fstat(descriptor).st_size < 1:
+                raise OSError("short_lock_write")
         named = _assert_regular_path(lock_path, "daemon_startup_lock_unavailable")
         if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
             raise RunsBackupGateError("daemon_startup_lock_unavailable")

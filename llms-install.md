@@ -64,7 +64,9 @@ What each piece is:
 
 ## Reading the setup result
 
-`setup --json` prints one JSON object. With `ok` true, `mod_arg` is the `-mod=` argument for the server and the client, `server_profiles_arg` and `client_profiles_arg` are their `-profiles=` arguments, and `item`, `version`, `port`, `keyfile`, `python`, `server_name` and `registered` report what it wrote and where. Give the person `mod_arg` and `server_profiles_arg` for the server, and `mod_arg` and `client_profiles_arg` for the client. The success object also carries `dayz_test_run`, described next.
+`setup --json` prints one JSON object. With `ok` true, `mod_arg` is the `-mod=` argument for the server and the client, `server_profiles_arg` and `client_profiles_arg` are their `-profiles=` arguments, and `item`, `version`, `port`, `keyfile`, `python`, `server_name` and `registered` report what it wrote and where. Give the person `mod_arg` and `server_profiles_arg` for the server, and `mod_arg` and `client_profiles_arg` for the client. The success object also carries `dayz_test_run` and `stdio_entry`, described next.
+
+With `ok` true, `stdio_entry` tells you which stdio process to add in an MCP client that is neither Claude Code nor Codex (Cursor, Cline and similar): `{"name": <server_name>, "command": <venv python>, "args": [...], "mcpServers": {<server_name>: {"command": ..., "args": [...]}}}`. `mcpServers` is the fragment to paste in the common client format (no `env`; the args carry the `--keyfile` path, never the key). The arguments are the ones setup registered for a supported client on this host. `setup` still requires a supported client: with neither Claude Code nor Codex it fails with `installer_no_clients`, so `stdio_entry` is for adding another client on a machine that already has one. The error JSON never carries `stdio_entry`.
 
 With `ok` true, `dayz_test_run` is an informational report of what `dayz_test_run` would still need on this host. It never changes `ok`, never makes setup fail, and writes nothing unless you pass the project flags:
 
