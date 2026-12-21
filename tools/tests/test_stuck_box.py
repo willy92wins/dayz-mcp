@@ -187,15 +187,9 @@ class StuckBoxModuleTest(unittest.TestCase):
         fake.add_window(720, FOREIGN_PID, "DayZ")
         clock = FakeClock()
         fns = fake.as_fns()
-        entry = {
-            "pid": FOREIGN_PID,
-            "create_time": stuck_box.iso_utc(CREATE_TIME),
-            "image_path": GAME_PATH,
-            "image": "DayZDiag_x64.exe",
-            "reason": "engine_dialog",
-            "owner": "foreign",
-            "run_id": None,
-        }
+        entry = stuck_box.detect_stuck(
+            [{"pid": FOREIGN_PID, "owner": "foreign"}], fns=fns
+        )["stuck"][0]
         outcome = stuck_box.close_stuck_process(
             entry,
             fns=fns,
@@ -233,19 +227,14 @@ class StuckBoxModuleTest(unittest.TestCase):
             else None
         )
         clock = FakeClock()
-        entry = {
-            "pid": FOREIGN_PID,
-            "create_time": stuck_box.iso_utc(CREATE_TIME),
-            "image_path": GAME_PATH,
-            "image": "DayZDiag_x64.exe",
-            "reason": "engine_dialog",
-            "owner": "foreign",
-            "run_id": None,
-        }
+        entry = stuck_box.detect_stuck(
+            [{"pid": FOREIGN_PID, "owner": "foreign"}],
+            child_rows=[{"pid": REPORTER_PID, "ppid": FOREIGN_PID, "name": "CrashReporter.exe"}],
+            fns=fake.as_fns(),
+        )["stuck"][0]
         outcome = stuck_box.close_stuck_process(
             entry,
             fns=fake.as_fns(),
-            child_rows=[{"pid": REPORTER_PID, "ppid": FOREIGN_PID, "name": "CrashReporter.exe"}],
             wait_s=1.0,
             poll_s=0.5,
             sleep=clock.sleep,
@@ -273,15 +262,9 @@ class StuckBoxModuleTest(unittest.TestCase):
 
         fake.on_post.append(lambda *_args: change())
         clock = FakeClock()
-        entry = {
-            "pid": FOREIGN_PID,
-            "create_time": stuck_box.iso_utc(CREATE_TIME),
-            "image_path": GAME_PATH,
-            "image": "DayZDiag_x64.exe",
-            "reason": "engine_dialog",
-            "owner": "foreign",
-            "run_id": None,
-        }
+        entry = stuck_box.detect_stuck(
+            [{"pid": FOREIGN_PID, "owner": "foreign"}], fns=fake.as_fns()
+        )["stuck"][0]
         outcome = stuck_box.close_stuck_process(
             entry,
             fns=fake.as_fns(),
@@ -306,6 +289,8 @@ class StuckBoxModuleTest(unittest.TestCase):
             "reason": "engine_dialog",
             "owner": "foreign",
             "run_id": None,
+            "hwnd": 700,
+            "reporters": [],
         }
         outcome = stuck_box.close_stuck_process(entry, fns=fake.as_fns())
         self.assertEqual(outcome["status"], "identity_changed")
@@ -518,7 +503,7 @@ class StuckBoxLifecycleTest(unittest.TestCase):
         self.assertEqual(self.fake.terminated, [])
 
     def test_managed_run_stuck_is_closed_and_retired(self) -> None:
-        record = process(MANAGED_PID, "client")
+        record = process(MANAGED_PID, "server")
         run = RunRecord(
             run_id="run-stuck",
             owner_session_id=None,
@@ -535,37 +520,18 @@ class StuckBoxLifecycleTest(unittest.TestCase):
         self.diag.append({"pid": MANAGED_PID, "name": "DayZDiag_x64.exe"})
         self.fake.add_process(MANAGED_PID, GAME_PATH, CREATE_TIME)
         self.fake.add_dialog(MANAGED_PID, 700, title="Compile error", text="boom")
-
-        # Mark the guard snapshot gone once the stuck close terminates the process.
-        fns = self.fake.as_fns()
-        original_terminate = fns.terminate_process
-
-        def terminate_with_guard_cleanup(handle: int) -> bool:
-            result = original_terminate(handle)
-            if result:
-                self.guard.snapshots[MANAGED_PID] = {
-                    "pid": MANAGED_PID,
-                    "error": "process_not_found",
-                    "exit_code": 4,
-                }
-                # A dead process leaves the diag scan.
-                self.diag[:] = [
-                    row for row in self.diag if row.get("pid") != MANAGED_PID
-                ]
-            return result
-
-        self.lifecycle.stuck_fns = dataclasses.replace(
-            fns, terminate_process=terminate_with_guard_cleanup
-        )
+        self.lifecycle.restore_ownerless_since("run-stuck", 1.0)
 
         box = self._box(2000.0)
         self.assertEqual(box["stuck"][0]["owner"], "managed")
         self.assertEqual(box["stuck"][0]["run_id"], "run-stuck")
         actions = self.lifecycle.sweep_stuck_processes(now=2000.0 + 1000.0)
         self.assertEqual(actions[0]["outcome"]["status"], "closed")
-        self.assertTrue(actions[0]["outcome"]["managed_run_retired"])
+        self.assertEqual(actions[0]["outcome"].get("via"), "stop_run")
         self.assertEqual(self.store.get("run-stuck").state, "EXITED")
-        self.assertEqual(self._box(2000.0 + 1001.0)["occupied"], False)
+        # The stuck module does not terminate a managed process itself.
+        self.assertEqual(self.fake.terminated, [])
+        self.assertEqual([record.pid for record in self.guard.terminate_calls], [MANAGED_PID])
 
     def test_loopback_route_and_derive_box_publish_stuck(self) -> None:
         self.assertEqual(loopback.LIFECYCLE_ROUTES.get("/lifecycle/unstick"), "unstick")

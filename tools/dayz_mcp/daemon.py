@@ -75,11 +75,49 @@ _CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 # How often the daemon retires runs whose processes are all confirmed dead, so a
 # crashed DayZ never permanently blocks the box (latency of auto-heal, not correctness).
 REAP_INTERVAL_S = 30.0
-# The real probes see every image the stuck detector names: DayZServer*_x64.exe
-# variants (retail/QA builds) and CrashReporter*.exe, not only the exact name.
-_DIAG_PROBE_IMAGE_PATTERNS = ("DayZDiag_x64.exe", "DayZServer*_x64.exe")
-_LINUX_DIAG_PROBE_IMAGE_PATTERNS = ("DayZServer",)
-_CHILD_PROBE_IMAGE_PATTERNS = ("CrashReporter*.exe",)
+def _stuck_candidates_probe() -> dict[str, object]:
+    """The stuck detector's own process scan (candidate image patterns)."""
+    entries = orphan_guard._snapshot_all_process_entries()
+    if entries is None:
+        return {"known": False, "processes": []}
+    return {"known": True, "processes": stuck_box.stuck_candidate_rows(entries)}
+
+
+def _stuck_children_probe() -> dict[str, object]:
+    """The stuck detector's own CrashReporter* child scan with parent pid."""
+    entries = orphan_guard._snapshot_all_process_entries_with_parent()
+    if entries is None:
+        return {"known": False, "processes": []}
+    return {
+        "known": True,
+        "processes": stuck_box.crash_reporter_child_rows(entries),
+    }
+
+
+def _box_name_probes() -> dict[str, object]:
+    """Name-based box probes for the lifecycle.
+
+    Admission, stop and reap keep the exact image names of main.  The stuck
+    detector needs DayZServer*_x64.exe (retail/QA builds) and CrashReporter*.exe,
+    so it gets its own separate probes.
+    """
+    # fb-20260904-114520-6927: a dedicated server that has not bound its port
+    # yet is only visible by name, so the name probe lists it too.
+    diag_probe=lambda: orphan_guard.snapshot_processes_by_name(
+        # Off Windows the dedicated server is the native DayZServer binary.
+        ["DayZDiag_x64.exe", "DayZServer_x64.exe", *(() if os.name == "nt" else ("DayZServer",))]
+    )
+    child_probe=lambda: orphan_guard.snapshot_processes_with_parent(
+        ["CrashReporter.exe"]
+    )
+    return {
+        "diag_probe": diag_probe,
+        "child_probe": child_probe,
+        "stuck_probe": _stuck_candidates_probe,
+        "stuck_child_probe": _stuck_children_probe,
+    }
+
+
 DAEMON_STARTUP_CONTENDED = 75
 # fb-20260823-040320-8575: the interpreter is not <tools>/.venv-mcp/Scripts/
 # python.exe. 78 is EX_CONFIG in sysexits.h, as 75 above is EX_TEMPFAIL. The
@@ -956,21 +994,12 @@ def _activate_server_coordination(
         audit=audit_writer.write,
         guard=guard,
         retail_probe=orphan_guard.snapshot_retail_processes,
-        # fb-20260904-114520-6927: a dedicated server that has not bound its
-        # port yet is only visible by name, so the name probe lists it too.
-        diag_probe=lambda: orphan_guard.snapshot_processes_by_name(
-            # Off Windows the dedicated server is the native DayZServer binary.
-            [
-                *_DIAG_PROBE_IMAGE_PATTERNS,
-                *(() if os.name == "nt" else _LINUX_DIAG_PROBE_IMAGE_PATTERNS),
-            ]
-        ),
+        # Ordinary scans keep the exact names of main; the stuck detector has
+        # its own wildcard probes in _box_name_probes().
+        **_box_name_probes(),
         # fb-20260904-114520-6927: the socket table is the second witness of
         # the box; a DayZ image holding a UDP port occupies it without a run.
         port_probe=orphan_guard.snapshot_udp_port_holders,
-        child_probe=lambda: orphan_guard.snapshot_processes_with_parent(
-            list(_CHILD_PROBE_IMAGE_PATTERNS)
-        ),
         # fb-20261103-194855-5394: a DayZ of another install does not hold the
         # reap of a run here.
         image_path_of=orphan_guard.full_image_path_of,

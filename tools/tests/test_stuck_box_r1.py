@@ -124,12 +124,16 @@ class ChildIdentityTest(unittest.TestCase):
 
         fake.on_post.append(reuse_reporter_pid)
         clock = FakeClock()
-        outcome = stuck_box.close_stuck_process(
-            _entry(),
-            fns=fake.as_fns(),
+        entry = stuck_box.detect_stuck(
+            [{"pid": FOREIGN_PID, "owner": "foreign"}],
             child_rows=[
                 {"pid": REPORTER_PID, "ppid": FOREIGN_PID, "name": "CrashReporter.exe"}
             ],
+            fns=fake.as_fns(),
+        )["stuck"][0]
+        outcome = stuck_box.close_stuck_process(
+            entry,
+            fns=fake.as_fns(),
             wait_s=1.0,
             poll_s=0.5,
             sleep=clock.sleep,
@@ -303,7 +307,9 @@ class DialogBehaviourTest(LifecycleFixture):
         self.assertEqual(self.fake.posts, [])
         self.assertEqual(self.fake.terminated, [])
 
-    def test_unstick_without_pid_skips_unknown_dialog_but_explicit_pid_closes_it(self) -> None:
+    def test_unstick_without_pid_and_with_pid_skip_a_dialog_without_marker(self) -> None:
+        # R3 decisions 4 and 5: a plain dialog carries no terminal marker, so
+        # no close is authorized even when its pid is named.
         self.foreign_dialog(title="Confirm", text="Do you want to continue?")
         self.lifecycle.box_occupancy(now=1000.0)
         skipped = self.lifecycle.unstick_stuck(now=1001.0)
@@ -311,8 +317,9 @@ class DialogBehaviourTest(LifecycleFixture):
         self.assertEqual(self.fake.posts, [])
         self.assertEqual(self.fake.terminated, [])
         forced = self.lifecycle.unstick_stuck(pid=FOREIGN_PID, now=1002.0)
-        self.assertEqual(forced["status"], "closed")
-        self.assertEqual(self.fake.terminated, [FOREIGN_PID])
+        self.assertEqual(forced["status"], "not_stuck")
+        self.assertEqual(self.fake.posts, [])
+        self.assertEqual(self.fake.terminated, [])
 
     def test_unstick_without_pid_still_closes_a_terminal_dialog(self) -> None:
         self.foreign_dialog(title="Compile error", text="Maximum arguments count 16 exceeded")
@@ -349,26 +356,36 @@ class LeaseOwnershipTest(LifecycleFixture):
         journal = self.paths.root / stuck_box.STUCK_JOURNAL_NAME
         self.assertFalse(journal.exists())
 
-    def test_lease_taken_mid_sequence_blocks_the_next_destructive_step(self) -> None:
-        self.managed_run()
+    def test_lease_taken_before_the_action_blocks_the_destructive_step(self) -> None:
+        # R3 decision 2: a managed row goes through the stop_run route, which
+        # resolves the lease; another session holding the box answers run_leased.
+        record = process(MANAGED_PID, "server")
+        run = RunRecord(
+            run_id="run-stuck",
+            owner_session_id=None,
+            owner_lease_id=None,
+            state="RUNNING_IDLE",
+            label="mod",
+            mod="@Mod",
+            profiles="profiles",
+            mission="mission",
+            processes=[record],
+        )
+        self.store.add(run)
+        self.guard.snapshots[MANAGED_PID] = snapshot(record)
+        self.diag.append({"pid": MANAGED_PID, "name": "DayZDiag_x64.exe"})
+        self.fake.add_process(MANAGED_PID, GAME_PATH, CREATE_TIME)
+        self.fake.add_dialog(MANAGED_PID, 700, title="Compile error", text="boom")
+        self.lifecycle.restore_ownerless_since("run-stuck", 1.0)
         box = self.lifecycle.box_occupancy(now=1000.0)
         self.assertIs(box["stuck"][0]["leased"], False)
-        taken: list[object] = []
-
-        def take_on_first_post(hwnd, msg, *_rest) -> None:
-            if msg == stuck_box.WM_COMMAND and not taken:
-                status, acquired = self.coordinator.acquire(IDENTITY_A, "task")
-                taken.append((status, acquired.get("lease_id")))
-
-        self.fake.on_post.append(take_on_first_post)
+        self.assertEqual(self.take_lease(), "lease-A")
         result = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=1001.0)
-        self.assertEqual(taken, [(200, "lease-A")])
         self.assertEqual(result["status"], "run_leased")
+        self.assertEqual(self.guard.terminate_calls, [])
         self.assertEqual(self.fake.terminated, [])
-        self.assertEqual(
-            [post for post in self.fake.posts if post[1] == stuck_box.WM_CLOSE],
-            [],
-        )
+        self.assertEqual(self.fake.posts, [])
+        self.assertEqual(self.store.get("run-stuck").state, "RUNNING_IDLE")
 
 
 class StuckRevalidationTest(LifecycleFixture):
@@ -482,7 +499,13 @@ class UnstickTimeoutTest(LifecycleFixture):
             {int(item["pid"]) for item in result["results"]},
             {FOREIGN_PID, FOREIGN_PID_B, FOREIGN_PID_C},
         )
-        self.assertEqual(self.fake.terminated, [FOREIGN_PID, FOREIGN_PID_B, FOREIGN_PID_C])
+        by_pid = {
+            int(item["pid"]): item["outcome"]["status"] for item in result["results"]
+        }
+        self.assertEqual(by_pid[FOREIGN_PID], "closed")
+        self.assertEqual(by_pid[FOREIGN_PID_B], "deferred")
+        self.assertEqual(by_pid[FOREIGN_PID_C], "deferred")
+        self.assertEqual(self.fake.terminated, [FOREIGN_PID])
 
 
 class JournalDecodeTest(LifecycleFixture):
@@ -528,37 +551,47 @@ class JournalDecodeTest(LifecycleFixture):
 
 
 class ProbePatternTest(unittest.TestCase):
-    def test_wildcard_diag_pattern_matches_dayzserver_variants(self) -> None:
+    def test_stuck_candidate_probe_matches_dayzserver_variants(self) -> None:
         entries = [
             (10, "DayZDiag_x64.exe"),
             (11, "DayZServer_x64.exe"),
             (12, "DayZServerRetail_x64.exe"),
             (13, "DayZ_x64.exe"),
         ]
+        probes = daemon._box_name_probes()
         with patch.object(orphan_guard, "_snapshot_all_process_entries", return_value=entries):
-            result = orphan_guard.snapshot_processes_by_name(
-                ["DayZDiag_x64.exe", "DayZServer*_x64.exe"]
-            )
+            result = probes["stuck_probe"]()
         self.assertEqual(
             {row["name"] for row in result["processes"]},
             {"DayZDiag_x64.exe", "DayZServer_x64.exe", "DayZServerRetail_x64.exe"},
         )
 
-    def test_wildcard_child_pattern_matches_crashreporter_variants(self) -> None:
+    def test_stuck_child_probe_matches_crashreporter_variants(self) -> None:
         entries = [
             (20, 10, "CrashReporter.exe"),
             (21, 10, "CrashReporter_x64.exe"),
             (22, 10, "notepad.exe"),
         ]
+        probes = daemon._box_name_probes()
         with patch.object(
             orphan_guard, "_snapshot_all_process_entries_with_parent", return_value=entries
         ):
-            result = orphan_guard.snapshot_processes_with_parent(["CrashReporter*.exe"])
+            result = probes["stuck_child_probe"]()
         self.assertEqual({row["pid"] for row in result["processes"]}, {20, 21})
 
     def test_daemon_probes_use_the_wildcard_patterns(self) -> None:
-        self.assertIn("DayZServer*_x64.exe", daemon._DIAG_PROBE_IMAGE_PATTERNS)
-        self.assertIn("CrashReporter*.exe", daemon._CHILD_PROBE_IMAGE_PATTERNS)
+        probes = daemon._box_name_probes()
+        self.assertIs(probes["stuck_probe"], daemon._stuck_candidates_probe)
+        self.assertIs(probes["stuck_child_probe"], daemon._stuck_children_probe)
+        entries = [
+            (10, "DayZDiag_x64.exe"),
+            (11, "DayZServerMonitor_x64.exe"),
+        ]
+        with patch.object(
+            orphan_guard, "_snapshot_all_process_entries", return_value=entries
+        ):
+            ordinary = probes["diag_probe"]()
+        self.assertEqual([row["pid"] for row in ordinary["processes"]], [10])
 
 
 class ReaperLogSinkTest(unittest.TestCase):

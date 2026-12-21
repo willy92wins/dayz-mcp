@@ -67,10 +67,12 @@ DIALOG_TEXT_MAX = 500
 HINT_TEXT_MAX = 160
 STOP_WAIT_S = 15.0
 STOP_POLL_S = 0.25
-# The client timeout covers one full close sequence (soft close + 15 s + 15 s
-# + termination wait + margin).  A batch is bounded on the daemon side to
-# UNSTICK_BATCH_BUDGET_S and reports every PID, so this timeout covers it too.
-UNSTICK_CLIENT_TIMEOUT_S = 3 * STOP_WAIT_S + 15.0
+# The client waits UNSTICK_CLIENT_TIMEOUT_S for one unstick call.  The daemon
+# bounds the whole batch to UNSTICK_BATCH_BUDGET_S measured from the request
+# entry and checked after every probe and before every action; what it does
+# not reach answers ``deferred``, so the batch answers well inside the client
+# timeout.
+UNSTICK_CLIENT_TIMEOUT_S = 90.0
 UNSTICK_BATCH_BUDGET_S = 40.0
 STUCK_CLOSED_BOUND = 10
 STUCK_JOURNAL_NAME = "stuck-closed.jsonl"
@@ -87,6 +89,32 @@ def is_stuck_candidate_image(name: object) -> bool:
 
 def is_crash_reporter_image(name: object) -> bool:
     return isinstance(name, str) and bool(_CRASH_REPORTER_IMAGE.fullmatch(name.strip()))
+
+
+def stuck_candidate_rows(
+    entries: Iterable[tuple[int, str]],
+) -> list[dict[str, object]]:
+    """Stuck detector's own process rows: every candidate image, not exact names."""
+    rows = [
+        {"pid": int(pid), "name": name}
+        for pid, name in entries
+        if is_stuck_candidate_image(name)
+    ]
+    rows.sort(key=lambda item: int(item["pid"]))
+    return rows
+
+
+def crash_reporter_child_rows(
+    entries: Iterable[tuple[int, int, str]],
+) -> list[dict[str, object]]:
+    """Stuck detector's own CrashReporter* child rows with parent pid."""
+    rows = [
+        {"pid": int(pid), "ppid": int(ppid), "name": name}
+        for pid, ppid, name in entries
+        if is_crash_reporter_image(name)
+    ]
+    rows.sort(key=lambda item: int(item["pid"]))
+    return rows
 
 
 def grace_for_reason(reason: object) -> float | None:
@@ -401,24 +429,34 @@ def list_dialogs(pid: int, fns: StuckWin32Fns) -> list[dict[str, object]]:
         return True
 
     fns.enum_windows(_collect)
-    dialogs: list[dict[str, object]] = []
-    for hwnd in handles:
-        title = _cap(fns.window_text(hwnd), DIALOG_TEXT_MAX)
-        texts: list[str] = []
-        for child in fns.enum_child_windows(hwnd) or ():
-            if fns.class_name(child) != STATIC_CLASS:
-                continue
-            text = fns.window_text(child)
-            if isinstance(text, str) and text.strip():
-                texts.append(text.strip())
-        dialogs.append(
-            {
-                "hwnd": hwnd,
-                "title": title,
-                "text": _cap(" ".join(texts), DIALOG_TEXT_MAX),
-            }
-        )
-    return dialogs
+    return [_dialog_from_hwnd(hwnd, fns) for hwnd in handles]
+
+
+def _dialog_from_hwnd(hwnd: int, fns: StuckWin32Fns) -> dict[str, object]:
+    title = _cap(fns.window_text(hwnd), DIALOG_TEXT_MAX)
+    texts: list[str] = []
+    for child in fns.enum_child_windows(hwnd) or ():
+        if fns.class_name(child) != STATIC_CLASS:
+            continue
+        text = fns.window_text(child)
+        if isinstance(text, str) and text.strip():
+            texts.append(text.strip())
+    return {
+        "hwnd": int(hwnd),
+        "title": title,
+        "text": _cap(" ".join(texts), DIALOG_TEXT_MAX),
+    }
+
+
+def dialog_still_matches(hwnd: int, pid: int, fns: StuckWin32Fns) -> bool:
+    """True while ``hwnd`` is a visible #32770 of ``pid`` with a terminal marker."""
+    if int(fns.window_pid(int(hwnd))) != int(pid):
+        return False
+    if not fns.is_visible(int(hwnd)):
+        return False
+    if fns.class_name(int(hwnd)) != DIALOG_CLASS:
+        return False
+    return is_terminal_dialog(_dialog_from_hwnd(int(hwnd), fns))
 
 
 def main_window(pid: int, fns: StuckWin32Fns) -> int | None:
@@ -531,18 +569,24 @@ def detect_stuck(
         reason = None
         title = ""
         text = ""
+        dialog_hwnd: int | None = None
+        reporters: list[dict[str, object]] = []
         dialogs = list_dialogs(pid, api)
         terminal = [dialog for dialog in dialogs if is_terminal_dialog(dialog)]
+        reporters = list(
+            crash_reporter_children(
+                pid,
+                child_rows,
+                fns=api,
+                parent_create_time=float(ident["create_time_epoch"]),
+            )
+        )
         if terminal:
             reason = ENGINE_DIALOG_REASON
+            dialog_hwnd = int(terminal[0]["hwnd"])
             title = str(terminal[0]["title"])
             text = str(terminal[0]["text"])
-        elif crash_reporter_children(
-            pid,
-            child_rows,
-            fns=api,
-            parent_create_time=float(ident["create_time_epoch"]),
-        ):
+        elif reporters:
             reason = CRASH_REPORTER_REASON
         elif is_not_responding(pid, api):
             reason = NOT_RESPONDING_REASON
@@ -567,6 +611,8 @@ def detect_stuck(
                 "reason": reason,
                 "title": title,
                 "text": text,
+                "hwnd": dialog_hwnd,
+                "reporters": reporters,
             }
         )
     stuck.sort(key=lambda row: (int(row["pid"]), str(row["reason"])))
@@ -648,57 +694,62 @@ def _same_identity(entry: Mapping[str, object], ident: Mapping[str, object] | No
 
 def _close_windows_for(
     pid: int,
-    entry: Mapping[str, object],
     fns: StuckWin32Fns,
     *,
-    guard: Callable[[], str] | None = None,
+    before_post: Callable[[int], bool],
 ) -> dict[str, int]:
-    """Post WM_CLOSE to visible windows of pid, re-checking identity per post."""
+    """Post WM_CLOSE to the visible non-dialog windows of pid.
 
-    def allowed(target: int) -> bool:
-        if target != int(pid):
-            return False
-        if _verify_identity(int(pid), entry, fns) != "ok":
-            return False
-        if guard is not None and guard() != "ok":
-            return False
+    Dialogs are not touched here: only the captured terminal dialog of the
+    evidence is posted to, and any other dialog of the process is left alone.
+    ``before_post(pid)`` gates every post.
+    """
+    handles: list[int] = []
+
+    def _collect(hwnd: int) -> bool:
+        if int(fns.window_pid(hwnd)) == int(pid) and fns.is_visible(hwnd):
+            handles.append(int(hwnd))
         return True
 
-    result = window_close.close_visible_windows(
-        (int(pid),),
-        fns=fns,  # type: ignore[arg-type]
-        before_post=allowed,
-    )
-    row = result.get(int(pid)) or {}
-    return {
-        "windows_found": int(row.get("windows_found", 0)),
-        "windows_posted": int(row.get("windows_posted", 0)),
-    }
+    fns.enum_windows(_collect)
+    posted = 0
+    for hwnd in handles:
+        if fns.class_name(hwnd) == DIALOG_CLASS:
+            continue
+        if not before_post(int(pid)):
+            continue
+        if window_close.post_wm_close(
+            hwnd, fns=fns, expected_pid=int(pid)  # type: ignore[arg-type]
+        ):
+            posted += 1
+    return {"windows_found": len(handles), "windows_posted": posted}
 
 
 def close_stuck_process(
     entry: Mapping[str, object],
     *,
     fns: StuckWin32Fns | None = None,
-    child_rows: Iterable[Mapping[str, object]] = (),
     wait_s: float = STOP_WAIT_S,
     poll_s: float = STOP_POLL_S,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
-    guard: Callable[[], str] | None = None,
     still_stuck: Callable[[], bool] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, object]:
-    """Run the stuck close sequence, re-checking identity at every step.
+    """Run the stuck close sequence for a foreign process, on captured evidence.
 
-    Steps: dialog (WM_COMMAND IDABORT, then WM_CLOSE), wait, WM_CLOSE to its
-    windows, wait, TerminateProcess on a handle whose identity was verified,
-    then WM_CLOSE to its CrashReporter children (no report is sent).
+    Steps: the captured terminal dialog (WM_COMMAND IDABORT, then WM_CLOSE on
+    its captured hwnd after checking it still belongs to the process and still
+    carries a terminal marker), wait, WM_CLOSE to its windows, wait,
+    TerminateProcess on a handle whose identity was verified, then WM_CLOSE to
+    the CrashReporter children captured in the evidence (no report is sent).
+    Another dialog of the process is never touched.
 
-    ``guard()`` runs immediately before every destructive message and returns
-    ``"ok"`` or the status that stops the sequence (``"run_leased"``).
-    ``still_stuck()`` re-validates the stuck condition before the first
-    message and before each escalation; a recovered process stops the sequence
-    with ``"not_stuck"``.
+    ``still_stuck()`` re-validates the stuck condition before the first message
+    and before each destructive step; a recovered process, or one whose reason
+    changed, stops the sequence with ``"not_stuck"``.  ``deadline`` is an
+    absolute ``monotonic()`` instant: once reached, no action is taken and the
+    sequence answers ``"deferred"``.
     """
     api = fns if fns is not None else real_win32()
     if api is None:
@@ -715,25 +766,17 @@ def close_stuck_process(
     if pid <= 0:
         outcome["status"] = "invalid_pid"
         return outcome
+    if not is_terminal_reason(reason):
+        outcome["status"] = "not_stuck"
+        return outcome
+
+    def expired() -> bool:
+        return deadline is not None and monotonic() >= deadline
 
     def identity() -> str:
         return _verify_identity(pid, entry, api)
 
-    def blocked_reason() -> str | None:
-        if guard is None:
-            return None
-        try:
-            answer = guard()
-        except Exception:
-            return "guard_failed"
-        if answer is True or answer == "ok":
-            return None
-        return str(answer) if isinstance(answer, str) and answer else "blocked"
-
     def stop_reason() -> str | None:
-        blocked = blocked_reason()
-        if blocked is not None:
-            return blocked
         if still_stuck is None:
             return None
         try:
@@ -744,40 +787,60 @@ def close_stuck_process(
             return "not_stuck"
         return None
 
+    def action_blocker() -> str | None:
+        """Why the next destructive action must not run now, or None."""
+        if expired():
+            return "deferred"
+        state_now = identity()
+        if state_now != "ok":
+            return state_now
+        if expired():
+            return "deferred"
+        stopped = stop_reason()
+        if stopped is not None:
+            return stopped
+        if expired():
+            return "deferred"
+        return None
+
     def wait_for_exit(budget_s: float) -> tuple[str, float]:
         started = monotonic()
-        deadline = started + max(0.0, budget_s)
+        local_deadline = started + max(0.0, budget_s)
         while True:
             if not api.process_alive(pid):
                 return "gone", monotonic() - started
             state = identity()
-            if state == "identity_changed":
-                return "identity_changed", monotonic() - started
-            if state == "gone":
-                return "gone", monotonic() - started
-            if state == "identity_unavailable":
-                return "identity_unavailable", monotonic() - started
+            if state in {"identity_changed", "gone", "identity_unavailable"}:
+                return state, monotonic() - started
+            if expired():
+                return "deferred", monotonic() - started
             now = monotonic()
-            if now >= deadline:
+            if now >= local_deadline:
                 return "alive", now - started
-            sleep(min(poll_s, max(0.0, deadline - now)))
+            limit = local_deadline if deadline is None else min(local_deadline, deadline)
+            sleep(min(poll_s, max(0.0, limit - now)))
 
     def close_reporters() -> None:
-        rows = list(child_rows or ())
-        parent_epoch = _iso_to_epoch(entry.get("create_time"))
+        captured = entry.get("reporters")
+        rows = captured if isinstance(captured, (list, tuple)) else ()
         reporters: list[dict[str, object]] = []
         closed: list[int] = []
-        children = (
-            crash_reporter_children(
-                pid, rows, fns=api, parent_create_time=parent_epoch
-            )
-            if parent_epoch is not None
-            else []
-        )
-        for row in children:
-            rpid = int(row["pid"])
-            expected_create = str(row.get("create_time") or "")
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            rpid = row.get("pid")
+            expected_create = row.get("create_time")
             expected_path = row.get("image_path")
+            if (
+                not isinstance(rpid, int)
+                or isinstance(rpid, bool)
+                or rpid <= 0
+                or not isinstance(expected_create, str)
+                or not expected_create
+                or not isinstance(expected_path, str)
+                or not expected_path
+            ):
+                continue
             if not api.process_alive(rpid):
                 continue
 
@@ -785,9 +848,11 @@ def close_stuck_process(
                 target: int,
                 rpid: int = rpid,
                 expected_create: str = expected_create,
-                expected_path: object = expected_path,
+                expected_path: str = expected_path,
             ) -> bool:
                 if target != rpid:
+                    return False
+                if expired():
                     return False
                 ident = read_process_identity(rpid, api)
                 if ident is None:
@@ -797,10 +862,6 @@ def close_stuck_process(
                 if str(ident.get("create_time")) != expected_create:
                     return False
                 if _norm_path(ident.get("image_path")) != _norm_path(expected_path):
-                    return False
-                if parent_epoch is None or float(ident["create_time_epoch"]) < parent_epoch:
-                    return False
-                if blocked_reason() is not None:
                     return False
                 return True
 
@@ -833,52 +894,61 @@ def close_stuck_process(
         return finish("gone", close_reporters_after=False)
     if state != "ok":
         return finish(state, close_reporters_after=False)
+    if expired():
+        return finish("deferred", close_reporters_after=False)
 
     stopped = stop_reason()
     if stopped is not None:
         steps.append({"step": "stuck_revalidation", "result": stopped})
         return finish(stopped, close_reporters_after=False)
+    if expired():
+        return finish("deferred", close_reporters_after=False)
 
     posted_dialog = False
-    if reason in {ENGINE_DIALOG_REASON, DIALOG_REASON}:
-        dialogs = list_dialogs(pid, api)
+    if reason == ENGINE_DIALOG_REASON:
+        raw_hwnd = entry.get("hwnd")
+        hwnd = (
+            raw_hwnd
+            if isinstance(raw_hwnd, int) and not isinstance(raw_hwnd, bool)
+            else None
+        )
         step: dict[str, object] = {
             "step": "dialog",
-            "dialogs": len(dialogs),
+            "hwnd": hwnd,
             "command_posted": False,
             "close_posted": False,
         }
-        if dialogs:
-            hwnd = int(dialogs[0]["hwnd"])
-            if identity() != "ok":
-                step["result"] = "identity_changed"
+        if hwnd is None or hwnd <= 0:
+            step["result"] = "dialog_changed"
+        else:
+            blocker = action_blocker()
+            if blocker is not None:
+                step["result"] = blocker
+            elif not dialog_still_matches(hwnd, pid, api):
+                step["result"] = "dialog_changed"
             else:
-                stopped = stop_reason()
-                if stopped is not None:
-                    step["result"] = stopped
+                step["command_posted"] = bool(
+                    api.post_message(hwnd, WM_COMMAND, IDABORT, BN_CLICKED)
+                )
+                blocker = action_blocker()
+                if blocker is not None:
+                    step["result"] = blocker
+                elif not dialog_still_matches(hwnd, pid, api):
+                    step["result"] = "dialog_changed"
                 else:
-                    step["command_posted"] = bool(
-                        api.post_message(hwnd, WM_COMMAND, IDABORT, BN_CLICKED)
+                    step["close_posted"] = bool(
+                        api.post_message(hwnd, WM_CLOSE, 0, 0)
                     )
-                    if identity() != "ok":
-                        step["result"] = "identity_changed"
-                    else:
-                        stopped = stop_reason()
-                        if stopped is not None:
-                            step["result"] = stopped
-                        elif identity() == "ok":
-                            step["close_posted"] = bool(
-                                api.post_message(hwnd, WM_CLOSE, 0, 0)
-                            )
-                        else:
-                            step["result"] = "identity_changed"
-            posted_dialog = bool(step["command_posted"] or step["close_posted"])
-        elif identity() != "ok":
-            step["result"] = identity()
+        posted_dialog = bool(step["command_posted"] or step["close_posted"])
         steps.append(step)
-        if step.get("result") == "identity_changed":
-            return finish("identity_changed", close_reporters_after=False)
-        if step.get("result") in {"run_leased", "not_stuck", "revalidation_failed"}:
+        if step.get("result") in {
+            "identity_changed",
+            "identity_unavailable",
+            "dialog_changed",
+            "not_stuck",
+            "revalidation_failed",
+            "deferred",
+        }:
             return finish(str(step["result"]), close_reporters_after=False)
 
     if posted_dialog:
@@ -886,21 +956,24 @@ def close_stuck_process(
         steps.append(
             {"step": "wait_after_dialog", "result": state, "waited_s": round(waited, 3)}
         )
-        if state in {"identity_changed", "identity_unavailable"}:
+        if state in {"identity_changed", "identity_unavailable", "deferred"}:
             return finish(state, close_reporters_after=False)
         if state == "gone":
             return finish("closed")
 
-    state = identity()
-    if state != "ok":
-        return finish(state if state != "gone" else "closed")
-    stopped = stop_reason()
-    if stopped is not None:
-        steps.append({"step": "stuck_revalidation", "result": stopped})
-        return finish(stopped, close_reporters_after=False)
-    windows = _close_windows_for(pid, entry, api, guard=guard)
+    blocker = action_blocker()
+    if blocker is not None:
+        steps.append({"step": "stuck_revalidation", "result": blocker})
+        return finish(blocker, close_reporters_after=False)
+
+    def window_allowed(target: int) -> bool:
+        if target != pid:
+            return False
+        return action_blocker() is None
+
+    windows = _close_windows_for(pid, api, before_post=window_allowed)
     steps.append({"step": "wm_close_windows", **windows})
-    blocked = blocked_reason()
+    blocked = action_blocker()
     if blocked is not None:
         steps.append({"step": "stuck_revalidation", "result": blocked})
         return finish(blocked, close_reporters_after=False)
@@ -909,31 +982,34 @@ def close_stuck_process(
         steps.append(
             {"step": "wait_after_windows", "result": state, "waited_s": round(waited, 3)}
         )
-        if state in {"identity_changed", "identity_unavailable"}:
+        if state in {"identity_changed", "identity_unavailable", "deferred"}:
             return finish(state, close_reporters_after=False)
         if state == "gone":
             return finish("closed")
 
-    state = identity()
     terminate_step: dict[str, object] = {"step": "terminate", "result": "not_attempted"}
-    stopped = stop_reason() if state == "ok" else None
-    if state != "ok":
-        terminate_step["result"] = state
-    elif stopped is not None:
-        terminate_step["result"] = stopped
+    blocker = action_blocker()
+    if blocker is not None:
+        terminate_step["result"] = blocker
     else:
         handle = api.open_process(pid)
         if handle is None:
-            terminate_step["result"] = "gone" if not api.process_alive(pid) else "identity_unavailable"
+            terminate_step["result"] = (
+                "gone" if not api.process_alive(pid) else "identity_unavailable"
+            )
         else:
             try:
                 ident = _identity_from_handle(handle, api)
                 if not _same_identity(entry, ident):
                     terminate_step["result"] = "identity_changed"
+                elif expired():
+                    terminate_step["result"] = "deferred"
                 else:
                     stopped = stop_reason()
                     if stopped is not None:
                         terminate_step["result"] = stopped
+                    elif expired():
+                        terminate_step["result"] = "deferred"
                     elif api.terminate_process(handle):
                         terminate_step["result"] = "terminated"
                         outcome["terminated"] = True
@@ -945,17 +1021,22 @@ def close_stuck_process(
                 except Exception:
                     pass
     steps.append(terminate_step)
-    if terminate_step["result"] == "identity_changed":
-        return finish("identity_changed", close_reporters_after=False)
-    if terminate_step["result"] in {"run_leased", "not_stuck", "revalidation_failed"}:
+    if terminate_step["result"] in {
+        "identity_changed",
+        "identity_unavailable",
+        "run_leased",
+        "not_stuck",
+        "revalidation_failed",
+        "deferred",
+    }:
         return finish(str(terminate_step["result"]), close_reporters_after=False)
     if outcome["terminated"]:
         state, waited = wait_for_exit(min(wait_s, 5.0))
         steps.append(
             {"step": "wait_after_terminate", "result": state, "waited_s": round(waited, 3)}
         )
-        if state == "identity_changed":
-            return finish("identity_changed", close_reporters_after=False)
+        if state in {"identity_changed", "deferred"}:
+            return finish(state, close_reporters_after=False)
         if state == "gone":
             return finish("closed")
         return finish("still_alive")

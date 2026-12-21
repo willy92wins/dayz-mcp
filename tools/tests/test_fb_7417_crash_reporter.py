@@ -1864,10 +1864,7 @@ class DaemonWiring7417Test(unittest.TestCase):
         self.assertRegex(
             source,
             r"child_probe=lambda:\s*orphan_guard\.snapshot_processes_with_parent\("
-            r"\s*list\(_CHILD_PROBE_IMAGE_PATTERNS\)\s*\)",
-        )
-        self.assertIn(
-            '_CHILD_PROBE_IMAGE_PATTERNS = ("CrashReporter*.exe",)', source
+            r"\s*\[\"CrashReporter\.exe\"\]\s*\)",
         )
         self.assertIn("orphan_guard.open_process_anchor", source)
         self.assertIn("orphan_guard.close_process_anchor", source)
