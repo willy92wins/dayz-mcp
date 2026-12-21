@@ -10353,8 +10353,12 @@ class Handler(BaseHTTPRequestHandler):
     def _authorized(self, qs: dict[str, list[str]]) -> bool:
         supplied = qs.get("key", [""])[0]
         if not hmac.compare_digest(supplied, self.state.key):
-            # POST has not read the body. Keep-alive would desynchronise it.
+            # The rejection always closes. The body is read and thrown away
+            # first, never parsed: a body still arriving after the close
+            # makes Windows reset the socket, and the client loses the 401
+            # that daemon_credential needs to refresh its key.
             self._force_close = True
+            self._discard_body_before_reject()
             self._json(401, {"error": "unauthorized"})
             return False
         if (
@@ -10363,6 +10367,41 @@ class Handler(BaseHTTPRequestHandler):
         ):
             self.state.record_credential_recovery()
         return True
+
+    def _discard_body_before_reject(self) -> None:
+        """Read and drop the declared body of a request about to be refused.
+
+        Only a body this server would accept is read: one unambiguous length
+        of at most MAX_BODY_BYTES from a complete header block. Anything
+        else is left unread, as the 413 path does. The whole read shares
+        one deadline, the connection's own ``timeout``, so a client that
+        trickles bytes cannot hold the worker past it. A timeout or a
+        socket error ends the read; the caller still answers and closes.
+        """
+        if self._header_parse_incomplete():
+            return
+        length = self._unambiguous_body_length()
+        if length is None or length == 0 or length > MAX_BODY_BYTES:
+            return
+        deadline = time.monotonic() + self.timeout
+        remaining = length
+        try:
+            while remaining > 0:
+                left_s = deadline - time.monotonic()
+                if left_s <= 0:
+                    return
+                self.connection.settimeout(left_s)
+                chunk = self.rfile.read1(min(remaining, 65536))
+                if not chunk:
+                    return
+                remaining -= len(chunk)
+        except OSError:
+            return
+        finally:
+            try:
+                self.connection.settimeout(self.timeout)
+            except OSError:
+                pass
 
     def _read_json(self) -> dict | None:
         if self._header_parse_incomplete():
