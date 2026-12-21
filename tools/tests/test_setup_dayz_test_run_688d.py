@@ -1399,5 +1399,148 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(str(self.state / "build-temp")))
         self.assertFalse(os.path.lexists(str(self.state / "mods")))
 
+    # -- review round 4 (SOL-R4.md) -------------------------------------------
+
+    def _create_real_junction_or_skip(self, link: Path, target: Path) -> None:
+        if os.name != "nt":
+            self.skipTest("requires Windows junctions (_winapi.CreateJunction)")
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        except (ImportError, AttributeError, OSError) as error:
+            self.skipTest(f"cannot create a real junction in this temporary: {error}")
+
+    def test_build_output_under_mods_store_junction_into_the_workshop_item_is_blocked(
+        self,
+    ) -> None:
+        self.install_prerequisites()
+        self.state.mkdir(parents=True, exist_ok=True)
+        store = self.state / "mods-store"
+        (store / "@Sample").mkdir(parents=True)
+        addons = store / "@Sample" / "Addons"
+        self._create_real_junction_or_skip(addons, self.item / "Addons")
+        self.assertFalse(os.path.lexists(str(self.state / "mods")))
+        code, payload, _text = self.run_setup(
+            ["--project-mod", "Sample", "--project-source", str(self.source)],
+            launcher_probe=True,
+        )
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("build_output", policy["missing"])
+        self.assertEqual(
+            os.path.normcase(os.path.normpath(str(addons))),
+            os.path.normcase(os.path.normpath(str(policy.get("blocked_path")))),
+        )
+        self.assertFalse(os.path.lexists(str(self.state / "mods")))
+        self.assertFalse(os.path.lexists(str(self.state / "build-temp")))
+        self.assertFalse(os.path.lexists(str(self.state / "dayz-test-dev")))
+        self.assertFalse(self.policy_path().exists())
+        self.assertEqual(
+            sorted(entry.name for entry in (self.item / "Addons").iterdir()),
+            ["DayZ_MCP.pbo"],
+        )
+
+    def test_build_output_through_an_existing_mods_junction_into_the_workshop_item_is_blocked(
+        self,
+    ) -> None:
+        self.install_prerequisites()
+        self.state.mkdir(parents=True, exist_ok=True)
+        store = self.state / "mods-store"
+        store.mkdir()
+        mods = self.state / "mods"
+        self._create_real_junction_or_skip(mods, store)
+        (mods / "@Sample").mkdir()
+        addons = mods / "@Sample" / "Addons"
+        self._create_real_junction_or_skip(addons, self.item / "Addons")
+        code, payload, _text = self.run_setup(
+            ["--project-mod", "Sample", "--project-source", str(self.source)],
+            launcher_probe=True,
+        )
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("build_output", policy["missing"])
+        self.assertTrue(str(policy.get("blocked_path", "")).strip())
+        self.assertFalse(self.policy_path().exists())
+        self.assertEqual(
+            sorted(entry.name for entry in (self.item / "Addons").iterdir()),
+            ["DayZ_MCP.pbo"],
+        )
+
+    def _lexists_held_on_call(
+        self, target: Path, held_from_call: int
+    ) -> tuple[threading.Event, dict[str, int], object]:
+        release = threading.Event()
+        self.addCleanup(release.set)
+        real_lexists = os.path.lexists
+        normalized = os.path.normcase(os.path.normpath(str(target)))
+        calls = {"count": 0}
+        lock = threading.Lock()
+
+        def hanging_lexists(candidate: object) -> bool:
+            if os.path.normcase(os.path.normpath(str(candidate))) == normalized:
+                with lock:
+                    calls["count"] += 1
+                    position = calls["count"]
+                if position >= held_from_call:
+                    release.wait(2.0)
+            return real_lexists(str(candidate))
+
+        return release, calls, hanging_lexists
+
+    def test_repeated_policy_rule_check_runs_under_the_probe_deadline(self) -> None:
+        self.install_prerequisites()
+        release, calls, hanging_lexists = self._lexists_held_on_call(
+            self.state / "build-temp", 2
+        )
+        started = time.monotonic()
+        with mock.patch.object(
+            setup_cmd.os.path, "lexists", side_effect=hanging_lexists
+        ):
+            code, payload, _text = self.run_setup(
+                self.policy_args(), launcher_probe=True, probe_timeout_s=0.15
+            )
+        elapsed = time.monotonic() - started
+        release.set()
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertGreaterEqual(calls["count"], 2)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy.get("error"), "probe_timeout")
+        self.assertLess(elapsed, 1.5)
+        self.assertFalse(self.policy_path().exists())
+        for name in ("mods", "mods-store", "build-temp", "dayz-test-dev"):
+            self.assertFalse(os.path.lexists(str(self.state / name)))
+
+    def test_post_junction_policy_rule_check_runs_under_the_probe_deadline(self) -> None:
+        self.install_prerequisites()
+        release, calls, hanging_lexists = self._lexists_held_on_call(
+            self.state / "build-temp", 3
+        )
+        started = time.monotonic()
+        with mock.patch.object(
+            setup_cmd.os.path, "lexists", side_effect=hanging_lexists
+        ):
+            code, payload, _text = self.run_setup(
+                self.policy_args(), launcher_probe=True, probe_timeout_s=0.15
+            )
+        elapsed = time.monotonic() - started
+        release.set()
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy.get("error"), "probe_timeout")
+        self.assertGreaterEqual(calls["count"], 3)
+        self.assertLess(elapsed, 1.5)
+        self.assertFalse(self.policy_path().exists())
+        dev_root = self.state / "dayz-test-dev" / "ExampleMod"
+        self.assertFalse(os.path.lexists(str(dev_root / "_server")))
+        self.assertFalse(os.path.lexists(str(dev_root / "_client")))
+
+
 if __name__ == "__main__":
     unittest.main()

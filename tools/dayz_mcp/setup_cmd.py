@@ -1379,6 +1379,34 @@ def _probe_with_deadline(
     return outcome["value"], None
 
 
+class _BoundedReadTimeout(RuntimeError):
+    """A read-only check outlived its probe budget (review R4)."""
+
+    def __init__(self, error: str) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+def _bounded_read(
+    reader: Callable[[], object], probe_timeout_s: float | None
+) -> object:
+    """Run one read-only check; bounded like the probes when a budget is given.
+
+    With probe_timeout_s None (direct helper calls without a budget) the read
+    runs on this thread as before. With a budget the read runs in a daemon
+    thread under a fresh deadline and raises _BoundedReadTimeout with
+    probe_timeout/probe_failed, so no caller falls back to an unbounded read
+    on the main thread (review R4).
+    """
+    if probe_timeout_s is None:
+        return reader()
+    deadline = time.monotonic() + max(0.0, probe_timeout_s)
+    value, error = _probe_with_deadline(reader, deadline)
+    if error is not None:
+        raise _BoundedReadTimeout(error)
+    return value
+
+
 def _resolve_launcher_policy_path(environ: Mapping[str, str] | None = None) -> Path:
     """Same chain as build_native_launcher.resolve_launcher_policy_path.
 
@@ -1661,6 +1689,7 @@ def _prepare_mod_root(
     *,
     protected: Sequence[Path] = (),
     allowed_links: Mapping[Path, Path] | None = None,
+    probe_timeout_s: float | None = None,
 ) -> bool:
     """Create the mods root junction and the @DayZ_MCP bridge junction.
 
@@ -1670,7 +1699,9 @@ def _prepare_mod_root(
     junction to the Workshop item. Both are create-only: an existing plain
     mods directory (not a junction) is left untouched and the policy is
     blocked instead of replacing it. Every destination passes the single
-    write rule before anything is created.
+    write rule before anything is created. With probe_timeout_s every
+    read-only check runs under the probe deadline; only the mkdir and the
+    junctions run on this thread (review R4).
     """
     store = mods_dir.parent / _MODS_STORE_DIR
     bridge = mods_dir / _BRIDGE_MOD_DIR
@@ -1680,43 +1711,64 @@ def _prepare_mod_root(
     }
     if allowed_links is not None:
         links.update(allowed_links)
-    for destination in (store, mods_dir, bridge):
-        if (
-            _write_destination_problem(
-                destination, protected=protected, allowed_links=links
-            )
-            is not None
-        ):
-            return False
-    if not os.path.lexists(str(store)):
+
+    def rule_blocks() -> bool:
+        for destination in (store, mods_dir, bridge):
+            if (
+                _write_destination_problem(
+                    destination, protected=protected, allowed_links=links
+                )
+                is not None
+            ):
+                return True
+        return False
+
+    if _bounded_read(rule_blocks, probe_timeout_s):
+        return False
+    if not _bounded_read(lambda: os.path.lexists(str(store)), probe_timeout_s):
         try:
             store.mkdir(parents=True, exist_ok=True)
         except OSError:
             return False
-    if _is_reparse_point(store) or not _is_dir(store):
+    if _bounded_read(
+        lambda: _is_reparse_point(store) or not _is_dir(store), probe_timeout_s
+    ):
         return False
-    if not os.path.lexists(str(mods_dir)):
+    if not _bounded_read(lambda: os.path.lexists(str(mods_dir)), probe_timeout_s):
         if not _create_directory_link(mods_dir, store):
             return False
-    if (
-        not _is_junction_link(mods_dir)
-        or not _is_dir(mods_dir)
-        or not _same_physical_path(mods_dir, store)
+    if not _bounded_read(
+        lambda: (
+            _is_junction_link(mods_dir)
+            and _is_dir(mods_dir)
+            and _same_physical_path(mods_dir, store)
+        ),
+        probe_timeout_s,
     ):
         return False
     bridge = mods_dir / _BRIDGE_MOD_DIR
-    if os.path.lexists(str(bridge)):
-        return (
-            _is_junction_link(bridge)
-            and _is_dir(bridge)
-            and _same_physical_path(bridge, item_root)
+    if _bounded_read(lambda: os.path.lexists(str(bridge)), probe_timeout_s):
+        return bool(
+            _bounded_read(
+                lambda: (
+                    _is_junction_link(bridge)
+                    and _is_dir(bridge)
+                    and _same_physical_path(bridge, item_root)
+                ),
+                probe_timeout_s,
+            )
         )
     if not _create_directory_link(bridge, item_root):
         return False
-    return (
-        _is_junction_link(bridge)
-        and _is_dir(bridge)
-        and _same_physical_path(bridge, item_root)
+    return bool(
+        _bounded_read(
+            lambda: (
+                _is_junction_link(bridge)
+                and _is_dir(bridge)
+                and _same_physical_path(bridge, item_root)
+            ),
+            probe_timeout_s,
+        )
     )
 
 
@@ -1753,13 +1805,16 @@ def _prepare_dev_root(
     *,
     protected: Sequence[Path] = (),
     allowed_links: Mapping[Path, Path] | None = None,
+    probe_timeout_s: float | None = None,
 ) -> bool:
     """Create the run workspace resources create-only, never overwriting.
 
     docs/INSTALL.md:228-231 and tools/README-mcp.md:225 require
     _server/profiles, _client/profiles and _server/serverDZ.cfg before a run;
     the config text is the minimal healthy one in
-    tools/tests/test_vpp_preflight.py:128.
+    tools/tests/test_vpp_preflight.py:128. With probe_timeout_s every
+    read-only check runs under the probe deadline; only mkdir and the create-
+    only file publish run on this thread (review R4).
     """
     server = dev_root / "_server"
     client = dev_root / "_client"
@@ -1768,32 +1823,40 @@ def _prepare_dev_root(
         (client / "profiles", True),
         (server / _SERVER_CONFIG_NAME, False),
     )
-    for destination, directory in destinations:
-        if (
-            _write_destination_problem(
-                destination,
-                protected=protected,
-                allowed_links=allowed_links,
-                directory=directory,
-            )
-            is not None
-        ):
-            return False
+
+    def destinations_blocked() -> bool:
+        for destination, directory in destinations:
+            if (
+                _write_destination_problem(
+                    destination,
+                    protected=protected,
+                    allowed_links=allowed_links,
+                    directory=directory,
+                )
+                is not None
+            ):
+                return True
+        return False
+
+    if _bounded_read(destinations_blocked, probe_timeout_s):
+        return False
     try:
         for directory in (server / "profiles", client / "profiles"):
             directory.mkdir(parents=True, exist_ok=True)
-            if not directory.is_dir():
+            if not _bounded_read(
+                lambda current=directory: current.is_dir(), probe_timeout_s
+            ):
                 return False
     except OSError:
         return False
     config = server / _SERVER_CONFIG_NAME
-    if os.path.lexists(str(config)):
-        return config.is_file()
+    if _bounded_read(lambda: os.path.lexists(str(config)), probe_timeout_s):
+        return bool(_bounded_read(lambda: config.is_file(), probe_timeout_s))
     if _write_file_create_only(config, _SERVER_CONFIG_BYTES):
         return True
     # A concurrent writer may have published the file after lexists; accept
     # only a real file, never a partial one of our own.
-    return _is_file(config)
+    return bool(_bounded_read(lambda: _is_file(config), probe_timeout_s))
 
 
 def _prerequisite_entry(
@@ -1824,19 +1887,29 @@ def _policy_write_destinations(
     project_mod: str,
 ) -> tuple[tuple[Path, str, bool], ...]:
     """Every destination setup writes, with its blocked key and kind."""
+    store = mods_dir.parent / _MODS_STORE_DIR
+    build_output = "@" + project_mod
     return (
         (temp_dir, "build_temp_root", True),
         (dev_path, "project_dev_root", True),
         (dev_path / "_server" / "profiles", "project_dev_root", True),
         (dev_path / "_client" / "profiles", "project_dev_root", True),
         (dev_path / "_server" / _SERVER_CONFIG_NAME, "project_dev_root", False),
-        (mods_dir.parent / _MODS_STORE_DIR, "mods_store", True),
+        (store, "mods_store", True),
         (mods_dir, "mods_root_junction", True),
         (mods_dir / _BRIDGE_MOD_DIR, "mods_bridge_junction", True),
         (policy_path.parent, "policy_write", True),
         (policy_path, "policy_write", False),
-        (mods_dir / ("@" + project_mod), "build_output", True),
-        (mods_dir / ("@" + project_mod) / "Addons", "build_output", True),
+        # The build writes through the mods -> mods-store junction setup is
+        # about to create, so the same rule also checks where the build will
+        # land through that junction: mods-store\\@<mod> and its Addons, plus
+        # mods\\@<mod> (same physical place once mods exists). A reparse point
+        # there or a physical path inside the Workshop item blocks the policy
+        # before the mods junction is created (review R4).
+        (store / build_output, "build_output", True),
+        (store / build_output / "Addons", "build_output", True),
+        (mods_dir / build_output, "build_output", True),
+        (mods_dir / build_output / "Addons", "build_output", True),
     )
 
 
@@ -2019,8 +2092,20 @@ def _plan_launcher_policy(
     }
 
 
-def _execute_launcher_policy_write(plan: dict[str, object]) -> dict[str, object]:
-    """Run the planned writes on the calling (main) thread, after the reads."""
+def _execute_launcher_policy_write(
+    plan: dict[str, object],
+    *,
+    probe_timeout_s: float = _DAYZ_TEST_RUN_PROBE_TIMEOUT_S,
+) -> dict[str, object]:
+    """Run the planned writes on the calling (main) thread, after the reads.
+
+    Every repetition of the read-only write rule runs through the probe
+    deadline mechanism (a fresh probe_timeout_s budget each time): one before
+    the first mkdir and one after the mods/bridge junctions exist, before the
+    policy is published. A read that outlives its budget answers blocked with
+    error probe_timeout and no further write happens. mkdir, the junctions and
+    the policy publication stay on this thread (review R4).
+    """
     policy_path = plan["policy_path"]
     encoded = plan["encoded"]
     dev_path = plan["dev_path"]
@@ -2038,17 +2123,45 @@ def _execute_launcher_policy_write(plan: dict[str, object]) -> dict[str, object]
         mods_dir: mods_dir.parent / _MODS_STORE_DIR,
         mods_dir / _BRIDGE_MOD_DIR: item_root,
     }
-    for destination, key, directory in _policy_write_destinations(
-        dev_path, mods_dir, temp_dir, policy_path, project_mod
-    ):
-        problem = _write_destination_problem(
-            destination,
-            protected=protected,
-            allowed_links=allowed,
-            directory=directory,
-        )
-        if problem is not None:
+
+    def first_rule_problem() -> tuple[str, str, Path] | None:
+        for destination, key, directory in _policy_write_destinations(
+            dev_path, mods_dir, temp_dir, policy_path, project_mod
+        ):
+            problem = _write_destination_problem(
+                destination,
+                protected=protected,
+                allowed_links=allowed,
+                directory=directory,
+            )
+            if problem is not None:
+                return key, problem, destination
+        return None
+
+    def blocked_rule() -> dict[str, object] | None:
+        try:
+            found = _bounded_read(first_rule_problem, probe_timeout_s)
+        except _BoundedReadTimeout as error:
+            return {
+                "state": "blocked",
+                "path": str(policy_path),
+                "error": error.error,
+            }
+        if isinstance(found, tuple) and len(found) == 3:
+            key, problem, destination = found
             return _blocked_destination(policy_path, key, problem, destination)
+        return None
+
+    def blocked_read(error: _BoundedReadTimeout) -> dict[str, object]:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "error": error.error,
+        }
+
+    blocked = blocked_rule()
+    if blocked is not None:
+        return blocked
     try:
         temp_dir.mkdir(parents=True, exist_ok=True)
         dev_path.mkdir(parents=True, exist_ok=True)
@@ -2059,15 +2172,37 @@ def _execute_launcher_policy_write(plan: dict[str, object]) -> dict[str, object]
             "path": str(policy_path),
             "missing": ["policy_write"],
         }
-    if not _prepare_mod_root(
-        mods_dir, item_root, protected=protected, allowed_links=allowed
-    ):
+    try:
+        prepared_mod_root = _prepare_mod_root(
+            mods_dir,
+            item_root,
+            protected=protected,
+            allowed_links=allowed,
+            probe_timeout_s=probe_timeout_s,
+        )
+    except _BoundedReadTimeout as error:
+        return blocked_read(error)
+    if not prepared_mod_root:
         return {
             "state": "blocked",
             "path": str(policy_path),
             "missing": ["mods_root_junction"],
         }
-    if not _prepare_dev_root(dev_path, protected=protected, allowed_links=allowed):
+    # The mods/bridge junctions now exist: repeat the rule through them, still
+    # under the probe deadline, before writing the dev root or the policy.
+    blocked = blocked_rule()
+    if blocked is not None:
+        return blocked
+    try:
+        prepared_dev_root = _prepare_dev_root(
+            dev_path,
+            protected=protected,
+            allowed_links=allowed,
+            probe_timeout_s=probe_timeout_s,
+        )
+    except _BoundedReadTimeout as error:
+        return blocked_read(error)
+    if not prepared_dev_root:
         return {
             "state": "blocked",
             "path": str(policy_path),
@@ -2136,7 +2271,7 @@ def _launcher_policy_report(
         }
     if "encoded" not in plan:
         return plan
-    return _execute_launcher_policy_write(plan)
+    return _execute_launcher_policy_write(plan, probe_timeout_s=probe_timeout_s)
 
 
 
