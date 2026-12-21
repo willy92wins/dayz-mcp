@@ -641,6 +641,13 @@ class ControlClient:
             payload["lease_token"] = token
         return await self._session_call("/lifecycle/reap", payload)
 
+    async def lifecycle_unstick(self, pid: int | None = None) -> dict[str, object]:
+        """Close a stuck DayZ process now. No lease: read-only identity check."""
+        payload: dict[str, object] = {}
+        if pid is not None:
+            payload["pid"] = pid
+        return await self._session_call("/lifecycle/unstick", payload)
+
     async def renew_native_launcher(
         self,
         *,

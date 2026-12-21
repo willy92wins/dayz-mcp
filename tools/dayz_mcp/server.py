@@ -3163,6 +3163,11 @@ class ClientRuntime:
             self._control.lifecycle_focus, mode
         )
 
+    async def lifecycle_unstick(self, pid: int | None = None) -> dict[str, Any]:
+        return await self._control_with_lazy_spawn(
+            self._control.lifecycle_unstick, pid
+        )
+
     async def lifecycle_reap(self, run_id: str) -> dict[str, Any]:
         result = await self._control_with_lazy_spawn(
             self._control.lifecycle_reap, run_id
@@ -10014,6 +10019,27 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         client = _client_runtime()
         async with client.tool_lock:
             return await client.lifecycle_foreground(run_id, hold_s)
+
+    @app.tool(
+        description=(
+            "Close a DayZ test process that is stuck right now (an engine "
+            "dialog, a hung main window, or a CrashReporter child of it) "
+            "without waiting for the daemon's grace. Does not need a lease. "
+            "pid is optional: without it every process currently stuck is "
+            "closed. Only a process listed in session_status.box.stuck is "
+            "acted on; anything else answers not_stuck and changes nothing. "
+            "Each step re-checks the process identity (pid, creation time, "
+            "executable path) and stops if it does not match. Returns the "
+            "evidence and the result of every step. Off Windows it answers "
+            "unsupported and acts on nothing."
+        )
+    )
+    async def dayz_test_unstick(pid: StrictInt | None = None) -> dict[str, Any]:
+        client = _client_runtime()
+        if pid is not None and (isinstance(pid, bool) or pid <= 0):
+            raise ToolError(_bad_args("pid", pid, "be an int > 0"))
+        async with client.tool_lock:
+            return await client.lifecycle_unstick(pid)
 
     # fb-20260823-130833-95d8: after vehicle_enter(authority="client") and a
     # 54.7 m client drive, query_all_players still gave the player_teleport
