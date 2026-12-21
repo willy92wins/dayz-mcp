@@ -16,6 +16,24 @@ from pathlib import Path
 
 from dayz_mcp import podman_server as ps
 
+
+def _can_create_symlinks() -> bool:
+    """Probe in a temporary folder: Windows needs a privilege to link (WinError 1314)."""
+    with tempfile.TemporaryDirectory(prefix="podman-symlink-probe-") as probe:
+        target = Path(probe) / "target"
+        target.write_text("")
+        try:
+            os.symlink(target, Path(probe) / "link")
+        except (OSError, NotImplementedError):
+            return False
+    return True
+
+
+requires_symlinks = unittest.skipUnless(
+    _can_create_symlinks(),
+    "this host cannot create symbolic links (Windows without the symlink privilege, WinError 1314)",
+)
+
 STOCK_CFG = """hostname = "My Server";
 password = "";
 passwordAdmin = "";
@@ -86,6 +104,7 @@ class BuildTreeTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    @requires_symlinks
     def test_layout(self):
         spec = ps.RunSpec(server_dir=self.srv, tree=self.tree, mods=[ps.Mod("@Mine", self.mod)])
         ps.build_tree(spec, ps.Ports(30000, 30017, 30034))
@@ -113,11 +132,13 @@ class BuildTreeTest(unittest.TestCase):
         with self.assertRaises(ps.PodmanServerError):
             ps.build_tree(spec, ps.Ports(1, 2, 3))
 
+    @requires_symlinks
     def test_bad_mod_name_is_refused(self):
         spec = ps.RunSpec(server_dir=self.srv, tree=self.tree, mods=[ps.Mod("Mine", self.mod)])
         with self.assertRaises(ps.PodmanServerError):
             ps.build_tree(spec, ps.Ports(1, 2, 3))
 
+    @requires_symlinks
     def test_second_build_keeps_mission_storage(self):
         spec = ps.RunSpec(server_dir=self.srv, tree=self.tree)
         ps.build_tree(spec, ps.Ports(1, 2, 3))
@@ -147,6 +168,7 @@ class MissionLoadedTest(unittest.TestCase):
 class LifecycleMissionTest(unittest.TestCase):
     """An absolute -mission boots without init.c's main (DayZServer 1.30, 2026-11-06)."""
 
+    @requires_symlinks
     def test_the_mission_is_mounted_into_the_tree_and_named_relative(self):
         with tempfile.TemporaryDirectory() as base:
             root = Path(base)
