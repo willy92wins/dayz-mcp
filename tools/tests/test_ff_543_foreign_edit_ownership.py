@@ -1372,6 +1372,248 @@ class _CliConfigCase(unittest.TestCase):
         self.assertNotIn("dayz-mcp", json.loads(self.claude.read_bytes())["mcpServers"])
         self.assertTrue(self.journal.exists())
 
+    def test_p1_codex_merge_keeps_the_file_when_the_entry_already_matches(
+        self,
+    ) -> None:
+        import install_mcp
+
+        codex = self.root / "codex.toml"
+        snapshot = (
+            "[mcp_servers.dayz-mcp]\n"
+            'command = "/opt/venv/bin/python"\n'
+            'args = ["-m", "dayz_mcp", "--client"]\n'
+            "startup_timeout_sec = 30\n"
+        ).encode("utf-8")
+        current = (
+            "[mcp_servers]\n"
+            'dayz-mcp = { command = "/opt/venv/bin/python", '
+            'args = ["-m", "dayz_mcp", "--client"], startup_timeout_sec = 30 }\n'
+            "\n[mcp_servers.foreign-server]\n"
+            'command = "/bin/true"\n'
+            'args = ["""\n'
+            "[mcp_servers.dayz-mcp]\n"
+            "foreign instructions\n"
+            "[fin]\n"
+            '"""]\n'
+        ).encode("utf-8")
+        codex.write_bytes(current)
+        previous = install_mcp.RegistrationSpec(
+            Path("/opt/venv/bin/python"), ("-m", "dayz_mcp", "--client")
+        )
+        self.assertEqual(
+            install_mcp._merge_snapshot_entry("codex", current, snapshot, "dayz-mcp"),
+            current,
+        )
+        install_mcp._restore_host_config_snapshot(
+            codex,
+            "CODEX",
+            snapshot,
+            "dayz-mcp",
+            previous,
+            tolerate_outside_entry=True,
+        )
+        self.assertEqual(codex.read_bytes(), current)
+
+    def test_p1_codex_merge_rejects_an_outside_change_before_writing(self) -> None:
+        import install_mcp
+
+        codex = self.root / "codex.toml"
+        snapshot = (
+            "[mcp_servers.dayz-mcp]\n"
+            'command = "/opt/venv/bin/python"\n'
+            'args = ["-m", "dayz_mcp", "--client"]\n'
+            "startup_timeout_sec = 30\n"
+        ).encode("utf-8")
+        current = (
+            "[mcp_servers]\n"
+            'dayz-mcp = { command = "/opt/venv/bin/python", '
+            'args = ["-m", "dayz_mcp", "--client"] }\n'
+            "\n[mcp_servers.foreign-server]\n"
+            'command = "/bin/true"\n'
+            'args = ["--keep-me"]\n'
+        ).encode("utf-8")
+        codex.write_bytes(current)
+        previous = install_mcp.RegistrationSpec(
+            Path("/opt/venv/bin/python"), ("-m", "dayz_mcp", "--client")
+        )
+        real_locator = install_mcp._toml_server_section
+
+        def whole_file_locator(text: str, name: str) -> tuple[int, int]:
+            if text == current.decode("utf-8"):
+                return 0, len(text)
+            return real_locator(text, name)
+
+        with patch.object(install_mcp, "_toml_server_section", whole_file_locator):
+            with self.assertRaises(ValueError) as raised:
+                install_mcp._merge_snapshot_entry(
+                    "codex", current, snapshot, "dayz-mcp"
+                )
+            self.assertEqual(str(raised.exception), "merged_codex_entry_mismatch")
+            with self.assertRaises(install_mcp.RegistrationRollbackError) as conflict:
+                install_mcp._restore_host_config_snapshot(
+                    codex,
+                    "CODEX",
+                    snapshot,
+                    "dayz-mcp",
+                    previous,
+                    tolerate_outside_entry=True,
+                )
+        error = conflict.exception
+        self.assertEqual(str(error), "registration_rollback_config_conflict")
+        self.assertEqual(
+            getattr(error, "remedy", None),
+            install_mcp._ROLLBACK_CONFIG_CONFLICT_REMEDY,
+        )
+        self.assertEqual(codex.read_bytes(), current)
+
+    def test_p1_codex_merge_conflict_keeps_the_journal(self) -> None:
+        import install_mcp
+        from dayz_mcp.host_config import HostConfigError
+
+        codex = self.root / "codex.toml"
+        codex.write_bytes(
+            (
+                "[mcp_servers.dayz-mcp]\n"
+                'command = "/opt/venv/bin/python"\n'
+                'args = ["-m", "dayz_mcp", "--client"]\n'
+                "startup_timeout_sec = 30\n"
+            ).encode("utf-8")
+        )
+        provider = QuotedCodexProvider(codex)
+        desired = {
+            "CODEX": install_mcp.RegistrationSpec(
+                Path("/opt/new/bin/python"), ("-m", "dayz_mcp", "--client")
+            )
+        }
+
+        def add_foreign_and_fail(path, *, server_name="dayz-mcp"):
+            text = path.read_bytes().decode("utf-8")
+            path.write_bytes(
+                (
+                    text
+                    + '\n[mcp_servers.foreign-server]\ncommand = "/bin/true"\n'
+                ).encode("utf-8")
+            )
+            raise HostConfigError("registration_config_busy")
+
+        with patch.object(install_mcp, "_apply_codex_timeout", add_foreign_and_fail):
+            with self.assertRaisesRegex(
+                install_mcp.InstallerExecutionError,
+                "^registration_rollback_config_conflict$",
+            ):
+                install_mcp.register_transaction(
+                    provider,
+                    desired,
+                    host_configs=(codex,),
+                    journal_root=self.root / "reg-journal",
+                    host_journal_root=self.host_journal,
+                )
+        self.assertTrue(self.journal.exists())
+        before = codex.read_bytes()
+
+        real_locator = install_mcp._toml_server_section
+
+        def whole_file_locator(text: str, name: str) -> tuple[int, int]:
+            if text == before.decode("utf-8"):
+                return 0, len(text)
+            return real_locator(text, name)
+
+        with patch.object(install_mcp, "_toml_server_section", whole_file_locator):
+            with self.assertRaisesRegex(
+                install_mcp.InstallerExecutionError,
+                "^registration_rollback_config_conflict$",
+            ):
+                install_mcp.register_transaction(
+                    provider,
+                    desired,
+                    host_configs=(codex,),
+                    journal_root=self.root / "reg-journal",
+                    host_journal_root=self.host_journal,
+                )
+        # The merge was refused before writing anything and kept the journal.
+        self.assertEqual(codex.read_bytes(), before)
+        self.assertTrue(self.journal.exists())
+        parsed = tomllib.loads(codex.read_text(encoding="utf-8"))
+        self.assertEqual(
+            parsed["mcp_servers"]["foreign-server"]["command"], "/bin/true"
+        )
+
+    def test_p1_codex_merge_ignores_headers_inside_multiline_strings(self) -> None:
+        import install_mcp
+
+        snapshot = (
+            "[mcp_servers.dayz-mcp]\n"
+            'command = "/opt/venv/bin/python"\n'
+            'args = ["""\n'
+            "[otra_tabla]\n"
+            '"""]\n'
+            "startup_timeout_sec = 30\n"
+            "\n[mcp_servers.foreign-server]\n"
+            'command = "/bin/old"\n'
+        )
+        current = (
+            '[mcp_servers."foreign-server"]\n'
+            'command = "/bin/new"\n'
+            'args = ["""\n'
+            "[mcp_servers.dayz-mcp]\n"
+            "foreign instructions\n"
+            "[fin]\n"
+            '"""]\n'
+            "\n[mcp_servers.dayz-mcp]\n"
+            'command = "/opt/venv/bin/python"\n'
+            'args = ["-m", "dayz_mcp", "--client"]\n'
+            "\n[otra_tabla]\n"
+            "value = 1\n"
+        )
+        start, end = install_mcp._toml_server_section(current, "dayz-mcp")
+        self.assertEqual(start, current.rindex("\n[mcp_servers.dayz-mcp]\n") + 1)
+        self.assertEqual(end, current.rindex("\n[otra_tabla]\n") + 1)
+        merged = install_mcp._merge_snapshot_entry(
+            "codex", current.encode("utf-8"), snapshot.encode("utf-8"), "dayz-mcp"
+        )
+        parsed = tomllib.loads(merged.decode("utf-8"))
+        self.assertEqual(parsed["mcp_servers"]["dayz-mcp"]["startup_timeout_sec"], 30)
+        foreign_args = parsed["mcp_servers"]["foreign-server"]["args"][0]
+        self.assertIn("[mcp_servers.dayz-mcp]\nforeign instructions\n[fin]", foreign_args)
+        self.assertEqual(parsed["otra_tabla"]["value"], 1)
+
+    def test_p1_codex_merge_accepts_an_escaped_server_header(self) -> None:
+        import install_mcp
+
+        escaped = '[mcp_servers."dayz-\\u006dcp"]'
+        plain = "[mcp_servers.dayz-mcp]"
+        for snapshot_header, current_header in (
+            (escaped, plain),
+            (plain, escaped),
+            ('[mcp_servers."dayz-\\U0000006dcp"]', plain),
+        ):
+            with self.subTest(snapshot=snapshot_header, current=current_header):
+                snapshot = (
+                    snapshot_header
+                    + "\n"
+                    + 'command = "/opt/venv/bin/python"\n'
+                    + 'args = ["-m", "dayz_mcp", "--client"]\n'
+                    + "startup_timeout_sec = 30\n"
+                ).encode("utf-8")
+                current = (
+                    current_header
+                    + "\n"
+                    + 'command = "/opt/venv/bin/python"\n'
+                    + 'args = ["-m", "dayz_mcp", "--client"]\n'
+                    + "\n[mcp_servers.foreign-server]\n"
+                    + 'command = "/bin/true"\n'
+                ).encode("utf-8")
+                merged = install_mcp._merge_snapshot_entry(
+                    "codex", current, snapshot, "dayz-mcp"
+                )
+                parsed = tomllib.loads(merged.decode("utf-8"))
+                self.assertEqual(
+                    parsed["mcp_servers"]["dayz-mcp"]["startup_timeout_sec"], 30
+                )
+                self.assertEqual(
+                    parsed["mcp_servers"]["foreign-server"]["command"], "/bin/true"
+                )
+
     def test_p1_a_journal_of_the_previous_version_still_loads(self) -> None:
         import install_mcp
 

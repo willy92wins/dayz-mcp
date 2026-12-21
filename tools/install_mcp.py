@@ -2477,44 +2477,217 @@ def _read_config_snapshot(journal: Path, host_role: str) -> bytes:
         ) from None
 
 
+def _parse_toml_header_line(line: str) -> tuple[bool, tuple[str, ...] | None]:
+    """Decode one table header line into (is_array, key path).
+
+    Quoted key tokens (with escapes) are decoded through ``tomllib`` itself,
+    so ``[mcp_servers."dayz-\\u006dcp"]`` names the same table as
+    ``[mcp_servers.dayz-mcp]``. ``None`` marks a line that is not a well
+    formed header; callers keep it as an opaque table boundary.
+    """
+    is_array = line.startswith("[[")
+    closing = "]]" if is_array else "]"
+    body = line[2:] if is_array else line[1:]
+    parts: list[str] = []
+    index = 0
+    length = len(body)
+    while index < length and body[index] in " \t":
+        index += 1
+    expect_key = True
+    while True:
+        if index >= length:
+            return is_array, None
+        if expect_key:
+            char = body[index]
+            token: str | None = None
+            if char == '"':
+                end = index + 1
+                while end < length:
+                    if body[end] == "\\":
+                        end += 2
+                        continue
+                    if body[end] == '"':
+                        break
+                    end += 1
+                if end >= length:
+                    return is_array, None
+                token = body[index:end + 1]
+                index = end + 1
+            elif char == "'":
+                end = body.find("'", index + 1)
+                if end == -1:
+                    return is_array, None
+                token = body[index:end + 1]
+                index = end + 1
+            else:
+                end = index
+                while (
+                    end < length
+                    and body[end].isascii()
+                    and (body[end].isalnum() or body[end] in "_-")
+                ):
+                    end += 1
+                if end == index:
+                    return is_array, None
+                parts.append(body[index:end])
+                index = end
+            if token is not None:
+                try:
+                    decoded = tomllib.loads("k = " + token)["k"]
+                except tomllib.TOMLDecodeError:
+                    return is_array, None
+                if not isinstance(decoded, str):
+                    return is_array, None
+                parts.append(decoded)
+            expect_key = False
+        while index < length and body[index] in " \t":
+            index += 1
+        if index >= length:
+            return is_array, None
+        if body[index] == ".":
+            if expect_key:
+                return is_array, None
+            index += 1
+            expect_key = True
+            while index < length and body[index] in " \t":
+                index += 1
+            continue
+        if body.startswith(closing, index):
+            rest = body[index + len(closing):].strip()
+            if not parts or (rest and not rest.startswith("#")):
+                return is_array, None
+            return is_array, tuple(parts)
+        return is_array, None
+
+
+def _toml_table_headers(
+    text: str,
+) -> list[tuple[int, int, bool, tuple[str, ...] | None]]:
+    """Every top-level table header outside strings and arrays.
+
+    Returns (line start, line end including its newline, is_array, key path).
+    Tracking multiline strings, comments and bracket depth keeps a line that
+    only looks like a header inside a multiline string from being one (#570
+    P1: the TOML locator works at the parser level, not line by line).
+    """
+    headers: list[tuple[int, int, bool, tuple[str, ...] | None]] = []
+    length = len(text)
+    index = 0
+    line_start = 0
+    state: str | None = None
+    depth = 0
+    while index < length:
+        if index == line_start and state is None and depth == 0:
+            probe = index
+            while probe < length and text[probe] in " \t":
+                probe += 1
+            if probe < length and text[probe] == "[":
+                newline = text.find("\n", probe)
+                stop = length if newline == -1 else newline
+                raw_line = text[probe:stop].rstrip("\r")
+                is_array, path = _parse_toml_header_line(raw_line)
+                line_end = length if newline == -1 else newline + 1
+                headers.append((index, line_end, is_array, path))
+                index = line_end
+                line_start = index
+                continue
+        char = text[index]
+        if char == "\n":
+            if state in ('"', "'"):
+                state = None
+            index += 1
+            line_start = index
+            continue
+        if state is None:
+            if char == "#":
+                newline = text.find("\n", index)
+                if newline == -1:
+                    break
+                index = newline
+                continue
+            if char == '"':
+                if text.startswith('"""', index):
+                    state = '"""'
+                    index += 3
+                else:
+                    state = '"'
+                    index += 1
+                continue
+            if char == "'":
+                if text.startswith("'''", index):
+                    state = "'''"
+                    index += 3
+                else:
+                    state = "'"
+                    index += 1
+                continue
+            if char == "[":
+                depth += 1
+            elif char == "]" and depth > 0:
+                depth -= 1
+            index += 1
+            continue
+        if state == '"':
+            if char == "\\":
+                index += 2
+            else:
+                if char == '"':
+                    state = None
+                index += 1
+        elif state == "'":
+            if char == "'":
+                state = None
+            index += 1
+        elif state == '"""':
+            if char == "\\":
+                index += 2
+            elif char == '"':
+                run = 0
+                while index + run < length and text[index + run] == '"':
+                    run += 1
+                if run >= 3:
+                    index += 5 if run >= 5 else run
+                    state = None
+                else:
+                    index += run
+            else:
+                index += 1
+        else:
+            if char == "'":
+                run = 0
+                while index + run < length and text[index + run] == "'":
+                    run += 1
+                if run >= 3:
+                    index += 5 if run >= 5 else run
+                    state = None
+                else:
+                    index += run
+            else:
+                index += 1
+    return headers
+
+
 def _toml_server_section(text: str, server_name: str) -> tuple[int, int]:
-    quoted = re.escape(server_name)
-    table_key = "(?:mcp_servers|\"mcp_servers\"|'mcp_servers')"
-    server_key = "(?:" + "|".join((quoted, f'"{quoted}"', f"'{quoted}'")) + ")"
-    header = re.compile(
-        r"(?m)^[ \t]*\[[ \t]*"
-        + table_key
-        + r"[ \t]*\.[ \t]*"
-        + server_key
-        + r"[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$"
-    )
-    matches = list(header.finditer(text))
+    headers = _toml_table_headers(text)
+    target = ("mcp_servers", server_name)
+    matches = [
+        position
+        for position, header in enumerate(headers)
+        if not header[2] and header[3] == target
+    ]
     if len(matches) != 1:
         raise ValueError("ambiguous_codex_entry")
-    start = matches[0].start()
+    index = matches[0]
+    start = headers[index][0]
+    end = len(text)
     # #543 P1: the server's section includes every subtable of that same
     # server table (``[mcp_servers.dayz-mcp.env]``, quoted variants, deeper
     # nesting). Only a header for another table closes the section.
-    subtable_prefix = re.compile(
-        r"^[ \t]*\[\[?[ \t]*"
-        + table_key
-        + r"[ \t]*\.[ \t]*"
-        + server_key
-        + r"[ \t]*\."
-    )
-    any_header = re.compile(r"(?m)^[ \t]*\[")
-    end = len(text)
-    position = matches[0].end()
-    while True:
-        next_header = any_header.search(text, position)
-        if next_header is None:
+    for header in headers[index + 1:]:
+        path = header[3]
+        if path is None or len(path) < 3 or path[:2] != target:
+            end = header[0]
             break
-        line_end = text.find("\n", next_header.start())
-        line_stop = len(text) if line_end == -1 else line_end
-        if not subtable_prefix.match(text[next_header.start():line_stop]):
-            end = next_header.start()
-            break
-        position = line_stop + 1 if line_end != -1 else line_stop
     return start, end
 
 
@@ -2532,6 +2705,10 @@ def _merge_snapshot_entry(
     snapshot_entry = _server_entry(platform, snapshot_value, server_name)
     if not isinstance(snapshot_entry, dict):
         raise ValueError("snapshot_missing_entry")
+    # #570 P1: an entry that already equals the snapshot needs no write at
+    # all; keep the file bytes (and another server's multiline strings) as is.
+    if _server_entry(platform, current_value, server_name) == snapshot_entry:
+        return current
     if platform == "claude":
         servers = current_value.get("mcpServers")
         if not isinstance(servers, dict):
@@ -2549,8 +2726,18 @@ def _merge_snapshot_entry(
     if not section.endswith("\n") and current_text[current_end:]:
         section += "\n"
     merged_text = current_text[:current_start] + section + current_text[current_end:]
-    parsed = tomllib.loads(merged_text)
+    try:
+        parsed = tomllib.loads(merged_text)
+    except tomllib.TOMLDecodeError:
+        raise ValueError("merged_codex_entry_mismatch") from None
     if _server_entry(platform, parsed, server_name) != snapshot_entry:
+        raise ValueError("merged_codex_entry_mismatch")
+    # #570 P1: before anything is written, verify with the parser that the
+    # merge changed only the server entry: every other value is identical to
+    # the original text and the entry equals the snapshot's.
+    if _without_server_entry(
+        platform, parsed, server_name
+    ) != _without_server_entry(platform, current_value, server_name):
         raise ValueError("merged_codex_entry_mismatch")
     return merged_text.encode("utf-8")
 
@@ -2627,6 +2814,10 @@ def _restore_host_config_snapshot(
         setattr(error, "rollback_conflict_reason", reason)
         setattr(error, "rollback_conflict_entry_is_rollback", entry_is_rollback)
         raise error from None
+    if target == current:
+        # #570 P1: nothing changed (the entry already equals the snapshot), so
+        # do not rewrite the file.
+        return
     temporary = path.with_name(path.name + ".dayz-mcp.tmp")
     try:
         with temporary.open("wb") as handle:
