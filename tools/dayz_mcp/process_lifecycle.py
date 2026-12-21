@@ -2763,6 +2763,7 @@ class ProcessLifecycle:
         self._stuck_deadlines: dict[tuple[int, str, str], float] = {}
         self._stuck_rows: dict[tuple[int, str, str], dict[str, object]] = {}
         self._stuck_journal_lock = threading.Lock()
+        self._stuck_journal_degraded = 0
         self._stuck_closed: deque[dict[str, object]] = deque(
             self._load_stuck_closed_journal(),
             maxlen=stuck_box.STUCK_CLOSED_BOUND,
@@ -12129,21 +12130,45 @@ class ProcessLifecycle:
             return False
 
     def _load_stuck_closed_journal(self) -> list[dict[str, object]]:
+        """Read the journal line by line, keeping every valid entry.
+
+        A line cut mid multibyte character (a crash during an append) must not
+        keep the daemon from starting: undecodable or unparsable lines are
+        counted and recorded as a degradation, and the valid entries survive.
+        """
         path = self._stuck_journal_path()
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            raw = path.read_bytes()
         except OSError:
             return []
         records: list[dict[str, object]] = []
-        for line in lines:
+        corrupt = 0
+        for raw_line in raw.splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                line = raw_line.decode("utf-8")
+            except UnicodeDecodeError:
+                corrupt += 1
+                continue
             try:
                 item = json.loads(line)
             except (TypeError, ValueError):
+                corrupt += 1
                 continue
             if not isinstance(item, dict) or item.get("event") != "stuck_closed":
                 continue
             record = {key: value for key, value in item.items() if key != "event"}
             records.append(record)
+        if corrupt:
+            self._stuck_journal_degraded = corrupt
+            self._audit(
+                "stuck_journal_degraded",
+                None,
+                "corrupt_lines",
+                "ignored",
+                corrupt_lines=corrupt,
+            )
         return records[-stuck_box.STUCK_CLOSED_BOUND :]
 
     def _stuck_observations(
@@ -12190,51 +12215,44 @@ class ProcessLifecycle:
             return ()
         return tuple(row for row in rows if isinstance(row, dict))
 
-    def _observe_stuck(
-        self, rows: object, now: float
-    ) -> list[dict[str, object]]:
-        """Stamp first_seen and auto_close_at, keeping only current rows."""
-        observed: list[dict[str, object]] = []
-        current: set[tuple[int, str, str]] = set()
-        with self._stuck_lock:
-            if isinstance(rows, list):
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    try:
-                        pid = int(row["pid"])
-                        create_time = str(row["create_time"])
-                        reason = str(row["reason"])
-                    except (KeyError, TypeError, ValueError):
-                        continue
-                    key = (pid, create_time, reason)
-                    first = self._stuck_first_seen.get(key)
-                    if first is None:
-                        first = float(now)
-                        self._stuck_first_seen[key] = first
-                    grace = stuck_box.grace_for_reason(reason)
-                    if grace is None:
-                        continue
-                    deadline = first + grace
-                    self._stuck_deadlines[key] = deadline
-                    decorated = dict(row)
-                    decorated["first_seen_utc"] = stuck_box.iso_utc(first)
-                    decorated["auto_close_at_utc"] = stuck_box.iso_utc(deadline)
-                    current.add(key)
-                    self._stuck_rows[key] = decorated
-                    observed.append(decorated)
-            for key in list(self._stuck_first_seen):
-                if key not in current:
-                    self._stuck_first_seen.pop(key, None)
-                    self._stuck_deadlines.pop(key, None)
-                    self._stuck_rows.pop(key, None)
-        return observed
+    def _run_lease_blocks(self, row: Mapping[str, object]) -> bool:
+        """True when a managed stuck row still belongs to an active lease.
 
-    def _close_stuck(
+        Fail closed: when the run owns a lease but the coordinator cannot be
+        asked, the caller is told to leave the process alone.
+        """
+        if row.get("owner") != "managed":
+            return False
+        run_id = row.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            return False
+        try:
+            run = self.manifest.get(run_id)
+        except Exception:
+            return True
+        if run is None or run.state == "EXITED":
+            return False
+        owner_session_id = run.owner_session_id
+        owner_lease_id = run.owner_lease_id
+        if not owner_session_id or not owner_lease_id:
+            return False
+        checker = getattr(self.coordinator, "lease_is_active", None)
+        if not callable(checker):
+            return True
+        try:
+            return bool(checker(owner_session_id, owner_lease_id))
+        except Exception:
+            return True
+
+    def _stuck_row_leased(self, row: Mapping[str, object]) -> bool:
+        """Lease ownership read under the lock adoption and start share."""
+        with self._operation_lock:
+            return self._run_lease_blocks(row)
+
+    def _stuck_evidence(
         self, row: Mapping[str, object], *, trigger: str, now: float
     ) -> dict[str, object]:
-        """Journal the evidence, close the process, then retire a managed run."""
-        evidence: dict[str, object] = {
+        return {
             "pid": row.get("pid"),
             "create_time": row.get("create_time"),
             "image": row.get("image"),
@@ -12247,6 +12265,104 @@ class ProcessLifecycle:
             "trigger": trigger,
             "ts_utc": stuck_box.iso_utc(now),
         }
+
+    def _blocked_stuck_record(
+        self,
+        row: Mapping[str, object],
+        *,
+        trigger: str,
+        now: float,
+        status: str,
+    ) -> dict[str, object]:
+        return {
+            **self._stuck_evidence(row, trigger=trigger, now=now),
+            "outcome": {
+                "status": status,
+                "steps": [],
+                "closed_reporters": [],
+                "terminated": False,
+            },
+        }
+
+    def _fresh_stuck_row(
+        self, pid: int, create_time: str, now: float
+    ) -> Mapping[str, object] | None:
+        """Scan the box now and return the row for that exact process, if stuck."""
+        box = self.box_occupancy(now=now)
+        rows = box.get("stuck")
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if (
+                isinstance(row, dict)
+                and row.get("pid") == pid
+                and str(row.get("create_time")) == create_time
+            ):
+                return row
+        return None
+
+    def _observe_stuck(
+        self, rows: object, now: float
+    ) -> list[dict[str, object]]:
+        """Stamp first_seen, auto_close_at and lease ownership for current rows.
+
+        A diagnostic row (``dialog``) is published with its evidence and no
+        ``auto_close_at_utc``: it has no grace and never closes on its own.
+        """
+        prepared: list[tuple[dict[str, object], bool]] = []
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict):
+                    prepared.append((row, self._stuck_row_leased(row)))
+        observed: list[dict[str, object]] = []
+        current: set[tuple[int, str, str]] = set()
+        with self._stuck_lock:
+            for row, leased in prepared:
+                try:
+                    pid = int(row["pid"])
+                    create_time = str(row["create_time"])
+                    reason = str(row["reason"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                key = (pid, create_time, reason)
+                first = self._stuck_first_seen.get(key)
+                if first is None:
+                    first = float(now)
+                    self._stuck_first_seen[key] = first
+                decorated = dict(row)
+                decorated["first_seen_utc"] = stuck_box.iso_utc(first)
+                decorated["leased"] = bool(leased)
+                grace = stuck_box.grace_for_reason(reason)
+                if grace is None:
+                    self._stuck_deadlines.pop(key, None)
+                else:
+                    deadline = first + grace
+                    self._stuck_deadlines[key] = deadline
+                    decorated["auto_close_at_utc"] = stuck_box.iso_utc(deadline)
+                current.add(key)
+                self._stuck_rows[key] = decorated
+                observed.append(decorated)
+            for key in list(self._stuck_first_seen):
+                if key not in current:
+                    self._stuck_first_seen.pop(key, None)
+                    self._stuck_deadlines.pop(key, None)
+                    self._stuck_rows.pop(key, None)
+        return observed
+
+    def _close_stuck(
+        self,
+        row: Mapping[str, object],
+        *,
+        trigger: str,
+        now: float,
+        wait_s: float | None = None,
+    ) -> dict[str, object]:
+        """Journal the evidence, close the process, then retire a managed run."""
+        evidence = self._stuck_evidence(row, trigger=trigger, now=now)
+        if self._stuck_row_leased(row):
+            return self._blocked_stuck_record(
+                row, trigger=trigger, now=now, status="run_leased"
+            )
         if not self._append_stuck_journal({"event": "stuck_evidence", **evidence}):
             outcome: dict[str, object] = {
                 "status": "journal_failed",
@@ -12257,14 +12373,34 @@ class ProcessLifecycle:
             return {**evidence, "outcome": outcome}
         fns = self._stuck_fns()
         _reason, child_rows = self._crash_reporter_probe_rows()
+        try:
+            want_pid = int(row["pid"])
+            want_create_time = str(row["create_time"])
+        except (KeyError, TypeError, ValueError):
+            want_pid = -1
+            want_create_time = ""
+
+        def guard() -> str:
+            with self._operation_lock:
+                return "run_leased" if self._run_lease_blocks(row) else "ok"
+
+        def still_stuck() -> bool:
+            if want_pid <= 0:
+                return False
+            return (
+                self._fresh_stuck_row(want_pid, want_create_time, now) is not None
+            )
+
         outcome = stuck_box.close_stuck_process(
             dict(row),
             fns=fns,  # type: ignore[arg-type]
             child_rows=child_rows or (),
-            wait_s=self._stuck_wait_s,
+            wait_s=self._stuck_wait_s if wait_s is None else float(wait_s),
             poll_s=self._stuck_poll_s,
             sleep=self._stuck_sleep,
             monotonic=self._stuck_monotonic,
+            guard=guard,
+            still_stuck=still_stuck,
         )
         if (
             outcome.get("status") in {"closed", "gone"}
@@ -12312,10 +12448,13 @@ class ProcessLifecycle:
                 if deadline <= clock and key in self._stuck_rows
             ]
         due.sort(key=lambda item: item[0])
-        return [
-            self._close_stuck(row, trigger="auto", now=clock)
-            for _key, row in due
-        ]
+        closed: list[dict[str, object]] = []
+        for _key, row in due:
+            # A run with a live lease belongs to its owner (dayz_test_stop).
+            if self._stuck_row_leased(row):
+                continue
+            closed.append(self._close_stuck(row, trigger="auto", now=clock))
+        return closed
 
     def unstick_stuck(
         self, pid: object = None, *, now: float | None = None
@@ -12333,14 +12472,39 @@ class ProcessLifecycle:
             rows = [
                 dict(row)
                 for row in self._stuck_rows.values()
-                if pid is None or int(row.get("pid", -1)) == int(pid)
+                if (
+                    pid is None
+                    and stuck_box.is_terminal_reason(row.get("reason"))
+                )
+                or (pid is not None and int(row.get("pid", -1)) == int(pid))
             ]
         if not rows:
             return {"status": "not_stuck", "pid": pid, "steps": [], "results": []}
         rows.sort(key=lambda row: (int(row["pid"]), str(row["reason"])))
-        results = [
-            self._close_stuck(row, trigger="unstick", now=clock) for row in rows
-        ]
+        results: list[dict[str, object]] = []
+        started = self._stuck_monotonic()
+        budget = stuck_box.UNSTICK_BATCH_BUDGET_S
+        for row in rows:
+            if self._stuck_row_leased(row):
+                results.append(
+                    self._blocked_stuck_record(
+                        row, trigger="unstick", now=clock, status="run_leased"
+                    )
+                )
+                continue
+            remaining = budget - (self._stuck_monotonic() - started)
+            if remaining <= 0:
+                results.append(
+                    self._blocked_stuck_record(
+                        row, trigger="unstick", now=clock, status="deferred"
+                    )
+                )
+                continue
+            # One close can wait twice and once more after terminating.
+            wait_s = min(self._stuck_wait_s, max(0.0, remaining - 5.0) / 2.0)
+            results.append(
+                self._close_stuck(row, trigger="unstick", now=clock, wait_s=wait_s)
+            )
         first = results[0]
         statuses = [result["outcome"]["status"] for result in results]
         status = statuses[0] if len(set(statuses)) == 1 else "mixed"

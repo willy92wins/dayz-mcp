@@ -345,6 +345,7 @@ class StuckBoxModuleTest(unittest.TestCase):
     def test_crash_reporter_child_is_detected(self) -> None:
         fake = FakeStuckWin32()
         fake.add_process(FOREIGN_PID, GAME_PATH, CREATE_TIME)
+        fake.add_process(REPORTER_PID, r"C:\DayZ\CrashReporter.exe", CREATE_TIME + 5)
         rows = [{"pid": REPORTER_PID, "ppid": FOREIGN_PID, "name": "CrashReporter.exe"}]
         result = stuck_box.detect_stuck(
             [{"pid": FOREIGN_PID, "owner": "foreign"}],

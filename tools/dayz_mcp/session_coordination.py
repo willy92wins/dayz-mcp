@@ -5274,6 +5274,26 @@ class SessionCoordinator:
             return self._active, ""
         return None, "lease_invalid"
 
+    def lease_is_active(self, owner_session_id: str, lease_id: str) -> bool:
+        """True while that exact lease is the active one and its clock has not run out.
+
+        A read-only look at the effective expiry: nothing expires, nothing is
+        audited and no cleanup runs.  A malformed or missing pair is False.
+        """
+        if not isinstance(owner_session_id, str) or not owner_session_id:
+            return False
+        if not isinstance(lease_id, str) or not lease_id:
+            return False
+        with self._condition:
+            lease = self._active
+            if (
+                lease is None
+                or lease.client.session_id != owner_session_id
+                or lease.lease_id != lease_id
+            ):
+                return False
+            return self._time_fn() < lease.effective_expiry()
+
     def lease_purpose(self, owner_session_id: str, lease_id: str) -> str | None:
         """The purpose of that exact lease, or None. A read: nothing expires here.
 

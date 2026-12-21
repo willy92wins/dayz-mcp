@@ -10022,16 +10022,19 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
 
     @app.tool(
         description=(
-            "Close a DayZ test process that is stuck right now (an engine "
-            "dialog, a hung main window, or a CrashReporter child of it) "
-            "without waiting for the daemon's grace. Does not need a lease. "
-            "pid is optional: without it every process currently stuck is "
-            "closed. Only a process listed in session_status.box.stuck is "
-            "acted on; anything else answers not_stuck and changes nothing. "
-            "Each step re-checks the process identity (pid, creation time, "
-            "executable path) and stops if it does not match. Returns the "
-            "evidence and the result of every step. Off Windows it answers "
-            "unsupported and acts on nothing."
+            "Close a DayZ test process that is stuck right now without waiting "
+            "for the daemon's grace. Does not need a lease. pid is optional: "
+            "without it every terminal process currently stuck (an engine "
+            "error dialog, a hung main window, or a CrashReporter child) is "
+            "closed; a dialog without a terminal error marker is only "
+            "diagnostic and needs an explicit pid. A process whose managed run "
+            "holds a lease is left alone (answers run_leased; its owner uses "
+            "dayz_test_stop). Only a process listed in "
+            "session_status.box.stuck is acted on; anything else answers "
+            "not_stuck and changes nothing. Each step re-checks the process "
+            "identity (pid, creation time, executable path) and stops if it "
+            "does not match. Returns the evidence and the result of every "
+            "step. Off Windows it answers unsupported and acts on nothing."
         )
     )
     async def dayz_test_unstick(pid: StrictInt | None = None) -> dict[str, Any]:

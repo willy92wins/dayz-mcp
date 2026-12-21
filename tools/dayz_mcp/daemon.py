@@ -75,6 +75,11 @@ _CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 # How often the daemon retires runs whose processes are all confirmed dead, so a
 # crashed DayZ never permanently blocks the box (latency of auto-heal, not correctness).
 REAP_INTERVAL_S = 30.0
+# The real probes see every image the stuck detector names: DayZServer*_x64.exe
+# variants (retail/QA builds) and CrashReporter*.exe, not only the exact name.
+_DIAG_PROBE_IMAGE_PATTERNS = ("DayZDiag_x64.exe", "DayZServer*_x64.exe")
+_LINUX_DIAG_PROBE_IMAGE_PATTERNS = ("DayZServer",)
+_CHILD_PROBE_IMAGE_PATTERNS = ("CrashReporter*.exe",)
 DAEMON_STARTUP_CONTENDED = 75
 # fb-20260823-040320-8575: the interpreter is not <tools>/.venv-mcp/Scripts/
 # python.exe. 78 is EX_CONFIG in sysexits.h, as 75 above is EX_TEMPFAIL. The
@@ -955,13 +960,16 @@ def _activate_server_coordination(
         # port yet is only visible by name, so the name probe lists it too.
         diag_probe=lambda: orphan_guard.snapshot_processes_by_name(
             # Off Windows the dedicated server is the native DayZServer binary.
-            ["DayZDiag_x64.exe", "DayZServer_x64.exe", *(() if os.name == "nt" else ("DayZServer",))]
+            [
+                *_DIAG_PROBE_IMAGE_PATTERNS,
+                *(() if os.name == "nt" else _LINUX_DIAG_PROBE_IMAGE_PATTERNS),
+            ]
         ),
         # fb-20260904-114520-6927: the socket table is the second witness of
         # the box; a DayZ image holding a UDP port occupies it without a run.
         port_probe=orphan_guard.snapshot_udp_port_holders,
         child_probe=lambda: orphan_guard.snapshot_processes_with_parent(
-            ["CrashReporter.exe"]
+            list(_CHILD_PROBE_IMAGE_PATTERNS)
         ),
         # fb-20261103-194855-5394: a DayZ of another install does not hold the
         # reap of a run here.
@@ -1385,9 +1393,17 @@ def install_run_reaper(
     never kills the reaper.
     ``stop`` and ``interval_s`` are injectable for deterministic tests."""
 
+    def _safe_log(message: str) -> None:
+        # A failing log sink must never end the reaper thread.
+        try:
+            log(message)
+        except Exception:
+            pass
+
     def _loop() -> None:
         while stop is None or not stop.is_set():
             took: list[str] = []
+            reaped: list[str] = []
             try:
                 reaped = lifecycle.reap_dead_runs()
                 took = list(reaped or [])
@@ -1398,27 +1414,27 @@ def install_run_reaper(
                 if callable(refresh):
                     refresh()
             except Exception as exc:  # never let a bad pass kill the reaper thread
-                log(f"REAPER: pass failed: {exc}")
+                _safe_log(f"REAPER: pass failed: {exc}")
                 reaped = []
             if reaped:
-                log(f"REAPER: retired dead runs {reaped}")
+                _safe_log(f"REAPER: retired dead runs {reaped}")
             if took:
                 # Out of the try: what fails after the reap does not keep the lease.
-                _expire_ended_leases(lifecycle, log)
+                _expire_ended_leases(lifecycle, _safe_log)
             if on_tick is not None:
                 try:
                     on_tick()
                 except Exception as exc:  # b01b: a repair tick never kills the reaper
-                    log(f"REAPER: repair tick failed: {exc}")
+                    _safe_log(f"REAPER: repair tick failed: {exc}")
             sweep = getattr(lifecycle, "sweep_stuck_processes", None)
             if callable(sweep):
                 try:
                     closed = sweep()
                 except Exception as exc:  # a stuck pass never kills the reaper
-                    log(f"REAPER: stuck sweep failed: {exc}")
+                    _safe_log(f"REAPER: stuck sweep failed: {exc}")
                 else:
                     if closed:
-                        log(
+                        _safe_log(
                             "REAPER: stuck processes closed "
                             f"{[item.get('pid') for item in closed]}"
                         )

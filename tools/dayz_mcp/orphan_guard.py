@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import http.client
 import locale
+import fnmatch
 import math
 import os
 import ntpath
@@ -312,14 +313,26 @@ def _retail_snapshot_from_entries(
     return _named_snapshot_from_entries(entries, list(RETAIL_PROCESS_NAMES))
 
 
+def _matches_process_name(name: str, patterns: list[str]) -> bool:
+    """Case-insensitive match of one image name against exact names or globs."""
+    folded = name.casefold()
+    for pattern in patterns:
+        candidate = pattern.casefold()
+        if any(char in candidate for char in "*?["):
+            if fnmatch.fnmatchcase(folded, candidate):
+                return True
+        elif folded == candidate:
+            return True
+    return False
+
+
 def _named_snapshot_from_entries(
     entries: list[tuple[int, str]], names: list[str]
 ) -> dict[str, object]:
-    exact_names = {name.casefold() for name in names}
     processes = [
         {"pid": int(pid), "name": name}
         for pid, name in entries
-        if isinstance(name, str) and name.casefold() in exact_names
+        if isinstance(name, str) and _matches_process_name(name, names)
     ]
     processes.sort(key=lambda item: int(item["pid"]))
     return {"known": True, "processes": processes}
@@ -437,11 +450,10 @@ def _snapshot_all_process_entries() -> list[tuple[int, str]] | None:
 def _named_parent_snapshot_from_entries(
     entries: list[tuple[int, int, str]], names: list[str]
 ) -> dict[str, object]:
-    exact_names = {name.casefold() for name in names}
     processes = [
         {"pid": int(pid), "ppid": int(ppid), "name": name}
         for pid, ppid, name in entries
-        if isinstance(name, str) and name.casefold() in exact_names
+        if isinstance(name, str) and _matches_process_name(name, names)
     ]
     processes.sort(key=lambda item: int(item["pid"]))
     return {"known": True, "processes": processes}
