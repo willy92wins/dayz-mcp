@@ -88,6 +88,9 @@ jobs:
 
   # The Linux port (README-mcp.md, "Linux"): the modules written for it, whose tests
   # the Windows jobs skip, and the process-creation audit of the launcher closure.
+  # Also the first-byte tests of the daemon startup election, one class of
+  # test_identity_migration: on Linux its byte lock is advisory, so a loser that
+  # wrote first would write into the holder's lock file instead of failing.
   # Not the whole suite: most of it tests Windows behaviour and fails off Windows.
   # What needs a game, Steam or Proton is not covered here.
   # tests.test_audit_append is not part of the port and runs on Windows too: here
@@ -135,6 +138,7 @@ jobs:
           tests.test_posix_fileops
           tests.test_fb_536_posix_import
           tests.test_ff_465_txn_ownership_and_journal_fsync
+          tests.test_identity_migration.DaemonStartupElectionFirstByteTest
           tests.test_proton_client
           tests.test_security_runtime_audit
           tests.test_audit_append
