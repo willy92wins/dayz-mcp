@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import ntpath
 import os
 import re
 import secrets
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+import tempfile
+import unicodedata
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import install_mcp
@@ -294,6 +297,30 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Comma-separated MCP clients to register: claude, codex or "
             "claude,codex. Omitted: every client whose CLI or config entry is found."
+        ),
+    )
+    parser.add_argument(
+        "--project-mod",
+        default=None,
+        help=(
+            "DayZ project mod name for the launcher policy setup writes when "
+            "--project-source is also given."
+        ),
+    )
+    parser.add_argument(
+        "--project-source",
+        default=None,
+        help=(
+            "Existing project source folder for the launcher policy setup "
+            "writes when --project-mod is also given."
+        ),
+    )
+    parser.add_argument(
+        "--project-dev-root",
+        default=None,
+        help=(
+            "Optional dev_root folder for the launcher policy (default: "
+            "%%LOCALAPPDATA%%\\DayZ_MCP\\dayz-test-dev\\<project-mod>)."
         ),
     )
     parser.add_argument(
@@ -928,12 +955,649 @@ _HOME_UNVERIFIABLE_REMEDY = (
 )
 
 
+_LAUNCHER_ID = "dayz-test-v1"
+_LAUNCHER_POLICY_ENV = "DAYZ_MCP_LAUNCHER_POLICY"
+_LAUNCHER_POLICY_FILE = "launcher-policy.json"
+_VANILLA_MISSIONS = (
+    "dayzOffline.chernarusplus",
+    "dayzOffline.enoch",
+    "dayzOffline.sakhal",
+)
+_PROJECT_MOD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+_TOOLCHAIN_VERSION_RE = re.compile(r"\d+(?:\.\d+)+")
+_PREREQUISITE_ORDER = (
+    "dayz_tools",
+    "dayz_diag",
+    "steam_client",
+    "dayz_server_missions",
+    "msvc",
+    "windows_sdk",
+)
+_DAYZ_TEST_RUN_REMEDIES: dict[str, str] = {
+    "dayz_tools": (
+        "install DayZ Tools from Steam (Library > Tools) so the DayZ Tools "
+        "folder has Bin\\AddonBuilder\\AddonBuilder.exe, or set "
+        "DAYZ_TOOLS_PATH to its folder"
+    ),
+    "dayz_diag": (
+        "install DayZ from Steam and start it once so "
+        "steamapps\\common\\DayZ has DayZDiag_x64.exe"
+    ),
+    "steam_client": (
+        "install Steam on this machine so its folder has steamclient.dll, "
+        "or set DAYZ_TOOLS_PATH under steamapps\\common"
+    ),
+    "dayz_server_missions": (
+        "install DayZ Server from Steam (Library > Tools) so "
+        "steamapps\\common\\DayZServer\\mpmissions has "
+        "dayzOffline.chernarusplus, dayzOffline.enoch and dayzOffline.sakhal"
+    ),
+    "msvc": (
+        "install Visual Studio Build Tools with the Desktop development with "
+        "C++ workload so MSVC v143 x64 provides cl.exe"
+    ),
+    "windows_sdk": (
+        "install the Windows 10/11 SDK (Windows Kits 10) with the Desktop "
+        "development with C++ workload"
+    ),
+}
+_LAUNCHER_BUILD_STEP = (
+    "build and register the native launcher for dayz_test_run: see "
+    "tools/README-mcp.md#native-launcher-host-policy"
+)
+_POLICY_NEEDS_PROJECT_REMEDY = (
+    "pass --project-mod <Name> --project-source <dir> (and optionally "
+    "--project-dev-root <dir>) to write the launcher policy once; setup "
+    "never overwrites an existing policy file"
+)
+
+
+def _is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _unique_paths(paths: Sequence[Path]) -> list[Path]:
+    seen: set[str] = set()
+    ordered: list[Path] = []
+    for path in paths:
+        folded = os.path.normcase(str(path))
+        if folded in seen:
+            continue
+        seen.add(folded)
+        ordered.append(path)
+    return ordered
+
+
+def _dayz_tools_root(
+    environ: Mapping[str, str],
+    registry_reader: Callable[[str, str, str], str | None] | None,
+    steam_root: Path | None,
+    dayz_root: Path | None,
+) -> Path | None:
+    """DayZ Tools root that holds the AddonBuilder marker, or None.
+
+    Same chain as dayz_tools_paths.require_dayz_layout (env, registry, Steam
+    library), restricted to the layout this setup run already discovered so
+    an unrelated default install on the machine does not mask a missing one.
+    """
+    candidates: list[Path] = []
+    env_tools = environ.get(dayz_tools_paths.TOOLS_ENV)
+    if isinstance(env_tools, str) and env_tools.strip():
+        candidates.append(Path(env_tools.strip()))
+    if registry_reader is not None:
+        for hive, subkey, value in dayz_tools_paths.REGISTRY_TOOLS_KEYS:
+            raw = registry_reader(hive, subkey, value)
+            if isinstance(raw, str) and raw:
+                candidates.append(Path(raw))
+        for hive, subkey, value in dayz_tools_paths.REGISTRY_STEAM_KEYS:
+            raw = registry_reader(hive, subkey, value)
+            if isinstance(raw, str) and raw:
+                candidates.append(
+                    Path(raw) / "steamapps" / "common" / "DayZ Tools"
+                )
+    if steam_root is not None:
+        candidates.append(steam_root / "steamapps" / "common" / "DayZ Tools")
+    if dayz_root is not None and dayz_root.parent.name.casefold() == "common":
+        candidates.append(dayz_root.parent / "DayZ Tools")
+    marker = Path(*dayz_tools_paths.addon_builder_relative())
+    for root in _unique_paths(candidates):
+        if _is_file(root / marker):
+            return root
+    return None
+
+
+def _steam_root_from_tools(tools: Path) -> Path | None:
+    if tools.name.casefold() != "dayz tools":
+        return None
+    common = tools.parent
+    steamapps = common.parent
+    if common.name.casefold() != "common" or steamapps.name.casefold() != "steamapps":
+        return None
+    return steamapps.parent
+
+
+def _steam_client_root(
+    steam_root: Path | None, tools: Path | None, dayz_root: Path | None
+) -> Path | None:
+    candidates: list[Path] = []
+    if steam_root is not None:
+        candidates.append(steam_root)
+    if tools is not None:
+        inferred = _steam_root_from_tools(tools)
+        if inferred is not None:
+            candidates.append(inferred)
+    if dayz_root is not None and dayz_root.parent.name.casefold() == "common":
+        steamapps = dayz_root.parent.parent
+        if steamapps.name.casefold() == "steamapps":
+            candidates.append(steamapps.parent)
+    for root in _unique_paths(candidates):
+        if _is_file(root / dayz_tools_paths.STEAM_CLIENT_DLL):
+            return root
+    return None
+
+
+def _dayz_diag_executable(
+    dayz_root: Path | None, tools: Path | None, steam_root: Path | None
+) -> Path | None:
+    candidates: list[Path] = []
+    if dayz_root is not None:
+        candidates.append(dayz_root)
+    if tools is not None and tools.parent.name.casefold() == "common":
+        candidates.append(tools.parent / "DayZ")
+    if steam_root is not None:
+        candidates.append(steam_root / "steamapps" / "common" / "DayZ")
+    for root in _unique_paths(candidates):
+        executable = root / dayz_tools_paths.DIAG_NAME
+        if _is_file(executable):
+            return executable
+    return None
+
+
+def _dayz_server_missions_root(
+    library_root: Path | None, steam_root: Path | None, dayz_root: Path | None
+) -> Path | None:
+    candidates: list[Path] = []
+    if dayz_root is not None and dayz_root.parent.name.casefold() == "common":
+        candidates.append(dayz_root.parent / "DayZServer")
+    if library_root is not None:
+        candidates.append(library_root / "steamapps" / "common" / "DayZServer")
+    if steam_root is not None:
+        candidates.append(steam_root / "steamapps" / "common" / "DayZServer")
+    for server in _unique_paths(candidates):
+        missions = server / "mpmissions"
+        if all(_is_dir(missions / name) for name in _VANILLA_MISSIONS):
+            return missions
+    return None
+
+
+def _program_files_roots(environ: Mapping[str, str] | None = None) -> list[Path]:
+    env = os.environ if environ is None else environ
+    roots: list[Path] = []
+    for variable in ("ProgramFiles(x86)", "ProgramFiles"):
+        value = env.get(variable)
+        if isinstance(value, str) and value:
+            roots.append(Path(value))
+    return roots
+
+
+def _discover_msvc(
+    program_files_roots: Sequence[Path] | None = None,
+    runner: Callable[..., object] = subprocess.run,
+) -> Path | None:
+    """MSVC tools directory (cl.exe + libcmt.lib) via vswhere, else the glob.
+
+    Mirrors relock_toolchain.discover_msvc_root without raising: a missing
+    toolchain is reported as a setup prerequisite, not an installer failure.
+    """
+    roots = (
+        _program_files_roots()
+        if program_files_roots is None
+        else list(program_files_roots)
+    )
+    candidates: list[Path] = []
+    for root in roots:
+        vswhere = root / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+        if not _is_file(vswhere):
+            continue
+        try:
+            completed = runner(
+                [
+                    str(vswhere),
+                    "-products",
+                    "*",
+                    "-latest",
+                    "-requires",
+                    "Microsoft.VisualCpp.Tools.Host.x64",
+                    "-property",
+                    "installationPath",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        stdout = getattr(completed, "stdout", "") or ""
+        for line in str(stdout).splitlines():
+            line = line.strip()
+            if line:
+                candidates.append(Path(line) / "VC" / "Tools" / "MSVC")
+    for root in roots:
+        base = root / "Microsoft Visual Studio"
+        if _is_dir(base):
+            try:
+                candidates.extend(base.glob("*/*/VC/Tools/MSVC"))
+            except OSError:
+                pass
+    versions: list[tuple[tuple[int, ...], Path]] = []
+    for base in candidates:
+        if not _is_dir(base):
+            continue
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not _is_dir(entry) or _TOOLCHAIN_VERSION_RE.fullmatch(entry.name) is None:
+                continue
+            if not (
+                _is_file(entry / "bin" / "Hostx64" / "x64" / "cl.exe")
+                and _is_file(entry / "lib" / "x64" / "libcmt.lib")
+            ):
+                continue
+            try:
+                key = tuple(int(part) for part in entry.name.split("."))
+            except ValueError:
+                continue
+            versions.append((key, entry))
+    if not versions:
+        return None
+    return max(versions, key=lambda item: item[0])[1]
+
+
+def _discover_windows_sdk(
+    program_files_roots: Sequence[Path] | None = None,
+) -> tuple[Path, str] | None:
+    """(Windows Kits 10 root, version) with the x64 um libs and headers."""
+    roots = (
+        _program_files_roots()
+        if program_files_roots is None
+        else list(program_files_roots)
+    )
+    versions: list[tuple[tuple[int, ...], Path, str]] = []
+    for root in roots:
+        sdk_root = root / "Windows Kits" / "10"
+        lib = sdk_root / "Lib"
+        if not _is_dir(lib):
+            continue
+        try:
+            entries = list(lib.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not _is_dir(entry) or _TOOLCHAIN_VERSION_RE.fullmatch(entry.name) is None:
+                continue
+            if not _is_dir(sdk_root / "Include" / entry.name / "um"):
+                continue
+            if not all(
+                _is_file(entry / "um" / "x64" / name)
+                for name in ("kernel32.lib", "bcrypt.lib", "BufferOverflowU.lib")
+            ):
+                continue
+            try:
+                key = tuple(int(part) for part in entry.name.split("."))
+            except ValueError:
+                continue
+            versions.append((key, sdk_root, entry.name))
+    if not versions:
+        return None
+    best = max(versions, key=lambda item: item[0])
+    return best[1], best[2]
+
+
+def _probe_toolchains(
+    environ: Mapping[str, str] | None = None,
+    runner: Callable[..., object] = subprocess.run,
+) -> tuple[Path | None, Path | None]:
+    roots = _program_files_roots(environ)
+    msvc = _discover_msvc(roots, runner=runner)
+    sdk = _discover_windows_sdk(roots)
+    return msvc, (sdk[0] if sdk is not None else None)
+
+
+def _launcher_bundle_ready(
+    opener: Callable[[str], object] | None = None,
+) -> bool:
+    """True only when the launcher registry opens dayz-test-v1 and its
+    bundle carries the sealed request policy its manifest pins."""
+    try:
+        if opener is None:
+            from dayz_mcp.launcher_registry import open_approved_launcher
+
+            opener = open_approved_launcher
+        with opener(_LAUNCHER_ID) as opened:  # type: ignore[attr-defined]
+            root = Path(opened.root)  # type: ignore[attr-defined]
+            manifest = json.loads(
+                (root / "closure-manifest.json").read_text(encoding="utf-8")
+            )
+            if not isinstance(manifest, dict):
+                return False
+            expected = manifest.get("request_policy_sha256")
+            raw = (root / "request-policy.json").read_bytes()
+    except Exception:  # noqa: BLE001 - an informative check never fails setup
+        return False
+    if not isinstance(expected, str):
+        return False
+    return hashlib.sha256(raw).hexdigest().upper() == expected.upper()
+
+
+def _resolve_launcher_policy_path(environ: Mapping[str, str] | None = None) -> Path:
+    """Same chain as build_native_launcher.resolve_launcher_policy_path.
+
+    build_native_launcher.py is not shipped in the wheel, so setup repeats the
+    selection (env, then %LOCALAPPDATA%\\DayZ_MCP) instead of importing it.
+    """
+    env = os.environ if environ is None else environ
+    if _LAUNCHER_POLICY_ENV in env:
+        value = env[_LAUNCHER_POLICY_ENV]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("policy_source_unselected")
+        return Path(value)
+    local = env.get("LOCALAPPDATA")
+    if not isinstance(local, str) or not local:
+        raise ValueError("local_cache_unavailable")
+    return Path(local) / "DayZ_MCP" / _LAUNCHER_POLICY_FILE
+
+
+def _valid_policy_path(value: object) -> bool:
+    """Local absolute path accepted by validate_launcher_policy_source.
+
+    Mirrors dayz_test_request._valid_local_absolute_path (the builder's
+    validator lives in an unpackaged module setup cannot import).
+    """
+    if not isinstance(value, str) or not 3 <= len(value) <= 520:
+        return False
+    if (
+        not unicodedata.is_normalized("NFC", value)
+        or "\0" in value
+        or any(0xD800 <= ord(character) <= 0xDFFF for character in value)
+    ):
+        return False
+    drive, tail = ntpath.splitdrive(value)
+    return (
+        len(drive) == 2
+        and drive[0].isascii()
+        and drive[0].isalpha()
+        and drive[1] == ":"
+        and tail.startswith("\\")
+        and ":" not in tail
+        and ntpath.normpath(value) == value
+    )
+
+
+def _write_policy_create_only(path: Path, payload: bytes) -> bool:
+    """Atomic temp+replace, create-only: never overwrites an existing file."""
+    descriptor, temp_name = tempfile.mkstemp(
+        prefix=".launcher-policy.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.path.lexists(str(path)):
+            return False
+        os.replace(temp_name, str(path))
+        temp_name = ""
+        return True
+    finally:
+        if temp_name:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+
+
+def _prerequisite_entry(
+    ok: bool, path: str | None, remedy_key: str
+) -> dict[str, object]:
+    return {
+        "ok": ok,
+        "path": path if ok else None,
+        "remedy": None if ok else _DAYZ_TEST_RUN_REMEDIES[remedy_key],
+    }
+
+
+def _launcher_policy_report(
+    *,
+    environ: Mapping[str, str],
+    prerequisites: dict[str, dict[str, object]],
+    item_root: Path | None,
+    project_mod: str | None,
+    project_source: str | None,
+    project_dev_root: str | None,
+    local_appdata: str | None,
+) -> dict[str, object]:
+    try:
+        policy_path = _resolve_launcher_policy_path(environ)
+    except ValueError:
+        return {"state": "blocked", "path": None, "missing": ["policy_path"]}
+    if project_mod is None or project_source is None:
+        return {
+            "state": "needs_project",
+            "path": str(policy_path),
+            "remedy": _POLICY_NEEDS_PROJECT_REMEDY,
+        }
+    blocked: list[str] = []
+    for name in (
+        "dayz_tools",
+        "steam_client",
+        "dayz_diag",
+        "dayz_server_missions",
+    ):
+        if not prerequisites[name]["ok"]:
+            blocked.append(name)
+    if _PROJECT_MOD_RE.fullmatch(project_mod) is None:
+        blocked.append("project_mod")
+    source_text: str | None = None
+    if isinstance(project_source, str):
+        candidate = ntpath.normpath(project_source)
+        if _valid_policy_path(candidate) and _is_dir(Path(candidate)):
+            source_text = candidate
+    if source_text is None:
+        blocked.append("project_source")
+    dev_path: Path | None = None
+    dev_text: str | None = None
+    if project_dev_root is not None:
+        candidate = ntpath.normpath(project_dev_root)
+        if _valid_policy_path(candidate):
+            dev_text = candidate
+            dev_path = Path(candidate)
+        else:
+            blocked.append("project_dev_root")
+    elif _PROJECT_MOD_RE.fullmatch(project_mod) is not None and isinstance(
+        local_appdata, str
+    ) and local_appdata:
+        dev_path = Path(local_appdata) / "DayZ_MCP" / "dayz-test-dev" / project_mod
+        dev_text = ntpath.normpath(str(dev_path))
+    else:
+        blocked.append("project_dev_root")
+    if dev_text is not None and source_text is not None:
+        # dev_root is written by the worker (_server, _client, serverDZ.cfg,
+        # profiles) while default_source is the read-only build input; keep
+        # them disjoint so runtime state never lands inside the source tree.
+        folded_dev = ntpath.normcase(dev_text)
+        folded_source = ntpath.normcase(source_text)
+        try:
+            inside_source = (
+                ntpath.commonpath((folded_dev, folded_source)) == folded_source
+            )
+        except ValueError:
+            inside_source = False
+        if inside_source:
+            blocked.append("project_dev_root")
+    if blocked:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": blocked,
+        }
+    if os.path.lexists(str(policy_path)):
+        return {"state": "existing", "path": str(policy_path)}
+    if item_root is None:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": ["workshop_item"],
+        }
+    if not isinstance(local_appdata, str) or not local_appdata:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": ["local_appdata"],
+        }
+    assert dev_path is not None and dev_text is not None and source_text is not None
+    missions_text = ntpath.normpath(str(prerequisites["dayz_server_missions"]["path"]))
+    diag_text = ntpath.normpath(str(prerequisites["dayz_diag"]["path"]))
+    item_text = ntpath.normpath(str(item_root))
+    local_base = Path(local_appdata) / "DayZ_MCP"
+    mods_dir = local_base / "mods"
+    temp_dir = local_base / "build-temp"
+    mods_text = ntpath.normpath(str(mods_dir))
+    temp_text = ntpath.normpath(str(temp_dir))
+    project: dict[str, object] = {
+        "mod": project_mod,
+        # The bridge Workshop item lives outside %LOCALAPPDATA%; the schema
+        # (build_native_launcher.py:649-653 via _valid_mod_entry) requires
+        # every absolute default_base_mods entry inside one of mod_roots.
+        "default_base_mods": [item_text],
+        "default_source": {"path": source_text, "allow_root_junction": False},
+        "dev_root": {"path": dev_text, "allow_root_junction": False},
+        "mission_roots": [
+            {"path": missions_text, "allow_root_junction": False}
+        ],
+        "mod_roots": [
+            {"path": mods_text, "allow_root_junction": False},
+            {"path": item_text, "allow_root_junction": False},
+        ],
+        "build_temp_root": temp_text,
+        "build_source_basename": None,
+        "diag_executable": diag_text,
+        "game_directory": ntpath.dirname(diag_text),
+        "mission_aliases": {
+            "chernarus": ntpath.join(missions_text, "dayzOffline.chernarusplus"),
+            "livonia": ntpath.join(missions_text, "dayzOffline.enoch"),
+            "sakhal": ntpath.join(missions_text, "dayzOffline.sakhal"),
+        },
+        "mods_root": mods_text,
+        "server_extra_args": [],
+        "client_extra_args": [],
+    }
+    document = {"format_version": 1, "projects": [project]}
+    encoded = (
+        json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    try:
+        mods_dir.mkdir(parents=True, exist_ok=True)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        dev_path.mkdir(parents=True, exist_ok=True)
+        policy_path.parent.mkdir(parents=True, exist_ok=True)
+        written = _write_policy_create_only(policy_path, encoded)
+    except OSError:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": ["policy_write"],
+        }
+    if not written:
+        return {"state": "existing", "path": str(policy_path)}
+    return {"state": "written", "path": str(policy_path)}
+
+
+def _dayz_test_run_report(
+    *,
+    environ: Mapping[str, str],
+    registry_reader: Callable[[str, str, str], str | None] | None,
+    steam_root: Path | None,
+    library_root: Path | None,
+    dayz_root: Path | None,
+    item_root: Path | None,
+    launcher_ok: bool,
+    toolchain: tuple[object, object],
+    project_mod: str | None,
+    project_source: str | None,
+    project_dev_root: str | None,
+) -> dict[str, object]:
+    tools = _dayz_tools_root(environ, registry_reader, steam_root, dayz_root)
+    steam = _steam_client_root(steam_root, tools, dayz_root)
+    diag = _dayz_diag_executable(dayz_root, tools, steam)
+    missions = _dayz_server_missions_root(library_root, steam_root, dayz_root)
+    msvc_path, sdk_path = toolchain
+    msvc_text = str(msvc_path) if msvc_path else None
+    sdk_text = str(sdk_path) if sdk_path else None
+    prerequisites = {
+        "dayz_tools": _prerequisite_entry(
+            tools is not None, str(tools) if tools is not None else None, "dayz_tools"
+        ),
+        "dayz_diag": _prerequisite_entry(
+            diag is not None, str(diag) if diag is not None else None, "dayz_diag"
+        ),
+        "steam_client": _prerequisite_entry(
+            steam is not None, str(steam) if steam is not None else None, "steam_client"
+        ),
+        "dayz_server_missions": _prerequisite_entry(
+            missions is not None,
+            str(missions) if missions is not None else None,
+            "dayz_server_missions",
+        ),
+        "msvc": _prerequisite_entry(msvc_text is not None, msvc_text, "msvc"),
+        "windows_sdk": _prerequisite_entry(
+            sdk_text is not None, sdk_text, "windows_sdk"
+        ),
+    }
+    missing = [
+        name for name in _PREREQUISITE_ORDER if not prerequisites[name]["ok"]
+    ]
+    ready = bool(launcher_ok) and not missing
+    next_steps = [str(prerequisites[name]["remedy"]) for name in missing]
+    if not launcher_ok:
+        next_steps.append(_LAUNCHER_BUILD_STEP)
+    policy = _launcher_policy_report(
+        environ=environ,
+        prerequisites=prerequisites,
+        item_root=item_root,
+        project_mod=project_mod,
+        project_source=project_source,
+        project_dev_root=project_dev_root,
+        local_appdata=environ.get("LOCALAPPDATA"),
+    )
+    return {
+        "ready": ready,
+        "prerequisites": prerequisites,
+        "missing": missing,
+        "next_steps": next_steps,
+        "policy": policy,
+    }
+
+
 def _run_setup(
     argv: Sequence[str] | None = None,
     *,
     runner: Callable[..., object] = subprocess.run,
     registry: Callable[[str, str, str], str | None] | None = None,
     token_factory: Callable[[], str] | None = None,
+    launcher_probe: Callable[[], bool] | None = None,
+    toolchain_probe: Callable[[], tuple[object, object]] | None = None,
 ) -> int:
     args = _build_parser().parse_args(list(sys.argv[1:] if argv is None else argv))
     registry_reader = dayz_tools_paths.read_registry_string if registry is None else registry
@@ -1498,9 +2162,32 @@ def _run_setup(
         problem["remedy"] = remedy
         return _emit({"error": problem, "missing": [], "ok": False})
 
+    launcher_ok = _launcher_bundle_ready() if launcher_probe is None else bool(launcher_probe())
+    if toolchain_probe is None:
+        toolchain = _probe_toolchains()
+    else:
+        toolchain = toolchain_probe()
+    # When --dayz and --item were both explicit, phase 1 never read the
+    # registry; the informative probe must keep that promise too.
+    probe_registry = registry_reader if needs_steam else (lambda *_args: None)
+    dayz_test_run = _dayz_test_run_report(
+        environ=os.environ,
+        registry_reader=probe_registry,
+        steam_root=steam_root,
+        library_root=library_root,
+        dayz_root=dayz_root,
+        item_root=item_root,
+        launcher_ok=launcher_ok,
+        toolchain=toolchain,
+        project_mod=args.project_mod,
+        project_source=args.project_source,
+        project_dev_root=args.project_dev_root,
+    )
+
     return _emit(
         {
             "client_profiles_arg": f"-profiles={client_profiles}",
+            "dayz_test_run": dayz_test_run,
             "item": str(item_root),
             "keyfile": str(keyfile),
             "missing": [],
@@ -1522,11 +2209,18 @@ def main(
     runner: Callable[..., object] = subprocess.run,
     registry: Callable[[str, str, str], str | None] | None = None,
     token_factory: Callable[[], str] | None = None,
+    launcher_probe: Callable[[], bool] | None = None,
+    toolchain_probe: Callable[[], tuple[object, object]] | None = None,
 ) -> int:
     """Run setup; every failure is printed as JSON with a remedy, never a traceback."""
     try:
         return _run_setup(
-            argv, runner=runner, registry=registry, token_factory=token_factory
+            argv,
+            runner=runner,
+            registry=registry,
+            token_factory=token_factory,
+            launcher_probe=launcher_probe,
+            toolchain_probe=toolchain_probe,
         )
     except Exception as error:  # noqa: BLE001 - the setup --json contract
         code = install_mcp._public_installer_error_code(error)
