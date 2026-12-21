@@ -31,6 +31,7 @@ _INITIAL_CORE_NAMES = frozenset(
         "dayz_test_close",
         "dayz_test_run",
         "dayz_test_stop",
+        "dayz_test_unstick",
         "http_capture",
         "pipeline_feedback",
         "pipeline_inbox",

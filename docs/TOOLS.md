@@ -1,7 +1,7 @@
 # The tool surface
 
 Every tool here is typed, server-authoritative and documented in the MCP
-client. The server exposes **103 tools (+ `exec_enforce` when an allowlist is
+client. The server exposes **104 tools (+ `exec_enforce` when an allowlist is
 configured)**; the list is at the end of this page.
 
 ## The development loop, as tools
@@ -13,7 +13,7 @@ configured)**; the list is at the end of this page.
 | **Act** | `vehicle_control`, `object_anim`, `vehicle_door`, `camera_set`, `camera_path_play`, `dev_free_camera_set`, `hud_set`, `player_view_set`, `notify_players`, `weapon_raise`, `weapon_aim`, `weapon_fire`, `weapon_sights`, `input_trigger`, `player_move`, `actor_emote`, `npc_drive` | Drive, animate, open or close a car door, frame the shot (focus included), move the camera along a keyed path, turn DayZDiag's free camera on or off, hide the HUD, set the local player's first or third person view, raise, aim and fire the local weapon, click, hold or press a key through the script key handlers, walk the on-foot player in a direction or to a point, play an emote on it, and walk a spawned NPC (survivor or infected) on the server. |
 | **Iterate the UI** | `ui_reload_layout`, `ui_tree`, `ui_dialog`, `ui_menu_set`, `capture_screenshot` | Reload a `.layout` written into the client's profile directory and read back the rectangles the engine computed for it. The file is re-read on every call, so a panel can be edited and re-measured in seconds instead of one repack-and-boot per change. `ui_dialog` is the client modal (acknowledge/confirm/form) for the local player; `ui_menu_set(menu="pause")` opens the client pause menu like Esc, and `ui_menu_set(menu="map", scale=..., center=...)` opens the 2D map and sets its scale and centre. |
 | **Observe** | `wait_for`, `logs_since`, `chat_read`, `query_player_state`, `weapon_state`, `object_inspect`, `object_doors`, `loadout_get`, `input_describe`, `world_time_get`, `scene_entities`, `vehicle_telemetry`, `vehicle_trace`, `player_trace`, `anim_timeline`, `scene_raycast`, `surface_query`, `server_perf`, `nav_path_query`, `players_visibility`, `capture_screenshot` | Structured state from the server, log tails and client chat lines since a cursor, 20 Hz vehicle and on-foot player traces, client action/animation-phase timelines, raycasts, frames. Building door flags, registered input bindings, the in-game clock, what a scene holds, the server frame rate with its entity counts, a navmesh path and which players could see a point are reads. Data an agent can assert on, not pixels to squint at. |
-| **Reset + repeat** | `object_delete`, `restore_gameplay`, `dayz_test_stop`, `session_acquire_wait`, `session_release`, `session_status` | Delete the objects a scene spawned with `object_delete(scene_id=...)` (or nothing, when one shares a hierarchy with another scene's), return the world to normal, stop the managed run, hand the game to the next session. |
+| **Reset + repeat** | `object_delete`, `restore_gameplay`, `dayz_test_stop`, `dayz_test_unstick`, `session_acquire_wait`, `session_release`, `session_status` | Delete the objects a scene spawned with `object_delete(scene_id=...)` (or nothing, when one shares a hierarchy with another scene's), return the world to normal, stop the managed run, hand the game to the next session. `dayz_test_unstick(pid=...)` closes one foreign DayZ test process that is stuck right now (an engine dialog, a hung window or a CrashReporter child of it) without a lease; the daemon also closes it by itself after its grace. A stuck managed run is only reported: stop it with `dayz_test_stop`. |
 
 An agent that can call these can iterate on a mod the way it iterates on code:
 change, build, run, measure, fix — the way this repo itself was developed and
@@ -113,10 +113,10 @@ leases and the visual-capture exception are in
 
 ## The tools
 
-**103 tools (+ `exec_enforce` when an allowlist is configured)** across world,
+**104 tools (+ `exec_enforce` when an allowlist is configured)** across world,
 player, vehicle, camera, telemetry, lifecycle, knowledge and session
 coordination:
-`action_cursor`, `action_use`, `actor_emote`, `ai_group_order`, `ai_group_spawn`, `ai_group_state`, `anim_timeline`, `bot`, `bridge_status`, `camera_get`, `camera_path_play`, `camera_set`, `capture_screenshot`, `chat_read`, `dayz_knowledge_find`, `dayz_knowledge_prepare`, `dayz_knowledge_status`, `dayz_test_close`, `dayz_test_foreground`, `dayz_test_run`, `dayz_test_stop`, `dev_free_camera_set`, `engine_set`,
+`action_cursor`, `action_use`, `actor_emote`, `ai_group_order`, `ai_group_spawn`, `ai_group_state`, `anim_timeline`, `bot`, `bridge_status`, `camera_get`, `camera_path_play`, `camera_set`, `capture_screenshot`, `chat_read`, `dayz_knowledge_find`, `dayz_knowledge_prepare`, `dayz_knowledge_status`, `dayz_test_close`, `dayz_test_foreground`, `dayz_test_run`, `dayz_test_stop`, `dayz_test_unstick`, `dev_free_camera_set`, `engine_set`,
 `entities_query`, `gameplay_state`, `http_capture`, `hud_set`, `input_describe`, `input_trigger`, `inventory_give`, `inventory_move`,
 `launcher_renew`, `list_projects`, `loadout_apply`, `loadout_get`, `logs_since`, `loot_los_cone`, `nav_path_query`, `notify_players`, `npc_drive`, `object_anim`,
 `object_delete`, `object_doors`, `object_inspect`, `object_resolve`, `object_set_health`, `pipeline_feedback`, `pipeline_inbox`,
