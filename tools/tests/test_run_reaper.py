@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from tests.steam_helpers import FakeSteamGate
 
+import json
 import os
 import sys
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -16,8 +18,13 @@ _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
-from dayz_mcp import daemon, loopback, orphan_guard
-from dayz_mcp.process_lifecycle import ProcessLifecycle, RunManifestStore, RunRecord
+from dayz_mcp import box_holder, daemon, loopback, orphan_guard, shared_box_queue
+from dayz_mcp.process_lifecycle import (
+    ProcessLifecycle,
+    RunManifestStore,
+    RunRecord,
+    _utc_epoch,
+)
 from dayz_mcp.runtime_state import RuntimePaths
 from dayz_mcp.session_coordination import SessionCoordinator
 from tests.process_lifecycle_helpers import (
@@ -463,6 +470,181 @@ class ReapPastAnotherInstallTest(unittest.TestCase):
             daemon._activate_server_coordination(state, "new-generation")
 
         self.assertIs(state.lifecycle.image_path_of, orphan_guard.full_image_path_of)
+
+
+class ReapPastAnotherHolderTest(ReapPastAnotherInstallTest):
+    """fb-20261222-172046-9956: a run closed by hand stayed RUNNING_IDLE for 50
+    minutes because external turns on the same install kept a DayZ alive, each one
+    seconds after the last. A DayZ of this install that is accounted for by another
+    holder cannot be a survivor of the run; one that nobody accounts for still can."""
+
+    OLD = "2026-12-22T16:34:00.000000Z"
+    CLAIMED = "2026-12-22T16:53:50.000000Z"
+    LATER = "2026-12-22T16:54:10.000000Z"
+
+    def setUp(self) -> None:
+        super().setUp()
+        shared = self.root / "shared"
+        shared.mkdir()
+        patcher = patch.dict(os.environ, {"DAYZ_MCP_SHARED_ROOT": str(shared)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        run = self.store.get("run-dead")
+        run.processes = [
+            replace(record, creation_time_utc=self.OLD) for record in run.processes
+        ]
+        self.store.replace(run)
+
+    def _ours(self, pid: int, created: str | None) -> None:
+        self._dayz(pid, self.game / "DayZDiag_x64.exe")
+        self.guard.snapshots[pid] = {"pid": pid, "creation_time_utc": created}
+
+    def _turn(self, *, kind: str = "external", claim: bool = True) -> None:
+        at = _utc_epoch(self.CLAIMED)
+        me = shared_box_queue.default_snapshot(os.getpid())["creation_time_utc"]
+        entry = {
+            "ticket": "t-1",
+            "kind": kind,
+            "instance": "external",
+            "holder": "lfv-remoto",
+            "purpose": "LFV",
+            "session_id": "external:1",
+            "owner_pid": os.getpid(),
+            "owner_created": me,
+            "state": "claimed" if claim else "waiting",
+            "run_id": None,
+            "created_at": at,
+            "touched_at": time.time(),
+            "claimed_at": at if claim else None,
+            "ttl_s": (
+                shared_box_queue.CLAIM_TTL_S if claim else shared_box_queue.WAITING_TTL_S
+            ),
+        }
+        document = {"version": shared_box_queue.VERSION, "entries": [entry]}
+        text = json.dumps(document)
+        self.assertIsNotNone(shared_box_queue.parse_document(text))
+        shared_box_queue.document_path().write_text(text, encoding="utf-8")
+
+    def _holder(self, pid: int, run_id: str) -> None:
+        with patch.object(box_holder, "_process_id", return_value=os.getpid() + 1):
+            box_holder.publish(
+                holder="s-2",
+                purpose="their run",
+                run_id=run_id,
+                processes={pid: _utc_epoch(self.LATER)},
+            )
+
+    def _held(self) -> None:
+        lifecycle = self._lifecycle(image_path_of=self._image_of)
+        self._assert_held(lifecycle)
+        self.assertEqual(lifecycle.reap_rejection_witness("run-dead")[0], "alive")
+
+    def test_the_dayz_of_an_external_turn_does_not_hold_the_reap(self) -> None:
+        self._ours(160000, self.LATER)
+        self._turn()
+        lifecycle = self._lifecycle(image_path_of=self._image_of)
+        self.assertEqual(lifecycle.reap_rejection_witness("run-dead"), ("clean", ()))
+        self.assertEqual(lifecycle.reap_dead_runs(), ["run-dead"])
+        self.assertEqual(self.store.get("run-dead").state, "EXITED")
+        self.assertEqual(self.guard.terminate_calls, [])
+
+    def test_the_agent_reap_retires_past_an_external_turn(self) -> None:
+        self._ours(160000, self.LATER)
+        self._turn()
+        lifecycle = self._lifecycle(image_path_of=self._image_of)
+        result = lifecycle.reap_dead_run(IDENTITY_A, self.token_a, "run-dead")
+        self.assertEqual(result, {"ok": True, "run_id": "run-dead", "state": "EXITED"})
+
+    def test_a_dayz_older_than_the_turn_still_holds_the_reap(self) -> None:
+        self._ours(160000, "2026-12-22T16:53:49.000000Z")
+        self._turn()
+        self._held()
+
+    def test_one_dayz_nobody_accounts_for_still_holds_the_reap(self) -> None:
+        self._ours(160000, self.LATER)
+        self._ours(160001, self.OLD)
+        self._turn()
+        self._held()
+
+    def test_a_dayz_with_no_turn_still_holds_the_reap(self) -> None:
+        self._ours(160000, self.LATER)
+        self._held()
+
+    def test_a_turn_still_waiting_accounts_for_nothing(self) -> None:
+        self._ours(160000, self.LATER)
+        self._turn(claim=False)
+        self._held()
+
+    def test_a_turn_of_an_mcp_launch_accounts_for_nothing(self) -> None:
+        self._ours(160000, self.LATER)
+        self._turn(kind="mcp")
+        self._held()
+
+    def test_a_run_with_a_process_newer_than_the_turn_is_held(self) -> None:
+        run = self.store.get("run-dead")
+        run.processes[1] = replace(run.processes[1], creation_time_utc=self.LATER)
+        self.store.replace(run)
+        self._ours(160000, self.LATER)
+        self._turn()
+        self._held()
+
+    def test_an_unread_creation_time_still_holds_the_reap(self) -> None:
+        self._ours(160000, None)
+        self._turn()
+        self._held()
+
+    def test_an_unreadable_queue_still_holds_the_reap(self) -> None:
+        self._ours(160000, self.LATER)
+        shared_box_queue.document_path().write_text("{", encoding="utf-8")
+        self._held()
+
+    def test_the_dayz_of_another_daemon_does_not_hold_the_reap(self) -> None:
+        self._ours(160000, self.LATER)
+        self._holder(160000, "their-run")
+        lifecycle = self._lifecycle(image_path_of=self._image_of)
+        self.assertEqual(lifecycle.reap_dead_runs(), ["run-dead"])
+
+    def test_a_record_an_older_daemon_left_for_this_run_still_holds_it(self) -> None:
+        self._ours(160000, self.LATER)
+        self._holder(160000, "run-dead")
+        self._held()
+
+    def test_a_record_that_names_this_run_beats_the_turn(self) -> None:
+        self._ours(160000, self.LATER)
+        self._turn()
+        self._holder(160000, "run-dead")
+        self._held()
+
+    def test_an_unreadable_holder_record_beats_the_turn(self) -> None:
+        self._ours(160000, self.LATER)
+        self._turn()
+        self._holder(160000, "their-run")
+        for path in (self.root / "shared").glob("box-holder.*.json"):
+            path.write_text("{", encoding="utf-8")
+        self._held()
+
+    def test_the_turn_accounts_for_nothing_when_the_run_is_unreconciled(self) -> None:
+        run = self.store.get("run-dead")
+        run.state = "UNRECONCILED"
+        self.store.replace(run)
+        self._ours(160000, self.LATER)
+        self._turn()
+        lifecycle = self._lifecycle(image_path_of=self._image_of)
+        self.assertEqual(lifecycle.reap_dead_runs(), [])
+        self.assertEqual(self.store.get("run-dead").state, "UNRECONCILED")
+        self.assertEqual(lifecycle.reap_rejection_witness("run-dead")[0], "alive")
+
+    def test_a_dayz_as_old_as_the_claim_still_holds_the_reap(self) -> None:
+        self._ours(160000, self.CLAIMED)
+        self._turn()
+        self._held()
+
+    def test_an_unreadable_holder_record_still_holds_the_reap(self) -> None:
+        self._ours(160000, self.LATER)
+        self._holder(160000, "their-run")
+        for path in (self.root / "shared").glob("box-holder.*.json"):
+            path.write_text("{", encoding="utf-8")
+        self._held()
 
 
 if __name__ == "__main__":

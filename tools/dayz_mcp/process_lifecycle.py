@@ -10024,8 +10024,8 @@ class ProcessLifecycle:
         name is ``<pid>:<role>`` for a launched role that is still owned,
         still unclassified, or still listed by the diag scan, and
         ``<pid>:diag`` for any other diag process. A diag process of another
-        install (``_of_another_install``) does not block the reap and is not
-        named. Does not terminate.
+        install or of another holder (``_not_of_run``) does not block the reap
+        and is not named. Does not terminate.
         """
 
         run = self.manifest.get(run_id)
@@ -10044,7 +10044,7 @@ class ProcessLifecycle:
                 pid = process.get("pid")
                 if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
                     continue
-                if pid in labels or self._of_another_install(pid):
+                if pid in labels or self._not_of_run(run, pid):
                     continue
                 role = roles.get(pid)
                 labels[pid] = f"{pid}:{role}" if role is not None else f"{pid}:diag"
@@ -10077,7 +10077,7 @@ class ProcessLifecycle:
                 return ("alive", labels)
             return ("unknown", ())
         if labels or any(
-            not self._of_another_install(process["pid"]) for process in processes
+            not self._not_of_run(run, process["pid"]) for process in processes
         ):
             return ("alive", labels)
         return ("clean", ())
@@ -11716,20 +11716,61 @@ class ProcessLifecycle:
             return False, "process_alive"
         if buckets["unknown"]:
             return False, unknown_reason or "process_identity_mismatch"
-        diag_ok, diag_reason = self._diag_snapshot_clear_of_this_install()
+        diag_ok, diag_reason = self._diag_snapshot_clear_of_run(run)
         if not diag_ok:
             return False, diag_reason
         return True, ""
 
-    def _diag_snapshot_clear_of_this_install(self) -> tuple[bool, str]:
-        """No DayZ the diag probe lists can be a survivor of a run here."""
+    def _diag_snapshot_clear_of_run(self, run: RunRecord) -> tuple[bool, str]:
+        """No DayZ the diag probe lists can be a survivor of ``run``."""
         reason, observed = self._diag_snapshot()
         if reason is not None or observed is None:
             return False, reason or "diag_snapshot_unknown"
         for process in observed:
-            if not self._of_another_install(process["pid"]):
+            if not self._not_of_run(run, process["pid"]):
                 return False, "manual_cleanup_required"
         return True, ""
+
+    def _not_of_run(self, run: RunRecord, pid: int) -> bool:
+        """True only when evidence shows pid is not an unregistered survivor of run."""
+        return self._of_another_install(pid) or self._of_another_holder(run, pid)
+
+    def _of_another_holder(self, run: RunRecord, pid: int) -> bool:
+        """True only when another holder of the box accounts for pid
+        (fb-20261222-172046-9956).
+
+        Two records count. The box-holder record of another daemon that names
+        this process, unless its run is in this manifest: a record that an
+        older daemon of this instance left names one of ours. And the claimed
+        external turn: a turn is claimed only while no DayZ lives, and nothing
+        else launches until it ends, so a DayZ created after the claim is of
+        that turn when every process of ``run`` is older than the claim. The
+        turn does not count for an UNRECONCILED run, whose record can lack a
+        process that an extension started before the daemon died, nor against a
+        holder record that names one of our runs. A creation time or a record
+        that cannot be read accounts for nothing.
+        """
+        created = self._process_created(pid)
+        if created is None:
+            return False
+        try:
+            holder = box_holder.holder_for_pid(pid, created=created)
+            if holder is box_holder.UNKNOWN_HOLDER:
+                return False
+            if holder is not None:
+                return self.manifest.get(holder["run_id"]) is None
+            if run.state not in {"RUNNING", "RUNNING_IDLE"}:
+                return False
+            claimed_at = shared_box_queue.external_claimed_at(now=time.time())
+        except Exception:
+            return False
+        if claimed_at is None or created <= claimed_at:
+            return False
+        for record in run.processes:
+            launched = _utc_epoch(record.creation_time_utc)
+            if launched is None or launched >= claimed_at:
+                return False
+        return True
 
     def _of_another_install(self, pid: int) -> bool:
         """True only when pid's image is read and is not one of this install's.
