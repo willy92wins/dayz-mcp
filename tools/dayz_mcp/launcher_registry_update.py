@@ -222,6 +222,16 @@ class _PinnedEntry(dict):
         finally:
             self._opened.close()
 
+    def publish_signer_baseline(self) -> bool:
+        """Publish the candidate's signer baseline once its row is applied."""
+        method = getattr(self._verified, "publish_signer_baseline", None)
+        if not callable(method):
+            return False
+        try:
+            return bool(method())
+        except Exception:
+            return False
+
 
 def _validated_entry(
     bundle: Path, *, expected_manifest_sha256: str | None = None
@@ -236,7 +246,10 @@ def _validated_entry(
     opened = launcher_registry._open_registry_entry_for_test(entry)
     try:
         opened.validate_native_pe()
-        verified = load_verified_bundle(opened)
+        # Defer the signer-baseline write until the registry row is committed:
+        # a candidate that loses the CAS must not overwrite the baseline of the
+        # previous bundle that a failed renewal restores.
+        verified = load_verified_bundle(opened, record_signers=False)
     except BaseException:
         opened.close()
         raise
@@ -255,6 +268,21 @@ def _close_entry(entry: object) -> None:
     close = getattr(entry, "close", None)
     if callable(close):
         close()
+
+
+def _publish_entry_baseline(entry: object) -> None:
+    """Best effort: record the validated manifest's signer baseline.
+
+    Called only after the registry ReplaceFileW was read back and matched the
+    target bytes, so the journal row names the manifest the registry now
+    points at. Plain dict test seams have no handles and no baseline to write.
+    """
+    publish = getattr(entry, "publish_signer_baseline", None)
+    if callable(publish):
+        try:
+            publish()
+        except Exception:
+            pass
 
 
 def _install_transition(
@@ -335,6 +363,7 @@ def _install_transition(
                     or installed_identity != to_identity
                 ):
                     _invalid("launcher_registry_install_verification_failed")
+                _publish_entry_baseline(entry)
                 if fail_at == "after_replace":
                     _invalid("launcher_registry_injected_failure")
                 committed = {
@@ -472,6 +501,10 @@ def _replace_transition_locked_body(
             or installed_identity != to_identity
         ):
             _invalid("launcher_registry_install_verification_failed")
+        # The row is applied and verified: this manifest is now the one the
+        # registry names, so its signer baseline is published here and not at
+        # validation time (a failed replace leaves the old baseline intact).
+        _publish_entry_baseline(entry)
         if fail_at == "after_apply":
             _invalid("launcher_registry_injected_failure")
         committed: dict[str, object] = {
@@ -1009,6 +1042,22 @@ def _renewal_incomplete_next_step(incomplete: object) -> str:
     after = getattr(incomplete, "after", None)
     if getattr(incomplete, "phase", None) == "verify":
         return verify_rejection_next_step(after or before)
+    if getattr(incomplete, "restored", False):
+        # The failed replace put the previous bundle back and its row is still
+        # the registry's: replacing again would only re-validate the restored
+        # tree the registry already names.
+        return (
+            "The renewal did not commit: the previous bundle was restored and "
+            "the registry still names it. Fix the cause, then rerun renew-native."
+        )
+    if getattr(incomplete, "registry_applied", False):
+        # The row applied before the failure (for example writing committed.json):
+        # bundle and registry already agree, so a replace must not be suggested.
+        return (
+            "The registry row already names the new bundle; the replace failed "
+            "after applying it. Inspect the receipt chain and the audit log, then "
+            "retry renew-native or run doctor before replacing anything."
+        )
     return (
         "The bundle is new and the registry still names the old one: rerun "
         "replace-dayz-test-v1 --expected-sha256 "

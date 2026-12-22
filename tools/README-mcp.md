@@ -549,7 +549,9 @@ and the journal is not refreshed (`build_sealed_unapproved_externals`, phase `ve
 
 The signer baseline lives in `<tools>\launcher-signers.json`, beside the
 `approved-launchers.json` of the tools tree that owns the bundle, and is written by
-the first successful load of each manifest. The old global journal in
+the first successful load of each manifest. A replacement candidate's baseline is
+published only after its registry row is applied: a replace that fails before the
+row leaves the previous bundle's baseline in place. The old global journal in
 `%LOCALAPPDATA%\DayZ_MCP\launcher-signers.json` is a read-only migration source: rows
 bound to the current manifest are still read from it when the per-tree journal has
 none, and nothing writes it anymore. A bundle installed before this feature has no

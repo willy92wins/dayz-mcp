@@ -140,6 +140,14 @@ class RenewalIncomplete(RuntimeError):
     The one state that needs intervention: the bundle on disk is the new one and
     the registry still describes the old row. ``before`` is the registry sha the
     CAS expected, ``after`` the sha actually found.
+
+    ``restored`` is True when the failed replace put the previous bundle back:
+    the registry still names that previous row too, so the state is coherent and
+    no replace command applies. ``registry_applied`` is True when the replace
+    failed after the row was applied (e.g. writing ``committed.json``): the
+    candidate is kept active because the registry names it, and restoring the
+    old tree would only trigger ``launcher_root_identity_drift`` at the next
+    start.
     """
 
     def __init__(
@@ -150,6 +158,8 @@ class RenewalIncomplete(RuntimeError):
         before: str | None,
         after: str | None,
         drifted: Iterable[dict[str, object]] = (),
+        restored: bool = False,
+        registry_applied: bool = False,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
@@ -157,6 +167,8 @@ class RenewalIncomplete(RuntimeError):
         self.before = before
         self.after = after
         self.drifted = list(drifted)
+        self.restored = restored
+        self.registry_applied = registry_applied
 
 
 # --------------------------------------------------------------------------
@@ -2406,23 +2418,55 @@ def renew(
                         policy=published_policy,
                     ) from error
 
-            def restore_previous_if_ours() -> None:
-                """Put the old bundle back if the active tree is still ours."""
+            def registry_sha_now() -> str | None:
+                try:
+                    raw, _identity = _updater._read_pinned(registry)
+                except Exception:
+                    return None
+                return _updater._sha256(raw)
+
+            def restore_previous_if_registry_unchanged(
+                expected_registry_sha: str,
+            ) -> bool:
+                """Put the old bundle back only while the registry still names it.
+
+                The registry row under the lock decides, not the active tree
+                alone: if the replace applied the new row before failing, the
+                registry points at the candidate's root and restoring the
+                previous bundle would leave launcher_root_identity_drift at the
+                next start.
+                """
                 nonlocal published_previous
                 if published_previous is None or builder is None:
-                    return
+                    return False
+                if registry_sha_now() != expected_registry_sha:
+                    return False
                 try:
                     observed = _read_manifest(bundle)[1].upper()
                 except Exception:
-                    return
+                    return False
                 if observed != approved_sha:
                     # Another publish won the active path; do not overwrite it.
-                    return
+                    return False
                 previous = published_previous
                 try:
                     builder.restore_previous_bundle(previous, bundle)
                 except Exception:
+                    return False
+                published_previous = None
+                return True
+
+            def discard_kept_previous() -> None:
+                """The registry names the active candidate: the old tree is done."""
+                nonlocal published_previous
+                if published_previous is None or builder is None:
                     return
+                try:
+                    builder.discard_previous_bundle(published_previous)
+                except Exception:
+                    # The commit is done; a previous tree that cannot be
+                    # removed yet is cleaned by the next publish.
+                    pass
                 published_previous = None
 
             def do_replace(expected_sha: str) -> str:
@@ -2441,7 +2485,18 @@ def renew(
             except Exception as error:
                 token = _error_token(error)
                 if token != "launcher_registry_cas_mismatch":
-                    restore_previous_if_ours()
+                    registry_now = registry_sha_now()
+                    registry_applied = (
+                        registry_now is not None and registry_now != registry_before
+                    )
+                    restored = False
+                    if registry_applied:
+                        # The row already names the candidate: keep it active.
+                        discard_kept_previous()
+                    else:
+                        restored = restore_previous_if_registry_unchanged(
+                            registry_before
+                        )
                     audit_fn(
                         _audit_event(
                             "incomplete",
@@ -2459,13 +2514,16 @@ def renew(
                         token,
                         phase="replace",
                         before=registry_before,
-                        after=None,
+                        after=registry_now if registry_applied else None,
                         drifted=drifted,  # type: ignore[arg-type]
+                        restored=restored,
+                        registry_applied=registry_applied,
                     ) from error
                 try:
                     retry_raw, _retry_identity = _updater._read_pinned(registry)
                 except Exception as read_error:  # pragma: no cover - unreadable
-                    restore_previous_if_ours()
+                    # Nothing known about the row: restoring could break a
+                    # registry that already moved, so leave the bundle alone.
                     raise RenewalIncomplete(
                         "launcher_registry_cas_mismatch",
                         phase="cas",
@@ -2477,7 +2535,15 @@ def renew(
                 try:
                     registry_after = do_replace(retry_sha)
                 except Exception as second:
-                    restore_previous_if_ours()
+                    registry_now = registry_sha_now()
+                    registry_applied = (
+                        registry_now is not None and registry_now != retry_sha
+                    )
+                    restored = False
+                    if registry_applied:
+                        discard_kept_previous()
+                    else:
+                        restored = restore_previous_if_registry_unchanged(retry_sha)
                     # No cooldown: this state (new bundle, old registry row) is the
                     # one that needs a human *now*, not a two-minute hold-off.
                     audit_fn(
@@ -2489,7 +2555,7 @@ def renew(
                             verdict=verdict,
                             manifest_before=manifest_before,
                             registry_before=registry_before,
-                            registry_after=retry_sha,
+                            registry_after=registry_now if registry_applied else retry_sha,
                             duration_s=clock() - started,
                             build_exit=build_exit,
                         )
@@ -2498,18 +2564,13 @@ def renew(
                         "launcher_registry_cas_mismatch",
                         phase="cas",
                         before=registry_before,
-                        after=retry_sha,
+                        after=registry_now if registry_applied else retry_sha,
                         drifted=drifted,  # type: ignore[arg-type]
+                        restored=restored,
+                        registry_applied=registry_applied,
                     ) from second
 
-            if published_previous is not None and builder is not None:
-                try:
-                    builder.discard_previous_bundle(published_previous)
-                except Exception:
-                    # The commit is done; a previous tree that cannot be
-                    # removed yet is cleaned by the next publish.
-                    pass
-                published_previous = None
+            discard_kept_previous()
 
             manifest_after = _read_manifest(bundle)[1]
             duration = clock() - started

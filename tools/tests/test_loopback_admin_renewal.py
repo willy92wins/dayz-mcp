@@ -192,6 +192,37 @@ class AdminRenewNativeLauncherTest(unittest.TestCase):
                     + " with the exclusive lock free (no live run).",
                 )
 
+    def test_a_restored_previous_bundle_does_not_ask_for_a_replace(self) -> None:
+        incomplete = renewal.RenewalIncomplete(
+            "launcher_registry_injected_failure",
+            phase="replace",
+            before="DD" * 32,
+            after=None,
+            restored=True,
+        )
+        with patch.object(renewal, "renew", side_effect=incomplete):
+            status, body = self._post(self._body())
+        self.assertEqual(status, 503)
+        self.assertIn("previous bundle was restored", body["next_step"])
+        self.assertIn("rerun renew-native", body["next_step"])
+        self.assertNotIn("replace-dayz-test-v1", body["next_step"])
+        self.assertNotIn("The bundle is new", body["next_step"])
+
+    def test_a_row_applied_before_the_failure_does_not_ask_for_a_replace(self) -> None:
+        incomplete = renewal.RenewalIncomplete(
+            "launcher_registry_injected_failure",
+            phase="replace",
+            before="DD" * 32,
+            after="EE" * 32,
+            registry_applied=True,
+        )
+        with patch.object(renewal, "renew", side_effect=incomplete):
+            status, body = self._post(self._body())
+        self.assertEqual(status, 503)
+        self.assertIn("registry row already names the new bundle", body["next_step"])
+        self.assertNotIn("replace-dayz-test-v1", body["next_step"])
+        self.assertNotIn("was restored", body["next_step"])
+
     def test_the_live_profile_does_not_refuse_a_renewal(self) -> None:
         # The live host is exactly the one that needs the renewal.
         self.state.live_profile = True

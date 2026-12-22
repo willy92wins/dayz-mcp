@@ -11375,10 +11375,25 @@ class Handler(BaseHTTPRequestHandler):
                         )
                         if incomplete.phase == "verify"
                         else (
-                            "The bundle is new and the registry still names the old "
-                            "one. Rerun replace-dayz-test-v1 --expected-sha256 "
-                            f"{incomplete.after or incomplete.before} with the "
-                            "exclusive lock free (no live run)."
+                            "The renewal did not commit: the previous bundle "
+                            "was restored and the registry still names it. Fix "
+                            "the cause, then rerun renew-native."
+                            if getattr(incomplete, "restored", False)
+                            else (
+                                "The registry row already names the new bundle; "
+                                "the replace failed after applying it. Inspect "
+                                "the receipt chain and the audit log, then retry "
+                                "renew-native or run doctor before replacing "
+                                "anything."
+                                if getattr(incomplete, "registry_applied", False)
+                                else (
+                                    "The bundle is new and the registry still "
+                                    "names the old one. Rerun "
+                                    "replace-dayz-test-v1 --expected-sha256 "
+                                    f"{incomplete.after or incomplete.before} "
+                                    "with the exclusive lock free (no live run)."
+                                )
+                            )
                         )
                     ),
                 },

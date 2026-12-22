@@ -708,10 +708,15 @@ def _renewal_diagnosis(
     means "no reason found in the closure itself". It never builds or writes.
     ``policy_path`` is the document to compare, when the operator named one.
     """
+    def _cli_argument(value: object) -> str:
+        # The command is printed for copy/paste: a path with spaces must
+        # arrive as one argument, or the parser refuses it.
+        return subprocess.list2cmdline([str(value)])
+
     def _local_cli(policy: str | Path | None) -> str:
         command = "python -m dayz_mcp.launcher_registry_update renew-native --dry-run"
         if policy is not None:
-            command += f" --policy {policy}"
+            command += f" --policy {_cli_argument(policy)}"
         return command
 
     try:
@@ -754,7 +759,8 @@ def _renewal_diagnosis(
                 "The daemon renewal resolves its own policy and would not use "
                 "--policy. Renew locally with this document: "
                 "python -m dayz_mcp.launcher_registry_update renew-native "
-                f"--policy {policy_path} (add --dry-run to check first)."
+                f"--policy {_cli_argument(policy_path)} "
+                "(add --dry-run to check first)."
             )
         else:
             next_step = (

@@ -68,9 +68,16 @@ class _FakeVerified:
     def __init__(self, manifest_sha256: str = _SHA_A) -> None:
         self.manifest_sha256 = manifest_sha256
         self.closed = False
+        self.published = 0
+        self.publish_order: list[str] = []
 
     def close(self) -> None:
         self.closed = True
+
+    def publish_signer_baseline(self) -> bool:
+        self.published += 1
+        self.publish_order.append("publish")
+        return True
 
 
 class PinnedManifestTest(unittest.TestCase):
@@ -202,6 +209,105 @@ class PinnedManifestTest(unittest.TestCase):
                 )
         self.assertEqual(registry.read_bytes(), before)
         self.assertFalse((self.base / "receipts").exists())
+
+    def _registry_with_old_entry(self) -> tuple[Path, Path, bytes, str]:
+        registry = self.base / "approved-launchers.json"
+        old_entry = dict(self.entry)
+        old_entry["sha256"] = "22" * 32
+        registry.write_bytes(
+            updater._canonical({"format_version": 1, "launchers": [old_entry]})
+        )
+        return registry, self.base / "receipts", registry.read_bytes(), updater._sha256(
+            registry.read_bytes()
+        )
+
+    def _entry_patches(self) -> tuple[ExitStack, Any]:
+        stack = ExitStack()
+        stack.enter_context(
+            patch.object(
+                launcher_registry,
+                "_create_registry_entry_for_test",
+                return_value=dict(self.entry),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                launcher_registry,
+                "_open_registry_entry_for_test",
+                return_value=self.opened,
+            )
+        )
+        loader = stack.enter_context(
+            patch.object(
+                updater, "load_verified_bundle", return_value=self.verified
+            )
+        )
+        return stack, loader
+
+    def test_validation_defers_the_signer_baseline_and_publishes_it_after_apply(
+        self,
+    ) -> None:
+        registry, receipts, before, registry_sha = self._registry_with_old_entry()
+        real_replace = updater._replace
+
+        def replace(target: Path, replacement: Path) -> None:
+            self.verified.publish_order.append("replace")
+            real_replace(target, replacement)
+
+        stack, loader = self._entry_patches()
+        with stack, patch.object(updater, "_replace", side_effect=replace):
+            updater._replace_transition_locked(
+                registry_path=registry,
+                receipts_path=receipts,
+                bundle=self.bundle,
+                expected_sha256=registry_sha,
+                expected_manifest_sha256=_SHA_A,
+            )
+        self.assertEqual(self.verified.published, 1)
+        self.assertEqual(self.verified.publish_order, ["replace", "publish"])
+        self.assertIs(loader.call_args.kwargs.get("record_signers"), False)
+        self.assertNotEqual(registry.read_bytes(), before)
+
+    def test_a_failed_replace_before_apply_never_publishes_the_candidate_baseline(
+        self,
+    ) -> None:
+        registry, receipts, before, registry_sha = self._registry_with_old_entry()
+        stack, loader = self._entry_patches()
+        with stack:
+            with self.assertRaisesRegex(
+                RuntimeError, "launcher_registry_injected_failure"
+            ):
+                updater._replace_transition_locked(
+                    registry_path=registry,
+                    receipts_path=receipts,
+                    bundle=self.bundle,
+                    expected_sha256=registry_sha,
+                    expected_manifest_sha256=_SHA_A,
+                    fail_at="before_apply",
+                )
+        self.assertEqual(self.verified.published, 0)
+        self.assertEqual(registry.read_bytes(), before)
+        self.assertIs(loader.call_args.kwargs.get("record_signers"), False)
+
+    def test_a_failure_after_apply_publishes_the_candidate_baseline(self) -> None:
+        # The row applied and verified before committed.json failed: the
+        # registry names the candidate, so its baseline is the one to record.
+        registry, receipts, before, registry_sha = self._registry_with_old_entry()
+        stack, _loader = self._entry_patches()
+        with stack:
+            with self.assertRaisesRegex(
+                RuntimeError, "launcher_registry_injected_failure"
+            ):
+                updater._replace_transition_locked(
+                    registry_path=registry,
+                    receipts_path=receipts,
+                    bundle=self.bundle,
+                    expected_sha256=registry_sha,
+                    expected_manifest_sha256=_SHA_A,
+                    fail_at="after_apply",
+                )
+        self.assertEqual(self.verified.published, 1)
+        self.assertNotEqual(registry.read_bytes(), before)
 
 
 class _RenewBase(unittest.TestCase):
@@ -360,6 +466,8 @@ class StagedBuildTest(_RenewBase):
             self.renew(policy_path=self.iso_policy, replace=failing_replace)
 
         self.assertEqual(caught.exception.phase, "replace")
+        self.assertTrue(caught.exception.restored)
+        self.assertFalse(caught.exception.registry_applied)
         self.assertEqual(len(self.replaced), 1)
         self.assertEqual(
             self.replaced[0]["expected_manifest_sha256"], self.candidate_sha
@@ -374,6 +482,10 @@ class StagedBuildTest(_RenewBase):
         self.assertFalse(
             self.fixture.root.with_name(self.fixture.root.name + ".rejected").exists()
         )
+        step = updater._renewal_incomplete_next_step(caught.exception)
+        self.assertIn("previous bundle was restored", step)
+        self.assertNotIn("replace-dayz-test-v1", step)
+        self.assertNotIn("The bundle is new", step)
 
     def test_a_cas_mismatch_twice_also_restores_the_previous_bundle(self) -> None:
         self.ready()
@@ -387,11 +499,49 @@ class StagedBuildTest(_RenewBase):
             self.renew(policy_path=self.iso_policy, replace=cas_failing)
 
         self.assertEqual(caught.exception.phase, "cas")
+        self.assertTrue(caught.exception.restored)
         self.assertEqual(len(self.replaced), 2)
         self.assertEqual(self.active_snapshot(), before)
         self.assertFalse(
             self.fixture.root.with_name(self.fixture.root.name + ".previous").exists()
         )
+        step = updater._renewal_incomplete_next_step(caught.exception)
+        self.assertIn("previous bundle was restored", step)
+        self.assertNotIn("replace-dayz-test-v1", step)
+
+    def test_a_replace_that_applied_the_row_before_failing_keeps_the_candidate(
+        self,
+    ) -> None:
+        self.ready()
+        before = self.active_snapshot()
+
+        def applied_then_failed(**kwargs: object) -> str:
+            self.replaced.append(dict(kwargs))
+            # The row applied and verified; writing committed.json failed.
+            self.registry.write_bytes(b'{"format_version": 1, "launchers": []}\n')
+            raise RuntimeError("launcher_registry_injected_failure")
+
+        with self.assertRaises(renewal.RenewalIncomplete) as caught:
+            self.renew(policy_path=self.iso_policy, replace=applied_then_failed)
+
+        self.assertEqual(caught.exception.phase, "replace")
+        self.assertFalse(caught.exception.restored)
+        self.assertTrue(caught.exception.registry_applied)
+        # The registry names the candidate, so the candidate stays active and
+        # the kept previous tree is discarded instead of restored.
+        self.assertNotEqual(self.registry.read_bytes(), self.registry_before)
+        self.assertEqual(
+            _sha((self.fixture.root / "closure-manifest.json").read_bytes()),
+            self.candidate_sha,
+        )
+        self.assertNotEqual(self.active_snapshot(), before)
+        self.assertFalse(
+            self.fixture.root.with_name(self.fixture.root.name + ".previous").exists()
+        )
+        step = updater._renewal_incomplete_next_step(caught.exception)
+        self.assertIn("registry row already names the new bundle", step)
+        self.assertNotIn("replace-dayz-test-v1", step)
+        self.assertNotIn("was restored", step)
 
 
 class DoctorPolicyNextStep551Test(unittest.TestCase):
@@ -419,6 +569,14 @@ class DoctorPolicyNextStep551Test(unittest.TestCase):
         step = str(self._diagnosis(None)["next_step"])
         self.assertIn("dayz_test_run", step)
         self.assertIn("launcher_renew", step)
+
+    def test_a_policy_path_with_spaces_is_quoted_for_copy_and_paste(self) -> None:
+        policy = Path("C:/Program Files/DayZ/launcher policy.json")
+        step = str(self._diagnosis(policy)["next_step"])
+        self.assertIn(f'--policy "{policy}"', step)
+        with patch.object(renewal, "classify", side_effect=RuntimeError("boom")):
+            result = doctor._renewal_diagnosis(Path("C:/bundle"), policy_path=policy)
+        self.assertIn(f'--policy "{policy}"', str(result["next_step"]))
 
 
 class PolicyTempGuard551Test(unittest.TestCase):
