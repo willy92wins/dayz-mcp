@@ -457,3 +457,22 @@ class SecondDaemonStuckTest(unittest.TestCase):
         self.assertEqual(res["status"], "closed")
         self.assertIn(FOREIGN_PID, self.fake.terminated)
         self.assertNotEqual(res["status"], "managed_run")
+
+    def test_unknown_schema_version_holder_fail_closed_does_not_close_main(
+        self,
+    ) -> None:
+        path = self._write_main_holder(pid=MANAGED_PID, created=CREATE_TIME)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["version"] = 999
+        path.write_text(json.dumps(record), encoding="utf-8")
+        self._add_stuck_dialog_process(MANAGED_PID)
+        past_grace = (
+            1000.0
+            + float(stuck_box.grace_for_reason(stuck_box.ENGINE_DIALOG_REASON))
+            + 10.0
+        )
+        self._assert_managed_and_not_closed(
+            MANAGED_PID, now=1000.0, after_grace=past_grace
+        )
+        self.assertEqual(self.fake.posts, [])
+        self.assertEqual(self.fake.terminated, [])

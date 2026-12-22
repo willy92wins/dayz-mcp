@@ -12267,19 +12267,24 @@ class ProcessLifecycle:
                     pid = int(item["pid"])
                 except (KeyError, TypeError, ValueError):
                     pid = 0
-                other = (
-                    self._other_instance_holder_for(pid, item.get("create_time"))
-                    if pid > 0
-                    else None
-                )
-                if other is not None:
+                try:
+                    other = (
+                        self._other_instance_holder_for(
+                            pid, item.get("create_time")
+                        )
+                        if pid > 0
+                        else box_holder.UNKNOWN_HOLDER
+                    )
+                    if other is not None:
+                        item["owner"] = "managed"
+                        run_id = other.get("run_id")
+                        instance = other.get("instance")
+                        if isinstance(run_id, str) and run_id:
+                            item["run_id"] = run_id
+                        if isinstance(instance, str) and instance:
+                            item["instance"] = instance
+                except Exception:
                     item["owner"] = "managed"
-                    run_id = other.get("run_id")
-                    instance = other.get("instance")
-                    if isinstance(run_id, str) and run_id:
-                        item["run_id"] = run_id
-                    if isinstance(instance, str) and instance:
-                        item["instance"] = instance
             tagged.append(item)
         return tuple(tagged)
 
@@ -12373,14 +12378,14 @@ class ProcessLifecycle:
         self, pid: int, create_time: object = None
     ) -> Mapping[str, str] | None:
         """fb-20261221-235550-8d03: another daemon's box-holder record for pid."""
-        created: float | None = None
-        if isinstance(create_time, str) and create_time:
-            created = _utc_epoch(create_time)
-        elif isinstance(create_time, (int, float)) and not isinstance(
-            create_time, bool
-        ):
-            created = float(create_time)
         try:
+            created: float | None = None
+            if isinstance(create_time, str) and create_time:
+                created = _utc_epoch(create_time)
+            elif isinstance(create_time, (int, float)) and not isinstance(
+                create_time, bool
+            ):
+                created = float(create_time)
             return box_holder.holder_for_pid(int(pid), created=created)
         except Exception:
             return box_holder.UNKNOWN_HOLDER
@@ -12421,11 +12426,14 @@ class ProcessLifecycle:
                     record.creation_time_utc, create_time
                 ):
                     return str(run.run_id) if run.run_id else ""
-        other = self._other_instance_holder_for(pid, create_time)
-        if other is not None:
-            run_id = other.get("run_id")
-            return str(run_id) if run_id else ""
-        return None
+        try:
+            other = self._other_instance_holder_for(pid, create_time)
+            if other is not None:
+                run_id = other.get("run_id")
+                return str(run_id) if run_id else ""
+            return None
+        except Exception:
+            return ""
 
     def _observe_stuck(
         self, rows: object, now: float

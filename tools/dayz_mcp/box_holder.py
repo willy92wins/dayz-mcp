@@ -354,13 +354,17 @@ def holder_for_pid(
     the same instance name on different state dirs protect each other's runs.
 
     A scan error, a listing error other than a missing directory, a cap
-    overflow without a match, or a valid-named file that could not be read
-    (other than a vanished file) returns UNKNOWN_HOLDER (fail closed): this
-    function is a kill-authority gate, so "could not tell" must not look like
-    "nobody claims this PID". A missing ``shared_root()`` directory answers
-    None. A file that disappears between listing and read is skipped; the
-    scan keeps looking for a match. Listing uses ``os.scandir``, not
-    ``Path.glob`` (Python 3.14 glob swallows ``PermissionError``).
+    overflow without a match, a valid-named file that could not be read
+    (other than a vanished file), or readable JSON that ``_record()``
+    rejects (unknown schema version, extra keys, …) returns UNKNOWN_HOLDER
+    (fail closed): this function is a kill-authority gate, so "could not
+    tell" must not look like "nobody claims this PID". A missing
+    ``shared_root()`` directory answers None. A file that disappears
+    between listing and read is skipped; the scan keeps looking for a
+    match. Listing uses ``os.scandir``, not ``Path.glob`` (Python 3.14
+    glob swallows ``PermissionError``). An invalid ``created`` argument
+    is not a mismatch: only a valid epoch that differs from the published
+    stamp by more than ``CREATION_TOLERANCE_S`` skips a matching PID.
     """
     if not _valid_pid(pid):
         return None
@@ -380,30 +384,43 @@ def holder_for_pid(
     for path in paths:
         name = path.name[len(RECORD_PREFIX) : -len(RECORD_SUFFIX)]
         if not valid_name(name):
+            unreadable = True
             continue
         if checked >= MAX_RECORDS:
             overflow = True
             break
         checked += 1
-        status, data = _read_holder_file(path)
-        if status == "vanished":
-            continue
-        if status == "unreadable":
-            unreadable = True
-            continue
-        record = _record(data, name) if data is not None else None
-        if record is None or record["daemon_pid"] == _process_id():
-            continue
-        if pid not in record["processes"]:
-            continue
-        published = record["processes"][pid]
-        if published is not None and created is not None:
+        try:
+            status, data = _read_holder_file(path)
+            if status == "vanished":
+                continue
+            if status == "unreadable" or data is None:
+                unreadable = True
+                continue
+            record = _record(data, name)
+            if record is None:
+                unreadable = True
+                continue
+            if record["daemon_pid"] == _process_id():
+                continue
+            if pid not in record["processes"]:
+                continue
+            published = record["processes"][pid]
+            # An unreadable/invalid ``created`` is not a mismatch. Skip only
+            # when both sides have a valid epoch and they differ past
+            # CREATION_TOLERANCE_S (a recycled PID). Otherwise fail closed
+            # on the matching PID.
             if (
-                not _valid_epoch(created)
-                or abs(float(created) - published) > CREATION_TOLERANCE_S
+                published is not None
+                and created is not None
+                and _valid_epoch(created)
+                and abs(float(created) - published) > CREATION_TOLERANCE_S
             ):
                 continue
-        return {key: record[key] for key in PUBLIC_FIELDS}
+            return {key: record[key] for key in PUBLIC_FIELDS}
+        except Exception:
+            unreadable = True
+            continue
     if overflow or unreadable:
         return UNKNOWN_HOLDER
     return None
