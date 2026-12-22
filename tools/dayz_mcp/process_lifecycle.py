@@ -11744,24 +11744,27 @@ class ProcessLifecycle:
         older daemon of this instance left names one of ours. And the claimed
         external turn: a turn is claimed only while no DayZ lives, and nothing
         else launches until it ends, so a DayZ created after the claim is of
-        that turn when every process of ``run`` is older than the claim. A
-        creation time or a record that cannot be read accounts for nothing.
+        that turn when every process of ``run`` is older than the claim. The
+        turn does not count for an UNRECONCILED run, whose record can lack a
+        process that an extension started before the daemon died, nor against a
+        holder record that names one of our runs. A creation time or a record
+        that cannot be read accounts for nothing.
         """
         created = self._process_created(pid)
         if created is None:
             return False
         try:
             holder = box_holder.holder_for_pid(pid, created=created)
-            if (
-                holder is not None
-                and holder is not box_holder.UNKNOWN_HOLDER
-                and self.manifest.get(holder["run_id"]) is None
-            ):
-                return True
+            if holder is box_holder.UNKNOWN_HOLDER:
+                return False
+            if holder is not None:
+                return self.manifest.get(holder["run_id"]) is None
+            if run.state not in {"RUNNING", "RUNNING_IDLE"}:
+                return False
             claimed_at = shared_box_queue.external_claimed_at(now=time.time())
         except Exception:
             return False
-        if claimed_at is None or created < claimed_at:
+        if claimed_at is None or created <= claimed_at:
             return False
         for record in run.processes:
             launched = _utc_epoch(record.creation_time_utc)

@@ -609,6 +609,36 @@ class ReapPastAnotherHolderTest(ReapPastAnotherInstallTest):
         self._holder(160000, "run-dead")
         self._held()
 
+    def test_a_record_that_names_this_run_beats_the_turn(self) -> None:
+        self._ours(160000, self.LATER)
+        self._turn()
+        self._holder(160000, "run-dead")
+        self._held()
+
+    def test_an_unreadable_holder_record_beats_the_turn(self) -> None:
+        self._ours(160000, self.LATER)
+        self._turn()
+        self._holder(160000, "their-run")
+        for path in (self.root / "shared").glob("box-holder.*.json"):
+            path.write_text("{", encoding="utf-8")
+        self._held()
+
+    def test_the_turn_accounts_for_nothing_when_the_run_is_unreconciled(self) -> None:
+        run = self.store.get("run-dead")
+        run.state = "UNRECONCILED"
+        self.store.replace(run)
+        self._ours(160000, self.LATER)
+        self._turn()
+        lifecycle = self._lifecycle(image_path_of=self._image_of)
+        self.assertEqual(lifecycle.reap_dead_runs(), [])
+        self.assertEqual(self.store.get("run-dead").state, "UNRECONCILED")
+        self.assertEqual(lifecycle.reap_rejection_witness("run-dead")[0], "alive")
+
+    def test_a_dayz_as_old_as_the_claim_still_holds_the_reap(self) -> None:
+        self._ours(160000, self.CLAIMED)
+        self._turn()
+        self._held()
+
     def test_an_unreadable_holder_record_still_holds_the_reap(self) -> None:
         self._ours(160000, self.LATER)
         self._holder(160000, "their-run")
