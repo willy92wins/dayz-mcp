@@ -12274,8 +12274,12 @@ class ProcessLifecycle:
                 )
                 if other is not None:
                     item["owner"] = "managed"
-                    item["run_id"] = other.get("run_id")
-                    item["instance"] = other.get("instance")
+                    run_id = other.get("run_id")
+                    instance = other.get("instance")
+                    if isinstance(run_id, str) and run_id:
+                        item["run_id"] = run_id
+                    if isinstance(instance, str) and instance:
+                        item["instance"] = instance
             tagged.append(item)
         return tuple(tagged)
 
@@ -12367,7 +12371,7 @@ class ProcessLifecycle:
 
     def _other_instance_holder_for(
         self, pid: int, create_time: object = None
-    ) -> dict[str, str] | None:
+    ) -> Mapping[str, str] | None:
         """fb-20261221-235550-8d03: another daemon's box-holder record for pid."""
         created: float | None = None
         if isinstance(create_time, str) and create_time:
@@ -12379,13 +12383,19 @@ class ProcessLifecycle:
         try:
             return box_holder.holder_for_pid(int(pid), created=created)
         except Exception:
-            return None
+            return box_holder.UNKNOWN_HOLDER
 
     def _stuck_managed_hint(self, row: Mapping[str, object]) -> str | None:
         instance = row.get("instance")
-        if isinstance(instance, str) and instance:
-            return stuck_box.other_instance_run_hint(instance, row.get("run_id"))
-        return stuck_box.managed_run_hint(row.get("run_id"))
+        run_id = row.get("run_id")
+        if (
+            isinstance(instance, str)
+            and instance
+            and isinstance(run_id, str)
+            and run_id
+        ):
+            return stuck_box.other_instance_run_hint(instance, run_id)
+        return stuck_box.managed_run_hint(run_id)
 
     def _manifest_run_for(
         self, pid: int, create_time: object = None
@@ -12395,8 +12405,9 @@ class ProcessLifecycle:
         Checks both this daemon's manifest and other daemons' active
         box-holder records under shared_root().
         A record left by the same PID with another creation time is a recycled
-        PID, not a registration of this process.  An unreadable manifest
-        answers ``""``: fail closed, treated as a managed run with no hint.
+        PID, not a registration of this process.  An unreadable manifest, or a
+        box-holder scan that fails closed (``UNKNOWN_HOLDER``), answers ``""``:
+        treated as a managed run with no hint.
         """
         try:
             runs = list(self.manifest.list_runs())

@@ -28,6 +28,7 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
+from types import MappingProxyType
 from typing import Callable, Mapping
 
 from dayz_mcp.runtime_state import atomic_write_json
@@ -48,6 +49,11 @@ MAX_PROCESSES = 8
 MAX_RECORDS = 16
 CREATION_TOLERANCE_S = 1.0
 PUBLIC_FIELDS = ("instance", "holder", "purpose", "run_id", "since")
+# Kill-authority sentinel: the scan could not tell whether another daemon
+# owns the PID. Distinct from None (a complete scan found no claim).
+UNKNOWN_HOLDER: Mapping[str, str] = MappingProxyType(
+    {key: "" for key in PUBLIC_FIELDS}
+)
 
 _RECORD_KEYS = frozenset(
     {"version", "daemon_pid", "processes"} | set(PUBLIC_FIELDS)
@@ -300,7 +306,7 @@ def holder_for_pid(
     pid: int,
     *,
     created: float | None = None,
-) -> dict[str, str] | None:
+) -> Mapping[str, str] | None:
     """Another daemon's active run record that claims ``pid``, or None.
 
     fb-20261221-235550-8d03: a second daemon on the same box must not treat a
@@ -309,19 +315,25 @@ def holder_for_pid(
     PIDs still protects the owned one) and only skips records written by this
     very OS process (``daemon_pid == _process_id()``), so even two daemons with
     the same instance name on different state dirs protect each other's runs.
+
+    A scan error or a cap overflow without a match returns UNKNOWN_HOLDER
+    (fail closed): this function is a kill-authority gate, so "could not
+    tell" must not look like "nobody claims this PID".
     """
     if not _valid_pid(pid):
         return None
     try:
         paths = sorted(shared_root().glob(f"{RECORD_PREFIX}*{RECORD_SUFFIX}"))
     except Exception:
-        return None
+        return UNKNOWN_HOLDER
     checked = 0
+    overflow = False
     for path in paths:
         name = path.name[len(RECORD_PREFIX) : -len(RECORD_SUFFIX)]
         if not valid_name(name):
             continue
         if checked >= MAX_RECORDS:
+            overflow = True
             break
         checked += 1
         data = _read_json(path)
@@ -338,7 +350,10 @@ def holder_for_pid(
             ):
                 continue
         return {key: record[key] for key in PUBLIC_FIELDS}
+    if overflow:
+        return UNKNOWN_HOLDER
     return None
+
 
 def public_holder(value: object) -> dict[str, str] | None:
     """A foreign_holder fit to pass on, or None: the MCP side checks it again."""

@@ -151,6 +151,47 @@ class SecondDaemonStuckTest(unittest.TestCase):
         self.fake.add_dialog(pid, hwnd=hwnd)
         self.diag.append({"pid": pid, "name": "DayZDiag_x64.exe"})
 
+    def _add_crash_reporter(
+        self,
+        pid: int,
+        *,
+        reporter_pid: int,
+        hwnd: int,
+        create_time: float = CREATE_TIME,
+    ) -> None:
+        self.fake.add_process(pid, GAME_PATH, create_time)
+        self.fake.add_process(
+            reporter_pid,
+            r"C:\DayZ\CrashReporter.exe",
+            create_time + 5.0,
+            ppid=pid,
+        )
+        self.fake.add_window(hwnd, reporter_pid, "#32770", text="CrashReporter")
+        self.diag.append({"pid": pid, "name": "DayZDiag_x64.exe"})
+        self.children.append(
+            {"pid": reporter_pid, "ppid": pid, "name": "CrashReporter.exe"}
+        )
+
+    def _assert_managed_and_not_closed(
+        self, pid: int, *, now: float, after_grace: float
+    ) -> None:
+        box = self.lifecycle.box_occupancy(now=now)
+        by_pid = {int(row["pid"]): row for row in box["stuck"] if "pid" in row}
+        self.assertIn(pid, by_pid)
+        row = by_pid[pid]
+        self.assertEqual(row["owner"], "managed")
+        self.assertNotIn("auto_close_at_utc", row)
+        hint = str(row.get("hint") or "")
+        self.assertNotIn('""', hint)
+        self.assertNotEqual(hint, "stop run  from instance ")
+        closed = self.lifecycle.sweep_stuck_processes(now=after_grace)
+        self.assertFalse(any(item.get("pid") == pid for item in closed))
+        self.assertNotIn(pid, self.fake.terminated)
+        res = self.lifecycle.unstick_stuck(pid=pid, now=after_grace)
+        self.assertEqual(res["status"], "managed_run")
+        self.assertNotIn(pid, self.fake.terminated)
+        self.assertNotIn('""', str(res.get("hint") or ""))
+
     def test_sweep_does_not_close_main_daemon_stuck_dialog_after_grace(self) -> None:
         self._write_main_holder(pid=MANAGED_PID, created=CREATE_TIME)
         self._add_stuck_dialog_process(MANAGED_PID)
@@ -190,27 +231,35 @@ class SecondDaemonStuckTest(unittest.TestCase):
 
     def test_sweep_and_unstick_do_not_close_main_daemon_crash_reporter(self) -> None:
         self._write_main_holder(pid=MANAGED_PID, created=CREATE_TIME)
-        self.fake.add_process(MANAGED_PID, GAME_PATH, CREATE_TIME)
-        self.fake.add_process(
-            REPORTER_PID,
-            r"C:\DayZ\CrashReporter.exe",
-            CREATE_TIME + 5.0,
-            ppid=MANAGED_PID,
-        )
-        self.fake.add_window(900, REPORTER_PID, "#32770", text="CrashReporter")
-        self.diag.append({"pid": MANAGED_PID, "name": "DayZDiag_x64.exe"})
-        self.children.append(
-            {"pid": REPORTER_PID, "ppid": MANAGED_PID, "name": "CrashReporter.exe"}
-        )
+        self._add_crash_reporter(MANAGED_PID, reporter_pid=REPORTER_PID, hwnd=900)
+        self._add_crash_reporter(FOREIGN_PID, reporter_pid=FOREIGN_PID + 1, hwnd=901)
 
-        closed = self.lifecycle.sweep_stuck_processes(
-            now=1000.0 + float(stuck_box.grace_for_reason(stuck_box.CRASH_REPORTER_REASON)) + 10.0
-        )
-        self.assertEqual(closed, [])
-        res = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=1200.0)
-        self.assertEqual(res["status"], "managed_run")
-        self.assertEqual(self.fake.posts, [])
+        # First observation starts the grace timer; a single late sweep would
+        # only start it, so a foreign CrashReporter could false-green.
+        box = self.lifecycle.box_occupancy(now=1000.0)
+        by_pid = {int(row["pid"]): row for row in box["stuck"] if "pid" in row}
+        self.assertEqual(by_pid[MANAGED_PID]["owner"], "managed")
+        self.assertNotIn("auto_close_at_utc", by_pid[MANAGED_PID])
+        self.assertEqual(by_pid[FOREIGN_PID]["owner"], "foreign")
+        self.assertIn("auto_close_at_utc", by_pid[FOREIGN_PID])
+        self.assertEqual(self.lifecycle.sweep_stuck_processes(now=1000.0), [])
         self.assertEqual(self.fake.terminated, [])
+
+        past_grace = (
+            1000.0
+            + float(stuck_box.grace_for_reason(stuck_box.CRASH_REPORTER_REASON))
+            + 10.0
+        )
+        closed = self.lifecycle.sweep_stuck_processes(now=past_grace)
+        closed_pids = [item.get("pid") for item in closed]
+        self.assertNotIn(MANAGED_PID, closed_pids)
+        self.assertIn(FOREIGN_PID, closed_pids)
+        self.assertNotIn(MANAGED_PID, self.fake.terminated)
+        self.assertIn(FOREIGN_PID, self.fake.terminated)
+
+        res = self.lifecycle.unstick_stuck(pid=MANAGED_PID, now=past_grace + 1.0)
+        self.assertEqual(res["status"], "managed_run")
+        self.assertNotIn(MANAGED_PID, self.fake.terminated)
 
     def test_manual_unstick_returns_managed_run_for_main_daemon_process(self) -> None:
         self._write_main_holder(pid=MANAGED_PID, created=CREATE_TIME)
@@ -282,3 +331,51 @@ class SecondDaemonStuckTest(unittest.TestCase):
             self.assertEqual(res["status"], "managed_run")
             self.assertEqual(self.fake.posts, [])
             self.assertEqual(self.fake.terminated, [])
+
+    def test_scan_error_fail_closed_does_not_close_main_daemon(self) -> None:
+        self._write_main_holder(pid=MANAGED_PID, created=CREATE_TIME)
+        self._add_stuck_dialog_process(MANAGED_PID)
+        past_grace = (
+            1000.0
+            + float(stuck_box.grace_for_reason(stuck_box.ENGINE_DIALOG_REASON))
+            + 10.0
+        )
+        with patch.object(
+            box_holder, "shared_root", side_effect=PermissionError("denied")
+        ):
+            self._assert_managed_and_not_closed(
+                MANAGED_PID, now=1000.0, after_grace=past_grace
+            )
+            self.assertEqual(self.fake.posts, [])
+
+    def test_record_cap_overflow_fail_closed_does_not_close_main_daemon(self) -> None:
+        # 16 valid-named records sort before box-holder.dayz-mcp-z-main.json, so
+        # the primary daemon's claim sits past MAX_RECORDS.
+        for index in range(box_holder.MAX_RECORDS):
+            filler = registration_name(f"t{index:02d}")
+            self._write_main_holder(
+                pid=8000 + index,
+                created=CREATE_TIME,
+                instance=filler,
+                run_id=f"run-filler-{index}",
+                daemon_pid=MAIN_DAEMON_PID + 1 + index,
+            )
+        overflow_instance = registration_name("z-main")
+        self._write_main_holder(
+            pid=MANAGED_PID,
+            created=CREATE_TIME,
+            instance=overflow_instance,
+            run_id=MAIN_RUN_ID,
+            daemon_pid=MAIN_DAEMON_PID,
+        )
+        self._add_stuck_dialog_process(MANAGED_PID)
+        past_grace = (
+            1000.0
+            + float(stuck_box.grace_for_reason(stuck_box.ENGINE_DIALOG_REASON))
+            + 10.0
+        )
+        self._assert_managed_and_not_closed(
+            MANAGED_PID, now=1000.0, after_grace=past_grace
+        )
+        self.assertEqual(self.fake.posts, [])
+        self.assertEqual(self.fake.terminated, [])
