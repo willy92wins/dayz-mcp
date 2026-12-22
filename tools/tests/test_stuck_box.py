@@ -74,6 +74,90 @@ def _admitted_patch():
         admission.stop()
 
 
+CONSOLE_TITLE = "DayZ Console version (64bit) 1.30.164484.93 : port 2302"
+
+
+class ServerConsoleTest(unittest.TestCase):
+    """fb-20261222-202436-5fc7: the console of a DayZDiag -server is a visible
+    #32770 with one RichEdit20A child, so a healthy server was reported as stuck
+    and its owner was told to stop it. Classes and title read from a live server."""
+
+    def setUp(self) -> None:
+        self.fake = FakeStuckWin32()
+        self.fake.add_process(MANAGED_PID, GAME_PATH, CREATE_TIME)
+
+    def _console(self, *, title: str = CONSOLE_TITLE, child: str = "RichEdit20A") -> None:
+        self.fake.add_window(
+            900, MANAGED_PID, "#32770", text=title, children=[(901, child, "")]
+        )
+
+    def _rows(self) -> list[dict[str, object]]:
+        rows = [{"pid": MANAGED_PID, "owner": "managed", "run_id": "r-1"}]
+        return stuck_box.detect_stuck(rows, fns=self.fake.as_fns())["stuck"]
+
+    def test_a_healthy_server_is_not_stuck(self) -> None:
+        self._console()
+        self.assertEqual(self._rows(), [])
+
+    def test_an_engine_error_next_to_the_console_is_reported(self) -> None:
+        self._console()
+        self.fake.add_window(
+            910,
+            MANAGED_PID,
+            "#32770",
+            text="Error",
+            children=[(911, "Static", "Can't compile \"World\" script module!")],
+        )
+        (row,) = self._rows()
+        self.assertEqual((row["reason"], row["hwnd"]), ("engine_dialog", 910))
+
+    def test_another_dialog_next_to_the_console_is_reported_with_its_own_text(self) -> None:
+        self._console()
+        self.fake.add_window(
+            910, MANAGED_PID, "#32770", text="Warning", children=[(911, "Static", "No file")]
+        )
+        (row,) = self._rows()
+        self.assertEqual(
+            (row["reason"], row["title"], row["text"]), ("dialog", "Warning", "No file")
+        )
+
+    def test_a_hung_console_is_still_not_responding(self) -> None:
+        self._console()
+        self.fake.hung.add(900)
+        (row,) = self._rows()
+        self.assertEqual(row["reason"], "not_responding")
+
+    def test_the_title_alone_or_the_child_alone_is_not_the_console(self) -> None:
+        for change in ({"child": "Static"}, {"title": "DayZ"}):
+            with self.subTest(change):
+                self.fake.windows.clear()
+                self._console(**change)
+                (row,) = self._rows()
+                self.assertEqual(row["reason"], "dialog")
+
+    def test_an_error_text_in_the_console_itself_is_reported(self) -> None:
+        self.fake.add_window(
+            900,
+            MANAGED_PID,
+            "#32770",
+            text=CONSOLE_TITLE,
+            children=[(901, "RichEdit20A", ""), (902, "Static", "Fatal error")],
+        )
+        (row,) = self._rows()
+        self.assertEqual(row["reason"], "engine_dialog")
+
+    def test_the_hint_for_an_unknown_dialog_asks_to_read_it_first(self) -> None:
+        hint = stuck_box.managed_run_hint("r-1", stuck_box.DIALOG_REASON)
+        self.assertEqual(
+            hint,
+            "read the dialog; only if it is an error, call dayz_test_stop(run_id=r-1)",
+        )
+        self.assertEqual(
+            stuck_box.managed_run_hint("r-1", stuck_box.ENGINE_DIALOG_REASON),
+            "call dayz_test_stop(run_id=r-1)",
+        )
+
+
 class StuckBoxModuleTest(unittest.TestCase):
     def test_dialog_title_and_static_text_are_capped_at_500(self) -> None:
         fake = FakeStuckWin32()

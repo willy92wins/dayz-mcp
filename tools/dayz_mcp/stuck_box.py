@@ -30,6 +30,10 @@ IDABORT = 3
 BN_CLICKED = 0
 DIALOG_CLASS = "#32770"
 STATIC_CLASS = "Static"
+# DayZDiag -server opens its console as a #32770 with one RichEdit20A child and
+# this title (fb-20261222-202436-5fc7). It is a normal window, not a dialog.
+CONSOLE_TITLE_PREFIX = "DayZ Console version"
+CONSOLE_CHILD_CLASS = "RichEdit20A"
 
 ENGINE_DIALOG_REASON = "engine_dialog"
 DIALOG_REASON = "dialog"
@@ -518,6 +522,17 @@ def _dialog_from_hwnd(hwnd: int, fns: StuckWin32Fns) -> dict[str, object]:
     }
 
 
+def is_server_console(hwnd: int, fns: StuckWin32Fns) -> bool:
+    """True for the console window that a healthy DayZDiag server keeps open."""
+    title = fns.window_text(hwnd)
+    if not isinstance(title, str) or not title.startswith(CONSOLE_TITLE_PREFIX):
+        return False
+    return any(
+        fns.class_name(child) == CONSOLE_CHILD_CLASS
+        for child in fns.enum_child_windows(hwnd) or ()
+    )
+
+
 def dialog_still_matches(hwnd: int, pid: int, fns: StuckWin32Fns) -> bool:
     """True while ``hwnd`` is a visible #32770 of ``pid`` with a terminal marker."""
     if int(fns.window_pid(int(hwnd))) != int(pid):
@@ -676,12 +691,16 @@ def detect_stuck(
             reason = CRASH_REPORTER_REASON
         elif is_not_responding(pid, api):
             reason = NOT_RESPONDING_REASON
-        elif dialogs:
+        else:
             # A dialog without a terminal marker is only diagnostic: it is
             # published as ``dialog`` and never closed on its own.
-            reason = DIALOG_REASON
-            title = str(dialogs[0]["title"])
-            text = str(dialogs[0]["text"])
+            for dialog in dialogs:
+                if is_server_console(int(dialog["hwnd"]), api):
+                    continue
+                reason = DIALOG_REASON
+                title = str(dialog["title"])
+                text = str(dialog["text"])
+                break
         if reason is None:
             continue
         run_id = candidate.get("run_id")
@@ -716,13 +735,23 @@ def detect_stuck(
     return {"known": True, "stuck": stuck}
 
 
-def managed_run_hint(run_id: object) -> str | None:
+def _read_first(hint: str, reason: object) -> str:
+    """A dialog without a terminal marker can be harmless: read it before a stop."""
+    if reason == DIALOG_REASON:
+        return f"read the dialog; only if it is an error, {hint}"
+    return hint
+
+
+def managed_run_hint(run_id: object, reason: object = None) -> str | None:
     """The hint for a stuck run of the manifest: its owner stops it."""
     if isinstance(run_id, str) and run_id:
-        return f"call dayz_test_stop(run_id={run_id})"
+        return _read_first(f"call dayz_test_stop(run_id={run_id})", reason)
     return None
 
-def other_instance_run_hint(instance: object, run_id: object) -> str | None:
+
+def other_instance_run_hint(
+    instance: object, run_id: object, reason: object = None
+) -> str | None:
     """The hint for a stuck run held by another dayz-mcp instance."""
     if (
         isinstance(instance, str)
@@ -730,10 +759,10 @@ def other_instance_run_hint(instance: object, run_id: object) -> str | None:
         and isinstance(run_id, str)
         and run_id
     ):
-        return f"stop run {run_id} from instance {instance}"
+        return _read_first(f"stop run {run_id} from instance {instance}", reason)
     if isinstance(instance, str) and instance:
-        return f"stop the run from instance {instance}"
-    return managed_run_hint(run_id)
+        return _read_first(f"stop the run from instance {instance}", reason)
+    return managed_run_hint(run_id, reason)
 
 
 def stuck_box_hint(box: object) -> str | None:
