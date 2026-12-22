@@ -121,6 +121,12 @@ class KeepValidUtf8BytesTest(unittest.TestCase):
         # An invalid byte between valid sequences keeps both sequences.
         self.assert_clean(euro + b"\xff" + euro, euro + euro, True)
 
+    def test_valid_prefix_survives_first_removed_byte(self) -> None:
+        for prefix in (b"", b"a" * 250, "ñ€😀".encode("utf-8") * 20):
+            for suffix in (b"", b"xyz", "€😀".encode("utf-8")):
+                with self.subTest(prefix_len=len(prefix), suffix_len=len(suffix)):
+                    self.assert_clean(prefix + b"\xff" + suffix + b"\xff", prefix + suffix, True)
+
     def test_vanilla_split_pieces_sanitize_to_strict_utf8(self) -> None:
         for name, text, max_length in (
             ("", "€" * 300, 256),
