@@ -403,6 +403,7 @@ LIFECYCLE_ROUTES = {
     "/lifecycle/adopt": "adopt",
     "/lifecycle/reap": "reap",
     "/lifecycle/status": "status",
+    "/lifecycle/unstick": "unstick",
 }
 # 296b r3: the pre-launch client dump snapshot of a run (client_dump_registry).
 CLIENT_DUMPS_ROUTE = "/client-dumps"
@@ -817,6 +818,11 @@ def _box_payload(state: "ServerState", session_id: str = "") -> dict:
         occupancy["foreign"] = []
     if "ports_in_use" not in occupancy:
         occupancy["ports_in_use"] = []
+    from dayz_mcp.process_lifecycle import stuck_box_hint
+
+    stuck_hint = stuck_box_hint(occupancy)
+    if stuck_hint is not None:
+        occupancy["hint"] = stuck_hint
     return occupancy
 
 
@@ -11027,6 +11033,9 @@ class Handler(BaseHTTPRequestHandler):
                         }
                     )
             payload["box"] = _box_payload(self.state, client.session_id)
+            box_hint = payload["box"].get("hint")
+            if isinstance(box_hint, str) and box_hint and not payload.get("hint"):
+                payload["hint"] = box_hint
             occupies = getattr(coordination, "box_queue_occupies", None)
             if payload["box"].pop("_shared_queue_view", False):
                 occupies = None
@@ -11204,6 +11213,14 @@ class Handler(BaseHTTPRequestHandler):
             result = lifecycle.adopt_run(client, token, body.get("run_id"))
         elif action == "reap":
             result = lifecycle.reap_dead_run(client, token, body.get("run_id"))
+        elif action == "unstick":
+            # No lease: a stuck process blocks every session, and closing one
+            # is how a person or an agent frees the box without a run of theirs.
+            unstick = getattr(lifecycle, "unstick_stuck", None)
+            if callable(unstick):
+                result = unstick(body.get("pid"))
+            else:
+                result = {"status": "unsupported", "pid": body.get("pid"), "steps": [], "results": []}
         else:
             result = lifecycle.status(client)
             requested_run_id = body.get("run_id")

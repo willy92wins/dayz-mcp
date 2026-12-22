@@ -1226,6 +1226,108 @@ for _name in [n for n in vars(TwoJournalsRound5Test) if n.startswith("test_")]:
 del _name
 
 
+class RestoringOriginalDoubleFaultTest(unittest.TestCase):
+    """F3 (P2) of #543: current behaviour after a crash plus a foreign edit.
+
+    A cut after ``restoring_original`` is persisted leaves Codex at our
+    target, and a foreign edit of Claude blocks the next recovery with
+    ``registration_recovery_conflict`` until Claude is put back to its
+    original bytes. That releases the journal, the resumed restore returns
+    Codex to its original, and the next run commits. This pins the behaviour
+    the issue documents rather than changing it.
+    """
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(os.path.realpath(self.temporary.name))
+        self.claude = self.root / ".claude.json"
+        self.codex = self.root / ".codex" / "config.toml"
+        self.codex.parent.mkdir()
+        self.journal = self.root / "host-journal"
+        self.original_claude = (
+            '{\n  "mcpServers": {\n    "dayz-mcp": {\n'
+            '      "type": "stdio",\n'
+            '      "command": "/opt/venv/bin/python",\n'
+            '      "args": ["-m", "dayz_mcp", "--client"]\n'
+            "    }\n  }\n}\n"
+        ).encode("utf-8")
+        self.original_codex = (
+            "[mcp_servers.dayz-mcp]\n"
+            'command = "/opt/venv/bin/python"\n'
+            'args = ["-m", "dayz_mcp", "--client"]\n'
+        ).encode("utf-8")
+        self.claude.write_bytes(self.original_claude)
+        self.codex.write_bytes(self.original_codex)
+
+    def test_a_double_fault_keeps_codex_unrestored_until_claude_is_put_back(
+        self,
+    ) -> None:
+        from dayz_mcp import host_config
+
+        target_claude = host_config.build_claude_target(
+            self.original_claude, "dayz-mcp"
+        )
+        target_codex = host_config.build_codex_target(
+            self.original_codex, "dayz-mcp"
+        )
+        handles = host_config._open_both(
+            {"claude": self.claude, "codex": self.codex}
+        )
+        try:
+            identities = {
+                role: handle.identity() for role, handle in handles.items()
+            }
+        finally:
+            host_config._close_all(handles)
+        host_config._mkdir_restricted(self.journal)
+        manifest = host_config._journal_payload(
+            {"claude": self.claude, "codex": self.codex},
+            identities,
+            {"claude": self.original_claude, "codex": self.original_codex},
+            {"claude": target_claude, "codex": target_codex},
+        )
+        manifest["status"] = "restoring_original"
+        manifest["restore_roles"] = ["codex"]
+        manifest["conflict_roles"] = ["claude"]
+        manifest["recovery_source"] = host_config._encode_recovery_sources(
+            {"codex": target_codex}
+        )
+        host_config._persist_manifest(self.journal, manifest)
+
+        # Crash after restoring_original: Codex still holds our target and
+        # Claude holds another writer's foreign edit.
+        document = json.loads(target_claude)
+        document["mcpServers"][FOREIGN] = {
+            "type": "stdio",
+            "command": "/bin/true",
+        }
+        foreign_claude = (json.dumps(document, indent=2) + "\n").encode("utf-8")
+        self.claude.write_bytes(foreign_claude)
+        self.codex.write_bytes(target_codex)
+
+        with self.assertRaisesRegex(
+            host_config.HostConfigError, "^registration_recovery_conflict$"
+        ):
+            host_config._recover_if_needed(self.claude, self.codex, self.journal)
+        self.assertEqual(self.codex.read_bytes(), target_codex)
+        self.assertTrue(self.journal.exists())
+
+        # Putting Claude back to the original releases it (F3): the resumed
+        # restore returns Codex to the original and the next run commits.
+        self.claude.write_bytes(self.original_claude)
+        host_config._recover_if_needed(self.claude, self.codex, self.journal)
+        self.assertEqual(self.codex.read_bytes(), self.original_codex)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(
+            host_config.apply_host_timeouts(
+                self.claude, self.codex, journal_root=self.journal
+            ),
+            {"status": "committed"},
+        )
+        self.assertEqual(self.codex.read_bytes(), target_codex)
+
+
 class PreservedWayOutDocsTest(unittest.TestCase):
     """Round 4 (Sol r3 P2): the CLI and QUICKSTART name the way out."""
 
