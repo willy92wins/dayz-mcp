@@ -12257,7 +12257,36 @@ class ProcessLifecycle:
         rows = result.get("stuck")
         if not isinstance(rows, list):
             return ()
-        return tuple(row for row in rows if isinstance(row, dict))
+        tagged: list[dict[str, object]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            item = dict(row)
+            if item.get("owner") == "foreign":
+                try:
+                    pid = int(item["pid"])
+                except (KeyError, TypeError, ValueError):
+                    pid = 0
+                try:
+                    other = (
+                        self._other_instance_holder_for(
+                            pid, item.get("create_time")
+                        )
+                        if pid > 0
+                        else box_holder.UNKNOWN_HOLDER
+                    )
+                    if other is not None:
+                        item["owner"] = "managed"
+                        run_id = other.get("run_id")
+                        instance = other.get("instance")
+                        if isinstance(run_id, str) and run_id:
+                            item["run_id"] = run_id
+                        if isinstance(instance, str) and instance:
+                            item["instance"] = instance
+                except Exception:
+                    item["owner"] = "managed"
+            tagged.append(item)
+        return tuple(tagged)
 
     def _run_is_leased(self, row: Mapping[str, object]) -> bool:
         """Whether a managed row's run holds the active lease right now.
@@ -12345,14 +12374,45 @@ class ProcessLifecycle:
             record["hint"] = hint
         return record
 
+    def _other_instance_holder_for(
+        self, pid: int, create_time: object = None
+    ) -> Mapping[str, str] | None:
+        """fb-20261221-235550-8d03: another daemon's box-holder record for pid."""
+        try:
+            created: float | None = None
+            if isinstance(create_time, str) and create_time:
+                created = _utc_epoch(create_time)
+            elif isinstance(create_time, (int, float)) and not isinstance(
+                create_time, bool
+            ):
+                created = float(create_time)
+            return box_holder.holder_for_pid(int(pid), created=created)
+        except Exception:
+            return box_holder.UNKNOWN_HOLDER
+
+    def _stuck_managed_hint(self, row: Mapping[str, object]) -> str | None:
+        instance = row.get("instance")
+        run_id = row.get("run_id")
+        if (
+            isinstance(instance, str)
+            and instance
+            and isinstance(run_id, str)
+            and run_id
+        ):
+            return stuck_box.other_instance_run_hint(instance, run_id)
+        return stuck_box.managed_run_hint(run_id)
+
     def _manifest_run_for(
         self, pid: int, create_time: object = None
     ) -> str | None:
         """Run id that registers this PID and creation time, or None.
 
+        Checks both this daemon's manifest and other daemons' active
+        box-holder records under shared_root().
         A record left by the same PID with another creation time is a recycled
-        PID, not a registration of this process.  An unreadable manifest
-        answers ``""``: fail closed, treated as a managed run with no hint.
+        PID, not a registration of this process.  An unreadable manifest, or a
+        box-holder scan that fails closed (``UNKNOWN_HOLDER``), answers ``""``:
+        treated as a managed run with no hint.
         """
         try:
             runs = list(self.manifest.list_runs())
@@ -12366,7 +12426,14 @@ class ProcessLifecycle:
                     record.creation_time_utc, create_time
                 ):
                     return str(run.run_id) if run.run_id else ""
-        return None
+        try:
+            other = self._other_instance_holder_for(pid, create_time)
+            if other is not None:
+                run_id = other.get("run_id")
+                return str(run_id) if run_id else ""
+            return None
+        except Exception:
+            return ""
 
     def _observe_stuck(
         self, rows: object, now: float
@@ -12404,7 +12471,7 @@ class ProcessLifecycle:
                 decorated["leased"] = bool(leased)
                 if row.get("owner") == "managed":
                     self._stuck_deadlines.pop(key, None)
-                    hint = stuck_box.managed_run_hint(row.get("run_id"))
+                    hint = self._stuck_managed_hint(row)
                     if hint is not None:
                         decorated["hint"] = hint
                 else:
@@ -12557,7 +12624,7 @@ class ProcessLifecycle:
                         trigger="unstick",
                         now=clock,
                         status="managed_run",
-                        hint=stuck_box.managed_run_hint(row.get("run_id")),
+                        hint=self._stuck_managed_hint(row),
                     )
                 )
                 continue
