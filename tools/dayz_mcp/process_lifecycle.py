@@ -12440,8 +12440,10 @@ class ProcessLifecycle:
             and isinstance(run_id, str)
             and run_id
         ):
-            return stuck_box.other_instance_run_hint(instance, run_id)
-        return stuck_box.managed_run_hint(run_id)
+            return stuck_box.other_instance_run_hint(
+                instance, run_id, row.get("reason")
+            )
+        return stuck_box.managed_run_hint(run_id, row.get("reason"))
 
     def _manifest_run_for(
         self, pid: int, create_time: object = None
