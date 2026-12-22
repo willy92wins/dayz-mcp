@@ -296,6 +296,50 @@ def attribute(
     return {key: record[key] for key in PUBLIC_FIELDS}
 
 
+def holder_for_pid(
+    pid: int,
+    *,
+    created: float | None = None,
+) -> dict[str, str] | None:
+    """Another daemon's active run record that claims ``pid``, or None.
+
+    fb-20261221-235550-8d03: a second daemon on the same box must not treat a
+    DayZ owned by another live daemon as an unowned foreign process. Unlike
+    ``attribute()``, this checks a single PID (so a mix of owned and unowned
+    PIDs still protects the owned one) and only skips records written by this
+    very OS process (``daemon_pid == _process_id()``), so even two daemons with
+    the same instance name on different state dirs protect each other's runs.
+    """
+    if not _valid_pid(pid):
+        return None
+    try:
+        paths = sorted(shared_root().glob(f"{RECORD_PREFIX}*{RECORD_SUFFIX}"))
+    except Exception:
+        return None
+    checked = 0
+    for path in paths:
+        name = path.name[len(RECORD_PREFIX) : -len(RECORD_SUFFIX)]
+        if not valid_name(name):
+            continue
+        if checked >= MAX_RECORDS:
+            break
+        checked += 1
+        data = _read_json(path)
+        record = _record(data, name) if data is not None else None
+        if record is None or record["daemon_pid"] == _process_id():
+            continue
+        if pid not in record["processes"]:
+            continue
+        published = record["processes"][pid]
+        if published is not None and created is not None:
+            if (
+                not _valid_epoch(created)
+                or abs(float(created) - published) > CREATION_TOLERANCE_S
+            ):
+                continue
+        return {key: record[key] for key in PUBLIC_FIELDS}
+    return None
+
 def public_holder(value: object) -> dict[str, str] | None:
     """A foreign_holder fit to pass on, or None: the MCP side checks it again."""
     if not isinstance(value, Mapping) or set(value) != set(PUBLIC_FIELDS):

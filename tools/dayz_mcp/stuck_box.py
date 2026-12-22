@@ -722,6 +722,19 @@ def managed_run_hint(run_id: object) -> str | None:
         return f"call dayz_test_stop(run_id={run_id})"
     return None
 
+def other_instance_run_hint(instance: object, run_id: object) -> str | None:
+    """The hint for a stuck run held by another dayz-mcp instance."""
+    if (
+        isinstance(instance, str)
+        and instance
+        and isinstance(run_id, str)
+        and run_id
+    ):
+        return f"stop run {run_id} from instance {instance}"
+    if isinstance(instance, str) and instance:
+        return f"stop the run from instance {instance}"
+    return managed_run_hint(run_id)
+
 
 def stuck_box_hint(box: object) -> str | None:
     """One clear ``stuck: <reason> ...`` sentence per stuck row, or None."""
