@@ -7764,14 +7764,23 @@ class ServerState:
         deadline: bool = False,
         expire: bool = True,
     ) -> dict:
-        quarantine = self._retail_quarantine_reason()
-        with self._lock:
-            tracked = command_id in self._broker_rows
-            outcome = (
-                self._abandon_row_locked(command_id, reason, quarantine)
-                if tracked
-                else None
-            )
+        quarantine: str | None = None
+        probed = False
+        while True:
+            with self._lock:
+                tracked = command_id in self._broker_rows
+                if probed or not tracked:
+                    outcome = (
+                        self._abandon_row_locked(command_id, reason, quarantine)
+                        if tracked
+                        else None
+                    )
+                    break
+            # The retail probe is a walk over every system process and only a
+            # row can publish a release, so read it outside the lock and only
+            # when a row exists; the row is checked again after reading it.
+            quarantine = self._retail_quarantine_reason()
+            probed = True
         if outcome is not None:
             try:
                 self._flush_abandon_outcome(outcome, expire=expire)
