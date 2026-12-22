@@ -19,25 +19,49 @@ the development PC (box_reservation.read_box_reservation), which M1 creates
 and removes while this suite may run. Every test gets a reader that finds no
 reservation; a test of the reservation patches its own.
 
-The server import below runs before any test module's body, and inbox.py reads
-LOCALAPPDATA on import. test_progressive_disclosure.py and
-test_fn_p0_small_model_loops.py default it before they import the server, so
-the same default comes first here.
+No test sees the developer's own LOCALAPPDATA (fb-20261221-151908-96a8).
+RuntimePaths.from_env() is %LOCALAPPDATA%\\DayZ_MCP, where the live daemon
+keeps coordination.json, runs.json and its audit log, and a test that
+activated coordination without a folder of its own ran the daemon's startup
+recovery on them. Every run gets a folder under the temp directory instead,
+before anything below imports (inbox.py, which the server imports, reads
+LOCALAPPDATA on import). DAYZ_MCP_TEST_HOST_LOCALAPPDATA keeps the profile's
+value and marks the process tree: a child that inherits it, such as one whose
+sitecustomize imports this package, keeps the folder its parent chose, and one
+started without LOCALAPPDATA gets a folder of its own. A test that looks for a
+host file under LOCALAPPDATA looks in the run's folder: the
+launcher-policy test in test_native_launcher_bundle skips unless
+DAYZ_MCP_LAUNCHER_POLICY names the policy, and test_setup_worktree finds a
+per-user Git Bash only through git on PATH.
 """
 
 import functools
 import itertools
 import os
 import tempfile
+from collections.abc import MutableMapping
 from pathlib import Path
 
 from tests._tiers import install_fast_tier_desktop_gate_guard
 
-install_fast_tier_desktop_gate_guard()
+HOST_LOCALAPPDATA_ENV = "DAYZ_MCP_TEST_HOST_LOCALAPPDATA"
 
-os.environ.setdefault(
-    "LOCALAPPDATA", str(Path(tempfile.gettempdir()) / "dayz-mcp-localapp")
-)
+
+def isolate_local_app_data(environ: MutableMapping[str, str]) -> None:
+    """Point LOCALAPPDATA at a folder of this run, once per process tree."""
+    if HOST_LOCALAPPDATA_ENV in environ and environ.get("LOCALAPPDATA"):
+        return
+    environ.setdefault(HOST_LOCALAPPDATA_ENV, environ.get("LOCALAPPDATA", ""))
+    folder = (
+        Path(tempfile.gettempdir()) / "dayz-mcp-test-localapp" / f"suite-{os.getpid()}"
+    )
+    folder.mkdir(parents=True, exist_ok=True)
+    environ["LOCALAPPDATA"] = str(folder)
+
+
+isolate_local_app_data(os.environ)
+
+install_fast_tier_desktop_gate_guard()
 
 # The sealed server_cli.shared_root uses the real profile unless this override
 # is set. A test that needs the variable absent clears it in its own setUp.

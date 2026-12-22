@@ -14,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from dayz_mcp import box_occupancy, daemon, process_lifecycle
 from dayz_mcp.loopback import Handler
@@ -58,8 +59,21 @@ class ReserveTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self._saved = os.environ.get("DAYZ_MCP_SHARED_ROOT")
-        os.environ["DAYZ_MCP_SHARED_ROOT"] = str(self.root / "shared")
+        # Round4Tests activates the daemon's coordination, whose runtime is under
+        # LOCALAPPDATA: the live daemon's unless it points here
+        # (fb-20261221-151908-96a8). One patch for both variables, started before
+        # either changes: patch.dict puts back the whole environment it copied.
+        local = self.root / "localappdata"
+        local.mkdir()
+        environment = patch.dict(
+            os.environ,
+            {
+                "DAYZ_MCP_SHARED_ROOT": str(self.root / "shared"),
+                "LOCALAPPDATA": str(local),
+            },
+        )
+        environment.start()
+        self.addCleanup(environment.stop)
         self.game = self.root / "DayZ"
         self.game.mkdir()
         exe = self.game / "DayZDiag_x64.exe"
@@ -107,10 +121,6 @@ class ReserveTests(unittest.TestCase):
         self.lifecycle.spawn_budget_s = 5.0
 
     def tearDown(self) -> None:
-        if self._saved is None:
-            os.environ.pop("DAYZ_MCP_SHARED_ROOT", None)
-        else:
-            os.environ["DAYZ_MCP_SHARED_ROOT"] = self._saved
         self.tmp.cleanup()
 
     def spawn(self) -> dict:
@@ -939,6 +949,27 @@ async def contender_other(root: Path) -> None:
 
     async with async_shared_build_lock("other", "temp2", root=root, wait_s=0):
         return None
+
+
+class ReserveIsolationTests(unittest.TestCase):
+    def test_a_reserve_test_leaves_the_profile_and_the_environment_alone(self) -> None:
+        # The environment too: a DAYZ_MCP_SHARED_ROOT left behind makes every later
+        # coordinator of the process share one queue, and a later test waits forever.
+        with tempfile.TemporaryDirectory() as profile, patch.dict(
+            os.environ, {"LOCALAPPDATA": profile}
+        ):
+            before = dict(os.environ)
+            result = unittest.TestResult()
+            Round4Tests("test_h1_done_touch_uses_manifest").run(result)
+            after = dict(os.environ)
+            left = sorted(path.name for path in Path(profile).iterdir())
+        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+        # Names only: a failure must not print the values of the environment.
+        changed = {
+            name for name in before.keys() | after.keys() if before.get(name) != after.get(name)
+        }
+        self.assertEqual(changed, set())
+        self.assertEqual(left, [])
 
 
 if __name__ == "__main__":
