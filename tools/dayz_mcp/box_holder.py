@@ -183,27 +183,47 @@ def clear(run_id: str) -> bool:
         return False
 
 
-def _read_json(path: Path) -> dict | None:
-    """A small regular file holding one JSON object, or None."""
+def _read_holder_file(path: Path) -> tuple[str | None, dict | None]:
+    """Read one box-holder file for kill-authority.
+
+    Returns ``(None, data)`` when the file is a JSON object, ``("vanished",
+    None)`` if it is gone (``FileNotFoundError``), and ``("unreadable", None)``
+    on any other per-file read failure (sharing violation, corrupt JSON, …).
+    """
     try:
         info = os.lstat(path)
+    except FileNotFoundError:
+        return ("vanished", None)
     except OSError:
-        return None
+        return ("unreadable", None)
     reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     if not stat.S_ISREG(info.st_mode) or reparse or info.st_size > MAX_RECORD_BYTES:
-        return None
+        return ("unreadable", None)
     try:
         with open(path, "rb") as handle:
             raw = handle.read(MAX_RECORD_BYTES + 1)
+    except FileNotFoundError:
+        return ("vanished", None)
     except OSError:
-        return None
+        return ("unreadable", None)
     if len(raw) > MAX_RECORD_BYTES:
-        return None
+        return ("unreadable", None)
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+        return ("unreadable", None)
+    if not isinstance(data, dict):
+        return ("unreadable", None)
+    return (None, data)
+
+
+def _read_json(path: Path) -> dict | None:
+    """A small regular file holding one JSON object, or None.
+
+    Hint-only: ``attribute()`` still treats vanished and unreadable the same.
+    """
+    _status, data = _read_holder_file(path)
+    return data
 
 
 def _record(data: dict, name: str) -> dict | None:
@@ -316,9 +336,11 @@ def holder_for_pid(
     very OS process (``daemon_pid == _process_id()``), so even two daemons with
     the same instance name on different state dirs protect each other's runs.
 
-    A scan error or a cap overflow without a match returns UNKNOWN_HOLDER
+    A scan error, a cap overflow without a match, or a valid-named file that
+    could not be read (other than a vanished file) returns UNKNOWN_HOLDER
     (fail closed): this function is a kill-authority gate, so "could not
-    tell" must not look like "nobody claims this PID".
+    tell" must not look like "nobody claims this PID". A file that disappears
+    between glob and read is skipped; the scan keeps looking for a match.
     """
     if not _valid_pid(pid):
         return None
@@ -328,6 +350,7 @@ def holder_for_pid(
         return UNKNOWN_HOLDER
     checked = 0
     overflow = False
+    unreadable = False
     for path in paths:
         name = path.name[len(RECORD_PREFIX) : -len(RECORD_SUFFIX)]
         if not valid_name(name):
@@ -336,7 +359,12 @@ def holder_for_pid(
             overflow = True
             break
         checked += 1
-        data = _read_json(path)
+        status, data = _read_holder_file(path)
+        if status == "vanished":
+            continue
+        if status == "unreadable":
+            unreadable = True
+            continue
         record = _record(data, name) if data is not None else None
         if record is None or record["daemon_pid"] == _process_id():
             continue
@@ -350,7 +378,7 @@ def holder_for_pid(
             ):
                 continue
         return {key: record[key] for key in PUBLIC_FIELDS}
-    if overflow:
+    if overflow or unreadable:
         return UNKNOWN_HOLDER
     return None
 

@@ -379,3 +379,47 @@ class SecondDaemonStuckTest(unittest.TestCase):
         )
         self.assertEqual(self.fake.posts, [])
         self.assertEqual(self.fake.terminated, [])
+
+    def test_permission_error_reading_holder_fail_closed_does_not_close_main(self) -> None:
+        holder_path = self._write_main_holder(pid=MANAGED_PID, created=CREATE_TIME)
+        self._add_stuck_dialog_process(MANAGED_PID)
+        past_grace = (
+            1000.0
+            + float(stuck_box.grace_for_reason(stuck_box.ENGINE_DIALOG_REASON))
+            + 10.0
+        )
+        real_open = open
+
+        def open_sharing_violation(file, *args, **kwargs):
+            try:
+                target = Path(file)
+            except TypeError:
+                target = None
+            if target is not None and target == holder_path:
+                raise PermissionError("sharing violation")
+            return real_open(file, *args, **kwargs)
+
+        with patch("builtins.open", open_sharing_violation):
+            self._assert_managed_and_not_closed(
+                MANAGED_PID, now=1000.0, after_grace=past_grace
+            )
+            self.assertEqual(self.fake.posts, [])
+
+    def test_vanished_holder_is_skipped_and_does_not_protect_unrelated_foreign(
+        self,
+    ) -> None:
+        holder_path = self._write_main_holder(pid=MANAGED_PID, created=CREATE_TIME)
+        self._add_stuck_dialog_process(FOREIGN_PID, hwnd=701)
+        orig_glob = Path.glob
+
+        def glob_then_unlink(self, pattern, **kwargs):
+            found = list(orig_glob(self, pattern, **kwargs))
+            holder_path.unlink(missing_ok=True)
+            return iter(found)
+
+        with patch.object(Path, "glob", glob_then_unlink):
+            res = self.lifecycle.unstick_stuck(pid=FOREIGN_PID, now=1001.0)
+
+        self.assertEqual(res["status"], "closed")
+        self.assertIn(FOREIGN_PID, self.fake.terminated)
+        self.assertNotEqual(res["status"], "managed_run")
