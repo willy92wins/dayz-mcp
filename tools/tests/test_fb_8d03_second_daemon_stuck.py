@@ -405,19 +405,53 @@ class SecondDaemonStuckTest(unittest.TestCase):
             )
             self.assertEqual(self.fake.posts, [])
 
+    def test_directory_listing_permission_error_fail_closed_does_not_close_main(
+        self,
+    ) -> None:
+        # Python 3.14 Path.glob swallows PermissionError and yields nothing, so
+        # this test also stubs glob empty: kill-authority must not trust glob.
+        self._write_main_holder(pid=MANAGED_PID, created=CREATE_TIME)
+        self._add_stuck_dialog_process(MANAGED_PID)
+        past_grace = (
+            1000.0
+            + float(stuck_box.grace_for_reason(stuck_box.ENGINE_DIALOG_REASON))
+            + 10.0
+        )
+        with patch.object(Path, "glob", return_value=iter(())):
+            with patch.object(
+                box_holder.os, "scandir", side_effect=PermissionError("denied")
+            ):
+                self._assert_managed_and_not_closed(
+                    MANAGED_PID, now=1000.0, after_grace=past_grace
+                )
+                self.assertEqual(self.fake.posts, [])
+
+    def test_missing_shared_root_listing_does_not_protect_unrelated_foreign(
+        self,
+    ) -> None:
+        self._add_stuck_dialog_process(FOREIGN_PID, hwnd=701)
+        with patch.object(Path, "glob", side_effect=FileNotFoundError("missing")):
+            with patch.object(
+                box_holder.os, "scandir", side_effect=FileNotFoundError("missing")
+            ):
+                res = self.lifecycle.unstick_stuck(pid=FOREIGN_PID, now=1001.0)
+        self.assertEqual(res["status"], "closed")
+        self.assertIn(FOREIGN_PID, self.fake.terminated)
+        self.assertNotEqual(res["status"], "managed_run")
+
     def test_vanished_holder_is_skipped_and_does_not_protect_unrelated_foreign(
         self,
     ) -> None:
         holder_path = self._write_main_holder(pid=MANAGED_PID, created=CREATE_TIME)
         self._add_stuck_dialog_process(FOREIGN_PID, hwnd=701)
-        orig_glob = Path.glob
+        orig_list = box_holder._list_holder_paths
 
-        def glob_then_unlink(self, pattern, **kwargs):
-            found = list(orig_glob(self, pattern, **kwargs))
+        def list_then_unlink(root):
+            found = orig_list(root)
             holder_path.unlink(missing_ok=True)
-            return iter(found)
+            return found
 
-        with patch.object(Path, "glob", glob_then_unlink):
+        with patch.object(box_holder, "_list_holder_paths", list_then_unlink):
             res = self.lifecycle.unstick_stuck(pid=FOREIGN_PID, now=1001.0)
 
         self.assertEqual(res["status"], "closed")

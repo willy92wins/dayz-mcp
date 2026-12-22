@@ -270,6 +270,23 @@ def _record(data: dict, name: str) -> dict | None:
     }
 
 
+def _list_holder_paths(root: Path) -> list[Path]:
+    """Sorted ``box-holder.*.json`` paths under ``root``.
+
+    Uses ``os.scandir`` so a listing ``PermissionError`` is visible. Python
+    3.14 ``Path.glob`` swallows that error and yields nothing, which a
+    kill-authority scan must not treat as an empty directory.
+    """
+    names: list[str] = []
+    with os.scandir(root) as entries:
+        for entry in entries:
+            name = entry.name
+            if name.startswith(RECORD_PREFIX) and name.endswith(RECORD_SUFFIX):
+                names.append(name)
+    names.sort()
+    return [root / name for name in names]
+
+
 def attribute(
     observed: Mapping[int, float | None],
     *,
@@ -336,16 +353,25 @@ def holder_for_pid(
     very OS process (``daemon_pid == _process_id()``), so even two daemons with
     the same instance name on different state dirs protect each other's runs.
 
-    A scan error, a cap overflow without a match, or a valid-named file that
-    could not be read (other than a vanished file) returns UNKNOWN_HOLDER
-    (fail closed): this function is a kill-authority gate, so "could not
-    tell" must not look like "nobody claims this PID". A file that disappears
-    between glob and read is skipped; the scan keeps looking for a match.
+    A scan error, a listing error other than a missing directory, a cap
+    overflow without a match, or a valid-named file that could not be read
+    (other than a vanished file) returns UNKNOWN_HOLDER (fail closed): this
+    function is a kill-authority gate, so "could not tell" must not look like
+    "nobody claims this PID". A missing ``shared_root()`` directory answers
+    None. A file that disappears between listing and read is skipped; the
+    scan keeps looking for a match. Listing uses ``os.scandir``, not
+    ``Path.glob`` (Python 3.14 glob swallows ``PermissionError``).
     """
     if not _valid_pid(pid):
         return None
     try:
-        paths = sorted(shared_root().glob(f"{RECORD_PREFIX}*{RECORD_SUFFIX}"))
+        root = shared_root()
+    except Exception:
+        return UNKNOWN_HOLDER
+    try:
+        paths = _list_holder_paths(root)
+    except FileNotFoundError:
+        return None
     except Exception:
         return UNKNOWN_HOLDER
     checked = 0
