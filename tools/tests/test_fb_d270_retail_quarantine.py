@@ -1359,6 +1359,7 @@ _GOLDEN_OTHER_CAUSE: dict[str, object] = {'artifacts_paths': ['P:\\ExampleMod_Su
  'error_code': 'worker_failed',
  'focus': {'mode': 'keep', 'set': False},
  'mode': 'server',
+ 'mod_fingerprints': None,
  'phase': 'executing',
  'process_alive': None,
  'project': 'ExampleMod',

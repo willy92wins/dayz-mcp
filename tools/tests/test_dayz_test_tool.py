@@ -1272,6 +1272,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "server_boot",
                 "client_exit",
                 "build_completed",
+                "mod_fingerprints",
                 "focus",
             },
         )
@@ -1435,6 +1436,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "server_boot",
                 "client_exit",
                 "build_completed",
+                "mod_fingerprints",
                 "focus",
             },
         )
@@ -1529,6 +1531,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "server_boot",
                 "client_exit",
                 "build_completed",
+                "mod_fingerprints",
             },
         )
 
@@ -1613,6 +1616,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "server_boot",
                 "client_exit",
                 "build_completed",
+                "mod_fingerprints",
             },
         )
 
@@ -4230,7 +4234,11 @@ class DayzTestServerBootTest(unittest.IsolatedAsyncioTestCase):
         boot_to_thread_calls: list[object] = []
 
         async def spy_to_thread(func, /, *args, **kwargs):
-            if func is not dayz_test_tool.preflight_bridge_contract_request:
+            if func not in (
+                dayz_test_tool.preflight_bridge_contract_request,
+                # #578: the mod fingerprint report is not the boot probe.
+                dayz_test_tool.server_boot.mod_fingerprints,
+            ):
                 boot_to_thread_calls.append(func)
             return await real_to_thread(func, *args, **kwargs)
 
