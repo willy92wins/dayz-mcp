@@ -6,8 +6,6 @@ live on ClientModeTest, so those tests do not import each other
 """
 from __future__ import annotations
 
-import contextlib
-import io
 import json
 import os
 import threading
@@ -56,9 +54,8 @@ def _http(
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                return int(response.status), json.loads(response.read().decode("utf-8") or "{}")
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return int(response.status), json.loads(response.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as exc:
         try:
             return int(exc.code), json.loads(exc.read().decode("utf-8") or "{}")
