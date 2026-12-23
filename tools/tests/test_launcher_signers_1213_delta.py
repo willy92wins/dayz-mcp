@@ -37,8 +37,9 @@ build's outcome, and what it cannot confirm gone is named by a bare token.
 
 Round 9 keeps the release level in that comparison: 3.13.0a6 reports micro 0,
 so a guard that reads only (major, minor, micro) admits a build that predates
-the branch's first fix (3.13.0b1). On Windows every non-final interpreter is
-refused, before ``mkdtemp``; POSIX stays open to pre-releases.
+the branch's first fix (3.13.0b1). The guard is by version: 3.13.0a* is
+refused, 3.13.0b1+ and every 3.14 release (pre-releases included) are admitted,
+and POSIX stays open to pre-releases.
 
 The fixture is the shared one (tests/native_bundle_helpers.py): a tools root,
 the bundle under it and the two DayZ externals, all in a temporary directory.
@@ -54,6 +55,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import traceback
 import unittest
 import warnings
@@ -65,8 +67,10 @@ from types import SimpleNamespace
 from typing import Any, NamedTuple
 from unittest.mock import patch
 
+from dayz_mcp import host_config
 from dayz_mcp import launcher_registry_update as updater
 from dayz_mcp import native_bundle_renewal as renewal
+from tests import authority_owner_helpers
 from tests.native_bundle_helpers import (
     Fixture,
     _environment,
@@ -106,6 +110,13 @@ class _Base(unittest.TestCase):
         self.base = Path(self._temp.name)
         self.addCleanup(self._temp.cleanup)
         renewal._reset_cooldown()
+        # The policy temp tree lives under LOCALAPPDATA on Windows: keep it in
+        # this test's scratch directory, never the host's real profile.
+        self._localappdata = patch.dict(
+            os.environ, {"LOCALAPPDATA": str(self.base / "localappdata")}
+        )
+        self._localappdata.start()
+        self.addCleanup(self._localappdata.stop)
 
 
 def _classify(fixture: Fixture, **overrides: Any) -> dict[str, Any]:
@@ -171,6 +182,11 @@ class _RenewBase(_Base):
         with ExitStack() as stack:
             for item in self.fixture.patches():
                 stack.enter_context(item)
+            stack.enter_context(
+                patch.dict(
+                    os.environ, {"LOCALAPPDATA": str(self.fixture.local)}
+                )
+            )
             return renewal.renew(**kwargs)  # type: ignore[arg-type]
 
     def renew_ready(self) -> None:
@@ -536,8 +552,15 @@ class VerifiedPolicyBytesTest(_RenewBase):
         self.captured["environment"] = kwargs.get("env")
         # The operator edits the document while the build runs.
         self.iso_policy.write_bytes(self.other_policy.read_bytes())
-        # What a build publishes: the documents of the file it read.
-        self.fixture.reseal_current(policy=policy_path)
+        # What a build publishes: the documents of the file it read. A staging
+        # build (``--output``) writes the candidate there and leaves the active
+        # bundle untouched.
+        if "--output" in command:
+            output = Path(command[command.index("--output") + 1])
+            self.fixture.candidate_at(output)
+            self.fixture.reseal_at(output, policy=policy_path)
+        else:
+            self.fixture.reseal_current(policy=policy_path)
         return subprocess.CompletedProcess(command, 0, "", "")
 
     def _renew_through_the_child(self, **overrides: Any) -> dict[str, Any]:
@@ -632,6 +655,216 @@ class VerifiedPolicyBytesTest(_RenewBase):
         self.assertEqual(result["status"], "renewed", result)
         self.assertNotIn("policy", result)
         self.assertNotRegex(json.dumps(result), _ABSOLUTE_PATH)
+
+    def test_the_child_temp_dirs_are_the_private_build_directory(self) -> None:
+        self.renew_ready()
+        canary = self.base / "shared-temp"
+        canary.mkdir()
+        observed: dict[str, Any] = {}
+        real_child = self._child_build
+
+        def probing_child(command: list[str], **kwargs: object):
+            completed = real_child(command, **kwargs)
+            environment = kwargs.get("env")
+            assert isinstance(environment, dict)
+            self.captured["build_dirs"] = (
+                environment.get("TEMP"),
+                environment.get("TMP"),
+                environment.get("TMPDIR"),
+            )
+            value = environment.get("TEMP")
+            temp = Path(value) if isinstance(value, str) and value else None
+            observed["exists_during"] = bool(temp and temp.is_dir())
+            observed["policy_parent"] = self.captured["policy_path"].parent
+            if temp is not None and temp.is_dir():
+                if os.name == "nt":
+                    observed["sddl"] = authority_owner_helpers.security_sddl(temp)
+                    observed["owner"] = authority_owner_helpers.owner_sid(temp)
+                else:
+                    info = os.lstat(temp)
+                    observed["mode"] = stat.S_IMODE(info.st_mode)
+                    observed["uid"] = info.st_uid
+            return completed
+
+        with patch.object(
+            tempfile, "gettempdir", return_value=str(canary)
+        ), patch.object(subprocess, "run", probing_child):
+            result = self.renew(
+                policy_path=self.iso_policy,
+                run_build=renewal._run_build,
+                audit=self.events.append,
+            )
+
+        self.assertEqual(result["status"], "renewed", result)
+        dirs = self.captured["build_dirs"]
+        expected = str(observed["policy_parent"])
+        self.assertEqual(dirs, (expected, expected, expected))
+        temp = Path(expected)
+        self.assertEqual(temp, observed["policy_parent"])
+        self.assertTrue(observed["exists_during"])
+        self.assertNotEqual(temp, canary)
+        self.assertFalse(temp.exists())
+        if os.name == "nt":
+            sid = host_config._windows_current_user_sid()
+            self.assertIsNotNone(sid)
+            self.assertEqual(observed["owner"], sid)
+            sddl = str(observed["sddl"])
+            self.assertIn("D:P(", sddl)
+            parsed = [
+                ace.split(";") for ace in re.findall(r"\(([^()]*)\)", sddl)
+            ]
+            user_token = host_config._windows_current_user_sddl_owner()
+            self.assertEqual({fields[5] for fields in parsed}, {user_token, "SY"})
+            self.assertNotIn("WD", [fields[5] for fields in parsed])
+            self.assertTrue(
+                str(temp).lower().startswith(str(self.fixture.local).lower())
+            )
+            self.assertFalse(str(temp).lower().startswith(str(canary).lower()))
+        else:
+            self.assertEqual(observed["mode"], 0o700)
+            self.assertEqual(observed["uid"], os.getuid())
+            self.assertNotEqual(temp, canary)
+
+    def test_a_real_interpreter_reads_its_temp_dir_from_that_environment(
+        self,
+    ) -> None:
+        self.renew_ready()
+        real_run = subprocess.run
+        real_child = self._child_build
+        probe: dict[str, Any] = {}
+
+        def probing_child(command: list[str], **kwargs: object):
+            completed = real_child(command, **kwargs)
+            environment = kwargs.get("env")
+            assert isinstance(environment, dict)
+            if environment.get("TEMP"):
+                probe["completed"] = real_run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import tempfile; print(tempfile.gettempdir())",
+                    ],
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                )
+            return completed
+
+        with patch.object(subprocess, "run", probing_child):
+            result = self.renew(
+                policy_path=self.iso_policy,
+                run_build=renewal._run_build,
+                audit=self.events.append,
+            )
+
+        self.assertEqual(result["status"], "renewed", result)
+        self.assertTrue("completed" in probe, "child TEMP was not set")
+        completed = probe["completed"]
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        reported = os.path.normcase(os.path.abspath(completed.stdout.strip()))
+        policy_directory = os.path.normcase(
+            os.path.abspath(str(self.captured["policy_path"].parent))
+        )
+        self.assertEqual(reported, policy_directory)
+
+    def _run_build_with(self, outcome: str) -> dict[str, Any]:
+        observed: dict[str, Any] = {}
+
+        def child(command: list[str], **kwargs: object):
+            environment = kwargs.get("env")
+            assert isinstance(environment, dict)
+            value = environment.get("TEMP")
+            temp = Path(value) if isinstance(value, str) and value else None
+            observed["temp"] = temp
+            observed["exists_during"] = bool(temp and temp.is_dir())
+            if "--policy" in command:
+                observed["policy_parent"] = Path(
+                    command[command.index("--policy") + 1]
+                ).parent
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(command, 1)
+            code = 0 if outcome == "success" else 3
+            return subprocess.CompletedProcess(command, code, "", "build failed")
+
+        with patch.object(subprocess, "run", child):
+            try:
+                observed["code"] = renewal._run_build(
+                    self.base, policy_bytes=b'{"v": 1}'
+                )
+            except renewal.RenewalRefused as error:
+                observed["reason"] = error.reason
+        temp = observed["temp"]
+        observed["exists_after"] = bool(temp and temp.exists())
+        return observed
+
+    def test_the_private_build_directory_is_removed_on_every_outcome(self) -> None:
+        for outcome, reason in (
+            ("success", None),
+            ("failed", "build_failed"),
+            ("timeout", "build_timeout"),
+        ):
+            with self.subTest(outcome=outcome):
+                observed = self._run_build_with(outcome)
+                self.assertIsNotNone(observed["temp"], "child TEMP was not set")
+                self.assertEqual(observed["temp"], observed["policy_parent"])
+                self.assertTrue(observed["exists_during"])
+                self.assertFalse(observed["exists_after"])
+                if reason is None:
+                    self.assertEqual(observed.get("code"), 0)
+                else:
+                    self.assertEqual(observed.get("reason"), reason)
+
+    def test_a_build_without_policy_bytes_also_gets_the_private_temp(self) -> None:
+        canary = self.base / "shared-temp"
+        canary.mkdir()
+        observed: dict[str, Any] = {}
+
+        def child(command: list[str], **kwargs: object):
+            environment = kwargs.get("env")
+            assert isinstance(environment, dict)
+            value = environment.get("TEMP")
+            temp = Path(value) if isinstance(value, str) and value else None
+            observed["dirs"] = (
+                environment.get("TEMP"),
+                environment.get("TMP"),
+                environment.get("TMPDIR"),
+            )
+            observed["temp"] = temp
+            observed["exists_during"] = bool(temp and temp.is_dir())
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch.object(
+            tempfile, "gettempdir", return_value=str(canary)
+        ), patch.object(subprocess, "run", child):
+            code = renewal._run_build(self.base, policy_bytes=None)
+
+        self.assertEqual(code, 0)
+        dirs = observed["dirs"]
+        self.assertIsNotNone(dirs[0], "child TEMP was not set")
+        self.assertEqual(dirs, (dirs[0], dirs[0], dirs[0]))
+        temp = Path(str(dirs[0]))
+        self.assertTrue(observed["exists_during"])
+        self.assertNotEqual(temp, canary)
+        self.assertFalse(temp.exists())
+
+    def test_a_private_directory_refusal_never_launches_the_builder(self) -> None:
+        for reason in (
+            "policy_temp_not_private",
+            "policy_temp_python_unpatched",
+        ):
+            for policy_bytes in (None, b'{"v": 1}'):
+                with self.subTest(reason=reason, policy_bytes=policy_bytes):
+                    with patch.object(
+                        renewal,
+                        "_private_policy_directory",
+                        side_effect=renewal.RenewalRefused(reason),
+                    ), patch.object(subprocess, "run") as run:
+                        with self.assertRaises(renewal.RenewalRefused) as caught:
+                            renewal._run_build(
+                                self.base, policy_bytes=policy_bytes
+                            )
+                    self.assertEqual(run.call_count, 0)
+                    self.assertEqual(caught.exception.reason, reason)
 
 
 class VerifyRejectionTest(_RenewBase):
@@ -780,8 +1013,9 @@ class PolicyTempGuardTest(_Base):
 
     Round 9 closes the same hole from the other side: a pre-release reports the
     micro of its branch (3.13.0a6 says micro 0), so the micro table alone would
-    admit it although the branch's first fixed build is 3.13.0b1. On Windows,
-    only ``releaselevel == "final"`` is admitted; POSIX still takes anything.
+    admit it although the branch's first fixed build is 3.13.0b1. The decision
+    is by version: 3.13.0a* and 3.12.4 candidates are refused, 3.13.0b1+ and
+    3.14 pre-releases are admitted; POSIX still takes anything.
     """
 
     @contextmanager
@@ -872,11 +1106,18 @@ class PolicyTempGuardTest(_Base):
         self.assertTrue(usable((3, 12, 4, "final"), "nt"))
         self.assertTrue(usable((3, 13, 0, "final"), "nt"))
         self.assertTrue(usable((3, 14, 3, "final"), "nt"))
-        # A pre-release is refused on Windows whatever its micro says: the
-        # branch's fixes are only promised from the final release on.
+        # The decision is by version, not by release level: the 3.13 fix
+        # shipped in 3.13.0b1, so 3.13.0b2 carries it; 3.14 forked after the
+        # fix, so its pre-releases do too. An alpha before the fix still does
+        # not, and 3.12.4 was final-only.
+        self.assertTrue(usable((3, 13, 0, "beta"), "nt"))
+        self.assertTrue(usable((3, 14, 3, "beta"), "nt"))
+        self.assertTrue(usable((3, 14, 0, "alpha"), "nt"))
         self.assertFalse(usable((3, 13, 0, "alpha"), "nt"))
         self.assertFalse(usable((3, 12, 4, "candidate"), "nt"))
-        self.assertFalse(usable((3, 14, 3, "beta"), "nt"))
+        self.assertFalse(usable((3, 11, 10, "candidate"), "nt"))
+        # 3.10.15 received the fix but is below the package floor.
+        self.assertFalse(usable((3, 10, 15, "final"), "nt"))
         # POSIX honours the mode, so the version never enters into it --
         # pre-releases included.
         for releaselevel in ("final", "alpha", "candidate"):

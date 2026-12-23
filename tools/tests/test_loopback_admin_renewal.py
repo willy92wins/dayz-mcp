@@ -192,6 +192,65 @@ class AdminRenewNativeLauncherTest(unittest.TestCase):
                     + " with the exclusive lock free (no live run).",
                 )
 
+    def test_a_manifest_sha_mismatch_does_not_ask_for_a_replace(self) -> None:
+        """(P1) P0-A refused the replace because the active bundle is not the
+        approved one: registering that tree would sign off on an unapproved
+        build, so neither phase may recommend replace-dayz-test-v1."""
+        for phase in ("replace", "cas"):
+            with self.subTest(phase=phase):
+                incomplete = renewal.RenewalIncomplete(
+                    "launcher_manifest_sha_mismatch",
+                    phase=phase,
+                    before="DD" * 32,
+                    after="EE" * 32,
+                    restored=False,
+                    registry_applied=False,
+                )
+                with patch.object(renewal, "renew", side_effect=incomplete):
+                    status, body = self._post(self._body())
+                self.assertEqual(status, 503)
+                self.assertEqual(body["reason"], "launcher_manifest_sha_mismatch")
+                step = body["next_step"]
+                self.assertNotIn("replace-dayz-test-v1", step)
+                self.assertNotIn("The bundle is new", step)
+                self.assertIn("approved", step)
+                self.assertIn("doctor", step)
+                self.assertIn(
+                    "build_native_launcher.py --offline --verify-reproducible", step
+                )
+                self.assertNotRegex(json.dumps(body), _ABSOLUTE_PATH)
+
+    def test_a_restored_previous_bundle_does_not_ask_for_a_replace(self) -> None:
+        incomplete = renewal.RenewalIncomplete(
+            "launcher_registry_injected_failure",
+            phase="replace",
+            before="DD" * 32,
+            after=None,
+            restored=True,
+        )
+        with patch.object(renewal, "renew", side_effect=incomplete):
+            status, body = self._post(self._body())
+        self.assertEqual(status, 503)
+        self.assertIn("previous bundle was restored", body["next_step"])
+        self.assertIn("rerun renew-native", body["next_step"])
+        self.assertNotIn("replace-dayz-test-v1", body["next_step"])
+        self.assertNotIn("The bundle is new", body["next_step"])
+
+    def test_a_row_applied_before_the_failure_does_not_ask_for_a_replace(self) -> None:
+        incomplete = renewal.RenewalIncomplete(
+            "launcher_registry_injected_failure",
+            phase="replace",
+            before="DD" * 32,
+            after="EE" * 32,
+            registry_applied=True,
+        )
+        with patch.object(renewal, "renew", side_effect=incomplete):
+            status, body = self._post(self._body())
+        self.assertEqual(status, 503)
+        self.assertIn("registry row already names the new bundle", body["next_step"])
+        self.assertNotIn("replace-dayz-test-v1", body["next_step"])
+        self.assertNotIn("was restored", body["next_step"])
+
     def test_the_live_profile_does_not_refuse_a_renewal(self) -> None:
         # The live host is exactly the one that needs the renewal.
         self.state.live_profile = True

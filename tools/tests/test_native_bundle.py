@@ -1629,6 +1629,43 @@ class SignerJournalTest(unittest.TestCase):
             )
             self.assertEqual(native_bundle.read_signer_journal(journal), {})
 
+    def test_record_signers_false_defers_the_baseline_until_published(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "bundle"
+            externals = _write_loadable_bundle(root, base / "externals")
+            journal = base / "launcher-signers.json"
+            entry = launcher_registry._create_registry_entry_for_test(
+                "dayz-test-v1", root, "dayz-test-launcher.exe"
+            )
+            with patch.object(
+                native_bundle,
+                "_external_paths",
+                return_value=frozenset(
+                    ntpath.normcase(str(path)) for path in externals
+                ),
+            ), patch.object(
+                native_bundle, "signer_journal_path", return_value=journal
+            ), patch.object(
+                native_bundle, "signer_subject", side_effect=lambda path: None
+            ):
+                with launcher_registry._open_registry_entry_for_test(entry) as opened:
+                    verified = native_bundle.load_verified_bundle(
+                        opened, record_signers=False
+                    )
+            try:
+                self.assertFalse(journal.exists())
+                self.assertTrue(verified.publish_signer_baseline())
+                document = json.loads(journal.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    set(document["entries"]),
+                    {ntpath.normcase(str(path)) for path in externals},
+                )
+                for row in document["entries"].values():
+                    self.assertEqual(row["sealed_sha256"], verified.manifest_sha256)
+            finally:
+                verified.close()
+
 
 if __name__ == "__main__":
     unittest.main()

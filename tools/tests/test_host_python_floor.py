@@ -9,6 +9,7 @@ of the installer.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -199,6 +200,103 @@ class HostPythonSelectorTest(unittest.TestCase):
         self.assertEqual(_run_selector(""), "NONE")
 
 
+class PolicyTempGuardParityTest(unittest.TestCase):
+    """install-mcp.ps1's Test-PolicyTempPythonVersion mirrors _policy_temp_usable_for.
+
+    Both guard the CVE-2024-4030 floor (3.11.10, 3.12.4, 3.13.0b1, 3.14+)
+    and used to agree only by a hand-checked table. Run the PowerShell
+    function on the branch boundaries and pre-release levels and compare
+    every answer with the Python one.
+    """
+
+    _VERSIONS = (
+        (2, 7, 18),
+        (3, 9, 0),
+        (3, 10, 14),
+        (3, 10, 15),
+        (3, 11, 0),
+        (3, 11, 9),
+        (3, 11, 10),
+        (3, 11, 11),
+        (3, 12, 0),
+        (3, 12, 3),
+        (3, 12, 4),
+        (3, 12, 5),
+        (3, 13, 0),
+        (3, 13, 1),
+        (3, 14, 0),
+        (3, 14, 1),
+        (3, 15, 0),
+        (4, 0, 0),
+    )
+    _RELEASE_LEVELS = ("alpha", "beta", "candidate", "final", "unknown")
+
+    def _powershell_answers(self, rows: list[str]) -> dict[str, bool]:
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_file = tmp_path / "matrix.txt"
+            data_file.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            script_file = tmp_path / "parity.ps1"
+            script_file.write_text(
+                _selector_block()
+                + "\n"
+                + f"$rows = Get-Content -LiteralPath '{data_file}'\n"
+                + "foreach ($row in $rows) {\n"
+                + "  $parts = $row.Trim().Split(' ')\n"
+                + "  $version = [version]$parts[0]\n"
+                + "  $result = Test-PolicyTempPythonVersion"
+                + " -Version $version -ReleaseLevel $parts[1]\n"
+                + "  Write-Output (\"$($row.Trim()) $([string]$result)\")\n"
+                + "}\n",
+                encoding="utf-8",
+            )
+            completed = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        if completed.returncode != 0:
+            raise AssertionError(
+                "policy temp parity script failed:\n"
+                f"stdout={completed.stdout!r}\nstderr={completed.stderr!r}"
+            )
+        answers: dict[str, bool] = {}
+        for line in completed.stdout.splitlines():
+            if not line.strip():
+                continue
+            key, value = line.strip().rsplit(" ", 1)
+            answers[key] = value.lower() == "true"
+        return answers
+
+    @slow_test
+    def test_powershell_guard_matches_python_on_the_version_matrix(self) -> None:
+        from dayz_mcp import native_bundle_renewal as renewal
+
+        cases = [
+            (version, release)
+            for version in self._VERSIONS
+            for release in self._RELEASE_LEVELS
+        ]
+        rows = [
+            f"{major}.{minor}.{micro} {release}"
+            for (major, minor, micro), release in cases
+        ]
+        actual = self._powershell_answers(rows)
+        self.assertEqual(set(actual), set(rows))
+        for (version, release), key in zip(cases, rows, strict=True):
+            expected = renewal._policy_temp_usable_for((*version, release), "nt")
+            self.assertEqual(actual[key], expected, key)
+
+
 class HostPythonLiveInterpreterTest(unittest.TestCase):
     @slow_test
     def test_python_installer_refuses_a_below_floor_interpreter(self) -> None:
@@ -257,12 +355,19 @@ class HostPythonLiveInterpreterTest(unittest.TestCase):
                 text=True,
                 check=False,
             )
-        self.assertEqual(
-            completed.returncode,
-            0,
-            f"Resolve-HostPython failed:\n"
-            f"stdout={completed.stdout!r}\nstderr={completed.stderr!r}",
-        )
+        if completed.returncode != 0:
+            # A host whose interpreter is below the renewal policy floor
+            # (3.11.10 / 3.12.4 / 3.13.0b1+; CVE-2024-4030) is refused by
+            # design; there is nothing installable to assert here.
+            self.assertIn("CVE-2024-4030", completed.stderr, completed.stderr)
+            if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+                # Do not let CI lose this coverage silently: the matrix has
+                # to publish an interpreter the renewal accepts.
+                self.fail(
+                    "CI host has no interpreter the renewal accepts: "
+                    f"stdout={completed.stdout!r} stderr={completed.stderr!r}"
+                )
+            self.skipTest("this host has no interpreter the renewal can use")
         exe = completed.stdout.strip()
         self.assertTrue(exe, "Resolve-HostPython printed no path")
         probe = subprocess.run(

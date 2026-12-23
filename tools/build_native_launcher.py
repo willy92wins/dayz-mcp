@@ -1755,7 +1755,9 @@ def _publish_bundle(
     find_holders: _HolderLookup | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
-) -> None:
+    keep_previous: bool = False,
+    verify_copy: bool = True,
+) -> Path | None:
     """Swap a verified staging bundle into ``output`` without renaming across volumes.
 
     Staging lives under %TEMP%, which can be on another drive than the output;
@@ -1781,6 +1783,11 @@ def _publish_bundle(
     its files, with the refusal as its cause. Diagnosis only: nothing is
     stopped or signalled. A copy that cannot be removed is named on the error
     being raised, and the next publish removes it first.
+
+    With ``keep_previous`` the old tree is left in ``.previous`` and its path
+    is returned (``None`` when there was no previous bundle): the caller owns
+    it, so a renewal can put the old bundle back if the registry CAS fails and
+    remove it only after the commit (P0-B).
     """
     if not 0 <= retry_seconds < math.inf:
         raise ValueError("rename_retry_budget")
@@ -1793,16 +1800,19 @@ def _publish_bundle(
     output.parent.mkdir(parents=True, exist_ok=True)
     incoming = output.with_name(output.name + ".incoming")
     previous = output.with_name(output.name + ".previous")
+    rejected = output.with_name(output.name + ".rejected")
     if previous.exists() and not output.exists():
         _replace_when_free(previous, output, retry)
-    for stale in (incoming, previous):
+    for stale in (incoming, previous, rejected):
         if stale.exists():
             _remove_when_free(stale, retry)
     try:
         shutil.copytree(staging, incoming)
-        verify_bundle(incoming, require_receipt=False)
+        if verify_copy:
+            verify_bundle(incoming, require_receipt=False)
         if _artifact_fingerprint(incoming) != fingerprint:
             raise ValueError("final_copy_mismatch")
+        had_output = output.exists()
         _swap_when_free(incoming, output, previous, retry)
     except BaseException as error:
         if incoming.exists():
@@ -1818,6 +1828,8 @@ def _publish_bundle(
                     "the next publish removes it first"
                 )
         raise
+    if previous.exists() and keep_previous and had_output:
+        return previous
     if previous.exists():
         try:
             _remove_when_free(previous, retry)
@@ -1827,6 +1839,72 @@ def _publish_bundle(
                 f"removes {previous} first"
             )
             raise
+    return None
+
+
+def restore_previous_bundle(
+    previous: Path,
+    output: Path,
+    *,
+    retry_seconds: float = _RENAME_RETRY_SECONDS,
+    find_holders: _HolderLookup | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Put the kept previous bundle back at ``output`` and remove the rejected one.
+
+    The inverse of ``_publish_bundle(..., keep_previous=True)`` for the case
+    the registry CAS did not commit: the old bundle returns to the active path
+    so the registry row and the tree stay consistent.
+    """
+    if not 0 <= retry_seconds < math.inf:
+        raise ValueError("rename_retry_budget")
+    retry = _Retry(
+        retry_seconds,
+        _restart_manager_holders if find_holders is None else find_holders,
+        monotonic,
+        sleep,
+    )
+    rejected = output.with_name(output.name + ".rejected")
+    if rejected.exists():
+        _remove_when_free(rejected, retry)
+    if output.exists():
+        _replace_when_free(output, rejected, retry)
+    try:
+        _replace_when_free(previous, output, retry)
+    except BaseException:
+        if rejected.exists() and not output.exists():
+            try:
+                os.replace(rejected, output)
+            except OSError:
+                pass
+        raise
+    if rejected.exists():
+        try:
+            _remove_when_free(rejected, retry)
+        except Exception:
+            # The previous bundle is already back at output; the next publish
+            # removes the rejected tree first.
+            pass
+
+
+def discard_previous_bundle(
+    previous: Path,
+    *,
+    retry_seconds: float = _RENAME_RETRY_SECONDS,
+    find_holders: _HolderLookup | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Remove a kept previous tree once the registry commit succeeded."""
+    retry = _Retry(
+        retry_seconds,
+        _restart_manager_holders if find_holders is None else find_holders,
+        monotonic,
+        sleep,
+    )
+    if previous.exists():
+        _remove_when_free(previous, retry)
 
 
 def verify_reproducibility_receipt(

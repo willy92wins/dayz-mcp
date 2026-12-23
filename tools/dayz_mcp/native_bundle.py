@@ -1139,6 +1139,29 @@ class VerifiedNativeBundle:
     # Tools-relative AddonBuilder directory sealed in the manifest, POSIX
     # form ("Bin/AddonBuilder" by default). Never from the environment.
     addon_builder_dir: str = "Bin/AddonBuilder"
+    # Deferred signer-baseline publication: a registry transition validates
+    # the candidate before its row is committed, so it loads with
+    # record_signers=False and calls publish_signer_baseline() only once the
+    # row is confirmed. Loading normally records at the end of the load.
+    signer_externals: tuple[str, ...] = ()
+    signer_journal_target: Path | None = None
+
+    def publish_signer_baseline(self) -> bool:
+        """Record this manifest's external signers; True only when it wrote.
+
+        Best effort by contract, like the load-time refresh: the journal never
+        decides whether a bundle loads or a row commits.
+        """
+        if self.signer_journal_target is None:
+            return False
+        try:
+            return refresh_signer_journal(
+                self.manifest_sha256,
+                self.signer_externals,
+                path=self.signer_journal_target,
+            )
+        except Exception:
+            return False
 
     def validated_worker_runtime(self, mod: str, dev_root: str):
         """The runtime already verified with the bundle. Does not reopen a file."""
@@ -1769,6 +1792,13 @@ def _verify_app(stream: BinaryIO, source_bytes: dict[str, bytes]) -> None:
 def load_verified_bundle(
     opened_launcher: object, *, record_signers: bool = True
 ) -> VerifiedNativeBundle:
+    """Verify the opened bundle and (by default) record its signer baseline.
+
+    ``record_signers=False`` defers that write: the caller gets the data on the
+    returned bundle and calls ``publish_signer_baseline()`` once the registry
+    row naming this manifest is committed. A candidate validated before a CAS
+    that then fails must not overwrite the baseline of the restored bundle.
+    """
     if os.name != "nt" and type(opened_launcher).__name__ == "LinuxOpenedLauncher":
         # No signed PE outside Windows: launcher_registry opened the installed
         # Linux bundle (same app.pyz and policy documents); linux_launcher
@@ -2035,14 +2065,18 @@ def load_verified_bundle(
         # effort by contract: the journal never decides whether a bundle loads.
         # One journal per tools tree (1213): the row belongs to THIS tree's
         # manifest, so a refresh must never land in the shared global journal.
+        externals = tuple(
+            str(item["path"]) for item in entries if item["kind"] == "external"
+        )
+        journal_target = signer_journal_path(launcher_tools_root(root))
         # record_signers=False is the strictly read-only probe (setup): it
         # verifies the same closure and writes nothing.
         if record_signers:
             try:
                 refresh_signer_journal(
                     manifest_sha256,
-                    [str(item["path"]) for item in entries if item["kind"] == "external"],
-                    path=signer_journal_path(launcher_tools_root(root)),
+                    externals,
+                    path=journal_target,
                 )
             except Exception:
                 pass
@@ -2053,6 +2087,8 @@ def load_verified_bundle(
             streams,
             worker_runtime_document,
             addon_builder_dir_posix(sealed_addon_builder_dir),
+            externals,
+            journal_target,
         )
     except BaseException:
         while streams:

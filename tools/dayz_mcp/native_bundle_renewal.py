@@ -26,6 +26,7 @@ Surfaces, in order of who can use them:
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import inspect
 import io
@@ -39,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import warnings
 import zipfile
 from collections.abc import Callable, Iterable, Iterator
@@ -74,16 +76,25 @@ _POLICY_ENV = "DAYZ_MCP_LAUNCHER_POLICY"
 # The private directory the verified policy bytes are written to for the child
 # build: under the per-user temp root, 0o700, removed before renew() returns.
 _POLICY_TEMP_PREFIX = "dayz-mcp-policy-"
-# CVE-2024-4030: on Windows before these micro releases, ``os.mkdir`` and
+# CVE-2024-4030: on Windows before these builds, ``os.mkdir`` and
 # ``tempfile.mkdtemp`` ignore the mode argument and the new directory inherits
 # the parent's ACL -- so the "private" tree holding the verified policy bytes
 # would be readable by every account the temp root grants. A vulnerable
-# interpreter is refused before anything is created (r8). A pre-release build
-# is refused too, whatever its micro says: 3.13.0a6 reports micro 0, and the
-# fix for that branch (and every branch after it) is only promised in a final
-# release from the named one on (r9).
-_POLICY_TEMP_MODE_FIXED_IN = {(3, 11): 10, (3, 12): 4}
+# interpreter is refused before anything is created (r8). The floors are by
+# version (see _policy_temp_usable_for): 3.11.10, 3.12.4, 3.13.0b1 (the first
+# fixed build of that branch; 3.13.0a6 is refused) and every 3.14+ release.
+# 3.10.15 is patched but below the package floor.
 _POLICY_TEMP_UNPATCHED = "policy_temp_python_unpatched"
+# The policy temp tree could not be proved private (DACL, owner, mode or uid):
+# nothing inside it was created or used.
+_POLICY_TEMP_NOT_PRIVATE = "policy_temp_not_private"
+_POLICY_TEMP_ROOT_PREFIX = "dayz-mcp-policy-root-"
+_POLICY_TEMP_ROOT_NAME = "launcher-policy-temp"
+_ERROR_ALREADY_EXISTS = 183
+_SE_FILE_OBJECT = 1
+_OWNER_SECURITY_INFORMATION = 0x00000001
+_DACL_SECURITY_INFORMATION = 0x00000004
+_SDDL_REVISION_1 = 1
 # The tree is removed before renew() returns; a removal that fails this many
 # times is reported by a bare token and never decides the renewal.
 _PRIVATE_DIRECTORY_CLEANUP_ATTEMPTS = 3
@@ -129,6 +140,14 @@ class RenewalIncomplete(RuntimeError):
     The one state that needs intervention: the bundle on disk is the new one and
     the registry still describes the old row. ``before`` is the registry sha the
     CAS expected, ``after`` the sha actually found.
+
+    ``restored`` is True when the failed replace put the previous bundle back:
+    the registry still names that previous row too, so the state is coherent and
+    no replace command applies. ``registry_applied`` is True when the replace
+    failed after the row was applied (e.g. writing ``committed.json``): the
+    candidate is kept active because the registry names it, and restoring the
+    old tree would only trigger ``launcher_root_identity_drift`` at the next
+    start.
     """
 
     def __init__(
@@ -139,6 +158,8 @@ class RenewalIncomplete(RuntimeError):
         before: str | None,
         after: str | None,
         drifted: Iterable[dict[str, object]] = (),
+        restored: bool = False,
+        registry_applied: bool = False,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
@@ -146,6 +167,8 @@ class RenewalIncomplete(RuntimeError):
         self.before = before
         self.after = after
         self.drifted = list(drifted)
+        self.restored = restored
+        self.registry_applied = registry_applied
 
 
 # --------------------------------------------------------------------------
@@ -601,25 +624,18 @@ def _policy_handle_attributes(handle: Any) -> dict[str, object] | None:
     }
 
 
-def _policy_stream(handle: Any) -> BinaryIO:
-    """A Python stream over the SAME handle; the descriptor takes ownership."""
-    import msvcrt
-
-    descriptor = msvcrt.open_osfhandle(
-        int(handle), os.O_RDONLY | os.O_BINARY  # type: ignore[attr-defined]
-    )
-    try:
-        return os.fdopen(descriptor, "rb")
-    except BaseException:
-        os.close(descriptor)
-        raise
+def _policy_stream(descriptor: int) -> BinaryIO:
+    """A Python stream over an open descriptor: the stream owns it from here."""
+    return os.fdopen(descriptor, "rb")
 
 
 def _read_policy_bytes_windows(path: Path) -> bytes:
     """The policy's bytes, from the handle whose attributes were just checked."""
     from dayz_mcp import win32_fileinfo
 
-    handle = _open_policy_handle(path)
+    handle: Any = _open_policy_handle(path)
+    descriptor: int | None = None
+    stream: BinaryIO | None = None
     try:
         attributes = _policy_handle_attributes(handle)
         if (
@@ -632,14 +648,35 @@ def _read_policy_bytes_windows(path: Path) -> bytes:
             != win32_fileinfo.FILE_TYPE_DISK
         ):
             raise ValueError("policy_source_not_regular")
-        stream = _policy_stream(handle)
+        descriptor = _take_policy_descriptor(handle)
+        handle = None
+        stream = _policy_stream(descriptor)
+        descriptor = None
     except BaseException:
-        _policy_kernel32().CloseHandle(handle)
+        if descriptor is not None:
+            os.close(descriptor)
+        elif handle is not None:
+            # Only a HANDLE that never became a CRT descriptor is closed here.
+            _policy_kernel32().CloseHandle(handle)
         raise
     try:
         return native_bundle._read_bounded(stream, _MAX_POLICY_BYTES)
     finally:
         stream.close()
+
+
+def _take_policy_descriptor(handle: Any) -> int:
+    """Hand the HANDLE to the CRT; from the return on, the fd is the one owner.
+
+    ``open_osfhandle`` transfers ownership: closing the descriptor (directly or
+    through its stream) closes the HANDLE. The caller must not CloseHandle the
+    original value afterwards, or a failed ``fdopen`` used to close it twice.
+    """
+    import msvcrt
+
+    return msvcrt.open_osfhandle(
+        int(handle), os.O_RDONLY | os.O_BINARY  # type: ignore[attr-defined]
+    )
 
 
 def _read_policy_bytes(path: Path) -> bytes:
@@ -1205,10 +1242,12 @@ def _policy_temp_usable_for(
     it inherits. Where the primitive cannot make the tree private, the tree is
     not made at all: no fallback, and the build is never launched.
 
-    A pre-release is refused on Windows regardless of its micro. 3.13.0a6
-    reports micro 0 and an empty fix table would admit it, yet the PSF places
-    the first fix of that branch in 3.13.0b1, and no alpha is promised any of
-    it. Only ``releaselevel == "final"`` is a version the table can speak for.
+    The decision is by version, not by release level alone: the fix for the
+    3.13 branch shipped in 3.13.0b1, so 3.13.0b2 and later pre-releases carry
+    it, while 3.13.0a6 (micro 0) does not. The branches and their first fixed
+    build are the table below. 3.14 forked after the fix, so every 3.14
+    release (pre-releases included) is sound. 3.10.15 also received the fix
+    but is below the package's 3.11 floor, so it stays refused.
 
     POSIX honours the mode, so it is always usable there, pre-releases
     included. Pure: both inputs are named, which is what lets the tests ask
@@ -1217,35 +1256,346 @@ def _policy_temp_usable_for(
     if platform != "nt":
         return True
     major, minor, micro, releaselevel = version_info
-    if releaselevel != "final":
+    if major > 3 or (major == 3 and minor > 14):
+        return True
+    if major != 3 or minor < 11:
         return False
-    if (major, minor) < (3, 11):
+    rank = {"alpha": 0, "beta": 1, "candidate": 2, "final": 3}.get(releaselevel)
+    if rank is None:
         return False
-    fixed_in = _POLICY_TEMP_MODE_FIXED_IN.get((major, minor), 0)
-    return micro >= fixed_in
+    floor_micro, floor_rank = {
+        (3, 11): (10, 3),
+        (3, 12): (4, 3),
+        (3, 13): (0, 1),
+        (3, 14): (0, 0),
+    }[(major, minor)]
+    if micro != floor_micro:
+        return micro > floor_micro
+    return rank >= floor_rank
+
+
+_POLICY_WIN32: Any = None
+
+
+class _PolicyWin32Api:
+    """advapi32/kernel32 prototypes used only for the private policy tree."""
+
+    def __init__(self) -> None:
+        from ctypes import wintypes
+
+        advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.ULONG),
+        )
+        advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = (
+            wintypes.BOOL
+        )
+        advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = (
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.ULONG),
+        )
+        advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = (
+            wintypes.BOOL
+        )
+        advapi.GetNamedSecurityInfoW.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        advapi.GetNamedSecurityInfoW.restype = wintypes.DWORD
+
+        class _SecurityAttributes(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        kernel.CreateDirectoryW.argtypes = (
+            wintypes.LPCWSTR,
+            ctypes.POINTER(_SecurityAttributes),
+        )
+        kernel.CreateDirectoryW.restype = wintypes.BOOL
+        kernel.LocalFree.argtypes = (wintypes.HLOCAL,)
+        kernel.LocalFree.restype = wintypes.HLOCAL
+        self.advapi = advapi
+        self.kernel = kernel
+        self.SecurityAttributes = _SecurityAttributes
+
+
+def _policy_win32() -> _PolicyWin32Api:
+    global _POLICY_WIN32
+    if _POLICY_WIN32 is None:
+        _POLICY_WIN32 = _PolicyWin32Api()
+    return _POLICY_WIN32
+
+
+def _windows_descriptor_text(descriptor: Any) -> str | None:
+    api = _policy_win32()
+    text = ctypes.c_void_p()
+    if not api.advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        descriptor,
+        _SDDL_REVISION_1,
+        _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+        ctypes.byref(text),
+        None,
+    ) or not text.value:
+        return None
+    try:
+        return ctypes.wstring_at(text.value)
+    finally:
+        api.kernel.LocalFree(text)
+
+
+def _windows_policy_directory_sddl() -> str | None:
+    """Canonical SDDL: current user owner, protected user+SYSTEM DACL.
+
+    The owner is spelled explicitly (``O:<TokenUser SID>``): without it an
+    elevated token creates the directory owned by Administrators, which the
+    check below refuses. The canonical form is the round trip through the
+    security-descriptor APIs, so verification compares like with like.
+    """
+    from dayz_mcp import host_config
+
+    sid = host_config._windows_current_user_sid()
+    if not sid:
+        return None
+    raw = f"O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"
+    api = _policy_win32()
+    descriptor = ctypes.c_void_p()
+    if not api.advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        raw, _SDDL_REVISION_1, ctypes.byref(descriptor), None
+    ) or not descriptor.value:
+        return None
+    try:
+        return _windows_descriptor_text(descriptor)
+    finally:
+        api.kernel.LocalFree(descriptor)
+
+
+def _windows_path_sddl(path: Path) -> str | None:
+    api = _policy_win32()
+    descriptor = ctypes.c_void_p()
+    code = api.advapi.GetNamedSecurityInfoW(
+        str(path),
+        _SE_FILE_OBJECT,
+        _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+        None,
+        None,
+        None,
+        None,
+        ctypes.byref(descriptor),
+    )
+    if code != 0 or not descriptor.value:
+        return None
+    try:
+        return _windows_descriptor_text(descriptor)
+    finally:
+        api.kernel.LocalFree(descriptor)
+
+
+def _windows_policy_directory_private(path: Path) -> bool:
+    """Independent read: owner, protected DACL and every ACE match exactly."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or _is_reparse(info):
+        return False
+    expected = _windows_policy_directory_sddl()
+    if expected is None:
+        return False
+    try:
+        actual = _windows_path_sddl(path)
+    except OSError:
+        return False
+    return actual is not None and actual == expected
+
+
+def _windows_create_policy_directory(path: Path, sddl: str) -> str:
+    """CreateDirectoryW with the explicit SD; distinguish creation/collision."""
+    api = _policy_win32()
+    descriptor = ctypes.c_void_p()
+    if not api.advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, _SDDL_REVISION_1, ctypes.byref(descriptor), None
+    ) or not descriptor.value:
+        raise OSError("policy_directory_acl_unavailable")
+    try:
+        attributes = api.SecurityAttributes(
+            ctypes.sizeof(api.SecurityAttributes), descriptor, False
+        )
+        if api.kernel.CreateDirectoryW(str(path), ctypes.byref(attributes)):
+            return "created"
+        error = ctypes.get_last_error()
+        if error == _ERROR_ALREADY_EXISTS:
+            return "exists"
+        raise OSError(error, "policy_directory_create_failed")
+    finally:
+        api.kernel.LocalFree(descriptor)
+
+
+def _confirm_removed(path: Path) -> bool:
+    """Clean a tree this call created and confirm it is gone before refusing."""
+    for _attempt in range(_PRIVATE_DIRECTORY_CLEANUP_ATTEMPTS):
+        try:
+            shutil.rmtree(path)
+        except Exception:
+            pass
+        try:
+            if _private_directory_gone(path):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _policy_temp_refusal(created_path: Path | None) -> RenewalRefused:
+    if created_path is not None and not _confirm_removed(created_path):
+        # The tree was ours and could not be confirmed gone: say that, never
+        # the path, and never claim policy_temp_not_private with a leftover.
+        return RenewalRefused(_PRIVATE_DIRECTORY_CLEANUP_TOKEN)
+    return RenewalRefused(_POLICY_TEMP_NOT_PRIVATE)
+
+
+def _windows_private_policy_directory() -> Path:
+    sddl = _windows_policy_directory_sddl()
+    if sddl is None:
+        raise RenewalRefused(_POLICY_TEMP_NOT_PRIVATE)
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        raise RenewalRefused(_POLICY_TEMP_NOT_PRIVATE)
+    root = Path(local) / "DayZ_MCP" / _POLICY_TEMP_ROOT_NAME
+    try:
+        root.parent.mkdir(parents=True, exist_ok=True)
+        outcome = _windows_create_policy_directory(root, sddl)
+    except OSError:
+        raise RenewalRefused(_POLICY_TEMP_NOT_PRIVATE) from None
+    created_root = outcome == "created"
+    # The creation is registered (created_root) before its verification: any
+    # failure below cleans what we made and confirms it gone.
+    try:
+        root_ok = _windows_policy_directory_private(root)
+    except OSError:
+        root_ok = False
+    if not root_ok:
+        raise _policy_temp_refusal(root if created_root else None)
+    for _attempt in range(8):
+        directory = root / f"{_POLICY_TEMP_PREFIX}{uuid.uuid4().hex}"
+        try:
+            result = _windows_create_policy_directory(directory, sddl)
+        except OSError:
+            raise _policy_temp_refusal(None) from None
+        if result != "created":
+            # A name collision is retried with another name; an existing entry
+            # is never adopted or chmodded into trust.
+            continue
+        try:
+            private = _windows_policy_directory_private(directory)
+        except OSError:
+            private = False
+        if private:
+            return directory
+        raise _policy_temp_refusal(directory)
+    raise RenewalRefused(_POLICY_TEMP_NOT_PRIVATE)
+
+
+def _posix_policy_root() -> Path:
+    uid = os.getuid()  # type: ignore[attr-defined]
+    return Path(tempfile.gettempdir()) / f"{_POLICY_TEMP_ROOT_PREFIX}{uid}"
+
+
+def _posix_policy_directory_private(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and (int(info.st_mode) & 0o777) == 0o700
+        and int(info.st_uid) == os.getuid()  # type: ignore[attr-defined]
+    )
+
+
+def _posix_private_policy_directory() -> Path:
+    root = _posix_policy_root()
+    created = False
+    try:
+        os.mkdir(root, 0o700)
+        created = True
+    except FileExistsError:
+        # Another run created it between the kernel's check and ours: accept
+        # only after the same lstat validation as a root we made ourselves.
+        pass
+    except OSError:
+        raise _policy_temp_refusal(None) from None
+    if created:
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            raise _policy_temp_refusal(root) from None
+    try:
+        root_ok = _posix_policy_directory_private(root)
+    except OSError:
+        root_ok = False
+    if not root_ok:
+        raise _policy_temp_refusal(root if created else None)
+    try:
+        directory = Path(
+            tempfile.mkdtemp(prefix=_POLICY_TEMP_PREFIX, dir=str(root))
+        )
+    except OSError:
+        raise RenewalRefused(_POLICY_TEMP_NOT_PRIVATE) from None
+    try:
+        os.chmod(directory, 0o700)
+        private = _posix_policy_directory_private(directory)
+    except OSError:
+        private = False
+    if private:
+        return directory
+    raise _policy_temp_refusal(directory)
 
 
 def _private_policy_directory() -> Path:
-    """A private temp directory for the bytes the build must seal.
+    """A private directory for the bytes the build must seal, proved private.
 
-    ``tempfile.mkdtemp`` is this project's private-directory primitive
-    (session_handoff.carrier_path): 0o700 on POSIX, and on Windows it is private
-    because the temp root is per-user and the ACL that gets inherited is that
-    user's -- the mode argument is ignored there, which is only sound once the
-    interpreter carries the CVE-2024-4030 fix. A vulnerable one refuses the
-    renewal here, before anything is created. The name is random; the file
-    inside it is made with ``mkstemp`` (O_EXCL, 0o600).
+    Windows: the per-run directory is created with an explicit security
+    descriptor under ``%LOCALAPPDATA%\\DayZ_MCP\\launcher-policy-temp`` (never
+    the possibly shared %TEMP% base): owner is the current user's SID and the
+    DACL is protected, granting full control only to that SID and SYSTEM.
+    Creation and verification use different questions -- CreateDirectoryW with
+    the SD, then GetNamedSecurityInfoW whose canonical SDDL must match exactly
+    (an extra ACE, a different owner or a non-protected DACL is
+    ``policy_temp_not_private``). ERROR_ALREADY_EXISTS is a collision, never
+    success: a run name is retried, the shared root is accepted only after the
+    same verification. Every created tree is cleaned and confirmed absent
+    before a refusal token is emitted.
+
+    POSIX: a per-uid 0o700 root under the temp dir; a concurrent first use
+    that loses the mkdir race is accepted only after lstat proves directory,
+    mode 0o700 and the current uid. The run directory is ``mkdtemp(dir=root)``
+    and is re-checked the same way.
+
+    A vulnerable interpreter (CVE-2024-4030) still refuses before anything is
+    created. The policy file inside is made with ``mkstemp`` and inherits only
+    the private directory's DACL (Windows) or 0o600 on POSIX.
     """
     if not _policy_temp_usable():
         raise RenewalRefused(_POLICY_TEMP_UNPATCHED)
-    directory = Path(tempfile.mkdtemp(prefix=_POLICY_TEMP_PREFIX))
-    if os.name != "nt":
-        try:
-            os.chmod(directory, 0o700)
-        except OSError:
-            _discard_private_directory(directory)
-            raise
-    return directory
+    if os.name == "nt":
+        return _windows_private_policy_directory()
+    return _posix_private_policy_directory()
 
 
 def _write_private_policy(directory: Path, raw: bytes) -> Path:
@@ -1365,19 +1715,25 @@ def _run_build(
     python: str | None = None,
     policy_path: str | os.PathLike[str] | None = None,
     policy_bytes: bytes | None = None,
+    output: Path | None = None,
 ) -> int:
     """Run the real builder offline and reproducibly, in a subprocess.
 
     Same order docs/INSTALL.md documents for a human, with isolation and a timeout.
-    The output it publishes is the canonical bundle of that tools tree, and a
-    failed build leaves the previous bundle intact (_publish_bundle).
+    With no ``output`` the builder publishes the canonical bundle of that tools
+    tree and a failed build leaves the previous bundle intact (_publish_bundle).
+    With ``output`` (the renewal's staging build, P0-B) the candidate is built
+    and verified in that fresh directory and the active bundle is never
+    touched: the parent verifies the candidate before publishing it itself.
 
     ``policy_bytes`` are the bytes ``classify`` read and verified. When they are
     given, they are written to a private temp file and THAT is what ``--policy``
     names: the child seals exactly the document the parent compared and never
     reopens a path the operator could have edited after the comparison (1213 r6
     P1). The temp tree is removed in a ``finally``, whatever the build did, and
-    its path is never put in a result or an audit event.
+    its path is never put in a result or an audit event. Every build runs with
+    TEMP, TMP and TMPDIR pointed at that same private directory, so the
+    builder's own temp files never land in the shared temp directory.
     """
     tools = Path(tools_root)
     entry = tools / "build_native_launcher.py"
@@ -1398,12 +1754,19 @@ def _run_build(
         "--offline",
         "--verify-reproducible",
     ]
+    if output is not None:
+        command.extend(["--output", str(output)])
     private_directory: Path | None = None
     try:
+        private_directory = _private_policy_directory()
+        # tempfile.gettempdir() looks at TMPDIR first, then TEMP, then TMP.
+        private_temp = str(private_directory)
+        environment["TEMP"] = private_temp
+        environment["TMP"] = private_temp
+        environment["TMPDIR"] = private_temp
         if policy_bytes is None:
             policy_argument = _build_policy_path(policy_path)
         else:
-            private_directory = _private_policy_directory()
             policy_argument = str(
                 _write_private_policy(private_directory, policy_bytes)
             )
@@ -1591,13 +1954,16 @@ def _verify_published_closure(
     journal: dict[str, dict[str, object]],
     signer: Callable[[str], str | None],
     policy_documents: tuple[str, str] | None = None,
-) -> str | None:
+) -> tuple[str | None, str | None]:
     """What the build sealed must be exactly what classify() approved.
 
-    The build takes 15-60 s and seals whatever is on disk when it reads it, so
-    the window between classify() and the build is real. A refusal token here
-    aborts before the replace and before the signer journal is refreshed: the
-    registry keeps the old row and nothing is installed.
+    Returns ``(refusal_token, published_manifest_sha256)``: the token is
+    ``None`` only when the verified closure is the approved one, and the sha
+    is the hash of the manifest that was verified, which the replace pins
+    (P0-A). The build takes 15-60 s and seals whatever is on disk when it
+    reads it, so the window between classify() and the build is real. A
+    refusal token here aborts before the replace and before the signer journal
+    is refreshed: the registry keeps the old row and nothing is installed.
 
     ``policy_documents`` is what classify derived from a single read of the
     policy; the published manifest must seal exactly those bytes. Without it a
@@ -1606,14 +1972,14 @@ def _verify_published_closure(
     """
     token = "build_sealed_unapproved_externals"
     if approved is None:
-        return token
+        return token, None
     try:
-        published, _published_sha = _read_manifest(bundle)
+        published, published_sha = _read_manifest(bundle)
         published_digests = _external_digests(published)
     except RenewalRefused:
-        return token
+        return token, None
     if published_digests != approved:
-        return token
+        return token, None
     if policy_documents is not None:
         request_sha, runtime_sha = policy_documents
         if (
@@ -1622,27 +1988,106 @@ def _verify_published_closure(
         ):
             # The documents the child sealed are not the ones the parent
             # compared: the policy file moved under the build.
-            return "build_sealed_unapproved_policy"
+            return "build_sealed_unapproved_policy", None
     for item in drifted:
         path = str(item["path"])
         if PureWindowsPath(path).suffix.lower() not in _PE_SUFFIXES:
             continue
         row = journal.get(ntpath.normcase(path))
         if not isinstance(row, dict) or row.get("sealed_sha256") != manifest_sha256:
-            return token
+            return token, None
         try:
             now = signer(path)
         except Exception:
-            return token
+            return token, None
         if now != row.get("subject"):
-            return token
-    return None
+            return token, None
+    return None, published_sha
 
 
 def _error_token(error: BaseException) -> str:
     """A bare identifier for the wire; the local text stays in the audit."""
     text = str(error)
     return text if text and text.isascii() and text.isidentifier() else "replace_failed"
+
+
+def _registry_row(registry: Path) -> dict[str, object] | None:
+    """The dayz-test-v1 row of the registry, or None when there is none to read."""
+    try:
+        raw, _identity = _updater._read_pinned(registry)
+        entries = _updater.launcher_registry._parse_launcher_registry(
+            raw.decode("utf-8")
+        )
+    except Exception:
+        return None
+    for item in entries:
+        if item.get("id") == "dayz-test-v1":
+            return item
+    return None
+
+
+def _row_names_tree(row: dict[str, object], tree: Path, *, with_root: bool) -> bool:
+    """Whether ``row`` is the row that installing ``tree`` would register.
+
+    The row stores the root's identity and the launcher's digest, so it names
+    the tree that was there, not a path: another directory moved to the root
+    path no longer matches. ``with_root`` also compares the root path, which
+    only the tree sitting at that path matches.
+    """
+    try:
+        expected = _updater.launcher_registry._create_registry_entry_for_test(
+            "dayz-test-v1", tree, str(row.get("relative_path"))
+        )
+    except Exception:
+        return False
+    keys = ("id", "root_file_id", "relative_path", "sha256")
+    if with_root:
+        keys += ("root",)
+    return all(row.get(key) == expected.get(key) for key in keys)
+
+
+def _recover_interrupted_publish(bundle: Path, registry: Path) -> bool:
+    """Undo a publish that stopped before the registry row named it (P0-B).
+
+    renew() keeps the old bundle in ``.previous`` until the replace commits,
+    but a process killed in between leaves the candidate at the active path
+    and the registry naming the tree in ``.previous``: the next start refuses
+    the row (``launcher_root_identity_drift``) and classify() of the candidate
+    answers already_fresh, so neither the launch nor the renewal recovers on
+    its own. Under the registry lock of renew(), before classify(): put the
+    tree the registry still names back at the active path. A registry that
+    already names the active tree has nothing to undo, and its ``.previous``
+    is what a committed renewal left behind: it is removed.
+    """
+    previous = bundle.with_name(bundle.name + ".previous")
+    if not previous.is_dir():
+        return False
+    row = _registry_row(registry)
+    if row is None:
+        return False
+    import build_native_launcher as builder
+
+    if _row_names_tree(row, bundle, with_root=True):
+        try:
+            builder.discard_previous_bundle(previous)
+        except Exception:
+            pass
+        return False
+    if not _row_names_tree(row, previous, with_root=False):
+        return False
+    try:
+        builder.restore_previous_bundle(previous, bundle)
+    except Exception as error:
+        # Continuing to classify() would read the unregistered candidate as
+        # already_fresh while launches stay broken.
+        if _is_bundle_in_use(error):
+            raise RenewalRefused(
+                "bundle_in_use", detail=str(error)[:512]
+            ) from error
+        raise RenewalRefused(
+            "recovery_failed", detail=type(error).__name__
+        ) from error
+    return True
 
 
 def renew(
@@ -1772,6 +2217,8 @@ def renew(
         AbstractContextManager[object],
         acquire(exclusive=True, path=lock, deadline_s=LOCK_DEADLINE_S),
     ):
+        if not dry_run:
+            _recover_interrupted_publish(bundle, registry)
         before_raw, _before_identity = _updater._read_pinned(registry)
         registry_before = _updater._sha256(before_raw)
         verdict = classify_now(registry_before)
@@ -1867,31 +2314,93 @@ def renew(
         manifest = _read_manifest(bundle)[0]
         started = clock()
         build_exit: int | None = None
+        builder: Any = None
+        staging_root: Path | None = None
+        published_previous: Path | None = None
         try:
-            # The child seals exactly the policy the parent compared: the bytes
-            # of the one read, through a private temp file (1213 r6 P1). A seam
-            # written against the older contract still works -- the keyword is
-            # only sent to a callable that names it, and one that names only
-            # ``policy_path`` keeps receiving the resolved path.
-            build_kwargs: dict[str, Any] = {"manifest": manifest}
-            if approved_policy_bytes is not None and _accepts_keyword(
-                build_fn, "policy_bytes"
-            ):
-                build_kwargs["policy_bytes"] = approved_policy_bytes
-            elif explicit_policy is not None and _accepts_keyword(
-                build_fn, "policy_path"
-            ):
-                build_kwargs["policy_path"] = str(explicit_policy)
-            build_exit = int(build_fn(tools, **build_kwargs))
-        except Exception as error:
-            duration = clock() - started
-            if _is_bundle_in_use(error):
+            staging: Path | None = None
+            try:
+                # The child seals exactly the policy the parent compared: the bytes
+                # of the one read, through a private temp file (1213 r6 P1). A seam
+                # written against the older contract still works -- the keyword is
+                # only sent to a callable that names it, and one that names only
+                # ``policy_path`` keeps receiving the resolved path.
+                build_kwargs: dict[str, Any] = {"manifest": manifest}
+                if approved_policy_bytes is not None and _accepts_keyword(
+                    build_fn, "policy_bytes"
+                ):
+                    build_kwargs["policy_bytes"] = approved_policy_bytes
+                elif explicit_policy is not None and _accepts_keyword(
+                    build_fn, "policy_path"
+                ):
+                    build_kwargs["policy_path"] = str(explicit_policy)
+                if _accepts_keyword(build_fn, "output"):
+                    # P0-B: build the candidate in a fresh staging directory. The
+                    # active bundle is not touched until the candidate passed the
+                    # verify below, so a rejection (phase=verify) leaves the last
+                    # valid bundle in place.
+                    # P1-A (ronda 3): the candidate carries request-policy.json,
+                    # worker-runtime.json and the bundle itself; it must never be
+                    # built under the shared %TEMP%/tmp. Use the same verified
+                    # private directory the policy bytes use: LOCALAPPDATA with a
+                    # protected user+SYSTEM DACL on Windows (never inheriting
+                    # %TEMP%'s ACL), a 0o700 per-uid root on POSIX.
+                    import build_native_launcher as builder
+
+                    staging_root = _private_policy_directory()
+                    staging = staging_root / bundle.name
+                    build_kwargs["output"] = staging
+                build_exit = int(build_fn(tools, **build_kwargs))
+                if staging is not None and not staging.is_dir():
+                    raise RenewalRefused(
+                        "build_failed", detail="build_output_missing"
+                    )
+            except Exception as error:
+                duration = clock() - started
+                if _is_bundle_in_use(error):
+                    _note_failure(manifest_before, clock())
+                    audit_fn(
+                        _audit_event(
+                            "refused",
+                            reason="bundle_in_use",
+                            detail=str(error)[:512],
+                            verdict=verdict,
+                            manifest_before=manifest_before,
+                            registry_before=registry_before,
+                            duration_s=duration,
+                        )
+                    )
+                    raise RenewalRefused(
+                        "bundle_in_use",  # type: ignore[arg-type]
+                        drifted=drifted,
+                        detail=str(error)[:512],
+                        policy=published_policy,
+                    ) from error
+                if isinstance(error, RenewalRefused):
+                    _note_failure(manifest_before, clock())
+                    audit_fn(
+                        _audit_event(
+                            "failed",
+                            reason=error.reason,
+                            detail=error.detail,
+                            verdict=verdict,
+                            manifest_before=manifest_before,
+                            registry_before=registry_before,
+                            duration_s=duration,
+                        )
+                    )
+                    if error.policy is None and include_policy:
+                        # The build named a token, not the compared policy: the
+                        # operator still gets the document the parent checked -- but
+                        # only an operator asked for it (1213 r3).
+                        error.policy = policy_report
+                    raise
                 _note_failure(manifest_before, clock())
                 audit_fn(
                     _audit_event(
-                        "refused",
-                        reason="bundle_in_use",
-                        detail=str(error)[:512],
+                        "failed",
+                        reason="build_failed",
+                        detail=type(error).__name__,
                         verdict=verdict,
                         manifest_before=manifest_before,
                         registry_before=registry_before,
@@ -1899,182 +2408,347 @@ def renew(
                     )
                 )
                 raise RenewalRefused(
-                    "bundle_in_use",  # type: ignore[arg-type]
+                    "build_failed",  # type: ignore[arg-type]
                     drifted=drifted,
-                    detail=str(error)[:512],
+                    detail=type(error).__name__,
                     policy=published_policy,
                 ) from error
-            if isinstance(error, RenewalRefused):
-                _note_failure(manifest_before, clock())
+
+            candidate = staging if staging is not None else bundle
+            verify_reason, approved_manifest_sha = _verify_published_closure(
+                candidate,
+                _approved_digests(manifest, drifted),
+                manifest_sha256=manifest_before,
+                drifted=drifted,
+                journal=current_journal(),
+                signer=probe_signer,
+                policy_documents=_approved_policy_documents(policy_report),
+            )
+            if verify_reason is not None or approved_manifest_sha is None:
+                verify_reason = verify_reason or "build_sealed_unapproved_externals"
+                # The candidate is not the approved closure: a byte or a signer
+                # that moved in between aborts here, before anything is
+                # published and before the replace refreshes the journal. The
+                # staging tree is discarded; registry and active bundle are
+                # untouched.
                 audit_fn(
                     _audit_event(
-                        "failed",
-                        reason=error.reason,
-                        detail=error.detail,
+                        "incomplete",
+                        reason=verify_reason,
+                        phase="verify",
+                        detail="the published closure is not the approved one",
                         verdict=verdict,
                         manifest_before=manifest_before,
                         registry_before=registry_before,
-                        duration_s=duration,
+                        duration_s=clock() - started,
+                        build_exit=build_exit,
                     )
                 )
-                if error.policy is None and include_policy:
-                    # The build named a token, not the compared policy: the
-                    # operator still gets the document the parent checked -- but
-                    # only an operator asked for it (1213 r3).
-                    error.policy = policy_report
-                raise
-            _note_failure(manifest_before, clock())
-            audit_fn(
-                _audit_event(
-                    "failed",
-                    reason="build_failed",
-                    detail=type(error).__name__,
-                    verdict=verdict,
-                    manifest_before=manifest_before,
-                    registry_before=registry_before,
-                    duration_s=duration,
-                )
-            )
-            raise RenewalRefused(
-                "build_failed",  # type: ignore[arg-type]
-                drifted=drifted,
-                detail=type(error).__name__,
-                policy=published_policy,
-            ) from error
-
-        verify_reason = _verify_published_closure(
-            bundle,
-            _approved_digests(manifest, drifted),
-            manifest_sha256=manifest_before,
-            drifted=drifted,
-            journal=current_journal(),
-            signer=probe_signer,
-            policy_documents=_approved_policy_documents(policy_report),
-        )
-        if verify_reason is not None:
-            # The build seals what it finds on disk; a byte or a signer that
-            # moved in between aborts here, before the replace refreshes the
-            # journal. Registry untouched, nothing installed.
-            audit_fn(
-                _audit_event(
-                    "incomplete",
-                    reason=verify_reason,
+                raise RenewalIncomplete(
+                    verify_reason,
                     phase="verify",
-                    detail="the published closure is not the approved one",
+                    before=registry_before,
+                    after=registry_before,
+                    drifted=drifted,  # type: ignore[arg-type]
+                )
+            approved_sha = str(approved_manifest_sha).upper()
+
+            if staging is not None:
+                # The candidate passed verify: publish it into the active path,
+                # keeping the previous bundle in .previous until the registry
+                # CAS commits (P0-B). The builder already verified the candidate
+                # it produced and the fingerprint below proves the copy is the
+                # same artifact; verify_copy=False only skips re-running
+                # verify_bundle on the copy.
+                try:
+                    fingerprint = builder._artifact_fingerprint(candidate)
+                    if (
+                        str(fingerprint.get("manifest_sha256", "")).upper()
+                        != approved_sha
+                    ):
+                        # P1-B (ronda 3): the staged candidate changed between
+                        # the verify above and this fingerprint. Publishing it
+                        # would displace the good active bundle and leave an
+                        # unapproved tree at the active path. Abort before
+                        # _publish_bundle: no .previous is created or moved.
+                        audit_fn(
+                            _audit_event(
+                                "incomplete",
+                                reason="launcher_manifest_sha_mismatch",
+                                phase="verify",
+                                detail="the staged candidate changed after verification",
+                                verdict=verdict,
+                                manifest_before=manifest_before,
+                                registry_before=registry_before,
+                                duration_s=clock() - started,
+                                build_exit=build_exit,
+                            )
+                        )
+                        raise RenewalIncomplete(
+                            "launcher_manifest_sha_mismatch",
+                            phase="verify",
+                            before=registry_before,
+                            after=registry_before,
+                            drifted=drifted,  # type: ignore[arg-type]
+                        )
+                    published_previous = builder._publish_bundle(
+                        candidate,
+                        bundle,
+                        fingerprint,
+                        keep_previous=True,
+                        verify_copy=False,
+                    )
+                except RenewalIncomplete:
+                    raise
+                except Exception as error:
+                    if _is_bundle_in_use(error):
+                        _note_failure(manifest_before, clock())
+                        audit_fn(
+                            _audit_event(
+                                "refused",
+                                reason="bundle_in_use",
+                                detail=str(error)[:512],
+                                verdict=verdict,
+                                manifest_before=manifest_before,
+                                registry_before=registry_before,
+                                duration_s=clock() - started,
+                            )
+                        )
+                        raise RenewalRefused(
+                            "bundle_in_use",  # type: ignore[arg-type]
+                            drifted=drifted,
+                            detail=str(error)[:512],
+                            policy=published_policy,
+                        ) from error
+                    token = type(error).__name__
+                    _note_failure(manifest_before, clock())
+                    audit_fn(
+                        _audit_event(
+                            "failed",
+                            reason="build_failed",
+                            detail=token,
+                            verdict=verdict,
+                            manifest_before=manifest_before,
+                            registry_before=registry_before,
+                            duration_s=clock() - started,
+                            build_exit=build_exit,
+                        )
+                    )
+                    raise RenewalRefused(
+                        "build_failed",  # type: ignore[arg-type]
+                        drifted=drifted,
+                        detail=token,
+                        policy=published_policy,
+                    ) from error
+
+            def registry_sha_now() -> str | None:
+                try:
+                    raw, _identity = _updater._read_pinned(registry)
+                except Exception:
+                    return None
+                return _updater._sha256(raw)
+
+            def registry_names_active() -> bool:
+                """Whether the registry row already names the candidate at the active path.
+
+                The whole-file hash cannot answer this: another row of
+                approved-launchers.json may have changed while this renewal held
+                the lock and before the replace applied the dayz-test-v1 row.
+                The row naming the active tree is not enough either (ronda 3):
+                another writer can replace the active bundle with tree B and
+                write a row naming B; the active manifest sha must still be the
+                approved one or the failure token must not be masked as an
+                applied row.
+                """
+                row = _registry_row(registry)
+                if row is None or not _row_names_tree(row, bundle, with_root=True):
+                    return False
+                try:
+                    active_sha = _read_manifest(bundle)[1].upper()
+                except Exception:
+                    return False
+                return active_sha == approved_sha
+
+            def restore_previous_if_registry_unchanged() -> bool:
+                """Put the old bundle back only while the registry still names it.
+
+                The registry row read under the lock decides, not the active tree
+                alone and not the whole-file hash: if the replace applied the new
+                row before failing, the registry points at the candidate's root
+                and restoring the previous bundle would leave
+                launcher_root_identity_drift at the next start; if another row
+                changed while dayz-test-v1 still names the previous bundle, that
+                bundle is the one the next start expects and must go back.
+                """
+                nonlocal published_previous
+                if published_previous is None or builder is None:
+                    return False
+                row = _registry_row(registry)
+                if row is None or _row_names_tree(row, bundle, with_root=True):
+                    return False
+                if not _row_names_tree(row, published_previous, with_root=False):
+                    return False
+                try:
+                    observed = _read_manifest(bundle)[1].upper()
+                except Exception:
+                    return False
+                if observed != approved_sha:
+                    # Another publish won the active path; do not overwrite it.
+                    return False
+                previous = published_previous
+                try:
+                    builder.restore_previous_bundle(previous, bundle)
+                except Exception:
+                    return False
+                published_previous = None
+                return True
+
+            def discard_kept_previous() -> None:
+                """The registry names the active candidate: the old tree is done."""
+                nonlocal published_previous
+                if published_previous is None or builder is None:
+                    return
+                try:
+                    builder.discard_previous_bundle(published_previous)
+                except Exception:
+                    # The commit is done; a previous tree that cannot be
+                    # removed yet is cleaned by the next publish.
+                    pass
+                published_previous = None
+
+            def do_replace(expected_sha: str) -> str:
+                kwargs: dict[str, Any] = {
+                    "registry_path": registry,
+                    "receipts_path": receipts,
+                    "bundle": bundle,
+                    "expected_sha256": expected_sha,
+                }
+                if _accepts_keyword(replace_fn, "expected_manifest_sha256"):
+                    kwargs["expected_manifest_sha256"] = approved_sha
+                return str(replace_fn(**kwargs))
+
+            try:
+                registry_after = do_replace(registry_before)
+            except Exception as error:
+                token = _error_token(error)
+                if token != "launcher_registry_cas_mismatch":
+                    registry_now = registry_sha_now()
+                    registry_applied = registry_names_active()
+                    restored = False
+                    if registry_applied:
+                        # The row already names the candidate: keep it active.
+                        discard_kept_previous()
+                    else:
+                        restored = restore_previous_if_registry_unchanged()
+                    audit_fn(
+                        _audit_event(
+                            "incomplete",
+                            reason=token,
+                            detail=str(error)[:512],
+                            phase="replace",
+                            verdict=verdict,
+                            manifest_before=manifest_before,
+                            registry_before=registry_before,
+                            duration_s=clock() - started,
+                            build_exit=build_exit,
+                        )
+                    )
+                    raise RenewalIncomplete(
+                        token,
+                        phase="replace",
+                        before=registry_before,
+                        after=registry_now,
+                        drifted=drifted,  # type: ignore[arg-type]
+                        restored=restored,
+                        registry_applied=registry_applied,
+                    ) from error
+                try:
+                    retry_raw, _retry_identity = _updater._read_pinned(registry)
+                except Exception as read_error:  # pragma: no cover - unreadable
+                    # Nothing known about the row: restoring could break a
+                    # registry that already moved, so leave the bundle alone.
+                    raise RenewalIncomplete(
+                        "launcher_registry_cas_mismatch",
+                        phase="cas",
+                        before=registry_before,
+                        after=None,
+                        drifted=drifted,  # type: ignore[arg-type]
+                    ) from read_error
+                retry_sha = _updater._sha256(retry_raw)
+                try:
+                    registry_after = do_replace(retry_sha)
+                except Exception as second:
+                    # The audit already records the real token; the raised
+                    # reason must match it instead of masking every retry as
+                    # launcher_registry_cas_mismatch.
+                    second_token = _error_token(second)
+                    registry_now = registry_sha_now()
+                    registry_applied = registry_names_active()
+                    restored = False
+                    if registry_applied:
+                        discard_kept_previous()
+                    else:
+                        restored = restore_previous_if_registry_unchanged()
+                    registry_after = (
+                        registry_now if registry_now is not None else retry_sha
+                    )
+                    # No cooldown: this state (new bundle, old registry row) is the
+                    # one that needs a human *now*, not a two-minute hold-off.
+                    audit_fn(
+                        _audit_event(
+                            "incomplete",
+                            reason=second_token,
+                            phase="cas",
+                            detail="second replace failed",
+                            verdict=verdict,
+                            manifest_before=manifest_before,
+                            registry_before=registry_before,
+                            registry_after=registry_after,
+                            duration_s=clock() - started,
+                            build_exit=build_exit,
+                        )
+                    )
+                    raise RenewalIncomplete(
+                        second_token,
+                        phase="cas",
+                        before=registry_before,
+                        after=registry_after,
+                        drifted=drifted,  # type: ignore[arg-type]
+                        restored=restored,
+                        registry_applied=registry_applied,
+                    ) from second
+
+            discard_kept_previous()
+
+            manifest_after = _read_manifest(bundle)[1]
+            duration = clock() - started
+            _note_success(manifest_before)
+            audit_fn(
+                _audit_event(
+                    "renewed",
                     verdict=verdict,
                     manifest_before=manifest_before,
+                    manifest_after=manifest_after,
                     registry_before=registry_before,
-                    duration_s=clock() - started,
+                    registry_after=registry_after,
+                    duration_s=duration,
                     build_exit=build_exit,
                 )
             )
-            raise RenewalIncomplete(
-                verify_reason,
-                phase="verify",
-                before=registry_before,
-                after=registry_before,
-                drifted=drifted,  # type: ignore[arg-type]
+            return with_policy(
+                {
+                    "status": "renewed",
+                    "reason": None,
+                    "manifest_sha256_before": manifest_before,
+                    "manifest_sha256_after": manifest_after,
+                    "registry_sha256_before": registry_before,
+                    "registry_sha256_after": registry_after,
+                    "drifted_count": int(verdict["drifted_count"]),
+                    "drifted": [str(item["rel"]) for item in drifted],  # type: ignore[index]
+                    "duration_s": duration,
+                    "build": "offline+reproducible",
+                }
             )
-
-        def do_replace(expected_sha: str) -> str:
-            return str(
-                replace_fn(
-                    registry_path=registry,
-                    receipts_path=receipts,
-                    bundle=bundle,
-                    expected_sha256=expected_sha,
-                )
-            )
-
-        try:
-            registry_after = do_replace(registry_before)
-        except Exception as error:
-            token = _error_token(error)
-            if token != "launcher_registry_cas_mismatch":
-                audit_fn(
-                    _audit_event(
-                        "incomplete",
-                        reason=token,
-                        detail=str(error)[:512],
-                        phase="replace",
-                        verdict=verdict,
-                        manifest_before=manifest_before,
-                        registry_before=registry_before,
-                        duration_s=clock() - started,
-                        build_exit=build_exit,
-                    )
-                )
-                raise RenewalIncomplete(
-                    token,
-                    phase="replace",
-                    before=registry_before,
-                    after=None,
-                    drifted=drifted,  # type: ignore[arg-type]
-                ) from error
-            try:
-                retry_raw, _retry_identity = _updater._read_pinned(registry)
-            except Exception as read_error:  # pragma: no cover - unreadable
-                raise RenewalIncomplete(
-                    "launcher_registry_cas_mismatch",
-                    phase="cas",
-                    before=registry_before,
-                    after=None,
-                    drifted=drifted,  # type: ignore[arg-type]
-                ) from read_error
-            retry_sha = _updater._sha256(retry_raw)
-            try:
-                registry_after = do_replace(retry_sha)
-            except Exception as second:
-                # No cooldown: this state (new bundle, old registry row) is the
-                # one that needs a human *now*, not a two-minute hold-off.
-                audit_fn(
-                    _audit_event(
-                        "incomplete",
-                        reason=_error_token(second),
-                        phase="cas",
-                        detail="second replace failed",
-                        verdict=verdict,
-                        manifest_before=manifest_before,
-                        registry_before=registry_before,
-                        registry_after=retry_sha,
-                        duration_s=clock() - started,
-                        build_exit=build_exit,
-                    )
-                )
-                raise RenewalIncomplete(
-                    "launcher_registry_cas_mismatch",
-                    phase="cas",
-                    before=registry_before,
-                    after=retry_sha,
-                    drifted=drifted,  # type: ignore[arg-type]
-                ) from second
-
-        manifest_after = _read_manifest(bundle)[1]
-        duration = clock() - started
-        _note_success(manifest_before)
-        audit_fn(
-            _audit_event(
-                "renewed",
-                verdict=verdict,
-                manifest_before=manifest_before,
-                manifest_after=manifest_after,
-                registry_before=registry_before,
-                registry_after=registry_after,
-                duration_s=duration,
-                build_exit=build_exit,
-            )
-        )
-        return with_policy(
-            {
-                "status": "renewed",
-                "reason": None,
-                "manifest_sha256_before": manifest_before,
-                "manifest_sha256_after": manifest_after,
-                "registry_sha256_before": registry_before,
-                "registry_sha256_after": registry_after,
-                "drifted_count": int(verdict["drifted_count"]),
-                "drifted": [str(item["rel"]) for item in drifted],  # type: ignore[index]
-                "duration_s": duration,
-                "build": "offline+reproducible",
-            }
-        )
+        finally:
+            if staging_root is not None:
+                _discard_private_directory(staging_root)

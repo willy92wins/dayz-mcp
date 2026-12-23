@@ -12,7 +12,7 @@ import stat
 import sys
 import uuid
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from dayz_mcp import launcher_registry
 from dayz_mcp.native_bundle import load_verified_bundle
@@ -192,15 +192,97 @@ def bootstrap_registry() -> str:
     )
 
 
-def _validated_entry(bundle: Path) -> dict[str, object]:
+class _PinnedEntry(dict):
+    """A validated registry entry whose verification stays open until commit.
+
+    ``_validated_entry`` reads the bundle through open handles; holding those
+    handles until the registry ReplaceFileW is done is what keeps the verified
+    bundle from being swapped under the commit (P0-A). ``close`` is called in a
+    ``finally`` by every transition, and a plain dict (a test seam) has no
+    handles to release.
+    """
+
+    def __init__(
+        self,
+        value: dict[str, object],
+        opened: Any,
+        verified: Any,
+    ) -> None:
+        super().__init__(value)
+        self._opened = opened
+        self._verified = verified
+        self._closed = False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._verified.close()
+        finally:
+            self._opened.close()
+
+    def publish_signer_baseline(self) -> bool:
+        """Publish the candidate's signer baseline once its row is applied."""
+        method = getattr(self._verified, "publish_signer_baseline", None)
+        if not callable(method):
+            return False
+        try:
+            return bool(method())
+        except Exception:
+            return False
+
+
+def _validated_entry(
+    bundle: Path, *, expected_manifest_sha256: str | None = None
+) -> dict[str, object]:
+    if expected_manifest_sha256 is not None and not _valid_sha(
+        expected_manifest_sha256
+    ):
+        _invalid("invalid_launcher_registry_update")
     entry = launcher_registry._create_registry_entry_for_test(
         "dayz-test-v1", bundle, "dayz-test-launcher.exe"
     )
-    with launcher_registry._open_registry_entry_for_test(entry) as opened:
+    opened = launcher_registry._open_registry_entry_for_test(entry)
+    try:
         opened.validate_native_pe()
-        with load_verified_bundle(opened):
+        # Defer the signer-baseline write until the registry row is committed:
+        # a candidate that loses the CAS must not overwrite the baseline of the
+        # previous bundle that a failed renewal restores.
+        verified = load_verified_bundle(opened, record_signers=False)
+    except BaseException:
+        opened.close()
+        raise
+    if expected_manifest_sha256 is not None:
+        observed = getattr(verified, "manifest_sha256", None)
+        if not isinstance(observed, str) or observed.upper() != (
+            expected_manifest_sha256.upper()
+        ):
+            verified.close()
+            opened.close()
+            raise ValueError("launcher_manifest_sha_mismatch")
+    return _PinnedEntry(entry, opened, verified)
+
+
+def _close_entry(entry: object) -> None:
+    close = getattr(entry, "close", None)
+    if callable(close):
+        close()
+
+
+def _publish_entry_baseline(entry: object) -> None:
+    """Best effort: record the validated manifest's signer baseline.
+
+    Called only after the registry ReplaceFileW was read back and matched the
+    target bytes, so the journal row names the manifest the registry now
+    points at. Plain dict test seams have no handles and no baseline to write.
+    """
+    publish = getattr(entry, "publish_signer_baseline", None)
+    if callable(publish):
+        try:
+            publish()
+        except Exception:
             pass
-    return entry
 
 
 def _install_transition(
@@ -219,74 +301,84 @@ def _install_transition(
     }:
         _invalid("invalid_launcher_registry_update")
     entry = _validated_entry(bundle)
-    with acquire_registry_lock_with_retry(exclusive=True, path=lock_path):
-        current_raw, current_identity = _read_pinned(registry_path)
-        current_sha = _sha256(current_raw)
-        _recover_prepared(receipts_path, current_sha, current_identity)
-        if current_sha != expected_sha256:
-            _invalid("launcher_registry_cas_mismatch")
-        current_entries = launcher_registry._parse_launcher_registry(
-            current_raw.decode("utf-8")
-        )
-        retained = [item for item in current_entries if item["id"] != "dayz-test-v1"]
-        if len(retained) != len(current_entries):
-            _invalid("launcher_registry_version_already_installed")
-        target_payload = {"format_version": 1, "launchers": [*retained, entry]}
-        launcher_registry._validate_launcher_registry_payload(target_payload)
-        target_raw = _canonical(target_payload)
-        target_sha = _sha256(target_raw)
-        if target_sha == current_sha:
-            _invalid("launcher_registry_version_already_installed")
-
-        receipts_path.mkdir(parents=True, exist_ok=True)
-        launcher_registry._reject_path_name_surrogates(
-            receipts_path, error_code="invalid_launcher_registry_receipts"
-        )
-        transaction = receipts_path / str(uuid.uuid4())
-        transaction.mkdir()
-        backup_path = transaction / "from-registry.json"
-        _write_create_only(backup_path, current_raw)
-        temporary = registry_path.with_name(
-            f".{registry_path.name}.tmp.{uuid.uuid4()}"
-        )
-        try:
-            to_identity = _write_create_only(temporary, target_raw)
-            prepared = {
-                "format_version": 1,
-                "from_identity": current_identity,
-                "from_sha256": current_sha,
-                "outcome": "prepared",
-                "to_identity": to_identity,
-                "to_sha256": target_sha,
-            }
-            _write_create_only(transaction / "prepared.json", _receipt_bytes(prepared))
-            before_replace_raw, before_replace_identity = _read_pinned(registry_path)
-            if (
-                before_replace_raw != current_raw
-                or before_replace_identity != current_identity
-            ):
+    try:
+        with acquire_registry_lock_with_retry(exclusive=True, path=lock_path):
+            current_raw, current_identity = _read_pinned(registry_path)
+            current_sha = _sha256(current_raw)
+            _recover_prepared(receipts_path, current_sha, current_identity)
+            if current_sha != expected_sha256:
                 _invalid("launcher_registry_cas_mismatch")
-            if fail_at == "before_replace":
-                _invalid("launcher_registry_injected_failure")
-            _replace(registry_path, temporary)
-            installed_raw, installed_identity = _read_pinned(registry_path)
-            if (
-                installed_raw != target_raw
-                or _sha256(installed_raw) != target_sha
-                or installed_identity != to_identity
-            ):
-                _invalid("launcher_registry_install_verification_failed")
-            if fail_at == "after_replace":
-                _invalid("launcher_registry_injected_failure")
-            committed = {
-                **prepared,
-                "outcome": "committed",
-                "prepared_sha256": _sha256(_receipt_bytes(prepared)),
-            }
-            _write_create_only(transaction / "committed.json", _receipt_bytes(committed))
-            return target_sha
-        finally:
-            temporary.unlink(missing_ok=True)
+            current_entries = launcher_registry._parse_launcher_registry(
+                current_raw.decode("utf-8")
+            )
+            retained = [
+                item for item in current_entries if item["id"] != "dayz-test-v1"
+            ]
+            if len(retained) != len(current_entries):
+                _invalid("launcher_registry_version_already_installed")
+            target_payload = {"format_version": 1, "launchers": [*retained, entry]}
+            launcher_registry._validate_launcher_registry_payload(target_payload)
+            target_raw = _canonical(target_payload)
+            target_sha = _sha256(target_raw)
+            if target_sha == current_sha:
+                _invalid("launcher_registry_version_already_installed")
+
+            receipts_path.mkdir(parents=True, exist_ok=True)
+            launcher_registry._reject_path_name_surrogates(
+                receipts_path, error_code="invalid_launcher_registry_receipts"
+            )
+            transaction = receipts_path / str(uuid.uuid4())
+            transaction.mkdir()
+            backup_path = transaction / "from-registry.json"
+            _write_create_only(backup_path, current_raw)
+            temporary = registry_path.with_name(
+                f".{registry_path.name}.tmp.{uuid.uuid4()}"
+            )
+            try:
+                to_identity = _write_create_only(temporary, target_raw)
+                prepared: dict[str, object] = {
+                    "format_version": 1,
+                    "from_identity": current_identity,
+                    "from_sha256": current_sha,
+                    "outcome": "prepared",
+                    "to_identity": to_identity,
+                    "to_sha256": target_sha,
+                }
+                _write_create_only(
+                    transaction / "prepared.json", _receipt_bytes(prepared)
+                )
+                before_replace_raw, before_replace_identity = _read_pinned(registry_path)
+                if (
+                    before_replace_raw != current_raw
+                    or before_replace_identity != current_identity
+                ):
+                    _invalid("launcher_registry_cas_mismatch")
+                if fail_at == "before_replace":
+                    _invalid("launcher_registry_injected_failure")
+                _replace(registry_path, temporary)
+                installed_raw, installed_identity = _read_pinned(registry_path)
+                if (
+                    installed_raw != target_raw
+                    or _sha256(installed_raw) != target_sha
+                    or installed_identity != to_identity
+                ):
+                    _invalid("launcher_registry_install_verification_failed")
+                _publish_entry_baseline(entry)
+                if fail_at == "after_replace":
+                    _invalid("launcher_registry_injected_failure")
+                committed = {
+                    **prepared,
+                    "outcome": "committed",
+                    "prepared_sha256": _sha256(_receipt_bytes(prepared)),
+                }
+                _write_create_only(
+                    transaction / "committed.json", _receipt_bytes(committed)
+                )
+                return target_sha
+            finally:
+                temporary.unlink(missing_ok=True)
+    finally:
+        _close_entry(entry)
 
 
 def install_dayz_test_v1(*, expected_sha256: str) -> str:
@@ -306,6 +398,7 @@ def _replace_transition_locked(
     bundle: Path,
     expected_sha256: str,
     fail_at: str | None = None,
+    expected_manifest_sha256: str | None = None,
 ) -> str:
     """CAS, receipts and ReplaceFileW for an already-held exclusive lock.
 
@@ -315,6 +408,13 @@ def _replace_transition_locked(
     the same body, unchanged: same validation of the bundle, same CAS, same
     receipt chain, same single ReplaceFileW, same recovery of a prepared
     receipt.
+
+    ``expected_manifest_sha256`` pins the candidate the caller approved: the
+    bundle is reopened and its manifest sha compared with this value, and the
+    verified bundle stays open (so Windows refuses to swap it) until the
+    ReplaceFileW and its receipt are done (P0-A). Without it the transition is
+    the manual ``replace-dayz-test-v1`` path, which validates whatever valid
+    bundle is at the path.
     """
     if not _valid_sha(expected_sha256) or fail_at not in {
         None,
@@ -322,7 +422,29 @@ def _replace_transition_locked(
         "after_apply",
     }:
         _invalid("invalid_launcher_registry_update")
-    entry = _validated_entry(bundle)
+    entry = _validated_entry(
+        bundle, expected_manifest_sha256=expected_manifest_sha256
+    )
+    try:
+        return _replace_transition_locked_body(
+            registry_path=registry_path,
+            receipts_path=receipts_path,
+            entry=entry,
+            expected_sha256=expected_sha256,
+            fail_at=fail_at,
+        )
+    finally:
+        _close_entry(entry)
+
+
+def _replace_transition_locked_body(
+    *,
+    registry_path: Path,
+    receipts_path: Path,
+    entry: dict[str, object],
+    expected_sha256: str,
+    fail_at: str | None,
+) -> str:
     current_raw, current_identity = _read_pinned(registry_path)
     current_sha = _sha256(current_raw)
     _recover_prepared(receipts_path, current_sha, current_identity)
@@ -379,6 +501,10 @@ def _replace_transition_locked(
             or installed_identity != to_identity
         ):
             _invalid("launcher_registry_install_verification_failed")
+        # The row is applied and verified: this manifest is now the one the
+        # registry names, so its signer baseline is published here and not at
+        # validation time (a failed replace leaves the old baseline intact).
+        _publish_entry_baseline(entry)
         if fail_at == "after_apply":
             _invalid("launcher_registry_injected_failure")
         committed: dict[str, object] = {
@@ -400,6 +526,7 @@ def _replace_transition(
     bundle: Path,
     expected_sha256: str,
     fail_at: str | None = None,
+    expected_manifest_sha256: str | None = None,
 ) -> str:
     # In-place replacement of an already-installed dayz-test-v1 entry. Same CAS,
     # exclusive lock, receipt, and _recover_prepared contract as install, but the
@@ -418,6 +545,7 @@ def _replace_transition(
             bundle=bundle,
             expected_sha256=expected_sha256,
             fail_at=fail_at,
+            expected_manifest_sha256=expected_manifest_sha256,
         )
 
 
@@ -875,13 +1003,11 @@ _REGISTRY_CAS_SHA = re.compile(r"[0-9A-Fa-f]{64}")
 def verify_rejection_next_step(registry_sha: object) -> str:
     """The one next step after phase=verify rejected the candidate (1214 r10).
 
-    The candidate was published but never registered, so the registry still
-    names the row it held before. Rebuilding and rerunning renew-native answers
-    already_fresh once the externals match the rebuilt manifest and leaves the
-    row stale (launcher_root_identity_drift at the next start); the step that
-    moves the registry to the rebuilt bundle is the replace, with the registry's
-    own sha256 as the CAS value. The CLI and the daemon print this same text, so
-    the sha is interpolated here and nowhere else.
+    The candidate was never registered, so the registry still names the row it
+    held before: the printed recipe rebuilds the bundle and moves that row to
+    the rebuilt one with replace-dayz-test-v1 and the registry's own sha256 as
+    the CAS value. The CLI and the daemon print this same text, so the sha is
+    interpolated here and nowhere else.
     """
     head = (
         "The candidate bundle was rejected after the build and was not "
@@ -914,6 +1040,36 @@ def _renewal_incomplete_next_step(incomplete: object) -> str:
     after = getattr(incomplete, "after", None)
     if getattr(incomplete, "phase", None) == "verify":
         return verify_rejection_next_step(after or before)
+    if getattr(incomplete, "restored", False):
+        # The failed replace put the previous bundle back and its row is still
+        # the registry's: replacing again would only re-validate the restored
+        # tree the registry already names.
+        return (
+            "The renewal did not commit: the previous bundle was restored and "
+            "the registry still names it. Fix the cause, then rerun renew-native."
+        )
+    if getattr(incomplete, "registry_applied", False):
+        # The row applied before the failure (for example writing committed.json):
+        # bundle and registry already agree, so a replace must not be suggested.
+        return (
+            "The registry row already names the new bundle; the replace failed "
+            "after applying it. Inspect the receipt chain and the audit log, then "
+            "retry renew-native or run doctor before replacing anything."
+        )
+    if getattr(incomplete, "reason", None) == "launcher_manifest_sha_mismatch":
+        # P0-A refused the replace because the active tree's manifest sha is
+        # no longer the approved one (another publish changed it): the tree on
+        # disk is not the verified bundle, so registering it would sign off on
+        # an unapproved build.
+        return (
+            "The active bundle changed after the verification: its manifest "
+            "sha256 is no longer the approved one, so it is not an approved "
+            "bundle and must not be registered. Inspect the receipt chain, "
+            "the audit log and doctor, then rebuild and reinstall a verified "
+            "bundle with build_native_launcher.py --offline "
+            "--verify-reproducible and the installer before registering "
+            "anything."
+        )
     return (
         "The bundle is new and the registry still names the old one: rerun "
         "replace-dayz-test-v1 --expected-sha256 "
