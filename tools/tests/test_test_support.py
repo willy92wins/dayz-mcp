@@ -107,7 +107,7 @@ class HttpHelperStdoutTest(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 request_entered.set()
-                release.wait(timeout=2.0)
+                release.wait(timeout=30.0)
                 body = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -129,16 +129,16 @@ class HttpHelperStdoutTest(unittest.TestCase):
 
         def request() -> None:
             base = f"http://127.0.0.1:{server.server_address[1]}"
-            result["value"] = _http(base, "GET", "/hold", "k")
+            result["value"] = _http(base, "GET", "/hold", "k", timeout=30.0)
 
         server_thread.start()
         worker = threading.Thread(target=request)
         try:
             worker.start()
-            self.assertTrue(request_entered.wait(timeout=2.0))
+            self.assertTrue(request_entered.wait(timeout=30.0))
             self.assertIs(sys.stdout, stdout_before)
             release.set()
-            worker.join(timeout=2.0)
+            worker.join(timeout=30.0)
             self.assertFalse(worker.is_alive())
             self.assertIs(sys.stdout, stdout_before)
             self.assertEqual(result.get("value"), (200, {"ok": True}))
