@@ -43,6 +43,7 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 from typing import Callable
 
 from dayz_mcp import app_virtualization, box_reservation, orphan_guard, shared_box_queue
@@ -109,12 +110,31 @@ def _emit(kind: str, code: int, read: str | None = None) -> int:
     return code
 
 
+def _private_queue_location(root: Path) -> Path | None:
+    """Where a new file of the shared root lands, or None when it is the root.
+
+    A root that does not exist yet, or that exists only in an app's private
+    copy, passes for the same folder; the closest folder of the root that
+    exists tells instead, because the queue creates the root under it.
+    """
+
+    location = app_virtualization.private_copy_location(root)
+    if location is not None:
+        return location
+    ancestor = root.parent
+    while not ancestor.is_dir():
+        if ancestor.parent == ancestor:
+            return None
+        ancestor = ancestor.parent
+    return app_virtualization.private_copy_location(ancestor)
+
+
 def _private_queue_refusal() -> int | None:
     try:
         root = shared_box_queue.queue_root()
     except Exception:
         return None
-    if app_virtualization.private_copy_location(root) is None:
+    if _private_queue_location(root) is None:
         return None
     sys.stderr.write(
         "box_turn: the queue this process sees is private to an app; "

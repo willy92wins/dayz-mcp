@@ -120,6 +120,95 @@ class PrivateCopyHelperTest(unittest.TestCase):
         self.assertEqual(self._leftovers(), [])
 
 
+class MsixRedirect:
+    """Resolve every path strictly under ``root`` into the app's private copy.
+
+    The folder itself resolves as an outside process sees it; a new file in
+    it, and anything below it, resolves into the private copy.
+    """
+
+    def __init__(self, root: Path, private: Path) -> None:
+        self.root = root
+        self.private = private
+
+    def __call__(self, path: object) -> str:
+        candidate = Path(os.fspath(path))
+        try:
+            relative = candidate.relative_to(self.root)
+        except ValueError:
+            return os.path.realpath(os.fspath(path))
+        if relative == Path("."):
+            return os.path.realpath(os.fspath(path))
+        return str(self.private / relative)
+
+
+class BoxTurnMissingOrPrivateRootTest(unittest.TestCase):
+    """The shared root does not exist yet, or exists only in the app's copy."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.local_appdata = self.base / "LocalAppData"
+        self.local_appdata.mkdir()
+        self.root = self.local_appdata / "DayZ_MCP_shared"
+        self.private = self.base / "Packages" / "Claude_test" / "LocalCache" / "Local"
+        self._saved = os.environ.get("DAYZ_MCP_SHARED_ROOT")
+        self.addCleanup(self._restore)
+        os.environ["DAYZ_MCP_SHARED_ROOT"] = str(self.root)
+
+    def _restore(self) -> None:
+        if self._saved is None:
+            os.environ.pop("DAYZ_MCP_SHARED_ROOT", None)
+        else:
+            os.environ["DAYZ_MCP_SHARED_ROOT"] = self._saved
+
+    def _main(self, argv: list[str]) -> tuple[int, str, str]:
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with mock.patch.object(
+            app_virtualization,
+            "_resolve_path",
+            side_effect=MsixRedirect(self.local_appdata, self.private),
+        ), contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            code = box_turn.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _assert_refused(
+        self, code: int, stdout: str, stderr: str, *, root_exists: bool = False
+    ) -> None:
+        self.assertEqual(code, 76, stderr)
+        self.assertEqual(stdout, "")
+        line = json.loads(stderr.strip().splitlines()[-1])
+        self.assertEqual(line, {"box_turn": "private_queue_copy", "exit": 76})
+        self.assertEqual(self.root.exists(), root_exists)
+        if root_exists:
+            self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(list(self.local_appdata.iterdir()), [self.root] if root_exists else [])
+
+    def test_status_json_refuses_when_the_shared_root_does_not_exist_yet(self) -> None:
+        self._assert_refused(*self._main(["status", "--json"]))
+
+    def test_run_refuses_when_the_shared_root_does_not_exist_yet(self) -> None:
+        marker = self.base / "started"
+        command = [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')"]
+        newline = ["run", "--purpose", "p", "--wait-s", "10", "--", *command]
+        self._assert_refused(*self._main(newline))
+        self.assertFalse(marker.exists())
+
+    def test_status_json_refuses_a_root_that_resolves_into_the_private_copy(self) -> None:
+        self.root.mkdir()
+        self._assert_refused(*self._main(["status", "--json"]), root_exists=True)
+
+    def test_run_refuses_a_root_that_resolves_into_the_private_copy(self) -> None:
+        self.root.mkdir()
+        marker = self.base / "started"
+        command = [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')"]
+        newline = ["run", "--purpose", "p", "--wait-s", "10", "--", *command]
+        self._assert_refused(*self._main(newline), root_exists=True)
+        self.assertFalse(marker.exists())
+
+
 class BoxTurnPrivateCopyTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

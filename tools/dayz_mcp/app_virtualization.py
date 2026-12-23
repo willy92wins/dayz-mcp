@@ -33,11 +33,13 @@ def private_copy_location(directory: str | os.PathLike[str]) -> Path | None:
     except (OSError, ValueError):
         return None
     probe: str | None = None
+    descriptor: int | None = None
     try:
         descriptor, probe = tempfile.mkstemp(
             prefix=_PROBE_PREFIX, dir=os.fspath(directory)
         )
         os.close(descriptor)
+        descriptor = None
         try:
             landed = _resolve_path(probe)
         except (OSError, ValueError):
@@ -51,6 +53,11 @@ def private_copy_location(directory: str | os.PathLike[str]) -> Path | None:
     except (OSError, ValueError):
         return None
     finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
         if probe is not None:
             try:
                 os.unlink(probe)
