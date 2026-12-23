@@ -93,7 +93,9 @@ class ServerConsoleTest(unittest.TestCase):
 
     def _rows(self) -> list[dict[str, object]]:
         rows = [{"pid": MANAGED_PID, "owner": "managed", "run_id": "r-1"}]
-        return stuck_box.detect_stuck(rows, fns=self.fake.as_fns())["stuck"]
+        return stuck_box.detect_stuck(
+            rows, fns=self.fake.as_fns(), now=CREATE_TIME + 120.0
+        )["stuck"]
 
     def test_a_healthy_server_is_not_stuck(self) -> None:
         self._console()
