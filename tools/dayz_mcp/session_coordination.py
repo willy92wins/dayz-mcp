@@ -2988,7 +2988,7 @@ class SessionCoordinator:
 
         with self._condition:
             return shared_box_queue.external_turn_refusal(
-                now=self._wall_time_fn(),
+                now=self._wall_time_fn,
                 root=self._box_io_root(),
             )
 

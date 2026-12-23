@@ -551,7 +551,7 @@ def _resolve_now(now: float | Callable[[], float]) -> float:
 def locked_update(
     mutator: Callable[[dict, set[str]], tuple[dict, dict]],
     *,
-    now: float,
+    now: float | Callable[[], float],
     snapshot_fn: Callable[[int], dict] | None = None,
     root: Path | None = None,
     wait_s: float = LOCK_WAIT_S,
@@ -620,7 +620,7 @@ def _self_owner(snapshot_fn: Callable[[int], dict]) -> tuple[int, str]:
 
 def read_view(
     *,
-    now: float,
+    now: float | Callable[[], float],
     session_id: str = "",
     snapshot_fn: Callable[[int], dict] | None = None,
     root: Path | None = None,
@@ -672,7 +672,9 @@ def external_claimed_at(*, now: float) -> float | None:
     return None
 
 
-def external_turn_refusal(*, now: float, root: Path | None = None) -> str | None:
+def external_turn_refusal(
+    *, now: float | Callable[[], float], root: Path | None = None
+) -> str | None:
     """Why a launch that extends a live run is refused now, or None.
 
     Only a claimed external turn holds the queue against an extension: it

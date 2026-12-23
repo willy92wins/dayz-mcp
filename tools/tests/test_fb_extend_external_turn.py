@@ -11,8 +11,10 @@ refuses it after the same retries.
 from __future__ import annotations
 
 import dataclasses
+import time
 import unittest
 
+from dayz_mcp import shared_box_queue
 from dayz_mcp.process_lifecycle import RunRecord
 from dayz_mcp.session_coordination import ClientIdentity
 from tests.box_start_helpers import (
@@ -62,7 +64,12 @@ def recorded(start: Start) -> RunRecord:
     return run
 
 
-def live_run(start: Start, roles: tuple[str, ...] = ("server",)) -> dict[str, object]:
+def live_run(
+    start: Start,
+    roles: tuple[str, ...] = ("server",),
+    *,
+    witness: bool = False,
+) -> dict[str, object]:
     """A RUNNING run of session A with those processes, and the client that extends it."""
     start.there.add(MINE)
     rows = []
@@ -84,13 +91,63 @@ def live_run(start: Start, roles: tuple[str, ...] = ("server",)) -> dict[str, ob
             rows,
         )
     )
-    return {
+    request: dict[str, object] = {
         "argv": [str(start.game / "DayZDiag_x64.exe"), "-connect=127.0.0.1", "-port=2302"],
         "cwd": str(start.game),
         "role": "client",
         "window_style": "normal",
         "run_id": RUN_ID,
     }
+    if witness:
+        request["replace_if_not_polling_since"] = int((time.time() - 1.0) * 1000)
+    return request
+
+
+class RecordingBindings:
+    """Instance bindings that only record what the launch asked them to do."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[object, ...]] = []
+
+    def retire_role(self, run_id: str, role: str, reason: str) -> None:
+        self.events.append(("retire_role", run_id, role, reason))
+
+    def prepare(self, run_id: str, role: str, profiles_dir: str) -> str:
+        self.events.append(("prepare", run_id, role))
+        return "minted-instance"
+
+    def confirm(self, minted: str, record: object) -> None:
+        self.events.append(("confirm", minted))
+
+
+def hung_client_witness(start: Start) -> RecordingBindings:
+    """The bridge row of a client that has not polled for this generation."""
+    start.lifecycle.bridge_probe = lambda: {
+        "peers": {
+            "client": {"last_poll_age_s": 999.0, "bound_last_poll_age_s": None}
+        }
+    }
+    bindings = RecordingBindings()
+    start.lifecycle.bindings = bindings
+    return bindings
+
+
+def its_run_holds_the_claim(start: Start) -> None:
+    """Session A's run is the claimed head of the queue, with session B waiting behind."""
+    joined = start.coordinator.box_wait_touch(IDENTITY_A)
+    ticket = str(joined["box_ticket"])
+    held = start.coordinator.box_wait_touch(IDENTITY_A, ticket, claim=True)
+    assert held.get("box_claimed") is True, held
+    reason = shared_box_queue.bind_run(
+        IDENTITY_A.session_id,
+        ticket,
+        RUN_ID,
+        now=start.date(),
+        root=start.shared,
+    )
+    assert reason is None, reason
+    behind = start.coordinator.box_wait_touch(IDENTITY_B)
+    assert behind.get("box_claimed") is False, behind
 
 
 class StartCase(unittest.TestCase):
@@ -147,6 +204,52 @@ class AnExtensionWhileAnExternalTurnIsClaimed(StartCase):
         self.assertEqual(start.now, 0.0)
         self.assertEqual(recorded(start).state, "RUNNING")
         self.assertEqual([item.pid for item in recorded(start).processes], [_SERVER_PID])
+
+    def test_a_claim_made_after_the_first_look_refuses_it_before_the_client_is_replaced(self) -> None:
+        start = Start(self)
+        bindings = hung_client_witness(start)
+        request = live_run(start, ("server", "client"), witness=True)
+        before = dataclasses.asdict(recorded(start))
+        start.then.append(lambda start=start: external_claims(start))
+
+        answer = start.starts(request)
+
+        self.refused(start, answer, "box_queue_ahead", "pre_launch")
+        self.assertEqual(start.guard.terminate_calls, [])
+        self.assertEqual(bindings.events, [])
+        self.assertEqual(dataclasses.asdict(recorded(start)), before)
+        self.assertEqual(
+            [item.pid for item in recorded(start).processes],
+            [_SERVER_PID, _CLIENT_PID],
+        )
+
+    def test_a_claim_made_after_the_first_look_refuses_before_the_instance_is_prepared(self) -> None:
+        start = Start(self)
+        bindings = hung_client_witness(start)
+        request = live_run(start)
+        start.then.append(lambda start=start: external_claims(start))
+
+        answer = start.starts(request)
+
+        self.refused(start, answer, "box_queue_ahead", "pre_launch")
+        self.assertEqual(bindings.events, [])
+
+    def test_a_refusal_at_the_last_look_keeps_the_claim_of_its_run(self) -> None:
+        for what in (NO_QUEUE, LOCKED):
+            with self.subTest(what):
+                start = Start(self)
+                its_run_holds_the_claim(start)
+                request = live_run(start)
+                start.then.append(lambda start=start, what=what: start.fails(what))
+                before = [(IDENTITY_A.session_id, "claimed", RUN_ID), (IDENTITY_B.session_id, "waiting", None)]
+                self.assertEqual(start.queue(), before)
+
+                answer = start.starts(request)
+
+                self.refused(start, answer, "box_queue_unreadable", "pre_launch")
+                self.assertEqual(start.queue(), before)
+                self.assertEqual(recorded(start).state, "RUNNING")
+                self.assertEqual([item.pid for item in recorded(start).processes], [_SERVER_PID])
 
     def test_a_queue_that_cannot_be_read_refuses_it_after_the_retries(self) -> None:
         # A locked queue takes its 5 s of wait on each read before it fails.

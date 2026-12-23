@@ -2974,9 +2974,15 @@ class ProcessLifecycle:
         bindings.confirm(minted, record)
 
     def _retire_minted(
-        self, run_id: str, role: str, minted: str | None, reason: str
+        self,
+        run_id: str,
+        role: str,
+        minted: str | None,
+        reason: str,
+        *,
+        release_box: bool = True,
     ) -> None:
-        if reason == "launch_failed":
+        if reason == "launch_failed" and release_box:
             self._release_box_run(run_id)
         bindings = self.bindings
         if bindings is None or minted is None:
@@ -6618,6 +6624,75 @@ class ProcessLifecycle:
                         confirmed_error="retail_quarantine",
                         attempt_started_at=attempt_started_at,
                     )
+                extending = existing is not None and not reserved_commit
+
+                def last_look() -> str | None:
+                    reason = self._box_look(registered_pids, requested_port)
+                    if reason is not None or not (existing is None or reserved_commit):
+                        return reason
+                    if not callable(getattr(self.coordinator, "box_bind_run", None)):
+                        return None
+                    bound = self.coordinator.box_bind_run(
+                        client,
+                        parsed.get("box_ticket"),
+                        run_id,
+                        operation_id=authority[1],
+                    )
+                    return str(bound) if bound else None
+
+                def refuse_before_launch(pre_launch_reason: str) -> dict[str, object]:
+                    if cancel.requested.is_set():
+                        # A stop ended the look: this is not a refusal.
+                        return self._settle_cancelled_launch(
+                            client=client,
+                            previous=previous,
+                            provisional=provisional,
+                            launched=None,
+                            record=None,
+                            minted=minted,
+                            launch_role=launch_role,
+                            attempt_started_at=attempt_started_at,
+                            cancel=cancel,
+                        )
+                    audited = self._audit(
+                        "lifecycle_start_rejected",
+                        client,
+                        pre_launch_reason,
+                        "rejected",
+                        run_id=run_id,
+                        stage="pre_launch",
+                    )
+                    self._retire_minted(
+                        run_id,
+                        launch_role,
+                        minted,
+                        "launch_failed",
+                        release_box=previous is None,
+                    )
+                    settled = self._settle_failed_launch(
+                        client=client,
+                        previous=previous,
+                        provisional=provisional,
+                        launched=None,
+                        record=None,
+                        confirmed_error="active_run_exists",
+                        attempt_started_at=attempt_started_at,
+                    )
+                    if not audited:
+                        # The refusal stands; the missing audit row is published
+                        # the way _start_rejection publishes it, not swallowed.
+                        self._add_degradation(settled, "audit_failed")
+                    return settled
+
+                if extending:
+                    # Time passed since the admission: look at the queue again.
+                    # Before any process of the run is ended or replaced and
+                    # before the instance is prepared (SPEC R2).
+                    queue_reason = self._look_until_answered(
+                        self._extension_queue_reason, cancel.requested
+                    )
+                    if queue_reason is not None:
+                        return refuse_before_launch(queue_reason)
                 if (
                     existing is not None
                     and previous is not None
@@ -6715,70 +6790,24 @@ class ProcessLifecycle:
                 # persistence sat between the admission and here; a server that
                 # appeared meanwhile must not be launched over. The claim of the
                 # run is written in the same look, before the storage rotation.
-                def last_look() -> str | None:
-                    reason = self._box_look(registered_pids, requested_port)
-                    if reason is None and existing is not None and not reserved_commit:
-                        # Time passed since the admission: look at the queue again.
-                        reason = self._extension_queue_reason()
-                    if reason is not None or not (existing is None or reserved_commit):
-                        return reason
-                    if not callable(getattr(self.coordinator, "box_bind_run", None)):
-                        return None
-                    bound = self.coordinator.box_bind_run(
-                        client,
-                        parsed.get("box_ticket"),
-                        run_id,
-                        operation_id=authority[1],
-                    )
-                    return str(bound) if bound else None
-
                 pre_launch_reason = self._look_until_answered(
                     last_look, cancel.requested
                 )
                 if pre_launch_reason is not None:
-                    if cancel.requested.is_set():
-                        # A stop ended the look: this is not a refusal.
-                        return self._settle_cancelled_launch(
-                            client=client,
-                            previous=previous,
-                            provisional=provisional,
-                            launched=None,
-                            record=None,
-                            minted=minted,
-                            launch_role=launch_role,
-                            attempt_started_at=attempt_started_at,
-                            cancel=cancel,
-                        )
-                    audited = self._audit(
-                        "lifecycle_start_rejected",
-                        client,
-                        pre_launch_reason,
-                        "rejected",
-                        run_id=run_id,
-                        stage="pre_launch",
-                    )
-                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
-                    settled = self._settle_failed_launch(
-                        client=client,
-                        previous=previous,
-                        provisional=provisional,
-                        launched=None,
-                        record=None,
-                        confirmed_error="active_run_exists",
-                        attempt_started_at=attempt_started_at,
-                    )
-                    if not audited:
-                        # The refusal stands; the missing audit row is published
-                        # the way _start_rejection publishes it, not swallowed.
-                        self._add_degradation(settled, "audit_failed")
-                    return settled
+                    return refuse_before_launch(pre_launch_reason)
                 # A retail DayZ can open while the look waits.
                 refusal_reason, refusal_processes = self._retail_verdict()
                 if refusal_reason is not None:
                     self._record_retail_refusal(
                         client, refusal_reason, refusal_processes, authority[1]
                     )
-                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    self._retire_minted(
+                        run_id,
+                        launch_role,
+                        minted,
+                        "launch_failed",
+                        release_box=previous is None,
+                    )
                     return self._settle_failed_launch(
                         client=client,
                         previous=previous,
@@ -6806,7 +6835,11 @@ class ProcessLifecycle:
                             storage_error = "manifest_failed"
                     if storage_error is not None:
                         self._retire_minted(
-                            run_id, launch_role, minted, "launch_failed"
+                            run_id,
+                            launch_role,
+                            minted,
+                            "launch_failed",
+                            release_box=previous is None,
                         )
                         settled = self._settle_failed_launch(
                             client=client,
@@ -6831,7 +6864,13 @@ class ProcessLifecycle:
                                 )
                         return settled
                 if steam is not None and not self.steam_gate.final_check(steam):
-                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    self._retire_minted(
+                        run_id,
+                        launch_role,
+                        minted,
+                        "launch_failed",
+                        release_box=previous is None,
+                    )
                     return self._settle_failed_launch(
                         client=client, previous=previous, provisional=provisional,
                         launched=None, record=None, confirmed_error="steam_identity_changed",
@@ -6858,7 +6897,11 @@ class ProcessLifecycle:
                         self._write_launch_intent(intent)
                     except Exception:
                         self._retire_minted(
-                            run_id, launch_role, minted, "launch_failed"
+                            run_id,
+                            launch_role,
+                            minted,
+                            "launch_failed",
+                            release_box=previous is None,
                         )
                         return self._settle_failed_launch(
                             client=client,
@@ -6930,7 +6973,13 @@ class ProcessLifecycle:
                         run_id=run_id,
                         stage="spawn",
                     )
-                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    self._retire_minted(
+                        run_id,
+                        launch_role,
+                        minted,
+                        "launch_failed",
+                        release_box=previous is None,
+                    )
                     settled = self._settle_failed_launch(
                         client=client,
                         previous=previous,
@@ -6952,7 +7001,13 @@ class ProcessLifecycle:
                         run_id=run_id,
                         stage="spawn",
                     )
-                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    self._retire_minted(
+                        run_id,
+                        launch_role,
+                        minted,
+                        "launch_failed",
+                        release_box=previous is None,
+                    )
                     settled = self._settle_failed_launch(
                         client=client,
                         previous=previous,
@@ -6976,7 +7031,13 @@ class ProcessLifecycle:
                     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
                         raise OSError("invalid_launcher_pid")
                 except Exception:
-                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    self._retire_minted(
+                        run_id,
+                        launch_role,
+                        minted,
+                        "launch_failed",
+                        release_box=previous is None,
+                    )
                     return self._settle_failed_launch(
                         client=client,
                         previous=previous,
@@ -6993,7 +7054,13 @@ class ProcessLifecycle:
                     actual = {"error": "guard_unavailable", "exit_code": 3}
                 record = self._record_from_snapshot(actual, launch_role)
                 if record is None:
-                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    self._retire_minted(
+                        run_id,
+                        launch_role,
+                        minted,
+                        "launch_failed",
+                        release_box=previous is None,
+                    )
                     return self._settle_failed_launch(
                         client=client,
                         previous=previous,
@@ -7060,7 +7127,13 @@ class ProcessLifecycle:
                 try:
                     self.manifest.replace(completed)
                 except Exception:
-                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    self._retire_minted(
+                        run_id,
+                        launch_role,
+                        minted,
+                        "launch_failed",
+                        release_box=previous is None,
+                    )
                     return self._settle_failed_launch(
                         client=client,
                         previous=previous,
