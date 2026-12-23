@@ -378,6 +378,11 @@ _CLIENT_PROCESS_GONE_HINT = (
     "The registered client process of this run is gone. Inspect session_status, "
     "then reattach the client with dayz_test_run mode=client and run_id"
 )
+# #578: a server verb sent to the daemon of the machine that drives only the client.
+_SERVER_REMOTE_HINT = (
+    "The server of this run is on another machine: send this to the dayz-mcp of "
+    "that machine. This one drives only the client."
+)
 # Verdicts classify_registered_client_liveness may answer; anything else is
 # treated as unknown so a foreign shape can never read as a death.
 _CLIENT_GATE_VERDICTS = frozenset({"alive", "dead", "unknown", "none"})
@@ -5475,6 +5480,32 @@ class ServerState:
                     return run_id
         return None
 
+    def _active_remote_server_run_id(self) -> str | None:
+        """A run whose server is on another machine, while no other run is live.
+
+        None as soon as one live row is not such a run: the verdict that skips
+        the server must never cover a run with its server on this machine.
+        """
+        lifecycle = self.lifecycle
+        manifest = getattr(lifecycle, "manifest", None)
+        lister = getattr(manifest, "list_runs", None)
+        if not callable(lister):
+            return None
+        try:
+            runs = lister()
+        except Exception:
+            return None
+        live = [run for run in runs if getattr(run, "state", None) != "EXITED"]
+        if not live:
+            return None
+        if any(getattr(run, "remote_server", False) is not True for run in live):
+            return None
+        for run in live:
+            run_id = getattr(run, "run_id", None)
+            if isinstance(run_id, str) and run_id:
+                return run_id
+        return None
+
     def _durable_run_state(self, run_id: str | None) -> str | None:
         if not isinstance(run_id, str) or not run_id:
             return None
@@ -5585,6 +5616,12 @@ class ServerState:
                 "error": "bridge_disabled",
                 "run_id": self._active_no_bridge_run_id(),
             }
+        if code == "server_remote":
+            return 409, {
+                "error": "server_remote",
+                "run_id": self._active_remote_server_run_id(),
+                "hint": _SERVER_REMOTE_HINT,
+            }
         retirement_reason = None
         if code == "binding_retired" and peer is not None:
             with self._lock:
@@ -5610,6 +5647,8 @@ class ServerState:
     ) -> tuple[str | None, list[dict] | None, str | None]:
         if self._active_no_bridge_run_id() is not None:
             return "bridge_disabled", None, None
+        if peer == "server" and self._active_remote_server_run_id() is not None:
+            return "server_remote", None, None
         mutation = command_requires_lease(cmd)
         candidates = self._active_bindings_for_peer(peer)
         bound = [binding for binding in candidates if binding.state == BINDING_BOUND]
@@ -6366,6 +6405,15 @@ class ServerState:
                     self._fence_reject_counts.get("bridge_disabled", 0) + 1
                 )
             return self._fence_reject_response("bridge_disabled", peer=peer)
+
+        # A server verb has no peer here while the run's server is on another
+        # machine: refuse it at once, as bridge_disabled does for its run.
+        if peer == "server" and self._active_remote_server_run_id() is not None:
+            with self._lock:
+                self._fence_reject_counts["server_remote"] = (
+                    self._fence_reject_counts.get("server_remote", 0) + 1
+                )
+            return self._fence_reject_response("server_remote", peer=peer)
 
         # Version gate at the enqueue ingress (daemon authority, d): reject before
         # queueing when the target peer is on a blocked version. Active only when a
@@ -9566,6 +9614,7 @@ class ServerState:
             now = self._now()
         self.reap_expired_commands(now, expire=expire)
         no_bridge = self._active_no_bridge_run_id() is not None
+        remote_server = self._active_remote_server_run_id() is not None
         with self._lock:
             last_poll_at = dict(self._last_poll_at)
             versions = dict(self._poll_versions)
@@ -9618,6 +9667,8 @@ class ServerState:
         }
         if no_bridge:
             payload["no_bridge"] = True
+        if remote_server:
+            payload["remote_server"] = True
         pending = self._profile_pending_messages()
         if pending:
             payload["profile_restore_errors"] = pending

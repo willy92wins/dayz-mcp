@@ -124,6 +124,8 @@ _REMOTE_ERROR_CODES = frozenset({
     "run_state_unavailable",
     "run_protected",
     "enqueue_cancelled",
+    # #578: a server verb in a client run whose server is on another machine.
+    "server_remote",
     # lease-grant race surfaced by session_coordination._validate_token_locked on /enqueue.
     "session_granting",
     # dayz_test_foreground refusals (process_lifecycle.foreground_run, 8b1c).

@@ -8493,7 +8493,9 @@ def _bridge_status_description() -> str:
         "SERVER_CODE_FRESHNESS text block and result _meta mark responses "
         "observed as stale/unknown. Read the original payload separately, "
         "not by concatenating text blocks. Reopen the MCP client to load new "
-        "server code."
+        "server code. remote_server true means the run's server is on another "
+        "machine: ready judges only the local client, and a command for the "
+        "server answers server_remote."
     )
 
 
@@ -9179,6 +9181,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "both, the run this call started is closed, server_boot_stop says "
             "whether that close worked, and a failed close names "
             "dayz_test_stop. "
+            "mod_fingerprints lists, in -mod= load order, each mod folder's "
+            "pbo count and a 16-hex fingerprint of its packed files, null "
+            "when it cannot be read or the call did not succeed. "
             f"{GODMODE_DEFAULT_LINE}"
         )
     )
