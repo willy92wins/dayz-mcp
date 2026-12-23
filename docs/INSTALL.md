@@ -309,6 +309,14 @@ manifest path inside it. Lock files under `DayZ_MCP_shared\build-locks` had
 been created there as well: a lock file made inside the app and the one the
 daemon makes are two files, and they do not exclude each other.
 
+`python -m dayz_mcp.box_turn` refuses to join the shared queue from the app's
+shells with `private_queue_copy` (exit code 76): a new file in the shared root
+lands in the app's copy, so this process sees a queue nobody else sees and the
+turn would exclude nobody. `dayz-mcp setup` refuses the same condition with
+`packaged_shell_unsupported` unless `--allow-packaged-shell` is passed. Run
+`box_turn` from outside the app, for example through WMI:
+`Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='"<python>" -m dayz_mcp.box_turn run --purpose <purpose> -- <command>'; CurrentDirectory='<dir>'}`.
+
 - Run `install-mcp.ps1`, `install_mcp.py`, `python -m dayz_mcp.doctor` and any
   `python -m dayz_mcp` you start by hand from a PowerShell opened outside the
   app, for example from the Start menu.
