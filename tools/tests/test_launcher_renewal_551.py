@@ -44,7 +44,13 @@ from dayz_mcp import launcher_registry_update as updater
 from dayz_mcp import native_bundle_renewal as renewal
 from dayz_mcp import win32_fileinfo
 from tests import authority_owner_helpers
-from tests.native_bundle_helpers import Fixture, _environment, _materialize_policy, _sha
+from tests.native_bundle_helpers import (
+    Fixture,
+    _canonical,
+    _environment,
+    _materialize_policy,
+    _sha,
+)
 
 _SHA_A = "AB" * 32
 _SHA_B = "CD" * 32
@@ -542,6 +548,118 @@ class StagedBuildTest(_RenewBase):
         self.assertIn("registry row already names the new bundle", step)
         self.assertNotIn("replace-dayz-test-v1", step)
         self.assertNotIn("was restored", step)
+
+
+class InterruptedPublishRecoveryTest(_RenewBase):
+    """R3: a renewal killed between the publish and the registry replace.
+
+    With P0-B the old bundle stays in ``.previous`` until the replace commits,
+    so a process killed there leaves the candidate at the active path and the
+    registry row still describing the bundle in ``.previous``. The next start
+    refuses that row (the active path is a new directory) and classify() of
+    the candidate answers already_fresh: the next renewal has to put the tree
+    the registry still names back and renew from there.
+    """
+
+    def _registry_naming(self, tree: Path) -> bytes:
+        entry = launcher_registry._create_registry_entry_for_test(
+            "dayz-test-v1", tree, "dayz-test-launcher.exe"
+        )
+        return _canonical({"format_version": 1, "launchers": [entry]})
+
+    def _previous(self) -> Path:
+        return self.fixture.root.with_name(self.fixture.root.name + ".previous")
+
+    def _crash_after_publish(self) -> dict[str, dict[str, object]]:
+        """Candidate active, old bundle kept in .previous, registry naming it."""
+        self.ready()
+        (self.fixture.root / "dayz-test-launcher.exe").write_bytes(b"MZ old\n")
+        old_rows = self.fixture.rows()
+        self.registry.write_bytes(self._registry_naming(self.fixture.root))
+        self.registry_before = self.registry.read_bytes()
+        staging = self.base / "crashed-staging" / self.fixture.root.name
+        self.fixture.candidate_at(staging)
+        self.candidate_sha = self.fixture.reseal_at(staging)
+        import build_native_launcher as builder
+
+        builder._publish_bundle(
+            staging,
+            self.fixture.root,
+            builder._artifact_fingerprint(staging),
+            keep_previous=True,
+            verify_copy=False,
+        )
+        self.assertTrue(self._previous().is_dir())
+        return old_rows
+
+    def test_a_renewal_killed_after_the_publish_restores_the_previous_bundle(self) -> None:
+        old_rows = self._crash_after_publish()
+        old_sha = _sha(
+            (self._previous() / "closure-manifest.json").read_bytes()
+        )
+
+        result = self.renew(policy_path=self.iso_policy, journal=old_rows)
+
+        # classify() ran on the restored bundle, not on the unregistered
+        # candidate: the renewal built and replaced from there.
+        self.assertEqual(result["status"], "renewed", result)
+        self.assertEqual(result["manifest_sha256_before"], old_sha)
+        self.assertEqual(result["manifest_sha256_after"], self.candidate_sha)
+        self.assertEqual(
+            _sha((self.fixture.root / "closure-manifest.json").read_bytes()),
+            self.candidate_sha,
+        )
+        self.assertFalse(self._previous().exists())
+
+    def test_a_renewal_killed_between_the_two_renames_restores_the_previous_bundle(
+        self,
+    ) -> None:
+        old_rows = self._crash_after_publish()
+        old_sha = _sha(
+            (self._previous() / "closure-manifest.json").read_bytes()
+        )
+        # Killed after the active path became .previous and before the copy
+        # became the active path: nothing at the path the registry names.
+        shutil.rmtree(self.fixture.root)
+
+        result = self.renew(policy_path=self.iso_policy, journal=old_rows)
+
+        self.assertEqual(result["status"], "renewed", result)
+        self.assertEqual(result["manifest_sha256_before"], old_sha)
+        self.assertEqual(
+            _sha((self.fixture.root / "closure-manifest.json").read_bytes()),
+            self.candidate_sha,
+        )
+        self.assertFalse(self._previous().exists())
+
+    def test_a_renewal_killed_after_the_commit_keeps_the_candidate(self) -> None:
+        self._crash_after_publish()
+        self.registry.write_bytes(self._registry_naming(self.fixture.root))
+        candidate = self.candidate_sha
+
+        result = self.renew(policy_path=self.iso_policy)
+
+        self.assertEqual(result["status"], "already_fresh", result)
+        self.assertEqual(
+            _sha((self.fixture.root / "closure-manifest.json").read_bytes()),
+            candidate,
+        )
+        # The committed candidate stays active; the stale tree is discarded.
+        self.assertFalse(self._previous().exists())
+
+    def test_a_dry_run_does_not_touch_the_interrupted_state(self) -> None:
+        old_rows = self._crash_after_publish()
+        candidate = self.candidate_sha
+
+        result = self.renew(policy_path=self.iso_policy, journal=old_rows, dry_run=True)
+
+        self.assertEqual(result["status"], "already_fresh", result)
+        self.assertTrue(self._previous().is_dir())
+        self.assertEqual(
+            _sha((self.fixture.root / "closure-manifest.json").read_bytes()),
+            candidate,
+        )
+        self.assertEqual(self.registry.read_bytes(), self.registry_before)
 
 
 class DoctorPolicyNextStep551Test(unittest.TestCase):

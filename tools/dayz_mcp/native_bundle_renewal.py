@@ -2004,6 +2004,77 @@ def _error_token(error: BaseException) -> str:
     return text if text and text.isascii() and text.isidentifier() else "replace_failed"
 
 
+def _registry_row(registry: Path) -> dict[str, object] | None:
+    """The dayz-test-v1 row of the registry, or None when there is none to read."""
+    try:
+        raw, _identity = _updater._read_pinned(registry)
+        entries = _updater.launcher_registry._parse_launcher_registry(
+            raw.decode("utf-8")
+        )
+    except Exception:
+        return None
+    for item in entries:
+        if item.get("id") == "dayz-test-v1":
+            return item
+    return None
+
+
+def _row_names_tree(row: dict[str, object], tree: Path, *, with_root: bool) -> bool:
+    """Whether ``row`` is the row that installing ``tree`` would register.
+
+    The row stores the root's identity and the launcher's digest, so it names
+    the tree that was there, not a path: another directory moved to the root
+    path no longer matches. ``with_root`` also compares the root path, which
+    only the tree sitting at that path matches.
+    """
+    try:
+        expected = _updater.launcher_registry._create_registry_entry_for_test(
+            "dayz-test-v1", tree, str(row.get("relative_path"))
+        )
+    except Exception:
+        return False
+    keys = ("id", "root_file_id", "relative_path", "sha256")
+    if with_root:
+        keys += ("root",)
+    return all(row.get(key) == expected.get(key) for key in keys)
+
+
+def _recover_interrupted_publish(bundle: Path, registry: Path) -> bool:
+    """Undo a publish that stopped before the registry row named it (P0-B).
+
+    renew() keeps the old bundle in ``.previous`` until the replace commits,
+    but a process killed in between leaves the candidate at the active path
+    and the registry naming the tree in ``.previous``: the next start refuses
+    the row (``launcher_root_identity_drift``) and classify() of the candidate
+    answers already_fresh, so neither the launch nor the renewal recovers on
+    its own. Under the registry lock of renew(), before classify(): put the
+    tree the registry still names back at the active path. A registry that
+    already names the active tree has nothing to undo, and its ``.previous``
+    is what a committed renewal left behind: it is removed.
+    """
+    previous = bundle.with_name(bundle.name + ".previous")
+    if not previous.is_dir():
+        return False
+    row = _registry_row(registry)
+    if row is None:
+        return False
+    import build_native_launcher as builder
+
+    if _row_names_tree(row, bundle, with_root=True):
+        try:
+            builder.discard_previous_bundle(previous)
+        except Exception:
+            pass
+        return False
+    if not _row_names_tree(row, previous, with_root=False):
+        return False
+    try:
+        builder.restore_previous_bundle(previous, bundle)
+    except Exception:
+        return False
+    return True
+
+
 def renew(
     *,
     reason: str,
@@ -2131,6 +2202,8 @@ def renew(
         AbstractContextManager[object],
         acquire(exclusive=True, path=lock, deadline_s=LOCK_DEADLINE_S),
     ):
+        if not dry_run:
+            _recover_interrupted_publish(bundle, registry)
         before_raw, _before_identity = _updater._read_pinned(registry)
         registry_before = _updater._sha256(before_raw)
         verdict = classify_now(registry_before)
