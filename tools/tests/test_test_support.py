@@ -144,6 +144,7 @@ class HttpHelperStdoutTest(unittest.TestCase):
             self.assertEqual(result.get("value"), (200, {"ok": True}))
         finally:
             release.set()
+            worker.join(timeout=30.0)
             server.shutdown()
             server.server_close()
             server_thread.join(timeout=2.0)
