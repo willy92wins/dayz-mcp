@@ -158,6 +158,68 @@ class ServerConsoleTest(unittest.TestCase):
         )
 
 
+class StartupWindowTest(unittest.TestCase):
+    """A starting DayZDiag shows a visible #32770 titled "DayZ" without text, so a
+    process that was only loading was reported as stuck. Read from a live start:
+    client splash 0.2-9.5 s, server splash 0.2-7.0 s, server console with that
+    title 7.1-15.9 s."""
+
+    def setUp(self) -> None:
+        self.fake = FakeStuckWin32()
+        self.fake.add_process(MANAGED_PID, GAME_PATH, CREATE_TIME)
+
+    def _rows(self, age: float) -> list[dict[str, object]]:
+        rows = [{"pid": MANAGED_PID, "owner": "managed", "run_id": "r-1"}]
+        return stuck_box.detect_stuck(
+            rows, fns=self.fake.as_fns(), now=CREATE_TIME + age
+        )["stuck"]
+
+    def test_the_splash_of_a_starting_process_is_not_stuck(self) -> None:
+        self.fake.add_window(
+            900, MANAGED_PID, "#32770", text="DayZ", children=[(901, "Button", "")]
+        )
+        self.assertEqual(self._rows(0.15), [])
+        self.assertEqual(self._rows(stuck_box.STARTUP_MAX_AGE_S), [])
+
+    def test_the_server_console_before_its_title_is_not_stuck(self) -> None:
+        self.fake.add_window(
+            900, MANAGED_PID, "#32770", text="DayZ", children=[(901, "RichEdit20A", "")]
+        )
+        self.assertEqual(self._rows(7.2), [])
+
+    def test_a_splash_that_stays_is_reported(self) -> None:
+        self.fake.add_window(900, MANAGED_PID, "#32770", text="DayZ")
+        (row,) = self._rows(stuck_box.STARTUP_MAX_AGE_S + 1.0)
+        self.assertEqual((row["reason"], row["title"]), ("dialog", "DayZ"))
+
+    def test_a_creation_time_in_the_future_does_not_hide_it(self) -> None:
+        self.fake.add_window(900, MANAGED_PID, "#32770", text="DayZ")
+        (row,) = self._rows(-5.0)
+        self.assertEqual(row["reason"], "dialog")
+
+    def test_a_dialog_with_text_or_another_title_is_reported_at_once(self) -> None:
+        for title, text, reason in (
+            ("DayZ", "Addon needs another addon", "dialog"),
+            ("DayZ", "Can't compile \"World\" script module!", "engine_dialog"),
+            ("Warning", "", "dialog"),
+        ):
+            with self.subTest(title=title, text=text):
+                self.fake.windows.clear()
+                self.fake.add_window(
+                    900, MANAGED_PID, "#32770", text=title, children=[(901, "Static", text)]
+                )
+                (row,) = self._rows(0.15)
+                self.assertEqual(row["reason"], reason)
+
+    def test_another_dialog_next_to_the_splash_is_reported(self) -> None:
+        self.fake.add_window(900, MANAGED_PID, "#32770", text="DayZ")
+        self.fake.add_window(
+            910, MANAGED_PID, "#32770", text="Warning", children=[(911, "Static", "No file")]
+        )
+        (row,) = self._rows(0.15)
+        self.assertEqual((row["reason"], row["title"]), ("dialog", "Warning"))
+
+
 class StuckBoxModuleTest(unittest.TestCase):
     def test_dialog_title_and_static_text_are_capped_at_500(self) -> None:
         fake = FakeStuckWin32()
