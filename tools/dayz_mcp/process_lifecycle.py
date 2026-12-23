@@ -12609,6 +12609,7 @@ class ProcessLifecycle:
         *,
         now: float | None = None,
         reason: object = None,
+        gone_first_seen: dict[tuple[int, str], float] | None = None,
     ) -> str | Mapping[str, str] | None:
         """Run id or holder detail that registers this PID, or None.
 
@@ -12618,7 +12619,8 @@ class ProcessLifecycle:
         PID, not a registration of this process.  An unreadable manifest, or a
         box-holder scan that fails closed (``UNKNOWN_HOLDER``), answers ``""``:
         treated as a managed run with no hint. A holder mapping names the other
-        instance or the record file that failed the scan.
+        instance or the record file that failed the scan.  ``gone_first_seen``
+        pins the dead-owner count of a close in progress to its own copy.
         """
         try:
             runs = list(self.manifest.list_runs())
@@ -12647,11 +12649,17 @@ class ProcessLifecycle:
         if claim.daemon_gone:
             clock = float(now) if now is not None else time.time()
             proc_key = self._holder_process_key(int(pid), create_time)
-            with self._stuck_lock:
-                gone_since = self._holder_gone_first_seen.get(proc_key)
+            if gone_first_seen is not None:
+                gone_since = gone_first_seen.get(proc_key)
                 if gone_since is None:
                     gone_since = clock
-                    self._holder_gone_first_seen[proc_key] = gone_since
+                    gone_first_seen[proc_key] = gone_since
+            else:
+                with self._stuck_lock:
+                    gone_since = self._holder_gone_first_seen.get(proc_key)
+                    if gone_since is None:
+                        gone_since = clock
+                        self._holder_gone_first_seen[proc_key] = gone_since
             grace = stuck_box.grace_for_reason(reason)
             if grace is not None and clock - gone_since >= grace:
                 return None
@@ -12700,10 +12708,15 @@ class ProcessLifecycle:
                 proc_key = self._holder_process_key(pid, create_time)
                 reporter_keys = self._holder_gone_reporter_keys(row)
                 if was_holder_gone:
-                    for tracked in (proc_key, *sorted(reporter_keys)):
-                        if tracked not in self._holder_gone_first_seen:
-                            self._holder_gone_first_seen[tracked] = float(now)
+                    if proc_key not in self._holder_gone_first_seen:
+                        self._holder_gone_first_seen[proc_key] = float(now)
                     gone_since = self._holder_gone_first_seen[proc_key]
+                    for tracked in sorted(reporter_keys):
+                        # A reporter of the same DayZ and owner counts from
+                        # the parent's first sighting, even when the child
+                        # scan sees it later.
+                        if tracked not in self._holder_gone_first_seen:
+                            self._holder_gone_first_seen[tracked] = gone_since
                     grace = stuck_box.grace_for_reason(reason)
                     if grace is not None and float(now) - gone_since >= grace:
                         decorated["owner"] = "foreign"
@@ -12821,10 +12834,30 @@ class ProcessLifecycle:
         """The stuck close sequence for a foreign process only."""
         fns = self._stuck_fns()
         reason = row.get("reason")
+        raw_pid = row.get("pid")
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+            own_key = self._holder_process_key(raw_pid, row.get("create_time"))
+        else:
+            own_key = None
+        # The close keeps the dead-owner count it started with: a concurrent
+        # scan may prune the shared map once the parent has exited.
+        with self._stuck_lock:
+            keys = self._holder_gone_reporter_keys(row)
+            if own_key is not None:
+                keys.add(own_key)
+            gone_first_seen = {
+                key: self._holder_gone_first_seen[key]
+                for key in keys
+                if key in self._holder_gone_first_seen
+            }
 
         def manifest_run(pid: int, create_time: object):
             return self._manifest_run_for(
-                pid, create_time, now=now, reason=reason
+                pid,
+                create_time,
+                now=now,
+                reason=reason,
+                gone_first_seen=gone_first_seen,
             )
 
         return stuck_box.close_stuck_process(

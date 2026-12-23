@@ -12,8 +12,10 @@ import sys
 import threading
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
 from unittest.mock import patch
 
 from tests.steam_helpers import FakeSteamGate
@@ -905,6 +907,159 @@ class RefreshBoxHolderRaceTest(Issue585Fixture):
 
         self.assertEqual(self.store.get("run-race-1").state, "EXITED")
         self.assertFalse(self._own_path().exists())
+
+
+class DeadOwnerReporterCloseRaceTest(Issue585Fixture):
+    HWND_DIALOG = 700
+    HWND_REPORTER = 900
+
+    @property
+    def grace(self) -> float:
+        return float(stuck_box.GRACE_BY_REASON[stuck_box.ENGINE_DIALOG_REASON])
+
+    def _add_parent_and_reporter(self, *, see_reporter: bool = True) -> None:
+        self.fake.add_process(MANAGED_PID, GAME_PATH, CREATE_TIME)
+        self.fake.add_dialog(MANAGED_PID, hwnd=self.HWND_DIALOG)
+        self.fake.add_process(
+            REPORTER_PID,
+            r"C:\DayZ\CrashReporter.exe",
+            CREATE_TIME + 5.0,
+            ppid=MANAGED_PID,
+        )
+        self.fake.add_window(
+            self.HWND_REPORTER, REPORTER_PID, "#32770", text="CrashReporter"
+        )
+        self.fake.on_post.append(
+            lambda window, msg, *_rest: self.fake.processes[REPORTER_PID].__setitem__(
+                "alive", False
+            )
+            if window == self.HWND_REPORTER and msg == stuck_box.WM_CLOSE
+            else None
+        )
+        self.diag.append({"pid": MANAGED_PID, "name": "DayZDiag_x64.exe"})
+        if see_reporter:
+            self._show_reporter()
+
+    def _show_reporter(self) -> None:
+        self.children.append(
+            {"pid": REPORTER_PID, "ppid": MANAGED_PID, "name": "CrashReporter.exe"}
+        )
+
+    def _on_terminate(self, callback) -> None:
+        fns = cast(stuck_box.StuckWin32Fns, self.lifecycle.stuck_fns)
+        original = fns.terminate_process
+
+        def terminate(handle: int) -> bool:
+            result = original(handle)
+            callback()
+            return result
+
+        self.lifecycle.stuck_fns = replace(fns, terminate_process=terminate)
+
+    def _holder_naming(self, pids: tuple[int, ...]) -> None:
+        created = {MANAGED_PID: CREATE_TIME, REPORTER_PID: CREATE_TIME + 5.0}
+        self._write_holder(
+            rows=[{"pid": pid, "created": created[pid]} for pid in pids]
+        )
+
+    def test_concurrent_occupancy_after_the_parent_is_terminated_still_closes_the_reporter(
+        self,
+    ) -> None:
+        self.alive_result = False
+        self._holder_naming((MANAGED_PID, REPORTER_PID))
+        self._add_parent_and_reporter()
+        self.lifecycle.box_occupancy(now=1000.0)
+        close_at = 1000.0 + self.grace + 1.0
+        self._on_terminate(lambda: self.lifecycle.box_occupancy(now=close_at))
+
+        closed = self.lifecycle.sweep_stuck_processes(now=close_at)
+
+        outcome = cast(
+            dict[str, object],
+            next(
+                item["outcome"] for item in closed if item.get("pid") == MANAGED_PID
+            ),
+        )
+        self.assertTrue(outcome["terminated"], outcome)
+        self.assertEqual(outcome["status"], "closed", outcome)
+        self.assertIn(REPORTER_PID, outcome["closed_reporters"])
+        self.assertFalse(self.fake.processes[REPORTER_PID]["alive"])
+        reporter_posts = [
+            post for post in self.fake.posts if post[0] == self.HWND_REPORTER
+        ]
+        self.assertTrue(reporter_posts, self.fake.posts)
+
+    def test_concurrent_occupancy_with_a_record_naming_only_the_parent(
+        self,
+    ) -> None:
+        self.alive_result = False
+        self._holder_naming((MANAGED_PID,))
+        self._add_parent_and_reporter()
+        self.lifecycle.box_occupancy(now=1000.0)
+        close_at = 1000.0 + self.grace + 1.0
+        self._on_terminate(lambda: self.lifecycle.box_occupancy(now=close_at))
+
+        closed = self.lifecycle.sweep_stuck_processes(now=close_at)
+
+        outcome = cast(
+            dict[str, object],
+            next(
+                item["outcome"] for item in closed if item.get("pid") == MANAGED_PID
+            ),
+        )
+        self.assertTrue(outcome["terminated"], outcome)
+        self.assertEqual(outcome["status"], "closed", outcome)
+        self.assertIn(REPORTER_PID, outcome["closed_reporters"])
+        self.assertFalse(self.fake.processes[REPORTER_PID]["alive"])
+
+    def test_owner_back_alive_during_the_close_keeps_the_reporter(self) -> None:
+        self.alive_result = False
+        self._holder_naming((MANAGED_PID, REPORTER_PID))
+        self._add_parent_and_reporter()
+        self.lifecycle.box_occupancy(now=1000.0)
+        close_at = 1000.0 + self.grace + 1.0
+
+        def owner_back() -> None:
+            self.alive_result = True
+            self.lifecycle.box_occupancy(now=close_at)
+
+        self._on_terminate(owner_back)
+
+        closed = self.lifecycle.sweep_stuck_processes(now=close_at)
+
+        outcome = cast(
+            dict[str, object],
+            next(
+                item["outcome"] for item in closed if item.get("pid") == MANAGED_PID
+            ),
+        )
+        self.assertEqual(outcome["status"], "managed_run", outcome)
+        self.assertEqual(outcome["closed_reporters"], [])
+        self.assertTrue(self.fake.processes[REPORTER_PID]["alive"])
+        self.assertEqual(
+            [post for post in self.fake.posts if post[0] == self.HWND_REPORTER], []
+        )
+
+    def test_reporter_seen_after_its_parent_counts_from_the_parent(self) -> None:
+        self.alive_result = False
+        self._holder_naming((MANAGED_PID, REPORTER_PID))
+        self._add_parent_and_reporter(see_reporter=False)
+        self.lifecycle.box_occupancy(now=1000.0)
+        self._show_reporter()
+        self.lifecycle.box_occupancy(now=1030.0)
+
+        closed = self.lifecycle.sweep_stuck_processes(now=1121.0)
+
+        outcome = cast(
+            dict[str, object],
+            next(
+                item["outcome"] for item in closed if item.get("pid") == MANAGED_PID
+            ),
+        )
+        self.assertTrue(outcome["terminated"], outcome)
+        self.assertEqual(outcome["status"], "closed", outcome)
+        self.assertIn(REPORTER_PID, outcome["closed_reporters"])
+        self.assertFalse(self.fake.processes[REPORTER_PID]["alive"])
 
 
 if __name__ == "__main__":
