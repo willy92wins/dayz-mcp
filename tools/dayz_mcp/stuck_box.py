@@ -34,6 +34,12 @@ STATIC_CLASS = "Static"
 # this title (fb-20261222-202436-5fc7). It is a normal window, not a dialog.
 CONSOLE_TITLE_PREFIX = "DayZ Console version"
 CONSOLE_CHILD_CLASS = "RichEdit20A"
+# A starting DayZDiag shows #32770 windows with this title and no Static text:
+# the splash of the client and the server (gone 7-10 s after the start), and the
+# server console until it gets its own title (16 s). They are ignored only while
+# the process is this young: one that stays is reported.
+STARTUP_TITLE = "DayZ"
+STARTUP_MAX_AGE_S = 60.0
 
 ENGINE_DIALOG_REASON = "engine_dialog"
 DIALOG_REASON = "dialog"
@@ -533,6 +539,15 @@ def is_server_console(hwnd: int, fns: StuckWin32Fns) -> bool:
     )
 
 
+def is_startup_window(dialog: Mapping[str, object], age_s: float) -> bool:
+    """True for the textless "DayZ" window of a process that has just started."""
+    return (
+        dialog.get("title") == STARTUP_TITLE
+        and not dialog.get("text")
+        and 0.0 <= age_s <= STARTUP_MAX_AGE_S
+    )
+
+
 def dialog_still_matches(hwnd: int, pid: int, fns: StuckWin32Fns) -> bool:
     """True while ``hwnd`` is a visible #32770 of ``pid`` with a terminal marker."""
     if int(fns.window_pid(int(hwnd))) != int(pid):
@@ -637,6 +652,7 @@ def detect_stuck(
     *,
     child_rows: Iterable[Mapping[str, object]] = (),
     fns: StuckWin32Fns | None = None,
+    now: float | None = None,
 ) -> dict[str, object]:
     """Scan DayZ candidates for a dialog, a hang or a CrashReporter child.
 
@@ -694,8 +710,13 @@ def detect_stuck(
         else:
             # A dialog without a terminal marker is only diagnostic: it is
             # published as ``dialog`` and never closed on its own.
+            age_s = (time.time() if now is None else now) - float(
+                ident["create_time_epoch"]
+            )
             for dialog in dialogs:
                 if is_server_console(int(dialog["hwnd"]), api):
+                    continue
+                if is_startup_window(dialog, age_s):
                     continue
                 reason = DIALOG_REASON
                 title = str(dialog["title"])
