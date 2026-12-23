@@ -1759,7 +1759,7 @@ def _run_build(
     private_directory: Path | None = None
     try:
         private_directory = _private_policy_directory()
-        # tempfile.gettempdir() reads TMPDIR first, then TMP, then TEMP.
+        # tempfile.gettempdir() looks at TMPDIR first, then TEMP, then TMP.
         private_temp = str(private_directory)
         environment["TEMP"] = private_temp
         environment["TMP"] = private_temp
