@@ -517,11 +517,11 @@ class StagedBuildTest(_RenewBase):
         self.assertEqual(result["status"], "renewed", result)
         root = Path(str(observed["root"]))
         output = Path(str(observed["output"]))
-        self.assertEqual(observed["canary_during"], [])
-        self.assertEqual(list(canary.iterdir()), [])
         self.assertFalse(output.exists())
         self.assertFalse(root.exists())
         if os.name == "nt":
+            self.assertEqual(observed["canary_during"], [])
+            self.assertEqual(list(canary.iterdir()), [])
             sid = host_config._windows_current_user_sid()
             self.assertIsNotNone(sid)
             self.assertEqual(observed["owner"], sid)
@@ -539,6 +539,13 @@ class StagedBuildTest(_RenewBase):
             self.assertFalse(str(output).lower().startswith(str(canary).lower()))
             self.assertFalse(str(root).lower().startswith(str(canary).lower()))
         else:
+            policy_root = root.parent
+            self.assertEqual(
+                policy_root.name,
+                f"{renewal._POLICY_TEMP_ROOT_PREFIX}{os.getuid()}",
+            )
+            self.assertEqual(observed["canary_during"], [policy_root])
+            self.assertEqual(list(canary.iterdir()), [policy_root])
             self.assertEqual(observed["mode"], 0o700)
             self.assertEqual(observed["uid"], os.getuid())
             self.assertNotEqual(root.parent, canary)

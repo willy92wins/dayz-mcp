@@ -55,6 +55,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import traceback
 import unittest
 import warnings
@@ -66,8 +67,10 @@ from types import SimpleNamespace
 from typing import Any, NamedTuple
 from unittest.mock import patch
 
+from dayz_mcp import host_config
 from dayz_mcp import launcher_registry_update as updater
 from dayz_mcp import native_bundle_renewal as renewal
+from tests import authority_owner_helpers
 from tests.native_bundle_helpers import (
     Fixture,
     _environment,
@@ -652,6 +655,216 @@ class VerifiedPolicyBytesTest(_RenewBase):
         self.assertEqual(result["status"], "renewed", result)
         self.assertNotIn("policy", result)
         self.assertNotRegex(json.dumps(result), _ABSOLUTE_PATH)
+
+    def test_the_child_temp_dirs_are_the_private_build_directory(self) -> None:
+        self.renew_ready()
+        canary = self.base / "shared-temp"
+        canary.mkdir()
+        observed: dict[str, Any] = {}
+        real_child = self._child_build
+
+        def probing_child(command: list[str], **kwargs: object):
+            completed = real_child(command, **kwargs)
+            environment = kwargs.get("env")
+            assert isinstance(environment, dict)
+            self.captured["build_dirs"] = (
+                environment.get("TEMP"),
+                environment.get("TMP"),
+                environment.get("TMPDIR"),
+            )
+            value = environment.get("TEMP")
+            temp = Path(value) if isinstance(value, str) and value else None
+            observed["exists_during"] = bool(temp and temp.is_dir())
+            observed["policy_parent"] = self.captured["policy_path"].parent
+            if temp is not None and temp.is_dir():
+                if os.name == "nt":
+                    observed["sddl"] = authority_owner_helpers.security_sddl(temp)
+                    observed["owner"] = authority_owner_helpers.owner_sid(temp)
+                else:
+                    info = os.lstat(temp)
+                    observed["mode"] = stat.S_IMODE(info.st_mode)
+                    observed["uid"] = info.st_uid
+            return completed
+
+        with patch.object(
+            tempfile, "gettempdir", return_value=str(canary)
+        ), patch.object(subprocess, "run", probing_child):
+            result = self.renew(
+                policy_path=self.iso_policy,
+                run_build=renewal._run_build,
+                audit=self.events.append,
+            )
+
+        self.assertEqual(result["status"], "renewed", result)
+        dirs = self.captured["build_dirs"]
+        expected = str(observed["policy_parent"])
+        self.assertEqual(dirs, (expected, expected, expected))
+        temp = Path(expected)
+        self.assertEqual(temp, observed["policy_parent"])
+        self.assertTrue(observed["exists_during"])
+        self.assertNotEqual(temp, canary)
+        self.assertFalse(temp.exists())
+        if os.name == "nt":
+            sid = host_config._windows_current_user_sid()
+            self.assertIsNotNone(sid)
+            self.assertEqual(observed["owner"], sid)
+            sddl = str(observed["sddl"])
+            self.assertIn("D:P(", sddl)
+            parsed = [
+                ace.split(";") for ace in re.findall(r"\(([^()]*)\)", sddl)
+            ]
+            user_token = host_config._windows_current_user_sddl_owner()
+            self.assertEqual({fields[5] for fields in parsed}, {user_token, "SY"})
+            self.assertNotIn("WD", [fields[5] for fields in parsed])
+            self.assertTrue(
+                str(temp).lower().startswith(str(self.fixture.local).lower())
+            )
+            self.assertFalse(str(temp).lower().startswith(str(canary).lower()))
+        else:
+            self.assertEqual(observed["mode"], 0o700)
+            self.assertEqual(observed["uid"], os.getuid())
+            self.assertNotEqual(temp, canary)
+
+    def test_a_real_interpreter_reads_its_temp_dir_from_that_environment(
+        self,
+    ) -> None:
+        self.renew_ready()
+        real_run = subprocess.run
+        real_child = self._child_build
+        probe: dict[str, Any] = {}
+
+        def probing_child(command: list[str], **kwargs: object):
+            completed = real_child(command, **kwargs)
+            environment = kwargs.get("env")
+            assert isinstance(environment, dict)
+            if environment.get("TEMP"):
+                probe["completed"] = real_run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import tempfile; print(tempfile.gettempdir())",
+                    ],
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                )
+            return completed
+
+        with patch.object(subprocess, "run", probing_child):
+            result = self.renew(
+                policy_path=self.iso_policy,
+                run_build=renewal._run_build,
+                audit=self.events.append,
+            )
+
+        self.assertEqual(result["status"], "renewed", result)
+        self.assertTrue("completed" in probe, "child TEMP was not set")
+        completed = probe["completed"]
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        reported = os.path.normcase(os.path.abspath(completed.stdout.strip()))
+        policy_directory = os.path.normcase(
+            os.path.abspath(str(self.captured["policy_path"].parent))
+        )
+        self.assertEqual(reported, policy_directory)
+
+    def _run_build_with(self, outcome: str) -> dict[str, Any]:
+        observed: dict[str, Any] = {}
+
+        def child(command: list[str], **kwargs: object):
+            environment = kwargs.get("env")
+            assert isinstance(environment, dict)
+            value = environment.get("TEMP")
+            temp = Path(value) if isinstance(value, str) and value else None
+            observed["temp"] = temp
+            observed["exists_during"] = bool(temp and temp.is_dir())
+            if "--policy" in command:
+                observed["policy_parent"] = Path(
+                    command[command.index("--policy") + 1]
+                ).parent
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(command, 1)
+            code = 0 if outcome == "success" else 3
+            return subprocess.CompletedProcess(command, code, "", "build failed")
+
+        with patch.object(subprocess, "run", child):
+            try:
+                observed["code"] = renewal._run_build(
+                    self.base, policy_bytes=b'{"v": 1}'
+                )
+            except renewal.RenewalRefused as error:
+                observed["reason"] = error.reason
+        temp = observed["temp"]
+        observed["exists_after"] = bool(temp and temp.exists())
+        return observed
+
+    def test_the_private_build_directory_is_removed_on_every_outcome(self) -> None:
+        for outcome, reason in (
+            ("success", None),
+            ("failed", "build_failed"),
+            ("timeout", "build_timeout"),
+        ):
+            with self.subTest(outcome=outcome):
+                observed = self._run_build_with(outcome)
+                self.assertIsNotNone(observed["temp"], "child TEMP was not set")
+                self.assertEqual(observed["temp"], observed["policy_parent"])
+                self.assertTrue(observed["exists_during"])
+                self.assertFalse(observed["exists_after"])
+                if reason is None:
+                    self.assertEqual(observed.get("code"), 0)
+                else:
+                    self.assertEqual(observed.get("reason"), reason)
+
+    def test_a_build_without_policy_bytes_also_gets_the_private_temp(self) -> None:
+        canary = self.base / "shared-temp"
+        canary.mkdir()
+        observed: dict[str, Any] = {}
+
+        def child(command: list[str], **kwargs: object):
+            environment = kwargs.get("env")
+            assert isinstance(environment, dict)
+            value = environment.get("TEMP")
+            temp = Path(value) if isinstance(value, str) and value else None
+            observed["dirs"] = (
+                environment.get("TEMP"),
+                environment.get("TMP"),
+                environment.get("TMPDIR"),
+            )
+            observed["temp"] = temp
+            observed["exists_during"] = bool(temp and temp.is_dir())
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch.object(
+            tempfile, "gettempdir", return_value=str(canary)
+        ), patch.object(subprocess, "run", child):
+            code = renewal._run_build(self.base, policy_bytes=None)
+
+        self.assertEqual(code, 0)
+        dirs = observed["dirs"]
+        self.assertIsNotNone(dirs[0], "child TEMP was not set")
+        self.assertEqual(dirs, (dirs[0], dirs[0], dirs[0]))
+        temp = Path(str(dirs[0]))
+        self.assertTrue(observed["exists_during"])
+        self.assertNotEqual(temp, canary)
+        self.assertFalse(temp.exists())
+
+    def test_a_private_directory_refusal_never_launches_the_builder(self) -> None:
+        for reason in (
+            "policy_temp_not_private",
+            "policy_temp_python_unpatched",
+        ):
+            for policy_bytes in (None, b'{"v": 1}'):
+                with self.subTest(reason=reason, policy_bytes=policy_bytes):
+                    with patch.object(
+                        renewal,
+                        "_private_policy_directory",
+                        side_effect=renewal.RenewalRefused(reason),
+                    ), patch.object(subprocess, "run") as run:
+                        with self.assertRaises(renewal.RenewalRefused) as caught:
+                            renewal._run_build(
+                                self.base, policy_bytes=policy_bytes
+                            )
+                    self.assertEqual(run.call_count, 0)
+                    self.assertEqual(caught.exception.reason, reason)
 
 
 class VerifyRejectionTest(_RenewBase):

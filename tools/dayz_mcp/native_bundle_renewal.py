@@ -1731,7 +1731,9 @@ def _run_build(
     names: the child seals exactly the document the parent compared and never
     reopens a path the operator could have edited after the comparison (1213 r6
     P1). The temp tree is removed in a ``finally``, whatever the build did, and
-    its path is never put in a result or an audit event.
+    its path is never put in a result or an audit event. Every build runs with
+    TEMP, TMP and TMPDIR pointed at that same private directory, so the
+    builder's own temp files never land in the shared temp directory.
     """
     tools = Path(tools_root)
     entry = tools / "build_native_launcher.py"
@@ -1756,10 +1758,15 @@ def _run_build(
         command.extend(["--output", str(output)])
     private_directory: Path | None = None
     try:
+        private_directory = _private_policy_directory()
+        # tempfile.gettempdir() reads TMPDIR first, then TMP, then TEMP.
+        private_temp = str(private_directory)
+        environment["TEMP"] = private_temp
+        environment["TMP"] = private_temp
+        environment["TMPDIR"] = private_temp
         if policy_bytes is None:
             policy_argument = _build_policy_path(policy_path)
         else:
-            private_directory = _private_policy_directory()
             policy_argument = str(
                 _write_private_policy(private_directory, policy_bytes)
             )
