@@ -5105,6 +5105,13 @@ class ProcessLifecycle:
                 return reason
         return listed or ports
 
+    def _extension_queue_reason(self) -> str | None:
+        """The queue's refusal of a launch that extends a live run, if any."""
+        refusal = getattr(self.coordinator, "box_extension_refusal", None)
+        if not callable(refusal):
+            return None
+        return refusal()
+
     def _start_rejection(
         self,
         client: ClientIdentity,
@@ -6423,6 +6430,12 @@ class ProcessLifecycle:
                         blocker = getattr(self.coordinator, "box_blocks_start", None)
                         if callable(blocker) and blocker(client):
                             return "box_claimed"
+                elif not reserved_commit:
+                    # An extension passes no turn of its own; a claimed external
+                    # turn (fb-20261222-172046-9956) or an unreadable queue refuses it.
+                    queue_reason = self._extension_queue_reason()
+                    if queue_reason:
+                        return str(queue_reason)
                 return self._box_look(registered_pids, requested_port)
 
             admission_reason = self._look_until_answered(admission_look)
@@ -6704,6 +6717,9 @@ class ProcessLifecycle:
                 # run is written in the same look, before the storage rotation.
                 def last_look() -> str | None:
                     reason = self._box_look(registered_pids, requested_port)
+                    if reason is None and existing is not None and not reserved_commit:
+                        # Time passed since the admission: look at the queue again.
+                        reason = self._extension_queue_reason()
                     if reason is not None or not (existing is None or reserved_commit):
                         return reason
                     if not callable(getattr(self.coordinator, "box_bind_run", None)):

@@ -316,7 +316,7 @@ class ABuild(StartCase):
 
 
 class AClientOfItsOwnRun(StartCase):
-    """A client that joins the server of its session needs no turn."""
+    """A client that joins the server of its session needs no turn of the queue."""
 
     def test_a_read_that_fails_for_a_moment_does_not_refuse_it(self) -> None:
         for look in LOOKS:
@@ -326,12 +326,25 @@ class AClientOfItsOwnRun(StartCase):
                     fails(start, look, what, 2.0)
                     self.launched(start, start.joins_my_run(), 2.0, 3.0)
 
-    def test_it_does_not_ask_the_queue(self) -> None:
-        for what in (NO_QUEUE, LOCKED, NO_WRITE):
+    def test_the_queue_is_read_but_nothing_is_written_to_it(self) -> None:
+        start = Start(self)
+        start.fails(NO_WRITE)
+        self.launched(start, start.joins_my_run(), 0.0, 0.0)
+
+    def test_a_queue_that_stays_unreadable_refuses_it_after_the_retries(self) -> None:
+        # fb-20261222-172046-9956: the external turn that an extension could
+        # launch over is read from the queue, so an unreadable queue refuses
+        # the extension as it refuses a new launch.
+        for what in (NO_QUEUE, LOCKED):
             with self.subTest(what):
                 start = Start(self)
                 start.fails(what)
-                self.launched(start, start.joins_my_run(), 0.0, 0.0)
+                answer = start.joins_my_run()
+                self.assertEqual(answer, {"error": "active_run_exists", "_http_status": 409})
+                self.assertEqual(start.refusals(), [("box_queue_unreadable", None)])
+                self.assertEqual((start.launches, start.active_runs()), ([], ["RUNNING"]))
+                first = 5.0 if what == LOCKED else 0.0
+                self.assertTrue(first + 10.0 <= start.now <= soon(what, 12.0), start.now)
 
 
 class TheRule(unittest.TestCase):

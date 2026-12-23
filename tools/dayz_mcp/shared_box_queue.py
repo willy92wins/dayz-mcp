@@ -672,6 +672,24 @@ def external_claimed_at(*, now: float) -> float | None:
     return None
 
 
+def external_turn_refusal(*, now: float, root: Path | None = None) -> str | None:
+    """Why a launch that extends a live run is refused now, or None.
+
+    Only a claimed external turn holds the queue against an extension: it
+    waits for no run, and it was claimed while no DayZ lived. A waiting entry
+    or the claim of a session of the daemon refuses nothing. An unreadable
+    queue refuses, as it does for a new launch.
+    """
+
+    view = read_view(now=now, root=root, write_purge=False)
+    if view.get("unreadable"):
+        return "box_queue_unreadable"
+    for entry in view["entries"]:
+        if entry.get("kind") == "external" and entry.get("state") == "claimed":
+            return "box_queue_ahead"
+    return None
+
+
 def touch(
     *,
     now: float,
