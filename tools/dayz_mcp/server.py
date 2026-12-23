@@ -8493,7 +8493,9 @@ def _bridge_status_description() -> str:
         "SERVER_CODE_FRESHNESS text block and result _meta mark responses "
         "observed as stale/unknown. Read the original payload separately, "
         "not by concatenating text blocks. Reopen the MCP client to load new "
-        "server code."
+        "server code. remote_server true means the run's server is on another "
+        "machine: ready judges only the local client, and a command for the "
+        "server answers server_remote."
     )
 
 
@@ -9179,6 +9181,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "both, the run this call started is closed, server_boot_stop says "
             "whether that close worked, and a failed close names "
             "dayz_test_stop. "
+            "mod_fingerprints lists, in -mod= load order, each mod folder's "
+            "pbo count and a 16-hex fingerprint of its packed files, null "
+            "when it cannot be read or the call did not succeed. "
             f"{GODMODE_DEFAULT_LINE}"
         )
     )
@@ -14244,7 +14249,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "selector: the snapshot is whatever the cursor has selected. The "
             "client reads the HUD cursor after its own update and does not "
             "call Update, Can, or any action. The server then resolves "
-            "network pairs to registry ids for this run only. "
+            "network pairs to registry ids for this run only. With "
+            "remote_server, object_id values are null because the registry "
+            "is on the other machine. "
             "visible_hierarchy is the effective visibility. A hidden cursor "
             "or an empty target is still a successful read. ok does not mean "
             "an action is available, authoritative, or drawn."

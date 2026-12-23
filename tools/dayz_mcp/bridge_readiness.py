@@ -47,12 +47,14 @@ READY_REASONS = frozenset({
     "legacy_unbound",
     "creation_time_unreadable",
     "bridge_disabled",
+    "server_remote",
 })
 # Public tools named when ready is false. Never lifecycle_status.
 # OK payloads do not get next_step here.
 _READY_NEXT_TOOLS: dict[str, str] = {
     "no_run": "dayz_test_run",
     "bridge_disabled": "dayz_test_stop",
+    "server_remote": "bridge_status",
     "binding_not_ready": "bridge_status",
     "server_poll_stale": "bridge_status",
     "client_not_polling": "bridge_status",
@@ -152,9 +154,14 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
     A BOUND peer with no accredited poll this generation is binding_not_ready,
     not server_poll_stale: leftover last_poll_age_s from a dead pre-launch
     peer must not look like a failed live server (fb-20260917-100411-5edf).
+
+    With remote_server the server of the run is on another machine, so only
+    the client's checks run, in the same order and with the same reasons.
     """
     if status.get("no_bridge") is True:
         return {"ready": False, "reason": "bridge_disabled"}
+    if status.get("remote_server") is True:
+        return _remote_server_client_ready(status)
     server = status.get("server_peer") if isinstance(status.get("server_peer"), dict) else {}
     client = status.get("client_peer") if isinstance(status.get("client_peer"), dict) else {}
     s_age = server.get("last_poll_age_s")
@@ -206,6 +213,35 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
 _BRIDGE_WORLD_READ_COMMANDS = READ_ONLY_COMMANDS - {"logs_since"}
 
 
+def _remote_server_client_ready(status: dict[str, Any]) -> dict[str, Any]:
+    """compute_bridge_ready without the server checks: the client alone.
+
+    No server of this run polls here, so the ages and states of the server
+    peer are not read. Never no_run or server_poll_stale: a client that has
+    not polled yet is binding_not_ready or client_not_polling.
+    """
+    raw_client = status.get("client_peer")
+    client: dict[str, Any] = raw_client if isinstance(raw_client, dict) else {}
+    c_age = client.get("last_poll_age_s")
+    c_live = _peer_is_live(client)
+    c_state = client.get("version_state")
+    c_bind = client.get("binding_state")
+    c_block = _FENCE_BLOCK_READY.get(c_bind)
+    if c_block:
+        return {"ready": False, "reason": c_block}
+    if c_bind == "LEGACY_UNBOUND" and c_age is not None:
+        return {"ready": False, "reason": "legacy_unbound"}
+    if c_live and c_state == "ok":
+        return {"ready": True, "reason": "ready"}
+    if c_bind == "BOUND" and not _finite_poll_age(client.get("bound_last_poll_age_s")):
+        return {"ready": False, "reason": "binding_not_ready"}
+    if not c_live:
+        return {"ready": False, "reason": "client_not_polling"}
+    if c_age is not None and c_state == "legacy_blocked":
+        return {"ready": False, "reason": "client_legacy_blocked"}
+    return {"ready": False, "reason": "version_mismatch"}
+
+
 def _server_read_ready(status: dict[str, Any]) -> dict[str, Any]:
     """compute_bridge_ready for a read the server peer answers alone (inbox 33c5).
 
@@ -216,6 +252,8 @@ def _server_read_ready(status: dict[str, Any]) -> dict[str, Any]:
     """
     if status.get("no_bridge") is True:
         return {"ready": False, "reason": "bridge_disabled"}
+    if status.get("remote_server") is True:
+        return {"ready": False, "reason": "server_remote"}
     server = status.get("server_peer") if isinstance(status.get("server_peer"), dict) else {}
     client = status.get("client_peer") if isinstance(status.get("client_peer"), dict) else {}
     s_age = server.get("last_poll_age_s")
@@ -976,6 +1014,8 @@ def _game_not_ready_reason(
     peer: str | None = None,
 ) -> str:
     if isinstance(status, dict) and peer in {"server", "client"}:
+        if peer == "server" and status.get("remote_server") is True:
+            return "server_remote"
         key = "client_peer" if peer == "client" else "server_peer"
         if not _peer_is_live(status.get(key)):
             return "client_not_polling" if peer == "client" else "server_poll_stale"
