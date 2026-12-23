@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import secrets
 import signal
 import subprocess
@@ -150,6 +151,8 @@ class _Session:
         self._send_lock = threading.Lock()
         self._ended = False
         self._finished = threading.Event()
+        self._input: queue.SimpleQueue = queue.SimpleQueue()
+        self._stdin_done = threading.Event()
 
     def close_connection(self) -> None:
         _close_quietly(self.conn)
@@ -203,30 +206,52 @@ class _Session:
             name="desktop-door-child",
             daemon=True,
         ).start()
-        if self._pump_input(child):
+        # stdin has its own thread: a write into a full pipe must not keep
+        # this thread from seeing the peer leave or serve stopping.
+        threading.Thread(
+            target=self._write_input,
+            args=(child.stdin,),
+            name="desktop-door-input",
+            daemon=True,
+        ).start()
+        if self._pump_input():
             self._end_child(child, mcp_supervisor.STDIN_CLOSE_GRACE_S)
 
-    def _pump_input(self, child: Any) -> bool:
-        """Copy input frames into the child. True when the peer is gone."""
-        stdin = child.stdin
+    def _pump_input(self) -> bool:
+        """Queue input frames for the child's thread. True when the peer is gone."""
         while True:
             try:
                 frame = self.conn.recv_bytes()
             except Exception:
+                self._input.put(None)
                 return True
             if not frame or frame[0] != CHANNEL_INPUT:
+                self._input.put(None)
                 return True
             data = frame[1:]
             if not data:
                 # An input frame without data is the end of the input.
-                _close_quietly(stdin)
+                self._input.put(None)
                 continue
-            try:
-                stdin.write(data)
-                stdin.flush()
-            except (OSError, ValueError):
-                # The child closed its input; its output still flows.
-                pass
+            if not self._stdin_done.is_set():
+                self._input.put(data)
+
+    def _write_input(self, stdin: Any) -> None:
+        """The only owner of the child's stdin: drain the queue, then close it."""
+        try:
+            while True:
+                data = self._input.get()
+                if data is None:
+                    break
+                try:
+                    stdin.write(data)
+                    stdin.flush()
+                except (OSError, ValueError):
+                    # The child closed its input; its output still flows.
+                    break
+        finally:
+            self._stdin_done.set()
+            _close_quietly(stdin)
 
     def _read_output(self, stream: Any, channel: int) -> None:
         try:
@@ -264,6 +289,9 @@ class _Session:
         deadline = time.monotonic() + mcp_supervisor.STDIN_CLOSE_GRACE_S
         for reader in readers:
             reader.join(max(0.0, deadline - time.monotonic()))
+        for reader, stream in zip(readers, (child.stdout, child.stderr)):
+            if not reader.is_alive():
+                _close_quietly(stream)
         self._send_end(exit_code)
 
     def _send_end(self, exit_code: Any) -> None:
@@ -281,8 +309,8 @@ class _Session:
                 pass
 
     def _end_child(self, child: Any, grace: float) -> None:
-        """The peer left: close the child's stdin, then stop that one process."""
-        _close_quietly(child.stdin)
+        """The peer left: the input thread closes the child's stdin once it
+        has drained what the peer sent, then stop that one process."""
         try:
             child.wait(timeout=grace)
             return
@@ -381,7 +409,9 @@ def _serve(command: list[str]) -> int:
             try:
                 conn = listener.accept()
             except Exception:
-                return
+                if stop.is_set():
+                    return
+                continue
             threading.Thread(
                 target=_handle_connection,
                 args=(conn, command, key, stop, sessions, sessions_lock),

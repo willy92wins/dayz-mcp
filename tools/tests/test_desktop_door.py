@@ -359,6 +359,19 @@ class _DoorCase(unittest.TestCase):
             proc.terminate()
         return proc.wait(timeout=timeout)
 
+    def _open_peer(self, record: dict):
+        peer = Client(
+            ("127.0.0.1", int(record["port"])),
+            authkey=bytes.fromhex(record["key"]),
+        )
+
+        def _close() -> None:
+            with contextlib.suppress(Exception):
+                peer.close()
+
+        self.addCleanup(_close)
+        return peer
+
 
 class DesktopDoorBytesTest(_DoorCase):
     def test_one_mib_each_direction_at_the_same_time_arrives_unchanged(self) -> None:
@@ -448,6 +461,39 @@ class DesktopDoorLifecycleTest(_DoorCase):
         )
         self.assertGreaterEqual(time.monotonic() - killed_at, GRACE_S - 0.5)
         self.assertIsNone(serve.poll())
+
+    def test_child_whose_input_pipe_is_full_ends_when_the_peer_leaves(self) -> None:
+        pid_file = self.base / "child.pid"
+        command = self._child("child.py", CHILD_IGNORES_STDIN, str(pid_file))
+        serve = self._serve(command)
+        record = self._wait_door(serve)
+        peer = self._open_peer(record)
+        pid = _wait_pid(pid_file)
+        self._pids.add(pid)
+        # More than a pipe holds: the door's write to the child can block.
+        peer.send_bytes(bytes((desktop_door.CHANNEL_INPUT,)) + b"x" * (16 * 1024))
+        peer.close()
+        left_at = time.monotonic()
+        _wait_until(
+            lambda: not _pid_alive(pid),
+            timeout=GRACE_S + 8.0,
+            message="the child with a full stdin pipe stayed alive after the peer left",
+        )
+        self.assertGreaterEqual(time.monotonic() - left_at, GRACE_S - 0.5)
+        self.assertIsNone(serve.poll())
+
+    def test_serve_stop_ends_the_child_when_its_input_pipe_is_full(self) -> None:
+        pid_file = self.base / "child.pid"
+        command = self._child("child.py", CHILD_IGNORES_STDIN, str(pid_file))
+        serve = self._serve(command)
+        record = self._wait_door(serve)
+        peer = self._open_peer(record)
+        pid = _wait_pid(pid_file)
+        self._pids.add(pid)
+        peer.send_bytes(bytes((desktop_door.CHANNEL_INPUT,)) + b"x" * (16 * 1024))
+        time.sleep(1.0)
+        self.assertEqual(self._stop_serve(serve), 0)
+        self.assertFalse(_pid_alive(pid), "serve left the child running")
 
     def test_child_that_leaves_a_process_holding_its_output_does_not_hold_connect(self) -> None:
         grandchild_pid = self.base / "grandchild.pid"
