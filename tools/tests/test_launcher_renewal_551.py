@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -340,6 +341,15 @@ class _RenewBase(unittest.TestCase):
         self.replaced: list[dict[str, object]] = []
         self.build_outputs: list[Path] = []
         self.candidate_sha: str | None = None
+        # The staging build now needs the private policy temp (P1-A ronda 3).
+        # CI's Windows runners use CPython 3.11.9, which the CVE-2024-4030
+        # guard refuses; these tests exercise the staged renewal, not the
+        # guard floor (PrivatePolicyDirectoryDaclTest does the same).
+        self._usable = patch.object(
+            renewal, "_policy_temp_usable", return_value=True
+        )
+        self._usable.start()
+        self.addCleanup(self._usable.stop)
 
     def _build(
         self,
@@ -462,6 +472,135 @@ class StagedBuildTest(_RenewBase):
         self.assertFalse(
             self.fixture.root.with_name(self.fixture.root.name + ".previous").exists()
         )
+
+    def test_the_staging_tree_is_built_in_a_private_directory_not_shared_temp(self) -> None:
+        """P1-A: the staging root is private, under LOCALAPPDATA (not %TEMP%)."""
+        self.ready()
+        canary = self.base / "shared-temp"
+        canary.mkdir()
+        observed: dict[str, object] = {}
+        real_build = self._build
+
+        def probing_build(
+            tools: Path,
+            *,
+            manifest: object = None,
+            policy_path: object = None,
+            policy_bytes: object = None,
+            output: Path | None = None,
+            **_: object,
+        ) -> int:
+            assert output is not None
+            root = output.parent
+            observed["output"] = output
+            observed["root"] = root
+            code = real_build(
+                tools,
+                manifest=manifest,
+                policy_path=policy_path,
+                policy_bytes=policy_bytes,
+                output=output,
+            )
+            if os.name == "nt":
+                observed["sddl"] = authority_owner_helpers.security_sddl(root)
+                observed["owner"] = authority_owner_helpers.owner_sid(root)
+            else:
+                info = os.lstat(root)
+                observed["mode"] = stat.S_IMODE(info.st_mode)
+                observed["uid"] = info.st_uid
+            observed["canary_during"] = list(canary.iterdir())
+            return code
+
+        with patch.object(tempfile, "gettempdir", return_value=str(canary)):
+            result = self.renew(policy_path=self.iso_policy, run_build=probing_build)
+
+        self.assertEqual(result["status"], "renewed", result)
+        root = Path(str(observed["root"]))
+        output = Path(str(observed["output"]))
+        self.assertEqual(observed["canary_during"], [])
+        self.assertEqual(list(canary.iterdir()), [])
+        self.assertFalse(output.exists())
+        self.assertFalse(root.exists())
+        if os.name == "nt":
+            sid = host_config._windows_current_user_sid()
+            self.assertIsNotNone(sid)
+            self.assertEqual(observed["owner"], sid)
+            sddl = str(observed["sddl"])
+            self.assertIn("D:P(", sddl)
+            parsed = [
+                ace.split(";") for ace in re.findall(r"\(([^()]*)\)", sddl)
+            ]
+            user_token = host_config._windows_current_user_sddl_owner()
+            self.assertEqual({fields[5] for fields in parsed}, {user_token, "SY"})
+            self.assertNotIn("WD", [fields[5] for fields in parsed])
+            self.assertTrue(
+                str(root).lower().startswith(str(self.fixture.local).lower())
+            )
+            self.assertFalse(str(output).lower().startswith(str(canary).lower()))
+            self.assertFalse(str(root).lower().startswith(str(canary).lower()))
+        else:
+            self.assertEqual(observed["mode"], 0o700)
+            self.assertEqual(observed["uid"], os.getuid())
+            self.assertNotEqual(root.parent, canary)
+
+    def test_a_private_staging_directory_refusal_happens_before_the_build(self) -> None:
+        """P1-A: no private root, no build: refuse with the policy token."""
+        self.ready()
+        before = self.active_snapshot()
+        canary = self.base / "shared-temp"
+        canary.mkdir()
+
+        with patch.object(
+            renewal,
+            "_private_policy_directory",
+            side_effect=renewal.RenewalRefused("policy_temp_not_private"),
+        ), patch.object(tempfile, "gettempdir", return_value=str(canary)):
+            with self.assertRaises(renewal.RenewalRefused) as caught:
+                self.renew(policy_path=self.iso_policy)
+
+        self.assertEqual(caught.exception.reason, "policy_temp_not_private")
+        self.assertEqual(self.build_outputs, [])
+        self.assertEqual(self.replaced, [])
+        self.assertEqual(self.active_snapshot(), before)
+        self.assertEqual(self.registry.read_bytes(), self.registry_before)
+        self.assertEqual(list(canary.iterdir()), [])
+
+    def test_a_staged_candidate_altered_after_verify_is_not_published(self) -> None:
+        """P1-B: the fingerprint must match approved_sha before publishing."""
+        self.ready()
+        self._name_active_bundle()
+        before = self.active_snapshot()
+        import build_native_launcher as builder
+
+        real_fingerprint = builder._artifact_fingerprint
+        observed: dict[str, object] = {}
+
+        def tampered_fingerprint(tree: Path) -> dict[str, str]:
+            manifest = json.loads((tree / "closure-manifest.json").read_bytes())
+            manifest["request_policy_sha256"] = "00" * 32
+            (tree / "closure-manifest.json").write_bytes(_canonical(manifest))
+            observed["tampered_sha"] = _sha(
+                (tree / "closure-manifest.json").read_bytes()
+            )
+            return real_fingerprint(tree)
+
+        with patch.object(
+            builder, "_artifact_fingerprint", side_effect=tampered_fingerprint
+        ), patch.object(
+            builder, "_publish_bundle", wraps=builder._publish_bundle
+        ) as publish:
+            with self.assertRaises(renewal.RenewalIncomplete) as caught:
+                self.renew(policy_path=self.iso_policy)
+
+        self.assertEqual(caught.exception.reason, "launcher_manifest_sha_mismatch")
+        self.assertEqual(caught.exception.phase, "verify")
+        self.assertFalse(caught.exception.registry_applied)
+        self.assertFalse(caught.exception.restored)
+        publish.assert_not_called()
+        self.assertEqual(self.replaced, [])
+        self.assertEqual(self.active_snapshot(), before)
+        self.assertFalse(self._previous().exists())
+        self.assertNotEqual(observed["tampered_sha"], self.candidate_sha)
 
     def test_a_verify_rejection_leaves_the_active_bundle_and_registry_untouched(self) -> None:
         self.ready()
@@ -625,6 +764,41 @@ class StagedBuildTest(_RenewBase):
         step = updater._renewal_incomplete_next_step(caught.exception)
         self.assertNotIn("replace-dayz-test-v1", step)
         self.assertNotIn("The bundle is new", step)
+
+    def test_a_swapped_active_bundle_naming_row_is_not_registry_applied(self) -> None:
+        """P2: the row naming tree B is not 'applied' when B is not approved."""
+        self.ready()
+        self._name_active_bundle()
+        before = self.active_snapshot()
+        old_sha = _sha(before["closure-manifest.json"])
+        previous = self._previous()
+
+        def swapped_bundle_then_mismatch(**kwargs: object) -> str:
+            self.replaced.append(dict(kwargs))
+            # Another writer out of the lock replaced the active tree with B
+            # and wrote the row naming B; the replace fails on the manifest
+            # sha of the active tree.
+            self._change_active_manifest()
+            self._write_registry(self._entry("dayz-test-v1", self.fixture.root))
+            raise ValueError("launcher_manifest_sha_mismatch")
+
+        with self.assertRaises(renewal.RenewalIncomplete) as caught:
+            self.renew(
+                policy_path=self.iso_policy, replace=swapped_bundle_then_mismatch
+            )
+
+        self.assertEqual(caught.exception.reason, "launcher_manifest_sha_mismatch")
+        self.assertEqual(caught.exception.phase, "replace")
+        self.assertFalse(caught.exception.registry_applied)
+        self.assertFalse(caught.exception.restored)
+        self.assertTrue(previous.is_dir())
+        self.assertEqual(
+            _sha((previous / "closure-manifest.json").read_bytes()), old_sha
+        )
+        self.assertNotEqual(
+            _sha((self.fixture.root / "closure-manifest.json").read_bytes()),
+            self.candidate_sha,
+        )
 
     def test_a_second_failure_after_a_cas_mismatch_reports_its_own_reason(self) -> None:
         """(P1) The CAS retry used to mask the second failure's token."""

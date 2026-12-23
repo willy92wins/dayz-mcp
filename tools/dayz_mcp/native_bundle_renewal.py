@@ -2332,11 +2332,15 @@ def renew(
                     # active bundle is not touched until the candidate passed the
                     # verify below, so a rejection (phase=verify) leaves the last
                     # valid bundle in place.
+                    # P1-A (ronda 3): the candidate carries request-policy.json,
+                    # worker-runtime.json and the bundle itself; it must never be
+                    # built under the shared %TEMP%/tmp. Use the same verified
+                    # private directory the policy bytes use: LOCALAPPDATA with a
+                    # protected user+SYSTEM DACL on Windows (never inheriting
+                    # %TEMP%'s ACL), a 0o700 per-uid root on POSIX.
                     import build_native_launcher as builder
 
-                    staging_root = Path(tempfile.gettempdir()) / (
-                        f"dayz-mcp-renew-build-{uuid.uuid4().hex}"
-                    )
+                    staging_root = _private_policy_directory()
                     staging = staging_root / bundle.name
                     build_kwargs["output"] = staging
                 build_exit = int(build_fn(tools, **build_kwargs))
@@ -2451,6 +2455,35 @@ def renew(
                 # verify_bundle on the copy.
                 try:
                     fingerprint = builder._artifact_fingerprint(candidate)
+                    if (
+                        str(fingerprint.get("manifest_sha256", "")).upper()
+                        != approved_sha
+                    ):
+                        # P1-B (ronda 3): the staged candidate changed between
+                        # the verify above and this fingerprint. Publishing it
+                        # would displace the good active bundle and leave an
+                        # unapproved tree at the active path. Abort before
+                        # _publish_bundle: no .previous is created or moved.
+                        audit_fn(
+                            _audit_event(
+                                "incomplete",
+                                reason="launcher_manifest_sha_mismatch",
+                                phase="verify",
+                                detail="the staged candidate changed after verification",
+                                verdict=verdict,
+                                manifest_before=manifest_before,
+                                registry_before=registry_before,
+                                duration_s=clock() - started,
+                                build_exit=build_exit,
+                            )
+                        )
+                        raise RenewalIncomplete(
+                            "launcher_manifest_sha_mismatch",
+                            phase="verify",
+                            before=registry_before,
+                            after=registry_before,
+                            drifted=drifted,  # type: ignore[arg-type]
+                        )
                     published_previous = builder._publish_bundle(
                         candidate,
                         bundle,
@@ -2458,6 +2491,8 @@ def renew(
                         keep_previous=True,
                         verify_copy=False,
                     )
+                except RenewalIncomplete:
+                    raise
                 except Exception as error:
                     if _is_bundle_in_use(error):
                         _note_failure(manifest_before, clock())
@@ -2512,9 +2547,20 @@ def renew(
                 The whole-file hash cannot answer this: another row of
                 approved-launchers.json may have changed while this renewal held
                 the lock and before the replace applied the dayz-test-v1 row.
+                The row naming the active tree is not enough either (ronda 3):
+                another writer can replace the active bundle with tree B and
+                write a row naming B; the active manifest sha must still be the
+                approved one or the failure token must not be masked as an
+                applied row.
                 """
                 row = _registry_row(registry)
-                return row is not None and _row_names_tree(row, bundle, with_root=True)
+                if row is None or not _row_names_tree(row, bundle, with_root=True):
+                    return False
+                try:
+                    active_sha = _read_manifest(bundle)[1].upper()
+                except Exception:
+                    return False
+                return active_sha == approved_sha
 
             def restore_previous_if_registry_unchanged() -> bool:
                 """Put the old bundle back only while the registry still names it.
@@ -2698,4 +2744,4 @@ def renew(
             )
         finally:
             if staging_root is not None:
-                shutil.rmtree(staging_root, ignore_errors=True)
+                _discard_private_directory(staging_root)
