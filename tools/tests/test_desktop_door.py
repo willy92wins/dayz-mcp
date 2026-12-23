@@ -39,6 +39,7 @@ from dayz_mcp import (
     desktop_door,
     host_config,
     mcp_supervisor,
+    steam_preflight,
     windows_session,
 )
 import mcp_capture
@@ -51,6 +52,7 @@ from tests.dayz_test_tool_helpers import (
     _sealed,
     _terminal,
 )
+from tests.server_boot_helpers import FakeBootClock
 
 DOOR_FILE = "desktop-door.json"
 GRACE_S = mcp_supervisor.STDIN_CLOSE_GRACE_S
@@ -929,6 +931,15 @@ def _ok_desktop() -> mcp_capture.PrerunDesktopResult:
     )
 
 
+def _ok_steam() -> steam_preflight.SteamSessionResult:
+    return steam_preflight.SteamSessionResult(
+        error_code=None,
+        steam_registered_pid=1,
+        steam_live_pids=(1,),
+        remediation=steam_preflight.REMEDIATION,
+    )
+
+
 class _DoorRuntime(_Runtime):
     """The runtime double, with a daemon status that can say no_desktop."""
 
@@ -946,6 +957,8 @@ class _DoorRuntime(_Runtime):
 class DaemonNoDesktopRefusalTest(unittest.IsolatedAsyncioTestCase):
     @contextlib.contextmanager
     def _patched(self, policy, launch):
+        # No server starts here: the wait for its log runs on a fake clock.
+        clock = FakeBootClock()
         with mock.patch.object(
             dayz_test_tool, "open_approved_launcher", return_value=_Opened()
         ), mock.patch.object(
@@ -958,6 +971,12 @@ class DaemonNoDesktopRefusalTest(unittest.IsolatedAsyncioTestCase):
             new=launch,
         ), mock.patch.object(
             dayz_test_tool, "evaluate_prerun_desktop", return_value=_ok_desktop()
+        ), mock.patch.object(
+            dayz_test_tool, "evaluate_steam_session", return_value=_ok_steam()
+        ), mock.patch.object(
+            dayz_test_tool, "_server_boot_clock", side_effect=clock.now
+        ), mock.patch.object(
+            dayz_test_tool, "_server_boot_sleep", side_effect=clock.sleep
         ):
             yield
 
