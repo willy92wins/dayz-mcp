@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import io
 import json
 import sys
 import threading
@@ -624,9 +623,8 @@ class _LoopbackSurface:
             method=method,
         )
         try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                with urllib.request.urlopen(request, timeout=30.0) as response:
-                    return int(response.status), response.read()
+            with urllib.request.urlopen(request, timeout=30.0) as response:
+                return int(response.status), response.read()
         except urllib.error.HTTPError as exc:
             try:
                 return int(exc.code), exc.read()

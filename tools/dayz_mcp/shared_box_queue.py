@@ -551,7 +551,7 @@ def _resolve_now(now: float | Callable[[], float]) -> float:
 def locked_update(
     mutator: Callable[[dict, set[str]], tuple[dict, dict]],
     *,
-    now: float,
+    now: float | Callable[[], float],
     snapshot_fn: Callable[[int], dict] | None = None,
     root: Path | None = None,
     wait_s: float = LOCK_WAIT_S,
@@ -620,7 +620,7 @@ def _self_owner(snapshot_fn: Callable[[int], dict]) -> tuple[int, str]:
 
 def read_view(
     *,
-    now: float,
+    now: float | Callable[[], float],
     session_id: str = "",
     snapshot_fn: Callable[[int], dict] | None = None,
     root: Path | None = None,
@@ -669,6 +669,26 @@ def external_claimed_at(*, now: float) -> float | None:
     for entry in view["entries"]:
         if entry.get("kind") == "external" and entry.get("state") == "claimed":
             return float(entry["claimed_at"])
+    return None
+
+
+def external_turn_refusal(
+    *, now: float | Callable[[], float], root: Path | None = None
+) -> str | None:
+    """Why a launch that extends a live run is refused now, or None.
+
+    Only a claimed external turn holds the queue against an extension: it
+    waits for no run, and it was claimed while no DayZ lived. A waiting entry
+    or the claim of a session of the daemon refuses nothing. An unreadable
+    queue refuses, as it does for a new launch.
+    """
+
+    view = read_view(now=now, root=root, write_purge=False)
+    if view.get("unreadable"):
+        return "box_queue_unreadable"
+    for entry in view["entries"]:
+        if entry.get("kind") == "external" and entry.get("state") == "claimed":
+            return "box_queue_ahead"
     return None
 
 

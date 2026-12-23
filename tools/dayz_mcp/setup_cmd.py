@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import install_mcp
-from dayz_mcp import dayz_tools_paths, host_config
+from dayz_mcp import app_virtualization, dayz_tools_paths, host_config
 from dayz_mcp.host_config import HostConfigError
 from dayz_mcp.install_layout import installed_venv_root
 from dayz_mcp.runtime_state import RuntimePaths
@@ -2496,6 +2496,26 @@ def _run_setup(
                             "daemon and the MCP clients outside cannot see the "
                             "keyfile, journal or registration it writes. If this "
                             "process is not packaged, pass --allow-packaged-shell"
+                        ),
+                    }
+                ]
+            )
+        local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_appdata and app_virtualization.private_copy_location(
+            Path(local_appdata)
+        ) is not None:
+            return _reject(
+                [
+                    {
+                        "code": "packaged_shell_unsupported",
+                        "remedy": (
+                            "run dayz-mcp setup from a normal Windows terminal "
+                            "(cmd.exe), outside the packaged app: a new file in "
+                            "%LOCALAPPDATA% lands in an app's private copy, so "
+                            "the daemon and the MCP clients outside cannot see "
+                            "the keyfile, journal or registration it writes. If "
+                            "this process is not packaged, pass "
+                            "--allow-packaged-shell"
                         ),
                     }
                 ]

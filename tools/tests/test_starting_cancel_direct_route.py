@@ -21,8 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import contextlib
-import io
 import json
 import os
 import socket
@@ -353,9 +351,8 @@ class DirectRouteStartingCancelLiveDaemonTest(unittest.TestCase):
                     method=method,
                 )
                 try:
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        with urllib.request.urlopen(request, timeout=30.0) as response:
-                            return int(response.status), response.read()
+                    with urllib.request.urlopen(request, timeout=30.0) as response:
+                        return int(response.status), response.read()
                 except urllib.error.HTTPError as exc:
                     try:
                         return int(exc.code), exc.read()

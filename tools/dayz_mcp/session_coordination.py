@@ -2981,6 +2981,18 @@ class SessionCoordinator:
                 mint_if_empty=mint_if_empty,
             )
 
+    def box_extension_refusal(self) -> str | None:
+        """Reason that refuses a launch which extends a live run, or None."""
+
+        from dayz_mcp import shared_box_queue
+
+        # A pure read (write_purge=False), like box_claim_readonly: no
+        # _condition is held while the queue's disk lock is waited on.
+        return shared_box_queue.external_turn_refusal(
+            now=self._wall_time_fn,
+            root=self._box_io_root(),
+        )
+
     def box_release_run(self, session_id: str | None, run_id: str) -> None:
         from dayz_mcp import shared_box_queue
 

@@ -34,6 +34,12 @@ STATIC_CLASS = "Static"
 # this title (fb-20261222-202436-5fc7). It is a normal window, not a dialog.
 CONSOLE_TITLE_PREFIX = "DayZ Console version"
 CONSOLE_CHILD_CLASS = "RichEdit20A"
+# A starting DayZDiag shows #32770 windows with this title and no Static text:
+# the splash of the client and the server (gone 7-10 s after the start), and the
+# server console until it gets its own title (16 s). They are ignored only while
+# the process is this young: one that stays is reported.
+STARTUP_TITLE = "DayZ"
+STARTUP_MAX_AGE_S = 60.0
 
 ENGINE_DIALOG_REASON = "engine_dialog"
 DIALOG_REASON = "dialog"
@@ -533,6 +539,15 @@ def is_server_console(hwnd: int, fns: StuckWin32Fns) -> bool:
     )
 
 
+def is_startup_window(dialog: Mapping[str, object], age_s: float) -> bool:
+    """True for the textless "DayZ" window of a process that has just started."""
+    return (
+        dialog.get("title") == STARTUP_TITLE
+        and not dialog.get("text")
+        and 0.0 <= age_s <= STARTUP_MAX_AGE_S
+    )
+
+
 def dialog_still_matches(hwnd: int, pid: int, fns: StuckWin32Fns) -> bool:
     """True while ``hwnd`` is a visible #32770 of ``pid`` with a terminal marker."""
     if int(fns.window_pid(int(hwnd))) != int(pid):
@@ -637,6 +652,7 @@ def detect_stuck(
     *,
     child_rows: Iterable[Mapping[str, object]] = (),
     fns: StuckWin32Fns | None = None,
+    now: float | None = None,
 ) -> dict[str, object]:
     """Scan DayZ candidates for a dialog, a hang or a CrashReporter child.
 
@@ -694,8 +710,13 @@ def detect_stuck(
         else:
             # A dialog without a terminal marker is only diagnostic: it is
             # published as ``dialog`` and never closed on its own.
+            age_s = (time.time() if now is None else now) - float(
+                ident["create_time_epoch"]
+            )
             for dialog in dialogs:
                 if is_server_console(int(dialog["hwnd"]), api):
+                    continue
+                if is_startup_window(dialog, age_s):
                     continue
                 reason = DIALOG_REASON
                 title = str(dialog["title"])
@@ -763,6 +784,14 @@ def other_instance_run_hint(
     if isinstance(instance, str) and instance:
         return _read_first(f"stop the run from instance {instance}", reason)
     return managed_run_hint(run_id, reason)
+
+
+def unknown_holder_hint(record_name: object = None) -> str:
+    """The hint when UNKNOWN_HOLDER refused a process; names the record file."""
+    name = _cap(record_name, HINT_TEXT_MAX) if isinstance(record_name, str) else ""
+    if name:
+        return f"cannot tell who holds this process; inspect box-holder record {name}"
+    return "cannot tell who holds this process; inspect the box-holder records"
 
 
 def stuck_box_hint(box: object) -> str | None:
@@ -938,7 +967,7 @@ def close_stuck_process(
     poll_s: float = STOP_POLL_S,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
-    manifest_run: Callable[[int, object], str | None] | None = None,
+    manifest_run: Callable[[int, object], str | Mapping[str, str] | None] | None = None,
     deadline: float | None = None,
 ) -> dict[str, object]:
     """Run the stuck close sequence for a foreign process, on captured evidence.
@@ -949,8 +978,9 @@ def close_stuck_process(
     children captured in the evidence (no report is sent).  Another dialog of
     the process is never touched.  Every destructive step is preceded by
     ``authorize_effect``; ``manifest_run(pid, create_time)`` re-reads the
-    manifest and returns the run id registering that process, or None (an
-    empty string means the manifest could not be read: fail closed).
+    manifest and returns the run id registering that process, a holder mapping
+    (run_id, instance, unknown_file), or None (an empty string means the
+    manifest could not be read: fail closed).
     ``deadline`` is an absolute ``monotonic()`` instant checked last.
     """
     api = fns if fns is not None else real_win32()
@@ -1018,7 +1048,23 @@ def close_stuck_process(
                 except Exception:
                     run_id = ""
                 if run_id is not None:
-                    if run_id:
+                    instance = None
+                    unknown_file = None
+                    unknown = False
+                    if isinstance(run_id, Mapping):
+                        instance = run_id.get("instance")
+                        unknown_file = run_id.get("unknown_file")
+                        unknown = "unknown_file" in run_id
+                        run_id = run_id.get("run_id") or ""
+                    if unknown or unknown_file:
+                        outcome["hint"] = unknown_holder_hint(unknown_file)
+                    elif isinstance(instance, str) and instance:
+                        hint = other_instance_run_hint(
+                            instance, run_id, entry.get("reason")
+                        )
+                        if hint is not None:
+                            outcome["hint"] = hint
+                    elif run_id:
                         hint = managed_run_hint(run_id)
                         if hint is not None:
                             outcome["hint"] = hint

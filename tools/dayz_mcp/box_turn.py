@@ -22,6 +22,15 @@ Tests do not reach these probes through the environment. A test process
 installs callables with ``install_probe_hooks`` (see
 ``tests/box_turn_driver.py``). Environment variables cannot hide a live DayZ
 or ``m1.espera``.
+
+When a new file in the shared root lands in an app's private copy,
+``run`` and ``status --json`` refuse with ``private_queue_copy`` (exit code
+76): the queue this process sees is private to an app, and the turn would
+exclude nobody. Run the same command from outside the app, for example
+through WMI: ``Invoke-CimMethod -ClassName Win32_Process -MethodName Create
+-Arguments @{CommandLine='"<python>" -m dayz_mcp.box_turn run --purpose
+<purpose> -- <command>'; CurrentDirectory='<dir>'}``, as ``docs/INSTALL.md``
+explains ("Files created from the app's shells").
 """
 
 from __future__ import annotations
@@ -34,9 +43,10 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 from typing import Callable
 
-from dayz_mcp import box_reservation, orphan_guard, shared_box_queue
+from dayz_mcp import app_virtualization, box_reservation, orphan_guard, shared_box_queue
 
 
 # Same image set process_lifecycle uses for a UDP holder (process_lifecycle.py:119).
@@ -55,6 +65,7 @@ _FAILED_S = shared_box_queue.FAILED_READS_S
 _REFRESH_S = 0.5
 _DEFAULT_WAIT_S = 600.0
 _CHILD_STOP_S = 5.0
+PRIVATE_QUEUE_EXIT = 76
 
 NameHook = Callable[[], list[dict]]
 UdpHook = Callable[[], dict]
@@ -97,6 +108,41 @@ def _emit(kind: str, code: int, read: str | None = None) -> int:
         flush=True,
     )
     return code
+
+
+def _private_queue_location(root: Path) -> Path | None:
+    """Where a new file of the shared root lands, or None when it is the root.
+
+    A root that does not exist yet, or that exists only in an app's private
+    copy, passes for the same folder; the closest folder of the root that
+    exists tells instead, because the queue creates the root under it.
+    """
+
+    location = app_virtualization.private_copy_location(root)
+    if location is not None:
+        return location
+    ancestor = root.parent
+    while not ancestor.is_dir():
+        if ancestor.parent == ancestor:
+            return None
+        ancestor = ancestor.parent
+    return app_virtualization.private_copy_location(ancestor)
+
+
+def _private_queue_refusal() -> int | None:
+    try:
+        root = shared_box_queue.queue_root()
+    except Exception:
+        return None
+    if _private_queue_location(root) is None:
+        return None
+    sys.stderr.write(
+        "box_turn: the queue this process sees is private to an app; "
+        "the turn would exclude nobody.\n"
+        "Run the same command from outside the app, as docs/INSTALL.md "
+        'explains ("Files created from the app\'s shells").\n'
+    )
+    return _emit("private_queue_copy", PRIVATE_QUEUE_EXIT)
 
 
 def _name_snapshots() -> list[dict]:
@@ -516,6 +562,9 @@ class Turn:
                 return int(code if code is not None else 1)
 
     def run(self) -> int:
+        refused = _private_queue_refusal()
+        if refused is not None:
+            return refused
         failed = self.wait_turn()
         if failed == "wait_expired":
             return _emit("wait_expired", 75, self.last_read)
@@ -582,6 +631,9 @@ def main(argv: list[str] | None = None) -> int:
     if args[0] == "status":
         if args[1:] != ["--json"]:
             return _emit("bad_args", 2)
+        refused = _private_queue_refusal()
+        if refused is not None:
+            return refused
         json.dump(collect_status(), sys.stdout, ensure_ascii=False)
         sys.stdout.write("\n")
         return 0

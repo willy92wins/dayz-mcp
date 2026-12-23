@@ -25,7 +25,7 @@ _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
-from dayz_mcp import box_holder, stuck_box
+from dayz_mcp import box_holder, orphan_guard, stuck_box
 from dayz_mcp.process_lifecycle import ProcessLifecycle, RunManifestStore
 from dayz_mcp.runtime_state import RuntimePaths
 from dayz_mcp.server_cli import registration_name
@@ -75,6 +75,14 @@ class SecondDaemonStuckTest(unittest.TestCase):
         )
         own_patch.start()
         self.addCleanup(own_patch.stop)
+
+        # The holder record names a live main daemon; its pid is a fixture,
+        # not a process of this test host.
+        alive_patch = patch.object(
+            orphan_guard, "is_pid_alive", return_value=True
+        )
+        alive_patch.start()
+        self.addCleanup(alive_patch.stop)
 
         self.paths = RuntimePaths(
             self.root / "second-runtime",
