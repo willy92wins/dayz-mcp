@@ -2510,10 +2510,10 @@ def _run_setup(
                         "code": "packaged_shell_unsupported",
                         "remedy": (
                             "run dayz-mcp setup from a normal Windows terminal "
-                            "(cmd.exe or PowerShell), outside the packaged app: a "
-                            "new file in %LOCALAPPDATA% lands in an app's private "
-                            "copy, so the daemon and the MCP clients outside cannot "
-                            "see the keyfile, journal or registration it writes. If "
+                            "(cmd.exe), outside the packaged app: a new file in "
+                            "%LOCALAPPDATA% lands in an app's private copy, so "
+                            "the daemon and the MCP clients outside cannot see "
+                            "the keyfile, journal or registration it writes. If "
                             "this process is not packaged, pass "
                             "--allow-packaged-shell"
                         ),
