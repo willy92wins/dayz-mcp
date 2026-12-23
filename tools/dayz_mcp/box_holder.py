@@ -456,6 +456,7 @@ def lookup_holder_for_pid(
     overflow = False
     unreadable = False
     culprit: str | None = None
+    dead_claim: HolderClaim | None = None
     for path in paths:
         file_name = path.name
         name = file_name[len(RECORD_PREFIX) : -len(RECORD_SUFFIX)]
@@ -510,13 +511,20 @@ def lookup_holder_for_pid(
                 published_created=published,
                 record_name=file_name,
             )
-            return HolderLookup(claim)
+            if alive:
+                return HolderLookup(claim)
+            # A dead owner's claim only answers when the rest of the scan
+            # finds no live claim and no fail-closed condition.
+            if dead_claim is None:
+                dead_claim = claim
         except Exception:
             unreadable = True
             culprit = culprit or file_name
             continue
     if overflow or unreadable:
         return HolderLookup(None, unknown=True, unknown_file=culprit)
+    if dead_claim is not None:
+        return HolderLookup(dead_claim)
     return HolderLookup(None)
 
 

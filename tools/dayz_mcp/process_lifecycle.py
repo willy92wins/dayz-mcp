@@ -3352,30 +3352,31 @@ class ProcessLifecycle:
 
     def refresh_box_holders(self) -> None:
         """Daemon tick: republish each live run's record if missing or stale."""
-        try:
-            runs = list(self.manifest.list_runs())
-        except Exception:
-            return
-        active = [
-            run
-            for run in runs
-            if run.state in _ACTIVE_STATES and run.processes
-        ]
-        live = {run.run_id for run in active}
-        with self._box_holder_lock:
-            for run_id in list(self._box_holder_identities):
-                if run_id not in live:
-                    self._box_holder_identities.pop(run_id, None)
-            for run_id in list(self._box_holder_failure_logged):
-                if run_id not in live:
-                    self._box_holder_failure_logged.discard(run_id)
-        for run in active:
-            processes = {
-                record.pid: _utc_epoch(record.creation_time_utc)
-                for record in run.processes
-            }
-            if not box_holder.record_names_run(run.run_id, processes):
-                self._publish_box_holder(run)
+        with self._operation_lock:
+            try:
+                runs = list(self.manifest.list_runs())
+            except Exception:
+                return
+            active = [
+                run
+                for run in runs
+                if run.state in _ACTIVE_STATES and run.processes
+            ]
+            live = {run.run_id for run in active}
+            with self._box_holder_lock:
+                for run_id in list(self._box_holder_identities):
+                    if run_id not in live:
+                        self._box_holder_identities.pop(run_id, None)
+                for run_id in list(self._box_holder_failure_logged):
+                    if run_id not in live:
+                        self._box_holder_failure_logged.discard(run_id)
+            for run in active:
+                processes = {
+                    record.pid: _utc_epoch(record.creation_time_utc)
+                    for record in run.processes
+                }
+                if not box_holder.record_names_run(run.run_id, processes):
+                    self._publish_box_holder(run)
 
     def _sync_box_holder(
         self, run: RunRecord, client: ClientIdentity | None = None
@@ -12555,6 +12556,30 @@ class ProcessLifecycle:
             return (int(pid), stuck_box.iso_utc(stamp))
         return (int(pid), str(create_time))
 
+    @classmethod
+    def _holder_gone_reporter_keys(
+        cls, row: Mapping[str, object]
+    ) -> set[tuple[int, str]]:
+        keys: set[tuple[int, str]] = set()
+        reporters = row.get("reporters")
+        if not isinstance(reporters, list):
+            return keys
+        for reporter in reporters:
+            if not isinstance(reporter, Mapping):
+                continue
+            raw_pid = reporter.get("pid")
+            create_time = reporter.get("create_time")
+            if (
+                not isinstance(raw_pid, int)
+                or isinstance(raw_pid, bool)
+                or raw_pid <= 0
+                or not isinstance(create_time, str)
+                or not create_time
+            ):
+                continue
+            keys.add(cls._holder_process_key(raw_pid, create_time))
+        return keys
+
     def _stuck_managed_hint(self, row: Mapping[str, object]) -> str | None:
         if row.get("_holder_unknown") is True:
             return stuck_box.unknown_holder_hint(row.get("_holder_unknown_file"))
@@ -12612,9 +12637,7 @@ class ProcessLifecycle:
         except Exception:
             return ""
         if lookup.unknown:
-            if lookup.unknown_file:
-                return {"run_id": "", "unknown_file": lookup.unknown_file}
-            return ""
+            return {"run_id": "", "unknown_file": lookup.unknown_file or ""}
         claim = lookup.claim
         if claim is None:
             return None
@@ -12632,6 +12655,11 @@ class ProcessLifecycle:
             grace = stuck_box.grace_for_reason(reason)
             if grace is not None and clock - gone_since >= grace:
                 return None
+        else:
+            with self._stuck_lock:
+                self._holder_gone_first_seen.pop(
+                    self._holder_process_key(int(pid), create_time), None
+                )
         if instance:
             return {"run_id": run_id, "instance": instance}
         return run_id
@@ -12670,11 +12698,12 @@ class ProcessLifecycle:
                 decorated = dict(row)
                 was_holder_gone = row.get("_holder_daemon_gone") is True
                 proc_key = self._holder_process_key(pid, create_time)
+                reporter_keys = self._holder_gone_reporter_keys(row)
                 if was_holder_gone:
-                    gone_since = self._holder_gone_first_seen.get(proc_key)
-                    if gone_since is None:
-                        gone_since = float(now)
-                        self._holder_gone_first_seen[proc_key] = gone_since
+                    for tracked in (proc_key, *sorted(reporter_keys)):
+                        if tracked not in self._holder_gone_first_seen:
+                            self._holder_gone_first_seen[tracked] = float(now)
+                    gone_since = self._holder_gone_first_seen[proc_key]
                     grace = stuck_box.grace_for_reason(reason)
                     if grace is not None and float(now) - gone_since >= grace:
                         decorated["owner"] = "foreign"
@@ -12682,7 +12711,8 @@ class ProcessLifecycle:
                         decorated.pop("instance", None)
                         decorated.pop("hint", None)
                 else:
-                    self._holder_gone_first_seen.pop(proc_key, None)
+                    for tracked in (proc_key, *sorted(reporter_keys)):
+                        self._holder_gone_first_seen.pop(tracked, None)
                 for marker in (
                     "_holder_daemon_gone",
                     "_holder_unknown",
@@ -12715,6 +12745,10 @@ class ProcessLifecycle:
             active_processes = {
                 self._holder_process_key(key[0], key[1]) for key in current
             }
+            for key in current:
+                active_processes.update(
+                    self._holder_gone_reporter_keys(self._stuck_rows.get(key, {}))
+                )
             for proc_key in list(self._holder_gone_first_seen):
                 if proc_key not in active_processes:
                     self._holder_gone_first_seen.pop(proc_key, None)

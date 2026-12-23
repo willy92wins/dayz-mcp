@@ -1029,11 +1029,13 @@ def close_stuck_process(
                 if run_id is not None:
                     instance = None
                     unknown_file = None
+                    unknown = False
                     if isinstance(run_id, Mapping):
                         instance = run_id.get("instance")
                         unknown_file = run_id.get("unknown_file")
+                        unknown = "unknown_file" in run_id
                         run_id = run_id.get("run_id") or ""
-                    if unknown_file:
+                    if unknown or unknown_file:
                         outcome["hint"] = unknown_holder_hint(unknown_file)
                     elif isinstance(instance, str) and instance:
                         hint = other_instance_run_hint(

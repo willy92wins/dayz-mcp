@@ -52,6 +52,7 @@ from tests.stuck_box_helpers import (
     FOREIGN_PID,
     GAME_PATH,
     MANAGED_PID,
+    REPORTER_PID,
 )
 
 MAIN_INSTANCE = registration_name(None)
@@ -609,6 +610,301 @@ class R5HintKeepsInstanceTest(Issue585Fixture):
         )
         self.assertEqual(self.fake.posts, [])
         self.assertEqual(self.fake.terminated, [])
+
+
+class HolderScanPriorityTest(Issue585Fixture):
+    DEAD_DAEMON = MAIN_DAEMON_PID
+    LIVE_DAEMON = MAIN_DAEMON_PID + 1
+
+    @property
+    def grace(self) -> float:
+        return float(stuck_box.GRACE_BY_REASON[stuck_box.ENGINE_DIALOG_REASON])
+
+    def _named_record(
+        self,
+        token: str,
+        *,
+        pid: int,
+        created: float | None = CREATE_TIME,
+        daemon_pid: int,
+        run_id: str,
+    ) -> Path:
+        instance = registration_name(token)
+        return self._write_holder(
+            instance=instance,
+            name=instance,
+            rows=[{"pid": pid, "created": created}],
+            run_id=run_id,
+            daemon_pid=daemon_pid,
+        )
+
+    def test_unreadable_record_before_a_dead_claim_is_unknown_holder(self) -> None:
+        self.alive_result = False
+        bad = self._write_holder(
+            instance=registration_name("aaa"),
+            name=registration_name("aaa"),
+            raw="{not json",
+        )
+        self._named_record(
+            "zzz",
+            pid=MANAGED_PID,
+            daemon_pid=self.DEAD_DAEMON,
+            run_id="run-dead",
+        )
+
+        lookup = box_holder.lookup_holder_for_pid(MANAGED_PID, created=CREATE_TIME)
+
+        self.assertTrue(lookup.unknown, lookup)
+        self.assertIsNone(lookup.claim)
+        self.assertEqual(lookup.unknown_file, bad.name)
+
+    def test_a_dead_claim_does_not_hide_an_unreadable_record(self) -> None:
+        self.alive_result = False
+        self._write_holder(
+            instance=registration_name("aaa"),
+            name=registration_name("aaa"),
+            raw="{not json",
+        )
+        self._named_record(
+            "zzz",
+            pid=MANAGED_PID,
+            daemon_pid=self.DEAD_DAEMON,
+            run_id="run-dead",
+        )
+        self._add_stuck_dialog_process(MANAGED_PID)
+        self.lifecycle.box_occupancy(now=1000.0)
+
+        result = self.lifecycle.unstick_stuck(
+            pid=MANAGED_PID, now=1000.0 + self.grace + 1.0
+        )
+
+        self.assertEqual(result["status"], "managed_run", result)
+        self.assertIn("box-holder.dayz-mcp-aaa.json", str(result.get("hint") or ""))
+        self.assertEqual(self.fake.terminated, [])
+        self.assertEqual(self.fake.posts, [])
+
+    def test_a_live_claim_after_a_dead_one_wins(self) -> None:
+        self._named_record(
+            "aaa",
+            pid=MANAGED_PID,
+            daemon_pid=self.DEAD_DAEMON,
+            run_id="run-dead",
+        )
+        self._named_record(
+            "zzz",
+            pid=MANAGED_PID,
+            daemon_pid=self.LIVE_DAEMON,
+            run_id="run-live",
+        )
+
+        with patch.object(
+            orphan_guard,
+            "is_pid_alive",
+            side_effect=lambda pid: pid == self.LIVE_DAEMON,
+        ):
+            lookup = box_holder.lookup_holder_for_pid(
+                MANAGED_PID, created=CREATE_TIME
+            )
+
+        self.assertFalse(lookup.unknown, lookup)
+        self.assertIsNotNone(lookup.claim, lookup)
+        assert lookup.claim is not None
+        self.assertEqual(lookup.claim.holder["run_id"], "run-live")
+        self.assertEqual(lookup.claim.daemon_pid, self.LIVE_DAEMON)
+        self.assertFalse(lookup.claim.daemon_gone)
+
+    def test_a_dead_claim_before_a_live_one_does_not_expire_the_live_owner(
+        self,
+    ) -> None:
+        self._named_record(
+            "aaa",
+            pid=MANAGED_PID,
+            daemon_pid=self.DEAD_DAEMON,
+            run_id="run-dead",
+        )
+        self._named_record(
+            "zzz",
+            pid=MANAGED_PID,
+            daemon_pid=self.LIVE_DAEMON,
+            run_id="run-live",
+        )
+        self._add_stuck_dialog_process(MANAGED_PID)
+
+        with patch.object(
+            orphan_guard,
+            "is_pid_alive",
+            side_effect=lambda pid: pid == self.LIVE_DAEMON,
+        ):
+            self.lifecycle.box_occupancy(now=1000.0)
+            result = self.lifecycle.unstick_stuck(
+                pid=MANAGED_PID, now=1000.0 + self.grace + 1.0
+            )
+
+        self.assertEqual(result["status"], "managed_run", result)
+        self.assertIn("run-live", str(result.get("hint") or ""))
+        self.assertEqual(self.fake.terminated, [])
+        self.assertEqual(self.fake.posts, [])
+
+
+class DeadOwnerCrashReporterTest(Issue585Fixture):
+    def _add_crash_reporter(self, pid: int, *, reporter_pid: int, hwnd: int) -> None:
+        self.fake.add_process(pid, GAME_PATH, CREATE_TIME)
+        self.fake.add_process(
+            reporter_pid,
+            r"C:\DayZ\CrashReporter.exe",
+            CREATE_TIME + 5.0,
+            ppid=pid,
+        )
+        self.fake.add_window(hwnd, reporter_pid, "#32770", text="CrashReporter")
+        self.fake.on_post.append(
+            lambda window, msg, *_rest: self.fake.processes[reporter_pid].__setitem__(
+                "alive", False
+            )
+            if window == hwnd and msg == stuck_box.WM_CLOSE
+            else None
+        )
+        self.diag.append({"pid": pid, "name": "DayZDiag_x64.exe"})
+        self.children.append(
+            {"pid": reporter_pid, "ppid": pid, "name": "CrashReporter.exe"}
+        )
+
+    def test_dead_owners_crash_reporter_is_closed_after_the_parent_grace(self) -> None:
+        self.alive_result = False
+        self._write_holder(
+            rows=[
+                {"pid": MANAGED_PID, "created": CREATE_TIME},
+                {"pid": REPORTER_PID, "created": CREATE_TIME + 5.0},
+            ]
+        )
+        self._add_crash_reporter(MANAGED_PID, reporter_pid=REPORTER_PID, hwnd=900)
+        self.lifecycle.box_occupancy(now=1000.0)
+        grace = float(stuck_box.GRACE_BY_REASON[stuck_box.CRASH_REPORTER_REASON])
+
+        closed = self.lifecycle.sweep_stuck_processes(now=1000.0 + grace + 1.0)
+
+        self.assertTrue(any(item.get("pid") == MANAGED_PID for item in closed), closed)
+        self.assertIn(MANAGED_PID, self.fake.terminated)
+        reporter_posts = [post for post in self.fake.posts if post[0] == 900]
+        self.assertTrue(reporter_posts, self.fake.posts)
+        self.assertTrue(all(post[1] == stuck_box.WM_CLOSE for post in reporter_posts))
+        self.assertFalse(self.fake.processes[REPORTER_PID]["alive"])
+        outcome = next(
+            item["outcome"] for item in closed if item.get("pid") == MANAGED_PID
+        )
+        self.assertEqual(outcome["status"], "closed")
+        self.assertIn(REPORTER_PID, outcome["closed_reporters"])
+
+
+class RefreshBoxHolderRaceTest(Issue585Fixture):
+    def _live_run(self, pids: tuple[int, ...]) -> RunRecord:
+        run = RunRecord(
+            "run-race-1",
+            "sess-race-1",
+            "lease-race-1",
+            "RUNNING",
+            "label",
+            "@Mod",
+            "profiles",
+            "mission",
+            [process(pid, "server") for pid in pids],
+        )
+        self.store.add(run)
+        return run
+
+    def _run_with(self, state: str, pids: tuple[int, ...]) -> RunRecord:
+        return RunRecord(
+            "run-race-1",
+            "sess-race-1",
+            "lease-race-1",
+            state,
+            "label",
+            "@Mod",
+            "profiles",
+            "mission",
+            [process(pid, "server") for pid in pids],
+        )
+
+    def _refresh_with_concurrent(self, action) -> None:
+        original_list = self.store.list_runs
+        triggered = threading.Event()
+        action_done = threading.Event()
+        errors: list[BaseException] = []
+        threads: list[threading.Thread] = []
+
+        def run_action() -> None:
+            try:
+                action()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                action_done.set()
+
+        def hooked_list() -> list[RunRecord]:
+            rows = original_list()
+            if not triggered.is_set():
+                triggered.set()
+                thread = threading.Thread(target=run_action, name="concurrent")
+                threads.append(thread)
+                thread.start()
+                action_done.wait(2.0)
+            return rows
+
+        with patch.object(self.store, "list_runs", side_effect=hooked_list):
+            reaper = threading.Thread(
+                target=self.lifecycle.refresh_box_holders, name="reaper"
+            )
+            reaper.start()
+            reaper.join(timeout=10.0)
+        self.assertFalse(reaper.is_alive())
+        for thread in threads:
+            thread.join(timeout=5.0)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+
+    def test_refresh_does_not_republish_a_run_extended_during_its_scan(self) -> None:
+        run = self._live_run((4000,))
+        self.assertTrue(self.lifecycle._publish_box_holder(run))
+
+        def extend() -> None:
+            extended = self._run_with("RUNNING", (4000, 4001))
+            with self.lifecycle._operation_lock:
+                self.lifecycle._publish_box_holder(extended)
+                self.store.replace(extended)
+
+        self._refresh_with_concurrent(extend)
+
+        manifest_pids = sorted(
+            record.pid for record in self.store.get("run-race-1").processes
+        )
+        holder = json.loads(self._own_path().read_text(encoding="utf-8"))
+        holder_pids = sorted(row["pid"] for row in holder["processes"])
+        self.assertEqual(manifest_pids, [4000, 4001])
+        self.assertEqual(holder_pids, [4000, 4001])
+
+    def test_refresh_does_not_resurrect_a_run_retired_during_its_scan(self) -> None:
+        run = self._live_run((4000,))
+        self.assertTrue(self.lifecycle._publish_box_holder(run))
+
+        def retire() -> None:
+            retired = RunRecord(
+                "run-race-1",
+                None,
+                None,
+                "EXITED",
+                "label",
+                "@Mod",
+                "profiles",
+                "mission",
+                [],
+            )
+            with self.lifecycle._operation_lock:
+                self.store.replace(retired)
+                box_holder.clear("run-race-1")
+
+        self._refresh_with_concurrent(retire)
+
+        self.assertEqual(self.store.get("run-race-1").state, "EXITED")
+        self.assertFalse(self._own_path().exists())
 
 
 if __name__ == "__main__":
