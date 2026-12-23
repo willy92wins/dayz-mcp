@@ -1450,6 +1450,15 @@ def install_run_reaper(
             if took:
                 # Out of the try: what fails after the reap does not keep the lease.
                 _expire_ended_leases(lifecycle, _safe_log)
+            # fb-585: keep this daemon's box-holder record true for its active
+            # runs (a publish that failed at launch, a run adopted after a
+            # restart whose record still names the dead daemon pid).
+            refresh_holders = getattr(lifecycle, "refresh_box_holders", None)
+            if callable(refresh_holders):
+                try:
+                    refresh_holders()
+                except Exception as exc:  # never let a bad pass kill the reaper thread
+                    _safe_log(f"REAPER: box-holder refresh failed: {exc}")
             if on_tick is not None:
                 try:
                     on_tick()

@@ -765,6 +765,20 @@ def other_instance_run_hint(
     return managed_run_hint(run_id, reason)
 
 
+def managed_hint_for(answer: object, reason: object = None) -> str | None:
+    """The hint for what ``manifest_run`` answered about a process.
+
+    ``answer`` is a run id, or a mapping with ``run_id`` and, when another
+    dayz-mcp instance's box-holder record holds the process, ``instance``.
+    An empty value (fail closed: could not tell) names no hint.
+    """
+    if isinstance(answer, Mapping):
+        return other_instance_run_hint(
+            answer.get("instance"), answer.get("run_id"), reason
+        )
+    return managed_run_hint(answer, reason)
+
+
 def stuck_box_hint(box: object) -> str | None:
     """One clear ``stuck: <reason> ...`` sentence per stuck row, or None."""
     if not isinstance(box, dict):
@@ -938,7 +952,7 @@ def close_stuck_process(
     poll_s: float = STOP_POLL_S,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
-    manifest_run: Callable[[int, object], str | None] | None = None,
+    manifest_run: Callable[[int, object], object] | None = None,
     deadline: float | None = None,
 ) -> dict[str, object]:
     """Run the stuck close sequence for a foreign process, on captured evidence.
@@ -949,8 +963,12 @@ def close_stuck_process(
     children captured in the evidence (no report is sent).  Another dialog of
     the process is never touched.  Every destructive step is preceded by
     ``authorize_effect``; ``manifest_run(pid, create_time)`` re-reads the
-    manifest and returns the run id registering that process, or None (an
-    empty string means the manifest could not be read: fail closed).
+    manifest and returns what registers that process: None when no run does,
+    a run id — or a mapping with ``run_id`` and, for another instance's
+    box-holder record, ``instance`` — when one does, and an empty string or
+    mapping when it could not be told (the manifest could not be read: fail
+    closed, treated as a managed run with no hint). The hint is built with
+    ``managed_hint_for`` so it names the owning instance.
     ``deadline`` is an absolute ``monotonic()`` instant checked last.
     """
     api = fns if fns is not None else real_win32()
@@ -1014,14 +1032,13 @@ def close_stuck_process(
                 ):
                     continue
                 try:
-                    run_id = manifest_run(int(raw_pid), target.get("create_time"))
+                    answer = manifest_run(int(raw_pid), target.get("create_time"))
                 except Exception:
-                    run_id = ""
-                if run_id is not None:
-                    if run_id:
-                        hint = managed_run_hint(run_id)
-                        if hint is not None:
-                            outcome["hint"] = hint
+                    answer = ""
+                if answer is not None:
+                    hint = managed_hint_for(answer, evidence.get("reason"))
+                    if hint:
+                        outcome["hint"] = hint
                     return "managed_run"
         if recipient_pid == parent_pid:
             recipient_state = _verify_identity(recipient_pid, recipient, api)

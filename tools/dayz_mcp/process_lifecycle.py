@@ -1518,6 +1518,14 @@ _REPLACE_WITNESS_HINTS = {
     ),
 }
 _STORAGE_OBSERVATION_BOUND = 32
+# fb-585: a launch whose box-holder record could not be written is settled as
+# failed, as a failed manifest write is: another daemon would read its DayZ as
+# an unowned foreign process and could close it.
+_BOX_HOLDER_UNPUBLISHED_HINT = (
+    "box_holder_unpublished: the box-holder record of this run could not be "
+    "written under the shared root, so the process was stopped instead of "
+    "keeping a run no other dayz-mcp instance can name."
+)
 _STORAGE_ROTATE_HINTS = {
     "storage_rotate_failed": (
         "storage_rotate_failed: the mission storage could not be sealed or set "
@@ -3260,32 +3268,78 @@ class ProcessLifecycle:
         # fb-6330: the run has ended; nothing may name it any more.
         box_holder.clear(run.run_id)
 
-    def _publish_box_holder(self, run: RunRecord, client: ClientIdentity) -> None:
+    def _box_holder_rows(self, run: RunRecord) -> dict[int, float | None]:
+        """The pids and creation epochs a box-holder record names for a run."""
+        return {
+            record.pid: _utc_epoch(record.creation_time_utc)
+            for record in run.processes
+        }
+
+    def _box_holder_identity(
+        self, run: RunRecord, client: ClientIdentity | None = None
+    ) -> tuple[str, str]:
+        """fb-6330: holder and purpose text for a run's box-holder record.
+
+        The holder is the session that launched it, as session_status shows a
+        client (platform and the 12-character session prefix). The purpose is
+        its task label, else the purpose of the lease that started the run.
+        A run this daemon has no client for (adopted after a restart) keeps
+        the holder and purpose its record already carries; without one, the
+        holder is the daemon with the run's session prefix.
+        """
+        if client is None:
+            launched = getattr(self, "_launched_by", None)
+            if isinstance(launched, Mapping):
+                client = launched.get(self._activity_key(run.run_id))
+        owner, lease = run.owner_session_id, run.owner_lease_id
+        purpose = ""
+        if owner and lease:
+            try:
+                purpose = self.coordinator.lease_purpose(owner, lease) or ""
+            except Exception:
+                purpose = ""
+        if client is not None:
+            return (
+                f"{client.platform}/{client.session_id[:12]}",
+                client.task_label or purpose,
+            )
+        current = box_holder.own_record()
+        if current is not None and current["run_id"] == run.run_id:
+            return current["holder"], current["purpose"]
+        return f"daemon/{(owner or run.run_id)[:12]}", purpose
+
+    def _publish_box_holder(
+        self,
+        run: RunRecord,
+        client: ClientIdentity,
+        *,
+        processes: Mapping[int, float | None] | None = None,
+    ) -> bool:
         """fb-6330: name this run for another instance on the box. Best effort.
 
         The holder is the session that launched it, as session_status shows a
         client (platform and the 12-character session prefix). The purpose is
         its task label, else the purpose of the lease that started the run.
+        ``processes`` overrides the run's own pids for the record written in
+        the launch's startup window, before the guard has read the identity.
+
+        fb-585: returns whether the record is on disk. A launch that cannot
+        name its run is settled as failed instead of persisting a run another
+        daemon would read as an unowned DayZ.
         """
         try:
-            purpose = client.task_label
-            owner, lease = run.owner_session_id, run.owner_lease_id
-            if not purpose and owner and lease:
-                try:
-                    purpose = self.coordinator.lease_purpose(owner, lease) or ""
-                except Exception:
-                    purpose = ""
-            box_holder.publish(
-                run_id=run.run_id,
-                holder=f"{client.platform}/{client.session_id[:12]}",
-                purpose=purpose,
-                processes={
-                    record.pid: _utc_epoch(record.creation_time_utc)
-                    for record in run.processes
-                },
+            holder, purpose = self._box_holder_identity(run, client)
+            rows = self._box_holder_rows(run) if processes is None else processes
+            return bool(
+                box_holder.publish(
+                    run_id=run.run_id,
+                    holder=holder,
+                    purpose=purpose,
+                    processes=rows,
+                )
             )
         except Exception:
-            pass
+            return False
 
     def _sync_box_holder(self, run: RunRecord, client: ClientIdentity) -> None:
         """fb-6330: after a failed launch the record follows what the run still holds."""
@@ -3293,6 +3347,65 @@ class ProcessLifecycle:
             box_holder.clear(run.run_id)
         else:
             self._publish_box_holder(run, client)
+
+    def refresh_box_holders(self) -> list[str]:
+        """fb-585: write this daemon's box-holder record again when it is wrong.
+
+        One publish at launch leaves a run unrecorded when that write failed,
+        and a daemon that restarts to adopt a run still has the record of the
+        daemon that died: another daemon reads the DayZ as unowned once it
+        checks the record's daemon_pid. The housekeeping tick calls this; a
+        record already right is not written again. An own record left by a
+        run this daemon no longer holds is cleared. Returns the run ids whose
+        record was written.
+        """
+        written: list[str] = []
+        with self._operation_lock:
+            try:
+                runs = list(self.manifest.list_runs())
+            except Exception:
+                return written
+            active = [
+                run for run in runs if run.state in _ACTIVE_STATES and run.processes
+            ]
+            try:
+                current = box_holder.own_record()
+            except Exception:
+                current = None
+            chosen: RunRecord | None = None
+            if current is not None:
+                chosen = next(
+                    (run for run in active if run.run_id == current["run_id"]), None
+                )
+            if chosen is None and active:
+                chosen = active[0]
+            if chosen is None:
+                if (
+                    current is not None
+                    and current["daemon_pid"] == box_holder.own_daemon_pid()
+                ):
+                    box_holder.clear(current["run_id"])
+                return written
+            try:
+                holder, purpose = self._box_holder_identity(chosen)
+                rows = self._box_holder_rows(chosen)
+                if not box_holder.needs_publish(
+                    run_id=chosen.run_id,
+                    holder=holder,
+                    purpose=purpose,
+                    processes=rows,
+                ):
+                    return written
+                if box_holder.publish(
+                    run_id=chosen.run_id,
+                    holder=holder,
+                    purpose=purpose,
+                    processes=rows,
+                ):
+                    written.append(chosen.run_id)
+            except Exception:
+                pass
+        return written
 
     def _note_post_persist_fault(self, run_id: str, reason: str) -> None:
         try:
@@ -6971,6 +7084,33 @@ class ProcessLifecycle:
                         attempt_started_at=attempt_started_at,
                     )
 
+                # fb-585: the DayZ PID exists from here, before the guard
+                # snapshot, the bindings confirm and the manifest write. Name
+                # it for any other daemon now, so a second daemon's
+                # dayz_test_unstick cannot read it as an unowned foreign
+                # process in that window. A run being extended keeps the
+                # processes it already holds; the new pid's stamp is the
+                # epoch Popen returned at (the process was created just
+                # before it), and the publish below writes the guard's exact
+                # stamp once the identity is read.
+                early = self._box_holder_rows(provisional)
+                early[pid] = time.time()
+                if not self._publish_box_holder(
+                    provisional, client, processes=early
+                ):
+                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    settled = self._settle_failed_launch(
+                        client=client,
+                        previous=previous,
+                        provisional=provisional,
+                        launched=launched,
+                        record=None,
+                        confirmed_error="box_holder_unpublished",
+                        attempt_started_at=attempt_started_at,
+                    )
+                    settled["hint"] = _BOX_HOLDER_UNPUBLISHED_HINT
+                    return settled
+
                 try:
                     actual = self.guard.snapshot(pid)
                 except Exception:
@@ -7040,7 +7180,23 @@ class ProcessLifecycle:
                 completed.starting_phase = None
                 # fb-6330: the other instance can name this run from now on; a
                 # failed persist settles below and the settle clears it.
-                self._publish_box_holder(completed, client)
+                # fb-585: a run persisted RUNNING that the other instance
+                # cannot name would be a DayZ a second daemon may close:
+                # settle the launch as failed instead, as a failed manifest
+                # write does.
+                if not self._publish_box_holder(completed, client):
+                    self._retire_minted(run_id, launch_role, minted, "launch_failed")
+                    settled = self._settle_failed_launch(
+                        client=client,
+                        previous=previous,
+                        provisional=provisional,
+                        launched=launched,
+                        record=record,
+                        confirmed_error="box_holder_unpublished",
+                        attempt_started_at=attempt_started_at,
+                    )
+                    settled["hint"] = _BOX_HOLDER_UNPUBLISHED_HINT
+                    return settled
                 try:
                     self.manifest.replace(completed)
                 except Exception:
@@ -11754,7 +11910,7 @@ class ProcessLifecycle:
         if created is None:
             return False
         try:
-            holder = box_holder.holder_for_pid(pid, created=created)
+            holder = self._other_instance_holder_for(pid, created)
             if holder is box_holder.UNKNOWN_HOLDER:
                 return False
             if holder is not None:
@@ -12415,19 +12571,51 @@ class ProcessLifecycle:
             record["hint"] = hint
         return record
 
+    @staticmethod
+    def _created_epoch(create_time: object) -> float | None:
+        """A scan's creation time — ISO text or epoch seconds — as epoch seconds."""
+        if isinstance(create_time, str) and create_time:
+            return _utc_epoch(create_time)
+        if isinstance(create_time, (int, float)) and not isinstance(create_time, bool):
+            return float(create_time)
+        return None
+
+    def _daemon_state(self, pid: int) -> tuple[bool, float | None] | None:
+        """(alive, creation epoch) of the OS process at ``pid``, or None if unknown.
+
+        fb-585: a box-holder record protects its DayZ only while the daemon
+        that wrote it is still that very process; the guard tells "gone"
+        (``process_not_found``) apart from "could not read it".
+        """
+        probe = getattr(self.guard, "snapshot", None)
+        if not callable(probe):
+            return None
+        try:
+            actual = probe(pid)
+        except Exception:
+            return None
+        if not isinstance(actual, dict):
+            return None
+        if actual.get("error") == "process_not_found" and actual.get("exit_code") == 4:
+            return (False, None)
+        if actual.get("pid") != pid:
+            return None
+        return (True, _utc_epoch(actual.get("creation_time_utc")))
+
     def _other_instance_holder_for(
         self, pid: int, create_time: object = None
     ) -> Mapping[str, str] | None:
-        """fb-20261221-235550-8d03: another daemon's box-holder record for pid."""
+        """fb-20261221-235550-8d03: another daemon's box-holder record for pid.
+
+        fb-585: a record whose daemon is gone (or whose daemon pid belongs to
+        a later process) no longer protects its DayZ.
+        """
         try:
-            created: float | None = None
-            if isinstance(create_time, str) and create_time:
-                created = _utc_epoch(create_time)
-            elif isinstance(create_time, (int, float)) and not isinstance(
-                create_time, bool
-            ):
-                created = float(create_time)
-            return box_holder.holder_for_pid(int(pid), created=created)
+            return box_holder.holder_for_pid(
+                int(pid),
+                created=self._created_epoch(create_time),
+                daemon_of=self._daemon_state,
+            )
         except Exception:
             return box_holder.UNKNOWN_HOLDER
 
@@ -12447,20 +12635,27 @@ class ProcessLifecycle:
 
     def _manifest_run_for(
         self, pid: int, create_time: object = None
-    ) -> str | None:
-        """Run id that registers this PID and creation time, or None.
+    ) -> dict[str, str] | None:
+        """What holds this PID and creation time: our run, another's, or nothing.
 
-        Checks both this daemon's manifest and other daemons' active
-        box-holder records under shared_root().
+        Checks this daemon's manifest and other daemons' active box-holder
+        records under shared_root(). Answers None when no run accounts for
+        the process (a foreign DayZ); ``{}`` when it could not be told — the
+        manifest is unreadable, the box-holder scan failed closed
+        (``UNKNOWN_HOLDER``), or the process is still in its startup window
+        (fb-585: its daemon may not have published its record yet) — which
+        the caller treats as a managed run with no hint; ``{"run_id": ...}``
+        for a run of this manifest; and ``{"run_id": ..., "instance": ...}``
+        for another instance's record, so the hint names the owning instance
+        (fb-585).
+
         A record left by the same PID with another creation time is a recycled
-        PID, not a registration of this process.  An unreadable manifest, or a
-        box-holder scan that fails closed (``UNKNOWN_HOLDER``), answers ``""``:
-        treated as a managed run with no hint.
+        PID, not a registration of this process.
         """
         try:
             runs = list(self.manifest.list_runs())
         except Exception:
-            return ""
+            return {}
         for run in runs:
             for record in run.processes:
                 if record.pid != pid:
@@ -12468,15 +12663,22 @@ class ProcessLifecycle:
                 if create_time is None or stuck_box.same_creation_time(
                     record.creation_time_utc, create_time
                 ):
-                    return str(run.run_id) if run.run_id else ""
+                    return {"run_id": str(run.run_id)} if run.run_id else {}
         try:
             other = self._other_instance_holder_for(pid, create_time)
             if other is not None:
-                run_id = other.get("run_id")
-                return str(run_id) if run_id else ""
+                run_id, instance = other.get("run_id"), other.get("instance")
+                answer: dict[str, str] = {}
+                if isinstance(run_id, str) and run_id:
+                    answer["run_id"] = run_id
+                if isinstance(instance, str) and instance:
+                    answer["instance"] = instance
+                return answer
+            if box_holder.in_startup_window(self._created_epoch(create_time)):
+                return {}
             return None
         except Exception:
-            return ""
+            return {}
 
     def _observe_stuck(
         self, rows: object, now: float
@@ -12971,7 +13173,11 @@ class ProcessLifecycle:
         if not seen:
             return None
         try:
-            return box_holder.attribute(seen, created_of=self._process_created)
+            return box_holder.attribute(
+                seen,
+                created_of=self._process_created,
+                daemon_of=self._daemon_state,
+            )
         except Exception:
             return None
 

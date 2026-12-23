@@ -668,7 +668,9 @@ class BoxHolderLifecycleTest(_Lifecycle):
         with patch.object(box_holder, "publish", spy):
             result = self.start()
         self.assertEqual(result.get("error"), "lifecycle_start_failed", result)
-        self.assertEqual(published, [("run-1", True, True)])
+        # fb-585: the record is named as soon as the PID exists (before the
+        # guard reads the identity) and written again with the exact stamps.
+        self.assertEqual(published, [("run-1", True, True), ("run-1", True, True)])
         self.assertEqual(self.store.get("run-1").state, "EXITED")
         self.assertIsNone(self.own_record())
 
