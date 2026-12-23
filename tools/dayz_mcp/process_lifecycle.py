@@ -459,6 +459,23 @@ def _loads_bridge_mod(argv: object) -> bool:
     return False
 
 
+def _connects_elsewhere(argv: object) -> bool:
+    """True when a -connect= part of argv names a host that is not loopback."""
+    from dayz_mcp.dayz_test_request import _is_loopback_connect_host
+
+    if not isinstance(argv, list):
+        return False
+    for argument in argv:
+        if not isinstance(argument, str):
+            continue
+        field, separator, value = argument.partition("=")
+        if not separator or field.casefold() != "-connect" or not value:
+            continue
+        if not _is_loopback_connect_host(value):
+            return True
+    return False
+
+
 def parse_dayz_launch_argv(argv: object) -> dict[str, object]:
     """Extract public -port/-mod/-profiles tokens from a DayZDiag argv."""
 
@@ -1982,6 +1999,9 @@ class RunRecord:
     # storage: an older daemon still reads storage_rotated false and ignores
     # this key, so a whole runs.json stays readable after a rollback.
     storage_keep_notice: str | None = None
+    # True: this client run joins a server on another machine. Derived from
+    # the -connect= of its argv; no request key carries it.
+    remote_server: bool = False
 
     @classmethod
     def from_payload(cls, value: object) -> "RunRecord":
@@ -2011,6 +2031,7 @@ class RunRecord:
             value.get("starting_phase"),
             value.get("no_bridge", False),
             value.get("storage_keep_notice"),
+            remote_server=value.get("remote_server", False),
         )
         run.validate()
         return run
@@ -2020,6 +2041,8 @@ class RunRecord:
         payload = dataclasses.asdict(self)
         if not self.no_bridge:
             payload.pop("no_bridge", None)
+        if not self.remote_server:
+            payload.pop("remote_server", None)
         if self.storage_keep_notice is None:
             payload.pop("storage_keep_notice", None)
         return payload
@@ -2030,6 +2053,8 @@ class RunRecord:
         if self.state not in RUN_STATES:
             raise ValueError("invalid_run_record")
         if type(self.no_bridge) is not bool:
+            raise ValueError("invalid_run_record")
+        if type(self.remote_server) is not bool:
             raise ValueError("invalid_run_record")
         if (self.owner_session_id is None) != (self.owner_lease_id is None):
             raise ValueError("invalid_run_record")
@@ -5125,6 +5150,15 @@ class ProcessLifecycle:
         ):
             return None, "invalid_start_request"
         result = dict(request)
+        # Not a request key: the sealed worker writes -connect= in argv, and a
+        # client that creates its run with a host that is not loopback has its
+        # server on another machine. An older daemon ignores a derived key.
+        result["remote_server"] = (
+            request.get("run_id") is None
+            and role == "client"
+            and not self._is_server_launch_argv(argv)
+            and _connects_elsewhere(argv)
+        )
         for field in ("label", "mod", "profiles", "mission"):
             value = result.get(field, "")
             if not isinstance(value, str):
@@ -6290,6 +6324,7 @@ class ProcessLifecycle:
             self._reserve_generation(),
             starting_phase="reserved",
             no_bridge=parsed.get("no_bridge") is True,
+            remote_server=parsed.get("remote_server") is True,
         )
         self._register_launch_cancel(new_run_id)
         prior = self.manifest.get(new_run_id)
@@ -6436,6 +6471,15 @@ class ProcessLifecycle:
                 # A run without the bridge takes no process: a peer in it would
                 # never poll, and a client joining it could not be reached.
                 if existing.no_bridge:
+                    return self._start_rejection(
+                        client, authority, "run_not_extensible"
+                    )
+                # A run whose server is on another machine takes only a client:
+                # a server or offline process here would be a second server.
+                if existing.remote_server and (
+                    parsed.get("role") != "client"
+                    or self._is_server_launch_argv(parsed["argv"])
+                ):
                     return self._start_rejection(
                         client, authority, "run_not_extensible"
                     )
@@ -6657,6 +6701,7 @@ class ProcessLifecycle:
             provisional.state = "STARTING"
             if existing is None:
                 provisional.no_bridge = parsed.get("no_bridge") is True
+                provisional.remote_server = parsed.get("remote_server") is True
             if (
                 _START_PHASE.get() == "commit"
                 and existing is not None

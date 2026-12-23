@@ -495,13 +495,17 @@ async def execute_action_cursor(runtime: Any, timeout_s: float) -> dict[str, Any
     status = await _status()
     if not _client_peer_announces_command(status, "action_cursor"):
         raise ToolError("bridge_capability_missing")
-    if not peer_announces(status, "server_peer", "action_cursor_ids"):
+    # With the server on another machine the registry is there: only the
+    # client is fenced and no network pair can be resolved to an id here.
+    remote_server = status.get("remote_server") is True
+    peers = ("client",) if remote_server else ("client", "server")
+    if not remote_server and not peer_announces(status, "server_peer", "action_cursor_ids"):
         raise ToolError("bridge_capability_missing")
-    fence_before = binding_fence(status, ("client", "server"))
+    fence_before = binding_fence(status, peers)
     if fence_before is None:
         raise ToolError("broker_infrastructure_missing")
     run_id = fence_before["peers"]["client"]["run_id"]
-    if fence_before["peers"]["server"]["run_id"] != run_id:
+    if not remote_server and fence_before["peers"]["server"]["run_id"] != run_id:
         raise ToolError("no_active_run")
     left = deadline - time.monotonic()
     if left <= 0.0:
@@ -531,19 +535,21 @@ async def execute_action_cursor(runtime: Any, timeout_s: float) -> dict[str, Any
     except CursorContractError as exc:
         raise ToolError(exc.code) from exc
     pairs = collect_net_pairs(preview)
-    run_token = run_id
-    ids = await call_bridge_fenced(
-        runtime,
-        "action_cursor_ids",
-        {
-            "net_low": [pair[0] for pair in pairs],
-            "net_high": [pair[1] for pair in pairs],
-            "run_token": run_token,
-        },
-        "server",
-        left,
-        fence_before,
-    )
+    run_token = "" if remote_server else run_id
+    ids: object = None
+    if not remote_server:
+        ids = await call_bridge_fenced(
+            runtime,
+            "action_cursor_ids",
+            {
+                "net_low": [pair[0] for pair in pairs],
+                "net_high": [pair[1] for pair in pairs],
+                "run_token": run_token,
+            },
+            "server",
+            left,
+            fence_before,
+        )
     status_after = await _status()
     echo = ""
     if isinstance(ids, dict):
@@ -551,12 +557,12 @@ async def execute_action_cursor(runtime: Any, timeout_s: float) -> dict[str, Any
         if isinstance(body, dict) and isinstance(body.get("run_token"), str):
             echo = body["run_token"]
     try:
-        rows = _rows_from_ids(pairs, ids, run_id)
+        rows = [] if remote_server else _rows_from_ids(pairs, ids, run_id)
         return assemble_action_cursor(
             raw,
             rows,
             fence_before=fence_before,
-            fence_after=binding_fence(status_after, ("client", "server")),
+            fence_after=binding_fence(status_after, peers),
             run_token_sent=run_token,
             run_token_echo=echo,
             run_id=run_id,

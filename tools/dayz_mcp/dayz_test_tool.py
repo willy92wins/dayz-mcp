@@ -1475,6 +1475,33 @@ def _measure_server_boot_pbos(
     return vanilla_files, mod_files
 
 
+async def _measure_mod_fingerprints(
+    raw_request: bytes,
+    verified_bundle: object,
+    policy: dayz_test_request.RequestProjectPolicy,
+) -> list[dict[str, object]] | None:
+    """The fingerprint report of the mods the request loads on -mod=, or None.
+
+    The request and its policy are resolved as the launch does. It is a
+    report: none when the folders cannot be resolved, and it never raises.
+    """
+    try:
+        parsed = dayz_test_request.parse_dayz_test_request(
+            raw_request,
+            policies=_semantic_policies(verified_bundle.sealed_policies),  # type: ignore[attr-defined]
+        )
+        runtime_policy = verified_bundle.validated_worker_runtime(  # type: ignore[attr-defined]
+            policy.mod, policy.dev_root
+        )
+        directories = dayz_test_worker._mod_entries(parsed.payload, runtime_policy)
+    except Exception:
+        return None
+    try:
+        return await asyncio.to_thread(server_boot.mod_fingerprints, directories)
+    except Exception:
+        return None
+
+
 def _compile_error_token(code: object) -> str:
     """An identifier safe to publish as ``compile_error_stop.error``."""
     if isinstance(code, str) and _COMPILE_ERROR_CODE_RE.fullmatch(code):
@@ -2688,6 +2715,7 @@ def _compact_result(
     server_boot: dict[str, object] | None = None,
     project_mod_replaced: bool = False,
     client_exit: dict[str, object] | None = None,
+    mod_fingerprints: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     projection = readiness or _NULL_READINESS
     startup = _steam_prep_token(steam_startup)
@@ -2780,6 +2808,9 @@ def _compact_result(
         "server_boot": server_boot,
         "client_exit": client_exit,
         "build_completed": terminal.build_completed is True,
+        # #578: a report of the packed files each -mod folder loads. null
+        # when the folders cannot be resolved, in a refusal and in a failure.
+        "mod_fingerprints": mod_fingerprints,
     }
     if terminal.attestation is not None:
         result["attestation"] = terminal.attestation
@@ -3414,6 +3445,11 @@ async def _execute_request(
         storage_reset_notice=storage_reset_notice,
         server_boot=server_boot_report,
         client_exit=client_exit,
+        mod_fingerprints=(
+            await _measure_mod_fingerprints(raw_request, verified_bundle, policy)
+            if terminal.ok and not preflight and public_mode != "stop"
+            else None
+        ),
     )
     if retail_refusal is not None and terminal.error_code == _RETAIL_QUARANTINE:
         result["retail_reason"] = retail_refusal[0]
@@ -4089,6 +4125,7 @@ async def _execute_preflight(
             phase="validating",
             vpp_missing=list(vpp.missing),
             vpp_warnings=list(vpp.warnings),
+            mod_fingerprints=await _measure_mod_fingerprints(raw_request, bundle, policy),
         )
         if display is not None:
             succeeded["session_idle_s"] = display.session_idle_s

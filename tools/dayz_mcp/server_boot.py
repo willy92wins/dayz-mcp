@@ -6,6 +6,7 @@ vanilla/mod script counting, and report composition without starting the daemon.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import struct
@@ -453,6 +454,72 @@ def count_mod_files(
     except OSError:
         return None
     return totals
+
+
+_PBO_FINGERPRINT_TAIL_BYTES = 21
+
+
+def _measure_pbos(entries: list[tuple[str, str]]) -> tuple[int, str] | None:
+    """The pbo count and fingerprint of one mod's addons files, or None."""
+    digest = hashlib.sha256()
+    for name, path in entries:
+        try:
+            with open(path, "rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                handle.seek(max(0, size - _PBO_FINGERPRINT_TAIL_BYTES))
+                tail = handle.read(_PBO_FINGERPRINT_TAIL_BYTES)
+        except OSError:
+            return None
+        encoded = name.casefold().encode("utf-8", "surrogateescape")
+        digest.update(len(encoded).to_bytes(4, "big"))
+        digest.update(encoded)
+        digest.update(int(size).to_bytes(8, "big"))
+        digest.update(len(tail).to_bytes(4, "big"))
+        digest.update(tail)
+    return len(entries), digest.hexdigest()[:16]
+
+
+def mod_fingerprints(
+    mod_directories: Sequence[str | os.PathLike[str]],
+) -> list[dict[str, object]]:
+    """One report item per ``-mod`` folder, in load order: pbo count and fingerprint.
+
+    The fingerprint is the first 16 hex digits of a SHA-256 over each ``.pbo``
+    of the folder's ``addons`` directory, sorted by casefolded name: its
+    casefolded name, its size and its last 21 bytes, length-prefixed so two
+    different lists cannot give the same bytes. A packer ends a PBO with a
+    zero byte and the SHA-1 of its content, so this reads 21 bytes of each
+    file however large the mod is, and never checks that the ending is a valid
+    SHA-1. A folder that cannot be read has null counts. No path leaves this
+    function.
+    """
+    items: list[dict[str, object]] = []
+    for mod_dir in mod_directories:
+        name = os.path.basename(os.path.normpath(os.fspath(mod_dir)))
+        item: dict[str, object] = {"mod": name, "pbos": None, "fingerprint": None}
+        entries: list[tuple[str, str]] = []
+        try:
+            with os.scandir(mod_dir) as top:
+                addons = [
+                    entry.path
+                    for entry in top
+                    if entry.is_dir(follow_symlinks=True)
+                    and entry.name.casefold() == "addons"
+                ]
+            for addons_dir in addons:
+                with os.scandir(addons_dir) as pbo_entries:
+                    for pbo in pbo_entries:
+                        if pbo.is_file(follow_symlinks=True) and pbo.name.casefold().endswith(".pbo"):
+                            entries.append((pbo.name, pbo.path))
+        except OSError:
+            items.append(item)
+            continue
+        entries.sort(key=lambda pair: (pair[0].casefold(), pair[0]))
+        measured = _measure_pbos(entries)
+        if measured is not None:
+            item["pbos"], item["fingerprint"] = measured
+        items.append(item)
+    return items
 
 
 def compute_missing_files(

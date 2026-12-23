@@ -225,6 +225,8 @@ def build_status(
     }
     if snapshot.get("no_bridge") is True:
         payload["no_bridge"] = True
+    if snapshot.get("remote_server") is True:
+        payload["remote_server"] = True
     fence = snapshot.get("fence")
     if isinstance(fence, dict):
         payload["fence"] = fence

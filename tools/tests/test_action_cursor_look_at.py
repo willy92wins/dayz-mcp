@@ -992,5 +992,77 @@ class BrokerFenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(queued), 1)
 
 
+class _RemoteClock:
+    """A status with no server peer here: the registry is on another machine."""
+
+    def __init__(self, *, remote: bool = True, client_caps: tuple[str, ...] = ("action_cursor",)) -> None:
+        self.calls: list[tuple[str, dict, str]] = []
+        self.remote = remote
+        self.client_caps = list(client_caps)
+        self.token = "client-token"
+
+    def status(self) -> dict:
+        payload = {
+            "daemon_generation": "gen-1",
+            "client_peer": {
+                "run_id": "run-a",
+                "instance_prefix": "abcd1234",
+                "binding_token": self.token,
+                "capabilities": {"state": "announced", "announced_commands": self.client_caps},
+            },
+        }
+        if self.remote:
+            payload["remote_server"] = True
+        return payload
+
+    async def bridge_status_payload(self, timeout_s: float | None = None) -> dict:
+        return self.status()
+
+    async def call_bridge(self, command, args, peer, timeout_s, expected_fence=None):
+        self.calls.append((command, args, peer))
+        return {"ok": True, "action_cursor": _body()}
+
+
+class RemoteServerCursorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_remote_server_cursor_asks_only_the_client_and_keeps_ids_null(self) -> None:
+        clock = _RemoteClock()
+        answer = await execute_action_cursor(clock, 2.0)
+        self.assertIs(answer["ok"], True)
+        self.assertEqual(answer["run_id"], "run-a")
+        self.assertEqual(answer["client_instance"], "client-token")
+        self.assertEqual(clock.calls, [("action_cursor", {}, "client")])
+        for target in (answer["manager"]["target"], answer["cursor"]["target"]):
+            self.assertIsNone(target["object"]["object_id"])
+        self.assertIsNone(answer["cursor"]["display_object"]["object_id"])
+
+    async def test_the_same_status_without_the_key_still_needs_the_server_ids(self) -> None:
+        clock = _RemoteClock(remote=False)
+        with self.assertRaises(ToolError) as caught:
+            await execute_action_cursor(clock, 2.0)
+        self.assertEqual(str(caught.exception), "bridge_capability_missing")
+        self.assertEqual(clock.calls, [])
+
+    async def test_a_client_that_does_not_announce_the_cursor_is_refused_with_the_key(self) -> None:
+        clock = _RemoteClock(client_caps=("player_look_at",))
+        with self.assertRaises(ToolError) as caught:
+            await execute_action_cursor(clock, 2.0)
+        self.assertEqual(str(caught.exception), "bridge_capability_missing")
+        self.assertEqual(clock.calls, [])
+
+    async def test_a_client_replaced_while_waiting_invalidates_the_remote_cursor(self) -> None:
+        clock = _RemoteClock()
+        ask = clock.call_bridge
+
+        async def replaced(command, args, peer, timeout_s, expected_fence=None):
+            result = await ask(command, args, peer, timeout_s, expected_fence)
+            clock.token = "ffff4321"
+            return result
+
+        clock.call_bridge = replaced
+        with self.assertRaises(ToolError) as caught:
+            await execute_action_cursor(clock, 2.0)
+        self.assertEqual(str(caught.exception), "snapshot_invalidated")
+
+
 if __name__ == "__main__":
     unittest.main()
