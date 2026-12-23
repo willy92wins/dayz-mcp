@@ -38,6 +38,8 @@ DOOR_FILE = "desktop-door.json"
 HOST = "127.0.0.1"
 KEY_BYTES = 32
 READ_CHUNK_BYTES = 64 * 1024
+# How often serve and its accept thread look at the stop flag.
+SERVE_POLL_S = 0.2
 
 # Exit codes of connect (sysexits) and of a refused serve.
 EXIT_USAGE = 2
@@ -409,7 +411,7 @@ def _serve(command: list[str]) -> int:
             try:
                 conn = listener.accept()
             except Exception:
-                if stop.is_set():
+                if stop.wait(SERVE_POLL_S):
                     return
                 continue
             threading.Thread(
@@ -422,7 +424,7 @@ def _serve(command: list[str]) -> int:
     threading.Thread(target=_accept, name="desktop-door-accept", daemon=True).start()
     try:
         while not stop.is_set():
-            time.sleep(0.2)
+            time.sleep(SERVE_POLL_S)
     except KeyboardInterrupt:
         stop.set()
     finally:

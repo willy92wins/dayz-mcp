@@ -143,6 +143,35 @@ app_virtualization._resolve_path = redirect
 raise SystemExit(desktop_door.main(sys.argv[2:]))
 """
 
+FLAKY_ACCEPT_WRAPPER = """
+import sys, time
+from pathlib import Path
+from dayz_mcp import desktop_door
+
+count_file = Path(sys.argv[1])
+real_open = desktop_door._open_listener
+started = time.monotonic()
+calls = [0]
+
+class FlakyListener:
+    def __init__(self, real):
+        self._real = real
+        self.address = real.address
+
+    def accept(self):
+        if time.monotonic() - started < 1.0:
+            calls[0] += 1
+            count_file.write_text(str(calls[0]), encoding="utf-8")
+            raise OSError("no resources")
+        return self._real.accept()
+
+    def close(self):
+        self._real.close()
+
+desktop_door._open_listener = lambda: FlakyListener(real_open())
+raise SystemExit(desktop_door.main(sys.argv[2:]))
+"""
+
 
 def _pid_alive(pid: int) -> bool:
     if os.name == "nt":
@@ -563,6 +592,30 @@ class DesktopDoorLifecycleTest(_DoorCase):
             self.assertIsNone(serve.poll())
         finally:
             silent.close()
+
+    def test_accept_that_keeps_failing_waits_before_the_next_attempt_and_recovers(self) -> None:
+        count_file = self.base / "accept-calls.txt"
+        command = self._child("echo_child.py", ECHO_CHILD)
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-B", "-c", FLAKY_ACCEPT_WRAPPER,
+                str(count_file), "serve", "--", *command,
+            ],
+            cwd=str(_TOOLS),
+            env=self._env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+        )
+        self._procs.append(proc)
+        self._wait_door(proc)
+        result = self._connect_run(b"ping")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"ping")
+        calls = int(count_file.read_text(encoding="utf-8"))
+        self.assertLessEqual(calls, 10, f"{calls} accept calls while accept kept failing")
+        self.assertEqual(self._stop_serve(proc), 0)
 
 
 class DesktopDoorRecordTest(_DoorCase):
