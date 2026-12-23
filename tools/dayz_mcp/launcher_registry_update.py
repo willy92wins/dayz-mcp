@@ -1003,13 +1003,11 @@ _REGISTRY_CAS_SHA = re.compile(r"[0-9A-Fa-f]{64}")
 def verify_rejection_next_step(registry_sha: object) -> str:
     """The one next step after phase=verify rejected the candidate (1214 r10).
 
-    The candidate was published but never registered, so the registry still
-    names the row it held before. Rebuilding and rerunning renew-native answers
-    already_fresh once the externals match the rebuilt manifest and leaves the
-    row stale (launcher_root_identity_drift at the next start); the step that
-    moves the registry to the rebuilt bundle is the replace, with the registry's
-    own sha256 as the CAS value. The CLI and the daemon print this same text, so
-    the sha is interpolated here and nowhere else.
+    The candidate was never registered, so the registry still names the row it
+    held before: the printed recipe rebuilds the bundle and moves that row to
+    the rebuilt one with replace-dayz-test-v1 and the registry's own sha256 as
+    the CAS value. The CLI and the daemon print this same text, so the sha is
+    interpolated here and nowhere else.
     """
     head = (
         "The candidate bundle was rejected after the build and was not "

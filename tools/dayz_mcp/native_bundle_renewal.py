@@ -2070,8 +2070,16 @@ def _recover_interrupted_publish(bundle: Path, registry: Path) -> bool:
         return False
     try:
         builder.restore_previous_bundle(previous, bundle)
-    except Exception:
-        return False
+    except Exception as error:
+        # Continuing to classify() would read the unregistered candidate as
+        # already_fresh while launches stay broken.
+        if _is_bundle_in_use(error):
+            raise RenewalRefused(
+                "bundle_in_use", detail=str(error)[:512]
+            ) from error
+        raise RenewalRefused(
+            "recovery_failed", detail=type(error).__name__
+        ) from error
     return True
 
 
@@ -2441,8 +2449,8 @@ def renew(
                 # it produced and the fingerprint below proves the copy is the
                 # same artifact; verify_copy=False only skips re-running
                 # verify_bundle on the copy.
-                fingerprint = builder._artifact_fingerprint(candidate)
                 try:
+                    fingerprint = builder._artifact_fingerprint(candidate)
                     published_previous = builder._publish_bundle(
                         candidate,
                         bundle,
@@ -2498,21 +2506,34 @@ def renew(
                     return None
                 return _updater._sha256(raw)
 
-            def restore_previous_if_registry_unchanged(
-                expected_registry_sha: str,
-            ) -> bool:
+            def registry_names_active() -> bool:
+                """Whether the registry row already names the candidate at the active path.
+
+                The whole-file hash cannot answer this: another row of
+                approved-launchers.json may have changed while this renewal held
+                the lock and before the replace applied the dayz-test-v1 row.
+                """
+                row = _registry_row(registry)
+                return row is not None and _row_names_tree(row, bundle, with_root=True)
+
+            def restore_previous_if_registry_unchanged() -> bool:
                 """Put the old bundle back only while the registry still names it.
 
-                The registry row under the lock decides, not the active tree
-                alone: if the replace applied the new row before failing, the
-                registry points at the candidate's root and restoring the
-                previous bundle would leave launcher_root_identity_drift at the
-                next start.
+                The registry row read under the lock decides, not the active tree
+                alone and not the whole-file hash: if the replace applied the new
+                row before failing, the registry points at the candidate's root
+                and restoring the previous bundle would leave
+                launcher_root_identity_drift at the next start; if another row
+                changed while dayz-test-v1 still names the previous bundle, that
+                bundle is the one the next start expects and must go back.
                 """
                 nonlocal published_previous
                 if published_previous is None or builder is None:
                     return False
-                if registry_sha_now() != expected_registry_sha:
+                row = _registry_row(registry)
+                if row is None or _row_names_tree(row, bundle, with_root=True):
+                    return False
+                if not _row_names_tree(row, published_previous, with_root=False):
                     return False
                 try:
                     observed = _read_manifest(bundle)[1].upper()
@@ -2559,17 +2580,13 @@ def renew(
                 token = _error_token(error)
                 if token != "launcher_registry_cas_mismatch":
                     registry_now = registry_sha_now()
-                    registry_applied = (
-                        registry_now is not None and registry_now != registry_before
-                    )
+                    registry_applied = registry_names_active()
                     restored = False
                     if registry_applied:
                         # The row already names the candidate: keep it active.
                         discard_kept_previous()
                     else:
-                        restored = restore_previous_if_registry_unchanged(
-                            registry_before
-                        )
+                        restored = restore_previous_if_registry_unchanged()
                     audit_fn(
                         _audit_event(
                             "incomplete",
@@ -2587,7 +2604,7 @@ def renew(
                         token,
                         phase="replace",
                         before=registry_before,
-                        after=registry_now if registry_applied else None,
+                        after=registry_now,
                         drifted=drifted,  # type: ignore[arg-type]
                         restored=restored,
                         registry_applied=registry_applied,
@@ -2609,14 +2626,15 @@ def renew(
                     registry_after = do_replace(retry_sha)
                 except Exception as second:
                     registry_now = registry_sha_now()
-                    registry_applied = (
-                        registry_now is not None and registry_now != retry_sha
-                    )
+                    registry_applied = registry_names_active()
                     restored = False
                     if registry_applied:
                         discard_kept_previous()
                     else:
-                        restored = restore_previous_if_registry_unchanged(retry_sha)
+                        restored = restore_previous_if_registry_unchanged()
+                    registry_after = (
+                        registry_now if registry_now is not None else retry_sha
+                    )
                     # No cooldown: this state (new bundle, old registry row) is the
                     # one that needs a human *now*, not a two-minute hold-off.
                     audit_fn(
@@ -2628,7 +2646,7 @@ def renew(
                             verdict=verdict,
                             manifest_before=manifest_before,
                             registry_before=registry_before,
-                            registry_after=registry_now if registry_applied else retry_sha,
+                            registry_after=registry_after,
                             duration_s=clock() - started,
                             build_exit=build_exit,
                         )
@@ -2637,7 +2655,7 @@ def renew(
                         "launcher_registry_cas_mismatch",
                         phase="cas",
                         before=registry_before,
-                        after=registry_now if registry_applied else retry_sha,
+                        after=registry_after,
                         drifted=drifted,  # type: ignore[arg-type]
                         restored=restored,
                         registry_applied=registry_applied,

@@ -410,6 +410,27 @@ class _RenewBase(unittest.TestCase):
             for name in ("closure-manifest.json", "app.pyz")
         }
 
+    def _entry(self, launcher_id: str, tree: Path) -> dict[str, object]:
+        """The registry row that names ``tree``."""
+        return launcher_registry._create_registry_entry_for_test(
+            launcher_id, tree, "dayz-test-launcher.exe"
+        )
+
+    def _write_registry(self, *entries: dict[str, object]) -> bytes:
+        raw = _canonical({"format_version": 1, "launchers": list(entries)})
+        self.registry.write_bytes(raw)
+        return raw
+
+    def _name_active_bundle(self) -> None:
+        """The launcher and the registry row an installed bundle has."""
+        (self.fixture.root / "dayz-test-launcher.exe").write_bytes(b"MZ old\n")
+        self.registry_before = self._write_registry(
+            self._entry("dayz-test-v1", self.fixture.root)
+        )
+
+    def _previous(self) -> Path:
+        return self.fixture.root.with_name(self.fixture.root.name + ".previous")
+
 
 class StagedBuildTest(_RenewBase):
     """P0-B: build in staging, verify, publish keeping .previous until CAS."""
@@ -462,6 +483,7 @@ class StagedBuildTest(_RenewBase):
 
     def test_a_failed_replace_restores_the_previous_bundle(self) -> None:
         self.ready()
+        self._name_active_bundle()
         before = self.active_snapshot()
 
         def failing_replace(**kwargs: object) -> str:
@@ -495,6 +517,7 @@ class StagedBuildTest(_RenewBase):
 
     def test_a_cas_mismatch_twice_also_restores_the_previous_bundle(self) -> None:
         self.ready()
+        self._name_active_bundle()
         before = self.active_snapshot()
 
         def cas_failing(**kwargs: object) -> str:
@@ -524,7 +547,7 @@ class StagedBuildTest(_RenewBase):
         def applied_then_failed(**kwargs: object) -> str:
             self.replaced.append(dict(kwargs))
             # The row applied and verified; writing committed.json failed.
-            self.registry.write_bytes(b'{"format_version": 1, "launchers": []}\n')
+            self._write_registry(self._entry("dayz-test-v1", self.fixture.root))
             raise RuntimeError("launcher_registry_injected_failure")
 
         with self.assertRaises(renewal.RenewalIncomplete) as caught:
@@ -549,6 +572,151 @@ class StagedBuildTest(_RenewBase):
         self.assertNotIn("replace-dayz-test-v1", step)
         self.assertNotIn("was restored", step)
 
+    def _other_launcher(self) -> Path:
+        path = self.base / "dayz-test-other"
+        path.mkdir(exist_ok=True)
+        (path / "dayz-test-launcher.exe").write_bytes(b"MZ other\n")
+        return path
+
+    def test_a_non_cas_failure_while_another_row_changes_restores_the_previous_bundle(
+        self,
+    ) -> None:
+        # The registry bytes moved (another launcher's row) while the
+        # dayz-test-v1 row still named the old bundle. Reading the whole-file
+        # hash as "row applied" deleted .previous and left the unregistered
+        # candidate active.
+        self.ready()
+        self._name_active_bundle()
+        old_row = self._entry("dayz-test-v1", self.fixture.root)
+        other = self._other_launcher()
+        self.registry_before = self._write_registry(
+            old_row, self._entry("dayz-test-other", other)
+        )
+        before = self.active_snapshot()
+
+        def failing_replace(**kwargs: object) -> str:
+            self.replaced.append(dict(kwargs))
+            (other / "dayz-test-launcher.exe").write_bytes(b"MZ other v2\n")
+            self._write_registry(old_row, self._entry("dayz-test-other", other))
+            raise RuntimeError("launcher_registry_injected_failure")
+
+        with self.assertRaises(renewal.RenewalIncomplete) as caught:
+            self.renew(policy_path=self.iso_policy, replace=failing_replace)
+
+        self.assertEqual(caught.exception.phase, "replace")
+        self.assertFalse(caught.exception.registry_applied)
+        self.assertTrue(caught.exception.restored)
+        self.assertEqual(self.active_snapshot(), before)
+        row = renewal._registry_row(self.registry)
+        assert row is not None
+        self.assertTrue(renewal._row_names_tree(row, self.fixture.root, with_root=True))
+        self.assertFalse(self._previous().exists())
+        step = updater._renewal_incomplete_next_step(caught.exception)
+        self.assertIn("previous bundle was restored", step)
+        self.assertNotIn("already names the new bundle", step)
+
+    def test_a_double_cas_mismatch_while_another_row_changes_restores_the_previous_bundle(
+        self,
+    ) -> None:
+        # Both replaces answer launcher_registry_cas_mismatch after an unlocked
+        # writer edited another row. The dayz-test-v1 row never stopped naming
+        # the old bundle: it goes back and .previous is not deleted.
+        self.ready()
+        self._name_active_bundle()
+        old_row = self._entry("dayz-test-v1", self.fixture.root)
+        other = self._other_launcher()
+        self.registry_before = self._write_registry(
+            old_row, self._entry("dayz-test-other", other)
+        )
+        before = self.active_snapshot()
+
+        def cas_with_other_row_edits(**kwargs: object) -> str:
+            self.replaced.append(dict(kwargs))
+            version = len(self.replaced)
+            (other / "dayz-test-launcher.exe").write_bytes(
+                f"MZ other {version}\n".encode("ascii")
+            )
+            self._write_registry(old_row, self._entry("dayz-test-other", other))
+            raise RuntimeError("launcher_registry_cas_mismatch")
+
+        with self.assertRaises(renewal.RenewalIncomplete) as caught:
+            self.renew(policy_path=self.iso_policy, replace=cas_with_other_row_edits)
+
+        self.assertEqual(caught.exception.phase, "cas")
+        self.assertEqual(len(self.replaced), 2)
+        self.assertFalse(caught.exception.registry_applied)
+        self.assertTrue(caught.exception.restored)
+        self.assertEqual(self.active_snapshot(), before)
+        row = renewal._registry_row(self.registry)
+        assert row is not None
+        self.assertTrue(renewal._row_names_tree(row, self.fixture.root, with_root=True))
+        self.assertFalse(self._previous().exists())
+        step = updater._renewal_incomplete_next_step(caught.exception)
+        self.assertIn("previous bundle was restored", step)
+        self.assertNotIn("already names the new bundle", step)
+
+    def test_a_cas_retry_that_finds_the_row_already_naming_the_candidate_keeps_it(
+        self,
+    ) -> None:
+        # The writer committed the row naming the candidate between the two
+        # replaces; the retry answers launcher_registry_replace_unchanged.
+        # Restoring the old bundle would overwrite the tree the row names.
+        self.ready()
+        self._name_active_bundle()
+        before = self.active_snapshot()
+
+        def cas_then_unchanged(**kwargs: object) -> str:
+            self.replaced.append(dict(kwargs))
+            if len(self.replaced) == 1:
+                self._write_registry(self._entry("dayz-test-v1", self.fixture.root))
+                raise RuntimeError("launcher_registry_cas_mismatch")
+            raise RuntimeError("launcher_registry_replace_unchanged")
+
+        with self.assertRaises(renewal.RenewalIncomplete) as caught:
+            self.renew(policy_path=self.iso_policy, replace=cas_then_unchanged)
+
+        self.assertEqual(caught.exception.phase, "cas")
+        self.assertEqual(len(self.replaced), 2)
+        self.assertTrue(caught.exception.registry_applied)
+        self.assertFalse(caught.exception.restored)
+        self.assertEqual(
+            _sha((self.fixture.root / "closure-manifest.json").read_bytes()),
+            self.candidate_sha,
+        )
+        self.assertNotEqual(self.active_snapshot(), before)
+        row = renewal._registry_row(self.registry)
+        assert row is not None
+        self.assertTrue(renewal._row_names_tree(row, self.fixture.root, with_root=True))
+        self.assertFalse(self._previous().exists())
+        step = updater._renewal_incomplete_next_step(caught.exception)
+        self.assertIn("registry row already names the new bundle", step)
+        self.assertNotIn("was restored", step)
+
+
+class LeftoverRejectedTreeTest(_RenewBase):
+    """A `.rejected` tree a failed restore could not remove is cleaned by the next publish."""
+
+    def test_a_publish_removes_a_leftover_rejected_tree(self) -> None:
+        import build_native_launcher as builder
+
+        self.ready()
+        staging = self.base / "staging" / self.fixture.root.name
+        self.fixture.candidate_at(staging)
+        self.fixture.reseal_at(staging)
+        rejected = self.fixture.root.with_name(self.fixture.root.name + ".rejected")
+        rejected.mkdir()
+        (rejected / "app.pyz").write_bytes(b"leftover")
+
+        builder._publish_bundle(
+            staging,
+            self.fixture.root,
+            builder._artifact_fingerprint(staging),
+            keep_previous=False,
+            verify_copy=False,
+        )
+
+        self.assertFalse(rejected.exists())
+
 
 class InterruptedPublishRecoveryTest(_RenewBase):
     """R3: a renewal killed between the publish and the registry replace.
@@ -566,9 +734,6 @@ class InterruptedPublishRecoveryTest(_RenewBase):
             "dayz-test-v1", tree, "dayz-test-launcher.exe"
         )
         return _canonical({"format_version": 1, "launchers": [entry]})
-
-    def _previous(self) -> Path:
-        return self.fixture.root.with_name(self.fixture.root.name + ".previous")
 
     def _crash_after_publish(self) -> dict[str, dict[str, object]]:
         """Candidate active, old bundle kept in .previous, registry naming it."""
@@ -660,6 +825,30 @@ class InterruptedPublishRecoveryTest(_RenewBase):
             candidate,
         )
         self.assertEqual(self.registry.read_bytes(), self.registry_before)
+
+    def test_a_refused_restore_is_not_answered_as_already_fresh(self) -> None:
+        # A holder of the unregistered candidate keeps the restore from moving
+        # it: continuing to classify() would answer already_fresh (exit 0)
+        # while launches stay broken.
+        old_rows = self._crash_after_publish()
+        import build_native_launcher as builder
+
+        held = builder.BundleInUseError(
+            "removing",
+            self._previous(),
+            10.0,
+            None,
+            "test",
+            PermissionError(13, "held"),
+        )
+        with patch.object(
+            builder, "restore_previous_bundle", side_effect=held
+        ):
+            with self.assertRaises(renewal.RenewalRefused) as caught:
+                self.renew(policy_path=self.iso_policy, journal=old_rows)
+
+        self.assertEqual(caught.exception.reason, "bundle_in_use")
+        self.assertTrue(self._previous().is_dir())
 
 
 class DoctorPolicyNextStep551Test(unittest.TestCase):
