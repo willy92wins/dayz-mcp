@@ -257,6 +257,13 @@ class Start:
         host.enter_context(patch.object(box_reservation, "read_box_reservation", self._reservation))
         host.enter_context(patch.object(shared_box_queue, "admit", asks(shared_box_queue.admit)))
         host.enter_context(patch.object(shared_box_queue, "bind_run", asks(shared_box_queue.bind_run)))
+        host.enter_context(
+            patch.object(
+                shared_box_queue,
+                "external_turn_refusal",
+                asks(shared_box_queue.external_turn_refusal),
+            )
+        )
         host.enter_context(patch.object(shared_box_queue, "_read", read_queue))
         host.enter_context(patch.object(shared_box_queue, "_write", write_queue))
         host.enter_context(patch.object(shared_box_queue._Lock, "__enter__", lock_queue))
