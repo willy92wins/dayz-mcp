@@ -33,6 +33,7 @@ from dayz_mcp import (
     dayz_test_storage,
     launch_focus,
     shared_box_queue,
+    stuck_box,
     window_close,
     window_foreground,
 )
@@ -970,6 +971,8 @@ class _BoxProbes:
     live_pids: frozenset[int] | None = None
     # fb-6330: another instance's run that holds every foreign pid, or None.
     foreign_holder: Mapping[str, str] | None = None
+    # Stuck DayZ processes: engine dialog, hang or CrashReporter child.
+    stuck: tuple[dict[str, object], ...] = ()
 
 
 def _activity_from_snapshot(
@@ -1567,6 +1570,7 @@ def _derive_box(snapshot: _BoxSnapshot, probes: _BoxProbes) -> dict[str, object]
         "occupied": occupied,
         "runs": runs,
         "foreign": [dict(item) for item in probes.foreign],
+        "stuck": [dict(item) for item in probes.stuck],
         "ports_in_use": list(probes.ports_in_use),
         "queue": [],
         "scan_known": probes.scan_known,
@@ -1638,11 +1642,19 @@ def crash_reporter_box_hint(box: object) -> str | None:
     )
 
 
+def stuck_box_hint(box: object) -> str | None:
+    """Remedy text when the box holds a stuck DayZ (dialog, hang, reporter)."""
+    return stuck_box.stuck_box_hint(box)
+
+
 def _wait_hint(box: object) -> str:
     if not isinstance(box, dict):
         return _ACTIVE_RUN_WAIT_HINT
     if box.get("port_scan_known") is False:
         return _PORT_SCAN_UNKNOWN_HINT
+    stuck_hint = stuck_box_hint(box)
+    if stuck_hint is not None:
+        return stuck_hint
     reporter_hint = crash_reporter_box_hint(box)
     if reporter_hint is not None:
         return reporter_hint
@@ -2699,6 +2711,13 @@ class ProcessLifecycle:
         daemon_generation: str | None = None,
         steam_gate: object | None = None,
         focus_fns: launch_focus.FocusFns | None = None,
+        stuck_fns: object | None = None,
+        stuck_probe: Callable[[], dict[str, object]] | None = None,
+        stuck_child_probe: Callable[[], dict[str, object]] | None = None,
+        stuck_wait_s: float = stuck_box.STOP_WAIT_S,
+        stuck_poll_s: float = stuck_box.STOP_POLL_S,
+        stuck_sleep: Callable[[float], None] = time.sleep,
+        stuck_monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.coordinator = coordinator
         self.manifest = manifest
@@ -2736,6 +2755,23 @@ class ProcessLifecycle:
         self._audit_rows_dropped = 0
         self._box_cache: tuple[float, int, _BoxProbes] | None = None
         self._box_revision = 0
+        self.stuck_fns = stuck_fns
+        self.stuck_probe = stuck_probe
+        self.stuck_child_probe = stuck_child_probe
+        self._stuck_wait_s = float(stuck_wait_s)
+        self._stuck_poll_s = float(stuck_poll_s)
+        self._stuck_sleep = stuck_sleep
+        self._stuck_monotonic = stuck_monotonic
+        self._stuck_lock = threading.Lock()
+        self._stuck_first_seen: dict[tuple[int, str, str], float] = {}
+        self._stuck_deadlines: dict[tuple[int, str, str], float] = {}
+        self._stuck_rows: dict[tuple[int, str, str], dict[str, object]] = {}
+        self._stuck_journal_lock = threading.Lock()
+        self._stuck_journal_degraded = 0
+        self._stuck_closed: deque[dict[str, object]] = deque(
+            self._load_stuck_closed_journal(),
+            maxlen=stuck_box.STUCK_CLOSED_BOUND,
+        )
         self._operation_lock = threading.RLock()
         # ah-starting-cancel-20261109-1444: one cancellable launch per run_id
         # while its row is STARTING. The lock is a leaf; stop_run never takes
@@ -9988,8 +10024,8 @@ class ProcessLifecycle:
         name is ``<pid>:<role>`` for a launched role that is still owned,
         still unclassified, or still listed by the diag scan, and
         ``<pid>:diag`` for any other diag process. A diag process of another
-        install (``_of_another_install``) does not block the reap and is not
-        named. Does not terminate.
+        install or of another holder (``_not_of_run``) does not block the reap
+        and is not named. Does not terminate.
         """
 
         run = self.manifest.get(run_id)
@@ -10008,7 +10044,7 @@ class ProcessLifecycle:
                 pid = process.get("pid")
                 if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
                     continue
-                if pid in labels or self._of_another_install(pid):
+                if pid in labels or self._not_of_run(run, pid):
                     continue
                 role = roles.get(pid)
                 labels[pid] = f"{pid}:{role}" if role is not None else f"{pid}:diag"
@@ -10041,7 +10077,7 @@ class ProcessLifecycle:
                 return ("alive", labels)
             return ("unknown", ())
         if labels or any(
-            not self._of_another_install(process["pid"]) for process in processes
+            not self._not_of_run(run, process["pid"]) for process in processes
         ):
             return ("alive", labels)
         return ("clean", ())
@@ -11680,20 +11716,61 @@ class ProcessLifecycle:
             return False, "process_alive"
         if buckets["unknown"]:
             return False, unknown_reason or "process_identity_mismatch"
-        diag_ok, diag_reason = self._diag_snapshot_clear_of_this_install()
+        diag_ok, diag_reason = self._diag_snapshot_clear_of_run(run)
         if not diag_ok:
             return False, diag_reason
         return True, ""
 
-    def _diag_snapshot_clear_of_this_install(self) -> tuple[bool, str]:
-        """No DayZ the diag probe lists can be a survivor of a run here."""
+    def _diag_snapshot_clear_of_run(self, run: RunRecord) -> tuple[bool, str]:
+        """No DayZ the diag probe lists can be a survivor of ``run``."""
         reason, observed = self._diag_snapshot()
         if reason is not None or observed is None:
             return False, reason or "diag_snapshot_unknown"
         for process in observed:
-            if not self._of_another_install(process["pid"]):
+            if not self._not_of_run(run, process["pid"]):
                 return False, "manual_cleanup_required"
         return True, ""
+
+    def _not_of_run(self, run: RunRecord, pid: int) -> bool:
+        """True only when evidence shows pid is not an unregistered survivor of run."""
+        return self._of_another_install(pid) or self._of_another_holder(run, pid)
+
+    def _of_another_holder(self, run: RunRecord, pid: int) -> bool:
+        """True only when another holder of the box accounts for pid
+        (fb-20261222-172046-9956).
+
+        Two records count. The box-holder record of another daemon that names
+        this process, unless its run is in this manifest: a record that an
+        older daemon of this instance left names one of ours. And the claimed
+        external turn: a turn is claimed only while no DayZ lives, and nothing
+        else launches until it ends, so a DayZ created after the claim is of
+        that turn when every process of ``run`` is older than the claim. The
+        turn does not count for an UNRECONCILED run, whose record can lack a
+        process that an extension started before the daemon died, nor against a
+        holder record that names one of our runs. A creation time or a record
+        that cannot be read accounts for nothing.
+        """
+        created = self._process_created(pid)
+        if created is None:
+            return False
+        try:
+            holder = box_holder.holder_for_pid(pid, created=created)
+            if holder is box_holder.UNKNOWN_HOLDER:
+                return False
+            if holder is not None:
+                return self.manifest.get(holder["run_id"]) is None
+            if run.state not in {"RUNNING", "RUNNING_IDLE"}:
+                return False
+            claimed_at = shared_box_queue.external_claimed_at(now=time.time())
+        except Exception:
+            return False
+        if claimed_at is None or created <= claimed_at:
+            return False
+        for record in run.processes:
+            launched = _utc_epoch(record.creation_time_utc)
+            if launched is None or launched >= claimed_at:
+                return False
+        return True
 
     def _of_another_install(self, pid: int) -> bool:
         """True only when pid's image is read and is not one of this install's.
@@ -12073,6 +12150,575 @@ class ProcessLifecycle:
             return "port_attribution_unknown"
         return None
 
+    def _stuck_fns(self) -> object | None:
+        # Injected by the daemon (real Win32); fixtures without it keep the
+        # feature absent, like port_probe and child_probe.
+        return self.stuck_fns if stuck_box.supported() else None
+
+    def _stuck_journal_path(self) -> Path:
+        paths = getattr(self.manifest, "paths", None)
+        root = getattr(paths, "root", None)
+        if root is None:
+            root = "."
+        return Path(root) / stuck_box.STUCK_JOURNAL_NAME
+
+    def _append_stuck_journal(self, record: Mapping[str, object]) -> bool:
+        path = self._stuck_journal_path()
+        try:
+            line = json.dumps(dict(record), ensure_ascii=False, sort_keys=True) + "\n"
+            with self._stuck_journal_lock:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with open(path, "a", encoding="utf-8") as handle:
+                    handle.write(line)
+            return True
+        except (OSError, TypeError, ValueError):
+            return False
+
+    def _load_stuck_closed_journal(self) -> list[dict[str, object]]:
+        """Read the journal line by line, keeping every valid entry.
+
+        A line cut mid multibyte character (a crash during an append) must not
+        keep the daemon from starting: undecodable or unparsable lines are
+        counted and recorded as a degradation, and the valid entries survive.
+        """
+        path = self._stuck_journal_path()
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return []
+        records: list[dict[str, object]] = []
+        corrupt = 0
+        for raw_line in raw.splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                line = raw_line.decode("utf-8")
+            except UnicodeDecodeError:
+                corrupt += 1
+                continue
+            try:
+                item = json.loads(line)
+            except (TypeError, ValueError):
+                corrupt += 1
+                continue
+            if not isinstance(item, dict) or item.get("event") != "stuck_closed":
+                continue
+            record = {key: value for key, value in item.items() if key != "event"}
+            records.append(record)
+        if corrupt:
+            self._stuck_journal_degraded = corrupt
+            self._audit(
+                "stuck_journal_degraded",
+                None,
+                "corrupt_lines",
+                "ignored",
+                corrupt_lines=corrupt,
+            )
+        return records[-stuck_box.STUCK_CLOSED_BOUND :]
+
+    def _stuck_child_rows(self) -> list[dict[str, object]]:
+        """Child rows for the stuck detector from its own probe when wired."""
+        probe = (
+            self.stuck_child_probe
+            if hasattr(self, "stuck_child_probe")
+            else None
+        )
+        if probe is None:
+            _reason, rows = self._crash_reporter_probe_rows()
+            return list(rows or ())
+        try:
+            result = probe()
+        except Exception:
+            return []
+        if not isinstance(result, dict) or result.get("known") is not True:
+            return []
+        rows = result.get("processes")
+        if not isinstance(rows, list):
+            return []
+        return [row for row in rows if isinstance(row, dict)]
+
+    def _stuck_observations(
+        self,
+        active: list[RunRecord],
+        registered_pids: set[int],
+        observed: list[dict[str, object]],
+    ) -> tuple[dict[str, object], ...]:
+        """Scan managed and foreign DayZ processes for a stuck state."""
+        if not stuck_box.supported():
+            return ()
+        fns = self._stuck_fns()
+        if fns is None:
+            return ()
+        candidates: list[dict[str, object]] = []
+        for run in active:
+            for record in run.processes:
+                if record.role not in _CRASH_REPORTER_PARENT_ROLES:
+                    continue
+                candidates.append(
+                    {
+                        "pid": record.pid,
+                        "owner": "managed",
+                        "run_id": run.run_id,
+                        "create_time": record.creation_time_utc,
+                    }
+                )
+        foreign_rows = observed
+        probe = self.stuck_probe if hasattr(self, "stuck_probe") else None
+        if probe is not None:
+            # The detector's own scan carries the wildcard image patterns; the
+            # ordinary box probes keep exact names.
+            try:
+                probed = probe()
+            except Exception:
+                probed = None
+            if isinstance(probed, dict) and probed.get("known") is True:
+                rows = probed.get("processes")
+                foreign_rows = (
+                    [row for row in rows if isinstance(row, dict)]
+                    if isinstance(rows, list)
+                    else []
+                )
+            else:
+                foreign_rows = []
+        for process in foreign_rows:
+            pid = int(process["pid"])
+            if pid in registered_pids:
+                continue
+            if not stuck_box.is_stuck_candidate_image(process.get("name")):
+                continue
+            candidates.append({"pid": pid, "owner": "foreign", "run_id": None})
+        if not candidates:
+            return ()
+        child_rows = self._stuck_child_rows()
+        result = stuck_box.detect_stuck(
+            candidates, child_rows=child_rows or (), fns=fns
+        )
+        if not isinstance(result, dict) or result.get("known") is not True:
+            return ()
+        rows = result.get("stuck")
+        if not isinstance(rows, list):
+            return ()
+        tagged: list[dict[str, object]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            item = dict(row)
+            if item.get("owner") == "foreign":
+                try:
+                    pid = int(item["pid"])
+                except (KeyError, TypeError, ValueError):
+                    pid = 0
+                try:
+                    other = (
+                        self._other_instance_holder_for(
+                            pid, item.get("create_time")
+                        )
+                        if pid > 0
+                        else box_holder.UNKNOWN_HOLDER
+                    )
+                    if other is not None:
+                        item["owner"] = "managed"
+                        run_id = other.get("run_id")
+                        instance = other.get("instance")
+                        if isinstance(run_id, str) and run_id:
+                            item["run_id"] = run_id
+                        if isinstance(instance, str) and instance:
+                            item["instance"] = instance
+                except Exception:
+                    item["owner"] = "managed"
+            tagged.append(item)
+        return tuple(tagged)
+
+    def _run_is_leased(self, row: Mapping[str, object]) -> bool:
+        """Whether a managed row's run holds the active lease right now.
+
+        A non-blocking read: it never takes the coordinator lock nor waits on a
+        manifest checkpoint.  A run named by its owner pair without that exact
+        lease is not leased.
+        """
+        if row.get("owner") != "managed":
+            return False
+        run_id = row.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            return False
+        try:
+            run = self.manifest.get(run_id)
+        except Exception:
+            return True
+        if run is None or run.state == "EXITED":
+            return False
+        owner_session = run.owner_session_id
+        owner_lease = run.owner_lease_id
+        if not owner_session or not owner_lease:
+            return False
+        try:
+            coordinator = self.coordinator
+            lease = getattr(coordinator, "_active", None)
+            if lease is None:
+                return False
+            client = getattr(lease, "client", None)
+            if getattr(client, "session_id", None) != owner_session:
+                return False
+            if getattr(lease, "lease_id", None) != owner_lease:
+                return False
+            time_fn = coordinator._time_fn if hasattr(coordinator, "_time_fn") else None
+            now = time_fn() if callable(time_fn) else self._stuck_monotonic()
+            return bool(now < lease.effective_expiry())
+        except Exception:
+            return True
+
+    def _stuck_evidence(
+        self, row: Mapping[str, object], *, trigger: str, now: float
+    ) -> dict[str, object]:
+        reporters = row.get("reporters")
+        return {
+            "pid": row.get("pid"),
+            "create_time": row.get("create_time"),
+            "image": row.get("image"),
+            "image_path": row.get("image_path"),
+            "run_id": row.get("run_id"),
+            "owner": row.get("owner"),
+            "reason": row.get("reason"),
+            "title": row.get("title"),
+            "text": row.get("text"),
+            "hwnd": row.get("hwnd"),
+            "reporters": (
+                [dict(item) for item in reporters if isinstance(item, Mapping)]
+                if isinstance(reporters, list)
+                else []
+            ),
+            "trigger": trigger,
+            "ts_utc": stuck_box.iso_utc(now),
+        }
+
+    def _blocked_stuck_record(
+        self,
+        row: Mapping[str, object],
+        *,
+        trigger: str,
+        now: float,
+        status: str,
+        hint: str | None = None,
+    ) -> dict[str, object]:
+        outcome: dict[str, object] = {
+            "status": status,
+            "steps": [],
+            "closed_reporters": [],
+            "terminated": False,
+        }
+        record = {
+            **self._stuck_evidence(row, trigger=trigger, now=now),
+            "outcome": outcome,
+        }
+        if hint is not None:
+            outcome["hint"] = hint
+            record["hint"] = hint
+        return record
+
+    def _other_instance_holder_for(
+        self, pid: int, create_time: object = None
+    ) -> Mapping[str, str] | None:
+        """fb-20261221-235550-8d03: another daemon's box-holder record for pid."""
+        try:
+            created: float | None = None
+            if isinstance(create_time, str) and create_time:
+                created = _utc_epoch(create_time)
+            elif isinstance(create_time, (int, float)) and not isinstance(
+                create_time, bool
+            ):
+                created = float(create_time)
+            return box_holder.holder_for_pid(int(pid), created=created)
+        except Exception:
+            return box_holder.UNKNOWN_HOLDER
+
+    def _stuck_managed_hint(self, row: Mapping[str, object]) -> str | None:
+        instance = row.get("instance")
+        run_id = row.get("run_id")
+        if (
+            isinstance(instance, str)
+            and instance
+            and isinstance(run_id, str)
+            and run_id
+        ):
+            return stuck_box.other_instance_run_hint(
+                instance, run_id, row.get("reason")
+            )
+        return stuck_box.managed_run_hint(run_id, row.get("reason"))
+
+    def _manifest_run_for(
+        self, pid: int, create_time: object = None
+    ) -> str | None:
+        """Run id that registers this PID and creation time, or None.
+
+        Checks both this daemon's manifest and other daemons' active
+        box-holder records under shared_root().
+        A record left by the same PID with another creation time is a recycled
+        PID, not a registration of this process.  An unreadable manifest, or a
+        box-holder scan that fails closed (``UNKNOWN_HOLDER``), answers ``""``:
+        treated as a managed run with no hint.
+        """
+        try:
+            runs = list(self.manifest.list_runs())
+        except Exception:
+            return ""
+        for run in runs:
+            for record in run.processes:
+                if record.pid != pid:
+                    continue
+                if create_time is None or stuck_box.same_creation_time(
+                    record.creation_time_utc, create_time
+                ):
+                    return str(run.run_id) if run.run_id else ""
+        try:
+            other = self._other_instance_holder_for(pid, create_time)
+            if other is not None:
+                run_id = other.get("run_id")
+                return str(run_id) if run_id else ""
+            return None
+        except Exception:
+            return ""
+
+    def _observe_stuck(
+        self, rows: object, now: float
+    ) -> list[dict[str, object]]:
+        """Stamp first_seen, auto_close_at and lease ownership for current rows.
+
+        Read without the operation lock: publishing a box never waits for a
+        launch or a stop.  Only a foreign terminal row gets an auto_close_at:
+        a diagnostic row (``dialog``) has no grace and a run of the manifest is
+        never closed by the daemon (only its owner stops it), so both are only
+        published; the managed row carries its ``hint`` for its owner.
+        """
+        prepared: list[tuple[dict[str, object], bool]] = []
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict):
+                    prepared.append((row, self._run_is_leased(row)))
+        observed: list[dict[str, object]] = []
+        current: set[tuple[int, str, str]] = set()
+        with self._stuck_lock:
+            for row, leased in prepared:
+                try:
+                    pid = int(row["pid"])
+                    create_time = str(row["create_time"])
+                    reason = str(row["reason"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                key = (pid, create_time, reason)
+                first = self._stuck_first_seen.get(key)
+                if first is None:
+                    first = float(now)
+                    self._stuck_first_seen[key] = first
+                decorated = dict(row)
+                decorated["first_seen_utc"] = stuck_box.iso_utc(first)
+                decorated["leased"] = bool(leased)
+                if row.get("owner") == "managed":
+                    self._stuck_deadlines.pop(key, None)
+                    hint = self._stuck_managed_hint(row)
+                    if hint is not None:
+                        decorated["hint"] = hint
+                else:
+                    grace = stuck_box.grace_for_reason(reason)
+                    if grace is None:
+                        self._stuck_deadlines.pop(key, None)
+                    else:
+                        deadline = first + grace
+                        self._stuck_deadlines[key] = deadline
+                        decorated["auto_close_at_utc"] = stuck_box.iso_utc(deadline)
+                current.add(key)
+                self._stuck_rows[key] = decorated
+                observed.append(decorated)
+            for key in list(self._stuck_first_seen):
+                if key not in current:
+                    self._stuck_first_seen.pop(key, None)
+                    self._stuck_deadlines.pop(key, None)
+                    self._stuck_rows.pop(key, None)
+        return observed
+
+    def _close_stuck(
+        self,
+        row: Mapping[str, object],
+        *,
+        trigger: str,
+        now: float,
+        wait_s: float | None = None,
+        deadline: float | None = None,
+    ) -> dict[str, object]:
+        """Journal the evidence and close a foreign stuck row.
+
+        Only a foreign process is closed here (dialog, windows, terminate,
+        captured reporters).  A managed run of the manifest is never closed by
+        this module: it is published with its hint and left to its owner.
+        """
+        evidence = self._stuck_evidence(row, trigger=trigger, now=now)
+        if row.get("owner") != "foreign":
+            return {
+                **evidence,
+                "outcome": {
+                    "status": "not_foreign",
+                    "steps": [],
+                    "closed_reporters": [],
+                    "terminated": False,
+                },
+            }
+        if not self._append_stuck_journal({"event": "stuck_evidence", **evidence}):
+            outcome: dict[str, object] = {
+                "status": "journal_failed",
+                "steps": [],
+                "closed_reporters": [],
+                "terminated": False,
+            }
+            return {**evidence, "outcome": outcome}
+        outcome = self._close_foreign_stuck(
+            row, wait_s=wait_s, deadline=deadline
+        )
+        self._invalidate_box_cache()
+        record = {**evidence, "outcome": outcome}
+        self._append_stuck_journal({"event": "stuck_closed", **record})
+        with self._stuck_lock:
+            self._stuck_closed.append(record)
+            try:
+                key = (
+                    int(row["pid"]),
+                    str(row["create_time"]),
+                    str(row["reason"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                key = None
+            if key is not None:
+                self._stuck_first_seen.pop(key, None)
+                self._stuck_deadlines.pop(key, None)
+                self._stuck_rows.pop(key, None)
+        return record
+
+    def _close_foreign_stuck(
+        self,
+        row: Mapping[str, object],
+        *,
+        wait_s: float | None,
+        deadline: float | None,
+    ) -> dict[str, object]:
+        """The stuck close sequence for a foreign process only."""
+        fns = self._stuck_fns()
+        return stuck_box.close_stuck_process(
+            dict(row),
+            fns=fns,  # type: ignore[arg-type]
+            wait_s=self._stuck_wait_s if wait_s is None else float(wait_s),
+            poll_s=self._stuck_poll_s,
+            sleep=self._stuck_sleep,
+            monotonic=self._stuck_monotonic,
+            manifest_run=self._manifest_run_for,
+            deadline=deadline,
+        )
+
+    def sweep_stuck_processes(
+        self, *, now: float | None = None
+    ) -> list[dict[str, object]]:
+        """Daemon housekeeping: close stuck foreign processes past their grace."""
+        if not stuck_box.supported():
+            return []
+        clock = time.time() if now is None else float(now)
+        self.box_occupancy(now=clock)
+        with self._stuck_lock:
+            due = [
+                (key, dict(self._stuck_rows[key]))
+                for key, deadline in self._stuck_deadlines.items()
+                if deadline <= clock and key in self._stuck_rows
+            ]
+        due.sort(key=lambda item: item[0])
+        closed: list[dict[str, object]] = []
+        for _key, row in due:
+            # A run of the manifest belongs to its owner: never reaped here.
+            if row.get("owner") != "foreign":
+                continue
+            closed.append(self._close_stuck(row, trigger="auto", now=clock))
+        return closed
+
+    def unstick_stuck(
+        self, pid: object = None, *, now: float | None = None
+    ) -> dict[str, object]:
+        """Manual dayz_test_unstick: close a stuck foreign process right now."""
+        if not stuck_box.supported():
+            return {"status": "unsupported", "pid": pid, "steps": [], "results": []}
+        if pid is not None and (
+            not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
+        ):
+            return {"status": "bad_pid", "pid": pid, "steps": [], "results": []}
+        started = self._stuck_monotonic()
+        deadline = started + stuck_box.UNSTICK_BATCH_BUDGET_S
+        clock = time.time() if now is None else float(now)
+        self.box_occupancy(now=clock)
+        with self._stuck_lock:
+            rows = [
+                dict(row)
+                for row in self._stuck_rows.values()
+                if stuck_box.is_terminal_reason(row.get("reason"))
+                and (pid is None or int(row.get("pid", -1)) == int(pid))
+            ]
+        if not rows:
+            return {"status": "not_stuck", "pid": pid, "steps": [], "results": []}
+        rows.sort(key=lambda row: (int(row["pid"]), str(row["reason"])))
+        results: list[dict[str, object]] = []
+        for row in rows:
+            if row.get("owner") == "managed":
+                results.append(
+                    self._blocked_stuck_record(
+                        row,
+                        trigger="unstick",
+                        now=clock,
+                        status="managed_run",
+                        hint=self._stuck_managed_hint(row),
+                    )
+                )
+                continue
+            if row.get("owner") != "foreign":
+                results.append(
+                    self._blocked_stuck_record(
+                        row, trigger="unstick", now=clock, status="not_foreign"
+                    )
+                )
+                continue
+            results.append(
+                self._close_stuck(
+                    row, trigger="unstick", now=clock, deadline=deadline
+                )
+            )
+        first = results[0]
+        statuses = [result["outcome"]["status"] for result in results]
+        status = statuses[0] if len(set(statuses)) == 1 else "mixed"
+        payload: dict[str, object] = {
+            "status": status,
+            "pid": pid if pid is not None else first.get("pid"),
+            "evidence": {
+                key: first.get(key)
+                for key in (
+                    "pid",
+                    "create_time",
+                    "image",
+                    "image_path",
+                    "run_id",
+                    "owner",
+                    "reason",
+                    "title",
+                    "text",
+                    "hwnd",
+                    "reporters",
+                    "trigger",
+                    "ts_utc",
+                )
+            },
+            "steps": first["outcome"].get("steps", []),
+            "close": first["outcome"],
+            "results": results,
+        }
+        hint = first.get("hint")
+        if not (isinstance(hint, str) and hint):
+            close = first.get("outcome")
+            hint = close.get("hint") if isinstance(close, Mapping) else None
+        if isinstance(hint, str) and hint:
+            payload["hint"] = hint
+        return payload
+
     def box_occupancy(self, *, now: float | None = None) -> dict[str, object]:
         """The box is derived from one snapshot; live state is never re-read after it.
 
@@ -12090,6 +12736,9 @@ class ProcessLifecycle:
         snapshot = self._take_box_snapshot(clock)
         probes = self._probes_for_snapshot(snapshot, use_cache=now is None)
         derived = _derive_box(snapshot, probes)
+        derived["stuck"] = self._observe_stuck(derived.get("stuck"), clock)
+        with self._stuck_lock:
+            derived["stuck_closed"] = [dict(item) for item in self._stuck_closed]
         with self._activity_lock:
             pending = {
                 run_id
@@ -12184,6 +12833,7 @@ class ProcessLifecycle:
         # never saw it (other image, argv without -port); its ports and the
         # ports of registered processes come from the OS, not from argv.
         # Unrelated services (DNS, IKE) never touch the box.
+        stuck = self._stuck_observations(active, registered_pids, observed)
         port_reason, holders = self._port_holders()
         if port_reason is not None or holders is None:
             return _BoxProbes(
@@ -12193,6 +12843,7 @@ class ProcessLifecycle:
                 port_scan_known=False,
                 port_scan_reason=port_reason or "port_scan_unknown",
                 live_pids=live_pids,
+                stuck=stuck,
             )
         rows_by_pid: dict[int, dict[str, object]] = {}
         unattributed = False
@@ -12281,6 +12932,7 @@ class ProcessLifecycle:
                     sorted(foreign_ports_dayz_related)
                 ),
                 live_pids=live_pids,
+                stuck=stuck,
             )
         return _BoxProbes(
             foreign=tuple(foreign),
@@ -12292,6 +12944,7 @@ class ProcessLifecycle:
                 sorted(foreign_ports_dayz_related)
             ),
             live_pids=live_pids,
+            stuck=stuck,
             foreign_holder=self._foreign_holder(
                 observed, diag_foreign_pids, rows_by_pid
             ),

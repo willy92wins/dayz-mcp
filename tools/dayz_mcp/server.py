@@ -873,6 +873,11 @@ BOX_TICKET_GONE = frozenset({"box_ticket_invalid", "box_wait_cancelled"})
 # run: it leaves the FIFO and launches as if it had skipped the wait.
 BOX_WAIT_EXTENSION = "box_wait_extension"
 WAIT_FOR_MIN_POLL_INTERVAL_S = 0.5
+# Between two regular checks, wait_for(log_matches) and wait_for(file_matches)
+# look at the size of the files they watch this often and check early when one
+# changed. poll_interval_s stays the cadence of the regular checks: lease
+# renewal for file_matches, log listing and resolution for log_matches.
+_WAIT_FOR_LOOK_S = 0.1
 WAIT_FOR_CONDITIONS = frozenset({
     "players_at_least",
     "players_at_most",
@@ -3161,6 +3166,11 @@ class ClientRuntime:
     async def lifecycle_focus(self, mode: str) -> dict[str, Any]:
         return await self._control_with_lazy_spawn(
             self._control.lifecycle_focus, mode
+        )
+
+    async def lifecycle_unstick(self, pid: int | None = None) -> dict[str, Any]:
+        return await self._control_with_lazy_spawn(
+            self._control.lifecycle_unstick, pid
         )
 
     async def lifecycle_reap(self, run_id: str) -> dict[str, Any]:
@@ -6279,6 +6289,36 @@ def _file_matches_timeout(
     return response
 
 
+async def _sleep_until_check(
+    next_regular: float,
+    deadline: float,
+    look: Callable[[], Awaitable[bool | None]] | None,
+) -> bool:
+    """Sleep until the next check of a wait is due; True when it is an early one.
+
+    Sleeps to ``next_regular`` or ``deadline``, whichever comes first. With a
+    ``look`` it wakes every ``_WAIT_FOR_LOOK_S`` to call it: True means that a
+    watched file changed, so a check is due now; None means that the look
+    failed, and the rest of the interval is slept straight through.
+    """
+    due = min(next_regular, deadline)
+    while True:
+        left = due - time.monotonic()
+        if left <= 0.0:
+            return False
+        if look is None:
+            await asyncio.sleep(left)
+            return False
+        await asyncio.sleep(min(_WAIT_FOR_LOOK_S, left))
+        if time.monotonic() >= due:
+            return False
+        changed = await look()
+        if changed:
+            return True
+        if changed is None:
+            look = None
+
+
 async def _execute_file_matches(
     runtime: Any,
     *,
@@ -6370,6 +6410,45 @@ async def _execute_file_matches(
     primed = False
     last_error: str | None = None
     reader_alive: set[str] = set()
+    # The regular checks keep their own times, poll_interval_s after the last
+    # regular one ended; an early check never moves the next regular one.
+    next_regular = 0.0
+    early_check = False
+    looks_enabled = True
+    no_look = object()
+    unknown_size = object()
+    last_look: Any = no_look
+    baseline: Any = unknown_size
+
+    def _look_file_size(stop: Any) -> int | None:
+        if stop.stopped:
+            raise TimeoutError
+        root_final = _profile_root(root)
+        found = _walk_profile_parent(root_final, parts)
+        if found is None:
+            return None
+        if stop.stopped:
+            raise TimeoutError
+        try:
+            return os.stat(found).st_size
+        except FileNotFoundError:
+            # Deleted after the walk found it: a missing file, not a failed look.
+            return None
+
+    async def _look_at_file() -> bool | None:
+        nonlocal looks_enabled, last_look
+        try:
+            size = await _thread_bounded(_look_file_size, deadline, reader_alive)
+        except Exception:
+            looks_enabled = False
+            return None
+        seen, last_look = last_look, size
+        if baseline is unknown_size:
+            # The last read failed, so there is no size it left behind: only a
+            # change since the last look counts.
+            return seen is not no_look and size != seen
+        # A size already seen brought its check forward before.
+        return size != baseline and size != seen
 
     def _summary(path: str | None) -> dict[str, Any]:
         report = _scanned_report(
@@ -6384,35 +6463,39 @@ async def _execute_file_matches(
         return report
 
     while time.monotonic() < deadline:
-        async with _tool_lock_until(runtime, deadline) as held:
-            if not held:
-                last_error = _TOOL_LOCK_BUSY
-                break
-            if deadline - time.monotonic() <= 0.0:
-                break
+        was_early = early_check
+        if was_early:
             probes += 1
-            try:
-                await _bound(
-                    _heartbeat_exact_lease(runtime, token, lease_id, deadline),
-                    deadline,
-                )
-                fresh_runs = await _bound(_lifecycle_runs(runtime), deadline)
-            except (TimeoutError, asyncio.TimeoutError):
-                break
-            fresh = _one_owned_run(fresh_runs, session, lease_id)
-            if fresh.get("run_id") != run_id:
-                raise ToolError("no_active_run")
-            # Every policy recheck shares the original deadline.
-            if deadline - time.monotonic() <= 0.0:
-                break
-            try:
-                unchanged = await _thread_bounded(
-                    lambda stop: _profiles_dir_for_role(fresh, role), deadline
-                )
-            except (TimeoutError, asyncio.TimeoutError):
-                break
-            if unchanged != profiles:
-                raise ToolError("profile_unresolved")
+        else:
+            async with _tool_lock_until(runtime, deadline) as held:
+                if not held:
+                    last_error = _TOOL_LOCK_BUSY
+                    break
+                if deadline - time.monotonic() <= 0.0:
+                    break
+                probes += 1
+                try:
+                    await _bound(
+                        _heartbeat_exact_lease(runtime, token, lease_id, deadline),
+                        deadline,
+                    )
+                    fresh_runs = await _bound(_lifecycle_runs(runtime), deadline)
+                except (TimeoutError, asyncio.TimeoutError):
+                    break
+                fresh = _one_owned_run(fresh_runs, session, lease_id)
+                if fresh.get("run_id") != run_id:
+                    raise ToolError("no_active_run")
+                # Every policy recheck shares the original deadline.
+                if deadline - time.monotonic() <= 0.0:
+                    break
+                try:
+                    unchanged = await _thread_bounded(
+                        lambda stop: _profiles_dir_for_role(fresh, role), deadline
+                    )
+                except (TimeoutError, asyncio.TimeoutError):
+                    break
+                if unchanged != profiles:
+                    raise ToolError("profile_unresolved")
         if time.monotonic() >= deadline:
             break
         try:
@@ -6440,10 +6523,12 @@ async def _execute_file_matches(
             file_marker = None
             observed = ""
             satisfied = False
+            baseline = None
         elif state == "unreadable":
             path = str(read.get("path") or profile_file)
             _record_scan([path], {}, seen_paths, scanned_lines, unreadable)
             satisfied = False
+            baseline = unknown_size
         else:
             path = str(read["path"])
             file_marker = read.get("marker")
@@ -6455,6 +6540,9 @@ async def _execute_file_matches(
             matched = next((line for line in lines if pattern in line), None)
             satisfied = matched is not None
             observed = matched if matched is not None else (lines[-1] if lines else "")
+            baseline = (
+                file_marker.size if file_marker is not None else unknown_size
+            )
         if satisfied and time.monotonic() < deadline:
             control = getattr(runtime, "_control", None)
             if getattr(control, "active_lease_id", None) != lease_id:
@@ -6499,10 +6587,11 @@ async def _execute_file_matches(
             response["cursor"] = cursor
             return response
         satisfied = False
-        remaining_sleep = deadline - time.monotonic()
-        if remaining_sleep <= 0.0:
-            break
-        await asyncio.sleep(min(poll_interval_s, remaining_sleep))
+        if not was_early:
+            next_regular = time.monotonic() + poll_interval_s
+        early_check = await _sleep_until_check(
+            next_regular, deadline, _look_at_file if looks_enabled else None
+        )
 
     return _file_matches_timeout(
         role, profile_file, started, probes, observed, file_marker,
@@ -6638,6 +6727,12 @@ async def execute_wait_for(
     steam_auth_kick_line: str | None = None
     steam_auth_unknown_login = False
     steam_auth_force_first_probe = False
+    # The regular checks keep their own times, poll_interval_s after the last
+    # regular one ended; an early check never moves the next regular one.
+    next_regular = 0.0
+    early_check = False
+    looks_enabled = True
+    look_seen: dict[str, int] = {}
 
     def _disable_steam_auth_check() -> None:
         """Switch the WaitAuth abort check off for the rest of this call.
@@ -6923,9 +7018,47 @@ async def execute_wait_for(
                         scanned=scan_summary(),
                     )
 
+    async def _look_at_logs() -> bool | None:
+        nonlocal looks_enabled, last_error
+        watched = [path for path in probe_paths if path in log_markers]
+        if not watched:
+            return False
+
+        def _sizes(stop: _LogWorkStop) -> dict[str, int]:
+            sizes: dict[str, int] = {}
+            for path in watched:
+                if stop.stopped:
+                    raise TimeoutError
+                try:
+                    sizes[path] = os.stat(path).st_size
+                except OSError:
+                    continue
+            return sizes
+
+        try:
+            sizes = await _LOG_WORK_POOL.run(_sizes, deadline)
+        except _LogSlotTimeoutError:
+            # No worker came free before the deadline. The regular check would
+            # have waited for one too, and it names this cause.
+            last_error = _LOG_PATHS_TIMEOUT
+            looks_enabled = False
+            return None
+        except Exception:
+            looks_enabled = False
+            return None
+        # A log that cannot be read keeps its old marker: comparing with the
+        # last look too gives it one early check per change, not one per look.
+        changed = any(
+            size != log_markers[path].size and size != look_seen.get(path)
+            for path, size in sizes.items()
+        )
+        look_seen.update(sizes)
+        return changed
+
     while time.monotonic() < deadline or (
         steam_auth_force_first_probe and probes == 0
     ):
+        probe_was_early = early_check
         async with _tool_lock_until(runtime, deadline) as held:
             if not held:
                 last_error = _TOOL_LOCK_BUSY
@@ -7021,15 +7154,21 @@ async def execute_wait_for(
                     )
             else:
                 log_probe_aborted = False
-                refresh = probes == 1 or (
-                    log_resolved_at is not None
-                    and time.monotonic() - log_resolved_at
-                    >= _LOG_RESOLUTION_REFRESH_S
-                )
                 lines: list[str] = []
                 next_markers = log_markers
                 counts: dict[str, int] = {}
                 read_truncated = False
+                # An early check reads only the logs already found: resolving
+                # the launch again and listing its folders stay on the regular
+                # checks.
+                refresh = not probe_was_early and (
+                    probes == 1
+                    or (
+                        log_resolved_at is not None
+                        and time.monotonic() - log_resolved_at
+                        >= _LOG_RESOLUTION_REFRESH_S
+                    )
+                )
                 if refresh:
                     log_resolved_at = time.monotonic()
                     try:
@@ -7042,6 +7181,7 @@ async def execute_wait_for(
                         last_error = _LOG_PATHS_TIMEOUT
                         log_probe_aborted = True
                         satisfied = False
+                if refresh or probe_was_early:
                     if not log_probe_aborted:
                         def _read_refreshed_probe(
                             stop: _LogWorkStop,
@@ -7255,13 +7395,20 @@ async def execute_wait_for(
                         f"elapsed_s={now - started:.3f}; "
                         f"timeout_s={timeout_s:g}"
                     )
-        # Sleep outside the lock. Do not wrap this loop in tool_lock. The sleep
-        # is bounded by the single deadline: a poll interval longer than the
-        # remaining budget must not extend the call past timeout_s.
-        remaining_sleep = deadline - time.monotonic()
-        if remaining_sleep <= 0.0:
-            break
-        await asyncio.sleep(min(poll_interval_s, remaining_sleep))
+        if condition == "log_matches":
+            if not probe_was_early:
+                next_regular = time.monotonic() + poll_interval_s
+            early_check = await _sleep_until_check(
+                next_regular, deadline, _look_at_logs if looks_enabled else None
+            )
+        else:
+            # Sleep outside the lock. Do not wrap this loop in tool_lock. The sleep
+            # is bounded by the single deadline: a poll interval longer than the
+            # remaining budget must not extend the call past timeout_s.
+            remaining_sleep = deadline - time.monotonic()
+            if remaining_sleep <= 0.0:
+                break
+            await asyncio.sleep(min(poll_interval_s, remaining_sleep))
 
     return _wait_for_response(
         condition=condition,
@@ -10014,6 +10161,39 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         client = _client_runtime()
         async with client.tool_lock:
             return await client.lifecycle_foreground(run_id, hold_s)
+
+    @app.tool(
+        description=(
+            "Close a DayZ test process that is stuck right now without waiting "
+            "for the daemon's grace. Does not need a lease. pid is optional: "
+            "without it every terminal foreign process currently stuck (an "
+            "engine error dialog, a hung main window, or a CrashReporter "
+            "child) is closed; a dialog without a terminal error marker is "
+            "only diagnostic and is never closed, even with an explicit pid. "
+            "A process of a run of the manifest is never closed here: its row "
+            "is published with a hint and dayz_test_unstick answers "
+            "managed_run with that hint (call dayz_test_stop(run_id=...)) and "
+            "changes nothing. The manifest is re-read immediately before "
+            "every message and before TerminateProcess; a PID+creation that "
+            "appears in a run answers managed_run and stops. Only a process "
+            "listed in session_status.box.stuck is acted on; anything else "
+            "answers not_stuck and changes nothing. Each step re-checks the "
+            "process identity (pid, creation time, executable path), the "
+            "captured dialog hwnd and its terminal marker, and that the row "
+            "still carries the same terminal reason, and stops if it does not "
+            "match. The batch is bounded by an absolute deadline from the "
+            "request entry; PIDs not reached answer deferred in results (the "
+            "client waits 90 s for the whole batch). Returns the evidence and "
+            "the result of every step. Off Windows it answers unsupported and "
+            "acts on nothing."
+        )
+    )
+    async def dayz_test_unstick(pid: StrictInt | None = None) -> dict[str, Any]:
+        client = _client_runtime()
+        if pid is not None and (isinstance(pid, bool) or pid <= 0):
+            raise ToolError(_bad_args("pid", pid, "be an int > 0"))
+        async with client.tool_lock:
+            return await client.lifecycle_unstick(pid)
 
     # fb-20260823-130833-95d8: after vehicle_enter(authority="client") and a
     # 54.7 m client drive, query_all_players still gave the player_teleport
@@ -16307,8 +16487,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "file_matches reads one relative file under the selected role's "
             "profile of the single run this lease owns or adopted "
             "(role=server|client|offline, profile_file relative, no regex). "
-            "It heartbeats that lease on every poll, including while the file "
-            "is missing. lookback_from=launch is rejected. Default "
+            "It heartbeats that lease on every regular check, once per "
+            "poll_interval_s, including while the file is missing. "
+            "lookback_from=launch is rejected. Default "
             "lookback_lines can match text already in the file; a boundary "
             "marker (or lookback_lines=0, then the returned cursor) does not. "
             "entity_state requires "
@@ -16394,7 +16575,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "on a complete read. "
             "players_* and entity_state probes are reads and do not renew "
             "the lease. log_matches does not renew. file_matches renews on "
-            "each poll through session_heartbeat. "
+            "each regular check through session_heartbeat. "
+            "poll_interval_s (default 2, floor 0.5) sets the regular checks; "
+            "between them log_matches and file_matches look at their files' "
+            "size about every 0.1 s and check early when one changes. probes "
+            "counts the early checks too; an early check does not renew the lease. "
             f"{_lease_renewal_contract(config.session_ttl_s)}"
         )
     )

@@ -28,6 +28,7 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
+from types import MappingProxyType
 from typing import Callable, Mapping
 
 from dayz_mcp.runtime_state import atomic_write_json
@@ -48,6 +49,11 @@ MAX_PROCESSES = 8
 MAX_RECORDS = 16
 CREATION_TOLERANCE_S = 1.0
 PUBLIC_FIELDS = ("instance", "holder", "purpose", "run_id", "since")
+# Kill-authority sentinel: the scan could not tell whether another daemon
+# owns the PID. Distinct from None (a complete scan found no claim).
+UNKNOWN_HOLDER: Mapping[str, str] = MappingProxyType(
+    {key: "" for key in PUBLIC_FIELDS}
+)
 
 _RECORD_KEYS = frozenset(
     {"version", "daemon_pid", "processes"} | set(PUBLIC_FIELDS)
@@ -177,27 +183,47 @@ def clear(run_id: str) -> bool:
         return False
 
 
-def _read_json(path: Path) -> dict | None:
-    """A small regular file holding one JSON object, or None."""
+def _read_holder_file(path: Path) -> tuple[str | None, dict | None]:
+    """Read one box-holder file for kill-authority.
+
+    Returns ``(None, data)`` when the file is a JSON object, ``("vanished",
+    None)`` if it is gone (``FileNotFoundError``), and ``("unreadable", None)``
+    on any other per-file read failure (sharing violation, corrupt JSON, …).
+    """
     try:
         info = os.lstat(path)
+    except FileNotFoundError:
+        return ("vanished", None)
     except OSError:
-        return None
+        return ("unreadable", None)
     reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     if not stat.S_ISREG(info.st_mode) or reparse or info.st_size > MAX_RECORD_BYTES:
-        return None
+        return ("unreadable", None)
     try:
         with open(path, "rb") as handle:
             raw = handle.read(MAX_RECORD_BYTES + 1)
+    except FileNotFoundError:
+        return ("vanished", None)
     except OSError:
-        return None
+        return ("unreadable", None)
     if len(raw) > MAX_RECORD_BYTES:
-        return None
+        return ("unreadable", None)
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+        return ("unreadable", None)
+    if not isinstance(data, dict):
+        return ("unreadable", None)
+    return (None, data)
+
+
+def _read_json(path: Path) -> dict | None:
+    """A small regular file holding one JSON object, or None.
+
+    Hint-only: ``attribute()`` still treats vanished and unreadable the same.
+    """
+    _status, data = _read_holder_file(path)
+    return data
 
 
 def _record(data: dict, name: str) -> dict | None:
@@ -242,6 +268,23 @@ def _record(data: dict, name: str) -> dict | None:
         "daemon_pid": data["daemon_pid"],
         "processes": created,
     }
+
+
+def _list_holder_paths(root: Path) -> list[Path]:
+    """Sorted ``box-holder.*.json`` paths under ``root``.
+
+    Uses ``os.scandir`` so a listing ``PermissionError`` is visible. Python
+    3.14 ``Path.glob`` swallows that error and yields nothing, which a
+    kill-authority scan must not treat as an empty directory.
+    """
+    names: list[str] = []
+    with os.scandir(root) as entries:
+        for entry in entries:
+            name = entry.name
+            if name.startswith(RECORD_PREFIX) and name.endswith(RECORD_SUFFIX):
+                names.append(name)
+    names.sort()
+    return [root / name for name in names]
 
 
 def attribute(
@@ -294,6 +337,93 @@ def attribute(
         if not _valid_epoch(seen) or abs(float(seen) - published) > CREATION_TOLERANCE_S:
             return None
     return {key: record[key] for key in PUBLIC_FIELDS}
+
+
+def holder_for_pid(
+    pid: int,
+    *,
+    created: float | None = None,
+) -> Mapping[str, str] | None:
+    """Another daemon's active run record that claims ``pid``, or None.
+
+    fb-20261221-235550-8d03: a second daemon on the same box must not treat a
+    DayZ owned by another live daemon as an unowned foreign process. Unlike
+    ``attribute()``, this checks a single PID (so a mix of owned and unowned
+    PIDs still protects the owned one) and only skips records written by this
+    very OS process (``daemon_pid == _process_id()``), so even two daemons with
+    the same instance name on different state dirs protect each other's runs.
+
+    A scan error, a listing error other than a missing directory, a cap
+    overflow without a match, a valid-named file that could not be read
+    (other than a vanished file), or readable JSON that ``_record()``
+    rejects (unknown schema version, extra keys, …) returns UNKNOWN_HOLDER
+    (fail closed): this function is a kill-authority gate, so "could not
+    tell" must not look like "nobody claims this PID". A missing
+    ``shared_root()`` directory answers None. A file that disappears
+    between listing and read is skipped; the scan keeps looking for a
+    match. Listing uses ``os.scandir``, not ``Path.glob`` (Python 3.14
+    glob swallows ``PermissionError``). An invalid ``created`` argument
+    is not a mismatch: only a valid epoch that differs from the published
+    stamp by more than ``CREATION_TOLERANCE_S`` skips a matching PID.
+    """
+    if not _valid_pid(pid):
+        return None
+    try:
+        root = shared_root()
+    except Exception:
+        return UNKNOWN_HOLDER
+    try:
+        paths = _list_holder_paths(root)
+    except FileNotFoundError:
+        return None
+    except Exception:
+        return UNKNOWN_HOLDER
+    checked = 0
+    overflow = False
+    unreadable = False
+    for path in paths:
+        name = path.name[len(RECORD_PREFIX) : -len(RECORD_SUFFIX)]
+        if not valid_name(name):
+            unreadable = True
+            continue
+        if checked >= MAX_RECORDS:
+            overflow = True
+            break
+        checked += 1
+        try:
+            status, data = _read_holder_file(path)
+            if status == "vanished":
+                continue
+            if status == "unreadable" or data is None:
+                unreadable = True
+                continue
+            record = _record(data, name)
+            if record is None:
+                unreadable = True
+                continue
+            if record["daemon_pid"] == _process_id():
+                continue
+            if pid not in record["processes"]:
+                continue
+            published = record["processes"][pid]
+            # An unreadable/invalid ``created`` is not a mismatch. Skip only
+            # when both sides have a valid epoch and they differ past
+            # CREATION_TOLERANCE_S (a recycled PID). Otherwise fail closed
+            # on the matching PID.
+            if (
+                published is not None
+                and created is not None
+                and _valid_epoch(created)
+                and abs(float(created) - published) > CREATION_TOLERANCE_S
+            ):
+                continue
+            return {key: record[key] for key in PUBLIC_FIELDS}
+        except Exception:
+            unreadable = True
+            continue
+    if overflow or unreadable:
+        return UNKNOWN_HOLDER
+    return None
 
 
 def public_holder(value: object) -> dict[str, str] | None:

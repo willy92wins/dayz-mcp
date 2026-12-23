@@ -246,7 +246,9 @@ class RuntimeStateTest(unittest.TestCase):
                 utc_now_fn=lambda: "2026-07-15T00:00:00Z",
             )
             writer.current_path.parent.mkdir(parents=True)
-            writer.current_path.write_text("x" * 450, encoding="utf-8")
+            # A whole line. A tail without its line end is a half-written row,
+            # which is set aside instead of rotated (test_audit_append).
+            writer.current_path.write_bytes(b"x" * 449 + b"\n")
             for index in range(1, AUDIT_BACKUPS + 1):
                 Path(f"{writer.current_path}.{index}").write_text(
                     f"backup-{index}", encoding="utf-8"
@@ -265,8 +267,8 @@ class RuntimeStateTest(unittest.TestCase):
             current = writer.current_path.read_text(encoding="utf-8")
             self.assertEqual(json.loads(current)["event"], "session_acquire")
             self.assertEqual(
-                Path(f"{writer.current_path}.1").read_text(encoding="utf-8"),
-                "x" * 450,
+                Path(f"{writer.current_path}.1").read_bytes(),
+                b"x" * 449 + b"\n",
             )
             self.assertEqual(
                 Path(f"{writer.current_path}.2").read_text(encoding="utf-8"),

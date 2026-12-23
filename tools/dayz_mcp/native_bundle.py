@@ -2069,6 +2069,8 @@ def load_verified_bundle(
             str(item["path"]) for item in entries if item["kind"] == "external"
         )
         journal_target = signer_journal_path(launcher_tools_root(root))
+        # record_signers=False is the strictly read-only probe (setup): it
+        # verifies the same closure and writes nothing.
         if record_signers:
             try:
                 refresh_signer_journal(

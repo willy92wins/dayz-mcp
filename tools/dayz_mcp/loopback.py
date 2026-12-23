@@ -403,6 +403,7 @@ LIFECYCLE_ROUTES = {
     "/lifecycle/adopt": "adopt",
     "/lifecycle/reap": "reap",
     "/lifecycle/status": "status",
+    "/lifecycle/unstick": "unstick",
 }
 # 296b r3: the pre-launch client dump snapshot of a run (client_dump_registry).
 CLIENT_DUMPS_ROUTE = "/client-dumps"
@@ -817,6 +818,11 @@ def _box_payload(state: "ServerState", session_id: str = "") -> dict:
         occupancy["foreign"] = []
     if "ports_in_use" not in occupancy:
         occupancy["ports_in_use"] = []
+    from dayz_mcp.process_lifecycle import stuck_box_hint
+
+    stuck_hint = stuck_box_hint(occupancy)
+    if stuck_hint is not None:
+        occupancy["hint"] = stuck_hint
     return occupancy
 
 
@@ -7758,14 +7764,23 @@ class ServerState:
         deadline: bool = False,
         expire: bool = True,
     ) -> dict:
-        quarantine = self._retail_quarantine_reason()
-        with self._lock:
-            tracked = command_id in self._broker_rows
-            outcome = (
-                self._abandon_row_locked(command_id, reason, quarantine)
-                if tracked
-                else None
-            )
+        quarantine: str | None = None
+        probed = False
+        while True:
+            with self._lock:
+                tracked = command_id in self._broker_rows
+                if probed or not tracked:
+                    outcome = (
+                        self._abandon_row_locked(command_id, reason, quarantine)
+                        if tracked
+                        else None
+                    )
+                    break
+            # The retail probe is a walk over every system process and only a
+            # row can publish a release, so read it outside the lock and only
+            # when a row exists; the row is checked again after reading it.
+            quarantine = self._retail_quarantine_reason()
+            probed = True
         if outcome is not None:
             try:
                 self._flush_abandon_outcome(outcome, expire=expire)
@@ -10353,8 +10368,12 @@ class Handler(BaseHTTPRequestHandler):
     def _authorized(self, qs: dict[str, list[str]]) -> bool:
         supplied = qs.get("key", [""])[0]
         if not hmac.compare_digest(supplied, self.state.key):
-            # POST has not read the body. Keep-alive would desynchronise it.
+            # The rejection always closes. The body is read and thrown away
+            # first, never parsed: a body still arriving after the close
+            # makes Windows reset the socket, and the client loses the 401
+            # that daemon_credential needs to refresh its key.
             self._force_close = True
+            self._discard_body_before_reject()
             self._json(401, {"error": "unauthorized"})
             return False
         if (
@@ -10363,6 +10382,41 @@ class Handler(BaseHTTPRequestHandler):
         ):
             self.state.record_credential_recovery()
         return True
+
+    def _discard_body_before_reject(self) -> None:
+        """Read and drop the declared body of a request about to be refused.
+
+        Only a body this server would accept is read: one unambiguous length
+        of at most MAX_BODY_BYTES from a complete header block. Anything
+        else is left unread, as the 413 path does. The whole read shares
+        one deadline, the connection's own ``timeout``, so a client that
+        trickles bytes cannot hold the worker past it. A timeout or a
+        socket error ends the read; the caller still answers and closes.
+        """
+        if self._header_parse_incomplete():
+            return
+        length = self._unambiguous_body_length()
+        if length is None or length == 0 or length > MAX_BODY_BYTES:
+            return
+        deadline = time.monotonic() + self.timeout
+        remaining = length
+        try:
+            while remaining > 0:
+                left_s = deadline - time.monotonic()
+                if left_s <= 0:
+                    return
+                self.connection.settimeout(left_s)
+                chunk = self.rfile.read1(min(remaining, 65536))
+                if not chunk:
+                    return
+                remaining -= len(chunk)
+        except OSError:
+            return
+        finally:
+            try:
+                self.connection.settimeout(self.timeout)
+            except OSError:
+                pass
 
     def _read_json(self) -> dict | None:
         if self._header_parse_incomplete():
@@ -10979,6 +11033,9 @@ class Handler(BaseHTTPRequestHandler):
                         }
                     )
             payload["box"] = _box_payload(self.state, client.session_id)
+            box_hint = payload["box"].get("hint")
+            if isinstance(box_hint, str) and box_hint and not payload.get("hint"):
+                payload["hint"] = box_hint
             occupies = getattr(coordination, "box_queue_occupies", None)
             if payload["box"].pop("_shared_queue_view", False):
                 occupies = None
@@ -11156,6 +11213,14 @@ class Handler(BaseHTTPRequestHandler):
             result = lifecycle.adopt_run(client, token, body.get("run_id"))
         elif action == "reap":
             result = lifecycle.reap_dead_run(client, token, body.get("run_id"))
+        elif action == "unstick":
+            # No lease: a stuck process blocks every session, and closing one
+            # is how a person or an agent frees the box without a run of theirs.
+            unstick = getattr(lifecycle, "unstick_stuck", None)
+            if callable(unstick):
+                result = unstick(body.get("pid"))
+            else:
+                result = {"status": "unsupported", "pid": body.get("pid"), "steps": [], "results": []}
         else:
             result = lifecycle.status(client)
             requested_run_id = body.get("run_id")

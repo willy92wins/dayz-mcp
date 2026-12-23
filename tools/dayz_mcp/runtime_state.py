@@ -9,7 +9,7 @@ import stat
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -121,6 +121,7 @@ _FAULT_OPTIONAL_KEYS = frozenset({"ticket_priority"})
 _FAULT_TICKET_PRIORITIES = frozenset({"normal", "high"})
 _UNSET = object()
 _COORDINATION_FAULT_PROCESS_LOCK = threading.Lock()
+_AUDIT_PROCESS_LOCK = threading.Lock()
 
 # b01b: the marker failures a real grant can latch with a coherent WAL, and so
 # the only ones the daemon may repair unattended. The subset lives next to the
@@ -362,7 +363,8 @@ class JsonlAuditWriter:
     def write(self, event: dict[str, object]) -> bool:
         payload = self._prepare_payload(event)
         with self._lock:
-            self._append_payload_locked(payload)
+            with _audit_transaction(self.current_path):
+                self._append_payload_locked(payload)
         return True
 
     def write_once(self, event_id: str, event: dict[str, object]) -> bool:
@@ -371,31 +373,37 @@ class JsonlAuditWriter:
         payload = self._prepare_payload(event, event_id=event_id)
         wanted_core = self._canonical_core(payload)
         with self._lock:
-            paths = [self.current_path]
-            paths.extend(
-                Path(f"{self.current_path}.{index}")
-                for index in range(1, AUDIT_BACKUPS + 1)
-            )
-            for path in paths:
-                if not path.exists():
-                    continue
-                try:
-                    lines = path.read_text(encoding="utf-8").splitlines()
-                except (OSError, UnicodeError) as exc:
-                    raise ValueError("invalid_audit_jsonl") from exc
-                for line in lines:
-                    try:
-                        existing = json.loads(line)
-                    except (json.JSONDecodeError, TypeError) as exc:
-                        raise ValueError("invalid_audit_jsonl") from exc
-                    if not isinstance(existing, dict):
-                        raise ValueError("invalid_audit_jsonl")
-                    if existing.get("event_id") != event_id:
+            with _audit_transaction(self.current_path):
+                _settle_audit_tail(self.current_path)
+                paths = [self.current_path]
+                paths.extend(
+                    Path(f"{self.current_path}.{index}")
+                    for index in range(1, AUDIT_BACKUPS + 1)
+                )
+                for path in paths:
+                    if not path.exists():
                         continue
-                    if self._canonical_core(existing) != wanted_core:
-                        raise ValueError("audit_event_id_conflict")
-                    return True
-            self._append_payload_locked(payload)
+                    try:
+                        lines = path.read_text(encoding="utf-8").splitlines()
+                    except (OSError, UnicodeError) as exc:
+                        raise ValueError("invalid_audit_jsonl") from exc
+                    for line in lines:
+                        try:
+                            existing = json.loads(line)
+                        except (json.JSONDecodeError, TypeError) as exc:
+                            raise ValueError("invalid_audit_jsonl") from exc
+                        if not isinstance(existing, dict):
+                            raise ValueError("invalid_audit_jsonl")
+                        if existing.get("event_id") != event_id:
+                            continue
+                        if self._canonical_core(existing) != wanted_core:
+                            raise ValueError("audit_event_id_conflict")
+                        # The row may come from a writer that died after its
+                        # write and before its flush. Confirming it is only
+                        # safe once the file that holds it is on disk.
+                        _sync_audit_file(path)
+                        return True
+                self._append_payload_locked(payload)
         return True
 
     def _prepare_payload(
@@ -443,15 +451,13 @@ class JsonlAuditWriter:
 
     def _append_payload_locked(self, payload: dict[str, object]) -> None:
         line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
-        current_size = (
-            self.current_path.stat().st_size if self.current_path.exists() else 0
-        )
-        if current_size + len(line.encode("utf-8")) > AUDIT_MAX_BYTES:
+        data = line.encode("utf-8")
+        # Called with the audit transaction open; the size is measured on a
+        # tail that has already been settled, so a torn row is never rotated.
+        size = _settle_audit_tail(self.current_path)
+        if size + len(data) > AUDIT_MAX_BYTES:
             self._rotate_locked()
-        previous = ""
-        if self.current_path.exists():
-            previous = self.current_path.read_text(encoding="utf-8")
-        _atomic_write_text(self.current_path, previous + line)
+        _append_audit_row(self.current_path, data)
 
     def _rotate_locked(self) -> None:
         oldest = Path(f"{self.current_path}.{AUDIT_BACKUPS}")
@@ -468,19 +474,25 @@ class JsonlAuditWriter:
 
 
 @contextmanager
-def _coordination_fault_transaction(path: Path) -> Iterator[None]:
-    """Serialize fault-marker CAS across store instances and daemon candidates."""
+def _runtime_lock_transaction(
+    path: Path, process_lock: threading.Lock, unavailable: str
+) -> Iterator[None]:
+    """Serialize one runtime store across threads and processes.
+
+    ``unavailable`` is the error the caller's store reports when its lock file
+    cannot be opened, held or revalidated.
+    """
 
     # byte_lock.lock is msvcrt.locking(LK_LOCK) on Windows and an OFD lock with
     # the same bounded retry elsewhere.
     from dayz_mcp import byte_lock
 
-    with _COORDINATION_FAULT_PROCESS_LOCK:
+    with process_lock:
         path.parent.mkdir(parents=True, exist_ok=True)
         _safe_directory(path.parent)
         lock_path = path.with_name(f".{path.name}.lock")
         if _path_lexists(lock_path):
-            _safe_regular_lstat(lock_path)
+            _safe_single_name_lstat(lock_path)
         flags = os.O_RDWR | os.O_CREAT
         flags |= getattr(os, "O_BINARY", 0)
         flags |= getattr(os, "O_NOFOLLOW", 0)
@@ -489,27 +501,31 @@ def _coordination_fault_transaction(path: Path) -> Iterator[None]:
         try:
             descriptor = os.open(lock_path, flags, 0o600)
             opened = os.fstat(descriptor)
-            if not _safe_regular_stat(opened):
-                raise RuntimeError("coordination_fault_lock_unavailable")
+            # A lock file with a second name is shared with another file;
+            # refuse it before taking its lock or writing the first byte into it.
+            if not _safe_single_name_stat(opened):
+                raise RuntimeError(unavailable)
             named = _safe_regular_lstat(lock_path)
             if _stat_identity(opened)[:2] != _stat_identity(named)[:2]:
-                raise RuntimeError("coordination_fault_lock_unavailable")
-            if opened.st_size == 0:
-                os.write(descriptor, b"\0")
-                os.fsync(descriptor)
+                raise RuntimeError(unavailable)
             byte_lock.lock(descriptor, 0)
             acquired = True
+            # The byte is written only once the lock is held: a writer that
+            # reaches an empty lock file waits for the lock first, so the byte
+            # belongs to the holder and its write cannot collide with another.
+            # The size from before the wait may be stale; measure again.
+            if os.fstat(descriptor).st_size == 0:
+                os.write(descriptor, b"\0")
+                os.fsync(descriptor)
             named = _safe_regular_lstat(lock_path)
             if _stat_identity(opened)[:2] != _stat_identity(named)[:2]:
-                raise RuntimeError("coordination_fault_lock_unavailable")
+                raise RuntimeError(unavailable)
         except (OSError, RuntimeError) as exc:
             if descriptor is not None:
                 os.close(descriptor)
-            if isinstance(exc, RuntimeError) and str(exc) == (
-                "coordination_fault_lock_unavailable"
-            ):
+            if isinstance(exc, RuntimeError) and str(exc) == unavailable:
                 raise
-            raise RuntimeError("coordination_fault_lock_unavailable") from exc
+            raise RuntimeError(unavailable) from exc
         try:
             yield
         finally:
@@ -518,6 +534,167 @@ def _coordination_fault_transaction(path: Path) -> Iterator[None]:
                     byte_lock.unlock(descriptor, 0)
             finally:
                 os.close(descriptor)
+
+
+def _coordination_fault_transaction(path: Path) -> AbstractContextManager[None]:
+    return _runtime_lock_transaction(
+        path,
+        _COORDINATION_FAULT_PROCESS_LOCK,
+        "coordination_fault_lock_unavailable",
+    )
+
+
+@contextmanager
+def _audit_transaction(path: Path) -> Iterator[None]:
+    """Serialize audit appends across writer instances and processes."""
+
+    with _runtime_lock_transaction(path, _AUDIT_PROCESS_LOCK, "audit_lock_unavailable"):
+        yield
+
+
+def _open_pinned_audit_file(path: Path, *, create: bool) -> int:
+    """Open the audit file without following a link and pin it to its name."""
+
+    flags = os.O_RDWR | os.O_APPEND
+    flags |= getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    descriptor: int | None = None
+    if create:
+        try:
+            descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            descriptor = None
+    if descriptor is None:
+        _safe_regular_lstat(path)
+        descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        # Appends in place write through the file itself, so a second name
+        # (a hard link) would hand the row to another file.
+        if not _safe_single_name_stat(opened):
+            raise RuntimeError("unsafe_runtime_path")
+        named = _safe_regular_lstat(path)
+        if _stat_identity(opened)[:2] != _stat_identity(named)[:2]:
+            raise RuntimeError("unsafe_runtime_path")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _write_all_descriptor(descriptor: int, data: bytes) -> None:
+    offset = 0
+    while offset < len(data):
+        written = os.write(descriptor, data[offset:])
+        if written <= 0:
+            raise OSError("audit_write_failed")
+        offset += written
+
+
+def _read_descriptor_exact(descriptor: int, length: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = os.read(descriptor, remaining)
+        if not chunk:
+            raise OSError("audit_read_failed")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _last_newline_end(descriptor: int, size: int) -> int:
+    """Offset just past the file's last newline, or 0 when it has none."""
+
+    block = 64 * 1024
+    end = size
+    while end > 0:
+        start = max(0, end - block)
+        os.lseek(descriptor, start, os.SEEK_SET)
+        chunk = _read_descriptor_exact(descriptor, end - start)
+        index = chunk.rfind(b"\n")
+        if index >= 0:
+            return start + index + 1
+        end = start
+    return 0
+
+
+def _set_aside_torn_tail(path: Path, descriptor: int, keep: int, size: int) -> None:
+    """Persist the bytes after ``keep`` in a sidecar before truncating them."""
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    torn_path = path.with_name(f".{path.name}.torn.{secrets.token_hex(12)}")
+    torn = os.open(torn_path, flags, 0o600)
+    try:
+        os.lseek(descriptor, keep, os.SEEK_SET)
+        remaining = size - keep
+        while remaining > 0:
+            chunk = os.read(descriptor, min(64 * 1024, remaining))
+            if not chunk:
+                raise OSError("audit_read_failed")
+            _write_all_descriptor(torn, chunk)
+            remaining -= len(chunk)
+        os.fsync(torn)
+    finally:
+        os.close(torn)
+
+
+def _settle_audit_tail(path: Path) -> int:
+    """Set aside a half-written row and return the size of whole rows only.
+
+    A writer that dies mid-row leaves bytes without their newline; appending
+    after them would glue the next row to the fragment. The fragment is copied
+    to a sidecar file and flushed before it is cut from the log.
+    """
+
+    if not _path_lexists(path):
+        return 0
+    descriptor = _open_pinned_audit_file(path, create=False)
+    try:
+        size = os.fstat(descriptor).st_size
+        if size == 0:
+            return 0
+        os.lseek(descriptor, size - 1, os.SEEK_SET)
+        if os.read(descriptor, 1) == b"\n":
+            return size
+        keep = _last_newline_end(descriptor, size)
+        _set_aside_torn_tail(path, descriptor, keep, size)
+        os.ftruncate(descriptor, keep)
+        os.fsync(descriptor)
+        return keep
+    finally:
+        os.close(descriptor)
+
+
+def _sync_audit_file(path: Path) -> None:
+    """Flush an audit file to disk without changing a byte of it."""
+
+    descriptor = _open_pinned_audit_file(path, create=False)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _append_audit_row(path: Path, data: bytes) -> None:
+    """Append one whole row to the audit file, or leave it byte for byte."""
+
+    descriptor = _open_pinned_audit_file(path, create=True)
+    try:
+        start = os.fstat(descriptor).st_size
+        try:
+            _write_all_descriptor(descriptor, data)
+            os.fsync(descriptor)
+        except BaseException:
+            try:
+                os.ftruncate(descriptor, start)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(descriptor)
 
 
 class CoordinationFaultStore:
@@ -2270,6 +2447,18 @@ def _safe_regular_stat(value: os.stat_result) -> bool:
 def _safe_regular_lstat(path: Path) -> os.stat_result:
     value = path.lstat()
     if not _safe_regular_stat(value):
+        raise RuntimeError("unsafe_runtime_path")
+    return value
+
+
+def _safe_single_name_stat(value: os.stat_result) -> bool:
+    # A file with more than one name (hard link) is another file's data too.
+    return _safe_regular_stat(value) and int(value.st_nlink) == 1
+
+
+def _safe_single_name_lstat(path: Path) -> os.stat_result:
+    value = _safe_regular_lstat(path)
+    if int(value.st_nlink) != 1:
         raise RuntimeError("unsafe_runtime_path")
     return value
 

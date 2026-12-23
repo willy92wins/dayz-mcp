@@ -254,21 +254,78 @@ class SetupCmdTest(unittest.TestCase):
             str(self.codex_exe),
         ]
 
-    def expected_success(self) -> dict[str, object]:
+    def expected_success(self, *, port: int = 8765) -> dict[str, object]:
         server = self.state / "profiles" / "server"
         client = self.state / "profiles" / "client"
+        options = install_mcp.InstallerOptions(
+            port=port,
+            keyfile=self.state / "dayz_mcp.key",
+            server_profiles=server,
+            client_profiles=client,
+            mission_path=None,
+            expected_game_version="",
+            idle_timeout_seconds=1800.0,
+            allow_legacy=False,
+            register=True,
+            pin_clis=False,
+            claude_exe=None,
+            codex_exe=None,
+            tools_root=Path(install_mcp.__file__).resolve().parent,
+            skip_knowledge_pack=True,
+            instance_token=None,
+            clients=("claude", "codex"),
+            daemon_authority=True,
+        )
+        stdio_args = install_mcp.build_client_args(options, "claude")
+        missing = [
+            "dayz_tools",
+            "dayz_diag",
+            "steam_client",
+            "dayz_server_missions",
+            "msvc",
+            "windows_sdk",
+        ]
+        remedies = {
+            name: setup_cmd._DAYZ_TEST_RUN_REMEDIES[name] for name in missing
+        }
         return {
             "client_profiles_arg": f"-profiles={client}",
+            "dayz_test_run": {
+                "missing": missing,
+                "next_steps": [remedies[name] for name in missing]
+                + [setup_cmd._LAUNCHER_BUILD_STEP],
+                "policy": {
+                    "path": str(self.state / "launcher-policy.json"),
+                    "remedy": setup_cmd._POLICY_NEEDS_PROJECT_REMEDY,
+                    "state": "needs_project",
+                },
+                "prerequisites": {
+                    name: {"ok": False, "path": None, "remedy": remedies[name]}
+                    for name in missing
+                },
+                "ready": False,
+            },
             "item": str(self.item),
             "keyfile": str(self.state / "dayz_mcp.key"),
             "missing": [],
             "mod_arg": f"-mod={self.item}",
             "ok": True,
-            "port": 8765,
+            "port": port,
             "python": str(self.venv_python),
             "registered": ["claude", "codex"],
             "server_name": "dayz-mcp",
             "server_profiles_arg": f"-profiles={server}",
+            "stdio_entry": {
+                "name": "dayz-mcp",
+                "command": str(self.venv_python),
+                "args": stdio_args,
+                "mcpServers": {
+                    "dayz-mcp": {
+                        "command": str(self.venv_python),
+                        "args": stdio_args,
+                    }
+                },
+            },
             "version": "1.6",
         }
 
@@ -823,8 +880,7 @@ class SetupCmdTest(unittest.TestCase):
         code, payload, text = self.run_setup(
             self.good_args() + ["--port", "65535"]
         )
-        expected = self.expected_success()
-        expected["port"] = 65535
+        expected = self.expected_success(port=65535)
         self.assertEqual(code, 0)
         self.assertEqual(payload, expected)
         self.assertEqual(text, json.dumps(expected, sort_keys=True) + "\n")

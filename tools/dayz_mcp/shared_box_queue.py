@@ -656,6 +656,22 @@ def read_view(
         return {"unreadable": True, "entries": [], "removed": [], "queue": []}
 
 
+def external_claimed_at(*, now: float) -> float | None:
+    """When the external turn that holds the box now was claimed, or None.
+
+    None too when the queue cannot be read. Expired and departed entries do
+    not count; nothing is written.
+    """
+
+    view = read_view(now=now, write_purge=False)
+    if view.get("unreadable"):
+        return None
+    for entry in view["entries"]:
+        if entry.get("kind") == "external" and entry.get("state") == "claimed":
+            return float(entry["claimed_at"])
+    return None
+
+
 def touch(
     *,
     now: float,
