@@ -1800,9 +1800,10 @@ def _publish_bundle(
     output.parent.mkdir(parents=True, exist_ok=True)
     incoming = output.with_name(output.name + ".incoming")
     previous = output.with_name(output.name + ".previous")
+    rejected = output.with_name(output.name + ".rejected")
     if previous.exists() and not output.exists():
         _replace_when_free(previous, output, retry)
-    for stale in (incoming, previous):
+    for stale in (incoming, previous, rejected):
         if stale.exists():
             _remove_when_free(stale, retry)
     try:
@@ -1881,11 +1882,10 @@ def restore_previous_bundle(
     if rejected.exists():
         try:
             _remove_when_free(rejected, retry)
-        except Exception as error:
-            error.add_note(
-                f"the previous bundle is back in {output}; the next publish "
-                f"removes {rejected} first"
-            )
+        except Exception:
+            # The previous bundle is already back at output; the next publish
+            # removes the rejected tree first.
+            pass
 
 
 def discard_previous_bundle(
