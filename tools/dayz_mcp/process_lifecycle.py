@@ -6627,6 +6627,13 @@ class ProcessLifecycle:
                 extending = existing is not None and not reserved_commit
 
                 def last_look() -> str | None:
+                    if existing is not None and not reserved_commit:
+                        # fb-20261222-172046-9956 / 591 P1: ending or replacing
+                        # a role and preparing the instance can take seconds;
+                        # an external turn may claim the box meanwhile.
+                        queue_reason = self._extension_queue_reason()
+                        if queue_reason:
+                            return str(queue_reason)
                     reason = self._box_look(registered_pids, requested_port)
                     if reason is not None or not (existing is None or reserved_commit):
                         return reason

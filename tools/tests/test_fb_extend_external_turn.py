@@ -251,6 +251,58 @@ class AnExtensionWhileAnExternalTurnIsClaimed(StartCase):
                 self.assertEqual(recorded(start).state, "RUNNING")
                 self.assertEqual([item.pid for item in recorded(start).processes], [_SERVER_PID])
 
+    def test_a_claim_during_the_role_replacement_refuses_it_before_the_spawn(self) -> None:
+        start = Start(self)
+        hung_client_witness(start)
+        request = live_run(start, ("server", "client"), witness=True)
+        original = start.lifecycle._ports_released
+
+        def claim_then_scan(pids: set[int]) -> str | None:
+            external_claims(start)
+            return original(pids)
+
+        start.lifecycle._ports_released = claim_then_scan  # type: ignore[method-assign]
+
+        answer = start.starts(request)
+
+        self.assertEqual(
+            (answer.get("error"), answer.get("_http_status"), answer.get("state")),
+            ("active_run_exists", 409, "RUNNING"),
+            answer,
+        )
+        self.assertEqual(start.refusals(), [("box_queue_ahead", "pre_launch")])
+        self.assertEqual(start.launches, [])
+        self.assertEqual(start.queue(), [(EXTERNAL.session_id, "claimed", None)])
+        # The refusal keeps the run RUNNING with the role it already replaced gone.
+        self.assertEqual(recorded(start).state, "RUNNING")
+        self.assertEqual([item.pid for item in recorded(start).processes], [_SERVER_PID])
+
+    def test_a_claim_during_the_instance_preparation_refuses_it_before_the_spawn(self) -> None:
+        start = Start(self)
+        bindings = hung_client_witness(start)
+        request = live_run(start)
+        original = bindings.prepare
+
+        def claim_then_prepare(run_id: str, role: str, profiles_dir: str) -> str:
+            external_claims(start)
+            return original(run_id, role, profiles_dir)
+
+        bindings.prepare = claim_then_prepare  # type: ignore[method-assign]
+        before_run = dataclasses.asdict(recorded(start))
+
+        answer = start.starts(request)
+
+        self.assertEqual(
+            (answer.get("error"), answer.get("_http_status"), answer.get("state")),
+            ("active_run_exists", 409, "RUNNING"),
+            answer,
+        )
+        self.assertEqual(start.refusals(), [("box_queue_ahead", "pre_launch")])
+        self.assertEqual(start.launches, [])
+        self.assertEqual(start.queue(), [(EXTERNAL.session_id, "claimed", None)])
+        self.assertEqual(dataclasses.asdict(recorded(start)), before_run)
+        self.assertEqual(recorded(start).state, "RUNNING")
+
     def test_a_queue_that_cannot_be_read_refuses_it_after_the_retries(self) -> None:
         # A locked queue takes its 5 s of wait on each read before it fails.
         ends = {NO_QUEUE: (10.0, 11.0), LOCKED: (15.0, 17.0)}
