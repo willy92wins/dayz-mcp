@@ -192,6 +192,34 @@ class AdminRenewNativeLauncherTest(unittest.TestCase):
                     + " with the exclusive lock free (no live run).",
                 )
 
+    def test_a_manifest_sha_mismatch_does_not_ask_for_a_replace(self) -> None:
+        """(P1) P0-A refused the replace because the active bundle is not the
+        approved one: registering that tree would sign off on an unapproved
+        build, so neither phase may recommend replace-dayz-test-v1."""
+        for phase in ("replace", "cas"):
+            with self.subTest(phase=phase):
+                incomplete = renewal.RenewalIncomplete(
+                    "launcher_manifest_sha_mismatch",
+                    phase=phase,
+                    before="DD" * 32,
+                    after="EE" * 32,
+                    restored=False,
+                    registry_applied=False,
+                )
+                with patch.object(renewal, "renew", side_effect=incomplete):
+                    status, body = self._post(self._body())
+                self.assertEqual(status, 503)
+                self.assertEqual(body["reason"], "launcher_manifest_sha_mismatch")
+                step = body["next_step"]
+                self.assertNotIn("replace-dayz-test-v1", step)
+                self.assertNotIn("The bundle is new", step)
+                self.assertIn("approved", step)
+                self.assertIn("doctor", step)
+                self.assertIn(
+                    "build_native_launcher.py --offline --verify-reproducible", step
+                )
+                self.assertNotRegex(json.dumps(body), _ABSOLUTE_PATH)
+
     def test_a_restored_previous_bundle_does_not_ask_for_a_replace(self) -> None:
         incomplete = renewal.RenewalIncomplete(
             "launcher_registry_injected_failure",

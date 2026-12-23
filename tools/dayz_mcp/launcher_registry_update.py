@@ -1056,6 +1056,20 @@ def _renewal_incomplete_next_step(incomplete: object) -> str:
             "after applying it. Inspect the receipt chain and the audit log, then "
             "retry renew-native or run doctor before replacing anything."
         )
+    if getattr(incomplete, "reason", None) == "launcher_manifest_sha_mismatch":
+        # P0-A refused the replace because the active tree's manifest sha is
+        # no longer the approved one (another publish changed it): the tree on
+        # disk is not the verified bundle, so registering it would sign off on
+        # an unapproved build.
+        return (
+            "The active bundle changed after the verification: its manifest "
+            "sha256 is no longer the approved one, so it is not an approved "
+            "bundle and must not be registered. Inspect the receipt chain, "
+            "the audit log and doctor, then rebuild and reinstall a verified "
+            "bundle with build_native_launcher.py --offline "
+            "--verify-reproducible and the installer before registering "
+            "anything."
+        )
     return (
         "The bundle is new and the registry still names the old one: rerun "
         "replace-dayz-test-v1 --expected-sha256 "

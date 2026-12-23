@@ -25,6 +25,7 @@ The fixture is the shared one (tests/native_bundle_helpers.py).
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -571,6 +572,99 @@ class StagedBuildTest(_RenewBase):
         self.assertIn("registry row already names the new bundle", step)
         self.assertNotIn("replace-dayz-test-v1", step)
         self.assertNotIn("was restored", step)
+
+    def test_a_manifest_sha_mismatch_does_not_ask_for_a_replace(self) -> None:
+        incomplete = renewal.RenewalIncomplete(
+            "launcher_manifest_sha_mismatch",
+            phase="replace",
+            before="DD" * 32,
+            after="EE" * 32,
+            restored=False,
+            registry_applied=False,
+        )
+        step = updater._renewal_incomplete_next_step(incomplete)
+        self.assertNotIn("replace-dayz-test-v1", step)
+        self.assertNotIn("The bundle is new", step)
+        self.assertIn("approved", step)
+        self.assertIn("doctor", step)
+        self.assertIn("build_native_launcher.py --offline --verify-reproducible", step)
+
+    def _change_active_manifest(self) -> None:
+        manifest = json.loads(
+            (self.fixture.root / "closure-manifest.json").read_bytes()
+        )
+        manifest["request_policy_sha256"] = "00" * 32
+        (self.fixture.root / "closure-manifest.json").write_bytes(
+            _canonical(manifest)
+        )
+
+    def test_a_changed_active_bundle_is_a_manifest_sha_mismatch_and_is_not_registered(
+        self,
+    ) -> None:
+        """(P1) The pinned replace refuses a tree another publish replaced.
+
+        The active manifest sha is no longer the approved one, so no restore
+        happens either: the tree on disk is not the verified candidate, and the
+        next step must not tell the operator to register it.
+        """
+        self.ready()
+        self._name_active_bundle()
+
+        def changed_then_mismatch(**kwargs: object) -> str:
+            self.replaced.append(dict(kwargs))
+            self._change_active_manifest()
+            raise ValueError("launcher_manifest_sha_mismatch")
+
+        with self.assertRaises(renewal.RenewalIncomplete) as caught:
+            self.renew(policy_path=self.iso_policy, replace=changed_then_mismatch)
+
+        self.assertEqual(caught.exception.reason, "launcher_manifest_sha_mismatch")
+        self.assertEqual(caught.exception.phase, "replace")
+        self.assertFalse(caught.exception.registry_applied)
+        self.assertFalse(caught.exception.restored)
+        step = updater._renewal_incomplete_next_step(caught.exception)
+        self.assertNotIn("replace-dayz-test-v1", step)
+        self.assertNotIn("The bundle is new", step)
+
+    def test_a_second_failure_after_a_cas_mismatch_reports_its_own_reason(self) -> None:
+        """(P1) The CAS retry used to mask the second failure's token."""
+        self.ready()
+        self._name_active_bundle()
+
+        def cas_then_mismatch(**kwargs: object) -> str:
+            self.replaced.append(dict(kwargs))
+            if len(self.replaced) == 1:
+                raise RuntimeError("launcher_registry_cas_mismatch")
+            self._change_active_manifest()
+            raise ValueError("launcher_manifest_sha_mismatch")
+
+        with self.assertRaises(renewal.RenewalIncomplete) as caught:
+            self.renew(policy_path=self.iso_policy, replace=cas_then_mismatch)
+
+        self.assertEqual(len(self.replaced), 2)
+        self.assertEqual(caught.exception.reason, "launcher_manifest_sha_mismatch")
+        self.assertEqual(caught.exception.phase, "cas")
+        self.assertFalse(caught.exception.restored)
+        self.assertFalse(caught.exception.registry_applied)
+        step = updater._renewal_incomplete_next_step(caught.exception)
+        self.assertNotIn("replace-dayz-test-v1", step)
+        self.assertNotIn("The bundle is new", step)
+
+    def test_a_second_cas_mismatch_keeps_the_cas_reason(self) -> None:
+        self.ready()
+        self._name_active_bundle()
+
+        def cas_twice(**kwargs: object) -> str:
+            self.replaced.append(dict(kwargs))
+            raise RuntimeError("launcher_registry_cas_mismatch")
+
+        with self.assertRaises(renewal.RenewalIncomplete) as caught:
+            self.renew(policy_path=self.iso_policy, replace=cas_twice)
+
+        self.assertEqual(len(self.replaced), 2)
+        self.assertEqual(caught.exception.reason, "launcher_registry_cas_mismatch")
+        self.assertEqual(caught.exception.phase, "cas")
+        self.assertTrue(caught.exception.restored)
 
     def _other_launcher(self) -> Path:
         path = self.base / "dayz-test-other"

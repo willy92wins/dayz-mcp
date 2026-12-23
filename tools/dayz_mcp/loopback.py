@@ -11452,11 +11452,23 @@ class Handler(BaseHTTPRequestHandler):
                                 "anything."
                                 if getattr(incomplete, "registry_applied", False)
                                 else (
-                                    "The bundle is new and the registry still "
-                                    "names the old one. Rerun "
-                                    "replace-dayz-test-v1 --expected-sha256 "
-                                    f"{incomplete.after or incomplete.before} "
-                                    "with the exclusive lock free (no live run)."
+                                    # P0-A refused the replace because the
+                                    # active tree is not the approved bundle:
+                                    # registering it would approve an
+                                    # unapproved build. The CLI and the daemon
+                                    # share the wording of that branch.
+                                    native_bundle_renewal._updater._renewal_incomplete_next_step(
+                                        incomplete
+                                    )
+                                    if incomplete.reason
+                                    == "launcher_manifest_sha_mismatch"
+                                    else (
+                                        "The bundle is new and the registry still "
+                                        "names the old one. Rerun "
+                                        "replace-dayz-test-v1 --expected-sha256 "
+                                        f"{incomplete.after or incomplete.before} "
+                                        "with the exclusive lock free (no live run)."
+                                    )
                                 )
                             )
                         )

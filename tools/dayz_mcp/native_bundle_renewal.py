@@ -2625,6 +2625,10 @@ def renew(
                 try:
                     registry_after = do_replace(retry_sha)
                 except Exception as second:
+                    # The audit already records the real token; the raised
+                    # reason must match it instead of masking every retry as
+                    # launcher_registry_cas_mismatch.
+                    second_token = _error_token(second)
                     registry_now = registry_sha_now()
                     registry_applied = registry_names_active()
                     restored = False
@@ -2640,7 +2644,7 @@ def renew(
                     audit_fn(
                         _audit_event(
                             "incomplete",
-                            reason=_error_token(second),
+                            reason=second_token,
                             phase="cas",
                             detail="second replace failed",
                             verdict=verdict,
@@ -2652,7 +2656,7 @@ def renew(
                         )
                     )
                     raise RenewalIncomplete(
-                        "launcher_registry_cas_mismatch",
+                        second_token,
                         phase="cas",
                         before=registry_before,
                         after=registry_after,
