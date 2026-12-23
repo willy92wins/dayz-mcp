@@ -90,6 +90,11 @@ class FingerprintTest(unittest.TestCase):
         second = self.fingerprint({"b.pbo": b"p" * 40 + TAIL_21})
         self.assertNotEqual(first["fingerprint"], second["fingerprint"])
 
+    def test_a_name_in_other_case_is_the_same_file(self) -> None:
+        first = self.fingerprint({"Example.pbo": b"p" * 40 + TAIL_21})
+        second = self.fingerprint({"eXAMPLE.PBO": b"p" * 40 + TAIL_21})
+        self.assertEqual(first["fingerprint"], second["fingerprint"])
+
     def test_one_more_or_one_less_pbo_is_another_value(self) -> None:
         one = {"a.pbo": b"p" * 40 + TAIL_21}
         first = self.fingerprint(one)

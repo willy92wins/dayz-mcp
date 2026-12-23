@@ -464,13 +464,13 @@ def _measure_pbos(entries: list[tuple[str, str]]) -> tuple[int, str] | None:
     digest = hashlib.sha256()
     for name, path in entries:
         try:
-            size = os.stat(path).st_size
             with open(path, "rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
                 handle.seek(max(0, size - _PBO_FINGERPRINT_TAIL_BYTES))
                 tail = handle.read(_PBO_FINGERPRINT_TAIL_BYTES)
         except OSError:
             return None
-        encoded = name.encode("utf-8", "surrogateescape")
+        encoded = name.casefold().encode("utf-8", "surrogateescape")
         digest.update(len(encoded).to_bytes(4, "big"))
         digest.update(encoded)
         digest.update(int(size).to_bytes(8, "big"))
@@ -485,12 +485,13 @@ def mod_fingerprints(
     """One report item per ``-mod`` folder, in load order: pbo count and fingerprint.
 
     The fingerprint is the first 16 hex digits of a SHA-256 over each ``.pbo``
-    of the folder's ``addons`` directory, sorted by casefolded name: its name,
-    its size and its last 21 bytes, length-prefixed so two different lists
-    cannot give the same bytes. A packer ends a PBO with a zero byte and the
-    SHA-1 of its content, so this reads 21 bytes of each file however large
-    the mod is, and never checks that the ending is a valid SHA-1. A folder
-    that cannot be read has null counts. No path leaves this function.
+    of the folder's ``addons`` directory, sorted by casefolded name: its
+    casefolded name, its size and its last 21 bytes, length-prefixed so two
+    different lists cannot give the same bytes. A packer ends a PBO with a
+    zero byte and the SHA-1 of its content, so this reads 21 bytes of each
+    file however large the mod is, and never checks that the ending is a valid
+    SHA-1. A folder that cannot be read has null counts. No path leaves this
+    function.
     """
     items: list[dict[str, object]] = []
     for mod_dir in mod_directories:

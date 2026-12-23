@@ -5156,6 +5156,7 @@ class ProcessLifecycle:
         result["remote_server"] = (
             request.get("run_id") is None
             and role == "client"
+            and not self._is_server_launch_argv(argv)
             and _connects_elsewhere(argv)
         )
         for field in ("label", "mod", "profiles", "mission"):
@@ -6475,7 +6476,10 @@ class ProcessLifecycle:
                     )
                 # A run whose server is on another machine takes only a client:
                 # a server or offline process here would be a second server.
-                if existing.remote_server and parsed.get("role") != "client":
+                if existing.remote_server and (
+                    parsed.get("role") != "client"
+                    or self._is_server_launch_argv(parsed["argv"])
+                ):
                     return self._start_rejection(
                         client, authority, "run_not_extensible"
                     )

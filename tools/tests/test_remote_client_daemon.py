@@ -187,6 +187,34 @@ class RemoteStartTest(unittest.TestCase):
         self.assertNotEqual(refused.get("error"), "run_not_extensible", refused)
         self.assertIs(daemon.stored()["remote_server"], True)
 
+    def test_a_client_label_with_a_server_argv_is_not_a_remote_server(self) -> None:
+        daemon = self.daemon
+        daemon.arm("client", 9002)
+        argv = _client_argv(daemon, REMOTE_HOSTS[0]) + ["-server"]
+        code, started = daemon.start(daemon.request(role="client", argv=argv))
+        self.assertEqual((code, started.get("state")), (200, "RUNNING"), started)
+        self.assertNotIn("remote_server", daemon.stored())
+        self.assertNotIn("remote_server", _status(daemon))
+
+    def test_a_client_label_with_a_server_argv_cannot_join_a_remote_run(self) -> None:
+        daemon = self.daemon
+        code, started = daemon.start(_remote_request(daemon))
+        self.assertEqual((code, started.get("state")), (200, "RUNNING"), started)
+        before = daemon.stored()
+        daemon.arm("client", 9003)
+        joining = daemon.request(
+            role="client",
+            run_id=RUN,
+            new_run_id=None,
+            launch_operation_id=None,
+            storage_seal=None,
+            argv=_client_argv(daemon, REMOTE_HOSTS[0]) + ["-server"],
+            replace_if_not_polling_since=int(time.time() * 1000),
+        )
+        code, refused = daemon.start(joining)
+        self.assertEqual((code, refused.get("error")), (409, "run_not_extensible"), refused)
+        self.assertEqual((len(daemon.launcher.calls), daemon.stored()), (1, before))
+
     def test_the_next_daemon_reads_it_back(self) -> None:
         daemon = self.daemon
         self.assertEqual(daemon.start(_remote_request(daemon))[0], 200)

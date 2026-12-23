@@ -8,17 +8,22 @@ answers server_remote instead of waiting for a server that is not here.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import unittest
 from unittest.mock import patch
 
-from dayz_mcp import server
+from dayz_mcp import core, server
+from dayz_mcp.action_cursor import SLOT_NAMES, WIDGET_NAMES
+from dayz_mcp.bridge_readiness import EXPECTED_SERVER_ARG_CONTRACT_HASH
+from dayz_mcp.instance_fence import BINDING_RETIRED
 from dayz_mcp.process_lifecycle import RunRecord
 from dayz_mcp.server import ServerConfig
 from tests._tiers import slow_test
 from tests.client_helpers import _fixture_client_runtime
 from tests.daemon_helpers import DaemonHttpServer, _attach_fixture_transport, _config
+from tests.fence_helpers import INST_CLIENT
 from tests.process_lifecycle_helpers import process
 
 RUN = "33333333-3333-4333-8333-333333333333"
@@ -51,9 +56,61 @@ CLIENT_NOT_READY_REASONS = {
 }
 
 
+def _cursor_body() -> dict[str, object]:
+    def ref() -> dict[str, object]:
+        return {"present": True, "classname": "Car", "pos": [1.0, 2.0, 3.0], "net_low": 1, "net_high": 2}
+
+    def target() -> dict[str, object]:
+        return {
+            "present": True,
+            "object_ref": ref(),
+            "parent_ref": {"present": False},
+            "component_index": -1,
+            "cursor_pos": [0.0, 1.0, 0.0],
+        }
+
+    def slots(*, widget: bool) -> list[dict[str, object]]:
+        rows = []
+        for name in SLOT_NAMES:
+            row: dict[str, object] = {"slot": name, "action_class": "ActionOpen", "count": 1}
+            if widget:
+                row["input_name"] = name
+                row["widget"] = name
+            rows.append(row)
+        return rows
+
+    widgets = [
+        {
+            "name": name,
+            "exists": True,
+            "path": f"ActionTargetsCursorWidget/{name}",
+            "widget_type": "ImageWidget",
+            "visible": True,
+            "visible_hierarchy": True,
+            "screen_x": 1.0,
+            "screen_y": 2.0,
+            "screen_w": 3.0,
+            "screen_h": 4.0,
+        }
+        for name in WIDGET_NAMES
+    ]
+    return {
+        "read_tick": 4,
+        "cursor_update_tick": 4,
+        "item_description_input": "Protected",
+        "manager_target": target(),
+        "cursor_target": target(),
+        "display_object": ref(),
+        "manager_slots": slots(widget=False),
+        "cursor_slots": slots(widget=True),
+        "widgets": widgets,
+    }
+
+
 class RemoteVerbsTest(unittest.IsolatedAsyncioTestCase):
     def serve(self, *, remote: bool) -> None:
         daemon = DaemonHttpServer(_config(key="ckey"))
+        self.daemon = daemon
         manifest = daemon.state.lifecycle.manifest
         bound = manifest.get("test-run")
         bound.state, bound.processes = "EXITED", []
@@ -148,6 +205,65 @@ class RemoteVerbsTest(unittest.IsolatedAsyncioTestCase):
         self.serve(remote=False)
         local = await self.call("bridge_status")
         self.assertNotIn("remote_server", local)
+
+    @slow_test
+    async def test_action_cursor_with_a_remote_server_asks_only_the_client(self) -> None:
+        self.serve(remote=True)
+        daemon = self.daemon
+        state = daemon.state
+        state._bindings[INST_CLIENT].state = BINDING_RETIRED
+        created = "2026-08-18T00:00:00.000000Z"
+        version = f"{core.EXPECTED_BRIDGE_VERSION}~1.29.0"
+        instance, pid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbc1", 9001
+        state.install_bound_peer(
+            instance=instance, role="client", pid=pid, run_id=RUN, creation_time_utc=created
+        )
+        def poll():
+            return state.record_poll(
+                "client",
+                version=version,
+                instance=instance,
+                source_pid=pid,
+                source_creation_time=created,
+                caps="action_cursor",
+                ach=EXPECTED_SERVER_ARG_CONTRACT_HASH,
+            )
+
+        self.assertEqual(poll()[0], 200)
+        task = asyncio.create_task(self.call("action_cursor"))
+        command_id = None
+        for _ in range(500):
+            for candidate, row in list(state._broker_rows.items()):
+                if row.get("cmd") == "action_cursor":
+                    command_id = candidate
+                    break
+            if command_id is not None or task.done():
+                break
+            await asyncio.sleep(0.01)
+        if command_id is None:
+            await task
+        self.assertIsNotNone(command_id)
+        status, polled = poll()
+        self.assertEqual(status, 200)
+        delivered = [item.get("cmd") for item in polled.get("commands", [])]
+        self.assertEqual(delivered, ["action_cursor"])
+        code, stored = state.store_result(
+            {"id": command_id, "ok": True, "action_cursor": _cursor_body()}, instance=instance
+        )
+        self.assertEqual(code, 200, stored)
+        answer = await asyncio.wait_for(task, 5.0)
+        if not isinstance(answer, dict):
+            self.fail(answer)
+        self.assertIs(answer["ok"], True)
+        for target in (answer["manager"]["target"], answer["cursor"]["target"]):
+            self.assertIsNone(target["object"]["object_id"])
+        self.assertIsNone(answer["cursor"]["display_object"]["object_id"])
+        sent = [
+            item.get("cmd")
+            for queue in list(state._bound_queues.values()) + list(state._legacy_queues.values())
+            for item in queue
+        ]
+        self.assertEqual(sent, [])
 
 
 class DocsTest(unittest.TestCase):
