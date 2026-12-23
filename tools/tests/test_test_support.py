@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import io
 import sys
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -93,6 +95,58 @@ class SettlementFlakeProbeExitTest(unittest.TestCase):
         text = stdout.getvalue()
         self.assertIn("loops=3", text)
         self.assertIn("fails=0", text)
+
+
+class HttpHelperStdoutTest(unittest.TestCase):
+    def test_http_from_worker_thread_leaves_process_stdout_alone(self) -> None:
+        from tests.daemon_helpers import _http
+
+        request_entered = threading.Event()
+        release = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                request_entered.set()
+                release.wait(timeout=2.0)
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server_thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
+        stdout_before = sys.stdout
+        result: dict[str, object] = {}
+
+        def request() -> None:
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            result["value"] = _http(base, "GET", "/hold", "k")
+
+        server_thread.start()
+        worker = threading.Thread(target=request)
+        try:
+            worker.start()
+            self.assertTrue(request_entered.wait(timeout=2.0))
+            self.assertIs(sys.stdout, stdout_before)
+            release.set()
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+            self.assertIs(sys.stdout, stdout_before)
+            self.assertEqual(result.get("value"), (200, {"ok": True}))
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+            server_thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":
