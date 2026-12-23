@@ -525,7 +525,11 @@ class BuildEnvironmentTest(_Base):
             "DAYZ_ADDON_BUILDER_DIR": "Bin/RogueAddonBuilder",
             "DAYZ_MCP_LAUNCHER_POLICY": rogue_policy,
         }
-        with patch.dict(os.environ, environment):
+        # The builder always gets a private temp directory, which the guard refuses
+        # on CI's CPython 3.11.9; this test is about the environment, not the guard.
+        with patch.dict(os.environ, environment), patch.object(
+            renewal, "_policy_temp_usable", return_value=True
+        ):
             renewal._run_build(
                 tools,
                 manifest={"addon_builder_dir": "Bin/AddonBuilder"},
