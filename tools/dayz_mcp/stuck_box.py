@@ -765,6 +765,14 @@ def other_instance_run_hint(
     return managed_run_hint(run_id, reason)
 
 
+def unknown_holder_hint(record_name: object = None) -> str:
+    """The hint when UNKNOWN_HOLDER refused a process; names the record file."""
+    name = _cap(record_name, HINT_TEXT_MAX) if isinstance(record_name, str) else ""
+    if name:
+        return f"cannot tell who holds this process; inspect box-holder record {name}"
+    return "cannot tell who holds this process; inspect the box-holder records"
+
+
 def stuck_box_hint(box: object) -> str | None:
     """One clear ``stuck: <reason> ...`` sentence per stuck row, or None."""
     if not isinstance(box, dict):
@@ -938,7 +946,7 @@ def close_stuck_process(
     poll_s: float = STOP_POLL_S,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
-    manifest_run: Callable[[int, object], str | None] | None = None,
+    manifest_run: Callable[[int, object], str | Mapping[str, str] | None] | None = None,
     deadline: float | None = None,
 ) -> dict[str, object]:
     """Run the stuck close sequence for a foreign process, on captured evidence.
@@ -949,8 +957,9 @@ def close_stuck_process(
     children captured in the evidence (no report is sent).  Another dialog of
     the process is never touched.  Every destructive step is preceded by
     ``authorize_effect``; ``manifest_run(pid, create_time)`` re-reads the
-    manifest and returns the run id registering that process, or None (an
-    empty string means the manifest could not be read: fail closed).
+    manifest and returns the run id registering that process, a holder mapping
+    (run_id, instance, unknown_file), or None (an empty string means the
+    manifest could not be read: fail closed).
     ``deadline`` is an absolute ``monotonic()`` instant checked last.
     """
     api = fns if fns is not None else real_win32()
@@ -1018,7 +1027,21 @@ def close_stuck_process(
                 except Exception:
                     run_id = ""
                 if run_id is not None:
-                    if run_id:
+                    instance = None
+                    unknown_file = None
+                    if isinstance(run_id, Mapping):
+                        instance = run_id.get("instance")
+                        unknown_file = run_id.get("unknown_file")
+                        run_id = run_id.get("run_id") or ""
+                    if unknown_file:
+                        outcome["hint"] = unknown_holder_hint(unknown_file)
+                    elif isinstance(instance, str) and instance:
+                        hint = other_instance_run_hint(
+                            instance, run_id, entry.get("reason")
+                        )
+                        if hint is not None:
+                            outcome["hint"] = hint
+                    elif run_id:
                         hint = managed_run_hint(run_id)
                         if hint is not None:
                             outcome["hint"] = hint

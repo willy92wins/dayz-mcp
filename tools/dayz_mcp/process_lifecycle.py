@@ -2755,6 +2755,9 @@ class ProcessLifecycle:
         self._audit_rows_dropped = 0
         self._box_cache: tuple[float, int, _BoxProbes] | None = None
         self._box_revision = 0
+        self._box_holder_lock = threading.Lock()
+        self._box_holder_identities: dict[str, tuple[str, str]] = {}
+        self._box_holder_failure_logged: set[str] = set()
         self.stuck_fns = stuck_fns
         self.stuck_probe = stuck_probe
         self.stuck_child_probe = stuck_child_probe
@@ -2764,6 +2767,7 @@ class ProcessLifecycle:
         self._stuck_monotonic = stuck_monotonic
         self._stuck_lock = threading.Lock()
         self._stuck_first_seen: dict[tuple[int, str, str], float] = {}
+        self._holder_gone_first_seen: dict[tuple[int, str], float] = {}
         self._stuck_deadlines: dict[tuple[int, str, str], float] = {}
         self._stuck_rows: dict[tuple[int, str, str], dict[str, object]] = {}
         self._stuck_journal_lock = threading.Lock()
@@ -3259,8 +3263,69 @@ class ProcessLifecycle:
                 pass
         # fb-6330: the run has ended; nothing may name it any more.
         box_holder.clear(run.run_id)
+        self._forget_box_holder_run(run.run_id)
 
-    def _publish_box_holder(self, run: RunRecord, client: ClientIdentity) -> None:
+    def _box_holder_identity(
+        self, run: RunRecord, client: ClientIdentity | None = None
+    ) -> tuple[str, str]:
+        if client is not None:
+            purpose = client.task_label if isinstance(client.task_label, str) else ""
+            owner, lease = run.owner_session_id, run.owner_lease_id
+            if not purpose and owner and lease:
+                try:
+                    purpose = self.coordinator.lease_purpose(owner, lease) or ""
+                except Exception:
+                    purpose = ""
+            holder = f"{client.platform}/{client.session_id[:12]}"
+        else:
+            with self._box_holder_lock:
+                cached = self._box_holder_identities.get(run.run_id)
+            if cached is not None:
+                holder, purpose = cached
+            else:
+                record = box_holder.own_record()
+                if record is not None and record["run_id"] == run.run_id:
+                    holder, purpose = record["holder"], record["purpose"]
+                else:
+                    owner = run.owner_session_id or ""
+                    holder = f"unknown/{owner[:12]}" if owner else "unknown"
+                    purpose = ""
+                    if run.owner_session_id and run.owner_lease_id:
+                        try:
+                            purpose = (
+                                self.coordinator.lease_purpose(
+                                    run.owner_session_id, run.owner_lease_id
+                                )
+                                or ""
+                            )
+                        except Exception:
+                            purpose = ""
+        with self._box_holder_lock:
+            self._box_holder_identities[run.run_id] = (holder, purpose)
+        return holder, purpose
+
+    def _note_box_holder_failure(self, run_id: str) -> None:
+        with self._box_holder_lock:
+            if run_id in self._box_holder_failure_logged:
+                return
+            self._box_holder_failure_logged.add(run_id)
+        if not self._audit(
+            "lifecycle_box_holder_publish",
+            None,
+            "publish_failed",
+            "degraded",
+            run_id=run_id,
+        ):
+            self._note_audit_row_dropped()
+
+    def _forget_box_holder_run(self, run_id: str) -> None:
+        with self._box_holder_lock:
+            self._box_holder_identities.pop(run_id, None)
+            self._box_holder_failure_logged.discard(run_id)
+
+    def _publish_box_holder(
+        self, run: RunRecord, client: ClientIdentity | None = None
+    ) -> bool:
         """fb-6330: name this run for another instance on the box. Best effort.
 
         The holder is the session that launched it, as session_status shows a
@@ -3268,29 +3333,57 @@ class ProcessLifecycle:
         its task label, else the purpose of the lease that started the run.
         """
         try:
-            purpose = client.task_label
-            owner, lease = run.owner_session_id, run.owner_lease_id
-            if not purpose and owner and lease:
-                try:
-                    purpose = self.coordinator.lease_purpose(owner, lease) or ""
-                except Exception:
-                    purpose = ""
-            box_holder.publish(
+            holder, purpose = self._box_holder_identity(run, client)
+            ok = box_holder.publish(
                 run_id=run.run_id,
-                holder=f"{client.platform}/{client.session_id[:12]}",
+                holder=holder,
                 purpose=purpose,
                 processes={
                     record.pid: _utc_epoch(record.creation_time_utc)
                     for record in run.processes
                 },
             )
+            ok = bool(ok)
         except Exception:
-            pass
+            ok = False
+        if not ok:
+            self._note_box_holder_failure(run.run_id)
+        return ok
 
-    def _sync_box_holder(self, run: RunRecord, client: ClientIdentity) -> None:
+    def refresh_box_holders(self) -> None:
+        """Daemon tick: republish each live run's record if missing or stale."""
+        try:
+            runs = list(self.manifest.list_runs())
+        except Exception:
+            return
+        active = [
+            run
+            for run in runs
+            if run.state in _ACTIVE_STATES and run.processes
+        ]
+        live = {run.run_id for run in active}
+        with self._box_holder_lock:
+            for run_id in list(self._box_holder_identities):
+                if run_id not in live:
+                    self._box_holder_identities.pop(run_id, None)
+            for run_id in list(self._box_holder_failure_logged):
+                if run_id not in live:
+                    self._box_holder_failure_logged.discard(run_id)
+        for run in active:
+            processes = {
+                record.pid: _utc_epoch(record.creation_time_utc)
+                for record in run.processes
+            }
+            if not box_holder.record_names_run(run.run_id, processes):
+                self._publish_box_holder(run)
+
+    def _sync_box_holder(
+        self, run: RunRecord, client: ClientIdentity | None = None
+    ) -> None:
         """fb-6330: after a failed launch the record follows what the run still holds."""
         if run.state == "EXITED" or not run.processes:
             box_holder.clear(run.run_id)
+            self._forget_box_holder_run(run.run_id)
         else:
             self._publish_box_holder(run, client)
 
@@ -6571,6 +6664,8 @@ class ProcessLifecycle:
                     state=existing.state if existing is not None else "ABSENT",
                 )
             self._invalidate_box_cache()
+            if provisional.processes:
+                self._publish_box_holder(provisional, client)
 
             launched: object | None = None
             record: ProcessRecord | None = None
@@ -6656,6 +6751,8 @@ class ProcessLifecycle:
                         else:
                             self._invalidate_box_cache()
                             previous.processes = list(provisional.processes)
+                            if provisional.processes:
+                                self._publish_box_holder(provisional, client)
                             # §2.12: the replaced role's processes are gone
                             # once this write lands, before the new instance
                             # is minted below. A failed write calls nothing.
@@ -7413,6 +7510,7 @@ class ProcessLifecycle:
         except Exception:
             return {"launch_intent": "kept", "reason": "manifest_failed", "run_id": run_id}
         self._anchor_parents_locked(completed)
+        self._publish_box_holder(completed)
         self._invalidate_box_cache()
         outcome: dict[str, object] = {
             "launch_intent": "recovered",
@@ -8091,6 +8189,7 @@ class ProcessLifecycle:
                         run.processes.remove(record)
                 return "manifest_failed"
             self._invalidate_box_cache()
+            self._publish_box_holder(run)
             for record, ppid in added:
                 self._audit(
                     "crash_reporter_registered",
@@ -12309,23 +12408,33 @@ class ProcessLifecycle:
                 except (KeyError, TypeError, ValueError):
                     pid = 0
                 try:
-                    other = (
+                    lookup = (
                         self._other_instance_holder_for(
                             pid, item.get("create_time")
                         )
                         if pid > 0
-                        else box_holder.UNKNOWN_HOLDER
+                        else box_holder.HolderLookup(None, unknown=True)
                     )
-                    if other is not None:
+                    if lookup.unknown:
                         item["owner"] = "managed"
-                        run_id = other.get("run_id")
-                        instance = other.get("instance")
+                        item["_holder_unknown"] = True
+                        file_name = lookup.unknown_file
+                        if isinstance(file_name, str) and file_name:
+                            item["_holder_unknown_file"] = file_name
+                    elif lookup.claim is not None:
+                        claim = lookup.claim
+                        item["owner"] = "managed"
+                        run_id = claim.holder.get("run_id")
+                        instance = claim.holder.get("instance")
                         if isinstance(run_id, str) and run_id:
                             item["run_id"] = run_id
                         if isinstance(instance, str) and instance:
                             item["instance"] = instance
+                        if claim.daemon_gone:
+                            item["_holder_daemon_gone"] = True
                 except Exception:
                     item["owner"] = "managed"
+                    item["_holder_unknown"] = True
             tagged.append(item)
         return tuple(tagged)
 
@@ -12417,8 +12526,8 @@ class ProcessLifecycle:
 
     def _other_instance_holder_for(
         self, pid: int, create_time: object = None
-    ) -> Mapping[str, str] | None:
-        """fb-20261221-235550-8d03: another daemon's box-holder record for pid."""
+    ) -> box_holder.HolderLookup:
+        """Another daemon's box-holder record for pid, with liveness detail."""
         try:
             created: float | None = None
             if isinstance(create_time, str) and create_time:
@@ -12427,11 +12536,28 @@ class ProcessLifecycle:
                 create_time, bool
             ):
                 created = float(create_time)
-            return box_holder.holder_for_pid(int(pid), created=created)
+            return box_holder.lookup_holder_for_pid(int(pid), created=created)
         except Exception:
-            return box_holder.UNKNOWN_HOLDER
+            return box_holder.HolderLookup(None, unknown=True)
+
+    @staticmethod
+    def _holder_process_key(
+        pid: int, create_time: object
+    ) -> tuple[int, str]:
+        stamp = _utc_epoch(create_time) if isinstance(create_time, str) else None
+        if (
+            stamp is None
+            and isinstance(create_time, (int, float))
+            and not isinstance(create_time, bool)
+        ):
+            stamp = float(create_time)
+        if stamp is not None:
+            return (int(pid), stuck_box.iso_utc(stamp))
+        return (int(pid), str(create_time))
 
     def _stuck_managed_hint(self, row: Mapping[str, object]) -> str | None:
+        if row.get("_holder_unknown") is True:
+            return stuck_box.unknown_holder_hint(row.get("_holder_unknown_file"))
         instance = row.get("instance")
         run_id = row.get("run_id")
         if (
@@ -12443,19 +12569,31 @@ class ProcessLifecycle:
             return stuck_box.other_instance_run_hint(
                 instance, run_id, row.get("reason")
             )
-        return stuck_box.managed_run_hint(run_id, row.get("reason"))
+        hint = stuck_box.managed_run_hint(run_id, row.get("reason"))
+        if hint is not None:
+            return hint
+        stored = row.get("hint")
+        if isinstance(stored, str) and stored:
+            return stored
+        return None
 
     def _manifest_run_for(
-        self, pid: int, create_time: object = None
-    ) -> str | None:
-        """Run id that registers this PID and creation time, or None.
+        self,
+        pid: int,
+        create_time: object = None,
+        *,
+        now: float | None = None,
+        reason: object = None,
+    ) -> str | Mapping[str, str] | None:
+        """Run id or holder detail that registers this PID, or None.
 
         Checks both this daemon's manifest and other daemons' active
         box-holder records under shared_root().
         A record left by the same PID with another creation time is a recycled
         PID, not a registration of this process.  An unreadable manifest, or a
         box-holder scan that fails closed (``UNKNOWN_HOLDER``), answers ``""``:
-        treated as a managed run with no hint.
+        treated as a managed run with no hint. A holder mapping names the other
+        instance or the record file that failed the scan.
         """
         try:
             runs = list(self.manifest.list_runs())
@@ -12470,13 +12608,33 @@ class ProcessLifecycle:
                 ):
                     return str(run.run_id) if run.run_id else ""
         try:
-            other = self._other_instance_holder_for(pid, create_time)
-            if other is not None:
-                run_id = other.get("run_id")
-                return str(run_id) if run_id else ""
-            return None
+            lookup = self._other_instance_holder_for(pid, create_time)
         except Exception:
             return ""
+        if lookup.unknown:
+            if lookup.unknown_file:
+                return {"run_id": "", "unknown_file": lookup.unknown_file}
+            return ""
+        claim = lookup.claim
+        if claim is None:
+            return None
+        holder = claim.holder
+        run_id = str(holder.get("run_id") or "")
+        instance = str(holder.get("instance") or "")
+        if claim.daemon_gone:
+            clock = float(now) if now is not None else time.time()
+            proc_key = self._holder_process_key(int(pid), create_time)
+            with self._stuck_lock:
+                gone_since = self._holder_gone_first_seen.get(proc_key)
+                if gone_since is None:
+                    gone_since = clock
+                    self._holder_gone_first_seen[proc_key] = gone_since
+            grace = stuck_box.grace_for_reason(reason)
+            if grace is not None and clock - gone_since >= grace:
+                return None
+        if instance:
+            return {"run_id": run_id, "instance": instance}
+        return run_id
 
     def _observe_stuck(
         self, rows: object, now: float
@@ -12510,9 +12668,30 @@ class ProcessLifecycle:
                     first = float(now)
                     self._stuck_first_seen[key] = first
                 decorated = dict(row)
+                was_holder_gone = row.get("_holder_daemon_gone") is True
+                proc_key = self._holder_process_key(pid, create_time)
+                if was_holder_gone:
+                    gone_since = self._holder_gone_first_seen.get(proc_key)
+                    if gone_since is None:
+                        gone_since = float(now)
+                        self._holder_gone_first_seen[proc_key] = gone_since
+                    grace = stuck_box.grace_for_reason(reason)
+                    if grace is not None and float(now) - gone_since >= grace:
+                        decorated["owner"] = "foreign"
+                        decorated.pop("run_id", None)
+                        decorated.pop("instance", None)
+                        decorated.pop("hint", None)
+                else:
+                    self._holder_gone_first_seen.pop(proc_key, None)
+                for marker in (
+                    "_holder_daemon_gone",
+                    "_holder_unknown",
+                    "_holder_unknown_file",
+                ):
+                    decorated.pop(marker, None)
                 decorated["first_seen_utc"] = stuck_box.iso_utc(first)
                 decorated["leased"] = bool(leased)
-                if row.get("owner") == "managed":
+                if decorated.get("owner") == "managed":
                     self._stuck_deadlines.pop(key, None)
                     hint = self._stuck_managed_hint(row)
                     if hint is not None:
@@ -12533,6 +12712,12 @@ class ProcessLifecycle:
                     self._stuck_first_seen.pop(key, None)
                     self._stuck_deadlines.pop(key, None)
                     self._stuck_rows.pop(key, None)
+            active_processes = {
+                self._holder_process_key(key[0], key[1]) for key in current
+            }
+            for proc_key in list(self._holder_gone_first_seen):
+                if proc_key not in active_processes:
+                    self._holder_gone_first_seen.pop(proc_key, None)
         return observed
 
     def _close_stuck(
@@ -12570,7 +12755,7 @@ class ProcessLifecycle:
             }
             return {**evidence, "outcome": outcome}
         outcome = self._close_foreign_stuck(
-            row, wait_s=wait_s, deadline=deadline
+            row, wait_s=wait_s, deadline=deadline, now=now
         )
         self._invalidate_box_cache()
         record = {**evidence, "outcome": outcome}
@@ -12597,9 +12782,17 @@ class ProcessLifecycle:
         *,
         wait_s: float | None,
         deadline: float | None,
+        now: float | None = None,
     ) -> dict[str, object]:
         """The stuck close sequence for a foreign process only."""
         fns = self._stuck_fns()
+        reason = row.get("reason")
+
+        def manifest_run(pid: int, create_time: object):
+            return self._manifest_run_for(
+                pid, create_time, now=now, reason=reason
+            )
+
         return stuck_box.close_stuck_process(
             dict(row),
             fns=fns,  # type: ignore[arg-type]
@@ -12607,7 +12800,7 @@ class ProcessLifecycle:
             poll_s=self._stuck_poll_s,
             sleep=self._stuck_sleep,
             monotonic=self._stuck_monotonic,
-            manifest_run=self._manifest_run_for,
+            manifest_run=manifest_run,
             deadline=deadline,
         )
 

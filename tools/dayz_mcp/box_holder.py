@@ -27,10 +27,12 @@ import stat
 import threading
 import time
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping
 
+from dayz_mcp import orphan_guard
 from dayz_mcp.runtime_state import atomic_write_json
 from dayz_mcp.server_cli import (
     bound_instance_token,
@@ -54,6 +56,23 @@ PUBLIC_FIELDS = ("instance", "holder", "purpose", "run_id", "since")
 UNKNOWN_HOLDER: Mapping[str, str] = MappingProxyType(
     {key: "" for key in PUBLIC_FIELDS}
 )
+
+
+@dataclass(frozen=True)
+class HolderClaim:
+    holder: Mapping[str, str]
+    daemon_pid: int
+    daemon_gone: bool
+    published_created: float | None
+    record_name: str
+
+
+@dataclass(frozen=True)
+class HolderLookup:
+    claim: HolderClaim | None
+    unknown: bool = False
+    unknown_file: str | None = None
+
 
 _RECORD_KEYS = frozenset(
     {"version", "daemon_pid", "processes"} | set(PUBLIC_FIELDS)
@@ -122,6 +141,19 @@ def _valid_epoch(value: object) -> bool:
     )
 
 
+def _publish_rows(
+    processes: Mapping[int, float | None],
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for pid, created in processes.items():
+        if len(rows) >= MAX_PROCESSES:
+            break
+        if _valid_pid(pid):
+            stamp = float(created) if _valid_epoch(created) else None
+            rows.append({"pid": pid, "created": stamp})
+    return rows
+
+
 def publish(
     *,
     run_id: str,
@@ -136,13 +168,7 @@ def publish(
             return False
         if not _RUN_ID.fullmatch(run_id):
             return False
-        rows: list[dict[str, object]] = []
-        for pid, created in processes.items():
-            if len(rows) >= MAX_PROCESSES:
-                break
-            if _valid_pid(pid):
-                stamp = float(created) if _valid_epoch(created) else None
-                rows.append({"pid": pid, "created": stamp})
+        rows = _publish_rows(processes)
         holder_text = clean_text(holder)
         if not rows or not holder_text:
             return False
@@ -164,6 +190,49 @@ def publish(
         path = record_path(shared_root(), name)
         with _write_lock:
             atomic_write_json(path, record)
+        return True
+    except Exception:
+        return False
+
+
+def own_record() -> dict | None:
+    """This daemon's own validated record, or None."""
+    try:
+        name = own_name()
+        if not valid_name(name):
+            return None
+        data = _read_json(record_path(shared_root(), name))
+        record = _record(data, name) if data is not None else None
+        if record is None or record["daemon_pid"] != _process_id():
+            return None
+        return record
+    except Exception:
+        return None
+
+
+def record_names_run(
+    run_id: str, processes: Mapping[int, float | None]
+) -> bool:
+    """True when this daemon's own record on disk names ``run_id`` and these processes."""
+    try:
+        if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+            return False
+        record = own_record()
+        if record is None or record["run_id"] != run_id:
+            return False
+        expected = _publish_rows(processes)
+        if not expected or set(record["processes"]) != {
+            row["pid"] for row in expected
+        }:
+            return False
+        for row in expected:
+            published = record["processes"][row["pid"]]
+            stamp = row["created"]
+            if stamp is None or published is None:
+                if stamp is not published:
+                    return False
+            elif abs(float(stamp) - published) > CREATION_TOLERANCE_S:
+                return False
         return True
     except Exception:
         return False
@@ -339,6 +408,118 @@ def attribute(
     return {key: record[key] for key in PUBLIC_FIELDS}
 
 
+def _daemon_alive(pid: int) -> bool:
+    try:
+        return bool(orphan_guard.is_pid_alive(pid))
+    except Exception:
+        return True
+
+
+def _mentions_pid(data: Mapping[str, object], pid: int) -> bool:
+    rows = data.get("processes")
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if isinstance(row, Mapping):
+            value = row.get("pid")
+            if _is_int(value) and value == pid:
+                return True
+    return False
+
+
+def lookup_holder_for_pid(
+    pid: int,
+    *,
+    created: float | None = None,
+    check_daemon: bool = True,
+) -> HolderLookup:
+    """Kill-authority lookup for ``pid`` with daemon liveness and file detail.
+
+    Invalid-named files are read like valid ones: an object whose processes do
+    not mention ``pid`` is ignored, one that mentions it or cannot be read is
+    UNKNOWN. ``daemon_gone`` reports whether the system says no process has the
+    record's daemon_pid; the caller decides the grace of a dead owner.
+    """
+    if not _valid_pid(pid):
+        return HolderLookup(None)
+    try:
+        root = shared_root()
+    except Exception:
+        return HolderLookup(None, unknown=True)
+    try:
+        paths = _list_holder_paths(root)
+    except FileNotFoundError:
+        return HolderLookup(None)
+    except Exception:
+        return HolderLookup(None, unknown=True)
+    checked = 0
+    overflow = False
+    unreadable = False
+    culprit: str | None = None
+    for path in paths:
+        file_name = path.name
+        name = file_name[len(RECORD_PREFIX) : -len(RECORD_SUFFIX)]
+        if checked >= MAX_RECORDS:
+            overflow = True
+            culprit = culprit or file_name
+            break
+        checked += 1
+        try:
+            status, data = _read_holder_file(path)
+            if status == "vanished":
+                continue
+            if status == "unreadable" or data is None:
+                unreadable = True
+                culprit = culprit or file_name
+                continue
+            if not valid_name(name):
+                if _mentions_pid(data, pid):
+                    unreadable = True
+                    culprit = culprit or file_name
+                continue
+            record = _record(data, name)
+            if record is None:
+                unreadable = True
+                culprit = culprit or file_name
+                continue
+            if record["daemon_pid"] == _process_id():
+                continue
+            if pid not in record["processes"]:
+                continue
+            published = record["processes"][pid]
+            # An unreadable/invalid ``created`` is not a mismatch. Skip only
+            # when both sides have a valid epoch and they differ past
+            # CREATION_TOLERANCE_S (a recycled PID). Otherwise fail closed
+            # on the matching PID.
+            if (
+                published is not None
+                and created is not None
+                and _valid_epoch(created)
+                and abs(float(created) - published) > CREATION_TOLERANCE_S
+            ):
+                continue
+            alive = _daemon_alive(record["daemon_pid"]) if check_daemon else True
+            if published is None and not alive:
+                # R3: a dead daemon's record without a creation time proves
+                # nothing about this process.
+                continue
+            claim = HolderClaim(
+                holder={key: record[key] for key in PUBLIC_FIELDS},
+                daemon_pid=record["daemon_pid"],
+                daemon_gone=not alive,
+                published_created=published,
+                record_name=file_name,
+            )
+            return HolderLookup(claim)
+        except Exception:
+            unreadable = True
+            culprit = culprit or file_name
+            continue
+    if overflow or unreadable:
+        return HolderLookup(None, unknown=True, unknown_file=culprit)
+    return HolderLookup(None)
+
+
 def holder_for_pid(
     pid: int,
     *,
@@ -366,64 +547,12 @@ def holder_for_pid(
     is not a mismatch: only a valid epoch that differs from the published
     stamp by more than ``CREATION_TOLERANCE_S`` skips a matching PID.
     """
-    if not _valid_pid(pid):
+    lookup = lookup_holder_for_pid(pid, created=created, check_daemon=False)
+    if lookup.unknown:
+        return UNKNOWN_HOLDER
+    if lookup.claim is None:
         return None
-    try:
-        root = shared_root()
-    except Exception:
-        return UNKNOWN_HOLDER
-    try:
-        paths = _list_holder_paths(root)
-    except FileNotFoundError:
-        return None
-    except Exception:
-        return UNKNOWN_HOLDER
-    checked = 0
-    overflow = False
-    unreadable = False
-    for path in paths:
-        name = path.name[len(RECORD_PREFIX) : -len(RECORD_SUFFIX)]
-        if not valid_name(name):
-            unreadable = True
-            continue
-        if checked >= MAX_RECORDS:
-            overflow = True
-            break
-        checked += 1
-        try:
-            status, data = _read_holder_file(path)
-            if status == "vanished":
-                continue
-            if status == "unreadable" or data is None:
-                unreadable = True
-                continue
-            record = _record(data, name)
-            if record is None:
-                unreadable = True
-                continue
-            if record["daemon_pid"] == _process_id():
-                continue
-            if pid not in record["processes"]:
-                continue
-            published = record["processes"][pid]
-            # An unreadable/invalid ``created`` is not a mismatch. Skip only
-            # when both sides have a valid epoch and they differ past
-            # CREATION_TOLERANCE_S (a recycled PID). Otherwise fail closed
-            # on the matching PID.
-            if (
-                published is not None
-                and created is not None
-                and _valid_epoch(created)
-                and abs(float(created) - published) > CREATION_TOLERANCE_S
-            ):
-                continue
-            return {key: record[key] for key in PUBLIC_FIELDS}
-        except Exception:
-            unreadable = True
-            continue
-    if overflow or unreadable:
-        return UNKNOWN_HOLDER
-    return None
+    return lookup.claim.holder
 
 
 def public_holder(value: object) -> dict[str, str] | None:
