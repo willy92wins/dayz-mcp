@@ -1455,6 +1455,12 @@ def install_run_reaper(
                     on_tick()
                 except Exception as exc:  # b01b: a repair tick never kills the reaper
                     _safe_log(f"REAPER: repair tick failed: {exc}")
+            refresh = getattr(lifecycle, "refresh_box_holders", None)
+            if callable(refresh):
+                try:
+                    refresh()
+                except Exception as exc:  # a holder refresh never kills the reaper
+                    _safe_log(f"REAPER: box holder refresh failed: {exc}")
             sweep = getattr(lifecycle, "sweep_stuck_processes", None)
             if callable(sweep):
                 try:
