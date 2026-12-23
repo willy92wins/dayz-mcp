@@ -32,6 +32,7 @@ from dayz_mcp import (
     request_path_authority,
     secure_launcher,
     server_boot,
+    windows_session,
 )
 from dayz_mcp.launcher_registry import open_approved_launcher_async
 
@@ -203,6 +204,7 @@ async def _verified_bundle(runtime: _Runtime, *, renew: bool = True):
     finally:
         await stack.aclose()
 from dayz_mcp.bridge_readiness import EXPECTED_SERVER_ARG_CONTRACT_HASH
+from dayz_mcp.mcp_supervisor import LEASE_STATUS_TIMEOUT_S
 from dayz_mcp.native_launcher_transaction import (
     preflight_bridge_contract_request,
     preflight_vpp_request,
@@ -223,6 +225,25 @@ from dayz_mcp.steam_preflight import (
 )
 
 
+DESKTOP_SERVICE_SESSION = "desktop_service_session"
+REMEDIATION_DESKTOP_SERVICE_SESSION = (
+    "This process was started in Windows session 0 by a service, a scheduled "
+    "task or SSH, where there is no desktop. Waiting for an unlock cannot help. "
+    "Start the stdio client in the logged-on session of this user and reach it "
+    "from here with python -m dayz_mcp.desktop_door connect (serve, in that "
+    "session: python -m dayz_mcp.desktop_door serve -- <client command>); "
+    "dayz_mcp.desktop_door is the door between the two."
+)
+DAEMON_NO_DESKTOP = "daemon_no_desktop"
+REMEDIATION_DAEMON_NO_DESKTOP = (
+    "The daemon runs in Windows session 0, where there is no desktop: it was "
+    "started by a service, a scheduled task or SSH, so every client it starts "
+    "has no window. This daemon closes by itself when nobody has used it for "
+    "its idle timeout. The next client has to start from the logged-on session "
+    "of this user (for example through python -m dayz_mcp.desktop_door serve)."
+)
+
+
 def evaluate_prerun_desktop(timeout_s: float | None = None):
     """Host desktop unlock + brightness probe before a client-starting run.
 
@@ -232,9 +253,55 @@ def evaluate_prerun_desktop(timeout_s: float | None = None):
     """
     import mcp_capture
 
+    if windows_session.in_service_session():
+        # Session 0 has no desktop for the whole wait; the 30 s unlock wait
+        # would end in session_locked and the wrong advice (#578).
+        return mcp_capture.PrerunDesktopResult(
+            error_code=DESKTOP_SERVICE_SESSION,
+            desktop="no_desktop",
+            mean_brightness=None,
+            nonblack_ratio=None,
+            waited_s=0.0,
+            remediation=REMEDIATION_DESKTOP_SERVICE_SESSION,
+        )
     if timeout_s is None:
         return mcp_capture.run_prerun_desktop_gate()
     return mcp_capture.run_prerun_desktop_gate(timeout_s=timeout_s)
+
+
+async def _daemon_reports_no_desktop(runtime: _Runtime) -> bool:
+    """True only when the daemon's status is readable and says no_desktop.
+
+    The read is bounded before a launch; a status that cannot be read refuses
+    nothing.
+    """
+    try:
+        status = await runtime.bridge_status_payload(timeout_s=LEASE_STATUS_TIMEOUT_S)
+    except Exception:
+        return False
+    return isinstance(status, dict) and status.get("no_desktop") is True
+
+
+def _daemon_no_desktop_result(
+    policy: Any, mode: str, started_at: float, vpp: Any
+) -> dict[str, object]:
+    return _compact_result(
+        terminal=WorkerTerminal(
+            cleanup_degraded=False,
+            error_code=DAEMON_NO_DESKTOP,
+            exit_code=1,
+            ok=False,
+            run_id=None,
+        ),
+        project=policy.mod,
+        mode=mode,
+        started_at=started_at,
+        artifacts_paths=[],
+        phase="validating",
+        remediation=REMEDIATION_DAEMON_NO_DESKTOP,
+        vpp_missing=list(vpp.missing),
+        vpp_warnings=list(vpp.warnings),
+    )
 
 
 def evaluate_display_idle():
@@ -351,7 +418,9 @@ class _Runtime(Protocol):
 
     async def lifecycle_status(self) -> dict[str, object]: ...
     async def reconcile_idle_session(self) -> dict[str, object]: ...
-    async def bridge_status_payload(self) -> dict[str, object]: ...
+    async def bridge_status_payload(
+        self, *, timeout_s: float | None = None
+    ) -> dict[str, object]: ...
     async def lifecycle_close(self, run_id: str) -> dict[str, object]: ...
     async def lifecycle_reap(self, run_id: str) -> dict[str, object]: ...
     async def lifecycle_focus(self, mode: str) -> dict[str, object]: ...
@@ -3808,6 +3877,13 @@ async def _execute_preflight(
                     vpp_warnings=list(vpp.warnings),
                 )
                 return finish(refused, bridge_default)
+            if await _daemon_reports_no_desktop(runtime):
+                # A daemon from session 0 would start this client without a
+                # desktop; refuse before anything is built or started (#578).
+                return finish(
+                    _daemon_no_desktop_result(policy, mode, started_at, vpp),
+                    bridge_default,
+                )
             # d490: read once the gate passed; only the final answer
             # below carries it.
             display = await asyncio.to_thread(evaluate_display_idle)
@@ -4208,6 +4284,13 @@ async def _execute_dayz_test_run(
                     vpp_missing=list(vpp.missing),
                     vpp_warnings=list(vpp.warnings),
                 )
+                if preflight:
+                    refused["preflight_skipped_checks"] = preflight_skipped_checks
+                return _annotate_bridge_default(refused, bridge_default, project_mod_replaced=project_mod_override)
+            if await _daemon_reports_no_desktop(runtime):
+                # A daemon from session 0 would start this client without a
+                # desktop; refuse before anything is built or started (#578).
+                refused = _daemon_no_desktop_result(policy, mode, started_at, vpp)
                 if preflight:
                     refused["preflight_skipped_checks"] = preflight_skipped_checks
                 return _annotate_bridge_default(refused, bridge_default, project_mod_replaced=project_mod_override)
