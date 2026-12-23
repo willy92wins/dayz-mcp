@@ -32,6 +32,7 @@ from dayz_mcp import (
     box_reservation,
     dayz_test_storage,
     launch_focus,
+    orphan_guard,
     shared_box_queue,
     stuck_box,
     window_close,
@@ -12537,7 +12538,9 @@ class ProcessLifecycle:
                 create_time, bool
             ):
                 created = float(create_time)
-            return box_holder.lookup_holder_for_pid(int(pid), created=created)
+            return box_holder.lookup_holder_for_pid(
+                int(pid), created=created, daemon_alive=orphan_guard.is_pid_alive
+            )
         except Exception:
             return box_holder.HolderLookup(None, unknown=True)
 

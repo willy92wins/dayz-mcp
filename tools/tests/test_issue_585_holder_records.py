@@ -654,7 +654,11 @@ class HolderScanPriorityTest(Issue585Fixture):
             run_id="run-dead",
         )
 
-        lookup = box_holder.lookup_holder_for_pid(MANAGED_PID, created=CREATE_TIME)
+        lookup = box_holder.lookup_holder_for_pid(
+            MANAGED_PID,
+            created=CREATE_TIME,
+            daemon_alive=orphan_guard.is_pid_alive,
+        )
 
         self.assertTrue(lookup.unknown, lookup)
         self.assertIsNone(lookup.claim)
@@ -705,7 +709,9 @@ class HolderScanPriorityTest(Issue585Fixture):
             side_effect=lambda pid: pid == self.LIVE_DAEMON,
         ):
             lookup = box_holder.lookup_holder_for_pid(
-                MANAGED_PID, created=CREATE_TIME
+                MANAGED_PID,
+                created=CREATE_TIME,
+                daemon_alive=orphan_guard.is_pid_alive,
             )
 
         self.assertFalse(lookup.unknown, lookup)

@@ -32,7 +32,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping
 
-from dayz_mcp import orphan_guard
 from dayz_mcp.runtime_state import atomic_write_json
 from dayz_mcp.server_cli import (
     bound_instance_token,
@@ -408,13 +407,6 @@ def attribute(
     return {key: record[key] for key in PUBLIC_FIELDS}
 
 
-def _daemon_alive(pid: int) -> bool:
-    try:
-        return bool(orphan_guard.is_pid_alive(pid))
-    except Exception:
-        return True
-
-
 def _mentions_pid(data: Mapping[str, object], pid: int) -> bool:
     rows = data.get("processes")
     if not isinstance(rows, list):
@@ -431,14 +423,16 @@ def lookup_holder_for_pid(
     pid: int,
     *,
     created: float | None = None,
-    check_daemon: bool = True,
+    daemon_alive: Callable[[int], bool] | None = None,
 ) -> HolderLookup:
     """Kill-authority lookup for ``pid`` with daemon liveness and file detail.
 
     Invalid-named files are read like valid ones: an object whose processes do
     not mention ``pid`` is ignored, one that mentions it or cannot be read is
-    UNKNOWN. ``daemon_gone`` reports whether the system says no process has the
-    record's daemon_pid; the caller decides the grace of a dead owner.
+    UNKNOWN. ``daemon_alive`` is supplied by the caller; without it, or if it
+    raises, the daemon counts as alive. ``daemon_gone`` reports whether that
+    check says no process has the record's daemon_pid; the caller decides the
+    grace of a dead owner.
     """
     if not _valid_pid(pid):
         return HolderLookup(None)
@@ -499,7 +493,12 @@ def lookup_holder_for_pid(
                 and abs(float(created) - published) > CREATION_TOLERANCE_S
             ):
                 continue
-            alive = _daemon_alive(record["daemon_pid"]) if check_daemon else True
+            alive = True
+            if daemon_alive is not None:
+                try:
+                    alive = bool(daemon_alive(record["daemon_pid"]))
+                except Exception:
+                    alive = True
             if published is None and not alive:
                 # R3: a dead daemon's record without a creation time proves
                 # nothing about this process.
@@ -555,7 +554,7 @@ def holder_for_pid(
     is not a mismatch: only a valid epoch that differs from the published
     stamp by more than ``CREATION_TOLERANCE_S`` skips a matching PID.
     """
-    lookup = lookup_holder_for_pid(pid, created=created, check_daemon=False)
+    lookup = lookup_holder_for_pid(pid, created=created)
     if lookup.unknown:
         return UNKNOWN_HOLDER
     if lookup.claim is None:
