@@ -59,7 +59,7 @@ SECOND_INSTANCE = registration_name("dev")
 MAIN_DAEMON_PID = os.getpid() + 1000
 MAIN_RUN_ID = "run-main-daemon-1"
 IDENTITY = ClientIdentity(
-    "codex", 11, 1, "2026-07-15T00:00:00Z", "A", "owner"
+    "unknown", 11, 1, "2026-07-15T00:00:00Z", "A", "owner"
 )
 
 
@@ -175,7 +175,7 @@ class Issue585Fixture(unittest.TestCase):
         record = {
             "version": box_holder.RECORD_VERSION,
             "instance": instance,
-            "holder": "codex/main-session",
+            "holder": "unknown/main-session",
             "purpose": "antihack-test",
             "run_id": run_id,
             "processes": rows,
