@@ -33,6 +33,7 @@ from tests.dayz_test_tool_helpers import (
     _terminal,
     no_server_boot_wait,
 )
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 def _bright(**_kwargs: object) -> dict[str, object]:
@@ -541,11 +542,28 @@ class PrerunDesktopDayzTestRunTest(unittest.IsolatedAsyncioTestCase):
 
     @slow_test
     async def test_heartbeat_progresses_during_gate_wait(self) -> None:
+        # The gate's clock passes its deadline once the loop has ticked three
+        # times since the gate looked at the desktop, so its wait lasts as long
+        # as those ticks need. A gate that does not wait ends before them.
+        give_up_at = time.monotonic() + HANG_GUARD_S
+        began = threading.Event()
+        ticked = threading.Event()
+
+        def probe_desktop() -> str:
+            began.set()
+            return "locked"
+
+        def clock() -> float:
+            return 1.0 if ticked.is_set() or time.monotonic() >= give_up_at else 0.0
+
         ticks = {"n": 0}
 
         async def heartbeat() -> None:
             while True:
-                ticks["n"] = ticks["n"] + 1
+                if began.is_set():
+                    ticks["n"] = ticks["n"] + 1
+                    if ticks["n"] >= 3:
+                        ticked.set()
                 await asyncio.sleep(0.01)
 
         task = asyncio.create_task(heartbeat())
@@ -554,8 +572,9 @@ class PrerunDesktopDayzTestRunTest(unittest.IsolatedAsyncioTestCase):
                 mcp_capture.run_prerun_desktop_gate,
                 timeout_s=0.12,
                 poll_s=0.04,
-                probe_desktop=lambda: "locked",
+                probe_desktop=probe_desktop,
                 probe_brightness=_bright,
+                clock=clock,
             )
         finally:
             task.cancel()

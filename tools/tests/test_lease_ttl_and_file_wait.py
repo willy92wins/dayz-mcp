@@ -31,6 +31,7 @@ from dayz_mcp.lease_result_ttl import (
     classify_status,
 )
 from dayz_mcp.server import ServerConfig, ToolError, build_app, execute_wait_for
+from tests.hang_guard_helpers import HANG_GUARD_S
 from tests.lease_helpers import FakeClock, _coord, _identity
 from tests._tiers import slow_test
 
@@ -901,27 +902,33 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
     @slow_test
     async def test_f10_lease_released_during_read_aborts(self) -> None:
         self.server_file.write_text("READY\n", encoding="utf-8")
+        loop = asyncio.get_running_loop()
+        reading = asyncio.Event()
+        released = threading.Event()
 
         def slow(*_args, **_kwargs):
-            time.sleep(0.05)
+            loop.call_soon_threadsafe(reading.set)
+            released.wait(HANG_GUARD_S)
             marker = log_tail.TailMarker(path=str(self.server_file), offset=0, size=6, identity=1)
             return {"state": "ok", "path": str(self.server_file), "lines": ["READY"], "marker": marker, "count": 1}
 
         async def thief() -> None:
-            await asyncio.sleep(0.01)
+            await reading.wait()
             await self.runtime.tool_lock.acquire()
             self.runtime._control.active_lease_id = None
             self.runtime.tool_lock.release()
+            released.set()
 
+        self.addCleanup(released.set)
         thief_task = asyncio.create_task(thief())
         with patch.object(server, "_read_contained_handle", side_effect=slow):
             with self.assertRaises(ToolError) as raised:
                 await _wait_for_result(
                     self.runtime, "file_matches", pattern="READY", profile_file="mission.log",
-                    timeout_s=2.0, poll_interval_s=0.5, lookback_lines=0,
+                    timeout_s=60.0, poll_interval_s=0.5, lookback_lines=0,
                 )
-        await thief_task
         self.assertIn("lease_expired", str(raised.exception))
+        await asyncio.wait_for(thief_task, HANG_GUARD_S)
 
     @slow_test
     async def test_f3_blocked_reader_is_stopped_joined_or_reported(self) -> None:

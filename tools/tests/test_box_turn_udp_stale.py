@@ -17,7 +17,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -28,6 +27,7 @@ if str(_TOOLS) not in sys.path:
 
 from tests._tiers import slow_test
 from dayz_mcp import box_turn
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 A_DEAD_PID = 37548
 A_LIVE_PID = os.getpid()
@@ -123,7 +123,7 @@ class AStaleRowDoesNotHoldTheBox(unittest.TestCase):
             env=self._env(),
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=HANG_GUARD_S,
         )
 
     @staticmethod
@@ -135,26 +135,25 @@ class AStaleRowDoesNotHoldTheBox(unittest.TestCase):
 
     @slow_test
     def test_a_row_whose_pid_is_gone_every_read_still_gives_the_turn(self) -> None:
-        started = time.monotonic()
+        reads = self.root / "udp-reads.txt"
         completed = self._run(
-            self._spec(udp_stale_reads=10_000),
+            self._spec(udp_stale_reads=10_000, udp_reads_file=str(reads)),
             [
                 "run",
                 "--purpose",
                 "caja-infra",
                 "--wait-s",
-                "20",
+                "60",
                 "--",
                 sys.executable,
                 "-c",
                 "import sys; sys.exit(7)",
             ],
         )
-        elapsed = time.monotonic() - started
         self.assertEqual(completed.returncode, 7, completed.stderr)
         self.assertEqual(self._line(completed), {"box_turn": "ran", "exit": 7})
-        # The old reading waited the ten seconds of FAILED_READS_S and died.
-        self.assertLess(elapsed, 8.0, elapsed)
+        # The first look gives the turn. After a failed one it reads the table again.
+        self.assertEqual(reads.read_text(encoding="utf-8").splitlines(), ["read"])
 
     @slow_test
     def test_a_row_whose_pid_lives_every_read_still_ends_the_wait(self) -> None:

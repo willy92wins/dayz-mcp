@@ -14,7 +14,6 @@ import os
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +40,7 @@ from dayz_mcp.session_handoff import (
 )
 from tests.test_control_client import _clean_session_status, _policy
 from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 # --- helpers from test_session_handoff.py ---
@@ -1014,29 +1014,24 @@ class CarrierFollowsLeaseRenewalTests(unittest.IsolatedAsyncioTestCase):
     async def test_carrier_fsync_does_not_block_the_event_loop(self):
         runtime = await self.worker()
         self.advance(server._CARRIER_REFRESH_S)
-        fired_at: list[float] = []
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        turned: list[bool] = []
 
-        async def timer() -> None:
-            await asyncio.sleep(0.01)
-            fired_at.append(time.monotonic())
+        def fsync_until_the_loop_turns(_fd: int) -> None:
+            # It ends once the loop has run a callback asked for during it. On the loop's own thread that
+            # callback can never run, so there is nothing to wait for.
+            ran = threading.Event()
+            loop.call_soon_threadsafe(ran.set)
+            on_the_loop = threading.get_ident() == loop_thread
+            turned.append(ran.wait(0.0 if on_the_loop else HANG_GUARD_S))
 
-        def slow_fsync(_fd: int) -> None:
-            slow_fsync.called = True
-            time.sleep(0.2)
-
-        slow_fsync.called = False
         with (
             patch.object(runtime._control, "_session_call", side_effect=self.daemon),
-            patch.object(session_handoff.os, "fsync", side_effect=slow_fsync),
+            patch.object(session_handoff.os, "fsync", side_effect=fsync_until_the_loop_turns),
         ):
-            timer_task = asyncio.create_task(timer())
-            started = time.monotonic()
             await runtime.session_heartbeat(self.token)
-            await timer_task
-        self.assertTrue(slow_fsync.called)
-        self.assertEqual(len(fired_at), 1)
-        self.assertLess(fired_at[0] - started, 0.15)
-        self.assertGreaterEqual(time.monotonic() - started, 0.18)
+        self.assertEqual(turned, [True])
 
     async def test_a_release_that_cannot_unlink_leaves_a_rejected_carrier(self):
         runtime = await self.worker()

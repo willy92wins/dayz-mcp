@@ -5,7 +5,8 @@ reads probe settings from the environment. Tests pass a JSON spec as the
 first argument. The spec may set ``scan`` (``inject`` or ``unknown``),
 ``pidfile`` (live pids that count as DayZ), ``udp_unnamed_reads`` (how many
 of the first UDP reads show a port whose live process has no name),
-``udp_stale_reads`` (how many show a port whose process is gone) and
+``udp_stale_reads`` (how many show a port whose process is gone),
+``udp_reads_file`` (a path that gets one line for every UDP read) and
 ``reservation`` (a path for ``reservation_at``).
 """
 
@@ -59,6 +60,7 @@ def install(spec: dict) -> None:
     reservation = spec.get("reservation") if isinstance(spec.get("reservation"), str) else ""
     unnamed_left = int(spec.get("udp_unnamed_reads") or 0)
     stale_left = int(spec.get("udp_stale_reads") or 0)
+    reads_file = spec.get("udp_reads_file") if isinstance(spec.get("udp_reads_file"), str) else ""
     # A nameless row only occupies while its pid lives: this process is alive,
     # and a waited-for child is not (CAJA-INFRA 2026-12-07).
     live_pid = os.getpid()
@@ -74,6 +76,9 @@ def install(spec: dict) -> None:
 
     def udp() -> dict:
         nonlocal unnamed_left, stale_left
+        if reads_file:
+            with open(reads_file, "a", encoding="utf-8") as handle:
+                handle.write("read\n")
         if scan == "unknown":
             return {"known": False, "holders": []}
         if stale_left > 0:

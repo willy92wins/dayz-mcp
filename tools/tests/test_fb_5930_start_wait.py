@@ -285,6 +285,19 @@ def _outcome(broker: _Broker, **changes: object) -> tuple[object, list[object]]:
     return result.exit_code, _commands(broker)
 
 
+class _WorkerClock:
+    """The seconds of the worker. They pass only in the pauses it asks for, so a busy machine adds none."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def time(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
 # Seven ids: the two of the server's launch first, as the worker takes them.
 _IDS = (
     RUN_ID,
@@ -686,19 +699,19 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         )
         broker = _SlowStartBroker(5, held_reads=None, others=others)
 
-        began = time.monotonic()
-        with mock.patch.object(dayz_test_worker, "START_ANSWER_WAIT_S", 0.7, create=True):
-            with mock.patch.object(dayz_test_worker, "START_STATUS_POLL_S", 0.1, create=True):
-                code, commands = _outcome(broker)
-        waited = time.monotonic() - began
+        clock = _WorkerClock()
+        with mock.patch.object(dayz_test_worker.asyncio, "get_running_loop", return_value=clock):
+            with mock.patch.object(dayz_test_worker.asyncio, "sleep", clock.sleep):
+                with mock.patch.object(dayz_test_worker, "START_ANSWER_WAIT_S", 7.0, create=True):
+                    with mock.patch.object(dayz_test_worker, "START_STATUS_POLL_S", 1.0, create=True):
+                        code, commands = _outcome(broker)
 
         self.assertEqual(code, "worker_start_timeout")
-        self.assertGreaterEqual(waited, 0.7)
+        self.assertEqual(clock.now, 7.0)
         self.assertEqual((broker.acks, broker.pending_acks), (1, 1))
-        # The start takes four pauses of 0.1 s of the 0.7 s; then one read per pause in what is left, not 0.7 s more.
+        # The start takes four pauses of the clock, the ack is asked at second 4, and the status is read at 4, 5, 6, 7.
         after_ack = commands[commands.index("ack") + 1 :]
-        self.assertGreaterEqual(after_ack.count("status"), 1)
-        self.assertLessEqual(after_ack.count("status"), 5)
+        self.assertEqual(after_ack.count("status"), 4)
         stops = [item.payload.get("run_id") for item in broker.requests if item.payload.get("command") == "stop"]
         self.assertEqual(stops, [RUN_ID])
         self.assertEqual(commands[-1], "stop")
