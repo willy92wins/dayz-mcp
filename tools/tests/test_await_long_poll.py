@@ -482,7 +482,9 @@ class AwaitQuotaTest(unittest.TestCase):
         # POST /session/wait refuses timeout_s > 30.0 (loopback.py, the
         # product's own ceiling), so 30 s is the widest session wait there is.
         # Nothing here measures how long one waits: it only has to outlast the
-        # time the pool takes to fill.
+        # time the pool takes to fill. The invariant is structural: all 64
+        # session waits are still blocked when POST /result answers; the
+        # HANG_GUARD_S timeouts below only guard against a hang.
         wait_timeout_s = 30.0
         wait_threads: list[threading.Thread] = []
 
@@ -551,10 +553,15 @@ class AwaitQuotaTest(unittest.TestCase):
                 )
             daemon.state.cancel_pending()
 
+        join_deadline = time.monotonic() + HANG_GUARD_S
+
         def _join_holders() -> None:
+            # One hang-guard budget shared by the body and the cleanup: a
+            # thread already joined returns at once, so the cleanup never
+            # repeats a wait the body already spent.
             _stop_waiters()
-            _join_all(await_threads, HANG_GUARD_S)
-            _join_all(wait_threads, HANG_GUARD_S)
+            _join_all(await_threads, max(0.0, join_deadline - time.monotonic()))
+            _join_all(wait_threads, max(0.0, join_deadline - time.monotonic()))
 
         self.addCleanup(_join_holders)
         overflow = await_waits - loopback.AWAIT_LONG_POLL_MAX_IN_FLIGHT
@@ -599,6 +606,14 @@ class AwaitQuotaTest(unittest.TestCase):
                 exc.close()
         self.assertEqual(result_status, 200, result_body)
         self.assertTrue(result_body.get("ok"), result_body)
+        # Only a hang guard bounds the POST /result above: the invariant is
+        # that the 64 session waits were still blocked when /result answered.
+        # Checked again here so a regression that blocks /result until they
+        # expire cannot pass silently.
+        self.assertTrue(
+            all(thread.is_alive() for thread in wait_threads),
+            "a session wait returned before POST /result answered",
+        )
         stored = daemon.state.take_result(command_id)
         self.assertIsNotNone(stored)
         assert stored is not None
@@ -611,8 +626,7 @@ class AwaitQuotaTest(unittest.TestCase):
             )
         self.assertGreaterEqual(immediate, overflow, await_bodies)
         _stop_waiters()
-        _join_all(await_threads, HANG_GUARD_S)
-        _join_all(wait_threads, HANG_GUARD_S)
+        _join_holders()
         self.assertFalse(any(thread.is_alive() for thread in await_threads))
         self.assertFalse(any(thread.is_alive() for thread in wait_threads))
 
@@ -726,12 +740,18 @@ class ClientPollTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # One hang-guard budget for the whole class: a leaked slot fails every
+        # later setUp fast instead of adding HANG_GUARD_S per test.
+        cls._slot_deadline = time.monotonic() + HANG_GUARD_S
+
     def setUp(self) -> None:
         # Slots are per process and a cancelled wait keeps its slot while its
         # private-pool thread is still in HTTP. Take all eight in setUp, not
         # tearDown (the addCleanup calls run after it), and give them back.
         _executor, slots = server._client_long_poll_resources()
-        deadline = time.monotonic() + HANG_GUARD_S
+        deadline = type(self)._slot_deadline
         taken = 0
         try:
             while taken < server.AWAIT_CLIENT_LONG_POLL_SLOTS:
@@ -1277,6 +1297,10 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
                     raise AssertionError(
                         f"long poll {command_id} was not released"
                     )
+                # Answer locally: the teardown sets held after the daemon is
+                # closed and after the patch leaves, so these eight threads
+                # must not open real connections or run accreditation.
+                return 200, b'{"status":"pending"}'
             return transport.verified_daemon_http_request(
                 host="127.0.0.1",
                 port=int(port),
@@ -2116,6 +2140,7 @@ class EmbeddedWaitTest(unittest.IsolatedAsyncioTestCase):
     @slow_test
     async def test_result_arrives_while_the_default_executor_is_full(self) -> None:
         hold = threading.Event()
+        self.addCleanup(hold.set)
         entered: list[int] = []
         entered_lock = threading.Lock()
 
