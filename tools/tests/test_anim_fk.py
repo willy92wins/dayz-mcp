@@ -38,6 +38,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from tests.anim_fk_helpers import seanim_bytes, semodel_bytes, write_fake_dayzatool
+from tests._tiers import slow_test
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
 DEV_DIR = TOOLS_DIR / "dev"
@@ -185,6 +186,7 @@ class AnimFkCase(unittest.TestCase):
 
 
 class PositiveTest(AnimFkCase):
+    @slow_test
     def test_the_json_matches_the_closed_forms(self) -> None:
         args = self.base_args(STILL_REL, REACH_REL, TURN_REL) + ["--bone", "RightHand", "--bone", "LeftHand"]
         doc = self.ok_json(args)
@@ -241,6 +243,7 @@ class PositiveTest(AnimFkCase):
             self.assertVec(frame["pos_cm"], (0.0, -3.0, 0.0))
             self.assertQuat(frame["rot_xyzw"], RX_MINUS_90)
 
+    @slow_test
     def test_the_output_has_exactly_the_planned_keys_and_types(self) -> None:
         doc = self.ok_json(self.base_args(STILL_REL) + ["--bone", "LeftHand"])
         self.assertEqual(set(doc), TOP_KEYS)
@@ -267,6 +270,7 @@ class PositiveTest(AnimFkCase):
         self.assertIsInstance(frames[0]["i"], int)
         self.assertEqual((len(frames[0]["pos_cm"]), len(frames[0]["rot_xyzw"])), (3, 4))
 
+    @slow_test
     def test_without_bones_there_are_no_curves_but_the_span_stays(self) -> None:
         doc = self.ok_json(self.base_args(STILL_REL))
         (segment,) = doc["segments"]
@@ -274,6 +278,7 @@ class PositiveTest(AnimFkCase):
         self.assertVec(segment["wrist_span_cm"]["per_frame"], [10.0] * 4)
         self.assertEqual(segment["notes"], [{"frame": 2, "name": "mark"}])
 
+    @slow_test
     def test_the_environment_stands_in_for_dz_and_dayzatool(self) -> None:
         os.environ["DZ_ROOT"] = str(self.dz)
         os.environ["DAYZATOOL"] = str(self.fake)
@@ -281,6 +286,7 @@ class PositiveTest(AnimFkCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["schema"], "anim_fk_v1")
 
+    @slow_test
     def test_a_clip_past_255_frames_reads_two_byte_frame_numbers(self) -> None:
         rel = "anims/anm/player/actions/items/long.anm"
         self.put(rel, seanim_bytes([("LeftHand", [(0, (-5.0, 0.0, 0.0)), (299, (-8.0, 0.0, 0.0))], [])], 300,
@@ -294,6 +300,7 @@ class PositiveTest(AnimFkCase):
         self.assertEqual(len(span), 300)
         self.assertVec([span[0], span[100], span[299]], [10.0, 10.0 + 300.0 / 299.0, 13.0])
 
+    @slow_test
     def test_the_recorded_dayzatool_output_reads(self) -> None:
         # DayZATool v1.3 wrote this from a synthetic clip. Its one bone is not in the skeleton, so it moves nothing.
         rel = "anims/anm/player/actions/items/roundtrip.anm"
@@ -305,6 +312,7 @@ class PositiveTest(AnimFkCase):
         self.assertEqual(segment["notes"], [])
         self.assertVec(segment["wrist_span_cm"]["per_frame"], [10.0] * 3)
 
+    @slow_test
     def test_dayzatool_style_mesh_data_after_the_bones_is_ignored(self) -> None:
         # DayZATool writes data presence 0x07 and its mesh and material data after the bone records.
         self.put(SKELETON_REL, semodel_bytes(SKELETON, trailing=b"\x5a" * 64))
@@ -316,6 +324,7 @@ class PositiveTest(AnimFkCase):
 class ReadFailureTest(AnimFkCase):
     """Exit 5: an SEAnim or SEModel the readers refuse, or an ikpose without its two bones; stdout stays empty."""
 
+    @slow_test
     def test_each_unreadable_file_answers_5(self) -> None:
         good_clip = seanim_bytes(STILL, 4)
         cases = {
@@ -347,10 +356,12 @@ class ReadFailureTest(AnimFkCase):
 class MissingBoneTest(AnimFkCase):
     """Exit 6: a bone asked for, or one the span needs, is not in the skeleton."""
 
+    @slow_test
     def test_an_unknown_bone_answers_6(self) -> None:
         code, out, _err = self.run_tool(self.base_args(STILL_REL) + ["--bone", "NoSuchBone"])
         self.assertEqual((code, out), (6, ""))
 
+    @slow_test
     def test_a_skeleton_without_the_left_hand_answers_6(self) -> None:
         self.put(SKELETON_REL, semodel_bytes([
             SKELETON[0], SKELETON[1], ("RightHand_Dummy", 1, (0.0, 0.0, 0.0), IDENTITY),
@@ -392,6 +403,7 @@ class ArgumentTest(AnimFkCase):
                 self.assertEqual((code, out), (2, ""))
         self.assertEqual(self.launches(), 0)
 
+    @slow_test
     def test_the_script_run_without_arguments_answers_2(self) -> None:
         env = {k: v for k, v in os.environ.items() if k not in ("DZ_ROOT", "DAYZATOOL")}
         completed = subprocess.run([sys.executable, "-B", str(TOOL)], capture_output=True, text=True, timeout=60,
@@ -417,6 +429,7 @@ class DayzaToolMissingTest(AnimFkCase):
                 self.assertEqual((code, out), (3, ""))
         self.assertEqual(self.launches(), 0)
 
+    @slow_test
     def test_a_file_the_system_cannot_start_answers_3(self) -> None:
         self.argv_patch.stop()  # the real list: the OS is asked to start this text file
         not_a_program = self.root / "DayZATool.txt"
@@ -430,17 +443,20 @@ class DayzaToolMissingTest(AnimFkCase):
 class ExtractionFailureTest(AnimFkCase):
     """Exit 4: DayZATool left no output; its own exit code does not count."""
 
+    @slow_test
     def test_no_output_answers_4_and_names_the_source(self) -> None:
         self.put(STILL_REL, b"NOOUT" + seanim_bytes(STILL, 4))
         code, out, err = self.run_tool(self.base_args(STILL_REL))
         self.assertEqual((code, out), (4, ""))
         self.assertIn(STILL_REL, err.replace("\\", "/"))
 
+    @slow_test
     def test_an_output_with_a_failing_exit_code_still_reads(self) -> None:
         self.put(STILL_REL, b"FAIL1" + seanim_bytes(STILL, 4, notes=[(2, "mark")]))
         doc = self.ok_json(self.base_args(STILL_REL))
         self.assertEqual(doc["segments"][0]["notes"], [{"frame": 2, "name": "mark"}])
 
+    @slow_test
     def test_a_dayzatool_past_its_timeout_answers_4(self) -> None:
         self.put(STILL_REL, b"SLEEP")
         code, out, _err = self.run_tool(self.base_args(STILL_REL) + ["--timeout", "0.5"])
@@ -454,6 +470,7 @@ class CacheTest(AnimFkCase):
         return {str(p.relative_to(self.dz)): (p.stat().st_size, p.stat().st_mtime_ns)
                 for p in sorted(self.dz.rglob("*")) if p.is_file()}
 
+    @slow_test
     def test_a_second_run_reuses_every_extraction_and_dz_is_untouched(self) -> None:
         before = self._snapshot()
         first = self.ok_json(self.base_args(STILL_REL))
@@ -463,6 +480,7 @@ class CacheTest(AnimFkCase):
         self.assertEqual(first, second)
         self.assertEqual(self._snapshot(), before)
 
+    @slow_test
     def test_changed_bytes_are_extracted_again(self) -> None:
         self.ok_json(self.base_args(STILL_REL))
         self.put(STILL_REL, seanim_bytes(STILL, 4, notes=[(1, "other")]))
@@ -542,6 +560,7 @@ class WorkUnderDzTest(AnimFkCase):
         self.assertEqual(self._dz_snapshot(), before)
         self.assertEqual(self.launches(), 0)
 
+    @slow_test
     def test_a_cache_folder_that_points_into_dz_answers_2(self) -> None:
         target = self.dz / "leaked_cache"
         target.mkdir()
@@ -559,6 +578,7 @@ class WorkUnderDzTest(AnimFkCase):
         self.assertEqual(self.launches(), 0)
         self.assertFalse(any(target.iterdir()), "no cache files written through the link")
 
+    @slow_test
     def test_work_in_a_distinct_sibling_is_kept_when_relative_to_folds_case(self) -> None:
         sibling_work = self.root / "other_work"
         sibling_work.mkdir()
@@ -581,6 +601,7 @@ class WorkUnderDzTest(AnimFkCase):
 class CacheHashTest(AnimFkCase):
     """A cache entry whose bytes do not match the source key is rewritten before DayZATool runs."""
 
+    @slow_test
     def test_a_stale_cache_copy_is_rewritten_to_the_source_hash(self) -> None:
         src = (self.dz / STILL_REL).read_bytes()
         digest = hashlib.sha256(src).hexdigest()
@@ -592,6 +613,7 @@ class CacheHashTest(AnimFkCase):
         self.assertEqual(hashlib.sha256(stale.read_bytes()).digest(), hashlib.sha256(src).digest())
         self.assertEqual(doc["segments"][0]["notes"], [{"frame": 2, "name": "mark"}])
 
+    @slow_test
     def test_a_stale_copy_with_a_leftover_output_is_reextracted(self) -> None:
         src = (self.dz / STILL_REL).read_bytes()
         digest = hashlib.sha256(src).hexdigest()
@@ -639,12 +661,14 @@ class PhysicalMembershipTest(AnimFkCase):
 class FiniteOutputTest(AnimFkCase):
     """Exit 5: non-finite JSON, or an OSError while reading a cached DayZATool output."""
 
+    @slow_test
     def test_a_non_finite_channel_answers_5(self) -> None:
         rel = "anims/anm/player/actions/items/nan.anm"
         self.put(rel, seanim_bytes([("LeftHand", [(0, (float("nan"), 0.0, 0.0))], [])], 2))
         code, out, _err = self.run_tool(self.base_args(rel))
         self.assertEqual((code, out), (5, ""))
 
+    @slow_test
     def test_an_unreadable_cached_output_answers_5(self) -> None:
         self.ok_json(self.base_args(STILL_REL))
         seanim = next(self.work.rglob("still.seanim")).resolve()
@@ -666,6 +690,7 @@ class FiniteOutputTest(AnimFkCase):
 class PelvisTextTest(AnimFkCase):
     """limits and the usage doc follow the code: clip keys win when they exist."""
 
+    @slow_test
     def test_limits_and_docs_say_clip_keys_win_for_the_pelvis(self) -> None:
         doc = self.ok_json(self.base_args(STILL_REL))
         self.assertNotIn("The pelvis comes from the SEModel rest pose.", doc["limits"])

@@ -132,6 +132,7 @@ class PreconditionDocsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('args.mode == "clear"', dispatch)
         self.assertIn('s_LastError = "trace_exists"', start)
 
+    @slow_test
     def test_vehicle_release_names_stop_then_release_and_abort_dumps(self) -> None:
         description = _tool_description(self.app, "vehicle_control")
         self.assertTrue(description.startswith(LEASE_TOOL_LINE), description)
@@ -196,6 +197,7 @@ class PreconditionDocsTest(unittest.IsolatedAsyncioTestCase):
         description = _tool_description(self.app, "dayz_test_run")
         _assert_dayz_test_run_copy(self, description)
 
+    @slow_test
     async def test_dayz_test_run_cycle_survives_the_initial_catalog_cut(self) -> None:
         # fb-20260925-233943-9ccc: before a lease the catalog keeps only the
         # first _INITIAL_DESCRIPTION_LIMIT characters; the cycle must be there.
@@ -221,6 +223,7 @@ class PreconditionDocsTest(unittest.IsolatedAsyncioTestCase):
             instructions,
         )
 
+    @slow_test
     def test_copy_checker_rejects_negated_polarity_and_inverted_cycle(self) -> None:
         with self.assertRaises(AssertionError):
             _assert_vehicle_trace_copy(

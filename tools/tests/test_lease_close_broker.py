@@ -42,6 +42,7 @@ from tests.fence_helpers import (
     poll_census_query,
 )
 from tests.lease_helpers import MID, AuditSink, FakeClock, SequentialIds, _identity
+from tests._tiers import slow_test
 
 
 def _floor(
@@ -464,6 +465,7 @@ class LeaseCloseBrokerStage2aTest(unittest.TestCase):
         self.assertIn("lease_end", body)
         self.assertEqual(body["lease_end"]["outstanding"], 2)
 
+    @slow_test
     def test_k9_saturation_marks_owed_at_once(self) -> None:
         blocked = threading.Event()
         self.addCleanup(blocked.set)
@@ -597,6 +599,7 @@ class LeaseCloseBrokerStage2aTest(unittest.TestCase):
             any("close_timeout" in row["reasons"] for row in unconfirmed)
         )
 
+    @slow_test
     def test_k9_late_hook_return_owes_pending(self) -> None:
         failed_reasons = ["cleanup_failed"]
         for name, boom in (("return", False), ("raise", True)):
@@ -689,6 +692,7 @@ class LeaseCloseBrokerStage2aTest(unittest.TestCase):
         body = self.coordinator.status(self.a)["lease_end"]
         self.assertEqual(body["outstanding"], 1, "client row stays closing")
 
+    @slow_test
     def test_k9_late_hook_does_not_touch_other_round(self) -> None:
         go1 = threading.Event()
         go2 = threading.Event()
@@ -988,6 +992,7 @@ class LeaseCloseBrokerStage2aTest(unittest.TestCase):
                         self._owed(), [("server", ["player_move_floor_unapplied"])]
                     )
 
+    @slow_test
     def test_k11_wait_wakes_at_bound(self) -> None:
         # The hook never reports, so the rows stay pending. On the fake
         # clock B's acquire queues whatever the scheduling, and its wait
@@ -1033,6 +1038,7 @@ class LeaseCloseBrokerStage2aTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("lease_end_unconfirmed", payload.get("cleanup_degraded", []))
 
+    @slow_test
     def test_k11_deadline_crosses_inside_call(self) -> None:
         granted = 0
         for k in range(1, 41):
@@ -1145,6 +1151,7 @@ class LeaseCloseBrokerStage2aTest(unittest.TestCase):
             self.coordinator.status(self.a)["lease_end"]["outstanding"], 0
         )
 
+    @slow_test
     def test_k11_status_photo_holds_when_the_deadline_crosses(self) -> None:
         # Status expires the rows and builds its lease_end fields and
         # claimable from one clock reading, so a deadline that crosses inside

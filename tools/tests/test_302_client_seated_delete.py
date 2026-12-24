@@ -15,6 +15,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from dayz_mcp import loopback, server
 from tests.fence_helpers import bind_both_peers
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 class ClientSeatedDeleteTest(unittest.IsolatedAsyncioTestCase):
@@ -80,6 +81,7 @@ class ClientSeatedDeleteTest(unittest.IsolatedAsyncioTestCase):
                         ("object_delete", {"object_id": 7}, "server", 2.0),
                     ])
 
+    @slow_test
     async def test_unreadable_telemetry_payload_never_sends_delete(self) -> None:
         for telemetry in (None, {}, {"ok": 0}, "unreadable", [], False, 0):
             with self.subTest(telemetry=telemetry):
@@ -101,6 +103,7 @@ class ClientSeatedDeleteTest(unittest.IsolatedAsyncioTestCase):
                     self._assert_unverified(await self._delete())
                 call.assert_awaited_once_with("vehicle_telemetry", {}, "client", 2.0)
 
+    @slow_test
     async def test_non_boolean_authority_never_sends_delete(self) -> None:
         for authority in (1.0, 0.0, None, "false", "true", "0", "1", "", [], {}, -1, 2):
             for seated in (0, 1):
@@ -148,6 +151,7 @@ class ClientSeatedDeleteTest(unittest.IsolatedAsyncioTestCase):
                     self._assert_unverified(await self._delete())
                 call.assert_not_awaited()
 
+    @slow_test
     async def test_status_error_never_probes_or_deletes(self) -> None:
         self.runtime.bridge_status_payload.side_effect = RuntimeError("status unreadable")
         reply = {"ok": 1, "object_id": 7, "deleted": 1}
@@ -155,6 +159,7 @@ class ClientSeatedDeleteTest(unittest.IsolatedAsyncioTestCase):
             self._assert_unverified(await self._delete())
         call.assert_not_awaited()
 
+    @slow_test
     async def test_telemetry_transport_error_never_sends_delete(self) -> None:
         with patch.object(self.runtime, "call_bridge",
                           new=AsyncMock(side_effect=ToolError("client_timeout"))) as call:
@@ -162,6 +167,7 @@ class ClientSeatedDeleteTest(unittest.IsolatedAsyncioTestCase):
                 await self._delete()
         call.assert_awaited_once_with("vehicle_telemetry", {}, "client", 2.0)
 
+    @slow_test
     async def test_invalid_id_never_probes_or_deletes(self) -> None:
         with patch.object(self.runtime, "call_bridge", new=AsyncMock()) as call:
             with self.assertRaises(ToolError):
@@ -195,6 +201,7 @@ class LiveClientSeatedDeleteTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["deleted"], 0)
         self.assertIn("live", result["hint"])
 
+    @slow_test
     async def test_live_admin_policy_is_preserved_without_forbidden_precheck(self) -> None:
         state = loopback.ServerState(
             "test-key", live_profile=True, live_admin_enabled=True
@@ -227,6 +234,7 @@ class LiveClientSeatedDeleteTest(unittest.IsolatedAsyncioTestCase):
                     self._assert_unverified(await self._delete(app, object_id), object_id)
             call.assert_not_awaited()
 
+    @slow_test
     async def test_live_status_never_certifies_an_empty_client_seat(self) -> None:
         app, runtime = server.build_app(server.ServerConfig(
             key="test-key", port=0, live_profile=True, live_admin_enabled=True,

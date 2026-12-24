@@ -56,6 +56,7 @@ from tests.process_lifecycle_helpers import (
     process,
     snapshot,
 )
+from tests._tiers import slow_test
 
 
 OWN = registration_name(None)
@@ -866,6 +867,7 @@ class ForeignHolderToolTest(unittest.IsolatedAsyncioTestCase):
         execute.assert_awaited_once()
         return payload
 
+    @slow_test
     async def test_dayz_test_run_refusal_names_the_holder(self) -> None:
         payload = await self._refused(_foreign_box())
         self.assertEqual(payload["error_code"], "active_run_exists")
@@ -878,6 +880,7 @@ class ForeignHolderToolTest(unittest.IsolatedAsyncioTestCase):
             + FOREIGN_HOLDER_HINT.format(instance=OTHER),
         )
 
+    @slow_test
     async def test_without_a_holder_the_refusal_is_as_before(self) -> None:
         named = await self._refused(_foreign_box())
         plain = await self._refused(_without(_foreign_box(), "foreign_holder"))
@@ -891,6 +894,7 @@ class ForeignHolderToolTest(unittest.IsolatedAsyncioTestCase):
         named["hint"] = plain["hint"]
         self.assertEqual(named, plain)
 
+    @slow_test
     async def test_a_queued_wait_that_ends_names_the_holder(self) -> None:
         runtime, app = _build()
         box = _foreign_box()
@@ -923,6 +927,7 @@ class ForeignHolderToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["queue_offer"]["foreign_holder"], HOLDER)
         self.assertEqual(payload["queue_offer"]["retry"]["on_busy"], "queue")
 
+    @slow_test
     async def test_session_status_shows_the_holder_and_its_offer(self) -> None:
         runtime, app = _build()
         status = AsyncMock(return_value=_status_payload(_foreign_box()))

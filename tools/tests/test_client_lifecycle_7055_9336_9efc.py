@@ -44,6 +44,7 @@ from tests.lifecycle_helpers import HASH_A, HASH_B, Sequence, stamp_launcher
 from tests.mcp_helpers import _content_json
 from tests.process_lifecycle_helpers import AuditSink, FakeGuard, FakeLauncher, process, snapshot
 from tests.steam_helpers import FakeSteamGate
+from tests._tiers import slow_test
 
 
 _RUN = "11111111-1111-4111-8111-111111111111"
@@ -290,6 +291,7 @@ class ClientExtensionAdmissionTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.harness = _Harness()
 
+    @slow_test
     async def test_released_launcher_client_extension_does_not_stop(self) -> None:
         # Fails on unmodified code: takeover_required is returned before execute.
         result = await self.harness.call(
@@ -305,6 +307,7 @@ class ClientExtensionAdmissionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.harness.executed[0]["run_id"], _RUN)
         self.assertIsNone(result.get("evicted_run_id"))
 
+    @slow_test
     async def test_fresh_all_mode_stays_takeover_gated(self) -> None:
         result = await self.harness.call(
             {
@@ -324,6 +327,7 @@ class ClientExtensionAdmissionTest(unittest.IsolatedAsyncioTestCase):
             _RUN,
         )
 
+    @slow_test
     async def test_foreign_launcher_is_not_admitted(self) -> None:
         result = await self.harness.call(
             {
@@ -344,6 +348,7 @@ class ClientExtensionAdmissionTest(unittest.IsolatedAsyncioTestCase):
         self.harness.stop.assert_not_awaited()
         self.assertEqual(result.get("error_code"), "run_protected")
 
+    @slow_test
     async def test_wrong_project_and_wrong_run_stay_gated(self) -> None:
         wrong_project = await self.harness.call(
             {
@@ -363,6 +368,7 @@ class ClientExtensionAdmissionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.harness.executed, [])
         self.harness.stop.assert_not_awaited()
 
+    @slow_test
     async def test_daemon_restart_forgets_the_launcher(self) -> None:
         result = await self.harness.call(
             {
@@ -373,6 +379,7 @@ class ClientExtensionAdmissionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.harness.executed, [])
         self.assertEqual(result.get("error_code"), "run_protected")
 
+    @slow_test
     async def test_prefix_selects_the_path_and_does_not_authorise(self) -> None:
         prefix = self.harness.session[:12]
         other = ClientIdentity(
@@ -398,6 +405,7 @@ class ClientExtensionAdmissionTest(unittest.IsolatedAsyncioTestCase):
         finally:
             life.close()
 
+    @slow_test
     async def test_starting_stopping_unreconciled_do_not_replace(self) -> None:
         for state in ("STARTING", "STOPPING", "UNRECONCILED"):
             with self.subTest(state=state):
@@ -412,6 +420,7 @@ class ClientExtensionAdmissionTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.get("error_code"), "run_not_extensible")
                 self.assertEqual(len(self.harness.executed), 1)
 
+    @slow_test
     async def test_unknown_liveness_and_healthy_client_do_not_replace(self) -> None:
         unknown = await self.harness.call(
             {
@@ -436,6 +445,7 @@ class ClientExtensionAdmissionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(healthy.get("error_code"), CLIENT_ALREADY_POLLING)
         self.harness.stop.assert_not_awaited()
 
+    @slow_test
     async def test_queue_and_immediate_both_reach_extension(self) -> None:
         for on_busy, wait_s in (("fail", 0.0), ("fail", 0.02), ("queue", 0.2)):
             with self.subTest(on_busy=on_busy, wait_s=wait_s):
@@ -452,6 +462,7 @@ class ClientExtensionAdmissionTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.harness.executed), 1)
         self.harness.stop.assert_not_awaited()
 
+    @slow_test
     async def test_status_change_between_admission_and_extension_refuses(self) -> None:
         changed = self.harness.extension(state="STOPPING")
         result = await self.harness.call(
@@ -471,6 +482,7 @@ class ClientExtensionAdmissionTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(polling.get("error_code"), CLIENT_ALREADY_POLLING)
 
+    @slow_test
     async def test_another_run_foreign_and_unknown_scan_stay_blocked(self) -> None:
         other = self.harness.box()
         other["runs"].append(

@@ -24,6 +24,7 @@ from dayz_mcp.session_coordination import (
 from tests._addon_paths import addon_root
 from dayz_mcp.peer_liveness import PEER_STALE_S
 from tests.fence_helpers import INST_SERVER, PID_SERVER, bound_queue
+from tests._tiers import slow_test
 
 
 BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
@@ -100,6 +101,7 @@ class PlayerKillSchemaTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(tool.parameters.get("additionalProperties"), False)
         self.assertIn("player_kill", server._CLOSED_SCHEMA_TOOLS)
 
+    @slow_test
     async def test_wire_is_uid_only(self) -> None:
         self.assertEqual(
             await self._forwarded({"uid": UID}),
@@ -110,6 +112,7 @@ class PlayerKillSchemaTest(unittest.IsolatedAsyncioTestCase):
             ("player_kill", {"uid": UID}, "server", 4.0),
         )
 
+    @slow_test
     async def test_empty_uid_and_unknown_keys_are_rejected(self) -> None:
         for arguments, part in (
             ({}, "uid"),

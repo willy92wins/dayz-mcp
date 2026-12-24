@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 from tests._addon_paths import addon_root
 from dayz_mcp import loopback, server
 from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_lease
+from tests._tiers import slow_test
 
 
 COMMAND = "object_anim"
@@ -154,6 +155,7 @@ class ObjectAnimAppToolTest(unittest.IsolatedAsyncioTestCase):
                 COMMAND, {"source": "Doors1", "object_id": 7}, "server", 1.0
             )
 
+    @slow_test
     async def test_description_states_same_tick_reread_read_hold_and_doors(self) -> None:
         app, _runtime = server.build_app(
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)

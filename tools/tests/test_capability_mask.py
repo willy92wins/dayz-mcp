@@ -35,6 +35,7 @@ from tests._addon_paths import addon_root
 from tests.bridge_client_capabilities_helpers import dispatch_census as client_dispatch_census
 from tests.fence_helpers import INST_CLIENT, INST_SERVER, PID_CLIENT, PID_SERVER, bind_both_peers
 from tests.poll_harness_helpers import _bridge_harness, _dispatch_branches
+from tests._tiers import slow_test
 
 MISSION = addon_root() / "scripts" / "5_Mission"
 NAME_RE = re.compile(r"\A[a-z][a-z0-9_]{0,63}\Z")
@@ -191,6 +192,7 @@ def _translated_poll_names(test: unittest.TestCase, filename: str, source: str, 
 class AppendRetireRegressionTest(unittest.TestCase):
     """Append/retire variants: set ties accept them; numbering stays in T1b/T4."""
 
+    @slow_test
     def test_append_client_new_verb_is_accepted(self) -> None:
         source = (MISSION / "MCPClientBridge.c").read_text(encoding="utf-8")
         branch = (

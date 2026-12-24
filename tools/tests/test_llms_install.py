@@ -13,6 +13,7 @@ import re
 import tomllib
 import unittest
 from pathlib import Path
+from tests._tiers import slow_test
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -824,6 +825,7 @@ class LlmsInstallDocsTest(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._assert_register_precheck_docs(mutated, doc_name)
 
+    @slow_test
     def test_documented_release_assets_return_http_200(self) -> None:
         """Every concrete GitHub release asset URL in the user guides must exist.
 

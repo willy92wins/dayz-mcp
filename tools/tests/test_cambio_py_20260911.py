@@ -14,6 +14,7 @@ from dayz_mcp.client_steam_bootstrap import (
     snapshot_client_dumps,
 )
 from dayz_mcp.server_freshness import schema_signal as freshness_schema_signal
+from tests._tiers import slow_test
 
 _WINDOWS = sys.platform == "win32"
 
@@ -196,6 +197,7 @@ class PublicSurfaceWindowsTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIn(f"0..{self.server.WAIT_FOR_LOOKBACK_MAX}", str(ctx.exception))
 
+    @slow_test
     async def test_world_tools_publish_in_game_effect_boundary(self) -> None:
         tools = {tool.name: tool for tool in await self.app.list_tools()}
         self.assertIn("in_game_required", tools["world_time_set"].description)
@@ -213,6 +215,7 @@ class PublicSurfaceWindowsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("root", props)
         self.assertIn("bubble", props)
 
+    @slow_test
     def test_compact_result_publishes_the_diagnosis(self) -> None:
         from dayz_mcp import dayz_test_tool
 
@@ -269,6 +272,7 @@ class PublicSurfaceWindowsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["client_death_diagnosis"], "steam_bootstrap")
         self.assertEqual(payload["steam_startup"], "observed")
 
+    @slow_test
     def test_compact_result_ignores_an_older_runs_dump(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             profile_dir = Path(tmp_dir)

@@ -26,6 +26,7 @@ import unittest
 import mcp_capture
 from dayz_mcp.server import ServerConfig, build_app
 from tests._addon_paths import addon_root
+from tests._tiers import slow_test
 
 
 BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPClientBridge.c"
@@ -396,6 +397,7 @@ class RenderFrozenRuleDescriptionTest(unittest.IsolatedAsyncioTestCase):
         self.tools = {tool.name: tool for tool in await app.list_tools()}
         self.eps = f"{mcp_capture.RENDER_FROZEN_DELTA_EPS:g}"
 
+    @slow_test
     def test_capture_screenshot_states_the_delta_rule(self) -> None:
         description = self.tools["capture_screenshot"].description or ""
         self.assertIn(f"max_adjacent_delta below {self.eps} is a frozen-render signal", description)

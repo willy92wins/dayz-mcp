@@ -43,6 +43,7 @@ from tests.enforce_subset_helpers import (
 from tests.client_helpers import _fixture_client_runtime
 from tests.fence_helpers import INST_CLIENT, INST_SERVER, PID_SERVER, bound_queue
 from tests.xai_helpers import GOOD_XAI, _WireString, _base_commands, wire_caps, xai_wire
+from tests._tiers import slow_test
 
 SPAWN = "ai_group_spawn"
 RELEASE = "ai_group_release"
@@ -130,6 +131,7 @@ class AIGroupSpawnToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(re.fullmatch(r"[0-9a-f]{32}", args["spawn_token"]))
                 self.assertEqual(args["waypoints"], [])
 
+    @slow_test
     async def test_o3_waypoint_coordinates_reject_non_wire_numbers_and_forward_finite_floats(
         self,
     ) -> None:
@@ -223,6 +225,7 @@ class AIGroupSpawnExpansionUnavailableToolTest(unittest.IsolatedAsyncioTestCase)
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
         )
 
+    @slow_test
     async def test_broker_expansion_unavailable_reaches_the_agent_with_its_detail(self) -> None:
         for detail in (
             "adapter_not_loaded",
@@ -245,6 +248,7 @@ class AIGroupSpawnExpansionUnavailableToolTest(unittest.IsolatedAsyncioTestCase)
                 self.assertIn(f"detail={detail}", text)
                 self.assertNotIn("remote_error", text)
 
+    @slow_test
     async def test_unknown_code_and_unknown_detail_at_the_tool(self) -> None:
         cases = (
             ({"error": "arbitrary_remote_text", "detail": "adapter_not_loaded"}, "remote_error"),
@@ -372,6 +376,7 @@ class AIGroupSpawnBadArgsDetailToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("args_read=faction=Nope count=2", text)
         self.assertIn("created=false", text)
 
+    @slow_test
     async def test_pos_ai_limit_reached_carries_living_limit_and_created(self) -> None:
         result = _adapter_spawn_refusal("", [], error="ai_limit_reached")
         text = await self._refusal_text(result)
@@ -380,6 +385,7 @@ class AIGroupSpawnBadArgsDetailToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("limit=24", text)
         self.assertIn("created=false", text)
 
+    @slow_test
     async def test_pos_enforce_created_zero_and_one_carry(self) -> None:
         # Mutant killed: created accepted only as a Python bool (the
         # pre-fix isinstance(created, bool)). Enforce serializes its
@@ -422,6 +428,7 @@ class AIGroupSpawnBadArgsDetailToolTest(unittest.IsolatedAsyncioTestCase):
         timeout["ai_group"]["created"] = 0
         self.assertEqual(str(server._bridge_error(timeout, SPAWN)), "timeout")
 
+    @slow_test
     async def test_neg_unlisted_field_and_values_do_not_cross(self) -> None:
         result = _adapter_spawn_refusal("secret_field", ["West", "C:\\host\\secret"])
         result["ai_group"]["args_read"]["faction"] = "Nope; rm -rf"
@@ -439,6 +446,7 @@ class AIGroupSpawnBadArgsDetailToolTest(unittest.IsolatedAsyncioTestCase):
         timeout = _adapter_spawn_refusal("", [], error="timeout")
         self.assertEqual(str(server._bridge_error(timeout, SPAWN)), "timeout")
 
+    @slow_test
     async def test_neg_bad_args_does_not_carry_living_or_limit(self) -> None:
         # The adapter serializes living=0 and limit=0 on every refusal
         # (MCPAIGroup ints, MCPExpansionAI.c:44-45); only ai_limit_reached
@@ -463,6 +471,7 @@ class AIGroupSpawnBadArgsDetailToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("waypoints=", text)
         self.assertIn("args_read=count=2", text)
 
+    @slow_test
     async def test_neg_bad_args_without_ai_group_stays_bare(self) -> None:
         text = await self._refusal_text({"ok": 0, "error": "bad_args"})
         self.assertTrue(text.rstrip().endswith("bad_args"), text)

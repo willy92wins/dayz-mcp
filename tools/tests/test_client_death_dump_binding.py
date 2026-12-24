@@ -42,6 +42,7 @@ from tests.dayz_test_tool_helpers import (
     _policy,
     _sealed,
     _terminal,
+    no_server_boot_wait,
 )
 
 
@@ -384,6 +385,7 @@ class LateDeathEndToEndTest(unittest.IsolatedAsyncioTestCase):
     RUN_ID = "12345678-1234-4234-8234-1234567890ab"
 
     def setUp(self) -> None:
+        no_server_boot_wait(self)
         self.registry = ClientDumpRegistry()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -31,6 +31,7 @@ from dayz_mcp import doctor, lifecycle_cli
 from dayz_mcp.daemon_contract import build_daemon_argv
 from _session_coordination import e2e_agent_sessions as e2e_gate
 from _session_coordination.isolated_daemon import IsolatedDaemon
+from tests._tiers import slow_test
 
 
 class H8DistributedGateTests(unittest.TestCase):
@@ -623,6 +624,7 @@ class GateCliAndIsolationTests(unittest.TestCase):
         self.assertEqual(result["stopped_run_ids"], ["run-own"])
         self.assertNotIn("run-foreign", [run_id for _command, run_id in calls])
 
+    @slow_test
     def test_identity_must_belong_to_a_child_of_the_proxy(self) -> None:
         child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
         try:
@@ -718,6 +720,7 @@ class GateCliAndIsolationTests(unittest.TestCase):
         self.assertEqual(process.terminate.call_count, 2)
         self.assertFalse(iso.work_dir.exists())
 
+    @slow_test
     @unittest.skipUnless(sys.platform == "win32", "process handles are Windows only")
     def test_kill_refuses_a_process_that_is_not_the_proxy(self) -> None:
         launched = datetime.now(timezone.utc)

@@ -2163,6 +2163,7 @@ class ReleasingBudgetTest(unittest.TestCase):
         granted = coordinator.wait(IDENTITY_B, ticket["ticket"], 0.0)
         self.assertEqual((granted[0], granted[1]["status"]), (200, "active"))
 
+    @slow_test
     def test_started_timeout_and_finished_audits_cannot_hold_fifo_past_budget(self) -> None:
         for blocked_event in (
             "session_release_started",

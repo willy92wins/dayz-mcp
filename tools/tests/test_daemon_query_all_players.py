@@ -15,6 +15,7 @@ if str(_TOOLS_DIR) not in sys.path:
 from dayz_mcp import loopback, result_prune, server
 from tests._addon_paths import addon_root
 from tests.fence_helpers import announced_capabilities
+from tests._tiers import slow_test
 
 
 class _ResultState:
@@ -126,6 +127,7 @@ class QueryAllPlayersToolTest(unittest.IsolatedAsyncioTestCase):
             ["query_player_state", "bridge_status"],
         )
 
+    @slow_test
     async def test_wrapper_treats_empty_players_as_success(self) -> None:
         body = {"ok": 1, "players": []}
         _content, structured = await self._call_tool(body)
@@ -159,6 +161,7 @@ class ServerClockToolTest(unittest.IsolatedAsyncioTestCase):
         self.app = app
         return await app.call_tool("query_all_players", dict(args or {}))
 
+    @slow_test
     async def test_presence_clock_and_id_arrive_in_the_same_result(self) -> None:
         body = {
             "ok": 1,
@@ -189,6 +192,7 @@ class ServerClockToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(structured["server_time_ms"], 42)
         self.assertEqual(structured["server_id"], 7)
 
+    @slow_test
     async def test_a_bridge_without_the_clock_invents_neither_key(self) -> None:
         # A PBO older than this release knows the verb but not the two fields:
         # the tool must answer without them, never with a fabricated 0 or "".

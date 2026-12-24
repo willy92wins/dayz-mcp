@@ -15,6 +15,7 @@ if str(_TOOLS) not in sys.path:
 
 from dayz_mcp import box_turn, shared_box_queue as queue
 from tests.box_turn_helpers import QUEUE, Wait
+from tests._tiers import slow_test
 
 RAN = (7, {"box_turn": "ran", "exit": 7})
 
@@ -96,6 +97,7 @@ class Hold(Wait):
 
 
 class TheQueueFails(unittest.TestCase):
+    @slow_test
     def test_the_command_ends_by_itself_and_its_code_is_the_answer(self) -> None:
         for what, (_read, fail) in QUEUE.items():
             for start in (0.0, 3.0):
@@ -104,6 +106,7 @@ class TheQueueFails(unittest.TestCase):
                     self.assertEqual(hold.run(), RAN)
                     self.assertFalse(hold.command.stopped)
 
+    @slow_test
     def test_the_claim_is_refreshed_again_and_belongs_to_the_command(self) -> None:
         # A claim of a wrapper that is killed would leave a free box under a command that is still alive.
         for what, (_read, fail) in QUEUE.items():
@@ -163,6 +166,7 @@ class TheQueueDropsTheClaim(unittest.TestCase):
             self.assertEqual(hold.owners, [Command.pid, Command.pid])
             self.assertEqual(hold.entries(), [])
 
+    @slow_test
     def test_it_is_one_turn_also_when_the_queue_fails_while_it_is_taken_again(self) -> None:
         for what, (_read, fail) in QUEUE.items():
             with self.subTest(what), Hold() as hold:
@@ -243,6 +247,7 @@ class TheQueueDropsTheClaim(unittest.TestCase):
 
 
 class ARealCommand(unittest.TestCase):
+    @slow_test
     def test_it_does_its_cleanup_while_the_queue_cannot_be_written(self) -> None:
         code = "import pathlib, sys, time\ntime.sleep(2)\npathlib.Path(sys.argv[1]).write_text('clean')\nsys.exit(7)\n"
         with Wait() as wait:

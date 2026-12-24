@@ -56,7 +56,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
-# A @slow_test is most of a full run (_tiers.py: a few hundred of them are the
+# A @slow_test is most of a full run (_tiers.py: the marked tests are the
 # bulk of the time). 30 makes one of them outweigh a batch of fast tests so
 # the heavy modules land on different shards. The count is the decorator in
 # the source, including a class decorator over that class's test methods.

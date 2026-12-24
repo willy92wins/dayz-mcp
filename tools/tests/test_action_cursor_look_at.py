@@ -35,6 +35,7 @@ from dayz_mcp.session_coordination import command_requires_lease
 from mcp.server.fastmcp.exceptions import ToolError
 
 from dayz_mcp.tool_args import _timeout
+from tests._tiers import slow_test
 
 FENCE = ("run-a", "gen-1", "abcd1234", "abcd1234")
 
@@ -923,6 +924,7 @@ class BrokerFenceTests(unittest.IsolatedAsyncioTestCase):
             await look_task
         self.assertEqual(str(look_error.exception), "snapshot_invalidated")
 
+    @slow_test
     async def test_broker_cancel_queues_one_look_at_release(self) -> None:
         from tests.fence_helpers import INST_CLIENT, INST_SERVER, PID_CLIENT, PID_SERVER
         from tests.broker_binding_helpers import ProbeLifecycle as _Lifecycle

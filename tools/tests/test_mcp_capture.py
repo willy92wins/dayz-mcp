@@ -303,6 +303,7 @@ class MCPCaptureTest(unittest.TestCase):
             mcp_capture.grab_stable_frame(frames=1, process_name="__DayZ_MCP_missing_window__")
         self.assertEqual(run.call_args.kwargs["timeout_s"], 8.0)
 
+    @slow_test
     def test_capture_start_timeout_is_not_a_capture_timeout(self) -> None:
         # No start line and the process is still running: powershell never
         # reported that Add-Type finished. That is not a hung grab.

@@ -278,6 +278,7 @@ class DocsTest(unittest.TestCase):
             with self.subTest(word=word):
                 self.assertIn(word, paragraph)
 
+    @slow_test
     def test_the_tool_description_names_mod_fingerprints(self) -> None:
         config = ServerConfig(mode="client", key="k", port=12345, client_platform="codex", log_sink=lambda _m: None)
         with patch.object(server, "ClientRuntime", return_value=_fixture_client_runtime(config)):

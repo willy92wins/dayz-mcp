@@ -26,6 +26,7 @@ if str(_TOOLS_DIR) not in sys.path:
 from dayz_mcp.bridge_errors import _bridge_error
 from dayz_mcp.server import ServerConfig, ToolError, build_app
 from tests.mcp_helpers import _assert_tool_error, _content_json
+from tests._tiers import slow_test
 
 SERVER = _TOOLS_DIR / "dayz_mcp" / "server.py"
 
@@ -69,6 +70,7 @@ class CameraSetFovAppliedTest(unittest.IsolatedAsyncioTestCase):
 
         return patch.object(self.runtime, "call_bridge", call_bridge)
 
+    @slow_test
     async def test_983a_camera_set_echoes_positive_fov(self) -> None:
         # Every cam_mode reaches SetFOV through the same validated value
         # (args["fov"], MCPClientBridge.c:6852), so the echo is that value in
@@ -165,6 +167,7 @@ class CameraSetFovAppliedTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["ok"])
             self.assertNotIn("fov_applied", result)
 
+    @slow_test
     def test_983a_description_scopes_measured_default(self) -> None:
         source = SERVER.read_text(encoding="utf-8")
         start = source.index('"Requires a lease (session_acquire_wait). Set the client camera "')

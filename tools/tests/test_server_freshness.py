@@ -220,6 +220,7 @@ class ServerFreshnessTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.marker(result)["unreadable"], [_MODULE])
         self.assertEqual(self.marker(await self.call())["stale"], [_MODULE])
 
+    @slow_test
     async def test_unreadable_initial_snapshot_never_becomes_false_fresh(self) -> None:
         with self.deny_source_read():
             watch = ServerSourceWatch(loaded_source_files())
@@ -293,6 +294,7 @@ class ServerFreshnessTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("unexpected arguments", result.content[0].text)
         self.assertEqual(self.marker(result)["status"], "stale")
 
+    @slow_test
     async def test_image_and_existing_content_are_preserved(self) -> None:
         @self.app.tool()
         async def s3_picture():
@@ -335,6 +337,7 @@ class ServerFreshnessTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.meta["fixture"], "retained")
         self.marker(result)
 
+    @slow_test
     async def test_loaded_watch_covers_registered_implementations_and_helpers(self) -> None:
         files = loaded_source_files()
         for name in (
@@ -347,6 +350,7 @@ class ServerFreshnessTest(unittest.IsolatedAsyncioTestCase):
         for tool in self.app._tool_manager.list_tools():
             self.assertIn(tool.fn.__module__, files)
 
+    @slow_test
     async def test_empty_watch_is_unknown(self) -> None:
         with patch("dayz_mcp.server_freshness.loaded_source_files", return_value={}):
             snapshot = ServerSourceWatch({}).snapshot()
@@ -443,6 +447,7 @@ class ServerFreshnessTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(adapter.load_runner(), loaded)
                 self.assertEqual(self.marker(result)["stale"], ["dayz_playbook_runner"])
 
+    @slow_test
     async def test_named_runner_is_watched_through_a_drive_alias(self) -> None:
         runner = server.playbook_tool_mod.load_runner()
         with patch.object(runner, "__file__", r"Q:\alias\playbooks\runner.py"):

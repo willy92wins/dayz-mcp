@@ -180,6 +180,7 @@ class ToolPackCliTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(names, LOCAL8B_NAMES)
         self.assertEqual(len(names), 15)
 
+    @slow_test
     async def test_parsed_default_build_keeps_object_inspect(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             config = server.parse_args(["--keyfile", "dummy.key"])

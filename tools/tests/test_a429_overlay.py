@@ -156,6 +156,7 @@ class A429ClientOverlayTest(unittest.IsolatedAsyncioTestCase):
     async def _bridge_status(self) -> dict:
         return _content_json(await self.app.call_tool("bridge_status", {}))
 
+    @slow_test
     async def test_p1_n1_fresh_has_null_tools_remediation(self) -> None:
         with patch.object(server._SERVER_SOURCES, "snapshot", return_value=dict(_FRESH_MODULES)):
             status = await self._bridge_status()
@@ -177,6 +178,7 @@ class A429ClientOverlayTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("stale_client", remediation["applies_when"])
         self.assertIsNone(status["daemon_source_remediation"])
 
+    @slow_test
     async def test_unknown_signal_is_object_not_legacy_string(self) -> None:
         unknown = {
             **_FRESH_MODULES,
@@ -193,6 +195,7 @@ class A429ClientOverlayTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("unknown", remediation["applies_when"])
         self.assertIsNone(status["daemon_source_remediation"])
 
+    @slow_test
     async def test_n2_daemon_stale_does_not_use_reopen_mcp_client(self) -> None:
         self.runtime.bridge_status_payload = AsyncMock(
             return_value={
@@ -229,6 +232,7 @@ class A429ClientOverlayTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(result["blocked_on"])
 
+    @slow_test
     async def test_n4_multiple_idle_runs_are_not_adoptable(self) -> None:
         result = await self._session_status(
             _status_payload(
@@ -259,6 +263,7 @@ class A429ClientOverlayTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(result["blocked_on"], BOX_BLOCKED_ON)
         self.assertNotEqual(result["blocked_on"], ADOPT_BLOCKED_ON)
 
+    @slow_test
     async def test_p6_status_tools_do_not_spawn_or_kill(self) -> None:
         from contextlib import ExitStack
 

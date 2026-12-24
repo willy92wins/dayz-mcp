@@ -30,6 +30,7 @@ from tests.dayz_test_tool_helpers import (
     _policy,
     _sealed,
     _terminal,
+    no_server_boot_wait,
 )
 from tests._tiers import slow_test
 
@@ -160,6 +161,7 @@ class ModeAuthorityDerivationTest(unittest.TestCase):
 
 class ModeAuthorityExecutionTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
+        no_server_boot_wait(self)
         self.steam_calls = 0
 
         def steam() -> steam_preflight.SteamSessionResult:
@@ -412,6 +414,7 @@ class ModeContractM19Test(unittest.IsolatedAsyncioTestCase):
     """
 
     def setUp(self) -> None:
+        no_server_boot_wait(self)
         patcher = patch.object(
             dayz_test_tool,
             "evaluate_steam_session",

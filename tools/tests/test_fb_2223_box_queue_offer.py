@@ -313,6 +313,7 @@ def _status_payload(*, occupied: bool, queue=None, runs=None) -> dict[str, objec
 
 
 class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_fb_2223_fail_busy_run_carries_offer_without_fifo(self) -> None:
         runtime, app = _build()
         box = _busy_box(
@@ -347,6 +348,7 @@ class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(offer["waiters"], 1)
         self.assertEqual(offer["occupant"]["run_id"], "runOther01")
 
+    @slow_test
     async def test_fb_2223_foreign_occupant_mods_are_whitelisted(self) -> None:
         box = _busy_box(
             runs=[],
@@ -511,6 +513,7 @@ class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
             [runtime_b.identity.session_id, runtime_c.identity.session_id],
         )
 
+    @slow_test
     async def test_fb_2223_queue_cancel_leaves_ticket_and_empty_fifo(self) -> None:
         runtime, app = _build()
         harness = _BoxHarness(runs=[_run_row()])
@@ -546,6 +549,7 @@ class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(harness.coordinator.box_queue_public(), [])
         self.assertTrue(harness.done)
 
+    @slow_test
     async def test_fb_2223_queue_adoptable_idle_fails_at_once_without_fifo(self) -> None:
         runtime, app = _build()
         box = _busy_box(
@@ -984,6 +988,7 @@ class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
             [runtime_b.identity.session_id, runtime_c.identity.session_id],
         )
 
+    @slow_test
     async def test_2223_r2_own_run_ends_the_wait(self) -> None:
         runtime, app = _build()
         box = _busy_box(
@@ -1030,6 +1035,7 @@ class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(retry, dict)
         self.assertNotEqual(retry.get("on_busy"), "queue")
 
+    @slow_test
     async def test_2223_r2_port_in_use_foreign_after_a_wait_has_no_offer(self) -> None:
         runtime, app = _build()
         harness = _BoxHarness(runs=[_run_row()], foreign_ports=[2302])
@@ -1062,6 +1068,7 @@ class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(harness.coordinator.box_queue_public(), [])
         self.assertFalse(harness.done)
 
+    @slow_test
     async def test_2223_r2_non_string_queue_session_does_not_break_status(self) -> None:
         runtime, app = _build()
         public = runtime.identity.session_id[:12]
@@ -1083,6 +1090,7 @@ class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
             _fail_product(self, exc)
         self.assertEqual(result["box"]["queue_position"], 3)
 
+    @slow_test
     async def test_fb_2223_stale_ownerless_idle_ends_queue_with_adopt(self) -> None:
         # Age alone no longer adopts. use_state idle at the old 120 s mark
         # stays protected; a short wait times out with an offer.
@@ -1233,6 +1241,7 @@ class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(harness.coordinator.box_is_claimed())
         self.assertTrue(harness.done)
 
+    @slow_test
     async def test_2223_r3_sibling_release_keeps_the_head_claim(self) -> None:
         config = _config()
         runtime = _fixture_client_runtime(config)
@@ -1366,6 +1375,7 @@ class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
         box_status.assert_not_awaited()
         self.assertEqual(payload.get("reason"), "own_run")
 
+    @slow_test
     async def test_2223_release_reaches_the_daemon_when_the_lock_is_free(self) -> None:
         runtime, _app = _build()
         harness = _BoxHarness(runs=[_run_row()])
@@ -1379,6 +1389,7 @@ class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(harness.coordinator.box_queue_public(), [])
         self.assertEqual(harness.done, [ticket])
 
+    @slow_test
     async def test_2223_r3b_test_run_without_a_ticket_releases_nothing(self) -> None:
         runtime, app = _build()
         harness = _BoxHarness(runs=[_run_row()])
@@ -1565,6 +1576,7 @@ class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(succeeded), 1)
 
+    @slow_test
     async def test_2223_r4_queue_wait_ends_on_a_foreign_port(self) -> None:
         runtime, app = _build()
         harness = _BoxHarness(runs=[_run_row()], foreign_ports=[2302])
@@ -1596,6 +1608,7 @@ class Fb2223BoxQueueOfferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(harness.coordinator.box_queue_public(), [])
         self.assertFalse(harness.done)
 
+    @slow_test
     async def test_head_claim_returns_ok_and_launches(self) -> None:
         runtime, app = _build()
         harness = _BoxHarness(occupied=False, runs=[])
@@ -1653,6 +1666,7 @@ class _DayzExitsPortStaysHeld(_BoxHarness):
 class Fb88feForeignDayzQueueTest(unittest.IsolatedAsyncioTestCase):
     """fb-20261026-203149-88fe: a port held while a foreign DayZ occupies the box."""
 
+    @slow_test
     async def test_on_busy_queue_waits_for_the_foreign_dayz_then_launches(self) -> None:
         runtime, app = _build()
         harness = _ExitsAfterTheFirstWait(
@@ -1686,6 +1700,7 @@ class Fb88feForeignDayzQueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.get("status"), "succeeded")
         self.assertEqual(payload.get("run_id"), _LAUNCH_OK["run_id"])
 
+    @slow_test
     async def test_on_busy_queue_ends_when_the_box_frees_with_the_port_still_held(
         self,
     ) -> None:
@@ -1724,6 +1739,7 @@ class Fb88feForeignDayzQueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(harness.coordinator.box_queue_public(), [])
         self.assertEqual(harness.done, ["ticket-1"])
 
+    @slow_test
     async def test_on_busy_queue_beside_an_unreconciled_run_keeps_the_port_reason(
         self,
     ) -> None:

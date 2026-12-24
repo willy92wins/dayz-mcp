@@ -32,6 +32,7 @@ def _tool_desc(app, name: str) -> str:
 
 
 class BridgeStatusDescriptionTest(unittest.TestCase):
+    @slow_test
     def test_description_lists_authority_and_declares_open_set(self) -> None:
         app, _ = build_app(ServerConfig(key="k", port=0, log_sink=lambda _m: None))
         desc = _tool_desc(app, "bridge_status")
@@ -59,6 +60,7 @@ class BridgeStatusDescriptionTest(unittest.TestCase):
 
 
 class EntitiesQueryWireTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_empty_players_probe_names_reason(self) -> None:
         app, runtime = build_app(
             ServerConfig(key="k", port=0, log_sink=lambda _m: None)
@@ -126,6 +128,7 @@ class RunIdMatrixDescriptionTest(unittest.TestCase):
     is published on the tool prose AND on the two properties, not only enforced by
     dayz_test_request.py with a bare bad_dayz_test_request."""
 
+    @slow_test
     def test_tool_and_property_descriptions_publish_the_matrix(self) -> None:
         app, _ = build_app(ServerConfig(key="k", port=0, log_sink=lambda _m: None))
         desc = _tool_desc(app, "dayz_test_run")
@@ -232,6 +235,7 @@ class ReachableCapabilityWireTest(unittest.IsolatedAsyncioTestCase):
             await app.call_tool("dayz_test_run", {"project": "ExampleMod", **args})
         return seen
 
+    @slow_test
     async def test_both_values_reach_the_executor(self) -> None:
         seen = await self._kwargs_from(
             {"mode": "server", "client_start_budget_s": 5.0, "auto_remediate_steam": True}
@@ -268,6 +272,7 @@ class ReachableCapabilityWireTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("3600", message)
                 self.assertIn("bad_args", message)
 
+    @slow_test
     async def test_an_invalid_budget_never_reaches_the_box_queue(self) -> None:
         """P2: the rejection used to happen inside the executor, so an already
         invalid request could wait in the queue, take a slot and come back as
@@ -300,6 +305,7 @@ class ReachableCapabilityWireTest(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertEqual(waits, [], "la cola no debe llegar a consultarse")
 
+    @slow_test
     async def test_the_defaults_are_off_and_absent(self) -> None:
         """Omitting them must not invent a budget: None is what makes the
         environment and then the measured default still apply."""

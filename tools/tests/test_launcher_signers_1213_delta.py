@@ -78,6 +78,7 @@ from tests.native_bundle_helpers import (
     _policy_documents,
     _sha,
 )
+from tests._tiers import slow_test
 
 # Any drive-letter path: the shape that must never reach an agent.
 _ABSOLUTE_PATH = re.compile(r"[A-Za-z]:[\\/]")
@@ -222,6 +223,7 @@ class PolicyPublicationTest(_RenewBase):
         self.assertNotIn("policy", result)
         self.assertNotRegex(json.dumps(result), _ABSOLUTE_PATH)
 
+    @slow_test
     def test_the_flag_adds_the_report_to_every_result(self) -> None:
         self.renew_ready()
         renewed = self.renew(policy_path=self.iso_policy, include_policy=True)
@@ -725,6 +727,7 @@ class VerifiedPolicyBytesTest(_RenewBase):
             self.assertEqual(observed["uid"], os.getuid())
             self.assertNotEqual(temp, canary)
 
+    @slow_test
     def test_a_real_interpreter_reads_its_temp_dir_from_that_environment(
         self,
     ) -> None:

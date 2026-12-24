@@ -172,6 +172,7 @@ class PlenoLeaseAndOrphansTest(unittest.IsolatedAsyncioTestCase):
         self.dumps_get = dumps
         return result
 
+    @slow_test
     async def test_t2_runs_retired_recently_keeps_a_valid_diagnostic(self) -> None:
         payload = _status_payload(claimable=True, occupied=False)
         payload["retired_run_diagnostics"] = [_diagnostic(_RUN_A)]
@@ -182,6 +183,7 @@ class PlenoLeaseAndOrphansTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("retired_run_diagnostics", result)
         self.dumps_get.assert_awaited_once_with([_RUN_A])
 
+    @slow_test
     async def test_t2_runs_retired_recently_drops_path_non_token_and_extra_field(
         self,
     ) -> None:
@@ -197,6 +199,7 @@ class PlenoLeaseAndOrphansTest(unittest.IsolatedAsyncioTestCase):
             result["runs_retired_recently"], [_published(_diagnostic(_RUN_A))]
         )
 
+    @slow_test
     async def test_t2_runs_retired_recently_caps_at_16_newest_first(self) -> None:
         newest_first = [_diagnostic(_run_id(i)) for i in range(17)]
         payload = _status_payload(claimable=True, occupied=False)
@@ -231,6 +234,7 @@ class PlenoLeaseAndOrphansTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("session_acquire_wait", description)
         self.assertIn("run_not_owned", description)
 
+    @slow_test
     async def test_t2_r4_session_status_does_not_renew_and_the_contract_says_so(
         self,
     ) -> None:

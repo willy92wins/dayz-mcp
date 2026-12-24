@@ -519,6 +519,7 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.call.broker.commands, ["start"])
         self._assert_retail(result)
 
+    @slow_test
     async def test_a_retail_that_opens_during_the_launch_is_named(self) -> None:
         # The quarantine that _settle_failed_launch answers: the run's row is
         # written and the retail shows up before the process is spawned.
@@ -548,6 +549,7 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self._assert_not_retail(await self.call.run(self.call.other_cause))
 
+    @slow_test
     async def test_whichever_check_of_the_start_sees_the_retail_names_it(self) -> None:
         # The daemon looks several times before it spawns. The retail shows up
         # after the first k looks; a look that refused and recorded nothing
@@ -628,6 +630,7 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
 
         self._assert_not_retail(await self.call.run(self.call.other_cause))
 
+    @slow_test
     async def test_a_failure_of_another_cause_with_the_retail_still_open(self) -> None:
         self.daemon.probe = _RETAIL
         self._assert_retail(await self.call.run())
@@ -672,6 +675,7 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(own["lease_id"], self.daemon.fixture.coordinator.status(IDENTITY)["self"]["lease_id"])
         self.assertNotIn("retail_refusal", self.daemon.lifecycle("status", IDENTITY_B)[1])
 
+    @slow_test
     async def test_a_late_status_answer_does_not_make_an_earlier_refusal_this_one(self) -> None:
         # Either end of the status can be slow. A refusal just before this call
         # is another launch's, under its lease.
@@ -687,6 +691,7 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
 
                     self._assert_not_retail(await self.call.run(self.call.other_cause))
 
+    @slow_test
     async def test_a_late_status_answer_still_names_this_calls_refusal(self) -> None:
         for before_s, after_s in ((0.0, 0.5), (0.5, 0.0), (0.4, 0.4)):
             with self.subTest(before_s=before_s, after_s=after_s):
@@ -1009,6 +1014,7 @@ class _ToolCase(unittest.IsolatedAsyncioTestCase):
 
 
 class SessionStatusToolTest(_ToolCase):
+    @slow_test
     async def test_session_status_shows_the_retail_and_no_free_box(self) -> None:
         self.daemon.probe = _RETAIL
 
@@ -1024,6 +1030,7 @@ class SessionStatusToolTest(_ToolCase):
         self.assertIsNotNone(payload["blocked_on"])
         self.daemon.assert_untouched(self)
 
+    @slow_test
     async def test_session_status_without_a_retail_reads_free(self) -> None:
         payload = await self._tool("session_status", {})
 
@@ -1223,6 +1230,7 @@ class RunToolTest(_ToolCase):
         self.assertEqual((self.launches, self.claims), (1, [False]))
         self._assert_fifo_left()
 
+    @slow_test
     async def test_a_named_refusal_that_waiting_cannot_end_is_answered_at_once(self) -> None:
         # Without queue, or with a probe that saw no retail: the box reads
         # free, so there is nothing to wait for.
@@ -1243,6 +1251,7 @@ class RunToolTest(_ToolCase):
                 self.assertNotIn("box_requeued", payload)
                 self._assert_fifo_left()
 
+    @slow_test
     async def test_a_probe_that_shows_no_retail_never_keeps_a_turn_back(self) -> None:
         # A machine whose probe is broken or missing would wait for ever.
         def broken() -> dict[str, object]:
@@ -1263,6 +1272,7 @@ class RunToolTest(_ToolCase):
                 self.assertEqual(self.launches, 1)
                 self._assert_fifo_left()
 
+    @slow_test
     async def test_queue_without_a_retail_claims_and_launches_as_before(self) -> None:
         payload = await self._run(on_busy="queue", wait_for_box_s=5.0)
 
@@ -1270,6 +1280,7 @@ class RunToolTest(_ToolCase):
         self.assertEqual((self.launches, self.claims), (1, [False]))
         self._assert_fifo_left()
 
+    @slow_test
     async def test_without_queue_the_answer_is_named_at_once(self) -> None:
         # End to end: the tool, the real execute_dayz_test_run, the sealed
         # worker and the daemon.

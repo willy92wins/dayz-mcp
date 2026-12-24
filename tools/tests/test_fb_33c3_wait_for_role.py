@@ -9,9 +9,11 @@ whatever role said, so a check "by role" passed on the other side's line.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,6 +29,7 @@ from dayz_mcp import server
 from dayz_mcp.server import ServerConfig, build_app
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 _CLIENT_LINE = 'SCRIPT : Module: World; loaded 2349x files defines: "DAYZ_1_30,PLATFORM_WINDOWS,DIAG"'
 _SERVER_LINE = 'SCRIPT : Module: World; loaded 2351x files defines: "DAYZ_1_30,SERVER_FOR_WINDOWS,SERVER"'
@@ -98,20 +101,63 @@ def _public_app():
     return app, runtime
 
 
+_WAIT_BUDGET_S = 60.0
+
+
+class _JumpClock:
+    """The server's ``time`` module with a monotonic clock a test can jump."""
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.offset
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
+
+
+@contextlib.contextmanager
+def _two_check_waits():
+    """An unsatisfied wait makes its first check and its relist check, then ends.
+
+    The first check lists the launch and the second one relists its profile
+    folders, filtered again by role; both decide the answer. When the loop
+    goes to sleep after the first check the clock moves to the next regular
+    one; after the second it moves past the deadline and says no early check
+    is due, so the wait ends there instead of sitting out its budget.
+    """
+    clock = _JumpClock()
+    sleeps = {"n": 0}
+
+    async def two_checks(
+        next_regular: float, deadline: float, look: object
+    ) -> bool:
+        sleeps["n"] += 1
+        target = next_regular if sleeps["n"] == 1 else deadline + 1.0
+        clock.offset += max(0.0, target - clock.monotonic())
+        return False
+
+    with patch.object(server, "time", clock), patch.object(
+        server, "_sleep_until_check", two_checks
+    ):
+        yield
+
+
 class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
     async def _wait(self, dirs: list[Path], pattern: str = "Module: World;", **kwargs) -> dict:
         # The role cases assert which side was read and where the no-match is,
         # so they ask for the unsatisfied answer: the default is a
         # wait_for_timeout error now (3eef).
         kwargs.setdefault("on_timeout", "return")
-        with patch.object(
+        with _two_check_waits(), patch.object(
             server, "_profile_dirs_from_runs", return_value=[str(item) for item in dirs]
         ):
             return await server.execute_wait_for(
                 _FakeRuntime(dirs[-1]),
                 "log_matches",
                 pattern=pattern,
-                timeout_s=0.6,
+                timeout_s=_WAIT_BUDGET_S,
                 poll_interval_s=0.5,
                 **kwargs,
             )
@@ -140,6 +186,7 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(result["observed"], line)
                             self.assertEqual(_sides(result), {side})
 
+    @slow_test
     async def test_without_role_both_sides_are_read(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             dirs = _two_sides(directory)
@@ -158,6 +205,7 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                 await self._wait([client_profiles], role="server", lookback_from="launch")
         self.assertEqual(str(raised.exception), "profile_unresolved")
 
+    @slow_test
     async def test_a_side_folder_with_no_log_of_this_launch_waits(self) -> None:
         # The folder decides profile_unresolved, not its logs: a folder kept from
         # an earlier launch, or one with no log yet, is waited on (inbox 33c3).
@@ -177,6 +225,7 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(result["satisfied"])
                     self.assertEqual(result["scanned"]["files"], [])
 
+    @slow_test
     async def test_a_marker_with_role_reads_only_that_side(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             dirs = _two_sides(directory)
@@ -196,27 +245,29 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                 ):
                     for lookback_from in ("launch", "lines"):
                         with self.subTest(role=role, lookback_from=lookback_from):
-                            result = _content_json(
-                                await app.call_tool(
-                                    "wait_for",
-                                    {
-                                        "condition": "log_matches",
-                                        "pattern": "ONLY-CLIENT",
-                                        "role": role,
-                                        "marker": marker,
-                                        "lookback_from": lookback_from,
-                                        "timeout_s": 0.6,
-                                        "poll_interval_s": 0.5,
-                                        # The server arm is a no-match by
-                                        # design: keep the unsatisfied answer
-                                        # instead of the default error (3eef).
-                                        "on_timeout": "return",
-                                    },
+                            with _two_check_waits():
+                                result = _content_json(
+                                    await app.call_tool(
+                                        "wait_for",
+                                        {
+                                            "condition": "log_matches",
+                                            "pattern": "ONLY-CLIENT",
+                                            "role": role,
+                                            "marker": marker,
+                                            "lookback_from": lookback_from,
+                                            "timeout_s": _WAIT_BUDGET_S,
+                                            "poll_interval_s": 0.5,
+                                            # The server arm is a no-match by
+                                            # design: keep the unsatisfied answer
+                                            # instead of the default error (3eef).
+                                            "on_timeout": "return",
+                                        },
+                                    )
                                 )
-                            )
                             self.assertEqual(result["satisfied"], satisfied)
                             self.assertEqual(_sides(result), sides)
 
+    @slow_test
     async def test_the_tool_without_role_reads_both_sides(self) -> None:
         # The tool's own default, not only the executor's (inbox 33c3).
         with tempfile.TemporaryDirectory() as directory:
@@ -232,18 +283,21 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                         "_profile_dirs_from_runs",
                         return_value=[str(item) for item in order],
                     ):
-                        result = _content_json(
-                            await app.call_tool(
-                                "wait_for",
-                                {
-                                    "condition": "log_matches",
-                                    "pattern": "loaded 2349x",
-                                    "lookback_from": "launch",
-                                    "timeout_s": 0.6,
-                                    "poll_interval_s": 0.5,
-                                },
+                        # Without role the answer satisfies at the first check;
+                        # the waits only stay off the wall clock.
+                        with _two_check_waits():
+                            result = _content_json(
+                                await app.call_tool(
+                                    "wait_for",
+                                    {
+                                        "condition": "log_matches",
+                                        "pattern": "loaded 2349x",
+                                        "lookback_from": "launch",
+                                        "timeout_s": _WAIT_BUDGET_S,
+                                        "poll_interval_s": 0.5,
+                                    },
+                                )
                             )
-                        )
                     self.assertTrue(result["satisfied"])
                     self.assertEqual(result["observed"], _CLIENT_LINE)
 

@@ -23,6 +23,7 @@ if str(_TOOLS_DIR) not in sys.path:
 from dayz_mcp import server
 from dayz_mcp.lease_result_ttl import caller_presence
 from dayz_mcp.server import ServerConfig, ToolError, build_app
+from tests._tiers import slow_test
 
 _JPEG = b"\xff\xd8\xff\xd9"
 _HELD = {
@@ -234,6 +235,7 @@ class CaptureCameraUnverifiedTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(meta["fullres_path"])
 
 
+    @slow_test
     async def test_06a6_rejected_restore_keeps_the_failed_attempt(self) -> None:
         await self._camera()
         self.fail_camera = True
@@ -274,6 +276,7 @@ class CaptureCameraUnverifiedTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("expired", json.dumps(meta))
                 self.assertNotIn("no_lease", json.dumps(meta))
 
+    @slow_test
     async def test_06a6_cancelled_attempt_stays_unverified(self) -> None:
         await self._camera()
         self.fail_camera = True
@@ -298,6 +301,7 @@ class CaptureCameraUnverifiedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meta["camera_unverified_reason"], "cancelled")
         self.assertEqual(self.runtime.session_heartbeat.await_count, 0)
 
+    @slow_test
     async def test_06a6_self_without_state_is_unknown(self) -> None:
         self.runtime._control.active_lease_id = None
         self.runtime._control.session_status = AsyncMock(return_value={"self": {}})
@@ -308,6 +312,7 @@ class CaptureCameraUnverifiedTest(unittest.IsolatedAsyncioTestCase):
 
 
 class CaptureDoesNotLazySpawnTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_06a6_unavailable_lifecycle_does_not_spawn(self) -> None:
         from dayz_mcp.control_client import ControlClientError
         from tests.client_helpers import _fixture_client_runtime

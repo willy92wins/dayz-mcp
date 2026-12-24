@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, patch
 from dayz_mcp import loopback, server
 from dayz_mcp.effective_schema import resolve_effective_schemas
 from tests._addon_paths import addon_root
+from tests._tiers import slow_test
 
 UID = "76561198000000001"
 BRIDGE_PATH = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
@@ -71,6 +72,7 @@ class InventoryGiveAmmoToolTest(unittest.IsolatedAsyncioTestCase):
             await self.app.call_tool("inventory_give", arguments)
         return call
 
+    @slow_test
     async def test_without_ammo_no_ammo_key_travels(self) -> None:
         call = await self._give(dict(GIVE))
         call.assert_awaited_once()
@@ -96,6 +98,7 @@ class InventoryGiveAmmoToolTest(unittest.IsolatedAsyncioTestCase):
                 call.assert_not_awaited()
                 self.assertIn("ammo", _error_text(caught.exception))
 
+    @slow_test
     def test_the_schema_publishes_ammo_as_an_optional_integer(self) -> None:
         params = resolve_effective_schemas()["inventory_give"]["params"]
         self.assertIn("ammo", params)
@@ -104,6 +107,7 @@ class InventoryGiveAmmoToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("integer", str(params["ammo"]["type"]))
         self.assertNotIn("number", str(params["ammo"]["type"]))
 
+    @slow_test
     def test_the_description_says_what_ammo_does_and_when_it_is_refused(self) -> None:
         description = resolve_effective_schemas()["inventory_give"]["description"]
         for phrase in (

@@ -29,6 +29,7 @@ from tests.fence_helpers import (
     bound_queue,
     poll_census_query,
 )
+from tests._tiers import slow_test
 
 
 COMMAND = "actor_emote"
@@ -150,6 +151,7 @@ class ActorEmoteToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[1], {"emote": "end", "wait_s": 2.0})
         self.assertIsInstance(args[1]["wait_s"], float)
 
+    @slow_test
     async def test_transport_wait_is_extended_by_wait_s(self) -> None:
         for arguments, expected in (
             ({"emote": "sita", "wait_s": 30.0}, 30.0 + loopback.ACTOR_EMOTE_WAIT_SLACK_S),
@@ -171,6 +173,7 @@ class ActorEmoteToolTest(unittest.IsolatedAsyncioTestCase):
                 for name in (*loopback.ACTOR_EMOTES, loopback.ACTOR_EMOTE_END):
                     self.assertRegex(listed, rf"(^|, ){re.escape(name)}(,|$|\s)")
 
+    @slow_test
     async def test_wait_s_out_of_range_or_not_finite_is_bad_args(self) -> None:
         for wait_s in (0.0, 0.49, 30.01, 31, -1.0, math.nan, math.inf):
             with self.subTest(wait_s=wait_s):
@@ -178,6 +181,7 @@ class ActorEmoteToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("bad_args: wait_s", text)
                 self.assertIn("[0.5, 30]", text)
 
+    @slow_test
     async def test_extra_keys_and_wrong_types_never_reach_the_bridge(self) -> None:
         for arguments, part in (
             ({"emote": "greeting", "uid": "4"}, "unexpected arguments: uid"),
@@ -207,6 +211,7 @@ class ActorEmoteToolTest(unittest.IsolatedAsyncioTestCase):
                 for field in dropped:
                     self.assertNotIn(f"'{field}'", text)
 
+    @slow_test
     def test_error_codes_carry_the_observed_state_only(self) -> None:
         for code, state in (
             ("emote_rejected", "rejected"),
@@ -906,6 +911,7 @@ class ActorEmoteWatchModelTest(unittest.TestCase):
         self.assertAlmostEqual(result.started_after_s, 0.4)
         self.assertEqual(result.finished_after_s, 0.0)
 
+    @slow_test
     def test_each_job_answers_with_exactly_one_post_on_either_path(self) -> None:
         # run() refuses a second post; this names the three answers and their
         # path: finished through MCP_PostJobSuccess, started and timed_out
@@ -959,6 +965,7 @@ class ActorEmoteWatchModelTest(unittest.TestCase):
         self.assertEqual(_state(result), (False, "emote_timed_out", "timed_out"))
         self.assertEqual((result.started_after_s, result.finished_after_s), (0.0, 0.0))
 
+    @slow_test
     def test_a_tick_at_exactly_wait_s_still_counts(self) -> None:
         # Seconds exact in binary, so the tick at 0.5 is wait_s itself.
         model = self._model(_Emotes())
@@ -989,6 +996,7 @@ class ActorEmoteWatchModelTest(unittest.TestCase):
         self.assertEqual(_state(result), (True, "", "finished"))
         self.assertEqual(result.finished_after_s, 0.5)
 
+    @slow_test
     def test_after_the_dispatch_the_job_asks_for_nothing(self) -> None:
         # The job only watches (#266 Y13): every request comes from the
         # dispatch, and while the job runs the doubles of
@@ -1043,6 +1051,7 @@ class ActorEmoteWatchModelTest(unittest.TestCase):
                 self.assertEqual(_state(result), (False, "emote_rejected", "rejected"))
                 self.assertEqual((emotes.sent, model.jobs), ([], []))
 
+    @slow_test
     def test_end_needs_the_playing_flag_not_a_pending_request(self) -> None:
         for emotes in (_Emotes(pending=True), _Emotes(surrendered=True), _Emotes()):
             with self.subTest(pending=emotes.m_bEmoteIsRequestPending, surrendered=emotes.surrendered):
@@ -1052,6 +1061,7 @@ class ActorEmoteWatchModelTest(unittest.TestCase):
                 self.assertEqual(_state(result), (False, "no_emote_playing", "rejected"))
                 self.assertEqual((emotes.sent, emotes.asked, model.jobs), ([], [], []))
 
+    @slow_test
     def test_a_new_emote_is_refused_while_one_plays_is_pending_or_the_player_surrenders(self) -> None:
         for emotes in (_Emotes(playing=True), _Emotes(pending=True), _Emotes(surrendered=True)):
             with self.subTest(
@@ -1066,6 +1076,7 @@ class ActorEmoteWatchModelTest(unittest.TestCase):
                 self.assertEqual((result.reason.text, result.stance.text), ("is_emote_playing", "erect"))
                 self.assertEqual((emotes.sent, emotes.asked, model.jobs), ([], [], []))
 
+    @slow_test
     def test_each_refusing_check_names_itself_and_the_stance(self) -> None:
         # 36fa: rps_r was emote_rejected with nothing to tell which check
         # refused it. Each check now refuses alone and names itself; the ones
@@ -1093,6 +1104,7 @@ class ActorEmoteWatchModelTest(unittest.TestCase):
         self.assertIsNone(model.dispatch("rps_r"))
         self.assertEqual(len(emotes.sent), 1)
 
+    @slow_test
     def test_a_watch_in_progress_refuses_every_emote_end_included(self) -> None:
         for emote, emotes in (("nod", _Emotes()), ("end", _Emotes(playing=True))):
             with self.subTest(emote=emote):
@@ -1102,6 +1114,7 @@ class ActorEmoteWatchModelTest(unittest.TestCase):
                 self.assertEqual(_state(result), (False, "emote_rejected", "rejected"))
                 self.assertEqual((emotes.sent, model.jobs), ([], []))
 
+    @slow_test
     def test_surrender_vomit_and_suicide_are_bad_args_in_the_bridge_too(self) -> None:
         for emote in ("surrender", "vomit", "suicide", "debug"):
             with self.subTest(emote=emote):

@@ -50,6 +50,7 @@ from tests.player_move_helpers import (
     _method_body,
     _without_comments,
 )
+from tests._tiers import slow_test
 
 
 COMMAND = "player_move"
@@ -1900,6 +1901,7 @@ class PlayerMoveToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(cause=cause):
                 self.assertIn(cause, released)
 
+    @slow_test
     async def test_description_says_a_hold_occupies_the_session_until_it_answers(self) -> None:
         # Review R1 F3, decided without restructuring the lock: the description
         # says what the tool does, and nothing in it lets a release from the same
@@ -1924,6 +1926,7 @@ class PlayerMoveToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(stale=stale):
                 self.assertNotIn(stale, description)
 
+    @slow_test
     async def test_a_release_from_the_same_session_waits_for_the_running_hold(self) -> None:
         # What that sentence states: the hold keeps the tool lock while its bridge
         # call waits, so the release reaches the bridge only once the hold answered.
@@ -1957,6 +1960,7 @@ class PlayerMoveToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(code=code):
                 self.assertIn(code, listed)
 
+    @slow_test
     async def test_the_tool_sends_exactly_its_variant_on_the_client(self) -> None:
         cases = (
             (
@@ -1999,6 +2003,7 @@ class PlayerMoveToolTest(unittest.IsolatedAsyncioTestCase):
             await self.app.call_tool(COMMAND, {"phase": "press", "ttl_s": 1.0})
         self.assertEqual(call.await_args.args[3], DEFAULT_TOOL_TIMEOUT_S)
 
+    @slow_test
     async def test_bad_arguments_raise_before_the_bridge(self) -> None:
         nan = float("nan")
         inf = float("inf")
@@ -2062,6 +2067,7 @@ class PlayerMoveToolTest(unittest.IsolatedAsyncioTestCase):
                         await self.app.call_tool(COMMAND, {**arguments, "timeout_s": 1.0})
                 call.assert_not_awaited()
 
+    @slow_test
     async def test_the_answer_keeps_only_its_direction_and_types_arrived(self) -> None:
         call = AsyncMock(return_value={"ok": 1, FIELD: _reply(direction="heading", heading_deg=90.0, arrived=0)})
         with patch.object(self.runtime, "call_bridge", new=call):

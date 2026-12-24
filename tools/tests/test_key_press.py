@@ -5,6 +5,7 @@ import unittest
 from dayz_mcp import loopback, server
 from dayz_mcp.session_coordination import command_requires_lease
 from tests._addon_paths import addon_root
+from tests._tiers import slow_test
 
 
 COMMAND = "key_press"
@@ -60,6 +61,7 @@ class KeyPressIngressContractTest(unittest.TestCase):
 class KeyPressToolRemovedTest(unittest.IsolatedAsyncioTestCase):
     # CT-A removed the key_press tool; the bridge command stays protocol and
     # input_trigger(kind="key", entry="mission") is the public path.
+    @slow_test
     async def test_key_press_is_a_bridge_command_and_not_a_tool(self) -> None:
         app, _runtime = server.build_app(
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)

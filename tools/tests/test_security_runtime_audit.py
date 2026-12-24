@@ -1195,6 +1195,7 @@ def carriers(obj, name, args, kwargs):
                 )
             )
 
+    @slow_test
     def test_launcher_coordinator_imports_no_daemon_process_tree(self) -> None:
         """The audited closure must not absorb the daemon's spawn tree (#527).
 
@@ -1450,6 +1451,7 @@ def _create_registered_launcher(opened_launcher):
             [],
         )
 
+    @slow_test
     def test_linux_must_flag_fixtures(self) -> None:
         canonical_build = self._build_function()
         canonical_build_source = self._build_builders() + canonical_build
@@ -1607,6 +1609,7 @@ def _create_registered_launcher(opened_launcher):
                     label,
                 )
 
+    @slow_test
     def test_linux_worker_host_exec_path_is_pinned(self) -> None:
         auditor = self._auditor()
         real = (TOOLS_DIR / "dayz_mcp/linux_worker_host.py").read_text(encoding="utf-8")
@@ -1643,6 +1646,7 @@ def _create_registered_launcher(opened_launcher):
                 self.assertNotEqual(source, real, label)
                 self.assertTrue(host_findings(source), label)
 
+    @slow_test
     def test_linux_build_refuses_any_other_process_start(self) -> None:
         for body in (
             "import subprocess\ndef run_addon_builder(payload):\n    return subprocess.Popen(payload['argv'])\n",
@@ -1655,6 +1659,7 @@ def _create_registered_launcher(opened_launcher):
             with self.subTest(body=body):
                 self.assertTrue(self._linux_build_findings(body))
 
+    @slow_test
     def test_linux_build_refuses_popen_that_changes_what_runs(self) -> None:
         call = "def run_addon_builder(payload):\n    return subprocess.Popen({args})\n"
         builders = self._build_builders()
@@ -1696,6 +1701,7 @@ def _create_registered_launcher(opened_launcher):
             self._linux_relay_tree(root, self._CANONICAL_WORKER_CALL)
             self.assertEqual(auditor.audit_process_creation(root), ())
 
+    @slow_test
     def test_linux_relay_boundary_rejects_any_other_process_call(self) -> None:
         auditor = self._auditor()
         fixtures = {

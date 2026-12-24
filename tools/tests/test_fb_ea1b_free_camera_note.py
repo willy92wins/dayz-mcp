@@ -25,6 +25,7 @@ import re
 import unittest
 
 from dayz_mcp.effective_schema import resolve_effective_schemas
+from tests._tiers import slow_test
 
 
 @functools.lru_cache(maxsize=1)
@@ -46,6 +47,7 @@ class FreeCameraNoteTest(unittest.TestCase):
         self.assertTrue(about, "camera_get's description does not name dev_free_camera_set")
         self.assertTrue(any("view='player'" in s for s in about), about)
 
+    @slow_test
     def test_both_notes_say_that_camera_get_does_not_see_the_free_camera(self) -> None:
         about_cam = [s for s in _sentences("camera_get") if "dev_free_camera_set" in s]
         self.assertTrue(any("does not see" in s for s in about_cam), about_cam)

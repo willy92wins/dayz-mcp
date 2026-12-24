@@ -404,12 +404,15 @@ evidence skip with the reason named. Everything else passes on a fresh clone,
 so anything red is worth reporting.
 
 For the edit-run loop there is a fast tier. With `DAYZ_MCP_FAST_TESTS=1` the
-tests marked `@slow_test` in `tools/tests/_tiers.py` skip with their reason: a
-few hundred that start real processes or wait on real time, and most of the
-suite's run time. The rest runs in about a minute. It is a subset, not a
-verdict: CI runs the whole suite on every pull request, as four shards per
-interpreter (`python -B -m tests._shard <i>/4` from `tools/`), and that run
-is the one that has to pass.
+tests marked `@slow_test` in `tools/tests/_tiers.py` skip with their reason:
+about 1,800 that take 0.2 s or more, start real processes or wait on real
+time, and most of the suite's run time. The rest takes three to five minutes
+on a GitHub runner. On Python 3.14 the fast tier's job in CI runs
+`python -B -m tests._fast_tier`, which prints the 30 slowest tests and fails
+when one of them takes 1 s or more. The tier is a subset, not a verdict: CI
+runs the whole suite on every pull request, as four shards per interpreter
+(`python -B -m tests._shard <i>/4` from `tools/`), and that run is the one
+that has to pass.
 
 ```powershell
 $env:DAYZ_MCP_FAST_TESTS = "1"

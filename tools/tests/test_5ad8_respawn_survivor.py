@@ -34,6 +34,7 @@ from tests._addon_paths import addon_root
 from tests.bridge_client_capabilities_helpers import announced_caps, dispatch_census
 from tests.enforce_subset_helpers import EnforceArray, EnforceString, class_members, method_body, translate
 from tests.fence_helpers import INST_CLIENT, INST_SERVER, PID_CLIENT, PID_SERVER, bind_both_peers, bound_queue
+from tests._tiers import slow_test
 
 COMMAND = "player_respawn_survivor"
 TOOL = "player_respawn"
@@ -562,6 +563,7 @@ class ToolTest(unittest.IsolatedAsyncioTestCase):
                     await app.call_tool(TOOL, {"survivor_type": name, "timeout_s": 1.0})
                 call.assert_awaited_once_with(COMMAND, {"survivor_type": name}, "client", 1.0)
 
+    @slow_test
     async def test_anything_else_is_unknown_survivor_type_and_nothing_is_sent(self) -> None:
         app, runtime, _tool = await self._app()
         for bad in ("", " ", "SurvivorM_Mod", "survivorm_manua", "SurvivorM_Manua ", "Survivor M", "S" * 65):
@@ -576,6 +578,7 @@ class ToolTest(unittest.IsolatedAsyncioTestCase):
                 for name in VANILLA:
                     self.assertIn(name, text)
 
+    @slow_test
     async def test_schema_and_descriptions(self) -> None:
         _app, _runtime, tool = await self._app()
         self.assertEqual(set(tool.inputSchema["properties"]), {"survivor_type", "timeout_s"})
@@ -601,6 +604,7 @@ class ToolTest(unittest.IsolatedAsyncioTestCase):
         for name in VANILLA:
             self.assertIn(name, description)
 
+    @slow_test
     async def test_dayz_test_run_description_and_changelog(self) -> None:
         app, _runtime = build_app(ServerConfig(key="test-key", port=0, log_sink=lambda _m: None))
         tools = {tool.name: tool for tool in await app.list_tools()}

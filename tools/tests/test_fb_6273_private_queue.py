@@ -25,6 +25,7 @@ if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
 from dayz_mcp import app_virtualization, box_turn, setup_cmd
+from tests._tiers import slow_test
 
 
 class Redirect:
@@ -65,6 +66,7 @@ class PrivateCopyHelperTest(unittest.TestCase):
         self.assertIsNone(app_virtualization.private_copy_location(self.root))
         self.assertEqual(self._leftovers(), [])
 
+    @slow_test
     def test_a_junction_to_the_same_folder_is_the_same_place(self) -> None:
         real = self.base / "RealTarget"
         real.mkdir()

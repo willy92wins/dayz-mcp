@@ -113,6 +113,7 @@ class TheWait(unittest.TestCase):
         self.assertTrue(5.0 <= box.now <= 7.0, box.now)
         self.assertEqual(box.queue(), [("me", "claimed")])
 
+    @slow_test
     def test_a_claim_is_the_turn_only_with_a_good_look(self) -> None:
         for what in (*UDP, NO_LIST):
             with self.subTest(what):
@@ -172,6 +173,7 @@ class TheWait(unittest.TestCase):
         self.assertTrue(10.0 <= box.now <= 12.0, box.now)
         self.assertEqual(box.queue(), [("me", "claimed")])
 
+    @slow_test
     def test_ten_seconds_in_a_row_without_a_good_look_end_the_wait(self) -> None:
         for what in READS:
             with self.subTest(what):
@@ -185,6 +187,7 @@ class TheWait(unittest.TestCase):
                 # The caller gives it back.
                 self.assertEqual([waited["ticket"]], box.tickets)
 
+    @slow_test
     def test_one_failed_answer_does_not_end_the_wait_however_long_it_takes(self) -> None:
         # The daemon waits 5 s for the lock of the queue, and more than once for one answer.
         for what in READS:
@@ -213,6 +216,7 @@ class TheWait(unittest.TestCase):
                     self.assertTrue(waited["ok"], waited)
                     self.assertTrue(18.0 <= box.now <= 20.0, box.now)
 
+    @slow_test
     def test_the_time_in_which_the_session_launches_elsewhere_does_not_count(self) -> None:
         # That launch has the lock of the session, and the wait cannot ask.
         for what in READS:
@@ -250,6 +254,7 @@ class TheWait(unittest.TestCase):
                         self.assertEqual((waited["ok"], waited.get("error")), (False, "port_scan_unknown"))
                         self.assertTrue(30.0 <= box.now <= 32.0, box.now)
 
+    @slow_test
     def test_the_ten_seconds_start_again_when_somebody_comes(self) -> None:
         for what in UDP:
             with self.subTest(what):
@@ -315,6 +320,7 @@ class TheWait(unittest.TestCase):
                 self.assertNotIn("error", waited)
                 self.assertEqual(len(waited["box"]["foreign"]), 1)
 
+    @slow_test
     def test_a_second_wait_that_runs_out_answers_as_before(self) -> None:
         # dayz_test_run answers with the refusal that sent it back to the queue.
         for what in READS:
@@ -345,6 +351,7 @@ class TwoCallsOfOneSession(unittest.TestCase):
         self.assertEqual(waited["ticket"], box.tickets[0])
         self.assertEqual(box.queue()[:2], [("me", "claimed"), ("other", "waiting")])
 
+    @slow_test
     def test_the_first_one_keeps_its_place(self) -> None:
         for what in (LOST, AMBIGUOUS):
             with self.subTest(what):
@@ -353,6 +360,7 @@ class TwoCallsOfOneSession(unittest.TestCase):
                 box.fails(what, 3.0, request="touch", times=1)
                 self.turn(box)
 
+    @slow_test
     def test_the_first_one_keeps_its_place_when_the_second_one_is_cancelled(self) -> None:
         for what in (LOST, AMBIGUOUS):
             with self.subTest(what):
@@ -622,6 +630,7 @@ class TheCall(unittest.TestCase):
                 self.assertEqual(answer["status"], "succeeded", answer)
                 self.assertEqual(box.launches, [{"at": 20.0, "ticket": None, "queue": [("later", "waiting")]}])
 
+    @slow_test
     def test_a_client_that_did_not_wait_for_its_run_does_not_wait_after_a_refusal(self) -> None:
         for seconds in (0.0, 2.0):
             with self.subTest(first_look_fails_for=seconds):
@@ -639,6 +648,7 @@ class TheCall(unittest.TestCase):
                 self.assertNotIn("box_requeued", answer)
                 self.assertEqual((len(box.launches), box.now), (1, seconds))
 
+    @slow_test
     def test_a_plain_wait_still_waits_for_its_own_run(self) -> None:
         box = Box(self)
         box.starts_run("RUNNING", owner=box.me)
@@ -647,6 +657,7 @@ class TheCall(unittest.TestCase):
         self.assertEqual(answer["status"], "succeeded", answer)
         self.assertEqual(box.launches[0]["at"], 5.0)
 
+    @slow_test
     def test_its_own_run_is_still_the_answer(self) -> None:
         box = Box(self)
         box.starts_run("RUNNING", owner=box.me)
@@ -670,6 +681,7 @@ class TheCall(unittest.TestCase):
                     self.assertEqual(answer["status"], "succeeded", answer)
                     self.assertEqual(box.launches[0]["queue"], [("me", "claimed")])
 
+    @slow_test
     def test_a_call_without_a_turn_does_not_launch_over_an_unreadable_queue(self) -> None:
         box = Box(self)
         box.fails(NO_QUEUE, request="look")
@@ -677,6 +689,7 @@ class TheCall(unittest.TestCase):
         self.assertEqual((answer["error_code"], answer["reason"]), ("active_run_exists", "box_queue_unreadable"))
         self.assertEqual(box.launches, [])
 
+    @slow_test
     def test_a_call_with_the_turn_does_not_evict_over_an_unreadable_queue(self) -> None:
         box = Box(self)
         # A run that did not go through the queue, seen only in that look.
@@ -746,6 +759,7 @@ class TheCall(unittest.TestCase):
                         self.assertEqual(answer["reason"], "box_reserved" if box.reserved else reason)
                         self.names_the_holder(answer)
 
+    @slow_test
     def test_a_call_that_lost_the_box_keeps_its_second_place(self) -> None:
         box = Box(self)
         box.is_taken(20.0)

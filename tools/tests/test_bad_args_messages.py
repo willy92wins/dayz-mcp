@@ -42,6 +42,7 @@ class BadArgsMessagesTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(message.startswith(wrapper), message)
         return message[len(wrapper):]
 
+    @slow_test
     async def test_bad_args_name_field_and_expectation_across_tools(self) -> None:
         cases = (
             ("logs_since", {"max_lines": 0}, "max_lines", "int from 1 to 2000"),

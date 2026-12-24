@@ -286,6 +286,7 @@ class AdminToolPackTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("uid", schema.get("required") or [])
         self.assertGreater(uid_tools, 0)
 
+    @slow_test
     async def test_admin_catalog_explicitly_requires_uid_for_four_tools(
         self,
     ) -> None:
@@ -306,6 +307,7 @@ class AdminToolPackTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(properties.get("uid"), {"type": "string"})
                 self.assertIn("uid", schema.get("required") or [])
 
+    @slow_test
     async def test_admin_uid_required_over_mcp_transport(self) -> None:
         for name in sorted(UID_REQUIRED_TOOLS):
             with self.subTest(tool=name):
@@ -337,6 +339,7 @@ class AdminToolPackTest(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(dispatched.isError, dispatched)
                     self.assertIn(name, calls)
 
+    @slow_test
     async def test_admin_notify_all_is_broadcast_over_mcp_transport(
         self,
     ) -> None:
@@ -378,6 +381,7 @@ class AdminToolPackTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(calls[1][1].get("uid"), "All")
 
+    @slow_test
     async def test_admin_notify_blank_uid_is_refused_over_mcp_transport(
         self,
     ) -> None:
@@ -401,6 +405,7 @@ class AdminToolPackTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("uid_required", _result_text(result))
             self.assertEqual(calls, [])
 
+    @slow_test
     async def test_full_pack_sends_all_as_a_uid_over_mcp_transport(
         self,
     ) -> None:
@@ -427,6 +432,7 @@ class AdminToolPackTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(calls[1][1].get("uid"), "all")
 
+    @slow_test
     async def test_full_pack_refuses_empty_uid_over_mcp_transport(
         self,
     ) -> None:

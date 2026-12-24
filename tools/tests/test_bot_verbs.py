@@ -18,6 +18,7 @@ from dayz_mcp.core import EXPECTED_BRIDGE_VERSION
 from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
 from tests._addon_paths import addon_root
 from tests.fence_helpers import INST_SERVER, PID_SERVER, bound_queue
+from tests._tiers import slow_test
 
 
 BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
@@ -88,6 +89,7 @@ class BotSchemaTest(unittest.IsolatedAsyncioTestCase):
             await self.app.call_tool(tool, arguments)
         return call.await_args.args
 
+    @slow_test
     def test_closed_schema_and_allowlist(self) -> None:
         bot = self.tools["bot"]
         self.assertIsNone(self.tools.get("bot_start"))
@@ -161,6 +163,7 @@ class BotSchemaTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("local player", description)
         self.assertIn("PLAYER_BOT_RANDOMIZE_MOVEMENT only moves forward", description)
 
+    @slow_test
     async def test_wire_and_malformed_arguments(self) -> None:
         self.assertEqual(
             await self._forwarded("bot", {"op": "start", "object_id": 4, "action": ACTION}),

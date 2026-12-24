@@ -44,6 +44,7 @@ class RestoreHonestB0d9Test(unittest.IsolatedAsyncioTestCase):
         self.assertNotRegex(text, r"(?i)retry\s+restore_gameplay")
         self.assertNotIn("retried", text)
 
+    @slow_test
     async def test_b0d9_ok_restore_names_render_in_not_verified(self) -> None:
         app, runtime = self._app()
         try:

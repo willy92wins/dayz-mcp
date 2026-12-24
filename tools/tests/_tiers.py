@@ -2,18 +2,31 @@
 
 The whole suite runs by default. With DAYZ_MCP_FAST_TESTS=1 every test marked
 @slow_test skips with its reason named, which leaves a fast tier for the
-edit-run loop: about 80 s of the 420 s the whole suite took on 2026-09-28. Any
-other value, or none, runs everything, so a typo costs time and never coverage.
+edit-run loop: three to five minutes on a GitHub Windows runner, of the 25 to
+32 the whole suite takes there (2026-12-24). Any other value, or none, runs
+everything, so a typo costs time and never coverage.
 
 A slow test is as required as any other; the split only decides when it runs.
 CI runs the fast tier and the whole suite in separate jobs on every pull
 request, and the whole suite on main.
 
-Membership came from that run's per-test durations (unittest --durations 0):
-every test that took 0.2 s or more, most of them because they start real
-processes or wait on real time, plus a few that do either and have failed
-under load in CI however long they took. A new test that starts real processes
-or waits on real time belongs here too.
+A test belongs here when it takes 0.2 s or more in CI, starts a real process
+or waits on real time. Nothing adds the mark by itself: a new test that does
+any of the three needs it when it is written. When the cost is in setUpClass
+the mark goes on the class; on its methods the fixture would still run. CI
+catches the worst cases: its 3.14 fast-tier job fails when an unmarked test
+or setUpClass takes 1 s or more (tests/_fast_tier.py). Between 0.2 s and 1 s
+nothing warns.
+
+The marks were last brought in line with that on 2026-12-24, from ten timed
+runs of the fast tier on GitHub's runners (the mean of each test) and one that
+recorded the processes each test started and how long it waited (0.05 s or
+more counts). Older marks stayed, also on the few quicker tests that had
+failed under load. Take times from CI and from several runs: one runner is up
+to 1.6 times slower than another.
+
+Never mark a test that skips itself in the whole suite, like those of the
+guard below: it would run nowhere.
 
 The fast tier also refuses the real pre-run desktop gate. Calling
 mcp_capture.run_prerun_desktop_gate with a real desktop probe

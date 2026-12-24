@@ -30,6 +30,7 @@ from tests.enforce_subset_helpers import (
 from tests.chat_read_utf8_helpers import (
     keep_valid_utf8_bytes as _keep_valid_utf8_bytes_reference,
 )
+from tests._tiers import slow_test
 
 
 COMMAND = "chat_read"
@@ -1121,6 +1122,7 @@ class ChatReadVisibilityTranslatedEnforceTest(unittest.TestCase):
         self.assertAlmostEqual(at_450.alpha, 0.9, places=6)
         self.assertEqual(at_450.shown_at_ms, t0 + 450)
 
+    @slow_test
     def test_detached_or_missing_root_widget_yields_zero_alpha_and_no_shown_at_ms(
         self,
     ) -> None:
@@ -2067,6 +2069,7 @@ class ChatReadVisibilityTranslatedEnforceTest(unittest.TestCase):
                             f"{label}: expected hud_shown False",
                         )
 
+    @slow_test
     def test_reads_without_lines_report_hud_shown_and_empty_sampling_is_noop(self) -> None:
         base_src = CHAT_LOG_PATH.read_text(encoding="utf-8")
         self._run_zero_line_reads(base_src, use_subtest=True)
@@ -2444,6 +2447,7 @@ class ChatReadVisibilityEveryLineTest(unittest.TestCase):
         except Exception as exc:  # a missing guard dereferences null
             self.fail(f"{message}: {exc!r}")
 
+    @slow_test
     def test_null_states_are_skipped_without_an_error(self) -> None:
         guard = "\t\tif (!{name})\n\t\t{{\n\t\t\treturn{value};\n\t\t}}\n"
         self._assert_mutants_fail(
@@ -2750,6 +2754,7 @@ class ChatReadVisibilityToolTest(unittest.IsolatedAsyncioTestCase):
             ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
         )
 
+    @slow_test
     async def test_tool_returns_visibility_fields_and_hud_shown_verbatim(self) -> None:
         bridge_reply = {
             "ok": 1,

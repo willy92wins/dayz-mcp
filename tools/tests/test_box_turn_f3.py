@@ -16,13 +16,16 @@ _TOOLS = Path(__file__).resolve().parents[1]
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
+from dayz_mcp import shared_box_queue
 from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
+from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 _ESPERA = (
     "import os, pathlib, sys, time\n"
     "pathlib.Path(os.environ['READY']).write_text('up', encoding='utf-8')\n"
-    "limit = time.time() + 30\n"
+    f"limit = time.time() + {HANG_GUARD_S}\n"
     "while time.time() < limit:\n"
     "    if pathlib.Path(os.environ['RELEASE']).exists():\n"
     "        raise SystemExit(0)\n"
@@ -34,7 +37,7 @@ _DAYZ_CHILD = (
     "import os, pathlib, time\n"
     "pathlib.Path(os.environ['CHILD_PIDFILE']).write_text("
     "str(os.getpid()), encoding='utf-8')\n"
-    "time.sleep(60)\n"
+    f"time.sleep({HANG_GUARD_S})\n"
 )
 
 
@@ -104,7 +107,7 @@ class BoxTurnF3(unittest.TestCase):
             env=env or self._env(),
             capture_output=True,
             text=True,
-            timeout=40,
+            timeout=HANG_GUARD_S,
         )
 
     def _line(self, completed: subprocess.CompletedProcess) -> dict:
@@ -112,6 +115,26 @@ class BoxTurnF3(unittest.TestCase):
         self.assertTrue(text, completed.stderr)
         return json.loads(text[-1])
 
+    def _follow_place(self, proc: subprocess.Popen, writes: int, until=lambda _place: False) -> list[dict]:
+        """The place of ``hb`` in the queue after each write of box_turn, up to ``writes`` or until ``until``.
+
+        box_turn writes its place once per pass, so its passes bound this wait and seconds do not.
+        """
+        deadline = time.time() + HANG_GUARD_S
+        places: list[dict] = []
+        while time.time() < deadline and len(places) < writes and proc.poll() is None:
+            entries = shared_box_queue.read_view(
+                now=time.time(), root=self.root, write_purge=False
+            )["entries"]
+            place = next((entry for entry in entries if entry.get("holder") == "hb"), None)
+            if place is not None and (not places or place != places[-1]):
+                places.append(place)
+                if until(place):
+                    break
+            time.sleep(0.02)
+        return places
+
+    @slow_test
     def test_f3_neg3_missing_or_empty_purpose_writes_nothing(self) -> None:
         missing = self._run(["run", "--", sys.executable, "-c", "print('no')"])
         self.assertEqual(missing.returncode, 2)
@@ -128,6 +151,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertEqual(self._line(absent), {"box_turn": "bad_args", "exit": 2})
         self.assertFalse((self.root / "box-queue.json").exists())
 
+    @slow_test
     def test_f3_exit_command_75_is_ran_and_timeout_is_wait_expired(self) -> None:
         ran = self._run(
             [
@@ -170,6 +194,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertEqual(self._line(expired), {"box_turn": "wait_expired", "exit": 75})
         self.assertFalse(marker.exists())
 
+    @slow_test
     def test_f3_pos4_tcp_listen_is_free_reservation_or_unknown_occupies(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.bind(("127.0.0.1", 0))
@@ -203,6 +228,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertIs(unknown_payload["occupied"], True)
         self.assertEqual(unknown_payload["reason"], "scan_unknown")
 
+    @slow_test
     def test_f3_pos3_waits_for_mcp_run_then_occupies_as_foreign_holder(self) -> None:
         from dayz_mcp.process_lifecycle import ProcessLifecycle, RunManifestStore
         from dayz_mcp.runtime_state import RuntimePaths
@@ -236,7 +262,7 @@ class BoxTurnF3(unittest.TestCase):
                 "--holder",
                 "hb",
                 "--wait-s",
-                "20",
+                str(HANG_GUARD_S),
                 "--",
                 sys.executable,
                 "-c",
@@ -249,11 +275,16 @@ class BoxTurnF3(unittest.TestCase):
             text=True,
         )
         try:
-            time.sleep(0.6)
+            places = self._follow_place(proc, writes=3)
             self.assertFalse(ready.exists(), "box_turn ran while the MCP claim was held")
+            self.assertEqual(
+                [place["state"] for place in places],
+                ["waiting"] * 3,
+                "box_turn did not wait behind the MCP claim",
+            )
             coord.box_wait_touch(owner, held.get("box_ticket"), done=True)
             held = None
-            deadline = time.time() + 15
+            deadline = time.time() + HANG_GUARD_S
             while time.time() < deadline and not ready.exists():
                 if proc.poll() is not None:
                     break
@@ -319,13 +350,15 @@ class BoxTurnF3(unittest.TestCase):
             coord.release(other, lease["lease_token"])
 
             release.write_text("go", encoding="utf-8")
-            stdout, stderr = proc.communicate(timeout=20)
+            stdout, stderr = proc.communicate(timeout=HANG_GUARD_S)
         finally:
             if held is not None:
                 coord.box_wait_touch(owner, held.get("box_ticket"), done=True)
             if proc.poll() is None:
                 proc.kill()
-                proc.communicate(timeout=10)
+                # Its command outlives it and keeps the pipes open.
+                release.write_text("go", encoding="utf-8")
+                proc.communicate(timeout=HANG_GUARD_S)
         self.assertEqual(proc.returncode, 0, stderr)
         self.assertEqual(json.loads(stderr.strip().splitlines()[-1]), {"box_turn": "ran", "exit": 0})
         self.assertEqual(stdout, "")
@@ -333,6 +366,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertEqual(json.loads(free.stdout)["occupied"], False)
         self.assertEqual(json.loads(free.stdout)["queue"], [])
 
+    @slow_test
     def test_f3_neg4_kill_purges_owner_and_live_child_keeps_the_box(self) -> None:
         pidfile = self.root / "dayz-pids"
         spec = self._spec(pidfile=str(pidfile))
@@ -348,7 +382,7 @@ class BoxTurnF3(unittest.TestCase):
                 "--holder",
                 "hb",
                 "--wait-s",
-                "10",
+                str(HANG_GUARD_S),
                 "--",
                 sys.executable,
                 "-c",
@@ -361,15 +395,24 @@ class BoxTurnF3(unittest.TestCase):
         )
         child = 0
         try:
-            deadline = time.time() + 15
-            while time.time() < deadline and not pidfile.is_file():
+            deadline = time.time() + HANG_GUARD_S
+            while time.time() < deadline and not (
+                pidfile.is_file() and pidfile.read_text(encoding="utf-8").strip()
+            ):
                 if proc.poll() is not None:
                     break
                 time.sleep(0.05)
             self.assertTrue(pidfile.is_file(), "the child did not publish its pid")
             child = int(pidfile.read_text(encoding="utf-8").strip())
+            # box_turn passes its place to the child just after it starts it. A kill
+            # before that drops the place, so wait for it, but not for ever.
+            self._follow_place(
+                proc,
+                writes=10,
+                until=lambda place: place["owner_pid"] != int(place["session_id"].split(":")[1]),
+            )
             proc.kill()
-            proc.wait(timeout=10)
+            proc.wait(timeout=HANG_GUARD_S)
             self.assertTrue(_alive(child), "the DayZ child died with box_turn")
             status = self._run(
                 ["status", "--json"],
@@ -383,7 +426,7 @@ class BoxTurnF3(unittest.TestCase):
         finally:
             if proc.poll() is None:
                 proc.kill()
-                proc.wait(timeout=10)
+                proc.wait(timeout=HANG_GUARD_S)
             if child:
                 _stop_pid(child)
         gone = self._run(
@@ -393,6 +436,7 @@ class BoxTurnF3(unittest.TestCase):
         )
         self.assertIs(json.loads(gone.stdout)["occupied"], False)
 
+    @slow_test
     def test_p1_1_reads_that_never_work_exit_70_without_starting_the_command(self) -> None:
         marker = self.root / "must-not-run"
         command = [sys.executable, "-c", f"import pathlib; pathlib.Path({str(marker)!r}).touch()"]
@@ -412,6 +456,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertEqual(document.read_text(encoding="utf-8"), "{")
         self.assertFalse(marker.exists())
 
+    @slow_test
     def test_a_udp_port_without_a_name_in_the_first_reads_does_not_stop_the_command(self) -> None:
         proc = self._run(
             ["run", "--purpose", "t", "--wait-s", "20", "--", sys.executable, "-c", "import sys; sys.exit(7)"],
@@ -420,6 +465,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertEqual(proc.returncode, 7)
         self.assertEqual(self._line(proc), {"box_turn": "ran", "exit": 7})
 
+    @slow_test
     def test_p1_2_command_stdio_is_inherited(self) -> None:
         proc = self._run(
             [
@@ -438,6 +484,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertIn("CMD_STDOUT", proc.stdout)
         self.assertIn("CMD_STDERR", proc.stderr)
 
+    @slow_test
     def test_p1_3_ctrl_c_does_not_free_the_box_under_a_live_child(self) -> None:
         import signal
         import threading
@@ -513,6 +560,7 @@ class BoxTurnF3(unittest.TestCase):
                 os.environ.pop("DAYZ_BOX_TURN_RESERVATION", None)
             self.assertIs(bypassed["occupied"], True)
 
+    @slow_test
     def test_p3_wait_s_isfinite_udp_unknown_wins_and_invalid_ticket_clears(self) -> None:
         from dayz_mcp import box_turn
 

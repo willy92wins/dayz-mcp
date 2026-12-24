@@ -25,6 +25,7 @@ from unittest import mock
 
 from dayz_mcp.core import EXPECTED_BRIDGE_VERSION
 from tests.pbo_helpers import build_pbo, marker_bytes
+from tests._tiers import slow_test
 
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
@@ -717,6 +718,7 @@ class MakeReleaseTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertTrue(stderr.getvalue().startswith("bisign_missing"))
 
+    @slow_test
     def test_real_release_files_and_gitignore(self) -> None:
         release = self.require_release()
         real_bikey = TOOLS_DIR / "release" / "DayZ_MCP.bikey"

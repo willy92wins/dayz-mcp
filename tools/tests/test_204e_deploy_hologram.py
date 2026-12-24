@@ -51,6 +51,7 @@ from tests.enforce_subset_helpers import (
     clean,
     method_body,
 )
+from tests._tiers import slow_test
 
 DISPATCH = "protected bool DispatchActionUse(MCPCommand command, MCPResult result)"
 ACTION_COMMANDS = (
@@ -274,6 +275,7 @@ class DeployRefusalDescriptionTest(unittest.TestCase):
     def _description(self, name: str) -> str:
         return self.app._tool_manager.get_tool(name).description
 
+    @slow_test
     def test_action_use_names_the_codes_and_the_fields(self) -> None:
         description = self._description("action_use")
         for part in (

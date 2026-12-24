@@ -16,6 +16,7 @@ from pathlib import Path, PureWindowsPath
 from dayz_mcp import native_broker_protocol
 from tests._bundle_paths import requires_built_bundle
 from tests._source_snapshot import source_of
+from tests._tiers import slow_test
 
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
@@ -699,6 +700,7 @@ class PackagedModuleClosureTest(unittest.TestCase):
     clone that has none.
     """
 
+    @slow_test
     def test_every_dayz_mcp_import_of_a_packaged_module_is_itself_packaged(self) -> None:
         builder = importlib.import_module(BUILD_MODULE)
         packaged = set(builder.PACKAGED_MODULES)

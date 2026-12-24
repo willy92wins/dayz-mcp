@@ -25,6 +25,7 @@ from tests.process_lifecycle_helpers import (
     process,
     snapshot,
 )
+from tests._tiers import slow_test
 
 _PRODUCTION_LIFECYCLE = (_TOOLS_DIR / "dayz_mcp" / "process_lifecycle.py").resolve()
 
@@ -144,6 +145,7 @@ class ReapDeadRunsLockedTerminateInvariantTest(unittest.TestCase):
             + "; ".join(leftover),
         )
 
+    @slow_test
     def test_reap_dead_runs_does_not_early_return_under_quarantine(self) -> None:
         source_path = _production_source_path()
         self.assertEqual(source_path, _PRODUCTION_LIFECYCLE)

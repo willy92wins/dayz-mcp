@@ -34,6 +34,7 @@ from tests.fence_helpers import (
     poll_census_query,
 )
 from tests.lease_helpers import SequentialIds
+from tests._tiers import slow_test
 
 
 COMMAND = "action_hold"
@@ -257,6 +258,7 @@ class HoldDispatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("selector", call.await_args.args[1])
         self.assertNotIn("hold_timeout_s", call.await_args.args[1])
 
+    @slow_test
     async def test_hold_timeout_s_is_refused_without_hold(self) -> None:
         app, runtime = build_app(ServerConfig(key="test-key", port=0, log_sink=lambda _m: None))
         call = AsyncMock(return_value={"ok": 1})
@@ -291,6 +293,7 @@ class HoldCapabilityTest(unittest.IsolatedAsyncioTestCase):
         enqueue.assert_not_awaited()
         return _tool_error_text(raised.exception)
 
+    @slow_test
     async def test_missing_malformed_and_exception_dispatch_nothing(self) -> None:
         for status in (
             _status(["action_use"]),

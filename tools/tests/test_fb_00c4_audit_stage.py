@@ -44,6 +44,7 @@ from tests.lease_helpers import (
 )
 from tests.lifecycle_helpers import IDENTITY, IDENTITY_PAYLOAD, LifecycleFixtureContext
 from tests.session_http_helpers import SessionLoopback
+from tests._tiers import slow_test
 
 
 _SPAWN_ARGS = {"type": "X", "pos": [1, 2, 3], "flags": 0, "rotation": 0}
@@ -476,6 +477,7 @@ class CoordinatorAuditStageTest(unittest.TestCase):
         self.assertEqual(_stage(result), (503, "audit_failed", "compensation"))
         self.assertNotIn("lease_token", result[1])
 
+    @slow_test
     def test_reservation_names_a_same_client_queue_request_still_in_flight(self) -> None:
         entered = threading.Event()
         resume = threading.Event()

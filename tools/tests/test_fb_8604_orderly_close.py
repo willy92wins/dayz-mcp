@@ -709,6 +709,13 @@ def _write_rpt(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def _append_log(path: Path, text: str) -> None:
+    # Append in place: the close reads this log on a worker thread, and a
+    # truncate-then-write could be seen as an empty file.
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(text)
+
+
 class CloseToolRuntime:
     def __init__(
         self,
@@ -1089,6 +1096,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         real_iterdir = Path.iterdir
         real_open = Path.open
         real_stat = Path.stat
+        real_scandir = os.scandir
 
         def iterdir(self):
             touches.append(("iterdir", str(self)))
@@ -1101,6 +1109,10 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         def stat(self, *args, **kwargs):
             touches.append(("stat", str(self)))
             return real_stat(self, *args, **kwargs)
+
+        def scandir(path):
+            touches.append(("scandir", str(path)))
+            return real_scandir(path)
 
         def assert_untouched() -> None:
             outside = [
@@ -1122,6 +1134,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
                 patch.object(Path, "iterdir", iterdir),
                 patch.object(Path, "open", path_open),
                 patch.object(Path, "stat", stat),
+                patch.object(os, "scandir", scandir),
             ):
                 try:
                     result = await _close_tool(runtime, graceful_timeout_s=0.2)
@@ -1138,6 +1151,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             patch.object(Path, "iterdir", iterdir),
             patch.object(Path, "open", path_open),
             patch.object(Path, "stat", stat),
+            patch.object(os, "scandir", scandir),
         ):
             try:
                 result = await _close_tool(runtime, graceful_timeout_s=0.2)
@@ -1285,6 +1299,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(_serialized_has_host_path(result, self.root))
 
+    @slow_test
     async def test_62c5_logout_finished_in_script_log_adds_no_warning(self) -> None:
         # The finished line lives in the script log, and it has to be the
         # linked uid written after the client close. A line already on disk
@@ -1299,10 +1314,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         async def write_logout() -> None:
             while not any(roles == ("client",) for roles, _at in runtime.close_at):
                 await asyncio.sleep(0.01)
-            script.write_text(
-                script.read_text(encoding="utf-8") + self._logout_line(uid),
-                encoding="utf-8",
-            )
+            _append_log(script, self._logout_line(uid))
 
         writer = asyncio.create_task(write_logout())
         result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
@@ -1380,10 +1392,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.12)
             runtime.logout_at = time.monotonic()
-            script.write_text(
-                script.read_text(encoding="utf-8") + self._logout_line(uid),
-                encoding="utf-8",
-            )
+            _append_log(script, self._logout_line(uid))
 
         runtime.logout_at = None
         writer = asyncio.create_task(write_logout())
@@ -1428,16 +1437,10 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.05)
             runtime.first_logout_at = time.monotonic()
-            script.write_text(
-                script.read_text(encoding="utf-8") + self._logout_line("uid-dev"),
-                encoding="utf-8",
-            )
+            _append_log(script, self._logout_line("uid-dev"))
             await asyncio.sleep(0.25)
             runtime.second_logout_at = time.monotonic()
-            script.write_text(
-                script.read_text(encoding="utf-8") + self._logout_line("uid-ace"),
-                encoding="utf-8",
-            )
+            _append_log(script, self._logout_line("uid-ace"))
 
         runtime.first_logout_at = None
         runtime.second_logout_at = None
@@ -1510,11 +1513,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         async def write_wrong_uid() -> None:
             while not any(roles == ("client",) for roles, _at in runtime.close_at):
                 await asyncio.sleep(0.01)
-            script.write_text(
-                script.read_text(encoding="utf-8")
-                + self._logout_line("unrelated-uid"),
-                encoding="utf-8",
-            )
+            _append_log(script, self._logout_line("unrelated-uid"))
 
         writer = asyncio.create_task(write_wrong_uid())
         result = await _close_tool(runtime, graceful_timeout_s=0.4)
@@ -1575,6 +1574,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["graceful"])
         self.assertFalse(_serialized_has_host_path(result, self.root))
 
+    @slow_test
     async def test_62c5_rejoined_player_accepts_only_a_logout_after_close(
         self,
     ) -> None:
@@ -1594,10 +1594,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.12)
             runtime.logout_at = time.monotonic()
-            script.write_text(
-                script.read_text(encoding="utf-8") + self._logout_line("uid-dev"),
-                encoding="utf-8",
-            )
+            _append_log(script, self._logout_line("uid-dev"))
 
         runtime.logout_at = None
         writer = asyncio.create_task(write_current_logout())
@@ -1853,8 +1850,9 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         while not any(roles == ("client",) for roles, _at in runtime.close_at):
             await asyncio.sleep(0.01)
         runtime.logout_at = time.monotonic()
-        script.write_text(script.read_text(encoding="utf-8") + text, encoding="utf-8")
+        _append_log(script, text)
 
+    @slow_test
     async def test_2986_130_script_log_connect_waits_for_the_logout(self) -> None:
         # The RPT on disk has no connect line; the script log's addon line
         # and its derived uid keep the server open until the logout line.
@@ -1882,6 +1880,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["graceful"])
         self.assertFalse(_serialized_has_host_path(result, self.root))
 
+    @slow_test
     async def test_2986_129_script_log_connect_adds_no_second_row(self) -> None:
         # 1.29 has both connect lines on disk: one player, one row.
         runtime = self._runtime()

@@ -24,6 +24,7 @@ from dayz_mcp import dayz_test_request, dayz_test_tool, native_launcher_transact
 from tests.client_helpers import _fixture_client_runtime
 from tests.dayz_test_tool_helpers import RUN_ID, _Bundle, _Opened, _policy, _sealed
 from tests.server_boot_helpers import LAUNCHED, LIVE_PID, BootEnv, FrozenWallClock, StopRuntime, set_times
+from tests._tiers import slow_test
 
 OPT_INS: dict[str, object] = {"storage_policy": "keep", "no_bridge": True, "server_executable": "retail"}
 AT_REST: dict[str, object] = {"storage_policy": "rotate", "no_bridge": False, "server_executable": "diag"}
@@ -253,6 +254,7 @@ class BootGateTest(_Launch):
                     # How far it got is in the answer, though it was gone at the first look.
                     self.assertIs(result["server_boot"]["complete"], script.endswith(MISSION))
 
+    @slow_test
     async def test_a_run_that_the_daemon_has_retired_is_a_server_that_is_gone(self) -> None:
         # Its reaper empties the row of a run whose processes are gone, and later drops it.
         for label, asked in self.KINDS.items():
@@ -311,6 +313,7 @@ class BootGateTest(_Launch):
                     self.assertIsNone(result["server_alive"])
                     self.assertIn("dayz_test_stop", result["remediation"])
 
+    @slow_test
     @unittest.skipUnless(os.name == "nt", "creation times are set through SetFileTime")
     async def test_only_the_logs_that_this_launch_wrote_count(self) -> None:
         # A server that was evicted, or that did not last, created its logs a
@@ -363,6 +366,7 @@ class BootGateTest(_Launch):
         self.assert_closed(env, result, "server_exited_during_boot")
         self.assertLess(env.clock.elapsed, 30.0)
 
+    @slow_test
     async def test_a_server_that_does_not_finish_loading_is_closed(self) -> None:
         for label, asked in self.KINDS.items():
             for script in (MODULES, None):
@@ -370,6 +374,7 @@ class BootGateTest(_Launch):
                     env = self.env()
                     self.assert_closed(env, await self.launch(env, script, **asked), "server_boot_timeout")
 
+    @slow_test
     async def test_the_wait_is_the_one_that_was_asked(self) -> None:
         env = self.env()
         await self.launch(env, MODULES, no_bridge=True, server_wait_s=300)
@@ -384,6 +389,7 @@ class BootGateTest(_Launch):
                 self.assertIs(result["server_boot"]["termination_countdown"], True)
                 self.assert_closed(env, result, "server_boot_timeout")
 
+    @slow_test
     async def test_a_stop_that_fails_is_said_and_the_run_is_left_to_dayz_test_stop(self) -> None:
         refused = {
             "cleanup_degraded": True, "error_code": "run_stop_failed", "exit_code": 2, "ok": False, "run_id": RUN_ID,
@@ -415,6 +421,7 @@ class BootGateTest(_Launch):
                 self.assertNotIn("server_boot_stop", result)
                 self.assertEqual(len(env.kills()), 1)
 
+    @slow_test
     async def test_a_server_with_the_bridge_is_answered_as_before(self) -> None:
         for asked in ({}, {"storage_policy": "keep"}):
             for script, rpt in ((MODULES, RPT), (MODULES + MISSION, RPT + COUNTDOWN)):
@@ -540,6 +547,7 @@ class PublicToolTest(unittest.IsolatedAsyncioTestCase):
             touched.assert_not_awaited()
         return str(refused.exception)
 
+    @slow_test
     def test_the_schema(self) -> None:
         tool = self.app._tool_manager.get_tool("dayz_test_run")
         properties = tool.parameters["properties"]
@@ -549,6 +557,7 @@ class PublicToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(name, tool.parameters["required"])
                 self.assertIn(name, tool.description)
 
+    @slow_test
     async def test_what_is_asked_reaches_the_launch(self) -> None:
         self.free_box()
         self.policy = _retail_policy()
@@ -558,6 +567,7 @@ class PublicToolTest(unittest.IsolatedAsyncioTestCase):
                 sent = self.execute.await_args.kwargs
                 self.assertEqual({name: sent[name] for name in OPT_INS}, {**AT_REST, **asked})
 
+    @slow_test
     async def test_at_rest_nothing_is_read_first_and_an_older_daemon_serves(self) -> None:
         self.free_box()
         self.capabilities = None
@@ -573,6 +583,7 @@ class PublicToolTest(unittest.IsolatedAsyncioTestCase):
                 await self.refusal(**asked)
                 self.session_status.assert_not_awaited()
 
+    @slow_test
     async def test_another_value_is_refused_before_anything_is_read(self) -> None:
         for name, value, reason in (
             ("storage_policy", "none", "storage_policy_invalid"),
@@ -586,6 +597,7 @@ class PublicToolTest(unittest.IsolatedAsyncioTestCase):
                 self.session_status.assert_not_awaited()
                 self.open_launcher.assert_not_called()
 
+    @slow_test
     async def test_a_request_that_the_project_or_the_mode_does_not_admit_touches_no_run(self) -> None:
         for reason, asked in (
             ("retail_server_not_allowed", {"server_executable": "retail"}),
@@ -598,6 +610,7 @@ class PublicToolTest(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(reason, how=how):
                     self.assertIn("bad_dayz_test_request:" + reason, await self.refusal(**asked, **how))
 
+    @slow_test
     async def test_a_daemon_that_does_not_announce_it_is_not_asked(self) -> None:
         # It would take the key and ignore it.
         self.policy = _retail_policy()
@@ -610,10 +623,12 @@ class PublicToolTest(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("daemon_opt_in_unsupported", text)
                         self.assertIn(CAPABILITY[name], text)
 
+    @slow_test
     async def test_a_daemon_that_cannot_be_read_launches_nothing(self) -> None:
         self.lifecycle_status.side_effect = RuntimeError("down")
         await self.refusal(storage_policy="keep", takeover=True)
 
+    @slow_test
     async def test_a_failure_of_the_launcher_is_said_as_in_a_launch(self) -> None:
         # Its message can hold paths of the host, and some of its codes have a better name.
         self.free_box()
@@ -635,6 +650,7 @@ class PublicToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(checked, str(launched.exception))
                 self.assertNotIn("somebody", checked)
 
+    @slow_test
     async def test_with_all_in_place_it_launches_as_any_other(self) -> None:
         self.policy = _retail_policy()
         await self.call(**OPT_INS, takeover=True)

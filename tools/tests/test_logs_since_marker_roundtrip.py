@@ -16,6 +16,7 @@ from dayz_mcp import dayz_test_tool, server
 from dayz_mcp.server import ServerConfig, build_app
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 class LogsSinceMarkerRoundtripTest(unittest.IsolatedAsyncioTestCase):
@@ -73,6 +74,7 @@ class LogsSinceMarkerRoundtripTest(unittest.IsolatedAsyncioTestCase):
         self._lifecycle_patch.stop()
         self._temp.cleanup()
 
+    @slow_test
     async def test_returned_marker_is_accepted_on_the_next_call(self) -> None:
         first = _content_json(await self.app.call_tool("logs_since", {}))
         self.assertIn("marker", first)
@@ -119,6 +121,7 @@ class LogsSinceMarkerRoundtripTest(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual(emitted[self.log.name], ["from dict"])
 
+    @slow_test
     async def test_malformed_string_marker_is_still_bad_marker(self) -> None:
         with self.assertRaises(Exception) as ctx:
             await self.app.call_tool("logs_since", {"marker": "{not json"})

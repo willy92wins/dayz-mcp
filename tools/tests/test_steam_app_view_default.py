@@ -141,6 +141,7 @@ class SuiteSteamViewTest(_SessionToolsFixture):
         self.assertIsNot(server.observe_app_steam_view, sp.observe_app_steam_view)
         self.assertIsNone(tests.no_steam_app_view())
 
+    @slow_test
     async def test_each_session_tool_observes_and_builds_no_provider(self) -> None:
         for tool in _TOOLS:
             result = await self.call(tool)
@@ -149,6 +150,7 @@ class SuiteSteamViewTest(_SessionToolsFixture):
                 self.assertEqual(_RecordingProvider.reads, [])
                 self.assertNotIn("steam_app_view", result)
 
+    @slow_test
     @unittest.skipIf(os.name != "nt", "Windows Steam registry provider defaults: off Windows the default provider is steam_linux's")
 
     async def test_the_real_observation_reads_a_real_registry_provider_for_each_tool(self) -> None:
@@ -273,6 +275,7 @@ class StalledObservationTest(unittest.TestCase):
             thread.join(30.0)
         inner.restore()
 
+    @slow_test
     def test_an_observation_still_running_fails_its_call_and_its_cleanup_keeps_the_patches(
         self,
     ) -> None:

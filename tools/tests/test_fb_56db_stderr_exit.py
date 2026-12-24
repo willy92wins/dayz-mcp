@@ -36,6 +36,7 @@ from unittest.mock import patch
 
 from dayz_mcp import daemon
 from tests._tree_identity import assert_same_checkout
+from tests._tiers import slow_test
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
 # How long the test waits for the child to end by itself, its stderr unread. Then the test reads it.
@@ -152,18 +153,22 @@ class ADaemonThreadWhoseLineBlocksOnAFullStderr(unittest.TestCase):
         if part:
             self.assertTrue(err.startswith(part.encode("ascii")), f"the part did not go out first: {_shown(err)}")
 
+    @slow_test
     def test_the_line_of_the_release_drain(self) -> None:
         self.ends_with_0("drain")
 
+    @slow_test
     def test_the_line_of_the_release_drain_after_a_part_of_a_line(self) -> None:
         """Round 1 of the review: before the thread logs, something wrote to stderr a part of a line, without its
         newline, which stays in the buffer of stderr. The line of the thread fills the pipe. That part must go out
         before the line, as print sends it, and not be left for the flushes at exit, which would wait for a reader."""
         self.ends_with_0("drain", part="a part of a line, ")
 
+    @slow_test
     def test_the_run_reaper(self) -> None:
         self.ends_with_0("reaper")
 
+    @slow_test
     def test_the_input_sampler(self) -> None:
         self.ends_with_0("sampler")
 
@@ -273,6 +278,7 @@ class TheDefaultSinkOfTheLog(unittest.TestCase):
     """What the line is when it does not go through print: the same bytes, all of them, and never a wait for a raw
     file that does not block."""
 
+    @slow_test
     def test_writes_the_bytes_that_print_writes(self) -> None:
         """A child writes one line with the sink of the daemon and then with print, to its stderr: a pipe that the test
         reads. The line has a newline inside, a letter that the encoding of the pipe may have and one that it may
@@ -293,6 +299,7 @@ class TheDefaultSinkOfTheLog(unittest.TestCase):
         self.assertEqual(by_the_sink.count(os.linesep.encode("ascii")), 2, by_the_sink)
         self.assertTrue(by_the_sink.endswith(os.linesep.encode("ascii")), by_the_sink)
 
+    @slow_test
     def test_sends_first_what_stderr_holds_of_a_line(self) -> None:
         """Round 1 of the review. A child writes to stderr a part of a line without its newline, then the line, and
         ends without a flush: what the sink sends is what print sends, the part and then the line."""
@@ -300,6 +307,7 @@ class TheDefaultSinkOfTheLog(unittest.TestCase):
         self.assertIn(b"first part, then the line", by_print)
         self.assertEqual(_said("sink", "after a part"), by_print)
 
+    @slow_test
     def test_writes_one_byte_order_mark_with_a_codec_that_begins_with_one(self) -> None:
         """Round 1 of the review. With stderr in utf-8-sig, a line encoded on its own would carry a byte order mark:
         two lines by the sink are what two lines by print are."""

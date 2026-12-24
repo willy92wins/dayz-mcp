@@ -56,6 +56,7 @@ from tests.stuck_box_helpers import (
     MANAGED_PID,
     REPORTER_PID,
 )
+from tests._tiers import slow_test
 
 MAIN_INSTANCE = registration_name(None)
 SECOND_INSTANCE = registration_name("dev")
@@ -869,6 +870,7 @@ class RefreshBoxHolderRaceTest(Issue585Fixture):
             self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
 
+    @slow_test
     def test_refresh_does_not_republish_a_run_extended_during_its_scan(self) -> None:
         run = self._live_run((4000,))
         self.assertTrue(self.lifecycle._publish_box_holder(run))
@@ -889,6 +891,7 @@ class RefreshBoxHolderRaceTest(Issue585Fixture):
         self.assertEqual(manifest_pids, [4000, 4001])
         self.assertEqual(holder_pids, [4000, 4001])
 
+    @slow_test
     def test_refresh_does_not_resurrect_a_run_retired_during_its_scan(self) -> None:
         run = self._live_run((4000,))
         self.assertTrue(self.lifecycle._publish_box_holder(run))

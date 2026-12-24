@@ -39,6 +39,7 @@ class LoteMProductsTest(unittest.IsolatedAsyncioTestCase):
             ServerConfig(key="k", port=0, log_sink=lambda _m: None)
         )
 
+    @slow_test
     async def test_p0_closed_schema_rejects_extras_inprocess(self) -> None:
         with self.assertRaises(Exception) as ctx:
             await self.app.call_tool("pipeline_resolve", {
@@ -76,6 +77,7 @@ class LoteMProductsTest(unittest.IsolatedAsyncioTestCase):
                 entry = next(e for e in listed["entries"] if e["id"] == fid)
                 self.assertEqual(entry["evidence_ref"], "reviews/2026-09-04-lote-M/REVIEW.md")
 
+    @slow_test
     async def test_p1_invalid_evidence_ref_rejected(self) -> None:
         with self.assertRaises(Exception) as ctx:
             await self.app.call_tool("pipeline_resolve", {
@@ -93,11 +95,13 @@ class LoteMProductsTest(unittest.IsolatedAsyncioTestCase):
             err = exc
         self.assertIsNone(err)
 
+    @slow_test
     async def test_p2_knowledge_extras_rejected(self) -> None:
         with self.assertRaises(Exception) as ctx:
             await self.app.call_tool("dayz_knowledge_prepare", {"path": "X"})
         self.assertIn("bad_args: unexpected arguments", str(ctx.exception))
 
+    @slow_test
     async def test_p3_crop_space_forwarded(self) -> None:
         captured: list[dict] = []
 
@@ -178,6 +182,7 @@ class LoteMProductsTest(unittest.IsolatedAsyncioTestCase):
             await self.app.call_tool("ui_click", {"path": "a/b", "button": True, "timeout_s": 0.5})
         self.assertIn("button", str(ctx.exception))
 
+    @slow_test
     async def test_p4_ui_reload_layout_mode_enum(self) -> None:
         tool = self.app._tool_manager.get_tool("ui_reload_layout")
         mode = tool.parameters["properties"]["mode"]
@@ -215,6 +220,7 @@ class LoteMProductsTest(unittest.IsolatedAsyncioTestCase):
             await self.app.call_tool("dayz_test_run", {"project": "DayZ_MCP", "mode": "offline"})
         self.assertIn("mode", str(ctx.exception))
 
+    @slow_test
     async def test_fb_b319_unknown_id_names_key_and_missing_feedback_id(self) -> None:
         with self.assertRaises(Exception) as ctx:
             await self.app.call_tool("pipeline_resolve", {

@@ -13,6 +13,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from dayz_mcp import dayz_test_request, launch_logs, log_tail, server
 from tests.client_helpers import _fixture_client_runtime
 from tests.dayz_test_tool_helpers import RUN_ID, _policy
+from tests._tiers import slow_test
 
 
 class AdminlogRequestTest(unittest.TestCase):
@@ -82,6 +83,7 @@ class AdminlogPublicTest(unittest.IsolatedAsyncioTestCase):
             app, _ = server.build_app(config)
         return app, runtime
 
+    @slow_test
     async def test_public_schema_rejects_client_before_queue(self):
         app, runtime = self.app()
         tool = app._tool_manager.get_tool("dayz_test_run")

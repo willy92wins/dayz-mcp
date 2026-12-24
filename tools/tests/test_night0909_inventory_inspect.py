@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from dayz_mcp import loopback, result_prune, server
 from dayz_mcp.session_coordination import command_requires_lease
+from tests._tiers import slow_test
 
 ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = Path(os.environ.get("NIGHT0909_BRIDGE_SOURCE", str(ROOT / "addon/scripts/5_Mission/MCPBridge.c")))
@@ -86,6 +87,7 @@ class InventoryInspectStructureTest(unittest.TestCase):
 
 
 class InventoryInspectPublicTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_existing_public_tool_forwards_inventory_and_keeps_both_payloads(self):
         class Runtime:
             def __init__(self):

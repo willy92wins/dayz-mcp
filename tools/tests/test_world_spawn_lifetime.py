@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, patch
 from dayz_mcp import loopback, result_prune, server
 from tests._addon_paths import addon_root
 from tests.fence_helpers import bind_both_peers
+from tests._tiers import slow_test
 
 
 MISSION = addon_root() / "scripts" / "5_Mission"
@@ -262,6 +263,7 @@ class SpawnLifetimeToolTest(unittest.IsolatedAsyncioTestCase):
         )
         return args
 
+    @slow_test
     async def test_lifetime_travels_with_its_flag_and_neither_without_it(self) -> None:
         for given, sent in ((600, 600.0), (0.5, 0.5), (3888000.0, 3888000.0), (3888000, 3888000.0)):
             with self.subTest(lifetime_s=given):
@@ -277,6 +279,7 @@ class SpawnLifetimeToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(omitted=arguments):
                 self.assertEqual(set(await self._sent(arguments)), _BARE_KEYS)
 
+    @slow_test
     async def test_out_of_range_nan_and_inf_are_refused_before_the_bridge(self) -> None:
         call = AsyncMock(return_value={"ok": 1})
         with patch.object(self.runtime, "call_bridge", new=call):
@@ -305,6 +308,7 @@ class SpawnLifetimeToolTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("lifetime_s", str(raised.exception))
         call.assert_not_awaited()
 
+    @slow_test
     def test_description_names_the_cleanup_and_the_override(self) -> None:
         tool = self.app._tool_manager.get_tool("world_spawn")
         description = tool.description or ""

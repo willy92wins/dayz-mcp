@@ -66,6 +66,7 @@ from tests.starting_cancel_helpers import (
     _Bindings,
     _Fixture,
 )
+from tests._tiers import slow_test
 
 
 def _extension_request(request: dict[str, object]) -> dict[str, object]:
@@ -125,6 +126,7 @@ class StartingWindowStopTest(_StartingCancelTestCase):
         self.assertEqual(started.get("state"), "EXITED")
         self._assert_cancelled()
 
+    @slow_test
     def test_stop_that_cannot_reach_the_launch_refuses_by_name(self) -> None:
         self.fixture.lifecycle._starting_cancel_settle_s = 0.05
         start_thread = self.fixture.start_in_thread()
@@ -157,6 +159,7 @@ class StartingWindowStopTest(_StartingCancelTestCase):
             process_lifecycle._STARTING_CANCEL_SETTLE_S,
         )
 
+    @slow_test
     def test_settle_wait_covers_a_slow_kill_confirmation(self) -> None:
         fixture = _Fixture()
         self.addCleanup(fixture.close)
@@ -841,6 +844,7 @@ class ToolSurfaceStartingStopTest(unittest.IsolatedAsyncioTestCase):
         surface.start()
         return fixture, surface
 
+    @slow_test
     async def test_public_tool_cancels_a_fresh_launch_without_a_run_id(self) -> None:
         fixture, surface = self._surface()
         run_task = asyncio.create_task(
@@ -882,6 +886,7 @@ class ToolSurfaceStartingStopTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(fixture.launcher.terminate_calls, 1)
 
+    @slow_test
     async def test_public_tool_reports_launch_cancel_pending(self) -> None:
         fixture, surface = self._surface()
         fixture.lifecycle._starting_cancel_settle_s = 0.05
@@ -904,6 +909,7 @@ class ToolSurfaceStartingStopTest(unittest.IsolatedAsyncioTestCase):
         run_result = _content_json(await asyncio.wait_for(run_task, timeout=10.0))
         self.assertEqual(run_result["error_code"], "launch_cancelled")
 
+    @slow_test
     async def test_public_tool_reports_launch_cancel_degraded(self) -> None:
         fixture, surface = self._surface(confirmed_exit=False)
         run_task = asyncio.create_task(
@@ -931,6 +937,7 @@ class ToolSurfaceStartingStopTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(stored.owner_session_id)
         self.assertEqual([item.pid for item in stored.processes], [fixture.launcher.pid])
 
+    @slow_test
     async def test_public_stop_refuses_a_held_session_lease(self) -> None:
         # A session that acquired its own lease is busy: the public tool names
         # the refusal instead of silently waiting for the run or the lock.
@@ -960,6 +967,7 @@ class ToolSurfaceStartingStopTest(unittest.IsolatedAsyncioTestCase):
             "release your session lease first", str(caught.exception)
         )
 
+    @slow_test
     async def test_public_stop_of_a_running_idle_run_uses_the_locked_path(self) -> None:
         fixture, surface = self._surface()
         record = process(7300, role="client")

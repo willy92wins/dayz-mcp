@@ -25,6 +25,7 @@ from unittest.mock import patch
 from dayz_mcp import mod_adapters, server
 from dayz_mcp.server import ServerConfig, ToolError, build_app
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 _TYPE = "ExampleVehicle_01"
 _POS = [7500.5, 12.25, 7490.0]
@@ -141,6 +142,7 @@ class EngineServerReadbackTest(unittest.IsolatedAsyncioTestCase):
 
     # --- the ticket --------------------------------------------------------
 
+    @slow_test
     async def test_the_client_engine_on_with_the_server_engine_off_is_not_confirmed(self) -> None:
         result = await self._call(telemetry_read=_server(0))
 
@@ -211,6 +213,7 @@ class EngineServerReadbackTest(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(seconds, 0.25 + 1e-9)
         self.assertLessEqual(self.bridge.now - reads[0][4], 3.0 + 0.05 + 1e-6)
 
+    @slow_test
     async def test_a_last_read_cut_short_keeps_the_last_reading(self) -> None:
         # The 3 s end in the middle of a read for most read times. The server
         # was read, and it did not agree: that is false, not "could not read".
@@ -224,6 +227,7 @@ class EngineServerReadbackTest(unittest.IsolatedAsyncioTestCase):
                 reads = self.bridge.reads()
                 self.assertLessEqual(self.bridge.now - reads[0][4], 3.0 + 1e-6)
 
+    @slow_test
     async def test_an_error_after_a_reading_keeps_the_reading(self) -> None:
         for error in (ToolError("timeout waiting for telemetry_read id=9; x"), ToolError("ambiguous_fixture")):
             with self.subTest(str(error)):
@@ -233,11 +237,13 @@ class EngineServerReadbackTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(result["state_confirmed"], False)
                 self.assertEqual((result["engine_on_server"], result["server_readback"]), (1, "found"))
 
+    @slow_test
     async def test_a_server_too_slow_for_the_window_is_a_timeout(self) -> None:
         result = await self._call(telemetry_read=_server(1), costs={"telemetry_read": 3.5})
         self._assert_unread(result, "timeout")
         self.assertEqual(len(self.bridge.reads()), 1)
 
+    @slow_test
     async def test_the_whole_call_stays_within_timeout_s(self) -> None:
         result = await self._call(timeout_s=1.0, telemetry_read=_server(0))
 
@@ -266,6 +272,7 @@ class EngineServerReadbackTest(unittest.IsolatedAsyncioTestCase):
 
     # --- what the server could not say -------------------------------------
 
+    @slow_test
     async def test_a_vehicle_the_server_does_not_find_confirms_nothing(self) -> None:
         # found:0 carries the default engine_on_server 0: with stop, taking it
         # for a reading would confirm an engine nobody read.
@@ -275,12 +282,14 @@ class EngineServerReadbackTest(unittest.IsolatedAsyncioTestCase):
                 self._assert_unread(result, "not_found")
                 self.assertEqual(result["engine_on_client"], client)
 
+    @slow_test
     async def test_two_vehicles_of_the_type_confirm_nothing(self) -> None:
         for message in ("ambiguous_fixture", "ambiguous_fixture; type=x"):
             with self.subTest(message):
                 result = await self._call("stop", telemetry_read=ToolError(message))
                 self._assert_unread(result, "ambiguous")
 
+    @slow_test
     async def test_another_error_of_the_server_read_is_named_by_its_code(self) -> None:
         for error, code in (
             (ToolError("bad_args"), "bad_args"),
@@ -295,6 +304,7 @@ class EngineServerReadbackTest(unittest.IsolatedAsyncioTestCase):
                 self._assert_unread(result, code)
                 self.assertEqual(result["engine_on_client"], 1)
 
+    @slow_test
     async def test_a_server_that_is_not_ready_confirms_nothing(self) -> None:
         # call_bridge answers this envelope, it does not raise.
         envelope = {
@@ -311,6 +321,7 @@ class EngineServerReadbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(result["server_readback"], ("game_not_ready", "not_ready"))
         self.assertEqual(result["ok"], 1)
 
+    @slow_test
     async def test_an_engine_field_that_is_not_0_or_1_is_not_a_reading(self) -> None:
         for value in (None, "0", 2, 0.0, []):
             with self.subTest(value=value):
@@ -325,6 +336,7 @@ class EngineServerReadbackTest(unittest.IsolatedAsyncioTestCase):
 
     # --- a vehicle the client gives no position of --------------------------
 
+    @slow_test
     async def test_no_position_of_the_vehicle_reads_no_server(self) -> None:
         motorbike = {
             "ok": 1,
@@ -363,6 +375,7 @@ class EngineServerReadbackTest(unittest.IsolatedAsyncioTestCase):
 
     # --- the client's answer -----------------------------------------------
 
+    @slow_test
     async def test_a_client_answer_without_the_engine_leaves_it_null(self) -> None:
         result = await self._call(engine_set={"ok": 1}, telemetry_read=_server(1))
 
@@ -370,6 +383,7 @@ class EngineServerReadbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["engine_on_server"], 1)
         self.assertIsNone(result["engine_on_client"])
 
+    @slow_test
     async def test_a_command_the_client_refuses_answers_as_before_and_reads_nothing(self) -> None:
         for code in (
             "not_seated",
@@ -411,6 +425,7 @@ class EngineSetDescriptionTest(unittest.IsolatedAsyncioTestCase):
         tools = {tool.name: tool for tool in await app.list_tools()}
         self.description = " ".join((tools["engine_set"].description or "").split())
 
+    @slow_test
     def test_it_says_which_side_each_field_comes_from(self) -> None:
         for text in (
             "state_confirmed",

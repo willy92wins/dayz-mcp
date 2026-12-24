@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, patch
 from dayz_mcp import bridge_errors, loopback, server
 from tests._addon_paths import addon_root
 from tests.enforce_subset_helpers import method_body
+from tests._tiers import slow_test
 
 BRIDGE = (addon_root() / "scripts" / "5_Mission" / "MCPBridge.c").read_text(encoding="utf-8")
 REPO = Path(__file__).resolve().parents[2]
@@ -91,6 +92,7 @@ class PrepareFixtureRadiusTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("radius", str(caught.exception))
         self.assertIn("50", str(caught.exception))
 
+    @slow_test
     async def test_description_names_the_radius_range(self) -> None:
         app, _runtime = self._app()
         tool = {t.name: t for t in await app.list_tools()}["vehicle_prepare_fixture"]
@@ -109,6 +111,7 @@ class PrepareFixtureRadiusTest(unittest.IsolatedAsyncioTestCase):
         telemetry = tools["telemetry_read"].inputSchema["properties"]["radius"]
         self.assertEqual(telemetry.get("maximum"), limit)
 
+    @slow_test
     async def test_telemetry_read_object_at_radius_is_bounded_before_the_bridge(self) -> None:
         app, runtime = self._app()
         limit = _bridge_object_at_max_radius()

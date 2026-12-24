@@ -42,6 +42,7 @@ from tests.fence_helpers import (
     bound_queue,
     poll_census_query,
 )
+from tests._tiers import slow_test
 
 
 COMMAND = "ui_pause"
@@ -1030,6 +1031,7 @@ class UiPauseEnforceTest(unittest.TestCase):
 class UiPauseEnforceRunTest(unittest.TestCase):
     """Execute the real translated Enforce methods across sync, deferred, and refusal paths."""
 
+    @slow_test
     def test_early_refusal_paths_log_both_ids_and_error_without_calling_pause(self) -> None:
         # 1. Dispatch rejects before DispatchUiPause when GetPlayer() is null (!IsClientInGame()).
         no_player = _UiPauseClientModel()
@@ -1097,6 +1099,7 @@ class UiPauseEnforceRunTest(unittest.TestCase):
         m2.dispatch(COMMAND, 12)
         self.assertEqual(m2.logs, [])
 
+    @slow_test
     def test_synchronous_branches_reply_immediately_without_queuing_job_or_losing_esc_race(
         self,
     ) -> None:
@@ -1178,6 +1181,7 @@ class UiPauseEnforceRunTest(unittest.TestCase):
             [(24, False, "pause_not_opened", (MENU_INGAME_ID, -1))],
         )
 
+    @slow_test
     def test_deferred_branches_read_menu_id_after_on_next_tick(self) -> None:
         # 1. Local player exists in-game, but IsPlayerLoaded() stays false across updates:
         # Pause() sets m_PauseQueued=true without opening MENU_INGAME (:1306, :1314-1317).
@@ -1343,6 +1347,7 @@ class UiPauseEnforceRunTest(unittest.TestCase):
             [(38, False, "pause_not_opened", (-1, -1))],
         )
 
+    @slow_test
     def test_submenu_timeout_and_failure_hooks_report_menu_ids_and_log(self) -> None:
         # Child submenu (e.g. Options=42) open above MENU_INGAME: IsPaused() is true, so Pause()
         # returns synchronously at :1301-1304 with 42 on top; DispatchUiPause replies immediately
@@ -1474,6 +1479,7 @@ class UiPauseEnforceRunTest(unittest.TestCase):
             ],
         )
 
+    @slow_test
     def test_case_c_deferred_job_failure_and_timeout_cancel_queued_pause(self) -> None:
         # 1. Deferred job finishes with job.error != "" via MCP_PostJobFailure.
         failed = _UiPauseClientModel()
@@ -1563,6 +1569,7 @@ class UiPauseEnforceRunTest(unittest.TestCase):
         self.assertEqual(timeout_plain.mission.continue_calls, 0)
         self.assertEqual(len(timeout_plain.logs), 2)
 
+    @slow_test
     def test_case_d_preexisting_vanilla_queue_is_preserved_and_opens_on_load(self) -> None:
         model = _UiPauseClientModel()
         player = _Player(loaded=False)
@@ -1823,6 +1830,7 @@ class UiPauseLeaseCloseTest(unittest.TestCase):
         self.assertLess(dispatch.index("pausedBefore = mission.IsPaused();"), dispatch.index("mission.Pause();"))
         self.assertLess(dispatch.index("mission.Pause();"), dispatch.index("m_MCPPauseMenu = menuAfter;"))
 
+    @slow_test
     def test_a_deferred_pause_answered_then_closed_never_opens_under_the_next_lease(self) -> None:
         model = self._window_closed(_UiPauseClientModel())
         player = _Player(loaded=False)
@@ -1864,6 +1872,7 @@ class UiPauseLeaseCloseTest(unittest.TestCase):
         mutant.on_update(0.05)
         self.assertGreaterEqual(mutant.ui.ingame_openings, 1)
 
+    @slow_test
     def test_b_close_in_the_dispatch_tick_answers_the_job_once_then_cancels(self) -> None:
         model = self._window_closed(_UiPauseClientModel())
         player = _Player(loaded=False)
@@ -1893,6 +1902,7 @@ class UiPauseLeaseCloseTest(unittest.TestCase):
         mutant.on_update(0.05)
         self.assertGreaterEqual(mutant.ui.ingame_openings, 1)
 
+    @slow_test
     def test_c_menu_ui_pause_opened_is_continued_once_and_census_clean(self) -> None:
         model = self._window_closed(_UiPauseClientModel())
         model.dispatch(COMMAND, 53)
@@ -1913,6 +1923,7 @@ class UiPauseLeaseCloseTest(unittest.TestCase):
         self.assertEqual(mutant.mission.continue_calls, 0)
         self.assertTrue(mutant.menu_open())
 
+    @slow_test
     def test_d_queued_pause_that_opened_inside_the_lease_is_mcp_s_and_closed(self) -> None:
         model = self._window_closed(_UiPauseClientModel())
         player = _Player(loaded=False)
@@ -1949,6 +1960,7 @@ class UiPauseLeaseCloseTest(unittest.TestCase):
         self.assertEqual(mutant.mission.continue_calls, 0)
         self.assertTrue(mutant.menu_open())
 
+    @slow_test
     def test_e_a_pause_mcp_did_not_leave_is_neither_touched_nor_counted(self) -> None:
         # The person's own pause menu, no ui_pause.
         own = self._window_closed(_UiPauseClientModel())
@@ -2061,6 +2073,7 @@ class UiPauseLeaseCloseTest(unittest.TestCase):
         blind.lease_close()
         self.assertEqual(blind.mission.continue_calls, 1)
 
+    @slow_test
     def test_f_a_pause_menu_the_person_opens_after_mcp_s_is_not_mcp_s(self) -> None:
         # PX6 a: the person's Continue (queued on the GUI call queue, which ticks after the
         # bridge, dayzgame.c:3012/:3044) and Esc (the next frame, before the bridge's tick)
@@ -2204,6 +2217,7 @@ class UiPauseToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(TOOL, tools)
         return tools[TOOL]
 
+    @slow_test
     async def test_registered_tool_schema_and_description(self) -> None:
         tool = await self._tool()
         description = tool.description or ""
@@ -2223,6 +2237,7 @@ class UiPauseToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(COMMAND, tools_names)
         self.assertNotIn(MAP_TOOL, tools_names)
 
+    @slow_test
     async def test_tool_targets_client_and_returns_both_menu_ids_verbatim(self) -> None:
         bridge_reply = {
             "ok": 1,

@@ -55,6 +55,7 @@ from dayz_mcp.runtime_state import JsonlAuditWriter, RuntimePaths
 from dayz_mcp import loopback
 from tests.fence_helpers import bind_both_peers
 from tempfile import TemporaryDirectory
+from tests._tiers import slow_test
 
 
 IDENTITY_WAITER = ClientIdentity(
@@ -2305,6 +2306,7 @@ def _isolated_client_runtime(config: ServerConfig) -> server_module.ClientRuntim
 
 
 class DayzTestRunWaitForBoxTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_wait_then_launch_when_box_already_free(self) -> None:
         # RED if wait_for_box_s>0 never reaches execute after a free box.
         from tests.client_helpers import _fixture_client_runtime
@@ -2377,6 +2379,7 @@ class DayzTestRunWaitForBoxTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(payload.get("status"), "succeeded")
 
+    @slow_test
     async def test_wait_for_box_s_above_cap_is_bad_args(self) -> None:
         # RED if wait_for_box_s>600 is clamped silently instead of bad_args.
         from tests.client_helpers import _fixture_client_runtime
@@ -2403,6 +2406,7 @@ class DayzTestRunWaitForBoxTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bad_args", str(err.exception))
         self.assertIn("wait_for_box_s", str(err.exception))
 
+    @slow_test
     async def test_dayz_test_run_description_names_wait_for_box_cap(self) -> None:
         from tests.client_helpers import _fixture_client_runtime
 
@@ -2421,6 +2425,7 @@ class DayzTestRunWaitForBoxTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("wait_for_box_s", description)
         self.assertIn(f"{BOX_WAIT_MAX_S:g}", description)
 
+    @slow_test
     async def test_timeout_returns_enriched_active_run_exists(self) -> None:
         from tests.client_helpers import _fixture_client_runtime
 
@@ -2483,6 +2488,7 @@ class DayzTestRunWaitForBoxTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(payload.get("foreign"))
         self.assertEqual(payload.get("hint"), "retry with wait_for_box_s=<n>")
 
+    @slow_test
     async def test_a_wait_that_ends_on_a_lost_read_names_it(self) -> None:
         # fb-788c: the failure names the lost read and keeps the queue offer.
         config = ServerConfig(
@@ -2538,6 +2544,7 @@ class DayzTestRunWaitForBoxTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.get("occupied_by_run_id"), "run-live")
         self.assertIn("queue_offer", payload)
 
+    @slow_test
     async def test_a_wait_whose_joins_all_get_lost_names_the_lost_read(
         self,
     ) -> None:
@@ -2594,6 +2601,7 @@ class DayzTestRunWaitForBoxTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(join, {"wait": True, "ticket": None})
             self.assertEqual(sweep, {"done": True, "ticket": None})
 
+    @slow_test
     async def test_timeout_returns_takeover_required_for_foreign_running_run(
         self,
     ) -> None:
@@ -2669,6 +2677,7 @@ class DayzTestRunWaitForBoxTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("wait_for_box_s", str(payload.get("hint") or ""))
 
+    @slow_test
     async def test_zero_wait_enriches_execute_active_run_exists(self) -> None:
         from tests.client_helpers import _fixture_client_runtime
 

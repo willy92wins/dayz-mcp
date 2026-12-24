@@ -1050,6 +1050,7 @@ class ExactLeaseBarrierTest(unittest.TestCase):
 
 
 class CleanupBudgetAndFencingTest(unittest.TestCase):
+    @slow_test
     def test_releasing_has_injectable_budget_timeout_audit_and_fifo_progress(self) -> None:
         if "cleanup_timeout_s" not in inspect.signature(SessionCoordinator).parameters:
             self.fail("cleanup_timeout_s_missing")
@@ -1104,6 +1105,7 @@ class CleanupBudgetAndFencingTest(unittest.TestCase):
         finally:
             resume.set()
 
+    @slow_test
     def test_late_l1_cleanup_is_fenced_from_same_identity_l2_queue_and_run(self) -> None:
         coordinator_params = inspect.signature(SessionCoordinator).parameters
         state_params = inspect.signature(loopback.ServerState.cleanup_owner).parameters
@@ -1194,6 +1196,7 @@ class CleanupBudgetAndFencingTest(unittest.TestCase):
                 (run.state, run.owner_lease_id), ("RUNNING", l2["lease_id"])
             )
 
+    @slow_test
     def test_late_retail_probe_cannot_enqueue_vehicle_release_after_fence_closes(self) -> None:
         probe_started = threading.Event()
         resume_probe = threading.Event()
@@ -1524,6 +1527,7 @@ class GrantLedgerLinearizationTest(unittest.TestCase):
         self.assertEqual([status for status, _payload in results], [503, 503])
         self.assertEqual(coordinator.snapshot_payload()["queue"], [])
 
+    @slow_test
     def test_same_client_retry_is_bounded_while_first_audit_is_stuck(self) -> None:
         entered = threading.Event()
         resume = threading.Event()

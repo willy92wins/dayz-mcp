@@ -39,6 +39,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import server
 from dayz_mcp.server import ServerConfig, build_app
+from tests._tiers import slow_test
 
 
 def _content_json(result) -> dict:
@@ -162,6 +163,7 @@ class EntitiesQueryCargoWireTest(unittest.IsolatedAsyncioTestCase):
     def _app(self):
         return build_app(ServerConfig(key="k", port=0, log_sink=lambda _m: None))
 
+    @slow_test
     async def test_new_bridge_rows_reach_the_caller_as_bools(self) -> None:
         app, runtime = self._app()
         rows = [ROW_NEW_CONTAINER, ROW_NEW_PLAIN]
@@ -198,6 +200,7 @@ class EntitiesQueryCargoWireTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["type"], "SeaChest")
         self.assertEqual(result["count_total"], 1)
 
+    @slow_test
     async def test_a_mixed_answer_keeps_the_three_verdicts_apart(self) -> None:
         # One response carrying all three: a container, a denial and a silence. The
         # positive sustains the negative -- all-false would be indistinguishable from

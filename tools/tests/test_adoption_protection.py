@@ -67,6 +67,7 @@ from tests.process_lifecycle_helpers import (
     snapshot,
 )
 from tests.steam_helpers import FakeSteamGate
+from tests._tiers import slow_test
 
 
 GENERATION = "gen-now"
@@ -951,6 +952,7 @@ class HttpAdoptionMatrixTest(unittest.TestCase):
     def _allowed(self, kind: str, caller: str) -> bool:
         return caller == "launcher" or kind in {"abandoned", "unreconciled"}
 
+    @slow_test
     def test_grant(self) -> None:
         for kind in ("unknown", "human", "idle", "idle_waiting", "abandoned", "unreconciled"):
             for caller_name, client in (("launcher", LAUNCHER), ("other", OTHER)):
@@ -979,6 +981,7 @@ class HttpAdoptionMatrixTest(unittest.TestCase):
                     self.assertEqual(stored.state, "RUNNING_IDLE")
                     self.assertIsNone(stored.owner_session_id)
 
+    @slow_test
     def test_explicit_adopt_and_worker_stop(self) -> None:
         for kind in ("unknown", "human", "idle", "idle_waiting", "abandoned", "unreconciled"):
             for caller_name, client in (("launcher", LAUNCHER), ("other", OTHER)):
@@ -1136,6 +1139,7 @@ class McpProtectionMessageTest(unittest.IsolatedAsyncioTestCase):
             )
         return payload, seen, execute, stop
 
+    @slow_test
     async def test_queue_adopts_at_once_for_the_launcher(self) -> None:
         payload, seen, execute, stop = await self._run(
             launched=True, takeover=False, on_busy="queue", wait_s=0.2
@@ -1147,6 +1151,7 @@ class McpProtectionMessageTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.get("error_code"), TAKEOVER_REQUIRED)
         self.assertIsNone(payload.get("queue_offer"))
 
+    @slow_test
     async def test_queue_does_not_adopt_for_another_session(self) -> None:
         payload, seen, execute, stop = await self._run(
             launched=False, takeover=False, on_busy="queue", wait_s=0.2
@@ -1161,6 +1166,7 @@ class McpProtectionMessageTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(payload.get("queue_offer"))
         self.assertNotIn("takeover=true", str(payload.get("hint") or ""))
 
+    @slow_test
     async def test_takeover_true_does_not_stop_a_protected_run(self) -> None:
         payload, _seen, execute, stop = await self._run(
             launched=False, takeover=True, on_busy="fail", wait_s=0.0
@@ -1170,6 +1176,7 @@ class McpProtectionMessageTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.get("error_code"), "run_protected")
         self.assertNotIn("takeover=true", str(payload.get("hint") or ""))
 
+    @slow_test
     async def test_stop_precheck_refuses_a_protected_run(self) -> None:
         runtime = _fixture_client_runtime(self._config())
         box = self._box(runtime, launched=False, use_state="human")

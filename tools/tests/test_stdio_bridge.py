@@ -337,6 +337,7 @@ class ListToolsOnceTransportTest(unittest.TestCase):
         path.write_text(body, encoding="utf-8")
         return path
 
+    @slow_test
     def test_lists_tools_over_real_stdio(self) -> None:
         script = self._script(_MINIMAL_MCP_SERVER, "minimal_mcp.py")
         names = list_tools_once(

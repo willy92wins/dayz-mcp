@@ -22,6 +22,7 @@ from dayz_mcp.daemon_policy import AccreditedDaemonPolicy
 from dayz_mcp.native_process_guard import identity_hashes
 from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
 from tests.fence_helpers import INST_SERVER, bind_both_peers
+from tests._tiers import slow_test
 
 
 EXECUTABLE = r"C:\Runtime\python.exe"
@@ -955,6 +956,7 @@ class DaemonKeepaliveTests(unittest.TestCase):
                 self.assertEqual(json.loads(payload.decode("utf-8")), {"error": error})
                 self.assertNotIn("connection", headers)
 
+    @slow_test
     def test_idle_keepalive_closes_before_handler_timeout(self) -> None:
         with patch.object(loopback, "KEEPALIVE_IDLE_S", 0.2):
             sock = socket.create_connection((self.host, self.port), timeout=2.0)
@@ -1086,6 +1088,7 @@ class DaemonKeepaliveTests(unittest.TestCase):
         finally:
             sock.close()
 
+    @slow_test
     def test_poll_answers_while_waits_and_idle_keepalives_fill_the_pool(self) -> None:
         """F2: idle keep-alives must not spend the workers /poll still needs."""
         coordinator = SessionCoordinator(audit=lambda _event: True)
@@ -1444,6 +1447,7 @@ class DaemonKeepaliveTests(unittest.TestCase):
         finally:
             sock.close()
 
+    @slow_test
     def test_stop_does_not_dispatch_persistent_connection(self) -> None:
         """F7: after stop(), a kept-alive socket must not run another request."""
         coordinator = SessionCoordinator(audit=lambda _event: True)

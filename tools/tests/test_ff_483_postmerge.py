@@ -16,6 +16,8 @@ if str(_TOOLS) not in sys.path:
 
 from dayz_mcp import box_turn, shared_box_queue as queue
 from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
+from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 def _identity(name: str) -> ClientIdentity:
@@ -76,7 +78,7 @@ class BoxTurnFixForward(unittest.TestCase):
             env=env or self._env(),
             capture_output=True,
             text=True,
-            timeout=40,
+            timeout=HANG_GUARD_S,
         )
 
     def _line(self, completed) -> dict:
@@ -84,6 +86,7 @@ class BoxTurnFixForward(unittest.TestCase):
         self.assertTrue(text, completed.stderr)
         return json.loads(text[-1])
 
+    @slow_test
     def test_p1_1_bound_mcp_start_blocks_a_box_turn_launch(self) -> None:
         reason = queue.bind_run(
             "mcp-session-aaaa",
@@ -147,6 +150,7 @@ class BoxTurnFixForward(unittest.TestCase):
             None if before else "would-mint",
         )
 
+    @slow_test
     def test_p1_3_exclusion_stays_on_the_live_child_after_wrapper_rebinding(self) -> None:
         import subprocess
 
@@ -240,6 +244,7 @@ class BoxTurnFixForward(unittest.TestCase):
         finally:
             coord.box_wait_touch(waiter, joined.get("box_ticket"), done=True)
 
+    @slow_test
     def test_p2_wait_s_zero_is_bad_args(self) -> None:
         completed = self._run(
             [
@@ -257,6 +262,7 @@ class BoxTurnFixForward(unittest.TestCase):
         self.assertEqual(completed.returncode, 2)
         self.assertEqual(self._line(completed), {"box_turn": "bad_args", "exit": 2})
 
+    @slow_test
     def test_p2_stderr_marker_is_on_its_own_last_line(self) -> None:
         completed = self._run(
             [
@@ -264,7 +270,7 @@ class BoxTurnFixForward(unittest.TestCase):
                 "--purpose",
                 "marker",
                 "--wait-s",
-                "2",
+                str(HANG_GUARD_S),
                 "--",
                 sys.executable,
                 "-c",

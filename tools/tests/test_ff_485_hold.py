@@ -25,6 +25,7 @@ from tests.box_queue_helpers import (
 )
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 _LEASE_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 
@@ -367,6 +368,7 @@ class LifecycleStopAllowedTest(BoxQueueFixture, unittest.TestCase):
 class TakeoverUnreadableRereadTest(unittest.IsolatedAsyncioTestCase):
     """Optional: takeover fails closed if the queue re-read is unreadable."""
 
+    @slow_test
     async def test_takeover_fails_closed_when_reread_is_unreadable(self) -> None:
         from unittest.mock import AsyncMock
 

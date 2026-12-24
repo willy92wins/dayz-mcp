@@ -70,6 +70,7 @@ from tests.lease_helpers import (
     _identity,
 )
 from tests.hang_guard_helpers import HANG_GUARD_S
+from tests._tiers import slow_test
 
 _MAIN_MODULES: dict[str, object] = {}
 
@@ -354,6 +355,7 @@ class ClaimInFlightSeatTests(unittest.TestCase):
             self.assertFalse(coordinator._head_committed_locked())
             self.assertEqual(coordinator._level_head_index_locked("normal"), 0)
 
+    @slow_test
     def test_a_high_joining_during_a_claim_does_not_displace_the_claiming_head(
         self,
     ) -> None:
@@ -1113,6 +1115,7 @@ class PrioritySiblingFailureTests(_BoxQueueCase):
             [("H1", "claimed")],
         )
 
+    @slow_test
     def test_a_read_only_sibling_does_not_fail_a_normal_bind_or_reset(self) -> None:
         self._write_priority(["ghost"])
         path = self._priority_path()
@@ -1156,6 +1159,7 @@ class PrioritySiblingFailureTests(_BoxQueueCase):
 class CrossVersionBoxDocumentTests(_BoxQueueCase):
     """A document written here is read by the previous build, in its order."""
 
+    @slow_test
     def test_the_previous_build_parses_the_document_and_sees_the_queue_order(self) -> None:
         old = _main_box_module()
         self._write([self._entry(ticket="n1", purpose="p-n1")])
@@ -1263,6 +1267,7 @@ class RollbackCoordinatorTests(unittest.TestCase):
         self.assertIsNone(recovered.audit_fault)
         self.assertEqual(recovered.snapshot_status, "valid")
 
+    @slow_test
     def test_a_high_marker_is_refused_by_the_previous_build(self) -> None:
         marker_path, marker = self._frozen_marker("high")
         self.assertEqual(marker["ticket_priority"], "high")
@@ -1518,6 +1523,7 @@ class PriorityArgMessageTests(unittest.TestCase):
 
 
 class ToolArgsTests(unittest.TestCase):
+    @slow_test
     def test_the_tools_refuse_a_priority_request_locally(self) -> None:
         from dayz_mcp.server import ServerConfig, build_app
         from tests.client_helpers import _fixture_client_runtime

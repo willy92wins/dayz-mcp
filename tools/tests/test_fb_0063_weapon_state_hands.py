@@ -14,6 +14,7 @@ from dayz_mcp.server import EXPECTED_SERVER_ARG_CONTRACT_HASH, LEASE_TOOL_LINE
 from tests.mcp_helpers import _content_json
 from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_lease
 from tests._addon_paths import addon_root
+from tests._tiers import slow_test
 
 
 BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
@@ -279,6 +280,7 @@ class WeaponHandsAppToolTest(unittest.IsolatedAsyncioTestCase):
                 2.0,
             )
 
+    @slow_test
     async def test_no_weapon_read_reaches_the_tool_with_type(self) -> None:
         # F3 through the tool: wait_for_result raises on ok=0 and the message
         # is only the error code, so the Enforce read has to come back ok.

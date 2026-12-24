@@ -17,6 +17,7 @@ from pathlib import Path
 from dayz_mcp.server import ServerConfig, build_app
 from tests._addon_paths import addon_root
 from tests.enforce_subset_helpers import method_body
+from tests._tiers import slow_test
 
 BRIDGE = (addon_root() / "scripts" / "5_Mission" / "MCPBridge.c").read_text(encoding="utf-8")
 VEHICLE_DOC = Path(__file__).resolve().parents[2] / "docs" / "VEHICLE_TESTING.md"
@@ -83,6 +84,7 @@ class SeatDescriptionsTest(unittest.IsolatedAsyncioTestCase):
         app, _runtime = build_app(ServerConfig(log_sink=lambda _message: None))
         self.tools = {tool.name: tool for tool in await app.list_tools()}
 
+    @slow_test
     async def test_vehicle_enter_names_the_bridge_wait_from_the_source(self) -> None:
         description = self.tools["vehicle_enter"].description or ""
         self.assertIn(
@@ -141,6 +143,7 @@ class SeatDescriptionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("with either alone", description)
         self.assertNotIn("still fail until vehicle_enter", description)
 
+    @slow_test
     async def test_object_resolve_says_an_attached_item_is_not_found(self) -> None:
         description = _squashed(self.tools["object_resolve"].description or "")
         self.assertIn("The search does not walk attachments", description)

@@ -63,6 +63,7 @@ from tests.process_lifecycle_helpers import (
     snapshot,
 )
 from tests.steam_helpers import FakeSteamGate
+from tests._tiers import slow_test
 
 
 # --------------------------------------------------------------------------
@@ -536,6 +537,7 @@ class ClientExtensionAnswerTest(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
+    @slow_test
     async def test_a_dead_run_adopt_refusal_names_what_the_caller_can_do(self) -> None:
         payload = await self._refusal(
             {
@@ -551,6 +553,7 @@ class ClientExtensionAnswerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("dayz_test_stop", hint)
         self.assertIn("do not adopt the run first", hint)
 
+    @slow_test
     async def test_a_blocker_before_the_box_read_keeps_its_own_reason(self) -> None:
         def foreign(session: str) -> dict[str, object]:
             box = _released_box(session)
@@ -567,6 +570,7 @@ class ClientExtensionAnswerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(payload.get("error_code"), "takeover_required")
 
+    @slow_test
     async def test_a_run_not_adoptable_outside_the_extension_keeps_its_code(self) -> None:
         """Only the recognised extension row is renamed (no widening)."""
 
@@ -594,6 +598,7 @@ class ClientExtensionAnswerTest(unittest.IsolatedAsyncioTestCase):
 
 
 class ClientExtensionDescriptionTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_the_description_names_the_adoption_the_extension_needs(self) -> None:
         app, _runtime = build_app(
             ServerConfig(key="k", port=0, log_sink=lambda _m: None)
