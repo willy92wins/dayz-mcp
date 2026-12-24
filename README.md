@@ -24,6 +24,26 @@ The 104 tools are also useful one at a time — spawn a car and read its telemet
 frame, raycast a placement, record a 20 Hz drive trace as a regression fixture. The
 full surface is in [the tool reference](docs/TOOLS.md).
 
+## Recommended: add the DayZ Modding Knowledge Pack
+
+DayZ-MCP gives an agent hands in the game. It does not teach it to mod. For the
+complete setup, install the [DayZ Modding Knowledge Pack](https://github.com/willy92wins/DayZ-Modding-Knowledge-Pack)
+next to it. It is our other repository: playbooks for Enforce Script, configs, models,
+vehicles, animation and UI, and offline tools such as a script linter. With both, the
+agent knows how to write a change and can check it in the running game.
+
+- **In Claude Code** the pack is one skill, `dayz`. Its README has
+  [the steps to install it](https://github.com/willy92wins/DayZ-Modding-Knowledge-Pack#2-how-to-use-the-skills),
+  and what to do in other agents. Its `dayz-mcp-verify` playbook drives this server.
+- **In any MCP client** this server can also look up the pack's classes and methods by
+  name, with the file and line the pack cites for each one. Run `python -m dayz_mcp.knowledge_pack install`
+  with the Python of the server's environment (it needs Git), then call
+  `dayz_knowledge_prepare` once and `dayz_knowledge_find` to search. The clone installer
+  runs the first command for you.
+
+The pack is optional. Without it, only the three `dayz_knowledge_*` tools have nothing
+to read.
+
 ## Requirements
 
 - Windows, with DayZ and DayZ Tools installed (the server talks to `DayZDiag_x64`).

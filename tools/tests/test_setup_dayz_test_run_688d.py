@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -54,6 +55,92 @@ LAUNCHER_BUILD_STEP = (
 
 def _completed(returncode: int, stdout: str, stderr: str = "") -> SimpleNamespace:
     return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+_PROBE_BUDGET_S = 60.0
+
+
+class _HeldJoinThread:
+    """A Thread whose join returns without spending the budget on the clock.
+
+    ``join(timeout)`` returns when the worker has ended or when this worker is
+    one of those inside the held read (``held``). A missing timeout, or
+    one over the budget, fails the test: an unbounded join would hang, and a
+    join over the budget would give a probe more than it was promised. The
+    second of slack is for rounding: the product passes ``(now + budget) - now``,
+    which can be 60.00000000000011 when the clock did not move between the two
+    reads (on Windows it moves every 15.6 ms before Python 3.13).
+    """
+
+    def __init__(
+        self,
+        target: Callable[[], None],
+        held: list[threading.Thread],
+        budget_s: float,
+        *,
+        name: str | None = None,
+        daemon: bool | None = None,
+    ) -> None:
+        self._held = held
+        self._budget_s = budget_s
+        self._done = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, args=(target,), name=name, daemon=daemon
+        )
+
+    def _run(self, target: Callable[[], None]) -> None:
+        try:
+            target()
+        finally:
+            self._done.set()
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def is_alive(self) -> bool:
+        # _done is set inside the worker just before it ends, so the thread
+        # can still be alive for a moment after its target has returned.
+        return not self._done.is_set() and self._thread.is_alive()
+
+    def join(self, timeout: float | None = None) -> None:
+        if timeout is None or timeout > self._budget_s + 1.0:
+            raise AssertionError(
+                f"join(timeout={timeout!r}) is not within the {self._budget_s:g}s budget"
+            )
+        if timeout < self._budget_s / 2.0:
+            raise AssertionError(
+                f"join(timeout={timeout!r}) is under half the {self._budget_s:g}s "
+                "budget: the read was not given the budget this test asked for"
+            )
+        limit = time.monotonic() + timeout
+        while not self._done.is_set():
+            if self._thread in self._held:
+                return
+            left = limit - time.monotonic()
+            if left <= 0.0:
+                return
+            self._done.wait(min(0.005, left))
+
+
+@contextmanager
+def _held_joins(held: list[threading.Thread], budget_s: float):
+    """setup_cmd.threading with the join of ``_HeldJoinThread``."""
+
+    class _Threading:
+        def __getattr__(self, name: str) -> object:
+            return getattr(threading, name)
+
+        def Thread(
+            self,
+            *,
+            target: Callable[[], None],
+            name: str | None = None,
+            daemon: bool | None = None,
+        ) -> _HeldJoinThread:
+            return _HeldJoinThread(target, held, budget_s, name=name, daemon=daemon)
+
+    with mock.patch.object(setup_cmd, "threading", _Threading()):
+        yield
 
 
 class FakeRunner:
@@ -1490,13 +1577,22 @@ class SetupDayzTestRunTest(unittest.TestCase):
 
     def _lexists_held_on_call(
         self, target: Path, held_from_call: int
-    ) -> tuple[threading.Event, dict[str, int], object]:
+    ) -> tuple[threading.Event, dict[str, int], object, list[threading.Thread]]:
         release = threading.Event()
-        self.addCleanup(release.set)
         real_lexists = os.path.lexists
         normalized = os.path.normcase(os.path.normpath(str(target)))
         calls = {"count": 0}
+        held: list[threading.Thread] = []
         lock = threading.Lock()
+
+        def release_and_join() -> None:
+            release.set()
+            for thread in held:
+                # The abandoned read would otherwise run on while the
+                # temporary directory is cleaned up.
+                thread.join()
+
+        self.addCleanup(release_and_join)
 
         def hanging_lexists(candidate: object) -> bool:
             if os.path.normcase(os.path.normpath(str(candidate))) == normalized:
@@ -1504,23 +1600,31 @@ class SetupDayzTestRunTest(unittest.TestCase):
                     calls["count"] += 1
                     position = calls["count"]
                 if position >= held_from_call:
-                    release.wait(10)
+                    held.append(threading.current_thread())
+                    # The read waits out the whole probe budget: a stall that
+                    # lets it finish would already fail the test's bound.
+                    release.wait(_PROBE_BUDGET_S)
             return real_lexists(str(candidate))
 
-        return release, calls, hanging_lexists
+        return release, calls, hanging_lexists, held
 
     @slow_test
     def test_repeated_policy_rule_check_runs_under_the_probe_deadline(self) -> None:
         self.install_prerequisites()
-        release, calls, hanging_lexists = self._lexists_held_on_call(
+        release, calls, hanging_lexists, held = self._lexists_held_on_call(
             self.state / "build-temp", 2
         )
         started = time.monotonic()
-        with mock.patch.object(
-            setup_cmd.os.path, "lexists", side_effect=hanging_lexists
+        with (
+            _held_joins(held, _PROBE_BUDGET_S),
+            mock.patch.object(
+                setup_cmd.os.path, "lexists", side_effect=hanging_lexists
+            ),
         ):
             code, payload, _text = self.run_setup(
-                self.policy_args(), launcher_probe=True, probe_timeout_s=1.0
+                self.policy_args(),
+                launcher_probe=True,
+                probe_timeout_s=_PROBE_BUDGET_S,
             )
         elapsed = time.monotonic() - started
         release.set()
@@ -1530,7 +1634,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         policy = payload["dayz_test_run"]["policy"]
         self.assertEqual(policy["state"], "blocked")
         self.assertEqual(policy.get("error"), "probe_timeout")
-        self.assertLess(elapsed, 8)
+        self.assertLess(elapsed, _PROBE_BUDGET_S / 2.0)
         self.assertFalse(self.policy_path().exists())
         for name in ("mods", "mods-store", "build-temp", "dayz-test-dev"):
             self.assertFalse(os.path.lexists(str(self.state / name)))
@@ -1538,15 +1642,20 @@ class SetupDayzTestRunTest(unittest.TestCase):
     @slow_test
     def test_post_junction_policy_rule_check_runs_under_the_probe_deadline(self) -> None:
         self.install_prerequisites()
-        release, calls, hanging_lexists = self._lexists_held_on_call(
+        release, calls, hanging_lexists, held = self._lexists_held_on_call(
             self.state / "build-temp", 3
         )
         started = time.monotonic()
-        with mock.patch.object(
-            setup_cmd.os.path, "lexists", side_effect=hanging_lexists
+        with (
+            _held_joins(held, _PROBE_BUDGET_S),
+            mock.patch.object(
+                setup_cmd.os.path, "lexists", side_effect=hanging_lexists
+            ),
         ):
             code, payload, _text = self.run_setup(
-                self.policy_args(), launcher_probe=True, probe_timeout_s=1.0
+                self.policy_args(),
+                launcher_probe=True,
+                probe_timeout_s=_PROBE_BUDGET_S,
             )
         elapsed = time.monotonic() - started
         release.set()
@@ -1556,7 +1665,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertEqual(policy["state"], "blocked")
         self.assertEqual(policy.get("error"), "probe_timeout")
         self.assertGreaterEqual(calls["count"], 3)
-        self.assertLess(elapsed, 8)
+        self.assertLess(elapsed, _PROBE_BUDGET_S / 2.0)
         self.assertFalse(self.policy_path().exists())
         dev_root = self.state / "dayz-test-dev" / "ExampleMod"
         self.assertFalse(os.path.lexists(str(dev_root / "_server")))

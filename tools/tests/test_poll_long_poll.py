@@ -550,30 +550,39 @@ class PollLongPollTest(unittest.TestCase):
 
     @slow_test
     def test_a_server_command_does_not_wake_a_client_poll(self) -> None:
-        entered = _on_wait(self.daemon.state, "client", lambda: None)
-        errors: list[BaseException] = []
-
-        def publish() -> None:
-            try:
-                if not entered.wait(2.0):
-                    raise AssertionError("poll did not enter the wait")
-                time.sleep(0.05)
-                self.daemon.enqueue("query_all_players", "server")
-            except BaseException as exc:
-                errors.append(exc)
-
-        worker = threading.Thread(target=publish)
-        worker.start()
-        self.addCleanup(lambda: worker.join(timeout=2))
-        elapsed, status, raw = self._read(
-            {"peer": "client", "wait_ms": "200"}, timeout=2.0
+        # The command is queued from inside the wait of the poll.
+        entered = _on_wait(
+            self.daemon.state,
+            "client",
+            lambda: self.daemon.enqueue("query_all_players", "server"),
         )
-        worker.join(timeout=2)
-        self.assertEqual(errors, [])
+        cv = self.daemon.state._command_cv["client"]
+        real_wait, real_notify = cv.wait, cv.notify
+        asked: list[float] = []
+        wakes: list[int] = []
+
+        def wait(timeout: float) -> bool:
+            asked.append(timeout)
+            return real_wait(timeout=timeout)
+
+        def notify(n: int = 1) -> None:
+            # notify_all() calls this too.
+            wakes.append(n)
+            real_notify(n)
+
+        cv.wait = wait  # type: ignore[method-assign]
+        cv.notify = notify  # type: ignore[method-assign]
+        elapsed, status, raw = self._read(
+            {"peer": "client", "wait_ms": "200"}, timeout=HANG_GUARD_S
+        )
+        self.assertTrue(entered.is_set(), "poll did not enter the wait")
         self.assertEqual(status, 200, raw)
         self.assertEqual(raw, _EMPTY)
+        self.assertEqual(wakes, [], "the server command notified the client's poll")
         self.assertGreater(elapsed, 0.15)
-        self.assertLess(elapsed, 0.45)
+        # What the poll asked for, not how long it took. The time left is a
+        # difference of two clock reads, so it can round up over its 0.2 s.
+        self.assertLess(max(asked), 0.25)
         code, polled = self.daemon.state.record_poll("server")
         self.assertEqual(code, 200)
         self.assertEqual(
@@ -608,12 +617,21 @@ class PollLongPollTest(unittest.TestCase):
         self.assertLess(time.monotonic() - released, 0.4)
 
 
+# A retained poll holds this long, far from the immediate answer the extra
+# polls must give. The HTTP timeout sits over the hold.
+_POLL_HOLD_MS = 30_000
+_POLL_HOLD_S = _POLL_HOLD_MS / 1000.0
+_POLL_HTTP_TIMEOUT_S = _POLL_HOLD_S + 3.0
+
+
 def _poll_call(
     daemon: _Daemon, peer: str, sink: list, lock: threading.Lock
 ) -> None:
     started = time.monotonic()
     try:
-        status, raw = daemon.open({"peer": peer, "wait_ms": "800"}, timeout=3.0)
+        status, raw = daemon.open(
+            {"peer": peer, "wait_ms": str(_POLL_HOLD_MS)}, timeout=_POLL_HTTP_TIMEOUT_S
+        )
         error: BaseException | None = None
     except BaseException as exc:
         status, raw, error = 0, b"", exc
@@ -661,6 +679,14 @@ class PollQuotaTest(unittest.TestCase):
     """F1. One retained GET /poll wait per peer. The rest answer immediately."""
 
     def setUp(self) -> None:
+        # Both caps cut the hold: POLL_LONG_POLL_MAX_MS clamps wait_ms when the
+        # GET arrives and POLL_LONG_POLL_MAX_S clamps it again before the wait.
+        for name, value in (
+            ("POLL_LONG_POLL_MAX_MS", _POLL_HOLD_MS),
+            ("POLL_LONG_POLL_MAX_S", _POLL_HOLD_S),
+        ):
+            self.addCleanup(setattr, loopback, name, getattr(loopback, name))
+            setattr(loopback, name, value)
         self.daemon = _Daemon()
         self.addCleanup(self.daemon.close)
 
@@ -715,8 +741,13 @@ class PollQuotaTest(unittest.TestCase):
             self.assertIsNone(row[4], row)
             self.assertEqual(row[1], 200, row)
             self.assertEqual(row[2], _EMPTY)
-            # Under the 0.8s cap, so a poll that actually waited still fails.
-            self.assertLess(row[3], 0.5, row)
+            # Half the hold, so a poll that actually waited still fails.
+            self.assertLess(row[3], _POLL_HOLD_S / 2.0, row)
+
+    def _cancel_and_join(self, threads: list[threading.Thread]) -> None:
+        """Cleanup: release the holds before joining, or one join per thread."""
+        self.daemon.state.cancel_pending()
+        self._join(threads)
 
     def test_one_retained_poll_per_peer_and_result_still_answers(self) -> None:
         # The holder is inside Condition.wait before the extras connect.
@@ -727,32 +758,42 @@ class PollQuotaTest(unittest.TestCase):
         lock = threading.Lock()
         done: list[tuple] = []
         threads: list[threading.Thread] = []
-        self.addCleanup(self._join, threads)
+        self.addCleanup(self._cancel_and_join, threads)
 
         client_holder = self._start_poll("client", done, lock, threads)
-        self.assertTrue(client_entered.wait(2.0), "client poll did not wait")
+        self.assertTrue(client_entered.wait(_POLL_HOLD_S), "client poll did not wait")
         self.assertEqual(client_waits["n"], 1)
         extra_n = 8
         for _ in range(extra_n):
             self._start_poll("client", done, lock, threads)
-        deadline = time.monotonic() + 0.6
-        while time.monotonic() < deadline and len(self._rows(done, lock, "client")) < extra_n:
+        deadline = time.monotonic() + _POLL_HOLD_S
+        while (
+            time.monotonic() < deadline
+            and len(self._rows(done, lock, "client")) < extra_n
+            and client_waits["n"] < 2
+        ):
             time.sleep(0.01)
         self._assert_immediate(self._rows(done, lock, "client"), extra_n)
         self.assertEqual(client_waits["n"], 1, "more than one client /poll waited")
         self.assertTrue(client_holder.is_alive())
 
         server_holder = self._start_poll("server", done, lock, threads)
-        self.assertTrue(server_entered.wait(2.0), "server poll did not wait")
+        self.assertTrue(server_entered.wait(_POLL_HOLD_S), "server poll did not wait")
         self._start_poll("server", done, lock, threads)
-        deadline = time.monotonic() + 0.6
-        while time.monotonic() < deadline and len(self._rows(done, lock, "server")) < 1:
+        deadline = time.monotonic() + _POLL_HOLD_S
+        while (
+            time.monotonic() < deadline
+            and len(self._rows(done, lock, "server")) < 1
+            and server_waits["n"] < 2
+        ):
             time.sleep(0.01)
         self._assert_immediate(self._rows(done, lock, "server"), 1)
         self.assertEqual(server_waits["n"], 1, "server /poll was not its own slot")
         self.assertTrue(server_holder.is_alive())
 
-        status, raw = self.daemon.post_json("/result", {"id": command_id, "ok": 1})
+        status, raw = self.daemon.post_json(
+            "/result", {"id": command_id, "ok": 1}, timeout=_POLL_HTTP_TIMEOUT_S
+        )
         self.assertEqual(status, 200, raw)
         body = json.loads(raw)
         self.assertTrue(body.get("ok"), body)
@@ -763,11 +804,13 @@ class PollQuotaTest(unittest.TestCase):
         self.assertEqual(stored.get("ok"), 1)
 
         self.daemon.enqueue()
-        client_holder.join(timeout=2.0)
+        client_holder.join(timeout=_POLL_HOLD_S)
         self.assertFalse(client_holder.is_alive())
         again_entered, _again_waits = self._watch("client")
         self._start_poll("client", done, lock, threads)
-        self.assertTrue(again_entered.wait(1.0), "poll slot was not released after the wait")
+        self.assertTrue(
+            again_entered.wait(_POLL_HOLD_S), "poll slot was not released after the wait"
+        )
         self.daemon.state.cancel_pending()
         self._join(threads)
         self.assertFalse(any(thread.is_alive() for thread in threads))
@@ -785,20 +828,26 @@ class PollQuotaTest(unittest.TestCase):
             with self.assertRaises(
                 (http.client.RemoteDisconnected, urllib.error.URLError)
             ):
-                self.daemon.open({"peer": "client", "wait_ms": "200"}, timeout=2.0)
+                self.daemon.open(
+                    {"peer": "client", "wait_ms": "200"}, timeout=_POLL_HOLD_S
+                )
         finally:
             del cv.wait
         entered, waits = self._watch("client")
         lock = threading.Lock()
         done: list[tuple] = []
         threads: list[threading.Thread] = []
-        self.addCleanup(self._join, threads)
+        self.addCleanup(self._cancel_and_join, threads)
         holder = self._start_poll("client", done, lock, threads)
-        self.assertTrue(entered.wait(1.0), "a later /poll could not take the slot")
+        self.assertTrue(entered.wait(_POLL_HOLD_S), "a later /poll could not take the slot")
         self.assertEqual(waits["n"], 1)
         self._start_poll("client", done, lock, threads)
-        deadline = time.monotonic() + 0.6
-        while time.monotonic() < deadline and len(self._rows(done, lock, "client")) < 1:
+        deadline = time.monotonic() + _POLL_HOLD_S
+        while (
+            time.monotonic() < deadline
+            and len(self._rows(done, lock, "client")) < 1
+            and waits["n"] < 2
+        ):
             time.sleep(0.01)
         self._assert_immediate(self._rows(done, lock, "client"), 1)
         self.assertEqual(waits["n"], 1)
@@ -875,8 +924,24 @@ class PollQuotaTest(unittest.TestCase):
         await_held_count = self._arm_held_count(self.daemon.state._result_cv)
         outcomes: list[tuple] = []
         outcome_lock = threading.Lock()
-        wait_timeout_s = 4.0
+        # Every hold of this test ends when _release says so, not on the clock:
+        # the client that connects last still finds the first one waiting.
+        self.addCleanup(
+            setattr, loopback, "AWAIT_LONG_POLL_MAX_S", loopback.AWAIT_LONG_POLL_MAX_S
+        )
+        loopback.AWAIT_LONG_POLL_MAX_S = _POLL_HOLD_S
+        wait_timeout_s = _POLL_HOLD_S
         wait_threads: list[threading.Thread] = []
+        await_threads: list[threading.Thread] = []
+        poll_threads: list[threading.Thread] = []
+
+        def _release() -> None:
+            self.daemon.state.cancel_pending()
+            for identity, ticket in tickets:
+                coordinator.cancel(ClientIdentity.from_payload(identity), ticket)
+            self._join(poll_threads + await_threads + wait_threads)
+
+        self.addCleanup(_release)
 
         def session_wait(identity: dict, ticket: str) -> None:
             url = (
@@ -911,11 +976,11 @@ class PollQuotaTest(unittest.TestCase):
             wait_threads.append(thread)
             thread.start()
         self._wait_until_held(
-            session_held, session_waits, outcomes, outcome_lock, 5.0, "session"
+            session_held, session_waits, outcomes, outcome_lock, _POLL_HOLD_S, "session"
         )
 
         await_held = loopback.AWAIT_LONG_POLL_MAX_IN_FLIGHT
-        await_threads = [
+        await_threads += [
             threading.Thread(
                 target=self._await_held,
                 args=(outcomes, outcome_lock),
@@ -926,7 +991,7 @@ class PollQuotaTest(unittest.TestCase):
         for thread in await_threads:
             thread.start()
         self._wait_until_held(
-            await_held_count, await_held, outcomes, outcome_lock, 2.0, "await"
+            await_held_count, await_held, outcomes, outcome_lock, _POLL_HOLD_S, "await"
         )
 
         # One retained /poll per peer, then a few more of the same peer.
@@ -938,33 +1003,23 @@ class PollQuotaTest(unittest.TestCase):
         server_entered, server_waits = self._watch("server")
         lock = threading.Lock()
         done: list[tuple] = []
-        poll_threads: list[threading.Thread] = []
-
-        def _join_holders() -> None:
-            self.daemon.state.cancel_pending()
-            for thread in poll_threads:
-                thread.join(timeout=2.0)
-            for thread in await_threads:
-                thread.join(timeout=3.0)
-            for thread in wait_threads:
-                thread.join(timeout=wait_timeout_s + 2.0)
-
-        self.addCleanup(_join_holders)
         client_holder = self._start_poll("client", done, lock, poll_threads)
-        self.assertTrue(client_entered.wait(2.0), "client poll did not wait")
+        self.assertTrue(client_entered.wait(_POLL_HOLD_S), "client poll did not wait")
         server_holder = self._start_poll("server", done, lock, poll_threads)
-        self.assertTrue(server_entered.wait(2.0), "server poll did not wait")
+        self.assertTrue(server_entered.wait(_POLL_HOLD_S), "server poll did not wait")
         self.assertEqual(client_waits["n"], 1)
         self.assertEqual(server_waits["n"], 1)
         extra_n = 4
         for _ in range(extra_n):
             self._start_poll("client", done, lock, poll_threads)
         self._start_poll("server", done, lock, poll_threads)
-        deadline = time.monotonic() + 0.6
+        deadline = time.monotonic() + _POLL_HOLD_S
         while time.monotonic() < deadline:
             client_done = len(self._rows(done, lock, "client"))
             server_done = len(self._rows(done, lock, "server"))
             if client_done >= extra_n and server_done >= 1:
+                break
+            if client_waits["n"] > 1 or server_waits["n"] > 1:
                 break
             time.sleep(0.01)
         self._assert_immediate(self._rows(done, lock, "client"), extra_n)
@@ -982,7 +1037,7 @@ class PollQuotaTest(unittest.TestCase):
         )
 
         result_status, result_raw = self.daemon.post_json(
-            "/result", {"id": command_id, "ok": 1}, timeout=2.0
+            "/result", {"id": command_id, "ok": 1}, timeout=_POLL_HTTP_TIMEOUT_S
         )
         self.assertEqual(result_status, 200, result_raw)
         result_body = json.loads(result_raw)
@@ -997,7 +1052,7 @@ class PollQuotaTest(unittest.TestCase):
                 "lease_token": lease_token,
                 "operation_timeout_s": 30,
             },
-            timeout=2.0,
+            timeout=_POLL_HTTP_TIMEOUT_S,
         )
         self.assertEqual(enqueue_status, 200, enqueue_raw)
         enqueue_body = json.loads(enqueue_raw)
@@ -1010,12 +1065,7 @@ class PollQuotaTest(unittest.TestCase):
         )
         self.assertTrue(all(thread.is_alive() for thread in wait_threads))
         self.assertTrue(all(thread.is_alive() for thread in await_threads))
-        self.daemon.state.cancel_pending()
-        self._join(poll_threads)
-        for thread in await_threads:
-            thread.join(timeout=3.0)
-        for thread in wait_threads:
-            thread.join(timeout=wait_timeout_s + 2.0)
+        _release()
         self.assertFalse(any(thread.is_alive() for thread in poll_threads))
         self.assertFalse(any(thread.is_alive() for thread in await_threads))
         self.assertFalse(any(thread.is_alive() for thread in wait_threads))
@@ -1025,12 +1075,18 @@ class PollQuotaTest(unittest.TestCase):
             self.daemon.base
             + "/await?"
             + urllib.parse.urlencode(
-                {"key": self.daemon.key, "id": "999999", "wait_ms": "2000"}
+                {
+                    "key": self.daemon.key,
+                    "id": "999999",
+                    "wait_ms": str(_POLL_HOLD_MS),
+                }
             )
         )
         request = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(request, timeout=5.0) as response:
+            with urllib.request.urlopen(
+                request, timeout=_POLL_HTTP_TIMEOUT_S
+            ) as response:
                 row = ("await", int(response.status), response.read(), None)
         except BaseException as exc:
             row = ("await", 0, b"", exc)
@@ -1096,7 +1152,7 @@ class PollQuotaTest(unittest.TestCase):
     @staticmethod
     def _join(threads: list[threading.Thread]) -> None:
         for thread in threads:
-            thread.join(timeout=2.0)
+            thread.join(timeout=_POLL_HOLD_S)
 
 
 class _Clock:

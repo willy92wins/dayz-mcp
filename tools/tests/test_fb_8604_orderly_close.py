@@ -709,6 +709,13 @@ def _write_rpt(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def _append_log(path: Path, text: str) -> None:
+    # Append in place: the close reads this log on a worker thread, and a
+    # truncate-then-write could be seen as an empty file.
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(text)
+
+
 class CloseToolRuntime:
     def __init__(
         self,
@@ -1307,10 +1314,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         async def write_logout() -> None:
             while not any(roles == ("client",) for roles, _at in runtime.close_at):
                 await asyncio.sleep(0.01)
-            script.write_text(
-                script.read_text(encoding="utf-8") + self._logout_line(uid),
-                encoding="utf-8",
-            )
+            _append_log(script, self._logout_line(uid))
 
         writer = asyncio.create_task(write_logout())
         result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
@@ -1388,10 +1392,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.12)
             runtime.logout_at = time.monotonic()
-            script.write_text(
-                script.read_text(encoding="utf-8") + self._logout_line(uid),
-                encoding="utf-8",
-            )
+            _append_log(script, self._logout_line(uid))
 
         runtime.logout_at = None
         writer = asyncio.create_task(write_logout())
@@ -1436,16 +1437,10 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.05)
             runtime.first_logout_at = time.monotonic()
-            script.write_text(
-                script.read_text(encoding="utf-8") + self._logout_line("uid-dev"),
-                encoding="utf-8",
-            )
+            _append_log(script, self._logout_line("uid-dev"))
             await asyncio.sleep(0.25)
             runtime.second_logout_at = time.monotonic()
-            script.write_text(
-                script.read_text(encoding="utf-8") + self._logout_line("uid-ace"),
-                encoding="utf-8",
-            )
+            _append_log(script, self._logout_line("uid-ace"))
 
         runtime.first_logout_at = None
         runtime.second_logout_at = None
@@ -1518,11 +1513,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         async def write_wrong_uid() -> None:
             while not any(roles == ("client",) for roles, _at in runtime.close_at):
                 await asyncio.sleep(0.01)
-            script.write_text(
-                script.read_text(encoding="utf-8")
-                + self._logout_line("unrelated-uid"),
-                encoding="utf-8",
-            )
+            _append_log(script, self._logout_line("unrelated-uid"))
 
         writer = asyncio.create_task(write_wrong_uid())
         result = await _close_tool(runtime, graceful_timeout_s=0.4)
@@ -1603,10 +1594,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.12)
             runtime.logout_at = time.monotonic()
-            script.write_text(
-                script.read_text(encoding="utf-8") + self._logout_line("uid-dev"),
-                encoding="utf-8",
-            )
+            _append_log(script, self._logout_line("uid-dev"))
 
         runtime.logout_at = None
         writer = asyncio.create_task(write_current_logout())
@@ -1862,7 +1850,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         while not any(roles == ("client",) for roles, _at in runtime.close_at):
             await asyncio.sleep(0.01)
         runtime.logout_at = time.monotonic()
-        script.write_text(script.read_text(encoding="utf-8") + text, encoding="utf-8")
+        _append_log(script, text)
 
     @slow_test
     async def test_2986_130_script_log_connect_waits_for_the_logout(self) -> None:
