@@ -9,9 +9,11 @@ whatever role said, so a check "by role" passed on the other side's line.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -98,20 +100,59 @@ def _public_app():
     return app, runtime
 
 
+_WAIT_BUDGET_S = 60.0
+
+
+class _JumpClock:
+    """The server's ``time`` module with a monotonic clock a test can jump."""
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.offset
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
+
+
+@contextlib.contextmanager
+def _one_check_waits():
+    """The wait's clock jumps past its deadline after the first check.
+
+    The first check is the deciding read. When the loop then goes to sleep it
+    moves the server's clock past the deadline and says no early check is due,
+    so an unsatisfied wait ends after that one check instead of sitting out
+    its budget.
+    """
+    clock = _JumpClock()
+
+    async def past_deadline(
+        next_regular: float, deadline: float, look: object
+    ) -> bool:
+        clock.offset = deadline - clock.monotonic() + 1.0
+        return False
+
+    with patch.object(server, "time", clock), patch.object(
+        server, "_sleep_until_check", past_deadline
+    ):
+        yield
+
+
 class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
     async def _wait(self, dirs: list[Path], pattern: str = "Module: World;", **kwargs) -> dict:
         # The role cases assert which side was read and where the no-match is,
         # so they ask for the unsatisfied answer: the default is a
         # wait_for_timeout error now (3eef).
         kwargs.setdefault("on_timeout", "return")
-        with patch.object(
+        with _one_check_waits(), patch.object(
             server, "_profile_dirs_from_runs", return_value=[str(item) for item in dirs]
         ):
             return await server.execute_wait_for(
                 _FakeRuntime(dirs[-1]),
                 "log_matches",
                 pattern=pattern,
-                timeout_s=0.6,
+                timeout_s=_WAIT_BUDGET_S,
                 poll_interval_s=0.5,
                 **kwargs,
             )
@@ -196,24 +237,25 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                 ):
                     for lookback_from in ("launch", "lines"):
                         with self.subTest(role=role, lookback_from=lookback_from):
-                            result = _content_json(
-                                await app.call_tool(
-                                    "wait_for",
-                                    {
-                                        "condition": "log_matches",
-                                        "pattern": "ONLY-CLIENT",
-                                        "role": role,
-                                        "marker": marker,
-                                        "lookback_from": lookback_from,
-                                        "timeout_s": 0.6,
-                                        "poll_interval_s": 0.5,
-                                        # The server arm is a no-match by
-                                        # design: keep the unsatisfied answer
-                                        # instead of the default error (3eef).
-                                        "on_timeout": "return",
-                                    },
+                            with _one_check_waits():
+                                result = _content_json(
+                                    await app.call_tool(
+                                        "wait_for",
+                                        {
+                                            "condition": "log_matches",
+                                            "pattern": "ONLY-CLIENT",
+                                            "role": role,
+                                            "marker": marker,
+                                            "lookback_from": lookback_from,
+                                            "timeout_s": _WAIT_BUDGET_S,
+                                            "poll_interval_s": 0.5,
+                                            # The server arm is a no-match by
+                                            # design: keep the unsatisfied answer
+                                            # instead of the default error (3eef).
+                                            "on_timeout": "return",
+                                        },
+                                    )
                                 )
-                            )
                             self.assertEqual(result["satisfied"], satisfied)
                             self.assertEqual(_sides(result), sides)
 
@@ -239,7 +281,7 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                                     "condition": "log_matches",
                                     "pattern": "loaded 2349x",
                                     "lookback_from": "launch",
-                                    "timeout_s": 0.6,
+                                    "timeout_s": _WAIT_BUDGET_S,
                                     "poll_interval_s": 0.5,
                                 },
                             )
