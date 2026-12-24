@@ -795,54 +795,48 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_f3_policy_budget_and_cancel_stops_reader(self) -> None:
         original = server._profiles_dir_for_role
-        returned = threading.Event()
-        self.addCleanup(returned.set)
         loop = asyncio.get_running_loop()
-        wake_queued = threading.Event()
-        reading = asyncio.Event()
 
-        def slow(run, role):
-            # The budget is the case; the slow part ends when the call has
-            # returned, so the clock cannot decide it.
-            loop.call_soon_threadsafe(reading.set)
-            wake_queued.set()
-            returned.wait(30.0)
-            return original(run, role)
+        async def wait_on_a_stuck_read() -> tuple[dict, float, bool]:
+            """One call whose read ends after it: answer, seconds, loop turned."""
+            reading = asyncio.Event()
+            returned = threading.Event()
 
-        ran = asyncio.Event()
+            def slow(run, role):
+                # The budget is the case; the slow part ends when the call has
+                # returned, so the clock cannot decide it.
+                loop.call_soon_threadsafe(reading.set)
+                returned.wait(30.0)
+                return original(run, role)
 
-        async def other() -> None:
-            # Woken by the slow read itself, so no clock has to line up with
-            # the 0.05 s budget: what it sees is the loop turning while the
-            # read is off it.
-            await reading.wait()
-            ran.set()
+            other = asyncio.create_task(reading.wait())
+            started = time.monotonic()
+            try:
+                with patch.object(server, "_profiles_dir_for_role", side_effect=slow):
+                    result = await _wait_for_result(
+                        self.runtime, "file_matches", pattern="READY",
+                        profile_file="mission.log", timeout_s=0.05, poll_interval_s=0.5,
+                    )
+                return result, time.monotonic() - started, other.done()
+            finally:
+                returned.set()
+                other.cancel()
 
-        task = asyncio.create_task(other())
-        started = time.monotonic()
-        with patch.object(server, "_profiles_dir_for_role", side_effect=slow):
-            result = await _wait_for_result(
-                self.runtime, "file_matches", pattern="READY", profile_file="mission.log",
-                timeout_s=0.05, poll_interval_s=0.5,
-            )
-        elapsed = time.monotonic() - started
-        ran_while_waiting = ran.is_set()
-        returned.set()
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        self.assertFalse(result["satisfied"])
-        self.assertLess(elapsed, 15.0)
+        # A stall can spend the 0.05 s before the read starts, and then nothing
+        # wakes the other task in time. That is luck, so the call is repeated;
+        # a loop held by the read does not turn in any of them.
+        for _ in range(20):
+            result, elapsed, turned = await wait_on_a_stuck_read()
+            self.assertFalse(result["satisfied"])
+            self.assertLess(elapsed, 15.0)
+            if turned:
+                break
+        self.assertTrue(turned)
         self.assertEqual(self.runtime.beats, [])
-        if wake_queued.is_set():
-            # A stall that spends the budget before the read starts returns
-            # without the loop turning; once the wake was queued it must run.
-            self.assertTrue(ran_while_waiting)
 
         started_read = threading.Event()
         release = threading.Event()
+        self.addCleanup(release.set)
         state = {"alive": None, "finished": False}
 
         def block(*_args, **_kwargs):
@@ -862,8 +856,11 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
             waiting.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await waiting
-        self.assertFalse(state["finished"])
+        # The call gives the reader 50 ms to leave and returns; on a busy
+        # machine it can need longer. Nothing but the cancel can end it.
+        await asyncio.to_thread(state["alive"].join, 30.0)
         self.assertFalse(state["alive"].is_alive())
+        self.assertFalse(state["finished"])
 
     async def test_f8_read_oserror_stays_in_scan(self) -> None:
         # The budget must not run out before the first read. With

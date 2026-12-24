@@ -134,7 +134,7 @@ def _two_check_waits():
     ) -> bool:
         sleeps["n"] += 1
         target = next_regular if sleeps["n"] == 1 else deadline + 1.0
-        clock.offset += target - clock.monotonic()
+        clock.offset += max(0.0, target - clock.monotonic())
         return False
 
     with patch.object(server, "time", clock), patch.object(

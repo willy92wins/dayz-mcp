@@ -63,15 +63,18 @@ class _HeldJoinThread:
     """A Thread whose join returns without spending the budget on the clock.
 
     ``join(timeout)`` returns when the worker has ended or when this worker is
-    the one inside the held read (``held["thread"]``). A missing timeout, or
+    one of those inside the held read (``held``). A missing timeout, or
     one over the budget, fails the test: an unbounded join would hang, and a
-    join over the budget would give a probe more than it was promised.
+    join over the budget would give a probe more than it was promised. The
+    second of slack is for rounding: the product passes ``(now + budget) - now``,
+    which can be 60.00000000000011 when the clock did not move between the two
+    reads (on Windows it moves every 15.6 ms before Python 3.13).
     """
 
     def __init__(
         self,
         target: Callable[[], None],
-        held: dict[str, object],
+        held: list[threading.Thread],
         budget_s: float,
         *,
         name: str | None = None,
@@ -99,7 +102,7 @@ class _HeldJoinThread:
         return not self._done.is_set() and self._thread.is_alive()
 
     def join(self, timeout: float | None = None) -> None:
-        if timeout is None or timeout > self._budget_s:
+        if timeout is None or timeout > self._budget_s + 1.0:
             raise AssertionError(
                 f"join(timeout={timeout!r}) is not within the {self._budget_s:g}s budget"
             )
@@ -110,7 +113,7 @@ class _HeldJoinThread:
             )
         limit = time.monotonic() + timeout
         while not self._done.is_set():
-            if self._held["thread"] is self._thread:
+            if self._thread in self._held:
                 return
             left = limit - time.monotonic()
             if left <= 0.0:
@@ -119,7 +122,7 @@ class _HeldJoinThread:
 
 
 @contextmanager
-def _held_joins(held: dict[str, object], budget_s: float):
+def _held_joins(held: list[threading.Thread], budget_s: float):
     """setup_cmd.threading with the join of ``_HeldJoinThread``."""
 
     class _Threading:
@@ -1569,20 +1572,17 @@ class SetupDayzTestRunTest(unittest.TestCase):
 
     def _lexists_held_on_call(
         self, target: Path, held_from_call: int
-    ) -> tuple[threading.Event, dict[str, int], object, dict[str, object]]:
+    ) -> tuple[threading.Event, dict[str, int], object, list[threading.Thread]]:
         release = threading.Event()
         real_lexists = os.path.lexists
         normalized = os.path.normcase(os.path.normpath(str(target)))
         calls = {"count": 0}
-        held: dict[str, object] = {"thread": None}
+        held: list[threading.Thread] = []
         lock = threading.Lock()
 
         def release_and_join() -> None:
             release.set()
-            thread = held["thread"]
-            if isinstance(thread, threading.Thread) and (
-                thread is not threading.current_thread()
-            ):
+            for thread in held:
                 # The abandoned read would otherwise run on while the
                 # temporary directory is cleaned up.
                 thread.join()
@@ -1595,7 +1595,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
                     calls["count"] += 1
                     position = calls["count"]
                 if position >= held_from_call:
-                    held["thread"] = threading.current_thread()
+                    held.append(threading.current_thread())
                     # The read waits out the whole probe budget: a stall that
                     # lets it finish would already fail the test's bound.
                     release.wait(_PROBE_BUDGET_S)
