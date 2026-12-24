@@ -24,6 +24,7 @@ if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
 from dayz_mcp import admin_cli, daemon, loopback, runtime_state
+from dayz_mcp import session_coordination as coordination_module
 from dayz_mcp.process_lifecycle import ProcessLifecycle, RunManifestStore, RunRecord
 from dayz_mcp.runtime_state import (
     _coordination_payload,
@@ -47,6 +48,7 @@ from tests.lifecycle_helpers import (
 from tests.steam_helpers import FakeSteamGate
 from tests.process_lifecycle_helpers import FakeGuard, FakeLauncher, process
 from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 # --- helpers from test_bug046_audit_fault_recovery.py ---
@@ -1851,7 +1853,14 @@ class CoordinatorWalIntegrationTests(unittest.TestCase):
             persist_snapshot=self.snapshot_store.write_coordination,
         )
         active = coordinator.acquire(_identity("a"), "drive")[1]
-        released = coordinator.release(_identity("a"), active["lease_token"])
+        # The test asserts the durable fault this terminal audit leaves, not
+        # how long release() holds its HTTP answer for the audit thread:
+        # widen the 50 ms bound (RELEASE_AUDIT_TIMEOUT_S) so the worker's own
+        # end decides, not the scheduler.
+        with mock.patch.object(
+            coordination_module, "RELEASE_AUDIT_TIMEOUT_S", HANG_GUARD_S
+        ):
+            released = coordinator.release(_identity("a"), active["lease_token"])
         marker, _sha = self.fault_store.load_with_sha()
 
         self.assertIn("audit_failed", released[1]["cleanup_degraded"])

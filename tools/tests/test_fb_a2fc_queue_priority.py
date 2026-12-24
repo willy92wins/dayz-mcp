@@ -48,6 +48,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import shared_box_queue
 from dayz_mcp import loopback
+from dayz_mcp import session_coordination as coordination_module
 from dayz_mcp.runtime_state import (
     CoordinationFaultStore,
     CoordinationSnapshotStore,
@@ -68,6 +69,7 @@ from tests.lease_helpers import (
     _coord,
     _identity,
 )
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 _MAIN_MODULES: dict[str, object] = {}
 
@@ -1219,7 +1221,24 @@ class RollbackCoordinatorTests(unittest.TestCase):
         # The grant of the queued turn arms the WAL marker with its ticket;
         # that clear is the one the dead process never made.
         harness.freeze_ticket = ticket
-        self.assertEqual(coordinator.release(owner, token)[0], 200)
+        # What the test reads is the marker the frozen clear leaves, not how
+        # long release() waits (RELEASE_AUDIT_TIMEOUT_S, 50 ms) for its audit
+        # thread: widen it so the worker's own end decides, not the scheduler.
+        with patch.object(
+            coordination_module, "RELEASE_AUDIT_TIMEOUT_S", HANG_GUARD_S
+        ):
+            self.assertEqual(coordinator.release(owner, token)[0], 200)
+        # The audit thread writes the snapshot into the folder this test later
+        # removes: wait for its end before anything else reads or deletes.
+        with coordinator._condition:
+            self.assertTrue(
+                coordinator._condition.wait_for(
+                    lambda: coordinator._release_audit_worker_active == 0
+                    and not coordinator._handoff_pending,
+                    timeout=HANG_GUARD_S,
+                ),
+                "release audit worker did not end",
+            )
         status, payload = coordinator.wait(_identity("h"), ticket, 0.0)
         self.assertEqual((status, payload.get("status")), (200, "active"))
         marker_path = harness.paths.coordination_fault_path
