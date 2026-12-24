@@ -13,10 +13,15 @@ import time
 import unittest
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
+from types import SimpleNamespace
+from unittest import mock
 
-from dayz_mcp import loopback
+from dayz_mcp import loopback, session_coordination
 from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
+from tests._answers_at_once import assert_answers_at_once
 from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 class _Daemon:
@@ -69,10 +74,34 @@ class SessionWaitQuotaTest(unittest.TestCase):
         session_n = loopback.MAX_HTTP_WORKERS
         self.assertGreater(session_n, loopback.MAX_SESSION_QUEUE)
 
+        # No wait of this test ends by a clock. The clock of the coordinator
+        # stands still and its condition waits until it is notified; /await
+        # and /poll may hold for HANG_GUARD_S. A wait that is held stays held
+        # until _join ends it, so the test counts them.
+        self.enterContext(
+            mock.patch.object(
+                session_coordination,
+                "time",
+                SimpleNamespace(monotonic=lambda: 1000.0),
+            )
+        )
+        self.enterContext(
+            mock.patch.object(loopback, "AWAIT_LONG_POLL_MAX_S", HANG_GUARD_S)
+        )
+        self.enterContext(
+            mock.patch.object(loopback, "POLL_LONG_POLL_MAX_S", HANG_GUARD_S)
+        )
+        self.enterContext(
+            mock.patch.object(
+                loopback, "POLL_LONG_POLL_MAX_MS", int(HANG_GUARD_S * 1000)
+            )
+        )
+
         daemon = _Daemon()
         self.addCleanup(daemon.close)
         command_id = daemon.enqueue()
         coordinator = SessionCoordinator(
+            time_fn=lambda: 1000.0,
             token_fn=lambda: "quota-holder-token",
             id_fn=lambda: "quota-ticket-1",
             audit=lambda _event: True,
@@ -111,6 +140,12 @@ class SessionWaitQuotaTest(unittest.TestCase):
         identity = waiter.to_payload()
 
         held = self._arm_held_count(coordinator._condition)
+        real_wait = coordinator._condition.wait
+
+        def wait_until_notified(_wait_for: float) -> bool:
+            return real_wait(HANG_GUARD_S)
+
+        coordinator._condition.wait = wait_until_notified  # type: ignore[method-assign]
         outcomes: list[tuple] = []
         outcome_lock = threading.Lock()
         wait_timeout_s = 3.0
@@ -123,72 +158,51 @@ class SessionWaitQuotaTest(unittest.TestCase):
         ).encode("utf-8")
 
         def session_wait() -> None:
-            # The connect is timed apart from the reply. A full accept
-            # backlog (5) gets a RST and Windows retries the SYN at 0.5, 1
-            # and 2 s: that is the runner's accept thread, not the daemon's
-            # answer (CI run 42070752623 attempt 1: 1.14 s). The gate below
-            # is on the reply, which is what this test is about.
-            connect_s = 0.0
-            started = time.perf_counter()
             connection = http.client.HTTPConnection(
-                host, port, timeout=wait_timeout_s + 2.0
+                host, port, timeout=HANG_GUARD_S
             )
             try:
-                connection.connect()
-                connect_s = time.perf_counter() - started
-                sent = time.perf_counter()
                 connection.request(
                     "POST", path, body=body, headers={"Content-Type": "application/json"}
                 )
                 response = connection.getresponse()
-                row = (
-                    int(response.status),
-                    response.read(),
-                    time.perf_counter() - sent,
-                    connect_s,
-                    None,
-                )
+                row = (int(response.status), response.read(), None)
             except BaseException as exc:
-                row = (0, b"", time.perf_counter() - started, connect_s, exc)
+                row = (0, b"", exc)
             finally:
                 connection.close()
             with outcome_lock:
                 outcomes.append(row)
 
-        for index in range(session_n):
-            thread = threading.Thread(target=session_wait)
-            threads.append(thread)
-            thread.start()
-            # Accept backlog is 5. A burst gets RST and Windows retries
-            # the SYN at 0.5, 1 and 2s. 5ms between launches keeps the
-            # reply time on the daemon.
-            if index + 1 < session_n:
-                time.sleep(0.005)
-
         def _join() -> None:
             daemon.state.cancel_pending()
+            try:
+                coordinator.cancel(waiter, ticket)
+            except Exception:
+                pass
             try:
                 coordinator.release(holder, lease_token)
             except Exception:
                 pass
             for thread in threads:
-                thread.join(timeout=wait_timeout_s + 2.0)
+                thread.join(timeout=HANG_GUARD_S)
 
         self.addCleanup(_join)
 
-        deadline = time.monotonic() + 8.0
-        saturated = False
-        admitted = False
-        while time.monotonic() < deadline:
-            with outcome_lock:
-                refused = len(outcomes)
-            if held["n"] >= session_n:
-                saturated = True
-                break
-            if held["n"] == 1 and refused >= session_n - 1:
-                admitted = True
-                break
-            time.sleep(0.01)
+        for index in range(session_n):
+            thread = threading.Thread(target=session_wait)
+            threads.append(thread)
+            thread.start()
+            # Each one is held or answered before the next starts. A burst
+            # would fill the accept backlog (5), and Windows retries a SYN
+            # that got a RST at 0.5, 1 and 2 s.
+            self._wait_until(
+                lambda: held["n"] + len(outcomes) > index,
+                f"session wait {index + 1} to be held or answered",
+            )
+
+        saturated = held["n"] >= session_n
+        admitted = held["n"] == 1 and len(outcomes) == session_n - 1
         self.assertTrue(
             admitted or saturated,
             f"waits did not settle (held={held['n']} refused={len(outcomes)})",
@@ -197,19 +211,30 @@ class SessionWaitQuotaTest(unittest.TestCase):
             # camera_get is still queued. Deliver it first, or the later
             # /poll returns at once and does not hold a worker.
             self._poll(daemon, wait_ms=None)
+            result_held = self._arm_held_count(daemon.state._result_cv)
+            command_held = self._arm_held_count(daemon.state._command_cv["client"])
             await_threads = [
                 threading.Thread(target=self._await_unknown, args=(daemon,))
                 for _ in range(await_n)
             ]
-            poll_thread = threading.Thread(
-                target=self._poll, args=(daemon, "800")
-            )
-            for thread in await_threads:
+            for index, thread in enumerate(await_threads):
                 threads.append(thread)
                 thread.start()
+                self._wait_until(
+                    lambda: result_held["n"] > index or not thread.is_alive(),
+                    f"/await {index + 1} to be held",
+                )
+            poll_thread = threading.Thread(
+                target=self._poll, args=(daemon, str(int(HANG_GUARD_S * 1000)))
+            )
             threads.append(poll_thread)
             poll_thread.start()
-            time.sleep(0.3)
+            self._wait_until(
+                lambda: command_held["n"] > 0 or not poll_thread.is_alive(),
+                "/poll to be held",
+            )
+            self.assertEqual(result_held["n"], await_n)
+            self.assertEqual(command_held["n"], 1)
             self.assertTrue(
                 poll_thread.is_alive(),
                 "/poll returned; the queue was not empty",
@@ -225,7 +250,7 @@ class SessionWaitQuotaTest(unittest.TestCase):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(result_request, timeout=2.0) as response:
+            with urllib.request.urlopen(result_request, timeout=HANG_GUARD_S) as response:
                 result_status = int(response.status)
                 result_body = json.loads(response.read().decode("utf-8"))
         except (OSError, http.client.HTTPException) as exc:
@@ -235,21 +260,30 @@ class SessionWaitQuotaTest(unittest.TestCase):
             self.fail(f"/result had no worker: {exc}")
         self.assertEqual(result_status, 200, result_body)
         self.assertTrue(result_body.get("ok"), result_body)
+        # A duplicate that blocked would still be held here.
         self.assertEqual(held["n"], 1)
+        # Not their count: /result wakes every /await to look again.
+        for thread in (*await_threads, poll_thread):
+            self.assertTrue(thread.is_alive(), "a hold ended before /result")
         with outcome_lock:
             finished = list(outcomes)
-        self.assertGreaterEqual(len(finished), session_n - 1)
-        for status_code, raw, elapsed, connect_s, exc in finished:
+        self.assertEqual(len(finished), session_n - 1)
+        for status_code, raw, exc in finished:
             self.assertIsNone(exc, exc)
             self.assertEqual(status_code, 202, raw)
-            # The daemon's reply from the moment the request could be sent.
-            # A duplicate that blocked would hold it for timeout_s (3 s).
-            self.assertLess(elapsed, 0.5, f"connect {connect_s:.3f}s; {raw!r}")
             body = json.loads(raw.decode("utf-8"))
             self.assertEqual(body.get("status"), "queued")
             self.assertEqual(body.get("ticket"), ticket)
             self.assertEqual(body.get("session_wait_quota"), "duplicate")
             self.assertGreater(body.get("retry_after_s"), 0.0)
+
+    def _wait_until(self, predicate: Callable[[], bool], expected: str) -> None:
+        deadline = time.monotonic() + HANG_GUARD_S
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail(f"timed out waiting for {expected}")
 
     def _poll(self, daemon: _Daemon, wait_ms: str | None) -> None:
         query = {"key": daemon.key, "peer": "client"}
@@ -258,7 +292,7 @@ class SessionWaitQuotaTest(unittest.TestCase):
         url = daemon.base + "/poll?" + urllib.parse.urlencode(query)
         request = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(request, timeout=5.0):
+            with urllib.request.urlopen(request, timeout=HANG_GUARD_S):
                 return
         except Exception:
             return
@@ -268,12 +302,16 @@ class SessionWaitQuotaTest(unittest.TestCase):
             daemon.base
             + "/await?"
             + urllib.parse.urlencode(
-                {"key": daemon.key, "id": "999999", "wait_ms": "2000"}
+                {
+                    "key": daemon.key,
+                    "id": "999999",
+                    "wait_ms": str(int(HANG_GUARD_S * 1000)),
+                }
             )
         )
         request = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(request, timeout=5.0):
+            with urllib.request.urlopen(request, timeout=HANG_GUARD_S):
                 return
         except Exception:
             return
@@ -477,15 +515,17 @@ class SessionWaitQuotaReleaseTest(unittest.TestCase):
         for index in range(loopback.MAX_SESSION_QUEUE):
             slots[f"pad-{index}"] = deadline
         try:
-            started = time.monotonic()
-            status, body = coordinator.wait(waiter, ticket, 5.0)
-            elapsed = time.monotonic() - started
+            status, body = assert_answers_at_once(
+                self,
+                lambda: coordinator.wait(waiter, ticket, 30.0),
+                gate_s=0.05,
+                no_wait_on=(coordinator._condition,),
+            )
         finally:
             slots.clear()
         self.assertEqual(status, 202, body)
         self.assertEqual(body.get("session_wait_quota"), "full")
         self.assertEqual(body.get("retry_after_s"), 0.0)
-        self.assertLess(elapsed, 0.05)
         self.assertNotIn(ticket, slots)
 
 
