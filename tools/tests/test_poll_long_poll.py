@@ -601,12 +601,21 @@ class PollLongPollTest(unittest.TestCase):
         self.assertLess(time.monotonic() - released, 0.4)
 
 
+# A retained poll holds this long, far from the immediate answer the extra
+# polls must give. The HTTP timeout sits over the hold.
+_POLL_HOLD_MS = 30_000
+_POLL_HOLD_S = _POLL_HOLD_MS / 1000.0
+_POLL_HTTP_TIMEOUT_S = _POLL_HOLD_S + 3.0
+
+
 def _poll_call(
     daemon: _Daemon, peer: str, sink: list, lock: threading.Lock
 ) -> None:
     started = time.monotonic()
     try:
-        status, raw = daemon.open({"peer": peer, "wait_ms": "800"}, timeout=3.0)
+        status, raw = daemon.open(
+            {"peer": peer, "wait_ms": str(_POLL_HOLD_MS)}, timeout=_POLL_HTTP_TIMEOUT_S
+        )
         error: BaseException | None = None
     except BaseException as exc:
         status, raw, error = 0, b"", exc
@@ -654,6 +663,14 @@ class PollQuotaTest(unittest.TestCase):
     """F1. One retained GET /poll wait per peer. The rest answer immediately."""
 
     def setUp(self) -> None:
+        # Both caps cut the hold: POLL_LONG_POLL_MAX_MS clamps wait_ms when the
+        # GET arrives and POLL_LONG_POLL_MAX_S clamps it again before the wait.
+        for name, value in (
+            ("POLL_LONG_POLL_MAX_MS", _POLL_HOLD_MS),
+            ("POLL_LONG_POLL_MAX_S", _POLL_HOLD_S),
+        ):
+            self.addCleanup(setattr, loopback, name, getattr(loopback, name))
+            setattr(loopback, name, value)
         self.daemon = _Daemon()
         self.addCleanup(self.daemon.close)
 
@@ -708,8 +725,13 @@ class PollQuotaTest(unittest.TestCase):
             self.assertIsNone(row[4], row)
             self.assertEqual(row[1], 200, row)
             self.assertEqual(row[2], _EMPTY)
-            # Under the 0.8s cap, so a poll that actually waited still fails.
-            self.assertLess(row[3], 0.5, row)
+            # Half the hold, so a poll that actually waited still fails.
+            self.assertLess(row[3], _POLL_HOLD_S / 2.0, row)
+
+    def _cancel_and_join(self, threads: list[threading.Thread]) -> None:
+        """Cleanup: release the holds before joining, or one join per thread."""
+        self.daemon.state.cancel_pending()
+        self._join(threads)
 
     def test_one_retained_poll_per_peer_and_result_still_answers(self) -> None:
         # The holder is inside Condition.wait before the extras connect.
@@ -720,26 +742,34 @@ class PollQuotaTest(unittest.TestCase):
         lock = threading.Lock()
         done: list[tuple] = []
         threads: list[threading.Thread] = []
-        self.addCleanup(self._join, threads)
+        self.addCleanup(self._cancel_and_join, threads)
 
         client_holder = self._start_poll("client", done, lock, threads)
-        self.assertTrue(client_entered.wait(2.0), "client poll did not wait")
+        self.assertTrue(client_entered.wait(_POLL_HOLD_S), "client poll did not wait")
         self.assertEqual(client_waits["n"], 1)
         extra_n = 8
         for _ in range(extra_n):
             self._start_poll("client", done, lock, threads)
-        deadline = time.monotonic() + 0.6
-        while time.monotonic() < deadline and len(self._rows(done, lock, "client")) < extra_n:
+        deadline = time.monotonic() + _POLL_HOLD_S
+        while (
+            time.monotonic() < deadline
+            and len(self._rows(done, lock, "client")) < extra_n
+            and client_waits["n"] < 2
+        ):
             time.sleep(0.01)
         self._assert_immediate(self._rows(done, lock, "client"), extra_n)
         self.assertEqual(client_waits["n"], 1, "more than one client /poll waited")
         self.assertTrue(client_holder.is_alive())
 
         server_holder = self._start_poll("server", done, lock, threads)
-        self.assertTrue(server_entered.wait(2.0), "server poll did not wait")
+        self.assertTrue(server_entered.wait(_POLL_HOLD_S), "server poll did not wait")
         self._start_poll("server", done, lock, threads)
-        deadline = time.monotonic() + 0.6
-        while time.monotonic() < deadline and len(self._rows(done, lock, "server")) < 1:
+        deadline = time.monotonic() + _POLL_HOLD_S
+        while (
+            time.monotonic() < deadline
+            and len(self._rows(done, lock, "server")) < 1
+            and server_waits["n"] < 2
+        ):
             time.sleep(0.01)
         self._assert_immediate(self._rows(done, lock, "server"), 1)
         self.assertEqual(server_waits["n"], 1, "server /poll was not its own slot")
@@ -756,11 +786,13 @@ class PollQuotaTest(unittest.TestCase):
         self.assertEqual(stored.get("ok"), 1)
 
         self.daemon.enqueue()
-        client_holder.join(timeout=2.0)
+        client_holder.join(timeout=_POLL_HOLD_S)
         self.assertFalse(client_holder.is_alive())
         again_entered, _again_waits = self._watch("client")
         self._start_poll("client", done, lock, threads)
-        self.assertTrue(again_entered.wait(1.0), "poll slot was not released after the wait")
+        self.assertTrue(
+            again_entered.wait(_POLL_HOLD_S), "poll slot was not released after the wait"
+        )
         self.daemon.state.cancel_pending()
         self._join(threads)
         self.assertFalse(any(thread.is_alive() for thread in threads))
@@ -778,20 +810,26 @@ class PollQuotaTest(unittest.TestCase):
             with self.assertRaises(
                 (http.client.RemoteDisconnected, urllib.error.URLError)
             ):
-                self.daemon.open({"peer": "client", "wait_ms": "200"}, timeout=2.0)
+                self.daemon.open(
+                    {"peer": "client", "wait_ms": "200"}, timeout=_POLL_HOLD_S
+                )
         finally:
             del cv.wait
         entered, waits = self._watch("client")
         lock = threading.Lock()
         done: list[tuple] = []
         threads: list[threading.Thread] = []
-        self.addCleanup(self._join, threads)
+        self.addCleanup(self._cancel_and_join, threads)
         holder = self._start_poll("client", done, lock, threads)
-        self.assertTrue(entered.wait(1.0), "a later /poll could not take the slot")
+        self.assertTrue(entered.wait(_POLL_HOLD_S), "a later /poll could not take the slot")
         self.assertEqual(waits["n"], 1)
         self._start_poll("client", done, lock, threads)
-        deadline = time.monotonic() + 0.6
-        while time.monotonic() < deadline and len(self._rows(done, lock, "client")) < 1:
+        deadline = time.monotonic() + _POLL_HOLD_S
+        while (
+            time.monotonic() < deadline
+            and len(self._rows(done, lock, "client")) < 1
+            and waits["n"] < 2
+        ):
             time.sleep(0.01)
         self._assert_immediate(self._rows(done, lock, "client"), 1)
         self.assertEqual(waits["n"], 1)
@@ -936,7 +974,7 @@ class PollQuotaTest(unittest.TestCase):
         def _join_holders() -> None:
             self.daemon.state.cancel_pending()
             for thread in poll_threads:
-                thread.join(timeout=2.0)
+                thread.join(timeout=_POLL_HOLD_S)
             for thread in await_threads:
                 thread.join(timeout=3.0)
             for thread in wait_threads:
@@ -944,20 +982,22 @@ class PollQuotaTest(unittest.TestCase):
 
         self.addCleanup(_join_holders)
         client_holder = self._start_poll("client", done, lock, poll_threads)
-        self.assertTrue(client_entered.wait(2.0), "client poll did not wait")
+        self.assertTrue(client_entered.wait(_POLL_HOLD_S), "client poll did not wait")
         server_holder = self._start_poll("server", done, lock, poll_threads)
-        self.assertTrue(server_entered.wait(2.0), "server poll did not wait")
+        self.assertTrue(server_entered.wait(_POLL_HOLD_S), "server poll did not wait")
         self.assertEqual(client_waits["n"], 1)
         self.assertEqual(server_waits["n"], 1)
         extra_n = 4
         for _ in range(extra_n):
             self._start_poll("client", done, lock, poll_threads)
         self._start_poll("server", done, lock, poll_threads)
-        deadline = time.monotonic() + 0.6
+        deadline = time.monotonic() + _POLL_HOLD_S
         while time.monotonic() < deadline:
             client_done = len(self._rows(done, lock, "client"))
             server_done = len(self._rows(done, lock, "server"))
             if client_done >= extra_n and server_done >= 1:
+                break
+            if client_waits["n"] > 1 or server_waits["n"] > 1:
                 break
             time.sleep(0.01)
         self._assert_immediate(self._rows(done, lock, "client"), extra_n)
@@ -1089,7 +1129,7 @@ class PollQuotaTest(unittest.TestCase):
     @staticmethod
     def _join(threads: list[threading.Thread]) -> None:
         for thread in threads:
-            thread.join(timeout=2.0)
+            thread.join(timeout=_POLL_HOLD_S)
 
 
 class _Clock:
