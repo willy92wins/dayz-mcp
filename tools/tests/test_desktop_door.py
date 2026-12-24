@@ -360,6 +360,32 @@ while True:
 marker.write_text("ended")
 """
 
+CHILD_WRITES_THEN_WAITS_FOR_A_GATE = """
+import os, sys, time
+from pathlib import Path
+
+pid_file, gate, marker = (Path(arg) for arg in sys.argv[1:4])
+pid_file.write_text(str(os.getpid()))
+os.write(1, b"first")
+while not gate.exists():
+    time.sleep(0.02)
+marker.write_text("ended")
+"""
+
+CHILD_WRITES_IN_PARTS_THEN_ENDS = """
+import os, sys, time
+from pathlib import Path
+
+pid_file, marker = Path(sys.argv[1]), Path(sys.argv[2])
+pid_file.write_text(str(os.getpid()))
+for part in (b"one", b"two", b"three"):
+    os.write(1, part)
+    time.sleep(0.2)
+while os.read(0, 65536):
+    pass
+marker.write_text("ended")
+"""
+
 CHILD_IGNORES_STDIN_AND_LEAVES_GRANDCHILD = """
 import os, subprocess, sys, time
 from pathlib import Path
@@ -904,6 +930,142 @@ class DesktopDoorLifecycleTest(_DoorCase):
         calls = int(count_file.read_text(encoding="utf-8"))
         self.assertLessEqual(calls, 10, f"{calls} accept calls while accept kept failing")
         self.assertEqual(self._stop_serve(proc), 0)
+
+
+class _BlockingSendConnection:
+    """A connection whose send_bytes waits until the test lets it return."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.send_started = threading.Event()
+        self.release = threading.Event()
+        self.closed_at: float | None = None
+
+    def recv_bytes(self, maxlength: object = None) -> bytes:
+        raise EOFError
+
+    def send_bytes(self, data: bytes) -> None:
+        self.calls.append("send_bytes")
+        self.send_started.set()
+        self.release.wait(60.0)
+
+    def close(self) -> None:
+        self.calls.append("close")
+        self.closed_at = time.monotonic()
+
+
+class _FailingSendConnection:
+    """A connection whose first send fails, as when the peer has gone."""
+
+    def __init__(self) -> None:
+        self.send_calls = 0
+        self.closed = False
+
+    def recv_bytes(self, maxlength: object = None) -> bytes:
+        raise EOFError
+
+    def send_bytes(self, data: bytes) -> None:
+        self.send_calls += 1
+        raise OSError("peer gone")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@slow_test
+class DesktopDoorSessionCloseTest(_DoorCase):
+    def _session(self, conn, pid_file: Path, script: str, *args: Path):
+        command = self._child(
+            "child.py", script, str(pid_file), *(str(arg) for arg in args)
+        )
+        return desktop_door._Session(conn, command)
+
+    def test_a_send_in_flight_holds_the_close_until_it_returns(self) -> None:
+        gate = self.base / "gate"
+        marker = self.base / "child-ended.txt"
+        pid_file = self.base / "child.pid"
+        conn = _BlockingSendConnection()
+        self.addCleanup(conn.release.set)
+        session = self._session(conn, pid_file, CHILD_WRITES_THEN_WAITS_FOR_A_GATE, gate, marker)
+        thread = threading.Thread(target=session.run, daemon=True)
+        thread.start()
+        self.assertTrue(
+            conn.send_started.wait(30.0), "the child output never reached a send"
+        )
+        pid = _wait_pid(pid_file)
+        self._pids.add(pid)
+        gate.write_text("go")
+        _wait_until(
+            lambda: not _pid_alive(pid),
+            timeout=30.0,
+            message="the child did not end after the gate opened",
+        )
+        time.sleep(0.5)
+        self.assertNotIn(
+            "close", conn.calls, "the connection was closed while a send was in flight"
+        )
+        self.assertTrue(thread.is_alive())
+        conn.release.set()
+        thread.join(10.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(conn.calls.count("close"), 1)
+        self.assertLess(conn.calls.index("send_bytes"), conn.calls.index("close"))
+
+    def test_run_ends_when_a_send_never_returns_and_closes_anyway(self) -> None:
+        gate = self.base / "gate"
+        marker = self.base / "child-ended.txt"
+        pid_file = self.base / "child.pid"
+        conn = _BlockingSendConnection()
+        self.addCleanup(conn.release.set)
+        session = self._session(conn, pid_file, CHILD_WRITES_THEN_WAITS_FOR_A_GATE, gate, marker)
+        grace = 0.5
+        thread = threading.Thread(target=session.run, daemon=True)
+        with mock.patch.object(mcp_supervisor, "STDIN_CLOSE_GRACE_S", grace):
+            thread.start()
+            self.assertTrue(
+                conn.send_started.wait(30.0), "the child output never reached a send"
+            )
+            pid = _wait_pid(pid_file)
+            self._pids.add(pid)
+            gate.write_text("go")
+            _wait_until(
+                lambda: not _pid_alive(pid),
+                timeout=30.0,
+                message="the child did not end after the gate opened",
+            )
+            child_ended_at = time.monotonic()
+            thread.join(grace + 8.0)
+        self.assertFalse(
+            thread.is_alive(), "run() stayed blocked on a send that never returned"
+        )
+        self.assertEqual(conn.calls.count("close"), 1)
+        closed_at = conn.closed_at if conn.closed_at is not None else 0.0
+        self.assertGreaterEqual(
+            closed_at - child_ended_at, grace * 0.8, "closed before waiting for the send"
+        )
+
+    def test_after_a_failed_send_the_child_output_is_not_sent_again(self) -> None:
+        marker = self.base / "child-ended.txt"
+        pid_file = self.base / "child.pid"
+        conn = _FailingSendConnection()
+        session = self._session(conn, pid_file, CHILD_WRITES_IN_PARTS_THEN_ENDS, marker)
+        thread = threading.Thread(target=session.run, daemon=True)
+        started = time.monotonic()
+        thread.start()
+        pid = _wait_pid(pid_file)
+        self._pids.add(pid)
+        thread.join(CHILD_RETIRE_WAIT_S / 2.0)
+        elapsed = time.monotonic() - started
+        self.assertFalse(
+            thread.is_alive(), "the session stayed blocked after a failed send"
+        )
+        self.assertEqual(
+            conn.send_calls, 1, "a frame was sent again after the first failed send"
+        )
+        self.assertTrue(marker.exists(), "the child did not end by itself")
+        self.assertFalse(_pid_alive(pid))
+        self.assertLess(elapsed, CHILD_RETIRE_WAIT_S)
+        self.assertTrue(conn.closed)
 
 
 class _RecordingConnection:

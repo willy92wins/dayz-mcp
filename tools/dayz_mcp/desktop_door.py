@@ -262,6 +262,7 @@ class _Session:
         self.command = list(command)
         self._send_lock = threading.Lock()
         self._ended = False
+        self._send_failed = False
         self._finished = threading.Event()
         self._input: queue.SimpleQueue = queue.SimpleQueue()
         self._stdin_done = threading.Event()
@@ -276,8 +277,18 @@ class _Session:
         try:
             self._run()
         finally:
+            # A send in flight must finish before the handle can be reused by
+            # the next connection; a send that never returns is woken by the close.
+            acquired = self._send_lock.acquire(
+                timeout=mcp_supervisor.STDIN_CLOSE_GRACE_S
+            )
+            try:
+                self._ended = True
+                _close_quietly(self.conn)
+            finally:
+                if acquired:
+                    self._send_lock.release()
             self._finished.set()
-            _close_quietly(self.conn)
 
     def _run(self) -> None:
         creationflags = 0
@@ -378,13 +389,13 @@ class _Session:
             return
 
     def _send_frame(self, channel: int, data: bytes) -> bool:
-        frame = bytes((channel,)) + data
         with self._send_lock:
-            if self._ended:
+            if self._ended or self._send_failed:
                 return False
             try:
-                self.conn.send_bytes(frame)
+                self.conn.send_bytes(bytes((channel,)) + data)
             except Exception:
+                self._send_failed = True
                 return False
             return True
 
@@ -413,6 +424,8 @@ class _Session:
             if self._ended:
                 return
             self._ended = True
+            if self._send_failed:
+                return
             try:
                 self.conn.send_bytes(bytes((CHANNEL_END,)) + payload)
             except Exception:
