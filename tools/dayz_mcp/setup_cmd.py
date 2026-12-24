@@ -686,8 +686,9 @@ _PHASE_TWO_REMEDIES: dict[str, str] = {
     ),
     "runs_backup_gate_failed": (
         "the runs backup gate could not verify the runs backup. Check that "
-        "%LOCALAPPDATA%\\DayZ_MCP is writable and that no other dayz-mcp setup "
-        "is running, then run dayz-mcp setup --json again"
+        "%LOCALAPPDATA%\\DayZ_MCP (or, for a named instance, "
+        "%LOCALAPPDATA%\\DayZ_MCP_<instance>) is writable and that no other "
+        "dayz-mcp setup is running, then run dayz-mcp setup --json again"
     ),
     "runs_backup_gate_invalid": (
         "the runs backup gate script is not a normal file. Reinstall the "

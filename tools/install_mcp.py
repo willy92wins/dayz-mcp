@@ -4234,7 +4234,18 @@ def _pending_registration_recovery(server_name: str) -> bool:
         host_journal = _default_journal_root()
     except (InstallerContractError, HostConfigError):
         return True
-    return os.path.lexists(registration_journal) or os.path.lexists(host_journal)
+
+    def present(path: Path) -> bool:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # Unreadable journal path: let the transaction surface the error.
+            return True
+        return True
+
+    return present(registration_journal) or present(host_journal)
 
 
 def register_clients(

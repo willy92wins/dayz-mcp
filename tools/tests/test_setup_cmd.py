@@ -1098,6 +1098,7 @@ class SetupCmdTest(unittest.TestCase):
         remedy = problem["remedy"]
         self.assertNotIn("printed", remedy)
         self.assertIn("dayz-mcp setup --json again", remedy)
+        self.assertIn(r"%LOCALAPPDATA%\DayZ_MCP_<instance>", remedy)
         self.assertEqual(
             remedy, setup_cmd._PHASE_TWO_REMEDIES["runs_backup_gate_failed"]
         )

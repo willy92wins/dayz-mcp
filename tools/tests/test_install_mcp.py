@@ -2397,6 +2397,17 @@ class RegisterClientsNothingToChangeTest(unittest.TestCase):
             {"clients": ["claude", "codex"], "skipped": [], "warnings": []},
         )
 
+    def test_an_unreadable_journal_path_is_treated_as_pending(self) -> None:
+        real_lstat = Path.lstat
+
+        def refuse_journal(path: Path) -> os.stat_result:
+            if "registration-transaction" in path.parts:
+                raise PermissionError("journal path cannot be read")
+            return real_lstat(path)
+
+        with patch.object(Path, "lstat", refuse_journal):
+            self.assertTrue(installer._pending_registration_recovery("dayz-mcp"))
+
 
 class InstallerCliPinLocalTest(unittest.TestCase):
     def setUp(self) -> None:
