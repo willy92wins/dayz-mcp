@@ -867,6 +867,22 @@ class ReapPastAnotherFolderTest(ReapPastAnotherInstallTest):
         )
         self.assertEqual(self.store.get("run-dead").state, "RUNNING_IDLE")
 
+    def test_the_refusal_names_every_dayz_that_holds_the_reap(self) -> None:
+        self._dayz_in(160001, self.client_folder)
+        self._dayz_in(160000, self.server_folder)
+        lifecycle = self._probed()
+
+        result = lifecycle.reap_dead_run(IDENTITY_A, self.token_a, "run-dead")
+
+        self.assertEqual(result.get("error"), "run_not_reapable")
+        self.assertEqual(
+            result.get("processes"),
+            [
+                {"pid": 160000, "profiles": "run-a"},
+                {"pid": 160001, "profiles": "run-a"},
+            ],
+        )
+
     def test_the_status_row_remembers_what_holds_the_retirement(self) -> None:
         self._dayz_in(160000, self.server_folder)
         lifecycle = self._probed()
@@ -1001,9 +1017,11 @@ class StopAnswerRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 1)
         return rows[0]
 
-    def _refused_row(self) -> dict[str, object]:
-        self.diag.append({"pid": 160000, "name": "DayZDiag_x64.exe"})
-        self.argvs[160000] = ["DayZDiag_x64.exe", f"-profiles={self.server_folder}"]
+    def _refused_row(self, more: tuple[int, ...] = ()) -> dict[str, object]:
+        pids = (160000, *more)
+        for pid in pids:
+            self.diag.append({"pid": pid, "name": "DayZDiag_x64.exe"})
+            self.argvs[pid] = ["DayZDiag_x64.exe", f"-profiles={self.server_folder}"]
         refused = self.lifecycle.reap_dead_run(IDENTITY_A, self.token_a, RUN_ID)
         self.assertEqual(refused.get("error"), "run_not_reapable")
         row = self._status_row()
@@ -1011,7 +1029,9 @@ class StopAnswerRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
             row.get("retire_blocked"),
             {
                 "reason": "manual_cleanup_required",
-                "processes": [{"pid": 160000, "profiles": "_server"}],
+                "processes": [
+                    {"pid": pid, "profiles": "_server"} for pid in sorted(pids)
+                ],
             },
         )
         return row
@@ -1070,6 +1090,15 @@ class StopAnswerRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("retires the record by itself", remediation)
         self.assertIn("Do not close that DayZ", remediation)
         self.assertNotIn(str(self.root), remediation)
+
+    async def test_two_dayz_that_hold_the_reap_are_both_named(self) -> None:
+        result = await self._stop(self._refused_row(more=(160001,)))
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["reason"], "manual_cleanup_required")
+        remediation = str(result["remediation"])
+        self.assertIn("PID 160000, PID 160001", remediation)
+        self.assertIn("those processes end", remediation)
 
     async def test_without_a_blocker_the_answer_stays_as_it_was(self) -> None:
         row = self._status_row()
