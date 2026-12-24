@@ -36,14 +36,13 @@ machine, run those installers yourself first.
 
 ## Choose the setup
 
-- **Experienced DayZ modder:** install DayZ-MCP by itself. The MCP exposes the
-  live engine without adding a knowledge layer.
-- **New to DayZ modding:** use the paired installer. It installs DayZ-MCP with
-  the [DayZ Modding Knowledge Pack](https://github.com/willy92wins/DayZ-Modding-Knowledge-Pack)
-  by default; pass `-SkipKnowledgePack` to opt out.
-- **Agent with its own DayZ knowledge:** DayZ-MCP also works by itself. Its
-  runtime responses remain actionable: `bad_args` names the rejected field and
-  expected unit or scale; `wait_for` reports `satisfied`, `timed_out`,
+- **Recommended:** DayZ-MCP with the
+  [DayZ Modding Knowledge Pack](https://github.com/willy92wins/DayZ-Modding-Knowledge-Pack).
+  The MCP exposes the live engine and the pack says how to write the mod. The
+  clone installer pairs them by default; pass `-SkipKnowledgePack` to opt out.
+- **DayZ-MCP by itself:** it also works alone, for example for an agent with its
+  own DayZ knowledge. Its runtime responses remain actionable: `bad_args` names
+  the rejected field and expected unit or scale; `wait_for` reports `satisfied`, `timed_out`,
   `observed` and `scanned`, and a wait that runs out is a `wait_for_timeout`
   error carrying them, so a failed wait cannot pass for a condition that held;
   `bridge_status.reason` names the readiness cause.
