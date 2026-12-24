@@ -19,6 +19,7 @@ from tests._tiers import (
     FAST_TIER_ONLY,
     install_fast_tier_desktop_gate_guard,
     reject_real_desktop_gate_in_fast_tier,
+    slow_test,
 )
 from dayz_mcp import server
 from dayz_mcp import steam_preflight
@@ -32,7 +33,6 @@ from tests.dayz_test_tool_helpers import (
     _terminal,
     no_server_boot_wait,
 )
-from tests._tiers import slow_test
 
 
 def _bright(**_kwargs: object) -> dict[str, object]:

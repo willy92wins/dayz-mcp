@@ -26,8 +26,8 @@ _TOOLS = Path(__file__).resolve().parents[1]
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
-from dayz_mcp import box_turn
 from tests._tiers import slow_test
+from dayz_mcp import box_turn
 
 A_DEAD_PID = 37548
 A_LIVE_PID = os.getpid()
