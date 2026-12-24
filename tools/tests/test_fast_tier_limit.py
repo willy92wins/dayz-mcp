@@ -79,6 +79,7 @@ class Fixture(unittest.TestCase):
 
 class Sample(unittest.TestCase):
     def test_x(self) -> None:
+        print("printed by a test")
         tests.spend(1.0)
 """
 )
@@ -131,11 +132,12 @@ def _run_package(modules: dict[str, str], *, fast: bool) -> tuple[int, str]:
             [sys.executable, "-B", "-m", "tests._fast_tier"],
             cwd=root,
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
             timeout=HANG_GUARD_S,
         )
-    return result.returncode, result.stdout + result.stderr
+    return result.returncode, result.stdout
 
 
 @slow_test
@@ -158,7 +160,8 @@ class FastTierLimitTest(unittest.TestCase):
             "For a setUpClass the mark goes on the class.\n"
         )
         self.assertEqual(code, 1, output)
-        self.assertIn(expected, output)
+        self.assertIn("printed by a test\n", output)
+        self.assertTrue(output.endswith(expected), output)
 
     def test_marked_is_green(self) -> None:
         code, output = _run_package(
