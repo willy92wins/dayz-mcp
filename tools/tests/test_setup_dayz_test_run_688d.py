@@ -2023,6 +2023,111 @@ class PythonLauncherSetupTest(unittest.TestCase):
                 )
         return state
 
+    # -- daemon game folder ---------------------------------------------------
+
+    def test_game_in_another_folder_reaches_the_daemon_entry(self) -> None:
+        from dayz_mcp import daemon, dayz_tools_paths, host_config, process_lifecycle
+        from dayz_mcp.server_cli import parse_server_tail_silent
+
+        self.install_prerequisites()
+        expected = str(self.dayz)
+        with mock.patch.object(
+            dayz_tools_paths, "default_game_path", return_value=self.base / "not-default"
+        ):
+            code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "written")
+        entry = payload["stdio_entry"]
+        args = list(entry["args"])
+        self.assertIn("--game-path", args)
+        self.assertEqual(args[args.index("--game-path") + 1], expected)
+        desired = self.register_calls[0]["desired"]
+        spec = desired["CLAUDE"]
+        spec_args = list(spec.arguments)
+        self.assertIn("--game-path", spec_args)
+        self.assertEqual(spec_args[spec_args.index("--game-path") + 1], expected)
+        record = host_config.read_daemon_authority(
+            "dayz-mcp", authority_dir=self.state / "daemon-authority"
+        )
+        self.assertIsNotNone(record)
+        assert isinstance(record, dict)
+        daemon_block = record["daemon"]
+        self.assertIsInstance(daemon_block, dict)
+        assert isinstance(daemon_block, dict)
+        argv = list(daemon_block["argv"])
+        self.assertIn("--game-path", argv)
+        self.assertEqual(argv[argv.index("--game-path") + 1], expected)
+
+        parsed = parse_server_tail_silent(args[2:])
+        self.assertEqual(parsed.status, "parsed")
+        namespace = parsed.namespace
+        self.assertIsNotNone(namespace)
+        assert namespace is not None
+        game_path = daemon._lifecycle_game_path(
+            SimpleNamespace(game_path=namespace.game_path)
+        )
+        lifecycle = object.__new__(process_lifecycle.ProcessLifecycle)
+        lifecycle.game_path = Path(game_path).resolve()
+        project = self.policy_document()["projects"][0]
+        diag = Path(str(project["diag_executable"]))
+        self.assertEqual(diag.resolve(), (self.dayz / "DayZDiag_x64.exe").resolve())
+        self.assertIsNone(lifecycle._canonical_error(diag))
+
+    def test_default_game_folder_gets_no_game_path(self) -> None:
+        from dayz_mcp import dayz_tools_paths
+
+        self.install_prerequisites()
+        steam_lower = str(self.dayz).replace("\\", "/").lower()
+        with mock.patch.object(
+            dayz_tools_paths,
+            "default_game_path",
+            return_value=Path(steam_lower),
+        ):
+            code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "written")
+        args = list(payload["stdio_entry"]["args"])
+        self.assertNotIn("--game-path", args)
+
+    def test_policy_naming_a_missing_dayz_is_not_ready(self) -> None:
+        from dayz_mcp import host_config
+
+        self.install_prerequisites()
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "written")
+        document = self.policy_document()
+        project = document["projects"][0]
+        missing_diag = self.base / "MovedDrive" / "DayZ" / "DayZDiag_x64.exe"
+        project["diag_executable"] = str(missing_diag)
+        project["game_directory"] = str(missing_diag.parent)
+        self.builder.validate_launcher_policy_source(document)
+        self.policy_path().write_text(json.dumps(document), encoding="utf-8")
+        before = self.policy_path().read_bytes()
+        installs_before = list(self.install_calls)
+
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "existing")
+        self.assertFalse(obj["ready"])
+        self.assertIn("launcher", obj["missing"])
+        launcher = obj["launcher"]
+        self.assertFalse(launcher["ok"])
+        self.assertEqual(launcher["error"], setup_cmd._PYTHON_LAUNCHER_GAME_MISSING)
+        remedy = launcher["remedy"]
+        self.assertIsInstance(remedy, str)
+        self.assertIn(str(self.policy_path()), remedy)
+        self.assertIn("dayz-mcp setup --json", remedy)
+        self.assertIn(remedy, obj["next_steps"])
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertEqual(self.install_calls, installs_before)
+        self.assertIsNotNone(
+            host_config.read_daemon_authority(
+                "dayz-mcp", authority_dir=self.state / "daemon-authority"
+            )
+        )
+
     # -- first setup ----------------------------------------------------------
 
     def test_first_setup_without_flags_creates_the_starter_project_and_installs(self) -> None:

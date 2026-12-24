@@ -1100,6 +1100,7 @@ _LAUNCHER_NOT_VERIFIED = "launcher_not_verified"
 _PYTHON_LAUNCHER_NOT_VERIFIED = "python_launcher_not_verified"
 _PYTHON_LAUNCHER_NOT_INSTALLED = "python_launcher_not_installed"
 _PYTHON_LAUNCHER_INSTALL_ERROR = "python_launcher_install_failed"
+_PYTHON_LAUNCHER_GAME_MISSING = "python_launcher_game_missing"
 _PYTHON_LAUNCHER_REMEDY = (
     "run dayz-mcp setup --json from a normal Windows terminal (cmd.exe or "
     "PowerShell) to install or repair the Python launcher"
@@ -1585,6 +1586,82 @@ def _policy_document_valid(document: object) -> bool | None:
     except ValueError:
         return False
     return True
+
+
+def _policy_missing_diag(policy: Mapping[str, object]) -> str | None:
+    """The policy's DayZDiag_x64.exe that is not on disk, or None."""
+    path_value = policy.get("path")
+    if not isinstance(path_value, str) or not path_value:
+        return None
+    try:
+        raw = Path(path_value).read_bytes()
+    except OSError:
+        return None
+    document = _load_policy_document(raw)
+    if not isinstance(document, dict):
+        return None
+    projects = document.get("projects")
+    if not isinstance(projects, list):
+        return None
+    for project in projects:
+        if not isinstance(project, dict):
+            continue
+        diag = project.get("diag_executable")
+        if isinstance(diag, str) and diag and not _is_file(Path(diag)):
+            return diag
+    return None
+
+
+def _policy_game_missing_remedy(policy_path: str) -> str:
+    quoted = subprocess.list2cmdline([policy_path])
+    moved = subprocess.list2cmdline([policy_path + _PREVIOUS_POLICY_SUFFIX])
+    return f"move {quoted} {moved} && dayz-mcp setup --json"
+
+
+def _daemon_game_path(
+    *,
+    environ: Mapping[str, str],
+    registry_reader: Callable[[str, str, str], str | None] | None,
+    steam_root: Path | None,
+    dayz_root: Path | None,
+) -> str | None:
+    """Game folder for the client entry's --game-path, or None for the daemon default.
+
+    It is the folder of the DayZDiag_x64.exe the policy names (or would name),
+    so the daemon accepts the same executable the policy launches.
+    """
+    folder: str | None = None
+    try:
+        policy_path = _resolve_launcher_policy_path(environ)
+    except ValueError:
+        policy_path = None
+    if policy_path is not None:
+        try:
+            raw = policy_path.read_bytes()
+        except OSError:
+            raw = b""
+        document = _load_policy_document(raw) if raw else None
+        if isinstance(document, dict):
+            projects = document.get("projects")
+            if isinstance(projects, list):
+                for project in projects:
+                    if not isinstance(project, dict):
+                        continue
+                    diag = project.get("diag_executable")
+                    if isinstance(diag, str) and diag:
+                        folder = ntpath.dirname(ntpath.normpath(diag))
+                        break
+    if folder is None:
+        tools = _dayz_tools_root(environ, registry_reader, steam_root, dayz_root)
+        steam = _steam_client_root(steam_root, tools, dayz_root)
+        diag_executable = _dayz_diag_executable(dayz_root, tools, steam)
+        if diag_executable is not None:
+            folder = ntpath.normpath(str(diag_executable.parent))
+    if folder is None:
+        return None
+    if _same_path(folder, dayz_tools_paths.default_game_path()):
+        return None
+    return folder
 
 
 def _project_intent(
@@ -3332,9 +3409,12 @@ def _python_launcher_dayz_test_run_report(
     policy_installed = policy.get("state") in {"written", "updated", "existing"} and isinstance(
         policy.get("path"), str
     )
+    policy_missing_game: str | None = None
+    if policy_installed:
+        policy_missing_game = _policy_missing_diag(policy)
     install_result: object = None
     install_error: str | None = None
-    if policy_installed:
+    if policy_installed and policy_missing_game is None:
         try:
             install_result = windows_launcher.install(Path(str(policy["path"])))
         except Exception:  # noqa: BLE001 - a launcher failure never changes ok
@@ -3343,12 +3423,17 @@ def _python_launcher_dayz_test_run_report(
     # launcher probe gets a fresh probe_timeout_s budget of its own.
     launcher_value: object = None
     launcher_error: str | None = None
-    if policy_installed and install_error is None:
+    if policy_installed and install_error is None and policy_missing_game is None:
         launcher_value, launcher_error = _probe_with_deadline(
             launcher_probe, time.monotonic() + max(0.0, probe_timeout_s)
         )
     verified = bool(launcher_value) if launcher_error is None else False
-    launcher_ok = verified and install_error is None and policy_installed
+    launcher_ok = (
+        verified
+        and install_error is None
+        and policy_installed
+        and policy_missing_game is None
+    )
     projects: list[str] = []
     if launcher_ok and isinstance(install_result, dict):
         reported = install_result.get("projects")
@@ -3360,7 +3445,12 @@ def _python_launcher_dayz_test_run_report(
         "projects": projects,
     }
     if not launcher_ok:
-        if not policy_installed:
+        if policy_missing_game is not None:
+            launcher_entry["error"] = _PYTHON_LAUNCHER_GAME_MISSING
+            launcher_entry["remedy"] = _policy_game_missing_remedy(
+                str(policy["path"])
+            )
+        elif not policy_installed:
             launcher_entry["error"] = _PYTHON_LAUNCHER_NOT_INSTALLED
             launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY
         elif install_error is not None:
@@ -3951,6 +4041,9 @@ def _run_setup(
         payload_text = install_mcp.config_payload(port, key)
         install_mcp._write_config(server_profiles / "dayz_mcp.json", payload_text)
         install_mcp._write_config(client_profiles / "dayz_mcp.json", payload_text)
+        # When --dayz and --item were both explicit, phase 1 never read the
+        # registry; the informative probe must keep that promise too.
+        probe_registry = registry_reader if needs_steam else (lambda *_args: None)
         options = install_mcp.InstallerOptions(
             port=port,
             keyfile=keyfile,
@@ -3969,6 +4062,12 @@ def _run_setup(
             instance_token=token,
             clients=selected_clients,
             daemon_authority=True,
+            game_path=_daemon_game_path(
+                environ=os.environ,
+                registry_reader=probe_registry,
+                steam_root=steam_root,
+                dayz_root=dayz_root,
+            ),
         )
         report = install_mcp.register_clients(options, venv_python, runner=runner)
         reported = report.get("clients") if isinstance(report, dict) else None
@@ -4030,9 +4129,6 @@ def _run_setup(
     probe_toolchain: Callable[[], tuple[object, object]] = (
         _probe_toolchains if toolchain_probe is None else toolchain_probe
     )
-    # When --dayz and --item were both explicit, phase 1 never read the
-    # registry; the informative probe must keep that promise too.
-    probe_registry = registry_reader if needs_steam else (lambda *_args: None)
     dayz_test_run = _dayz_test_run_report(
         environ=os.environ,
         registry_reader=probe_registry,

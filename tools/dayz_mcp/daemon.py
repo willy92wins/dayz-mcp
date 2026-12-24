@@ -31,7 +31,7 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable
 
-from dayz_mcp import core, input_activity, launch_focus, orphan_guard, stuck_box, wmi_host
+from dayz_mcp import core, dayz_tools_paths, input_activity, launch_focus, orphan_guard, stuck_box, wmi_host
 from dayz_mcp.daemon_contract import build_daemon_argv, daemon_runtime_cwd
 from dayz_mcp.identity_migration import (
     RunsBackupGateError,
@@ -770,12 +770,8 @@ def _lifecycle_game_path(config: Any) -> Path:
     configured = getattr(config, "game_path", None)
     if isinstance(configured, str) and configured:
         return Path(configured)
-    default = (
-        r"C:\Program Files (x86)\Steam\steamapps\common\DayZ"
-        if os.name == "nt"
-        else str(Path.home() / ".steam" / "steam" / "steamapps" / "common" / "DayZ")
-    )
-    return Path(os.environ.get("DAYZ_GAME_PATH", default))
+    default = dayz_tools_paths.default_game_path()
+    return Path(os.environ.get("DAYZ_GAME_PATH", str(default)))
 
 
 def _activate_server_coordination(

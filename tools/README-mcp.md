@@ -42,7 +42,7 @@ What changes with the token:
 - Loopback port, chosen with `--port` / `-Port` (the default remains `8765`, so a second instance needs its own port).
 - Keyfile, the tools tree's `.dayz_mcp.key` unless `--keyfile` / `-KeyFile` names another absolute file.
 - MCP registration name `dayz-mcp-<token>`.
-- Game folder, an absolute `--game-path` / `-GamePath`.
+- Game folder, an absolute `--game-path` / `-GamePath`. On Windows under the Python launcher, `dayz-mcp setup` fills this alone from the folder of the policy's `DayZDiag_x64.exe` (no `--game-path` when that is the daemon's default).
 
 What stays one per host:
 
