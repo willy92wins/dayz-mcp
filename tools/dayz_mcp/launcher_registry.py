@@ -334,6 +334,17 @@ def _open_linux_launcher(launcher_id: str):
     return linux_launcher.open_launcher(launcher_id)
 
 
+def python_launcher_selected() -> bool:
+    """True when no compiled launcher registry stands beside the package.
+
+    Only on Windows. A broken link counts as present, so the compiled launcher
+    answers and fails closed as it always did. Setup asks here before the
+    bundle exists; ``python_launcher_applies`` adds that the bundle is
+    installed.
+    """
+    return os.name == "nt" and not os.path.lexists(_CANONICAL_REGISTRY)
+
+
 def python_launcher_applies() -> bool:
     """True when the installed Python bundle stands in for the launcher registry.
 
@@ -341,7 +352,7 @@ def python_launcher_applies() -> bool:
     link counts as present), and only when the bundle is installed. Every
     caller that chooses between the compiled and the Python launcher asks here.
     """
-    if os.name != "nt" or os.path.lexists(_CANONICAL_REGISTRY):
+    if not python_launcher_selected():
         return False
     from dayz_mcp import windows_launcher
 

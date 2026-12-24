@@ -347,7 +347,9 @@ def default_sources(
 
         wheel_version_path = setup_cmd._wheel_version_path()
         item_root = Path(item) if item is not None else setup_cmd.workshop_item_root()
-        if setup_cmd._python_launcher_selected():
+        from dayz_mcp import launcher_registry
+
+        if launcher_registry.python_launcher_selected():
             python_launcher_ready = lambda: bool(setup_cmd._launcher_bundle_ready())
         manifest_payload: object = None
         try:

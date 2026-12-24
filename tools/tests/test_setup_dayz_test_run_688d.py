@@ -2051,7 +2051,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
                 {"path": str(self.item), "allow_root_junction": False},
             ],
         )
-        self.assertEqual(project["default_base_mods"], [str(self.item)])
+        self.assertEqual(project["default_base_mods"], [])
         mods_dir = self.user_base / "mods"
         store = self.user_base / "mods-store"
         self.assertTrue(setup_cmd._is_junction(mods_dir))
@@ -2131,17 +2131,6 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertFalse(self.policy_path().exists())
         self.assertEqual(self.install_calls, [])
 
-    def test_installed_policy_validator_accepts_what_setup_writes(self) -> None:
-        self.install_prerequisites()
-        code, payload, _text = self.run_setup([])
-        self.assertEqual(code, 0, payload)
-        document = json.loads(self.policy_path().read_text(encoding="utf-8"))
-        self.builder.validate_launcher_policy_source(document)
-        self.assertTrue(setup_cmd._policy_document_shape_valid(document))
-        broken = json.loads(json.dumps(document))
-        broken["projects"][0]["mods_root"] = str(self.base / "elsewhere")
-        self.assertFalse(setup_cmd._policy_document_shape_valid(broken))
-
     # -- the starter files themselves -----------------------------------------
 
     def test_starter_mod_files_have_the_shape_of_a_loadable_mod(self) -> None:
@@ -2171,6 +2160,10 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertIn("[MyFirstMod] loaded", script)
         self.assertIn("modded class MissionServer", script)
         self.assertIn("OnMissionStart", script)
+        # The game's own scripts close functions with `}`; only the class
+        # keeps `};`, which is what a new modder copies from here.
+        self.assertTrue(script.endswith("\t}\n};\n"), script)
+        self.assertEqual(script.count("};"), 1)
 
     # -- flagged project and policy updates -----------------------------------
 
@@ -2367,10 +2360,10 @@ class PythonLauncherSetupTest(unittest.TestCase):
         with request_path_authority.accredit_request_paths(
             parsed, policies=sealed_policies
         ) as accredited:
-            self.assertEqual(
-                accredited.identities["extra_mods"],
-                accredited.identities["base_mods"],
-            )
+            # The policy sets no default base mods: the bridge is the junction
+            # mods\@DayZ_MCP the default extra_mods names, accredited once.
+            self.assertEqual(accredited.identities["base_mods"], ())
+            self.assertEqual(len(accredited.identities["extra_mods"]), 1)
         selected = next(
             entry for entry in sealed_policies if entry.policy.mod == "MyFirstMod"
         )
@@ -2453,56 +2446,55 @@ class PythonLauncherSetupTest(unittest.TestCase):
         launcher = obj["launcher"]
         self.assertEqual(launcher["kind"], "python")
         self.assertFalse(launcher["ok"])
+        self.assertEqual(launcher["projects"], [])
         self.assertEqual(launcher["error"], "python_launcher_not_verified")
         self.assertIsInstance(launcher["remedy"], str)
         self.assertTrue(launcher["remedy"].strip())
         self.assertEqual(obj["next_steps"], [launcher["remedy"]])
 
-    # -- the installed copy validates the policy the builder would refuse ------
-
-    def test_installed_shape_validator_refuses_what_the_builder_refuses(self) -> None:
+    def test_a_probe_that_fails_or_times_out_after_install_reports_no_projects(self) -> None:
         self.install_prerequisites()
-        code, payload, _text = self.run_setup([])
-        self.assertEqual(code, 0, payload)
-        document = json.loads(self.policy_path().read_text(encoding="utf-8"))
-        project = document["projects"][0]
-        invalid_projects = {
-            "server_extra_args": {**project, "server_extra_args": ["-config=evil.cfg"]},
-            "retail_flag_without_executable": {**project, "allow_retail_server": True},
-            "retail_executable_not_dayzserver": {
-                **project,
-                "allow_retail_server": True,
-                "retail_server_executable": "C:\\evil.exe",
-            },
-            "attestation_not_an_object": {**project, "attestation": "not-an-object"},
-            "build_source_basename_traversal": {
-                **project,
-                "build_source_basename": "../escape",
-            },
-            "casefold_duplicate_base_mods": {
-                **project,
-                "default_base_mods": [str(self.item), str(self.item).upper()],
-            },
-        }
-        for name, broken_project in invalid_projects.items():
-            candidate = {"format_version": 1, "projects": [broken_project]}
-            with self.subTest(case=name):
-                with self.assertRaises(ValueError):
-                    self.builder.validate_launcher_policy_source(candidate)
-                self.assertFalse(setup_cmd._policy_document_shape_valid(candidate))
-        self.assertTrue(setup_cmd._policy_document_shape_valid(document))
 
-    def test_installed_copy_blocks_an_invalid_policy_it_cannot_overwrite(self) -> None:
+        def failing() -> bool:
+            raise RuntimeError("the probe could not read the bundle")
+
+        def slow() -> bool:
+            time.sleep(1.0)
+            return True
+
+        for label, probe, budget in (
+            ("failed", failing, 5.0),
+            ("timeout", slow, 0.1),
+        ):
+            with self.subTest(probe=label):
+                if self.policy_path().exists():
+                    self.policy_path().unlink()
+                code, payload, _text = self.run_setup(
+                    [], launcher_probe=probe, probe_timeout_s=budget
+                )
+                self.assertEqual(code, 0, payload)
+                obj = payload["dayz_test_run"]
+                self.assertEqual(obj["policy"]["state"], "written")
+                launcher = obj["launcher"]
+                self.assertEqual(launcher["kind"], "python")
+                self.assertFalse(launcher["ok"])
+                self.assertEqual(launcher["projects"], [])
+                self.assertEqual(
+                    launcher["error"],
+                    "probe_timeout" if label == "timeout" else "probe_failed",
+                )
+                self.assertFalse(obj["ready"])
+                self.assertIn("launcher", obj["missing"])
+
+    # -- an installation without the builder leaves the policy alone ----------
+
+    def test_installed_copy_without_the_builder_blocks_and_keeps_the_policy(self) -> None:
         self.install_prerequisites()
         code, first, _text = self.run_setup(self.policy_args())
         self.assertEqual(code, 0, first)
-        document = json.loads(self.policy_path().read_text(encoding="utf-8"))
-        document["projects"][0]["attestation"] = "not-an-object"
-        sentinel = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode(
-            "utf-8"
-        )
-        self.policy_path().write_bytes(sentinel)
-        # A wheel install cannot import build_native_launcher.
+        sentinel = self.policy_path().read_bytes()
+        # A wheel install always carries build_native_launcher; without it the
+        # installation is incomplete and setup must not touch the policy.
         with mock.patch.dict(sys.modules, {"build_native_launcher": None}):
             code, payload, _text = self.run_setup(
                 self.policy_args("SecondMod", self.source_two)
@@ -2510,11 +2502,28 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(code, 0, payload)
         policy = payload["dayz_test_run"]["policy"]
         self.assertEqual(policy["state"], "blocked")
-        self.assertEqual(policy["missing"], ["policy_invalid"])
+        self.assertEqual(policy["missing"], [setup_cmd._LAUNCHER_BUILDER_MISSING])
+        self.assertIn("reinstall", policy["remedy"])
+        self.assertIn("incomplete", policy["remedy"])
         self.assertEqual(self.policy_path().read_bytes(), sentinel)
         self.assertFalse(self.previous_policy().exists())
         self.assertFalse((self.user_base / "mods-store" / "@SecondMod").exists())
         self.assertEqual(len(self.install_calls), 1)
+
+    def test_a_missing_builder_writes_no_policy_at_all(self) -> None:
+        self.install_prerequisites()
+        with mock.patch.dict(sys.modules, {"build_native_launcher": None}):
+            code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], [setup_cmd._LAUNCHER_BUILDER_MISSING])
+        self.assertFalse(self.policy_path().exists())
+        self.assertFalse(self.starter_source().exists())
+        self.assertEqual(self.install_calls, [])
+        self.assertFalse(obj["ready"])
+        self.assertEqual(obj["launcher"]["projects"], [])
 
     # -- the starter project is written under the single write rule ------------
 

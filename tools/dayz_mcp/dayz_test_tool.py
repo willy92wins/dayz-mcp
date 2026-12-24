@@ -20,7 +20,7 @@ from contextlib import (
 )
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterator, Protocol, cast
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Protocol, cast
 
 from dayz_mcp import (
     dayz_test_attestation,
@@ -178,6 +178,24 @@ def _python_launcher_remedy() -> Iterator[None]:
         if token in _PYTHON_LAUNCHER_ERRORS:
             raise DayzTestToolError(f"{token}: {_PYTHON_LAUNCHER_REMEDY}") from None
         raise
+
+
+@asynccontextmanager
+async def _open_validated_launcher() -> AsyncIterator[object]:
+    """Open and validate the approved launcher, with the Python launcher remedy."""
+    stack = AsyncExitStack()
+    await stack.__aenter__()
+    try:
+        with _python_launcher_remedy():
+            opened = await stack.enter_async_context(_open_launcher())
+            opened.validate_native_pe()
+    except BaseException:
+        await stack.aclose()
+        raise
+    try:
+        yield opened
+    finally:
+        await stack.aclose()
 
 
 @asynccontextmanager
@@ -5149,8 +5167,7 @@ async def execute_dayz_test_stop(
     if progress_cb is not None:
         await progress_cb("validating", None)
     await _require_idle_session(runtime, tool="dayz_test_stop")
-    async with _open_launcher() as opened:
-        opened.validate_native_pe()
+    async with _open_validated_launcher() as opened:
         with _python_launcher_remedy(), secure_launcher.load_verified_bundle(opened) as bundle:
             with _h14_stale_policy(runtime):
                 status_snapshot = await runtime.lifecycle_status()
