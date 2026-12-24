@@ -10,7 +10,9 @@
 # first answer and the whole suite runs beside it, also when the pull request
 # changes only Markdown: slow-tier tests read the docs (test_docs_truth). On
 # main the whole suite runs on every push, and the concurrency group folds
-# merges that land close together into one run.
+# merges that land close together into one run. On 3.14 the fast tier fails
+# when an unmarked test or setUpClass takes 1 s or more
+# (tools/tests/_fast_tier.py).
 #
 # The whole suite is four shards per interpreter (tools/tests/_shard.py).
 # Each shard runs whole modules from the discovery the single job used
@@ -152,8 +154,13 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false
+      # Only 3.14 has the limit: unittest collects durations since 3.12.
       matrix:
-        python: ["3.11", "3.14"]
+        include:
+          - python: "3.11"
+            command: unittest discover -s tests -t .
+          - python: "3.14"
+            command: tests._fast_tier
     defaults:
       run:
         shell: pwsh
@@ -184,4 +191,4 @@ jobs:
           TMP: ${{ runner.temp }}
           DAYZ_MCP_FOREIGN_TOOLCHAIN: "1"
           DAYZ_MCP_FAST_TESTS: "1"
-        run: .\.venv-mcp\Scripts\python.exe -B -m unittest discover -s tests -t .
+        run: .\.venv-mcp\Scripts\python.exe -B -m ${{ matrix.command }}
