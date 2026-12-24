@@ -12,12 +12,12 @@ or more.
 The tier's rule is 0.2 s (tools/tests/_tiers.py), and the limit here is 1 s
 because one run is not a measurement. A GitHub runner can be 1.6 times slower
 than another, and a garbage collection adds up to 0.4 s to whichever test it
-lands on. In 25 runs on GitHub's runners (2026-12-24) the slowest unmarked
+lands on. In some 30 runs on GitHub's runners (2026-12-24) the slowest unmarked
 test took 0.72 s.
 
-tearDownClass and the module fixtures are not timed. The slowest took 1 ms in
-those runs. unittest times tests since 3.12, so CI's 3.11 job keeps the plain
-unittest command.
+tearDownClass and the module fixtures are not timed: in the 16 of those runs
+that did time them, the slowest took 1 ms. unittest times tests since 3.12, so
+CI's 3.11 job keeps the plain unittest command.
 """
 
 from __future__ import annotations
@@ -75,10 +75,10 @@ class _FastTierRunner(unittest.TextTestRunner):
         if slow:
             lines = [_HEAD]
             lines.extend("%7.2f s  %s\n" % item for item in slow)
-            # What the tests printed is still buffered. Left for the exit, it
-            # would come out after the message and bury it.
-            sys.stdout.flush()
-            self.stream.write("".join(lines) + _TAIL)
+            # On stdout, so that it comes last. What the tests printed is still
+            # in that buffer, and GitHub reads stdout and stderr apart: sent to
+            # stderr, the message would be buried under it.
+            sys.stdout.write("".join(lines) + _TAIL)
             sys.exit(1)
         return result
 

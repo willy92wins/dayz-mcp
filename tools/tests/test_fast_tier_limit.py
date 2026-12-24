@@ -113,7 +113,7 @@ class Sample(unittest.TestCase):
 """
 
 
-def _run_package(modules: dict[str, str], *, fast: bool) -> tuple[int, str]:
+def _run_package(modules: dict[str, str], *, fast: bool) -> tuple[int, str, str]:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         tests_dir = root / "tests"
@@ -132,12 +132,11 @@ def _run_package(modules: dict[str, str], *, fast: bool) -> tuple[int, str]:
             [sys.executable, "-B", "-m", "tests._fast_tier"],
             cwd=root,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            capture_output=True,
             text=True,
             timeout=HANG_GUARD_S,
         )
-    return result.returncode, result.stdout
+    return result.returncode, result.stdout, result.stderr
 
 
 @slow_test
@@ -147,11 +146,11 @@ def _run_package(modules: dict[str, str], *, fast: bool) -> tuple[int, str]:
 )
 class FastTierLimitTest(unittest.TestCase):
     def test_unmarked_and_slow_is_red(self) -> None:
-        code, output = _run_package(
+        code, out, err = _run_package(
             {"test_marked.py": _MARKED, "test_unmarked.py": _UNMARKED},
             fast=True,
         )
-        expected = (
+        message = (
             "FAILED: the fast tier ran something that took 1 s or more:\n"
             "  21.00 s  setUpClass (tests.test_unmarked.Fixture)\n"
             "   1.00 s  test_x (tests.test_unmarked.Sample.test_x)\n"
@@ -159,36 +158,34 @@ class FastTierLimitTest(unittest.TestCase):
             "then only the whole suite runs it.\n"
             "For a setUpClass the mark goes on the class.\n"
         )
-        self.assertEqual(code, 1, output)
-        self.assertIn("printed by a test\n", output)
-        self.assertTrue(output.endswith(expected), output)
+        self.assertEqual(code, 1, err)
+        self.assertEqual(out, "printed by a test\n" + message)
 
     def test_marked_is_green(self) -> None:
-        code, output = _run_package(
+        code, out, err = _run_package(
             {"test_marked.py": _MARKED, "test_quick.py": _QUICK},
             fast=True,
         )
-        self.assertEqual(code, 0, output)
-        self.assertNotIn("FAILED", output)
-        rows = re.findall(r"^\d+\.\d{3}s ", output, re.MULTILINE)
-        self.assertEqual(len(rows), 30, output)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "")
+        rows = re.findall(r"^\d+\.\d{3}s ", err, re.MULTILINE)
+        self.assertEqual(len(rows), 30, err)
 
     def test_failed_run_stays_failed_and_says_only_that(self) -> None:
-        code, output = _run_package({"test_fail.py": _FAILING}, fast=True)
-        self.assertEqual(code, 1, output)
-        self.assertNotIn("FAILED: the fast tier", output)
-        self.assertNotIn("@slow_test", output)
+        code, out, err = _run_package({"test_fail.py": _FAILING}, fast=True)
+        self.assertEqual(code, 1, err)
+        self.assertIn("FAILED (failures=1)", err)
+        self.assertNotIn("the fast tier ran", out + err)
 
     def test_without_the_variable_it_refuses(self) -> None:
-        code, output = _run_package(
+        code, out, err = _run_package(
             {"test_marked.py": _MARKED, "test_unmarked.py": _UNMARKED},
             fast=False,
         )
-        self.assertNotEqual(code, 0, output)
-        self.assertIn("DAYZ_MCP_FAST_TESTS", output)
-        self.assertNotIn("Ran ", output)
-        self.assertNotIn("Slowest test durations", output)
-        self.assertNotIn("FAILED: the fast tier", output)
+        self.assertNotEqual(code, 0, err)
+        self.assertIn("DAYZ_MCP_FAST_TESTS", err)
+        self.assertNotIn("Ran ", err)
+        self.assertEqual(out, "")
 
 
 if __name__ == "__main__":
