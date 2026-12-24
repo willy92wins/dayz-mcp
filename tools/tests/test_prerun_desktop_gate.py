@@ -22,7 +22,6 @@ from tests._tiers import (
 )
 from dayz_mcp import server
 from dayz_mcp import steam_preflight
-from tests.hang_guard_helpers import HANG_GUARD_S
 from tests.dayz_test_tool_helpers import (
     RUN_ID,
     _Bundle,
@@ -33,6 +32,7 @@ from tests.dayz_test_tool_helpers import (
     _terminal,
     no_server_boot_wait,
 )
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 def _bright(**_kwargs: object) -> dict[str, object]:

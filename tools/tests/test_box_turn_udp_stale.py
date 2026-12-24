@@ -25,8 +25,8 @@ _TOOLS = Path(__file__).resolve().parents[1]
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
-from tests.hang_guard_helpers import HANG_GUARD_S
 from dayz_mcp import box_turn
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 A_DEAD_PID = 37548
 A_LIVE_PID = os.getpid()
