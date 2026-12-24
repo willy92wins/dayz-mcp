@@ -31,6 +31,7 @@ from tests.test_daemon import _free_port
 from tests.client_helpers import _VALID_PEER_VERSION, _fixture_client_runtime
 from tests.lifecycle_helpers import stamp_launcher
 from tests.mcp_helpers import _content_json
+from tests.wait_for_helpers import _FakeRuntime
 from tests.fence_helpers import INST_CLIENT, INST_SERVER, poll_census_query
 from tests._tiers import slow_test
 
@@ -1950,8 +1951,6 @@ class ClientDaemonMissingTextTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [{"wait": True, "ticket": None}])
 
     async def test_wait_for_aborts_on_the_text(self) -> None:
-        from tests.test_wait_for import _FakeRuntime
-
         text = self._autospawn_runtime()._daemon_missing_error()
         runtime = _FakeRuntime(player_counts=[text, 1])
         with self.assertRaises(server.ToolError) as ctx:
