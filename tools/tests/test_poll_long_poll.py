@@ -908,8 +908,24 @@ class PollQuotaTest(unittest.TestCase):
         await_held_count = self._arm_held_count(self.daemon.state._result_cv)
         outcomes: list[tuple] = []
         outcome_lock = threading.Lock()
-        wait_timeout_s = 4.0
+        # Every hold of this test ends when _release says so, not on the clock:
+        # the client that connects last still finds the first one waiting.
+        self.addCleanup(
+            setattr, loopback, "AWAIT_LONG_POLL_MAX_S", loopback.AWAIT_LONG_POLL_MAX_S
+        )
+        loopback.AWAIT_LONG_POLL_MAX_S = _POLL_HOLD_S
+        wait_timeout_s = _POLL_HOLD_S
         wait_threads: list[threading.Thread] = []
+        await_threads: list[threading.Thread] = []
+        poll_threads: list[threading.Thread] = []
+
+        def _release() -> None:
+            self.daemon.state.cancel_pending()
+            for identity, ticket in tickets:
+                coordinator.cancel(ClientIdentity.from_payload(identity), ticket)
+            self._join(poll_threads + await_threads + wait_threads)
+
+        self.addCleanup(_release)
 
         def session_wait(identity: dict, ticket: str) -> None:
             url = (
@@ -944,11 +960,11 @@ class PollQuotaTest(unittest.TestCase):
             wait_threads.append(thread)
             thread.start()
         self._wait_until_held(
-            session_held, session_waits, outcomes, outcome_lock, 5.0, "session"
+            session_held, session_waits, outcomes, outcome_lock, _POLL_HOLD_S, "session"
         )
 
         await_held = loopback.AWAIT_LONG_POLL_MAX_IN_FLIGHT
-        await_threads = [
+        await_threads += [
             threading.Thread(
                 target=self._await_held,
                 args=(outcomes, outcome_lock),
@@ -959,7 +975,7 @@ class PollQuotaTest(unittest.TestCase):
         for thread in await_threads:
             thread.start()
         self._wait_until_held(
-            await_held_count, await_held, outcomes, outcome_lock, 2.0, "await"
+            await_held_count, await_held, outcomes, outcome_lock, _POLL_HOLD_S, "await"
         )
 
         # One retained /poll per peer, then a few more of the same peer.
@@ -971,18 +987,6 @@ class PollQuotaTest(unittest.TestCase):
         server_entered, server_waits = self._watch("server")
         lock = threading.Lock()
         done: list[tuple] = []
-        poll_threads: list[threading.Thread] = []
-
-        def _join_holders() -> None:
-            self.daemon.state.cancel_pending()
-            for thread in poll_threads:
-                thread.join(timeout=_POLL_HOLD_S)
-            for thread in await_threads:
-                thread.join(timeout=3.0)
-            for thread in wait_threads:
-                thread.join(timeout=wait_timeout_s + 2.0)
-
-        self.addCleanup(_join_holders)
         client_holder = self._start_poll("client", done, lock, poll_threads)
         self.assertTrue(client_entered.wait(_POLL_HOLD_S), "client poll did not wait")
         server_holder = self._start_poll("server", done, lock, poll_threads)
@@ -1017,7 +1021,7 @@ class PollQuotaTest(unittest.TestCase):
         )
 
         result_status, result_raw = self.daemon.post_json(
-            "/result", {"id": command_id, "ok": 1}, timeout=2.0
+            "/result", {"id": command_id, "ok": 1}, timeout=_POLL_HTTP_TIMEOUT_S
         )
         self.assertEqual(result_status, 200, result_raw)
         result_body = json.loads(result_raw)
@@ -1032,7 +1036,7 @@ class PollQuotaTest(unittest.TestCase):
                 "lease_token": lease_token,
                 "operation_timeout_s": 30,
             },
-            timeout=2.0,
+            timeout=_POLL_HTTP_TIMEOUT_S,
         )
         self.assertEqual(enqueue_status, 200, enqueue_raw)
         enqueue_body = json.loads(enqueue_raw)
@@ -1045,12 +1049,7 @@ class PollQuotaTest(unittest.TestCase):
         )
         self.assertTrue(all(thread.is_alive() for thread in wait_threads))
         self.assertTrue(all(thread.is_alive() for thread in await_threads))
-        self.daemon.state.cancel_pending()
-        self._join(poll_threads)
-        for thread in await_threads:
-            thread.join(timeout=3.0)
-        for thread in wait_threads:
-            thread.join(timeout=wait_timeout_s + 2.0)
+        _release()
         self.assertFalse(any(thread.is_alive() for thread in poll_threads))
         self.assertFalse(any(thread.is_alive() for thread in await_threads))
         self.assertFalse(any(thread.is_alive() for thread in wait_threads))
@@ -1060,12 +1059,18 @@ class PollQuotaTest(unittest.TestCase):
             self.daemon.base
             + "/await?"
             + urllib.parse.urlencode(
-                {"key": self.daemon.key, "id": "999999", "wait_ms": "2000"}
+                {
+                    "key": self.daemon.key,
+                    "id": "999999",
+                    "wait_ms": str(_POLL_HOLD_MS),
+                }
             )
         )
         request = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(request, timeout=5.0) as response:
+            with urllib.request.urlopen(
+                request, timeout=_POLL_HTTP_TIMEOUT_S
+            ) as response:
                 row = ("await", int(response.status), response.read(), None)
         except BaseException as exc:
             row = ("await", 0, b"", exc)
