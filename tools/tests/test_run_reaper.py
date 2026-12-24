@@ -43,6 +43,7 @@ from tests.dayz_test_tool_helpers import (
     _sealed,
     _terminal,
 )
+from tests.lifecycle_helpers import stamp_launcher
 from tests.process_lifecycle_helpers import (
     AuditSink,
     FakeGuard,
@@ -50,6 +51,7 @@ from tests.process_lifecycle_helpers import (
     IDENTITY_A,
     IDENTITY_B,
     process,
+    skip_start_pauses,
     snapshot,
 )
 
@@ -835,6 +837,15 @@ class ReapPastAnotherFolderTest(ReapPastAnotherInstallTest):
 
         self.assertEqual(self._probed().reap_dead_runs(), [])
 
+    def test_a_run_profiles_that_cannot_be_compared_still_holds_the_reap(self) -> None:
+        run = self.store.get("run-dead")
+        run.profiles = str(self.server_folder) + "\x00tail"
+        self.store.replace(run)
+        self._dayz_in(160000, self.elsewhere)
+
+        self.assertEqual(self._probed().reap_dead_runs(), [])
+        self.assertEqual(self.store.get("run-dead").state, "RUNNING_IDLE")
+
     def test_an_unreconciled_run_is_retired_past_another_profiles_folder(self) -> None:
         run = self.store.get("run-dead")
         run.state = "UNRECONCILED"
@@ -853,6 +864,38 @@ class ReapPastAnotherFolderTest(ReapPastAnotherInstallTest):
         self._holder(160000, "run-dead")
 
         self._held()
+
+    def test_a_holder_record_of_this_run_beats_the_folder_without_a_creation_time(
+        self,
+    ) -> None:
+        self._dayz_in(160000, self.elsewhere)
+        self.guard.snapshots[160000] = {"error": "guard_unavailable", "exit_code": 3}
+        self._holder(160000, "run-dead")
+
+        self._held()
+
+    def test_an_unreadable_holder_record_beats_the_folder_without_a_creation_time(
+        self,
+    ) -> None:
+        self._dayz_in(160000, self.elsewhere)
+        self.guard.snapshots[160000] = {"error": "guard_unavailable", "exit_code": 3}
+        self._holder(160000, "their-run")
+        for path in (self.root / "shared").glob("box-holder.*.json"):
+            path.write_text("{", encoding="utf-8")
+
+        self._held()
+
+    def test_a_holder_record_of_another_run_accounts_for_the_dayz_without_a_creation_time(
+        self,
+    ) -> None:
+        self._dayz_in(160000, self.elsewhere)
+        self.guard.snapshots[160000] = {"error": "guard_unavailable", "exit_code": 3}
+        self._holder(160000, "their-run")
+
+        lifecycle = self._probed()
+
+        self.assertEqual(lifecycle.reap_dead_runs(), ["run-dead"])
+        self.assertEqual(self.store.get("run-dead").state, "EXITED")
 
     def test_the_refusal_names_the_dayz_that_holds_the_reap(self) -> None:
         self._dayz_in(160000, self.server_folder)
@@ -881,6 +924,18 @@ class ReapPastAnotherFolderTest(ReapPastAnotherInstallTest):
                 {"pid": 160000, "profiles": "run-a"},
                 {"pid": 160001, "profiles": "run-a"},
             ],
+        )
+
+    def test_a_dayz_listed_twice_holds_the_reap_once(self) -> None:
+        self._dayz_in(160000, self.server_folder)
+        self._dayz_in(160000, self.server_folder)
+        lifecycle = self._probed()
+
+        result = lifecycle.reap_dead_run(IDENTITY_A, self.token_a, "run-dead")
+
+        self.assertEqual(result.get("error"), "run_not_reapable")
+        self.assertEqual(
+            result.get("processes"), [{"pid": 160000, "profiles": "run-a"}]
         )
 
     def test_the_status_row_remembers_what_holds_the_retirement(self) -> None:
@@ -1105,6 +1160,275 @@ class StopAnswerRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("retire_blocked", row)
 
         result = await self._stop(row)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error_code"], "run_stop_failed")
+        self.assertIsNone(result["reason"])
+        self.assertIsNone(result["remediation"])
+
+    async def test_an_unreconciled_row_without_processes_and_a_blocker_keeps_failing(
+        self,
+    ) -> None:
+        row = self._refused_row()
+        row["processes"] = []
+        self.assertEqual(row["state"], "UNRECONCILED")
+
+        result = await self._stop(row)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error_code"], "run_stop_failed")
+        self.assertEqual(result["reason"], "manual_cleanup_required")
+        self.assertIn("PID 160000", str(result["remediation"]))
+
+
+class StaleRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
+    """fb-20261223-191218-3477: a retire_blocked remembered for a dead run no
+    longer describes it once the run gains a live process again, or when a
+    reap finds it all dead. The stop answer must not repeat the old blocker."""
+
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        shared = self.root / "shared"
+        shared.mkdir()
+        patcher = patch.dict(os.environ, {"DAYZ_MCP_SHARED_ROOT": str(shared)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.game = self.root / "DayZ"
+        self.game.mkdir()
+        for name in ("DayZDiag_x64.exe", "DayZServer_x64.exe"):
+            (self.game / name).write_bytes(name.encode())
+        self.dev = self.root / "dev"
+        self.server_folder = self.dev / "_server" / "profiles"
+        self.client_folder = self.dev / "_client" / "profiles"
+        self.elsewhere = self.root / "otherdev" / "_server" / "run-b"
+        for folder in (self.server_folder, self.client_folder, self.elsewhere):
+            folder.mkdir(parents=True)
+        paths = RuntimePaths(
+            self.root / "runtime",
+            self.root / "runtime" / "audit",
+            self.root / "runtime" / "coordination.json",
+            self.root / "runtime" / "runs.json",
+        )
+        self.audit = AuditSink()
+        self.coordinator = SessionCoordinator(
+            token_fn=lambda: "token-A",
+            id_fn=lambda: "lease-A",
+            audit=self.audit,
+        )
+        status, acquired = self.coordinator.acquire(IDENTITY_A, "lifecycle")
+        self.assertEqual(status, 200)
+        self.token_a = acquired["lease_token"]
+        self.store = RunManifestStore(paths)
+        self.guard = FakeGuard()
+        self.launcher = FakeLauncher()
+        self.diag: list[dict[str, object]] = []
+        self.argvs: dict[int, object] = {}
+        self.store.add(
+            RunRecord(
+                RUN_ID,
+                "A",
+                "lease-A",
+                "RUNNING",
+                "same",
+                "@SameMod",
+                str(self.server_folder),
+                "mission",
+                [process(152944, "server")],
+            )
+        )
+        self.guard.snapshots[152944] = {"error": "process_not_found", "exit_code": 4}
+        self.lifecycle = ProcessLifecycle(
+            steam_gate=FakeSteamGate(),
+            coordinator=self.coordinator,
+            manifest=self.store,
+            audit=self.audit,
+            guard=self.guard,
+            retail_probe=lambda: {"known": True, "processes": []},
+            diag_probe=lambda: {"known": True, "processes": list(self.diag)},
+            game_path=self.game,
+            launcher=self.launcher,
+            id_fn=lambda: "run-1",
+            image_path_of=lambda _pid: str(self.game / "DayZDiag_x64.exe"),
+            argv_of=self.argvs.get,
+        )
+        self.lifecycle.bridge_probe = lambda now=None: {
+            "peers": {
+                "client": {
+                    "last_poll_age_s": 999.0,
+                    "bound_last_poll_age_s": None,
+                    "binding_state": None,
+                }
+            }
+        }
+        skip_start_pauses(self.lifecycle)
+        stamp_launcher(self.lifecycle, RUN_ID, IDENTITY_A)
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def _row(self) -> dict[str, object]:
+        payload = self.lifecycle.status(IDENTITY_A)
+        rows = [row for row in payload["runs"] if row.get("run_id") == RUN_ID]
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def _noted(self) -> None:
+        self.diag.append({"pid": 160000, "name": "DayZDiag_x64.exe"})
+        self.argvs[160000] = [
+            "DayZDiag_x64.exe",
+            f"-profiles={self.server_folder}",
+        ]
+        self.assertEqual(self.lifecycle.reap_dead_runs(), [])
+        self.assertIn("retire_blocked", self._row())
+
+    def _extended(self) -> None:
+        self.diag.clear()
+        self.argvs.clear()
+        launched = process(self.launcher.pid)
+        self.guard.snapshots[launched.pid] = snapshot(launched)
+        result = self.lifecycle.start_run(
+            IDENTITY_A,
+            self.token_a,
+            {
+                "argv": [str(self.game / "DayZDiag_x64.exe"), "-mission=test"],
+                "cwd": str(self.game),
+                "role": "client",
+                "window_style": "normal",
+                "label": "gate",
+                "mod": "@SameMod",
+                "profiles": "profiles",
+                "mission": "test",
+                "run_id": RUN_ID,
+            },
+        )
+        self.assertEqual(
+            result, {"ok": True, "run_id": RUN_ID, "state": "RUNNING"}
+        )
+        self.assertEqual(
+            [record.pid for record in self.store.get(RUN_ID).processes],
+            [152944, launched.pid],
+        )
+
+    def test_an_extension_into_a_live_process_forgets_the_old_blocker(self) -> None:
+        self._noted()
+
+        self._extended()
+
+        self.assertNotIn("retire_blocked", self._row())
+
+    def test_a_partial_stop_that_keeps_a_live_process_forgets_the_old_blocker(
+        self,
+    ) -> None:
+        live = process(self.launcher.pid)
+        self.guard.snapshots[live.pid] = snapshot(live)
+        run = self.store.get(RUN_ID)
+        run.processes = [live]
+        self.store.replace(run)
+        # What an earlier pass left while the run was all dead.
+        self.lifecycle._note_retire_blocked(
+            RUN_ID,
+            "manual_cleanup_required",
+            [{"pid": 160000, "profiles": "run-a"}],
+        )
+        self.guard.terminate_results = [
+            {"terminated": False, "error": "termination_unconfirmed"}
+        ]
+
+        result = self.lifecycle.stop_run(IDENTITY_A, self.token_a, RUN_ID)
+
+        self.assertEqual(result.get("error"), "partial_cleanup")
+        stored = self.store.get(RUN_ID)
+        self.assertEqual(stored.state, "UNRECONCILED")
+        self.assertEqual([record.pid for record in stored.processes], [live.pid])
+        self.assertNotIn("retire_blocked", self._row())
+
+    def test_a_reconcile_that_keeps_a_survivor_forgets_the_old_blocker(self) -> None:
+        live = process(170000)
+        self.guard.snapshots[live.pid] = snapshot(live)
+        self.diag.append({"pid": live.pid, "name": "DayZDiag_x64.exe"})
+        run = self.store.get(RUN_ID)
+        run.state = "UNRECONCILED"
+        run.owner_session_id = None
+        run.owner_lease_id = None
+        run.processes = [live]
+        self.store.replace(run)
+        # What an earlier pass left while the run was all dead.
+        self.lifecycle._note_retire_blocked(
+            RUN_ID,
+            "manual_cleanup_required",
+            [{"pid": 160000, "profiles": "run-a"}],
+        )
+
+        result = self.lifecycle.admin_reconcile(RUN_ID, live.pid, "checked")
+
+        self.assertEqual(result.get("state"), "RUNNING_IDLE")
+        self.assertNotIn("retire_blocked", self._row())
+
+    def test_a_reap_that_cannot_retire_forgets_the_old_blocker(self) -> None:
+        self._noted()
+
+        self.diag.clear()
+        self.argvs.clear()
+        self.audit.fail_events.add("run_reaped")
+        self.assertEqual(self.lifecycle.reap_dead_runs(), [])
+
+        self.assertEqual(self.store.get(RUN_ID).state, "RUNNING")
+        self.assertNotIn("retire_blocked", self._row())
+
+    async def test_the_stop_answer_after_an_extension_does_not_repeat_the_old_blocker(
+        self,
+    ) -> None:
+        self._noted()
+        self._extended()
+        self.guard.terminate_results = [
+            {"terminated": False, "error": "termination_unconfirmed"}
+        ]
+        stopped = self.lifecycle.stop_run(IDENTITY_A, self.token_a, RUN_ID)
+        self.assertEqual(stopped.get("error"), "partial_cleanup")
+        row = self._row()
+        self.assertEqual(row.get("state"), "UNRECONCILED")
+
+        policy = _policy(
+            mod="SameMod",
+            dev_root=str(self.dev),
+            default_source=str(self.dev / "staged-source" / "SameMod"),
+            default_base_mods=("@CF",),
+        )
+        runtime = _Runtime()
+        runtime.lifecycle_status = AsyncMock(
+            side_effect=({"runs": [row]}, {"runs": [row]})
+        )
+
+        async def launch(_raw_request: bytes, **kwargs: object) -> int:
+            kwargs["output_sink"](
+                "stdout",
+                _terminal(
+                    {
+                        "cleanup_degraded": True,
+                        "error_code": "run_stop_failed",
+                        "exit_code": 2,
+                        "ok": False,
+                        "run_id": RUN_ID,
+                    }
+                ),
+            )
+            return 2
+
+        with patch.object(
+            dayz_test_tool, "open_approved_launcher", return_value=_Opened()
+        ), patch.object(
+            dayz_test_tool.secure_launcher,
+            "load_verified_bundle",
+            return_value=_Bundle(_sealed(policy)),
+        ), patch.object(
+            dayz_test_tool.secure_launcher,
+            "execute_secure_launcher_request",
+            side_effect=launch,
+        ):
+            result = await dayz_test_tool.execute_dayz_test_stop(
+                runtime, RUN_ID
+            )
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error_code"], "run_stop_failed")

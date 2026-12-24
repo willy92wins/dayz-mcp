@@ -5171,6 +5171,7 @@ async def execute_dayz_test_stop(
                 if stop_failed_reconcile or not_adoptable_reconcile:
                     reconciled = False
                     stopped_row: dict[str, object] | None = None
+                    blocked: tuple[str, list[int]] | None = None
                     try:
                         snapshot = await runtime.lifecycle_status()
                     except Exception:
@@ -5189,13 +5190,17 @@ async def execute_dayz_test_stop(
                             pass
                         else:
                             processes = stopped_row.get("processes")
+                            blocked = _retire_blocked_of(stopped_row)
                             # fb-20261212-123521-3b07: a row that still claims
                             # RUNNING/RUNNING_IDLE is still the row the box
                             # lists, so an empty process list is not a finished
                             # stop; only a settled row (EXITED, or the
                             # UNRECONCILED 744a case) reconciles.
+                            # fb-20261223-191218-3477: nor does one a DayZ
+                            # nothing accounts for still holds.
                             processes_gone = (
                                 stop_failed_reconcile
+                                and blocked is None
                                 and isinstance(processes, list)
                                 and not processes
                                 and stopped_row.get("state") != "RUNNING_IDLE"
@@ -5214,7 +5219,6 @@ async def execute_dayz_test_stop(
                     elif stop_failed_reconcile and stopped_row is not None:
                         # fb-20261223-191218-3477: the record of an already-dead
                         # run stays while a DayZ nothing accounts for is open.
-                        blocked = _retire_blocked_of(stopped_row)
                         if blocked is not None:
                             reason, pids = blocked
                             result["reason"] = reason

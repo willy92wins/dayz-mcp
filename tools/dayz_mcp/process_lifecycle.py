@@ -438,6 +438,8 @@ def _same_folder(first: str, second: str) -> bool | None:
         return os.path.samefile(first, second)
     except FileNotFoundError:
         return False
+    except ValueError:
+        return None
     except OSError:
         return None
 
@@ -7319,6 +7321,10 @@ class ProcessLifecycle:
                         attempt_started_at=attempt_started_at,
                     )
                 self._anchor_parents_locked(completed)
+                if existing is not None:
+                    # The extension added a live process: an older dead-run
+                    # blocker no longer describes the run.
+                    self._forget_retire_blocked(run_id)
                 if intent is not None:
                     # What recover_launch_intent would conclude about this very
                     # process after a crash. A mismatch changes nothing here;
@@ -8028,8 +8034,10 @@ class ProcessLifecycle:
         """Records a partial stop or a reconcile still owns (inbox 7417, H7).
 
         While a reporter stays, or with keep_parents, the run's parent
-        records stay too.
+        records stay too. A run that keeps a process is no longer a dead
+        record, so an older retire blocker no longer describes it.
         """
+        self._forget_retire_blocked(run.run_id)
         kept = list(survivors)
         keep_parent_roles = keep_parents or any(
             item.role == "crash_reporter" for item in kept
@@ -11995,10 +12003,14 @@ class ProcessLifecycle:
         if reason is not None or observed is None:
             return False, reason or "diag_snapshot_unknown", []
         blockers: list[tuple[int, dict[str, object]]] = []
+        seen: set[int] = set()
         for process in observed:
             pid = process.get("pid")
             if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
                 continue
+            if pid in seen:
+                continue
+            seen.add(pid)
             if not self._not_of_run(run, pid):
                 blockers.append((pid, self._blocker_row(pid)))
         if blockers:
@@ -12043,23 +12055,25 @@ class ProcessLifecycle:
         that turn when every process of ``run`` is older than the claim. The
         turn does not count for an UNRECONCILED run, whose record can lack a
         process that an extension started before the daemon died, nor against a
-        holder record that names one of our runs. A creation time or a record
-        that cannot be read accounts for nothing.
+        holder record that names one of our runs. A holder record is read by
+        PID even when the creation time cannot be read, and one that cannot be
+        read stands in the way, as does a turn that cannot be read. A creation
+        time that cannot be read leaves the turn out.
         """
         created = self._process_created(pid)
-        if created is None:
-            return False
         try:
             holder = box_holder.holder_for_pid(pid, created=created)
             if holder is box_holder.UNKNOWN_HOLDER:
                 return None
             if holder is not None:
                 return True if self.manifest.get(holder["run_id"]) is None else None
+            if created is None:
+                return False
             if run.state not in {"RUNNING", "RUNNING_IDLE"}:
                 return False
             claimed_at = shared_box_queue.external_claimed_at(now=time.time())
         except Exception:
-            return False
+            return None
         if claimed_at is None or created <= claimed_at:
             return False
         for record in run.processes:
@@ -12234,6 +12248,9 @@ class ProcessLifecycle:
             if not all_dead:
                 self._note_retire_blocked(run.run_id, reason, blockers)
                 continue
+            # All dead is a newer answer than an older blocker, even when the
+            # retire itself fails.
+            self._forget_retire_blocked(run.run_id)
             if not self._reap_run_locked(run, client=None):
                 reaped.append(run.run_id)
         return reaped
@@ -12340,6 +12357,7 @@ class ProcessLifecycle:
                     result["reason"] = reason
                     result["processes"] = [dict(row) for row in blockers]
                 return result
+            self._forget_retire_blocked(run_id)
             command_id = self._commit_reserved(authority, command)
             if command_id is None:
                 return self._error("lease_invalid", 409)
