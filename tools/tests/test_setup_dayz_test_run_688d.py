@@ -2023,6 +2023,24 @@ class PythonLauncherSetupTest(unittest.TestCase):
                 )
         return state
 
+    def test_explicit_steam_is_used_with_explicit_game_and_item(self) -> None:
+        self.install_prerequisites()
+        code, payload, _text = self.run_setup(
+            [
+                "--steam",
+                str(self.steam),
+                "--dayz",
+                str(self.dayz),
+                "--item",
+                str(self.item),
+            ]
+        )
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertTrue(obj["prerequisites"]["steam_client"]["ok"])
+        self.assertTrue(obj["prerequisites"]["dayz_tools"]["ok"])
+        self.assertEqual(obj["policy"]["state"], "written")
+
     # -- daemon game folder ---------------------------------------------------
 
     def test_game_in_another_folder_reaches_the_daemon_entry(self) -> None:

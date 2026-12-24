@@ -3645,7 +3645,7 @@ def _run_setup(
     steam_root: Path | None = None
     library_root: Path | None = None
     needs_steam = args.dayz is None or args.item is None
-    if needs_steam:
+    if args.steam is not None or needs_steam:
         if args.steam is not None:
             steam_root = Path(args.steam)
         else:
