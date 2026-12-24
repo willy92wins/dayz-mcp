@@ -116,6 +116,7 @@ def assert_live_vehicle_guard(source: str) -> None:
 
 
 class CameraNativeCrashSourceTest(unittest.TestCase):
+    @slow_test
     def test_native_getter_from_both_crash_stacks_is_never_called(self) -> None:
         source = _source()
         assert_only_the_player_camera_getter(source)

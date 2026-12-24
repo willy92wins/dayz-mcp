@@ -26,6 +26,7 @@ from dayz_mcp.identity_migration import (
 from dayz_mcp.instance_context import RootWriterLease
 from dayz_mcp.runtime_state import RuntimePaths
 from dayz_mcp.server_cli import shared_build_lock, shared_root
+from tests._tiers import slow_test
 
 
 _POLICY = dayz_test_request.RequestProjectPolicy(
@@ -177,6 +178,7 @@ class LockSharingTests(unittest.TestCase):
                     for lock in locks:
                         _assert_delete_fails(self, lock)
 
+    @slow_test
     def test_collected_owner_id_does_not_admit_a_new_object(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -265,6 +267,7 @@ class BuildLockWaitTests(unittest.TestCase):
 
         return broker, asyncio.run(_execute())
 
+    @slow_test
     def test_contender_waits_for_a_fifteen_second_holder_then_builds(self) -> None:
         target = r"P:\Mods\@ExampleMod\Addons"
         temp = r"P:\temp\ExampleMod"
@@ -311,6 +314,7 @@ class BuildLockWaitTests(unittest.TestCase):
             self.assertGreater(builder_at, 0)
             self.assertTrue(finished.is_set())
 
+    @slow_test
     def test_short_wait_answers_build_busy(self) -> None:
         target = r"P:\Mods\@ExampleMod\Addons"
         temp = r"P:\temp\ExampleMod"
@@ -335,6 +339,7 @@ class BuildLockWaitTests(unittest.TestCase):
                 release.set()
                 holder.join(2)
 
+    @slow_test
     def test_sealed_request_carries_the_daemon_wait_into_a_stripped_worker(self) -> None:
         from dayz_mcp import dayz_test_tool
         from tests.dayz_test_tool_helpers import _sealed
@@ -383,6 +388,7 @@ class BuildLockWaitTests(unittest.TestCase):
                 release.set()
                 holder.join(2)
 
+    @slow_test
     def test_cancel_during_lock_wait_does_not_dispatch_the_builder(self) -> None:
         target = r"P:\Mods\@ExampleMod\Addons"
         temp = r"P:\temp\ExampleMod"

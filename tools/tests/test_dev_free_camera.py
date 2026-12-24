@@ -48,6 +48,7 @@ from tests.fence_helpers import (
     bound_queue,
     poll_census_query,
 )
+from tests._tiers import slow_test
 
 
 COMMAND = "dev_free_camera_set"
@@ -1078,6 +1079,7 @@ class DevFreeCameraToolTest(unittest.IsolatedAsyncioTestCase):
             await self.app.call_tool(COMMAND, {"active": True, "timeout_s": 3.5})
         call.assert_awaited_once_with(COMMAND, {"active": True}, "client", 3.5)
 
+    @slow_test
     async def test_an_active_that_is_not_a_bool_is_bad_args_and_never_reaches_the_bridge(self) -> None:
         for value in (1, 0, "true", None):
             with self.subTest(value=value):
@@ -1087,6 +1089,7 @@ class DevFreeCameraToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Field required", await self._refused({}))
         self.assertIn("bad_timeout", await self._refused({"active": True, "timeout_s": 0.0}))
 
+    @slow_test
     async def test_full_runtime_round_trip_keeps_the_reply_and_propagates_the_errors(self) -> None:
         state = loopback.ServerState("test-key")
         bind_both_peers(state)

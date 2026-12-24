@@ -327,6 +327,7 @@ class FileMatchesOnTimeoutTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCa
 
 
 class DescriptionTest(unittest.TestCase):
+    @slow_test
     def test_the_description_names_the_error_and_the_opt_out(self) -> None:
         app, _runtime = server.build_app(
             server.ServerConfig(log_sink=lambda _message: None)

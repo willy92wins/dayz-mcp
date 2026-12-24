@@ -43,6 +43,7 @@ from tests.box_start_helpers import RESERVED, RUN_ID, SERVER, Start
 from tests.lease_helpers import AuditSink, CleanupSink, FakeClock, SequentialIds, _identity
 from tests.process_lifecycle_helpers import IDENTITY_A, IDENTITY_B, process
 from tests.process_lifecycle_helpers import snapshot as seen_by_the_guard
+from tests._tiers import slow_test
 
 # The time limit of a cleanup while a test waits for an answer. A daemon that waits for itself takes all of it.
 LIMIT_S = 10.0
@@ -291,6 +292,7 @@ class TheWaitForTheRun(unittest.TestCase):
         self.assertIn("lifecycle_cleanup_ambiguous", told["cleanup_degraded"])
         self.assertEqual(self.coordinator.status(self.a)["self"]["state"], "releasing")
 
+    @slow_test
     def test_a_run_that_closes_after_the_limit_frees_the_lease_by_itself(self) -> None:
         # The limit also bounds the first wait, for the thread that begins the cleanup: a second leaves it time.
         self.coordinator._cleanup_timeout_s = 1.0  # type: ignore[attr-defined]
@@ -941,6 +943,7 @@ class WhatTheLifecycleAsksOverAnEndedLease(unittest.TestCase):
         session, lease_id, _reservation = self.authority
         self.assertFalse(self.coordinator.committed_active(session, lease_id, -1, START))
 
+    @slow_test
     def test_a_committed_start_of_a_lease_that_is_being_released_is_not_good(self) -> None:
         end = threading.Event()
         _rests(self)
@@ -1155,6 +1158,7 @@ class TheCallsOfTheLifecycle(unittest.TestCase):
         {("abort_reservation", "close_run"), ("abort_reservation", "foreground_run"), ("abort_reservation", "adopt_run")}
     )
 
+    @slow_test
     def test_none_of_them_ends_a_lease(self) -> None:
         """Each of these calls is made with the lock of the lifecycle taken, or can be. The call that renews
         the lease (authorize) is not one of them: it has to end a lease to refuse it, and it is made before the
@@ -1193,6 +1197,7 @@ class TheCallsOfTheLifecycle(unittest.TestCase):
         ]
         self.assertEqual(left_to_others, [call.lineno for call in held])
 
+    @slow_test
     def test_the_aborts_that_end_a_lease_are_made_after_the_lock_is_let_go(self) -> None:
         """Each of them is out of the body of every `with self._operation_lock:` of its function, and the lifecycle
         does not call that function with the lock taken. The lock is an RLock: a caller that holds it would hold it
@@ -1221,6 +1226,7 @@ class TheCallsOfTheLifecycle(unittest.TestCase):
                 ]
                 self.assertEqual(called_with_the_lock, [])
 
+    @slow_test
     def test_nor_do_its_calls_through_the_state_of_the_bridge(self) -> None:
         """The lifecycle holds the state of the bridge as its bindings, and the daemon gives it a look at that state
         (bridge_probe). From each method that the lifecycle calls there, every call to the coordinator that can end

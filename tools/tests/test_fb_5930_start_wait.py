@@ -43,6 +43,7 @@ from dayz_mcp import (
     native_broker_protocol,
 )
 from tests.dayz_test_worker_helpers import POLICY, RUNTIME, _Broker, _raw, run_worker
+from tests._tiers import slow_test
 
 RUN_ID = "12345678-1234-4234-8234-1234567890ab"
 OPERATION_ID = "87654321-4321-4321-8321-ba0987654321"
@@ -418,6 +419,7 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         )
         self.assertEqual((broker.acks, broker.late_acks), (1, 0))
 
+    @slow_test
     def test_whose_ack_got_no_answer_and_whose_launch_is_no_longer_shown_running_fails_as_before(self) -> None:
         # A stop ended the run while the ack waited in the daemon, or the status lost the launch. The worker asks for
         # no other ack, and the code is its own only while the status shows the launch RUNNING, also past the time it
@@ -641,6 +643,7 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         )
         self.assertEqual((broker.acks, broker.late_acks, broker.stopped_running), (1, 0, 0))
 
+    @slow_test
     def test_that_never_answers_ends_with_the_code_of_the_worker_and_its_run_stopped(self) -> None:
         broker = _SlowStartBroker(None, each_s=0.05)
 
@@ -666,6 +669,7 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         self.assertIsNone(error.run_id)
         self.assertEqual((error.attempt_run_id, error.launch_operation_id), (RUN_ID, OPERATION_ID))
 
+    @slow_test
     def test_reads_the_status_for_the_ack_one_pause_apart_within_the_time_of_the_start(self) -> None:
         # An ack that never gets the lock. The worker reads the status one pause apart, asks for no other ack, and waits
         # no longer than it waits for the start: 235 s from the first start, the bound that the lifecycle CLI gives a
@@ -699,6 +703,7 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         self.assertEqual(stops, [RUN_ID])
         self.assertEqual(commands[-1], "stop")
 
+    @slow_test
     def test_at_its_bound_leaves_no_late_ack_to_hold_the_lock_ahead_of_its_stop(self) -> None:
         # P1-2 of the review of round 3. The first start holds the lock past the bound of the worker and lets it go just
         # before the stop of the cleanup reaches the daemon. The acks that waited run first: the first acks the launch,

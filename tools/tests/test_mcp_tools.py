@@ -226,6 +226,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
         _assert_tool_error(self, err.exception)
         self.assertIn("session_tools_require_client_mode", str(err.exception))
 
+    @slow_test
     async def test_session_tools_validate_locally_before_http(self) -> None:
         from tests.client_helpers import _fixture_client_runtime
 
@@ -264,6 +265,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
                 _assert_tool_error(self, err.exception)
                 self.assertIn(expected, str(err.exception))
 
+    @slow_test
     async def test_session_ticket_rejects_other_variant_parameters(self) -> None:
         app, _runtime = self.build_started()
         cases = (
@@ -283,6 +285,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(field, message)
                 self.assertIn("only applies to", message)
 
+    @slow_test
     def test_exact_session_tool_surface_has_no_force_or_mutation_token_args(self) -> None:
         app, _runtime = build_app(
             ServerConfig(key=self.key, port=0, log_sink=lambda _message: None)
@@ -318,6 +321,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
                     "lease_token", tool.parameters.get("properties", {}), msg=name
                 )
 
+    @slow_test
     async def test_dayz_test_operation_serializes_same_runtime_session_tools(self) -> None:
         from tests.client_helpers import _fixture_client_runtime
 
@@ -1205,6 +1209,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.get("run_id"), run_id)
         self.assertNotEqual(payload.get("error_code"), "terminal_invalid")
 
+    @slow_test
     async def test_dayz_test_run_description_documents_reattach_matrix(self) -> None:
         from tests.client_helpers import _fixture_client_runtime
 
@@ -1290,6 +1295,7 @@ class UiPublicSurfaceTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(sent)
                 self.assertNotIn("root", sent)
 
+    @slow_test
     async def test_ui_click_always_sends_default_mode_and_bubble(self) -> None:
         sent, err = await self._call("ui_click", {"path": "Btn"})
         self.assertIsNone(err, err)
@@ -1326,6 +1332,7 @@ class UiPublicSurfaceTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(err)
                 _assert_tool_error(self, err)
 
+    @slow_test
     async def test_ui_tree_rejects_explicit_null_root_before_enqueue(self) -> None:
         sent, err = await self._call("ui_tree", {**self._base("ui_tree"), "root": None})
         self.assertIsNone(sent)
@@ -1340,12 +1347,14 @@ class UiPublicSurfaceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(err)
         _assert_tool_error(self, err)
 
+    @slow_test
     async def test_ui_click_rejects_explicit_null_root_before_enqueue(self) -> None:
         sent, err = await self._call("ui_click", {**self._base("ui_click"), "root": None})
         self.assertIsNone(sent)
         self.assertIsNotNone(err)
         _assert_tool_error(self, err)
 
+    @slow_test
     async def test_ui_focus_rejects_explicit_null_root_before_enqueue(self) -> None:
         sent, err = await self._call("ui_focus", {**self._base("ui_focus"), "root": None})
         self.assertIsNone(sent)
@@ -1408,6 +1417,7 @@ class BridgeCapabilityComparisonTest(unittest.IsolatedAsyncioTestCase):
     def _census(self, peer: str) -> list[str]:
         return sorted(_CENSUS_FIXTURE["peers"][peer])
 
+    @slow_test
     def test_the_shipped_map_and_the_fixture_still_agree(self) -> None:
         # Two copies on purpose. This is what turns "someone edited one side"
         # into a red instead of into silent agreement.
@@ -1417,6 +1427,7 @@ class BridgeCapabilityComparisonTest(unittest.IsolatedAsyncioTestCase):
                     server_module._BRIDGE_COMMAND_TOOLS[peer], expected
                 )
 
+    @slow_test
     def test_a_complete_census_matches(self) -> None:
         for peer in ("server", "client"):
             with self.subTest(peer):
@@ -1449,6 +1460,7 @@ class BridgeCapabilityComparisonTest(unittest.IsolatedAsyncioTestCase):
                         result["registered_without_announced_command"], [dropped]
                     )
 
+    @slow_test
     def test_a_census_announced_on_the_wrong_peer_is_a_mismatch(self) -> None:
         result = server_module._compare_bridge_capabilities(
             "client", _announced(self._census("server")), self.registered
@@ -1457,6 +1469,7 @@ class BridgeCapabilityComparisonTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["unmapped_announced_commands"])
         self.assertIn("entities_query", result["unmapped_announced_commands"])
 
+    @slow_test
     def test_a_command_the_map_does_not_know_is_reported_unmapped(self) -> None:
         # What a PBO that grew a verb looks like: visible on the first poll,
         # not on the first failed call.
@@ -1467,6 +1480,7 @@ class BridgeCapabilityComparisonTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["state"], "mismatch")
         self.assertEqual(result["unmapped_announced_commands"], ["brand_new_verb"])
 
+    @slow_test
     def test_no_usable_census_is_unknown_and_not_a_mismatch(self) -> None:
         # unknown is not a red: it says we did not look. Calling it mismatch
         # would put a fault on a bridge that may be perfectly fine.
@@ -1487,6 +1501,7 @@ class BridgeCapabilityComparisonTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["state"], "unknown")
                 self.assertEqual(result["announced_commands"], [])
 
+    @slow_test
     def test_every_mapped_tool_is_actually_registered_by_the_app(self) -> None:
         # The seam in the other direction: the fixture claims a public tool for
         # each exposed command, and the app has to have it. A typo here would

@@ -269,6 +269,7 @@ class InventoryAttachAppToolTest(unittest.IsolatedAsyncioTestCase):
             await app.call_tool(TOOL, {**expected, "timeout_s": 1.0})
         call.assert_awaited_once_with(COMMAND, expected, "server", 1.0)
 
+    @slow_test
     async def test_forwards_cargo_by_type_and_omits_slot(self) -> None:
         app, runtime = self._app()
         expected = {

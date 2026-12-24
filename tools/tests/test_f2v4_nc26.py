@@ -45,6 +45,7 @@ from tests.client_helpers import _fixture_client_runtime
 from tests.dayz_test_tool_helpers import _Bundle, _Opened, _sealed
 from tests.dayz_test_worker_helpers import _Broker
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 _APP_MAIN_PATH = _TOOLS_DIR / "native-launchers" / "dayz-test-v1" / "src" / "app_main.py"
 _REAL_EXECUTE_WAIT_FOR_BOX = server.execute_wait_for_box
@@ -598,6 +599,7 @@ class BuildCompletedRealPathTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
+    @slow_test
     async def test_r3b_reserve_refusal_without_build_does_not_report_box_taken_during_build(
         self,
     ) -> None:
@@ -625,6 +627,7 @@ class BuildCompletedRealPathTests(unittest.IsolatedAsyncioTestCase):
             {"tool": "dayz_test_run", "same_args": True, "on_busy": "queue"},
         )
 
+    @slow_test
     async def test_reserve_refusal_with_on_busy_queue_keeps_build_on_retry(
         self,
     ) -> None:
@@ -677,6 +680,7 @@ class BuildCompletedRealPathTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["status"], "succeeded")
         self.assertIs(payload["box_requeued"], True)
 
+    @slow_test
     async def test_post_build_refusal_reports_box_taken_during_build_and_strips_rebuild_on_retry(
         self,
     ) -> None:
@@ -713,6 +717,7 @@ class BuildCompletedRealPathTests(unittest.IsolatedAsyncioTestCase):
         # Worker ContextVar must not leak to the next execution.
         self.assertIs(dayz_test_worker._BUILD_COMPLETED.get(), False)
 
+    @slow_test
     async def test_post_build_refusal_with_on_busy_queue_strips_rebuild_on_retry(
         self,
     ) -> None:
@@ -767,6 +772,7 @@ class BuildCompletedRealPathTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(retried_payload["box_requeued"], True)
         self.assertIs(dayz_test_worker._BUILD_COMPLETED.get(), False)
 
+    @slow_test
     async def test_absent_build_completed_reads_false_and_terminal_contract_validates_bool(
         self,
     ) -> None:

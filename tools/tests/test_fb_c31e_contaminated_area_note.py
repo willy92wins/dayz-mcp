@@ -12,6 +12,7 @@ import functools
 import unittest
 
 from dayz_mcp.effective_schema import resolve_effective_schemas
+from tests._tiers import slow_test
 
 
 @functools.lru_cache(maxsize=1)
@@ -20,6 +21,7 @@ def _world_spawn_description() -> str:
 
 
 class ContaminatedAreaNoteTest(unittest.TestCase):
+    @slow_test
     def test_dynamic_area_is_named_as_not_starting_its_zone(self) -> None:
         text = _world_spawn_description()
         self.assertIn("ContaminatedArea_Dynamic", text)

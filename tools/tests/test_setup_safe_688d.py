@@ -30,6 +30,7 @@ from dayz_mcp.host_config import HostConfigError
 from dayz_mcp.server_cli import InstanceSelectionError, reset_instance_context_for_tests
 from tests.pe_helpers import write_fake_x64_pe
 from tests.setup_safe_helpers import FakeClientRunner
+from tests._tiers import slow_test
 
 # Error codes that host_config.py raises as HostConfigError (not as an
 # installer contract/execution error); setup --json must still print them.
@@ -638,6 +639,7 @@ class SetupSafeTest(unittest.TestCase):
         self.assertEqual(after, original)
 
     # -- point 2: Windows junctions and 8.3 short paths ---------------------
+    @slow_test
     def test_profile_junction_to_the_same_target_allows_registration(self) -> None:
         real = self.base / "RealTargetProfile"
         (real / ".codex").mkdir(parents=True)
@@ -801,6 +803,7 @@ class SetupSafeTest(unittest.TestCase):
         self.assertEqual(payload["error"]["code"], "instance_environment_conflict")
         self.assertTrue(str(payload["error"].get("remedy", "")).strip())
 
+    @slow_test
     def test_every_phase_two_error_code_gets_a_remedy(self) -> None:
         for error_code in SETUP_ERROR_CODES:
             with self.subTest(code=error_code):

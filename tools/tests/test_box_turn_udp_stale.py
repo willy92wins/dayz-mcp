@@ -26,6 +26,7 @@ _TOOLS = Path(__file__).resolve().parents[1]
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
+from tests._tiers import slow_test
 from dayz_mcp import box_turn
 
 A_DEAD_PID = 37548
@@ -132,6 +133,7 @@ class AStaleRowDoesNotHoldTheBox(unittest.TestCase):
             raise AssertionError(completed.stderr)
         return json.loads(text[-1])
 
+    @slow_test
     def test_a_row_whose_pid_is_gone_every_read_still_gives_the_turn(self) -> None:
         started = time.monotonic()
         completed = self._run(
@@ -154,6 +156,7 @@ class AStaleRowDoesNotHoldTheBox(unittest.TestCase):
         # The old reading waited the ten seconds of FAILED_READS_S and died.
         self.assertLess(elapsed, 8.0, elapsed)
 
+    @slow_test
     def test_a_row_whose_pid_lives_every_read_still_ends_the_wait(self) -> None:
         completed = self._run(
             self._spec(udp_unnamed_reads=10_000),

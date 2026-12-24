@@ -146,6 +146,7 @@ class EngineSetResponseTest(unittest.IsolatedAsyncioTestCase):
         )
         return result, calls
 
+    @slow_test
     async def test_matching_server_engine_confirms_state_and_preserves_fields(self) -> None:
         result, calls = await self._engine_set(
             "start",
@@ -160,6 +161,7 @@ class EngineSetResponseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["sent"], 1)
         self.assertEqual(calls[0][0:3], ("engine_set", {"mode": "start"}, "client"))
 
+    @slow_test
     async def test_mismatched_server_engine_rejects_state_confirmation(self) -> None:
         result, _calls = await self._engine_set(
             "stop",
@@ -171,6 +173,7 @@ class EngineSetResponseTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result.get("state_confirmed"), False)
         self.assertEqual(result["engine_on_server"], 1)
 
+    @slow_test
     async def test_missing_server_engine_is_accepted_but_not_confirmed(self) -> None:
         result, _calls = await self._engine_set(
             "start", {"ok": 1, "engine_on_server": 1}, {"found": 1}
@@ -184,6 +187,7 @@ class EngineSetResponseTest(unittest.IsolatedAsyncioTestCase):
 
 
 class WorldTimeSetResponseTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_date_match_and_multiplier_mismatch_are_independent(self) -> None:
         result, calls = await _call_tool_with_bridge_result(
             "world_time_set",
@@ -408,6 +412,7 @@ class WorldTimeSetResponseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.get("ok"), 0)
         self.assertEqual(result.get("warnings"), ["date_not_applied"])
 
+    @slow_test
     async def test_same_day_float_minute_sixty_echo_carries_to_next_day(self) -> None:
         result, _calls = await _call_tool_with_bridge_result(
             "world_time_set",
@@ -443,6 +448,7 @@ class WorldTimeSetResponseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.get("ok"), 0)
         self.assertEqual(result.get("warnings"), ["date_not_applied"])
 
+    @slow_test
     async def test_missing_applied_echo_does_not_rewrite_ok(self) -> None:
         result, _calls = await _call_tool_with_bridge_result(
             "world_time_set",
@@ -634,6 +640,7 @@ class ToolDescriptionTruthTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ActionCondition on the client", description)
         self.assertIn("server step, which reads authority='server' seating", description)
 
+    @slow_test
     async def test_world_time_set_description_matches_divmod_overflow(self) -> None:
         description = self.tools["world_time_set"].description or ""
         self.assertNotIn(

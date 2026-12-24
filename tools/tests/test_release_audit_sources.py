@@ -38,6 +38,7 @@ from tests.fence_helpers import (
     poll_census_query,
 )
 from tests.lease_helpers import SequentialIds
+from tests._tiers import slow_test
 
 # The three keys test_camera_path_focus_hud plays (_three_keys); built here, since
 # a test module imports from no other test module (test_suite_structure).
@@ -309,6 +310,7 @@ class ReleaseAuditSourcesTest(unittest.TestCase):
                     decision="release_queued", release_id=abandoned.get("release_id"),
                 )
 
+    @slow_test
     def test_a_release_that_cannot_be_queued_is_audited_with_its_cause(self) -> None:
         # Under retail quarantine, or with the peer's queue full, no release
         # is queued; the line says which (review r1 of PR 427: two causes),
@@ -379,6 +381,7 @@ class ReleaseAuditSourcesTest(unittest.TestCase):
                     decision="release_queued", release_id=abandoned.get("release_id"),
                 )
 
+    @slow_test
     def test_a_failure_after_the_decision_keeps_the_line(self) -> None:
         # Review r3 of PR 427: once the release is decided under the lock, a
         # later failure (finish_operation_exact raising) must not lose its

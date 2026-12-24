@@ -74,6 +74,7 @@ from tests.xai_helpers import (
     wire_caps,
     xai_wire,
 )
+from tests._tiers import slow_test
 
 STATE = "ai_group_state"
 TOKEN = "a" * 32
@@ -152,6 +153,7 @@ class AiGroupStateToolTest(unittest.TestCase):
                     self.assertIn("bad_args", str(raised.exception))
         call.assert_not_awaited()
 
+    @slow_test
     def test_o4_one_id_goes_to_the_server_peer(self) -> None:
         # Mutant killed: ai_group_state routed to the client peer, or with
         # the other id's key left in the args.

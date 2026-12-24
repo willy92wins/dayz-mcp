@@ -16,6 +16,7 @@ from tests.camera_tool_helpers import (
 )
 from tests.fence_helpers import INST_CLIENT, PID_CLIENT, bind_both_peers
 from tests.enforce_subset_helpers import translate
+from tests._tiers import slow_test
 
 
 POSE = {"cam_mode": "orient", "cam_pos": [1.0, 2.0, 3.0], "cam_orientation": [0.0, 90.0, 0.0]}
@@ -32,6 +33,7 @@ class PublicGameplayToolTest(_ToolCase):
             self.assertFalse(decision.allowed)
             self.assertEqual(decision.error, "lease_required")
 
+    @slow_test
     def test_reader_requires_capability_and_accepts_current_bridge(self) -> None:
         state = loopback.ServerState("test-key")
         bind_both_peers(state)
@@ -45,6 +47,7 @@ class PublicGameplayToolTest(_ToolCase):
         status, body = state.enqueue_command("gameplay_state", {}, peer="client")
         self.assertEqual(status, 200, body)
 
+    @slow_test
     async def test_read_forwards_only_empty_args_and_keeps_false_flags(self) -> None:
         answer = {
             "ok": 1,
@@ -65,6 +68,7 @@ class PublicGameplayToolTest(_ToolCase):
             with self.subTest(timeout=timeout):
                 await self._refused("gameplay_state", {"timeout_s": timeout})
 
+    @slow_test
     async def test_catalogs_expose_reader_before_lease_and_mutators_after(self) -> None:
         for progressive in (True, False):
             config = ServerConfig(mode="client", key="test", port=12345,
@@ -82,6 +86,7 @@ class PublicGameplayToolTest(_ToolCase):
 
 
 class PublicCameraReleaseToolTest(_ToolCase):
+    @slow_test
     async def test_dispatch_preserves_matched_for_both_answers(self) -> None:
         for matched in (True, False):
             args, result = await self._forwarded(
@@ -94,6 +99,7 @@ class PublicCameraReleaseToolTest(_ToolCase):
         self.assertTrue(command_requires_lease("camera_path_release"))
         self.assertIn("camera_path_release", loopback._OWNER_CLEANUP_COMMANDS)
 
+    @slow_test
     async def test_invalid_id_or_timeout_never_reaches_bridge(self) -> None:
         for command_id in (0, -1, True, 1.0, "42", None):
             with self.subTest(command_id=command_id):
@@ -152,6 +158,7 @@ class PublicCameraFocusToolTest(_ToolCase):
         )
         self.assertTrue(command_requires_lease("camera_set_focus"))
 
+    @slow_test
     async def test_bad_focus_and_camera_arguments_never_dispatch(self) -> None:
         good = dict(POSE, focus_distance=2.0, focus_blur=0.0)
         for changes in ({"focus_distance": 1e9 + 1}, {"focus_distance": 0.0},

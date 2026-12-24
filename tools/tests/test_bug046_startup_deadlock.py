@@ -1297,6 +1297,7 @@ with daemon_startup_election(paths) as elected:
             with daemon_startup_election(paths) as elected:
                 self.assertTrue(elected)
 
+    @slow_test
     def test_runtime_root_lock_has_cross_process_ownership_and_recovers(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1394,6 +1395,7 @@ class TreeIdentityTest(HangGuardedTestCase):
             "fixture cwd still follows the editable mapping",
         )
 
+    @slow_test
     def test_fixture_child_loads_dayz_mcp_from_this_checkout(self) -> None:
         """A child with only the fixture on PYTHONPATH must still import this copy.
 
@@ -1508,6 +1510,7 @@ class TreeIdentityTest(HangGuardedTestCase):
             f"live cwd still imported the editable mapping: {loaded}",
         )
 
+    @slow_test
     def test_fixture_child_drops_editable_finder(self) -> None:
         """Sitecustomize must call the helper; a path insert does not drop the finder."""
         self.assertIsNotNone(editable_mapped_tools_dir())

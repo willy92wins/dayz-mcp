@@ -457,6 +457,7 @@ class SessionStatusBindingsTests(unittest.IsolatedAsyncioTestCase):
         await server._attach_revalidated_runs_retired_recently(object(), status)
         self.assertEqual(status, {"runs_retired_recently": None})
 
+    @slow_test
     async def test_r4_b3_nul_root_in_a_binding_is_null_not_a_tool_error(self) -> None:
         # Astra r3 B3, public contract: a daemon answer carrying a root the OS
         # cannot name degrades that row to null; session_status still returns.

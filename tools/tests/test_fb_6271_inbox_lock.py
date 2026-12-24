@@ -369,6 +369,7 @@ class InboxBusyToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(resolved.exception), _busy(0.0))
         self.assertEqual(inbox.FEEDBACK_PATH.read_bytes(), before)
 
+    @slow_test
     async def test_inbox_id_collision_is_a_tool_error_that_writes_nothing(self) -> None:
         before = _seed_store(_jsonl(_entry(f"fb-{_STAMP}-abcd")))
         app, _runtime = server.build_app(server.ServerConfig())
@@ -395,6 +396,7 @@ class PipelineDescriptionsTest(unittest.IsolatedAsyncioTestCase):
             "docstring": tool.fn.__doc__ or "",
         }
 
+    @slow_test
     async def test_feedback_promises_the_append_lock_not_collision_freedom(self) -> None:
         texts = await self._texts("pipeline_feedback")
         for where, text in texts.items():

@@ -11,6 +11,7 @@ from dayz_mcp.result_prune import prune_unfilled_fields
 from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_lease
 from tests._addon_paths import addon_root
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 COMMAND = "input_describe"
@@ -256,6 +257,7 @@ class InputDescribeIngressTest(unittest.TestCase):
 
 
 class InputDescribeFastMCPTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_tool_forwards_the_name_and_says_pressing_is_out_of_scope(self) -> None:
         app, runtime = server.build_app(
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)

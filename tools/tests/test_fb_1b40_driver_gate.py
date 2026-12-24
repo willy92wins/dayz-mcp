@@ -26,6 +26,7 @@ from dayz_mcp import loopback
 from dayz_mcp.server import ServerConfig, build_app
 from tests._addon_paths import addon_root
 from tests.enforce_subset_helpers import EnforceString, method_body, translate
+from tests._tiers import slow_test
 
 SCRIPTS = addon_root() / "scripts" / "5_Mission"
 CLIENT_BRIDGE = SCRIPTS / "MCPClientBridge.c"
@@ -326,6 +327,7 @@ class DriveVerbGateTest(unittest.TestCase):
                 self.assertEqual(refusal, "result.ok = false; result.error = carError; return true;")
                 self.assertNotIn('result.error = "not_seated"', body)
 
+    @slow_test
     def test_mutants_of_the_gate_are_caught(self) -> None:
         expected = _outcomes(self.model)
         # Outcomes compare by value: the unmutated source reproduces them exactly.
@@ -405,6 +407,7 @@ class DriveVerbRefusalDocsTest(unittest.IsolatedAsyncioTestCase):
                 for code in codes:
                     self.assertIn(code, description)
 
+    @slow_test
     async def test_vehicle_trace_keeps_no_vehicle_for_a_transport_that_is_not_a_car(self) -> None:
         # vehicle_trace does not use ResolveOwnedCar: its start answers no_vehicle for a
         # transport that is not a CarScript, so its description does not name not_a_car.

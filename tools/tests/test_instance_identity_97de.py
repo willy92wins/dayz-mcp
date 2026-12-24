@@ -27,6 +27,7 @@ from dayz_mcp.instance_context import (
     validate_instance_token,
 )
 from dayz_mcp.server_cli import parse_server_tail_silent
+from tests._tiers import slow_test
 
 
 def _process(pid: int, argv: list[str], executable: str, cwd: str | None = None):
@@ -84,6 +85,7 @@ class InstanceIdentityTests(unittest.TestCase):
         )
         self.assertEqual(found, ())
 
+    @slow_test
     def test_f02_second_writer_same_token_different_port_does_not_activate(self) -> None:
         """F02: exclusion is the state root, not the port."""
         import subprocess
@@ -440,6 +442,7 @@ class Round2Findings(unittest.TestCase):
             code = p0s_gate.main(["backup-runs-v1", "--port", "8775"])
         self.assertEqual(code, 2)
 
+    @slow_test
     def test_f8_shared_build_lock_admits_one_writer(self) -> None:
         import threading
         from dayz_mcp.server_cli import shared_build_lock
@@ -830,21 +833,25 @@ class Round4Findings(unittest.TestCase):
         )
         return completed
 
+    @slow_test
     def test_f8_powershell_rejects_uppercase_token(self) -> None:
         completed = self._powershell_validate("-Instance", "UPPER", "-Port", "8775")
         self.assertEqual(completed.returncode, 1)
         self.assertIn("invalid_instance_token", completed.stderr)
 
+    @slow_test
     def test_f8_powershell_rejects_glued_instance_parameter(self) -> None:
         completed = self._powershell_validate("-Instance=130", "-Port", "8775")
         self.assertEqual(completed.returncode, 1)
         self.assertIn("unconsumed_selector_argument", completed.stderr)
 
+    @slow_test
     def test_f8_powershell_rejects_glued_gnu_instance(self) -> None:
         completed = self._powershell_validate("--instance=130", "-Port", "8775")
         self.assertEqual(completed.returncode, 1)
         self.assertIn("unconsumed_selector_argument", completed.stderr)
 
+    @slow_test
     def test_f8_powershell_rejects_relative_game_path(self) -> None:
         completed = self._powershell_validate(
             "-Instance", "130", "-Port", "8775", "-GamePath", "relative"
@@ -852,6 +859,7 @@ class Round4Findings(unittest.TestCase):
         self.assertEqual(completed.returncode, 1)
         self.assertIn("invalid_game_path", completed.stderr)
 
+    @slow_test
     def test_f8_powershell_rejects_inherited_instance_conflict(self) -> None:
         env = dict(os.environ)
         env["DAYZ_MCP_INSTANCE"] = "other"
@@ -861,6 +869,7 @@ class Round4Findings(unittest.TestCase):
         self.assertEqual(completed.returncode, 1)
         self.assertIn("instance_environment_conflict", completed.stderr)
 
+    @slow_test
     def test_f8_powershell_validate_only_accepts_named_selector(self) -> None:
         env = dict(os.environ)
         env.pop("DAYZ_MCP_INSTANCE", None)
@@ -979,6 +988,7 @@ class Round4Findings(unittest.TestCase):
                 ["--instance", "130", "--inst", "other", "--port", "8775"]
             )
 
+    @slow_test
     def test_f8_powershell_rejects_drive_relative_game_path(self) -> None:
         completed = self._powershell_validate(
             "-Instance", "130", "-Port", "8775", "-GamePath", "C:relative"
@@ -986,6 +996,7 @@ class Round4Findings(unittest.TestCase):
         self.assertEqual(completed.returncode, 1)
         self.assertIn("invalid_game_path", completed.stderr)
 
+    @slow_test
     def test_f8_powershell_rejects_root_relative_game_path(self) -> None:
         completed = self._powershell_validate(
             "-Instance", "130", "-Port", "8775", "-GamePath", r"\relative"
@@ -993,6 +1004,7 @@ class Round4Findings(unittest.TestCase):
         self.assertEqual(completed.returncode, 1)
         self.assertIn("invalid_game_path", completed.stderr)
 
+    @slow_test
     def test_f8_powershell_rejects_token_with_trailing_newline(self) -> None:
         completed = self._powershell_validate(
             "-Instance", "130\n", "-Port", "8775"

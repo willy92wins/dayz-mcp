@@ -435,6 +435,7 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clock.sleeps, [0.1])
         self.assertLess(wall, 0.3, f"deadline exceeded: {wall:.3f}s for timeout_s=0.1")
 
+    @slow_test
     async def test_sleep_does_not_hold_tool_lock(self) -> None:
         # Fails if wait_for wraps its whole body in `async with runtime.tool_lock`.
         # Holding the lock across the inter-probe sleep would starve every other
@@ -845,6 +846,7 @@ class WaitForBug086EvidenceTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestC
         self.assertTrue(result["satisfied"])
         self.assertIn(needle, str(result["observed"]))
 
+    @slow_test
     async def test_the_public_tool_default_also_sees_the_earlier_response(self) -> None:
         """Same sequence, but through the tool an agent actually calls.
 

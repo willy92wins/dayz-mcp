@@ -25,6 +25,7 @@ from dayz_mcp.server import LEASE_TOOL_LINE, ServerConfig, ToolError, build_app
 from tests._addon_paths import addon_root
 from tests.enforce_subset_helpers import clean, method_body
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 MISSION = addon_root() / "scripts" / "5_Mission"
@@ -377,6 +378,7 @@ class CompleteEnforceContractTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "ternary"):
             verify_compile_hazards(ternary)
 
+    @slow_test
     def test_mutants_are_red_for_what_they_do(self) -> None:
         source = self.source
         down_call = f"\t\t{PHASE_CALLS[0]}\n"
@@ -839,6 +841,7 @@ class CompleteToolTest(unittest.IsolatedAsyncioTestCase):
         )
         return patches, enqueued
 
+    @slow_test
     async def test_a_complete_reply_arrives_with_the_sequence_and_without_empty_refs(self) -> None:
         answer = {
             "id": 7,
@@ -869,6 +872,7 @@ class CompleteToolTest(unittest.IsolatedAsyncioTestCase):
         for empty in ("ui", "dialog", "input_trigger"):
             self.assertNotIn(empty, result)
 
+    @slow_test
     async def test_a_complete_refusal_keeps_the_click_phase_diagnostics(self) -> None:
         answer = {
             "id": 7,

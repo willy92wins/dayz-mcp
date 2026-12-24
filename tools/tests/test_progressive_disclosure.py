@@ -138,6 +138,7 @@ class ProgressiveDisclosureTest(unittest.IsolatedAsyncioTestCase):
         with patch("dayz_mcp.server.ClientRuntime", _FakeClientRuntime):
             return build_app(config)
 
+    @slow_test
     async def test_embedded_catalog_keeps_world_vehicle_ui(self) -> None:
         app, _runtime = build_app(ServerConfig(log_sink=lambda _message: None))
         names = _names(await app.list_tools())
@@ -145,6 +146,7 @@ class ProgressiveDisclosureTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("vehicle_enter", names)
         self.assertIn("ui_click", names)
 
+    @slow_test
     async def test_client_initial_catalog_is_compact_and_hides_lease_tools(self) -> None:
         app, runtime = self._client_app()
         self.assertIsNone(runtime.active_lease_token)
@@ -172,6 +174,7 @@ class ProgressiveDisclosureTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("vehicle_control", names)
         self.assertNotIn("ui_dialog", names)
 
+    @slow_test
     async def test_initial_catalog_drops_only_the_generated_schema_titles(self) -> None:
         # PX3 c: the generated titles were about 4 KB of the 23 KB listing.
         # Mutants killed: the compact listing keeping them, and the full
@@ -323,6 +326,7 @@ class ProgressiveDisclosureTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("vehicle_control", names)
         self.assertNotIn("ui_dialog", names)
 
+    @slow_test
     async def test_opt_out_lists_the_full_catalog_before_the_lease(self) -> None:
         # --no-progressive-disclosure (#93, e7ef): hosts that never re-list after
         # tools/list_changed get every tool, full descriptions included, up front.

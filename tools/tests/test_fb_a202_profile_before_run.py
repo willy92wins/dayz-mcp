@@ -40,6 +40,7 @@ from tests.client_helpers import _fixture_client_runtime
 from tests.dayz_test_tool_helpers import _Bundle, _Opened, _policy, _sealed
 from tests.lfheli_a_helpers import LEASE, SESSION, _Runtime
 from tests.lifecycle_helpers import IDENTITY, IDENTITY_B, Audit, Sequence
+from tests._tiers import slow_test
 
 ADAPTER_FILE = _TOOLS_DIR / "dayz_mcp" / "adapters" / "nexotrain.json"
 CONFIG = "NexoTrain/config.json"
@@ -521,6 +522,7 @@ class RedirectedFolderTest(_ProfileCase):
         self.policies = (_policy(mod="NexoTrain", dev_root=str(dev_root)),)
         return outside
 
+    @slow_test
     async def test_nothing_is_read_written_or_made_behind_it(self) -> None:
         for index, where in enumerate(("above the dev root", "dev root", "_server", "profiles")):
             for leaf in (True, False):
@@ -664,6 +666,7 @@ class ProfileFileToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text):
                 self.assertIn(text, description)
 
+    @slow_test
     def test_the_code_names_no_mod(self) -> None:
         source = Path(server.__file__).read_text(encoding="utf-8")
         self.assertNotIn("NexoTrain", source)

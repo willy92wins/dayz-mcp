@@ -30,6 +30,7 @@ from types import SimpleNamespace
 from dayz_mcp.server import ServerConfig, build_app
 from tests._addon_paths import addon_root
 from tests.enforce_subset_helpers import EnforceString, method_body, translate
+from tests._tiers import slow_test
 
 CLIENT_BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPClientBridge.c"
 CAR_SCRIPT = addon_root() / "scripts" / "4_World" / "MCP_CarScript.c"
@@ -451,6 +452,7 @@ class MotorbikeOnInputTest(unittest.TestCase):
 
 
 class MotorbikeMutantTest(unittest.TestCase):
+    @slow_test
     def test_mutants_of_the_motorbike_path_are_caught(self) -> None:
         source = CLIENT_BRIDGE.read_text(encoding="utf-8")
         expected = _outcomes(BridgeModel(source))
@@ -490,6 +492,7 @@ class MotorbikeDocsTest(unittest.IsolatedAsyncioTestCase):
         app, _runtime = build_app(ServerConfig(log_sink=lambda _message: None))
         self.tools = {tool.name: tool for tool in await app.list_tools()}
 
+    @slow_test
     async def test_both_descriptions_name_the_motorbike_and_its_refusals(self) -> None:
         for tool in ("engine_set", "vehicle_control"):
             with self.subTest(tool=tool):
@@ -515,6 +518,7 @@ class MotorbikeDocsTest(unittest.IsolatedAsyncioTestCase):
             description,
         )
 
+    @slow_test
     async def test_engine_set_names_the_motorbike_get_in(self) -> None:
         description = self.tools["engine_set"].description or ""
         self.assertIn(

@@ -76,6 +76,7 @@ if str(_TOOLS_DIR) not in sys.path:
 from dayz_mcp import dayz_test_tool, server_boot
 from tests.dayz_test_tool_helpers import RUN_ID
 from tests.server_boot_helpers import LAUNCHED, LIVE_PID, BootEnv, FrozenWallClock, StopRuntime, set_times
+from tests._tiers import slow_test
 
 FAKE_USER = "UsuarioFicticio"
 FIVE_CODES = (
@@ -458,6 +459,7 @@ class FailedCallTest(_ToolCase):
                 self.assertEqual(env.kills(), [])
                 self.assertEqual(runtime.lifecycle_stop_calls, [])
 
+    @slow_test
     async def test_each_of_the_five_codes_without_a_marker_stays(self) -> None:
         for code in FIVE_CODES:
             for label, script in (
@@ -736,6 +738,7 @@ class MarkerOfThisLaunchOnlyTest(_ToolCase):
         set_times(env.rpt, created=now, written=now + 1.0)
         set_times(env.script_log, created=now, written=now + 1.0)
 
+    @slow_test
     async def test_an_older_rpt_inside_the_slack_does_not_close_a_good_launch(self) -> None:
         env = BootEnv(self)
         runtime = StopRuntime({"runs": [env.run_row(alive=True)]})
@@ -758,6 +761,7 @@ class MarkerOfThisLaunchOnlyTest(_ToolCase):
         self.assertEqual(result["error_code"], "readiness_timeout")
         self.assert_no_compile_error(result)
 
+    @slow_test
     async def test_a_script_log_of_the_same_stamp_created_before_the_launch(self) -> None:
         env = BootEnv(self)
 
@@ -880,6 +884,7 @@ class FloorToleranceTest(_ToolCase):
             result = await env.run(runtime, terminal, on_executing=write, mode="server")
         return env, runtime, result
 
+    @slow_test
     async def test_a_file_created_50_ms_before_the_floor_does_not_count(self) -> None:
         for failed in (False, True):
             with self.subTest(failed=failed):
@@ -962,20 +967,24 @@ class MaskTerminatesTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout.strip().splitlines()[-1])
 
+    @slow_test
     def test_a_name_inside_the_placeholder_or_a_single_letter_ends_and_is_gone(self) -> None:
         for name in ("User", "user", "s", "u", "e", "r", "se"):
             with self.subTest(name=name):
                 cleaned = self._sanitize_in_child(name)
                 self.assertNotIn(name.casefold(), cleaned.casefold())
 
+    @slow_test
     def test_only_the_name_is_masked(self) -> None:
         cleaned = self._sanitize_in_child("User")
         self.assertIn("ActionsComponent.c(12): Undefined variable '", cleaned)
 
+    @slow_test
     def test_a_name_outside_the_placeholder_is_a_control(self) -> None:
         cleaned = self._sanitize_in_child("ReviewUser")
         self.assertIn("UserActionsComponent.c(12): Undefined variable 'user'", cleaned)
 
+    @slow_test
     def test_masking_never_rebuilds_the_name(self) -> None:
         # Deleting "User" from "UsUserer" leaves "User"; the *** placeholder
         # keeps the pieces apart.

@@ -10,6 +10,7 @@ cooldown cannot be bypassed by a fresh guard in the same tick.
 from __future__ import annotations
 
 import unittest
+from tests._tiers import slow_test
 
 
 class DeleteBridgeIntegrationTest(unittest.TestCase):
@@ -45,6 +46,7 @@ class DeleteBridgeIntegrationTest(unittest.TestCase):
         result = self.bridge.ns["MCPResult"]()
         return self.bridge.ns["DispatchObjectDelete"](command, result), result
 
+    @slow_test
     def test_object_refusal_keeps_registry_and_control_hooks_untouched(self) -> None:
         car = self._car()
         car.eject_allowed = False
@@ -58,6 +60,7 @@ class DeleteBridgeIntegrationTest(unittest.TestCase):
         self.assertEqual(self.bridge.drive_gone, [])
         self.assertEqual(self.bridge.ns["m_Jobs"].Count(), 0)
 
+    @slow_test
     def test_object_waits_for_occupants_and_guard_before_deleting(self) -> None:
         car = self._car()
         car.occupants = [object(), object(), object()]
@@ -78,6 +81,7 @@ class DeleteBridgeIntegrationTest(unittest.TestCase):
         result = self.bridge.posted[0]
         self.assertEqual((result.ok, result.object_id, result.deleted), (True, 7, 1))
 
+    @slow_test
     def test_object_exit_timeout_preserves_id_and_can_be_retried(self) -> None:
         car = self._car()
         car.occupants = [object()]
@@ -94,6 +98,7 @@ class DeleteBridgeIntegrationTest(unittest.TestCase):
         self.assertEqual(self.bridge.game.deleted, [car])
         self.assertTrue(self.bridge.posted[-1].ok)
 
+    @slow_test
     def test_object_deletes_empty_root_after_vehicle_detaches_and_is_occupied(self) -> None:
         from tests import vehicle_eject_helpers as eject
 
@@ -120,6 +125,7 @@ class DeleteBridgeIntegrationTest(unittest.TestCase):
         self.assertIs(car.crew[0], occupant)
         self.assertEqual(occupant.command.requests, 0)
 
+    @slow_test
     def test_scene_preflight_refusal_deletes_nothing_including_nonvehicles(self) -> None:
         car = self._car()
         car.eject_allowed = False
@@ -137,6 +143,7 @@ class DeleteBridgeIntegrationTest(unittest.TestCase):
         self.assertEqual((result.scene_clear.deleted, result.scene_clear.errors), (0, 2))
         self.assertEqual(list(result.scene_clear.error_ids), [7, 9])
 
+    @slow_test
     def test_scene_timeout_keeps_entire_scene_for_retry(self) -> None:
         car = self._car()
         car.occupants = [object()]
@@ -150,6 +157,7 @@ class DeleteBridgeIntegrationTest(unittest.TestCase):
                          (False, "vehicle_eject_failed", 0))
         self.assertEqual(list(result.scene_clear.error_ids), [7, 9])
 
+    @slow_test
     def test_scene_shared_is_checked_before_any_exit_request(self) -> None:
         car = self._car()
         other = self.scenes._Entity("CarBattery", holder=car)
@@ -160,6 +168,7 @@ class DeleteBridgeIntegrationTest(unittest.TestCase):
         self.assertFalse(getattr(car, "exit_requested", False))
         self.assertEqual(self.bridge.game.deleted, [])
 
+    @slow_test
     def test_new_cross_scene_child_during_exit_refuses_the_whole_delete(self) -> None:
         car = self._car()
         self.bridge._clear("a")
@@ -173,6 +182,7 @@ class DeleteBridgeIntegrationTest(unittest.TestCase):
         self.assertEqual((result.ok, result.error.text), (False, "scene_shared"))
         self.assertEqual((result.scene_clear.carrier_id, result.scene_clear.carried_id), (7, 9))
 
+    @slow_test
     def test_detached_same_scene_child_gets_its_own_delete(self) -> None:
         car = self._car()
         battery = self.scenes._Entity("CarBattery", holder=car)

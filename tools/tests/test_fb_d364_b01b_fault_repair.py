@@ -73,6 +73,7 @@ from tests.fault_repair_helpers import (  # noqa: F401
     _grant_fault_marker,
     DaemonFixture,
 )
+from tests._tiers import slow_test
 
 
 class Harness:
@@ -752,6 +753,7 @@ class SessionStatusNextStepTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("repaired by itself in 30 s", result["next_step"])
         self.assertNotIn("python -m dayz_mcp.admin_cli", result["next_step"])
 
+    @slow_test
     async def test_next_step_says_it_is_repaired_on_the_next_tick(self) -> None:
         payload = self._payload(
             verdict={
@@ -988,6 +990,7 @@ class NamedInstanceRepairCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(posted["reason"], "audit fault repair")
         self.assertEqual(posted["confirmation"], f"REPAIR {FAULT_ID}")
 
+    @slow_test
     async def test_the_default_instance_command_keeps_its_text(self) -> None:
         message = await self._next_step(None)
 
@@ -1786,6 +1789,7 @@ class RoundTwoRaceAndOrderTests(unittest.TestCase):
             )
             self.assertEqual(fixture.store.load_with_sha()[0]["state"], "fault")
 
+    @slow_test
     def test_p2_1_the_repair_path_is_serialized_by_a_dedicated_lock(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             fixture = DaemonFixture(Path(root))

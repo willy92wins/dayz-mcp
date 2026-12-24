@@ -254,6 +254,7 @@ class CaptureOneProcessTest(unittest.TestCase):
         self.assertEqual([{"ok": False, "error": "session_locked"}], results)
         popen.assert_not_called()
 
+    @slow_test
     def test_start_timeout_is_one_process_and_not_capture_timeout(self) -> None:
         hanging = _HangingGrab("")
         popen = mock.Mock(return_value=hanging)

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from tests.enforce_subset_helpers import clean
 from tests.vehicle_eject_helpers import Command, Entity, Human, Node, SOURCE, Vehicle, helper
+from tests._tiers import slow_test
 
 
 class EjectExecutionTest(unittest.TestCase):
@@ -496,6 +497,7 @@ class EjectExecutionTest(unittest.TestCase):
 
 
 class EjectMutationTest(unittest.TestCase):
+    @slow_test
     def test_behavioral_cases_reject_representative_unsafe_mutants(self):
         source = SOURCE.read_text(encoding="utf-8")
         mutants = (

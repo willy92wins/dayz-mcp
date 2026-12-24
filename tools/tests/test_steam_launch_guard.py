@@ -285,6 +285,7 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(result.error_code, "steam_cleanup_degraded")
         self.assertFalse(gate.claim())
 
+    @slow_test
     def test_slow_client_probe_cannot_delay_deadline_or_send_a_late_permit(self):
         resume = threading.Event()
         finished = threading.Event()
@@ -303,6 +304,7 @@ class SupervisorTests(unittest.TestCase):
         self.assertTrue(finished.wait(1))
         self.assertNotIn({"permit": True}, helper.sent)
 
+    @slow_test
     def test_pending_probe_blocks_more_mutations_but_allows_healthy_readiness(self):
         resume = threading.Event()
         done = threading.Event()

@@ -15,6 +15,7 @@ from tests.bridge_client_capabilities_helpers import (
     announced_caps,
     dispatch_census,
 )
+from tests._tiers import slow_test
 
 
 COMMAND = "action_use"
@@ -160,6 +161,7 @@ class ActionUseComponentToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("door_index", calls[0][1])
         self.assertNotIn("target", calls[0][1])
 
+    @slow_test
     async def test_omitted_component_stays_on_action_use(self) -> None:
         async def fake_bridge(cmd: str, args: dict[str, Any], peer: str, timeout_s: float):
             self.assertEqual(cmd, COMMAND)
@@ -177,6 +179,7 @@ class ActionUseComponentToolTest(unittest.IsolatedAsyncioTestCase):
             await self.app.call_tool(COMMAND, arguments)
         return _tool_error_text(raised.exception)
 
+    @slow_test
     async def test_bool_negative_cursor_target_and_door_are_refused(self) -> None:
         call = AsyncMock(return_value={"ok": 1, "component_index": 0})
         _status_patch, bridge = self._patch([COMPONENT_COMMAND], call)
@@ -260,6 +263,7 @@ class ActionUseComponentToolTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIn("component_not_supported", text)
 
+    @slow_test
     async def test_bridge_component_not_found_is_not_rewritten(self) -> None:
         # call_bridge raises business errors before the echo check. A lookup
         # refusal must stay component_not_found.

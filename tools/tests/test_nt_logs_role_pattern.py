@@ -46,6 +46,7 @@ from dayz_mcp import dayz_test_tool, log_tail, server
 from dayz_mcp.server import ServerConfig, build_app
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 SERVER_LINES = [
     "04:36:51.817 SCRIPT       : Module: World; server",
@@ -256,6 +257,7 @@ class _App:
 
 
 class LogsSinceRoleTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_role_reads_only_that_side(self) -> None:
         for role, expected in (
             ("server", {"script_2026-12-02_04-00-00.log"}),
@@ -279,6 +281,7 @@ class LogsSinceRoleTest(unittest.IsolatedAsyncioTestCase):
         response = await fixture.call(role="server")
         self.assertEqual(set(fixture.lines(response)), {"script_2026-12-02_04-00-00.log"})
 
+    @slow_test
     async def test_an_unknown_role_is_bad_args(self) -> None:
         fixture = _App(self)
         for role in ("foo", "both", "Server", ""):
@@ -287,6 +290,7 @@ class LogsSinceRoleTest(unittest.IsolatedAsyncioTestCase):
                     await fixture.call(role=role)
                 self.assertIn("bad_args", str(raised.exception))
 
+    @slow_test
     async def test_role_keeps_the_other_sides_marker_entries(self) -> None:
         fixture = _App(self)
         both = await fixture.call()
@@ -319,6 +323,7 @@ class LogsSincePatternTest(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    @slow_test
     async def test_role_client_and_pattern_is_the_ticket_criterion(self) -> None:
         fixture = _App(self)
         response = await fixture.call(role="client", pattern="[NT] route source")
@@ -339,6 +344,7 @@ class LogsSincePatternTest(unittest.IsolatedAsyncioTestCase):
         last = await fixture.call(role="server", pattern="[NT]", max_lines=2)
         self.assertEqual(last["files"], [])
 
+    @slow_test
     async def test_a_file_without_matches_is_not_listed_and_advances(self) -> None:
         fixture = _App(self)
         fixture.server_only()
@@ -348,6 +354,7 @@ class LogsSincePatternTest(unittest.IsolatedAsyncioTestCase):
         key = next(iter(marker))
         self.assertEqual(marker[key][0], len(fixture.server_log.read_bytes()))
 
+    @slow_test
     async def test_bad_patterns(self) -> None:
         fixture = _App(self)
         for pattern in ("", "x" * 201):
@@ -358,6 +365,7 @@ class LogsSincePatternTest(unittest.IsolatedAsyncioTestCase):
         response = await fixture.call(pattern="x" * 200)
         self.assertEqual(response["files"], [])
 
+    @slow_test
     async def test_session_markers_are_kept_apart(self) -> None:
         fixture = _App(self)
         filtered = await fixture.call(pattern="[NT]")
@@ -394,6 +402,7 @@ class LogsSinceUnchangedTest(unittest.IsolatedAsyncioTestCase):
             fixture.normalize([first, second, capped, explicit]), GOLDEN_UNFILTERED
         )
 
+    @slow_test
     async def test_the_description_keeps_main_and_adds_role_and_pattern(self) -> None:
         # The claude platform lists the full description; codex lists a compact
         # first sentence that would hide both texts.
@@ -406,6 +415,7 @@ class LogsSinceUnchangedTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("pattern", added)
         self.assertLessEqual(len(added), 600)
 
+    @slow_test
     async def test_the_schema_adds_exactly_role_and_pattern(self) -> None:
         fixture = _App(self)
         tools = {tool.name: tool for tool in await fixture.app.list_tools()}
@@ -426,6 +436,7 @@ class PreparseTest(unittest.IsolatedAsyncioTestCase):
     and silently turn a filtered read into an unfiltered one.
     """
 
+    @slow_test
     async def test_pattern_null_is_the_literal_text(self) -> None:
         fixture = _App(self)
         fixture.server_only()
@@ -438,6 +449,7 @@ class PreparseTest(unittest.IsolatedAsyncioTestCase):
             {fixture.server_log.name: ["plain", "has null", "has {}", "has [1]"]},
         )
 
+    @slow_test
     async def test_json_looking_patterns_are_literal(self) -> None:
         for pattern, expected in (("{}", ["has {}"]), ("[1]", ["has [1]"])):
             with self.subTest(pattern=pattern):
@@ -492,6 +504,7 @@ class RoleWindowPerRunTest(unittest.IsolatedAsyncioTestCase):
         fixture.runtime.lifecycle_status.return_value = {"runs": [run_a, run_b]}
         return a_log, b_log
 
+    @slow_test
     async def test_an_older_server_run_is_read_although_a_newer_run_has_no_server(self) -> None:
         fixture = _App(self)
         a_log, _b_log = self._two_runs(fixture, a_alive=True)
@@ -500,6 +513,7 @@ class RoleWindowPerRunTest(unittest.IsolatedAsyncioTestCase):
         by_run = await fixture.call(role="server", pattern="match", run_id="run-a")
         self.assertEqual(fixture.lines(by_run), {a_log.name: ["match in A"]})
 
+    @slow_test
     async def test_a_retired_run_is_not_an_active_side(self) -> None:
         fixture = _App(self)
         self._two_runs(fixture, a_alive=False)
@@ -535,6 +549,7 @@ class FilteredTruncationTest(unittest.TestCase):
 
 
 class FilteredTruncationToolTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_a_byte_cap_with_no_returned_match_is_still_reported(self) -> None:
         fixture = _App(self)
         fixture.server_only()
@@ -566,6 +581,7 @@ class RoleNeedsThatProcessTest(unittest.IsolatedAsyncioTestCase):
         run["_dirs"] = [str(fixture.client_profiles), str(fixture.server_profiles)]
         fixture.runtime.lifecycle_status.return_value = {"runs": [run]}
 
+    @slow_test
     async def test_role_client_on_a_server_only_run_is_profile_unresolved(self) -> None:
         for kwargs in ({}, {"run_id": "run-a"}):
             for role in ("client", "offline"):
@@ -576,12 +592,14 @@ class RoleNeedsThatProcessTest(unittest.IsolatedAsyncioTestCase):
                         await fixture.call(role=role, pattern="[NT]", **kwargs)
                     self.assertIn("profile_unresolved", str(raised.exception))
 
+    @slow_test
     async def test_role_server_on_that_run_still_reads_the_server_side(self) -> None:
         fixture = _App(self)
         self._server_only_with_old_client_folder(fixture)
         response = await fixture.call(role="server")
         self.assertEqual(set(fixture.lines(response)), {fixture.server_log.name})
 
+    @slow_test
     async def test_an_offline_process_counts_as_the_client_side(self) -> None:
         fixture = _App(self)
         run = dict(fixture.both_sides)

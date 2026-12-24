@@ -25,6 +25,7 @@ from dayz_mcp.session_coordination import (
     ClientIdentity,
     SessionCoordinator,
 )
+from tests._tiers import slow_test
 
 
 def _entry(ticket: str, state: str) -> dict:
@@ -319,6 +320,7 @@ class SharedBoxQueueF3(unittest.TestCase):
         self.assertIsNone(holder["run_id"])
         self.assertEqual(holder["instance"], "external")
 
+    @slow_test
     def test_f3_pos5_two_processes_lock_and_replace(self) -> None:
         root = self.root
         script = Path(self._tmp.name) / "child.py"
@@ -657,6 +659,7 @@ class SharedBoxQueueF3(unittest.TestCase):
         self.assertFalse(resumed.get("ok"), resumed)
         self.assertEqual(len(launcher.calls), 0)
 
+    @slow_test
     def test_n4_3_build_failed_is_not_rewritten(self) -> None:
         from dayz_mcp import server
         from dayz_mcp.server import ServerConfig
@@ -778,6 +781,7 @@ class SharedBoxQueueF3(unittest.TestCase):
         self.assertEqual(out.get("error_code"), "build_failed", out)
         self.assertEqual(calls, [True])
 
+    @slow_test
     def test_n2_3_lost_claim_does_not_overwrite_a_live_run(self) -> None:
         from dayz_mcp import server
         from dayz_mcp.server import ServerConfig
@@ -1057,6 +1061,7 @@ class SharedBoxQueueF3(unittest.TestCase):
         self.assertTrue(view["unreadable"])
         self.assertEqual(path.read_bytes(), b"\xff\xfe")
 
+    @slow_test
     def test_lock_waits_instead_of_leaking_the_descriptor(self) -> None:
         held = queue._Lock(self.root, 1.0)
         held.__enter__()

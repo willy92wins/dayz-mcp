@@ -518,6 +518,7 @@ class SeededFileAndMissionCopyTest(_Case):
         self.assertFalse((profiles / "dayz_mcp.json").exists())
         self.assertEqual(_load(mission_cfg), {"keep": "yes"})
 
+    @slow_test
     def test_junction_mission_directory_is_not_followed(self) -> None:
         root = self._tmp()
         profiles = self._leaf(root)
@@ -537,6 +538,7 @@ class SeededFileAndMissionCopyTest(_Case):
         self.assertEqual(_load(target_cfg), {"profile": "test", "secret": "do-not-rewrite"})
         self.assertEqual(state.profile_release_errors, [])
 
+    @slow_test
     def test_sibling_role_root_junction_is_not_swept(self) -> None:
         root = self._tmp()
         server = self._leaf(root, "_server")
@@ -942,6 +944,7 @@ class FailClosedAbuseTest(_Case):
         self.assertEqual(config.read_bytes(), before)
         self.assertNotIn(b'"profile"', before)
 
+    @slow_test
     def test_config_that_grows_past_the_reader_limit_is_not_published(self) -> None:
         profiles = self._profiles()
         config = profiles / "dayz_mcp.json"
@@ -1006,6 +1009,7 @@ class FailClosedAbuseTest(_Case):
         self.assertEqual((config / "secret.txt").read_text(encoding="utf-8"), "stay")
         self.assertFalse((config / "profile").exists())
 
+    @slow_test
     def test_junction_profiles_dir_is_not_written_through(self) -> None:
         root = self._tmp()
         target = root / "real-profiles"
@@ -1019,6 +1023,7 @@ class FailClosedAbuseTest(_Case):
         self.assertFalse((target / "dayz_mcp.json").exists())
         self.assertNotIn(_SEED_KEY, _tree_text(target))
 
+    @slow_test
     def test_junction_config_path_is_refused(self) -> None:
         profiles = self._profiles()
         target = self._tmp() / "config-target"
@@ -1033,6 +1038,7 @@ class FailClosedAbuseTest(_Case):
         self.assertEqual((target / "secret.txt").read_text(encoding="utf-8"), "stay")
         self.assertFalse((target / "dayz_mcp.json").exists())
 
+    @slow_test
     def test_junction_sidecar_is_not_read_and_config_is_preserved_pending(self) -> None:
         profiles = self._profiles()
         config = profiles / "dayz_mcp.json"
@@ -1537,6 +1543,7 @@ class ProfileRestoreFailureVisibilityTest(_Case):
         )
         self.assertTrue(any(str(cfg_b) in item for item in fresh.profile_release_errors))
 
+    @slow_test
     def test_reparse_ancestor_is_not_a_clean_mission(self) -> None:
         for ancestor in ("role", "project"):
             with self.subTest(ancestor=ancestor):
@@ -2645,6 +2652,7 @@ class Job5bProfileTransactionRegressionTest(_Case):
                 self.assertFalse(dayz_test_worker._run_already_gone(payload, _RUN))
                 self.assertFalse(dayz_test_worker._successful_run(payload, _RUN, "EXITED"))
 
+    @slow_test
     def test_public_close_cannot_accept_retired_diagnostics_while_profile_test_remains(self) -> None:
         import asyncio
 

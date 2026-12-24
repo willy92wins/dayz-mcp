@@ -23,6 +23,7 @@ if str(TOOLS_DIR) not in sys.path:
 import install_mcp
 from install_mcp import InstallerContractError
 from tests.pe_helpers import write_fake_x64_pe
+from tests._tiers import slow_test
 
 INSTALLER = TOOLS_DIR / "install-mcp.ps1"
 # The interpreter running the tests: a CI runner creates its venv inside the checkout.
@@ -123,6 +124,7 @@ class InstallPs1DelegateTest(unittest.TestCase):
             source,
         )
 
+    @slow_test
     def test_validate_only_exits_before_any_side_effect(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -138,6 +140,7 @@ class InstallPs1DelegateTest(unittest.TestCase):
             self.assertFalse(profiles.exists())
             self.assertFalse((root / "seam.log").exists())
 
+    @slow_test
     def test_client_list_rejects_mixed_auto_and_empty_tokens(self) -> None:
         # Same contract as _normalize_clients in install_mcp.py.
         with tempfile.TemporaryDirectory() as tmp:
@@ -151,6 +154,7 @@ class InstallPs1DelegateTest(unittest.TestCase):
                     self.assertIn("invalid_clients", completed.stderr)
                     self.assertFalse((Path(tmp) / "seam.log").exists())
 
+    @slow_test
     def test_probe_accepts_a_native_codex_exe_without_the_cmd_shim(self) -> None:
         # A machine can have codex.exe on PATH and no codex.cmd: detection and
         # the pre-check must agree, or -Register refuses a client it found.
@@ -165,6 +169,7 @@ class InstallPs1DelegateTest(unittest.TestCase):
         self.assertEqual(args[args.index("--clients") + 1], "codex")
         self.assertTrue(args[args.index("--codex-exe") + 1].endswith("codex.exe"))
 
+    @slow_test
     def test_default_register_invocation_uses_install_mcp_register(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -184,6 +189,7 @@ class InstallPs1DelegateTest(unittest.TestCase):
         self.assertTrue(args[args.index("--claude-exe") + 1].lower().endswith("claude.exe"))
         self.assertTrue(args[args.index("--codex-exe") + 1].lower().endswith("codex.exe"))
 
+    @slow_test
     def test_named_instance_register_invocation_forwards_selectors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -205,6 +211,7 @@ class InstallPs1DelegateTest(unittest.TestCase):
         self.assertEqual(args[args.index("--game-path") + 1], r"C:\DayZGames\DayZ")
         self.assertNotIn("--allow-option-removal", args)
 
+    @slow_test
     def test_python_nonzero_exit_propagates_with_its_token(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -213,6 +220,7 @@ class InstallPs1DelegateTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 2, completed.stderr)
         self.assertIn("registration_busy", completed.stderr.splitlines())
 
+    @slow_test
     def test_replace_switch_on_the_invocation_entry_passes_option_removal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -226,6 +234,7 @@ class InstallPs1DelegateTest(unittest.TestCase):
         self.assertIn("--allow-option-removal", args)
         self.assertIn("--register", args)
 
+    @slow_test
     def test_delegate_codex_argument_satisfies_the_pin_contract(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -248,6 +257,7 @@ class InstallPs1DelegateTest(unittest.TestCase):
                 install_mcp._resolve_pin_cli("CODEX", shim)
             self.assertEqual(raised.exception.code, "installer_cli_not_native_exe")
 
+    @slow_test
     def test_trailing_backslash_reaches_native_python_argv(self) -> None:
         game_path = "C:\\DayZGames\\DayZ\\"
         with tempfile.TemporaryDirectory() as tmp:
@@ -305,6 +315,7 @@ Write-Output $captured.Stdout.Trim()
         self.assertEqual(options.game_path, os.path.normpath(game_path))
         self.assertFalse(options.supervised)
 
+    @slow_test
     def test_removed_rollback_switch_is_refused_by_name(self) -> None:
         env = os.environ.copy()
         for name in ("DAYZ_MCP_INSTANCE", "DAYZ_MCP_PORT", "DAYZ_MCP_GAME_PATH"):
@@ -320,6 +331,7 @@ class InstallPs1ClientSelectionTest(unittest.TestCase):
     def _invoke(self, root: Path, args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         return _run(["-ValidateRegisterInvocation", *args], env)
 
+    @slow_test
     def test_codex_only_passes_only_the_codex_exe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -331,6 +343,7 @@ class InstallPs1ClientSelectionTest(unittest.TestCase):
         self.assertTrue(args[args.index("--codex-exe") + 1].lower().endswith("codex.exe"))
         self.assertNotIn("--claude-exe", args)
 
+    @slow_test
     def test_claude_only_passes_only_the_claude_exe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -342,6 +355,7 @@ class InstallPs1ClientSelectionTest(unittest.TestCase):
         self.assertTrue(args[args.index("--claude-exe") + 1].lower().endswith("claude.exe"))
         self.assertNotIn("--codex-exe", args)
 
+    @slow_test
     def test_auto_registers_the_only_client_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -353,6 +367,7 @@ class InstallPs1ClientSelectionTest(unittest.TestCase):
         self.assertEqual(args[args.index("--clients") + 1], "codex")
         self.assertNotIn("--claude-exe", args)
 
+    @slow_test
     def test_auto_with_both_present_registers_both(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -364,6 +379,7 @@ class InstallPs1ClientSelectionTest(unittest.TestCase):
         self.assertIn("--claude-exe", args)
         self.assertIn("--codex-exe", args)
 
+    @slow_test
     def test_explicit_request_for_missing_client_names_it(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -375,6 +391,7 @@ class InstallPs1ClientSelectionTest(unittest.TestCase):
             "registration check failed for Codex: command missing", completed.stderr
         )
 
+    @slow_test
     def test_no_client_found_refuses_with_installer_no_clients(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -384,6 +401,7 @@ class InstallPs1ClientSelectionTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 2)
         self.assertIn("installer_no_clients", completed.stderr)
 
+    @slow_test
     def test_unknown_client_name_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -393,6 +411,7 @@ class InstallPs1ClientSelectionTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 1)
         self.assertIn("invalid_clients", completed.stderr)
 
+    @slow_test
     def test_selected_client_without_a_native_exe_refuses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -406,6 +425,7 @@ class InstallPs1ClientSelectionTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 2)
         self.assertIn("installer_cli_not_native_exe", completed.stderr)
 
+    @slow_test
     def test_comma_separated_list_selects_both(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

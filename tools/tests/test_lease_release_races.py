@@ -46,6 +46,7 @@ from dayz_mcp.runtime_state import (
 from dayz_mcp.session_coordination import SESSION_TTL_S, ClientIdentity, SessionCoordinator
 from tests.lease_helpers import AuditSink, FakeClock
 from tests.process_lifecycle_helpers import IDENTITY_A, IDENTITY_B
+from tests._tiers import slow_test
 
 # How long a test waits for what has to come.
 LIMIT_S = 10.0
@@ -445,6 +446,7 @@ class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
         after = _Box(left / "disk", generation="generation-b", recovered_fault=recovered.audit_fault)
         self.assertEqual(after.coordinator.acquire(IDENTITY_B, "start")[0], 200)
 
+    @slow_test
     def test_it_returns_once_the_release_in_flight_has_ended(self) -> None:
         """Whichever way it stops: idle, told to stop, or interrupted. The release goes on without its cleanup at the
         time limit of that cleanup, writes its end down and clears its marker, and then the daemon returns. The next
@@ -535,6 +537,7 @@ class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
             with self.subTest(marker=marker):
                 self.stops_after_a_release_that_ended_in_a_fault(marker)
 
+    @slow_test
     def test_and_returns_at_its_bound_while_a_request_holds_the_coordinator(self) -> None:
         """A lease ends, and the request that releases it reads the runs of that lease with the lock of the
         coordinator held: the read waits for the manifest of the runs, which another thread writes. The daemon is told
@@ -570,6 +573,7 @@ class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
         self.assertEqual(running.answer, 0)
         self.assertTrue(releasing.answered(LIMIT_S), "the release did not end")
 
+    @slow_test
     def test_and_an_idle_stop_waits_for_a_release_in_flight_once(self) -> None:
         """The daemon is idle while a release writes its end down, and that write does not end. The idle stop waits for
         that release up to the bound of the stop and says that the drain had not ended. Then the daemon returns: it does
@@ -615,6 +619,7 @@ class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
         self.assertTrue(at_once, "the daemon waited for the release in flight a second time")
         self.assertTrue(releasing.answered(LIMIT_S), "the release did not end")
 
+    @slow_test
     def test_and_returns_at_its_bound_while_its_log_does_not_take_the_line_of_its_drain(self) -> None:
         """No lease ends, and a request holds the lock of the coordinator past the bound of the stop. The daemon is told
         to stop meanwhile, and its log does not take the line that the stop writes then, as a pipe that nobody reads.
@@ -662,6 +667,7 @@ class ADaemonThatStopsWhileALeaseEnds(unittest.TestCase):
         self.assertEqual(said, [DRAIN_LINE], "the daemon did not say that the drain had not ended, and only that")
         self.assertTrue(holding.answered(LIMIT_S), "the request did not end")
 
+    @slow_test
     def test_and_a_log_that_fails_on_the_line_of_its_drain_reaches_no_hook_of_the_threads(self) -> None:
         """fb-20261205-235628-56db. As above, but the log fails on the line that the stop writes instead of holding it,
         as one whose stream was closed. The thread that writes the line loses it: what failed does not reach

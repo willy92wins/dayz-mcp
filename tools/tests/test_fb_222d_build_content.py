@@ -22,6 +22,7 @@ from pathlib import Path
 from dayz_mcp import dayz_test_request, dayz_test_tool, dayz_test_worker, native_broker_protocol
 
 import build_native_launcher
+from tests._tiers import slow_test
 
 TOOLS = Path(__file__).resolve().parents[1]
 ROOT = TOOLS.parent
@@ -200,6 +201,7 @@ class IncludeListBytesTest(unittest.TestCase):
         )
 
 
+@slow_test
 class LauncherHarnessTest(unittest.TestCase):
     exe: Path
     bundle: Path
@@ -938,6 +940,7 @@ class WorkerNamespaceGateTest(unittest.TestCase):
             [request.kind for request in rejected_brokers[0].requests],
         )
 
+    @slow_test
     def test_worker_reproduces_native_limits_and_does_not_fall_back(self) -> None:
         # Falling back on an invalid marker would return the prefix instead.
         folder = SCRATCH / "limits" / "SimpleGroup"
@@ -979,6 +982,7 @@ class WorkerNamespaceGateTest(unittest.TestCase):
         with self.assertRaises(dayz_test_worker.DayzTestWorkerError):
             dayz_test_worker._read_pbo_namespace(str(via), "SimpleGroup", pin)
 
+    @slow_test
     def test_worker_and_harness_agree_on_the_corpus(self) -> None:
         # Skipping '/' normalization would decode A/B differently from the harness, and a
         # case-sensitive worker comparison would refuse the "case-*" rows the harness admits.

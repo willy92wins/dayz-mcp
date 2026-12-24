@@ -33,6 +33,7 @@ from tests._addon_paths import addon_root
 from tests.bridge_client_capabilities_helpers import announced_caps, dispatch_census
 from tests.fence_helpers import bind_both_peers
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 COMMAND = "player_trace"
@@ -1527,6 +1528,7 @@ class PlayerTraceToolTest(unittest.IsolatedAsyncioTestCase):
             result = _content_json(await self.app.call_tool(COMMAND, dict(arguments)))
         return result, call
 
+    @slow_test
     async def test_description_states_the_contract_and_its_limits(self) -> None:
         description = await self._description()
         self.assertTrue(description.startswith(LEASE_TOOL_LINE), description)
@@ -1589,6 +1591,7 @@ class PlayerTraceToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("followed by the member that failed", errors)
         self.assertIn("a dump's rows must equal count", errors)
 
+    @slow_test
     async def test_start_forwards_a_generated_id_and_every_key(self) -> None:
         _result, call = await self._call({"mode": "start", "timeout_s": 1.0})
         call.assert_awaited_once()
@@ -1602,6 +1605,7 @@ class PlayerTraceToolTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(loopback.validate_command_args(COMMAND, args), (True, None))
 
+    @slow_test
     async def test_read_forwards_exactly_its_arguments_with_the_default_timeout(self) -> None:
         _result, call = await self._call(
             {"mode": "read", "trace_id": TRACE_ID, "cursor": 5, "limit": 10, "sample_hz": 60, "max_samples": 2}
@@ -1610,6 +1614,7 @@ class PlayerTraceToolTest(unittest.IsolatedAsyncioTestCase):
         call.assert_awaited_once_with(COMMAND, expected, "client", DEFAULT_TOOL_TIMEOUT_S)
         self.assertEqual(loopback.validate_command_args(COMMAND, expected), (True, None))
 
+    @slow_test
     async def test_bad_arguments_raise_before_the_bridge(self) -> None:
         for arguments, code in (
             ({"mode": "begin"}, "bad_mode"),
@@ -1699,6 +1704,7 @@ class PlayerTraceToolTest(unittest.IsolatedAsyncioTestCase):
         )
         return patches, enqueued
 
+    @slow_test
     async def test_a_read_through_the_runtime_arrives_normalized_without_empty_refs(self) -> None:
         answer = {
             "id": 7,
@@ -1719,6 +1725,7 @@ class PlayerTraceToolTest(unittest.IsolatedAsyncioTestCase):
         for empty in ("trace", "timeline", "input_trigger"):
             self.assertNotIn(empty, result)
 
+    @slow_test
     async def test_a_bridge_refusal_reaches_the_caller(self) -> None:
         for code in ("trace_exists", "player_dead", "trace_active"):
             with self.subTest(code=code):

@@ -57,6 +57,7 @@ from tests.camera_tool_helpers import (  # noqa: F401
     _rewrite,
     _tool_error_text,
 )
+from tests._tiers import slow_test
 
 
 MISSION = addon_root() / "scripts" / "5_Mission"
@@ -1123,6 +1124,7 @@ class CameraPathToolTest(_ToolCase):
         _args, result = await self._forwarded("camera_path_play", {"mode": "state"}, answer)
         self.assertEqual(result["camera_path"], answer["camera_path"])
 
+    @slow_test
     async def test_bad_requests_never_reach_the_bridge(self) -> None:
         for arguments, expected in (
             ({"mode": "play", "keys": [_key(0)]}, "bad_args: keys must be a list of 2 to 64 keys"),
@@ -1141,11 +1143,13 @@ class CameraPathToolTest(_ToolCase):
             with self.subTest(arguments=arguments):
                 self.assertIn(expected, await self._refused("camera_path_play", arguments))
 
+    @slow_test
     async def test_every_mode_waits_for_the_shared_tool_lock(self) -> None:
         for arguments in ({"mode": "play", "keys": _three_keys()}, {"mode": "state"}, {"mode": "stop"}):
             with self.subTest(mode=arguments["mode"]):
                 await self._assert_waits_for_the_tool_lock("camera_path_play", arguments)
 
+    @slow_test
     def test_the_description_states_the_contract(self) -> None:
         description = self.tools["camera_path_play"].description or ""
         self.assertTrue(description.startswith(server.LEASE_TOOL_LINE))
@@ -1222,6 +1226,7 @@ class CameraSetFocusTest(_ToolCase):
                     self.assertEqual(result["focus_applied"], default_echo)
                     self.assertNotIn("focus_applied", result["camera"])
 
+    @slow_test
     async def test_explicit_optional_focus_values_go_out_as_given_and_are_echoed(self) -> None:
         explicit = {
             "focus_distance": 2.5,
@@ -1478,6 +1483,7 @@ class CameraSetFocusTest(_ToolCase):
         )
         self.assertNotIn("focus_applied", result)
 
+    @slow_test
     def test_the_description_names_the_echo(self) -> None:
         description = self.tools["camera_set"].description or ""
         for phrase in (
@@ -1541,11 +1547,13 @@ class HudSetToolTest(_ToolCase):
                     result = await self.runtime.wait_for_result("hud_set", 4, "client", 1.0)
                 self.assertEqual(result, answer)
 
+    @slow_test
     async def test_the_call_waits_for_the_shared_tool_lock(self) -> None:
         for visible in (False, True):
             with self.subTest(visible=visible):
                 await self._assert_waits_for_the_tool_lock("hud_set", {"visible": visible})
 
+    @slow_test
     async def test_a_value_that_is_not_a_bool_never_reaches_the_bridge(self) -> None:
         for arguments, expected in (
             ({}, ("\nvisible\n", "Field required")),
@@ -2094,6 +2102,7 @@ class ExecutedDispatchTest(unittest.TestCase):
         self.assertTrue(self.client.m_ActiveCamOwned)
         self.assertEqual(_report(self.client.m_CameraPath)["state"], "playing")
 
+    @slow_test
     def test_a_failed_create_leaves_everything_as_it_was(self) -> None:
         old = self.Path()
         self.assertEqual(old.Load(_enforce_args(self._wire("old"))).text, "")
@@ -2234,6 +2243,7 @@ class ExecutedDispatchTest(unittest.TestCase):
         self._lease_close_client(state)
         self.assertEqual(self._poll(state)["commands"], [])
 
+    @slow_test
     def test_unverified_finished_report_keeps_cleanup_armed(self) -> None:
         for failure in ("wrong_id", "boolean_id", "wrong_instance"):
             with self.subTest(failure=failure):
@@ -2591,6 +2601,7 @@ class ExecutedDispatchTest(unittest.TestCase):
                 [row["cmd"] for row in bound_queue(state, peer)],
             )
 
+    @slow_test
     def test_plays_past_the_queue_size_end_in_one_close(self) -> None:
         # Each play that starts replaces the path before it, so however many
         # played under the lease, its end sends the client one close (\u00a74:
@@ -2753,6 +2764,7 @@ class ExecutedDispatchTest(unittest.TestCase):
     def test_lease_cleanup_tracks_plain_order_6_7_8(self) -> None:
         self._release_after_path_order((6, 7, 8))
 
+    @slow_test
     def test_retired_play_replies_preserve_the_replacement_chain(self) -> None:
         for reply_order in permutations((1, 2, 3)):
             with self.subTest(reply_order=reply_order):
@@ -2847,6 +2859,7 @@ class ExecutedDispatchTest(unittest.TestCase):
                 self._lease_close_client(state)
                 self.assertEqual(self._poll(state)["commands"], [])
 
+    @slow_test
     def test_65_plays_end_in_one_close_not_a_full_release_queue(self) -> None:
         self.assertEqual(loopback.MAX_QUEUE, 64)
         for known_active in (False, True):
@@ -2973,6 +2986,7 @@ class ExecutedDispatchTest(unittest.TestCase):
                 self.assertEqual(self.client.log[frames:], [])
                 self.assertEqual(_report(self.client.m_CameraPath)["state"], "aborted")
 
+    @slow_test
     def test_a_play_clears_active_camera_dof_once(self) -> None:
         dof_off = ("engine", "OverrideDOF", False, 0.0, 0.0, 0.0, 0.0, 1.0)
         # Without previous DOF, play calls no OverrideDOF.
@@ -3116,6 +3130,7 @@ class ExecutedApplyTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self._check_focus_apply_uses_override_dof(legacy)
 
+    @slow_test
     def test_each_mode_applies_its_pose_and_sets_focus_only_when_asked(self) -> None:
         create = ("engine", "CreateObject", "staticcamera", (1.0, 2.0, 3.0), True)
         poses = {
@@ -3157,6 +3172,7 @@ class ExecutedApplyTest(unittest.TestCase):
                     self.assertEqual(bridge.m_ActiveCamOwned, mode != "free")
                     self.assertEqual(bridge.m_PlayerSimulationDisabled, mode == "free")
 
+    @slow_test
     def test_camera_set_without_focus_clears_previous_dof_only_when_active(self) -> None:
         # Without previous focus, camera_set makes no OverrideDOF call.
         for mode in ("lookat", "free"):
@@ -3202,6 +3218,7 @@ class ExecutedApplyTest(unittest.TestCase):
                     [_DOF_OFF_ENTRY],
                 )
 
+    @slow_test
     def test_release_camera_clears_dof_only_when_active_and_game_present(self) -> None:
         # Plain release after camera_set_focus free (no handoff).
         bridge = self._applied("free", True)

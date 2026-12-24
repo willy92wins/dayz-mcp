@@ -272,6 +272,7 @@ class PollLongPollTest(unittest.TestCase):
         self.assertEqual(bodies[0], expected)
         self.assertIn(b'"cmd":"camera_get"', raw)
 
+    @slow_test
     def test_delay_ms_still_sleeps_after_delivery(self) -> None:
         status, payload = self.daemon.state.set_poll_delay(200)
         self.assertEqual(status, 200, payload)
@@ -309,6 +310,7 @@ class PollLongPollTest(unittest.TestCase):
             body.index("_wait_for_peer_command("), body.index("_lookup_creation_time")
         )
 
+    @slow_test
     def test_every_queue_append_wakes_that_peers_poll(self) -> None:
         source = Path(loopback.__file__).read_text(encoding="utf-8")
         tree = ast.parse(source)

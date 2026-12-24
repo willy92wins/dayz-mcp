@@ -2168,6 +2168,7 @@ class NativeDebugOwnershipTests(unittest.TestCase):
                     ]
                     self.assertLess(fake.events.index("close:501"), continue_indices[1])
 
+    @slow_test
     def test_steam_dll_rule_runs_only_for_an_addon_tree_load(self) -> None:
         backend = self._backend()
         addon_path = _ADDON_BUILDER_ANNOUNCE
@@ -2263,6 +2264,7 @@ class NativeDebugOwnershipTests(unittest.TestCase):
                     backend._kernel32 = original
                 self.assertEqual(authority.addon_tree_calls, tree_calls)
 
+    @slow_test
     def test_x64launcher_is_admitted_only_inside_the_addon_tree_and_under_the_cap(self) -> None:
         backend = self._backend()
         pipes = backend.NativeRuntimePipes(11, 21, 22, 12, 23, 13, 14, 24, 15, 25)

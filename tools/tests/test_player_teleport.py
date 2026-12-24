@@ -137,6 +137,7 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
         runtime.bridge_status_payload = AsyncMock(return_value=payload)
         return app, runtime
 
+    @slow_test
     async def test_skip_clearance_forwards_directly(self) -> None:
         app, runtime = await self._build()
         with patch.object(
@@ -193,6 +194,7 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.args[1]["uid"], "player-1")
         self.assertEqual(third.args[0], COMMAND)
 
+    @slow_test
     async def test_covered_column_refuses_without_teleporting(self) -> None:
         app, runtime = await self._build()
         responses = [
@@ -232,6 +234,7 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
         awaited = [item.args[0] for item in call.await_args_list]
         self.assertEqual(awaited, ["vehicle_telemetry", "surface_query", "scene_raycast"])
 
+    @slow_test
     async def test_a_refused_clearance_ray_names_its_cause(self) -> None:
         # #519 P2-3: a uid that is not connected (or a ray out of recasts, or a
         # bridge refused for its arg contract) is clearance_unverified with the
@@ -257,6 +260,7 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(payload["ray_error"], ray_error)
                 self.assertIn(ray_error, payload["detail"])
 
+    @slow_test
     async def test_a_clearance_ray_refused_at_enqueue_still_names_its_cause(self) -> None:
         # Sol 6.2 P2-C: a 409 at enqueue raises ToolError inside call_bridge;
         # it must still be clearance_unverified with ray_error, not escape.
@@ -279,6 +283,7 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(payload["ray_error"], refused)
                 self.assertIn(refused, payload["detail"])
 
+    @slow_test
     async def test_a_blank_uid_is_bad_args_before_any_probe(self) -> None:
         app, runtime = await self._build()
         with patch.object(runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})) as call:
@@ -355,6 +360,7 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
             ["vehicle_telemetry", COMMAND],
         )
 
+    @slow_test
     async def test_no_client_peer_skips_telemetry_and_teleports(self) -> None:
         app, runtime = await self._build(DEAD_CLIENT)
         with patch.object(
@@ -376,6 +382,7 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
             (COMMAND, {"uid": "player-1", "pos": [7500.0, 0.0, 7500.0]}, "server", 1.0),
         )
 
+    @slow_test
     async def test_stale_client_peer_skips_telemetry_and_teleports(self) -> None:
         app, runtime = await self._build(STALE_CLIENT)
         with patch.object(

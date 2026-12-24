@@ -8,6 +8,7 @@ from dayz_mcp import loopback, server
 from dayz_mcp.result_prune import prune_unfilled_fields
 from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_lease
 from tests._addon_paths import addon_root
+from tests._tiers import slow_test
 
 
 COMMAND = "object_doors"
@@ -105,6 +106,7 @@ class ObjectDoorsFastMCPTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("type+pos", message)
         self.assertNotIn("''", message)
 
+    @slow_test
     async def test_tool_forwards_and_keeps_object_anim_unchanged(self) -> None:
         app, runtime = server.build_app(
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)

@@ -35,6 +35,7 @@ from tests.enforce_subset_helpers import (
     translate,
 )
 from tests.rest_holder_harness import make_forwarder, make_holder
+from tests._tiers import slow_test
 
 
 BRIDGE_PATH = addon_root() / "scripts" / "5_Mission" / "MCPClientBridge.c"
@@ -530,6 +531,7 @@ class BridgeClientCapabilitiesTest(unittest.TestCase):
         # bridge's percent-encoder rewrites it as %2C and parse_qs restores it.
         self.assertRegex(",".join(announced), r"^[a-z0-9_,]+$")
 
+    @slow_test
     def test_poll_announces_caps_next_to_ver_and_inst(self) -> None:
         verify_poll_wire(self.source)
 
@@ -594,6 +596,7 @@ class BridgeClientCapabilitiesTest(unittest.TestCase):
         for token in forbidden:
             self.assertNotIn(token, own)
 
+    @slow_test
     def test_innocuous_reads_of_cached_capabilities_are_allowed(self) -> None:
         source = self.source
         ctor_head = "\tvoid MCPClientBridge()\n"
@@ -752,6 +755,7 @@ class BridgeClientCapabilitiesTest(unittest.TestCase):
             verify_announcement_matches_dispatcher(mutant)
             verify_poll_wire(mutant)
 
+    @slow_test
     def test_receiver_out_declaration_and_arity_are_rejected(self) -> None:
         try_init_head = "\tprotected void TryInit()\n\t{\n"
         ctor_head = "\tvoid MCPClientBridge()\n"
@@ -783,6 +787,7 @@ class BridgeClientCapabilitiesTest(unittest.TestCase):
                 verify_announcement_matches_dispatcher(mutant)
                 verify_poll_wire(mutant)
 
+    @slow_test
     def test_gate_resolves_only_its_subset(self) -> None:
         """Sol d2-r8: see the server test of the same name."""
         try_init_head = "\tprotected void TryInit()\n\t{\n"
@@ -812,6 +817,7 @@ class BridgeClientCapabilitiesTest(unittest.TestCase):
         verify_announcement_matches_dispatcher(control)
         verify_poll_wire(control)
 
+    @slow_test
     def test_inheritance_and_container_aliases(self) -> None:
         try_init_head = "\tprotected void TryInit()\n\t{\n"
         source = self.source
@@ -891,6 +897,7 @@ class BridgeClientCapabilitiesTest(unittest.TestCase):
         with self.subTest(case="vanilla_typedef_is_a_container"):
             verify_poll_wire(vanilla)
 
+    @slow_test
     def test_mutants_are_red(self) -> None:
         source = self.source
         decl = CAPS_DECL_RE.search(source)

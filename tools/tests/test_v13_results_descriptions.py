@@ -26,6 +26,7 @@ from dayz_mcp import server
 from dayz_mcp.server import ServerConfig, ToolError, build_app
 from tests.lease_helpers import MID, FakeClock, _coord, _identity
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 # R1 F2: the bridge refuses only an empty type or one ConfigIsExisting does
 # not find under CfgVehicles, CfgWeapons or CfgMagazines (3b83,
@@ -71,6 +72,7 @@ class V13DescriptionsTest(unittest.IsolatedAsyncioTestCase):
                     description,
                 )
 
+    @slow_test
     def test_player_reads_say_the_body_stays_off_a_client_owned_car(self) -> None:
         for name in ("query_player_state", "query_all_players"):
             with self.subTest(tool=name):
@@ -92,6 +94,7 @@ class V13DescriptionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("about 10 s later", description)
         self.assertIn("Confirm with a later read.", description)
 
+    @slow_test
     def test_world_spawn_names_the_classname_contract(self) -> None:
         description = self._description("world_spawn")
         self.assertIn(WORLD_SPAWN_TYPE_SENTENCE, description)
@@ -161,6 +164,7 @@ class UnknownSpawnTypeTextTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("(first 64 of 100 characters)", message)
         self.assertNotIn(spawn_type, message)
 
+    @slow_test
     async def test_another_loaded_classname_is_forwarded_unchanged(self) -> None:
         # Only a type CfgVehicles does not have is refused, so a description
         # that promised unknown_type for "any other value" than the example

@@ -74,6 +74,7 @@ from dayz_mcp.result_prune import (
 )
 from tests._addon_paths import addon_root
 from tests.enforce_subset_helpers import clean
+from tests._tiers import slow_test
 
 SCRIPTS = addon_root() / "scripts"
 MISSION = SCRIPTS / "5_Mission"
@@ -1013,6 +1014,7 @@ def _mutant(sources: dict[str, str], name: str, anchor: str, replacement: str) -
 
 
 class OwnedScalarCensusTest(unittest.TestCase):
+    @slow_test
     def test_owner_sets_are_exactly_the_commands_that_write_each_field(self) -> None:
         self.assertEqual(_owner_problems(census(_census_sources())), [])
 
@@ -1023,9 +1025,11 @@ class OwnedScalarCensusTest(unittest.TestCase):
                 self.assertLessEqual(owners, OWNED_SCALAR_FIELDS[name])
                 self.assertRegex(adapter, rf"\bresult\.{name}\s*=")
 
+    @slow_test
     def test_never_filled_fields_have_no_write(self) -> None:
         self.assertEqual(_never_filled_problems(census(_census_sources())), [])
 
+    @slow_test
     def test_inventory_give_alone_writes_weapon_without_fsm(self) -> None:
         # 71c9: DispatchInventoryGive reads it back from the item it created.
         # The census watches it only while OWNED_SCALAR_FIELDS lists it.
@@ -1119,6 +1123,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
             f"\t\t\t{statement}\n\t\t\tresult.ok = true;\n\t\t}}\n" + self.OBJECT_DELETE,
         )
 
+    @slow_test
     def test_a_verb_that_starts_writing_an_owned_field_is_named(self) -> None:
         mutated = _mutant(
             self.sources,
@@ -1128,6 +1133,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
         )
         self.assertEqual(census(mutated)["gear"], {"vehicle_telemetry", "object_delete"})
 
+    @slow_test
     def test_a_new_command_routed_to_an_owning_dispatch_is_named(self) -> None:
         mutated = _mutant(
             self.sources,
@@ -1142,6 +1148,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
             with self.subTest(field=name):
                 self.assertIn("vehicle_peek", observed[name])
 
+    @slow_test
     def test_a_job_kind_shared_with_another_dispatch_is_named(self) -> None:
         mutated = _mutant(
             self.sources,
@@ -1154,6 +1161,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
             {"vehicle_enter", "world_spawn", "vehicle_get_in_client", "vehicle_telemetry"},
         )
 
+    @slow_test
     def test_a_door_write_outside_its_command_gate_is_named(self) -> None:
         # DispatchActionUse serves four commands; only its nested command.cmd
         # gate keeps the door fields on action_use_door.
@@ -1174,6 +1182,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
             },
         )
 
+    @slow_test
     def test_a_seat_reply_outside_its_job_kind_gate_fails(self) -> None:
         # PostJobSuccess runs for every finished job; only its job.kind gate
         # ties PostSeatSuccess to the command that queued a seat job.
@@ -1186,6 +1195,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "any command reaches"):
             census(mutated)
 
+    @slow_test
     def test_a_write_to_a_never_filled_field_is_seen(self) -> None:
         mutated = _mutant(
             self.sources,
@@ -1195,6 +1205,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
         )
         self.assertEqual(census(mutated)["pos_delta"], {"vehicle_telemetry"})
 
+    @slow_test
     def test_an_owner_that_stops_writing_is_seen(self) -> None:
         mutated = _mutant(
             self.sources,
@@ -1213,6 +1224,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
         )
         self.assertEqual(census(mutated)["engine_on_server"], {"engine_set", "vehicle_telemetry"})
 
+    @slow_test
     def test_an_out_argument_counts_as_a_write(self) -> None:
         mutated = _mutant(
             self.sources,
@@ -1226,6 +1238,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
         self.assertIn("engine_set", observed["net_id_low"])
         self.assertIn("engine_set", observed["net_id_high"])
 
+    @slow_test
     def test_a_write_any_command_can_reach_fails(self) -> None:
         mutated = _mutant(
             self.sources,
@@ -1237,6 +1250,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "any command reaches"):
             census(mutated)
 
+    @slow_test
     def test_a_chained_or_untyped_target_fails_instead_of_being_guessed(self) -> None:
         for label, statement in (
             ("chained", "\t\tjob.result.seated = true;\n"),
@@ -1249,6 +1263,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "cannot type"):
                     census(mutated)
 
+    @slow_test
     def test_a_job_kind_from_a_non_literal_fails(self) -> None:
         mutated = _mutant(
             self.sources,
@@ -1261,6 +1276,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
 
     # R1 F1: writes that live in MCPMessages.c methods.
 
+    @slow_test
     def test_a_result_method_that_writes_a_field_is_attributed_to_its_caller(self) -> None:
         # The review's case: SetGear, declared in MCPResult, assigns gear, and a
         # new verb calls it. The owner test goes red for it.
@@ -1278,6 +1294,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
             ],
         )
 
+    @slow_test
     def test_a_writer_reached_through_a_static_helper_and_this_is_named(self) -> None:
         # A static helper of another message class calls a result method that
         # writes this.seated.
@@ -1302,6 +1319,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
         )
         self.assertIn("object_delete", census(mutated)["seated"])
 
+    @slow_test
     def test_a_result_constructor_that_writes_a_field_fails(self) -> None:
         # Every dispatch builds its reply with new MCPResult(): a write in the
         # constructor reaches every command, which no owner set can express.
@@ -1314,11 +1332,13 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "any command reaches"):
             census(mutated)
 
+    @slow_test
     def test_a_method_the_result_class_does_not_declare_fails(self) -> None:
         mutated = self._peek_branch(self.sources, "result.SetGear(2);")
         with self.assertRaisesRegex(AssertionError, "cannot resolve the call"):
             census(mutated)
 
+    @slow_test
     def test_a_writing_method_on_a_receiver_it_cannot_type_fails(self) -> None:
         with_setter = _mutant(self.sources, MESSAGES, "\tint gear;\n", self.SET_GEAR)
         for label, statement in (
@@ -1329,6 +1349,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "cannot resolve"):
                     census(self._peek_branch(with_setter, statement))
 
+    @slow_test
     def test_a_writing_method_referenced_without_a_call_fails(self) -> None:
         # CallLater(result.SetGear, ...) runs SetGear later, for no command the
         # census can place. Inside MCPResult, a bare SetGear reference is the same.
@@ -1351,6 +1372,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "referenced without a call"):
                     census(mutated)
 
+    @slow_test
     def test_a_same_named_member_of_another_message_class_is_not_a_result_write(self) -> None:
         # MCPJob declares is_owner too. Its own method writing it writes the job,
         # not a reply, so the owner sets do not move.
@@ -1423,6 +1445,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "MCPReplyEx derives from MCPJob"):
             census(mutated)
 
+    @slow_test
     def test_a_class_the_declaration_scan_misses_fails_closed(self) -> None:
         # A header shape the light scan does not know (a trailing token): the
         # full parser still sees the class, and the census refuses to go on.
@@ -1445,6 +1468,7 @@ class OwnedScalarCensusControlTest(unittest.TestCase):
             ],
         )
 
+    @slow_test
     def test_a_bridge_class_outside_the_message_hierarchy_is_allowed(self) -> None:
         # Precision: with a writer in MCPResult, a bridge class derived from an
         # engine class inherits nothing from MCPMessages.c, and the owner sets

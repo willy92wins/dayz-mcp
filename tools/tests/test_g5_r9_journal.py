@@ -29,6 +29,7 @@ from install_mcp import (
     RegistrationTransactionError,
     register_transaction,
 )
+from tests._tiers import slow_test
 
 
 def _claude_pair() -> tuple[bytes, bytes]:
@@ -390,6 +391,7 @@ class _SuspendOnFirstGet(_FakeProvider):
 
 
 class RegistrationLockIsolationTest(unittest.TestCase):
+    @slow_test
     def test_f4_contender_cannot_overwrite_the_held_journal(self) -> None:
         alpha_previous, alpha_desired = _command_change(
             r"C:\A-old\python.exe",
@@ -525,6 +527,7 @@ class RegistrationLockIsolationTest(unittest.TestCase):
             self.assertEqual(alpha.states, alpha_desired)
             self.assertFalse(alpha_journal.exists())
 
+    @slow_test
     def test_short_lock_limit_is_registration_busy_with_no_provider_calls(self) -> None:
         previous, desired = _command_change(
             r"C:\A-old\python.exe",

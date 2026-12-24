@@ -66,6 +66,7 @@ from tests._addon_paths import addon_root
 from tests.camera_tool_helpers import _ToolCase
 from tests.enforce_subset_helpers import clean, method_body
 from tests.poll_harness_helpers import _dispatch_branches
+from tests._tiers import slow_test
 
 COMMAND = "weapon_load"
 DISPATCHER = "DispatchWeaponLoad"
@@ -165,6 +166,7 @@ def _mask_constant(source: str, name: str) -> str:
 class WirePayloadTest(_ToolCase):
     """What the tool sends, in the shape the bridge's MCPArgs reads."""
 
+    @slow_test
     async def test_minimal_payload_is_the_uid_on_the_server_peer(self) -> None:
         (cmd, args, peer, _timeout), reply = await self._forwarded(
             COMMAND, {"uid": UID}, LOAD_REPLY
@@ -195,6 +197,7 @@ class WirePayloadTest(_ToolCase):
         )
         self.assertEqual(zero, {"uid": UID, "ammo": 0, "ammo_set": True})
 
+    @slow_test
     async def test_blank_uid_is_refused_before_the_bridge(self) -> None:
         for uid in ("", " ", "\t\n", None):
             with self.subTest(uid=uid):
@@ -207,6 +210,7 @@ class WirePayloadTest(_ToolCase):
                 error = await self._refused(COMMAND, {"uid": UID, "magazine": magazine})
                 self.assertIn("magazine", error)
 
+    @slow_test
     async def test_ammo_bounds_are_refused_before_the_bridge(self) -> None:
         for ammo in (-1, 2147483648):
             with self.subTest(ammo=ammo):

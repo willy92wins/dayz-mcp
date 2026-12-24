@@ -770,6 +770,7 @@ class InputDescribeExistsRuleDocsTest(unittest.TestCase):
     published for the placeholder. The retracted caveat is gone from both.
     """
 
+    @slow_test
     def test_texts_state_the_index_rule_the_guard_implements(self) -> None:
         bridge = (
             REPO / "addon" / "scripts" / "5_Mission" / "MCPClientBridge.c"
@@ -884,6 +885,7 @@ class ServerModClientToolsDocsTest(unittest.TestCase):
     being interpreted. The section ends at the next level-1 or level-2 heading.
     """
 
+    @slow_test
     def test_client_bridge_tool_list_matches_code(self) -> None:
         from dayz_mcp.loopback import CLIENT_COMMANDS
 

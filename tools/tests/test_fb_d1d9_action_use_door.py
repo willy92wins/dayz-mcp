@@ -18,6 +18,7 @@ from dayz_mcp.server import (
 )
 from tests._addon_paths import addon_root
 from tests.bridge_client_capabilities_helpers import announced_caps, dispatch_census
+from tests._tiers import slow_test
 
 
 COMMAND = "action_use"
@@ -167,6 +168,7 @@ class ActionUseDoorToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(code=code):
                 self.assertIn(code, description)
 
+    @slow_test
     def test_instructions_scope_component_minus_one_to_targets_without_door_index(
         self,
     ) -> None:
@@ -196,6 +198,7 @@ class ActionUseDoorToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("component_index", plain)
         self.assertIs(plain["started"], True)
 
+    @slow_test
     async def test_without_door_index_the_command_and_args_stay_action_use(self) -> None:
         status = AsyncMock(side_effect=RuntimeError("status must not be read"))
         with patch.object(self.runtime, "bridge_status_payload", new=status):
@@ -272,6 +275,7 @@ class ActionUseDoorToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(expectation, message)
                 call.assert_not_awaited()
 
+    @slow_test
     async def test_unannounced_door_is_refused_before_the_bridge(self) -> None:
         statuses = (
             _status(["action_use", "action_use_target"]),
@@ -320,6 +324,7 @@ class ActionUseDoorToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("door_not_supported", _tool_error_text(raised.exception))
         call.assert_not_awaited()
 
+    @slow_test
     async def test_announced_door_sends_action_use_door_and_requires_the_echo(self) -> None:
         calls: list[tuple[str, dict[str, Any]]] = []
 

@@ -15,9 +15,11 @@ import unittest
 
 from dayz_mcp.mcp_supervisor import Supervisor
 from tests.supervisor_helpers import FakeWorker, _HostStream, reload_call, result_text
+from tests._tiers import slow_test
 
 
 class WakeDuringRecycleTest(unittest.TestCase):
+    @slow_test
     def test_a_call_during_the_recycle_after_a_failed_wake_leaks_no_worker(self) -> None:
         ahead, host, workers = [0.0], _HostStream(), []
         gen2_retire_entered = threading.Event()

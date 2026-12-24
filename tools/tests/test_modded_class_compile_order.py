@@ -47,6 +47,7 @@ import unittest
 from pathlib import Path
 
 from tests._addon_paths import addon_root
+from tests._tiers import slow_test
 
 _MODDED_RE = re.compile(r"\bmodded\s+class\s+(\w+)")
 _FIELD_RE = re.compile(
@@ -303,6 +304,7 @@ class ModdedClassCompileOrderTests(unittest.TestCase):
         names = [d.name for d in _module_dirs()]
         self.assertEqual(names, ["4_World", "5_Mission"])
 
+    @slow_test
     def test_no_use_of_a_member_declared_only_by_a_later_file(self) -> None:
         self.assertEqual(_violations(), [])
 

@@ -311,6 +311,7 @@ class Fb050eDayzTestRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["warnings"], [_STALE_WARNING])
         self._assert_unchanged(original, result)
 
+    @slow_test
     async def test_fb_050e_dayz_test_run_observe_exception_is_unknown_and_warns(
         self,
     ) -> None:
@@ -320,6 +321,7 @@ class Fb050eDayzTestRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["warnings"], [_STALE_WARNING])
         self._assert_unchanged(original, result)
 
+    @slow_test
     async def test_fb_050e_dayz_test_run_fresh_observation_has_no_stale_warning(
         self,
     ) -> None:

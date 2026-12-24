@@ -48,6 +48,7 @@ if str(TOOLS_DIR) not in sys.path:
 from dayz_mcp import loopback, mod_adapters, result_prune, server  # noqa: E402
 from dayz_mcp.server import ServerConfig, ToolError, build_app, execute_wait_for  # noqa: E402
 from tests.lfheli_a_helpers import LFHELI, _doc  # noqa: E402
+from tests._tiers import slow_test
 
 POS = [7500.0, 10.0, 7500.0]
 TELEMETRY_COMMANDS = ("telemetry_read", "vehicle_prepare_fixture", "inventory_attach", "object_inspect")
@@ -317,6 +318,7 @@ class TelemetryReadModTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(telemetry["mod"]["state"], 9)
         self.assertEqual(telemetry["mod_enum"], {})
 
+    @slow_test
     async def test_not_found_publishes_no_mod_block_and_no_error(self) -> None:
         runtime = _Runtime([_reply(_not_transport(found=0, type="", class_name=""))])
         telemetry = (await self.read(runtime, "LFHeli_OH1"))["telemetry"]
@@ -324,6 +326,7 @@ class TelemetryReadModTest(unittest.IsolatedAsyncioTestCase):
         for key in ("mod", "mod_errors", "mod_enum") + GENERIC:
             self.assertNotIn(key, telemetry)
 
+    @slow_test
     async def test_an_old_bridge_without_the_mod_lists_is_an_error(self) -> None:
         old = _lfheli()
         del old["mod"], old["mod_errors"]
@@ -332,6 +335,7 @@ class TelemetryReadModTest(unittest.IsolatedAsyncioTestCase):
             await self.read(runtime, "LFHeli_OH1")
         self.assertIn("bridge_without_mod_fields", str(raised.exception))
 
+    @slow_test
     async def test_a_reply_that_does_not_match_the_request_is_refused(self) -> None:
         cases = {
             "unrequested field": _lfheli() | {"mod": _lfheli()["mod"] + [_value("m_Secret", "int", 1)]},

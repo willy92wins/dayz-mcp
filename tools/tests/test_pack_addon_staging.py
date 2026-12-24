@@ -908,6 +908,7 @@ class PackAddonStagingTest(unittest.TestCase):
                 self.assertIn(rel, included)
                 self.assertTrue((stage / rel).is_file())
 
+    @slow_test
     def test_fb_63c9_r2_default_stage_root_is_ignored_by_git(self) -> None:
         probe = "temp/dayz-pack-stage/{0}/DayZ_MCP/config.cpp".format(uuid.uuid4())
         completed = subprocess.run(

@@ -21,6 +21,7 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from tests._tiers import slow_test
 
 TOOLS_DIR = Path(__file__).resolve().parent.parent
 _HEAVY_MODULES = ("dayz_mcp.server", "mcp", "pydantic", "anyio")
@@ -127,16 +128,19 @@ class FreshProcessImportTest(unittest.TestCase):
         heavy = sorted(name for name in _HEAVY_MODULES if name in modules)
         self.assertEqual(heavy, [], "the supervised entry imported the heavy closure")
 
+    @slow_test
     def test_the_supervised_entry_never_imports_the_server(self) -> None:
         report = self._probe("main")
         self.assertEqual(report["rc"], 0)
         self._assert_light(report["modules"])
 
+    @slow_test
     def test_the_package_run_as_main_never_imports_the_server(self) -> None:
         report = self._probe("runpy")
         self.assertEqual(report["rc"], 0)
         self._assert_light(report["modules"])
 
+    @slow_test
     def test_the_lease_helpers_do_not_drag_mcp_into_the_supervisor(self) -> None:
         # server_reload synthesizes its answer through these helpers after a
         # worker died; a worker's death must not load mcp into this process.

@@ -211,6 +211,7 @@ class RecycleTest(SupervisorTestBase):
         self.assertEqual(len(self.workers), 1)
         self.assertFalse(worker.killed)
 
+    @slow_test
     def test_a_call_that_answers_during_the_drain_lets_the_recycle_through(self) -> None:
         worker = self.start()
         self.handshake()
@@ -554,6 +555,7 @@ class WorkerDeathTest(SupervisorTestBase):
             m.get("id") in (HEARTBEAT_ID, REPLAY_ID) for m in self.host.messages()
         ))
 
+    @slow_test
     def test_a_replay_that_loses_its_transport_fails_the_reload_off_the_host_wire(self) -> None:
         self.start()
         self.handshake()
@@ -886,6 +888,7 @@ class IdleRetirementTest(SupervisorTestBase):
         self.assertFalse(self.supervisor.park_if_idle())
         self.assertEqual(len(self.workers), 1)
 
+    @slow_test
     def test_a_host_line_during_the_retirement_waits_for_it(self) -> None:
         events: list[str] = []
         stubborn = FakeWorker(9999, exit_on_stdin_close=False)
@@ -1182,6 +1185,7 @@ class IdleRetirementTest(SupervisorTestBase):
         third.answer(10, {"ok": True})
         self.assertEqual(self.host.wait_for(lambda m: m.get("id") == 10)["result"], {"ok": True})
 
+    @slow_test
     def test_a_wake_whose_replay_times_out_retires_that_worker_and_parks_again(self) -> None:
         # Review R1 (P1): a replay that timed out left a live worker without
         # notifications/initialized, and the line's tools/call was written into it.
@@ -1218,6 +1222,7 @@ class IdleRetirementTest(SupervisorTestBase):
         second.answer(10, {"ok": True})
         self.assertEqual(self.host.wait_for(lambda m: m.get("id") == 10)["result"], {"ok": True})
 
+    @slow_test
     def test_run_watches_for_idleness_only_with_a_timeout(self) -> None:
         for idle_timeout_s, polls in ((0.0, []), (8.0, [5.0]), (60.0, [15.0]), (3600.0, [60.0])):
             with self.subTest(idle_timeout_s=idle_timeout_s):
@@ -1236,6 +1241,7 @@ class IdleRetirementTest(SupervisorTestBase):
                 self.assertEqual(started.wait(DEADLINE_S if polls else 0.1), bool(polls))
                 self.assertEqual(watched, polls)
 
+    @slow_test
     def test_the_watch_ends_with_the_host(self) -> None:
         checks: list[bool] = []
         self.supervisor.park_if_idle = lambda: checks.append(True) or False  # type: ignore[method-assign]

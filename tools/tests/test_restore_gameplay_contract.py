@@ -215,6 +215,7 @@ class RestoreGameplayPostconditionContractTest(unittest.IsolatedAsyncioTestCase)
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
         )
 
+    @slow_test
     async def test_ok_is_given_only_after_the_probe_shows_the_player_camera(self) -> None:
         app, runtime = self._app()
         with patch.object(
@@ -301,6 +302,7 @@ class RestoreGameplayPostconditionContractTest(unittest.IsolatedAsyncioTestCase)
         # it" from "the restore never ran".
         self.assertIn("camera_get", str(raised.exception))
 
+    @slow_test
     async def test_a_probe_without_a_camera_block_fails_closed(self) -> None:
         app, runtime = self._app()
         with patch.object(
@@ -342,6 +344,7 @@ class RestoreGameplayPostconditionContractTest(unittest.IsolatedAsyncioTestCase)
         self.assertIn("restore_unverified", str(raised.exception))
         self.assertIn("client_not_in_game", str(raised.exception))
 
+    @slow_test
     async def test_a_missing_scripted_camera_without_player_view_is_unverified(self) -> None:
         app, runtime = self._app()
         with patch.object(
@@ -365,6 +368,7 @@ class RestoreGameplayPostconditionContractTest(unittest.IsolatedAsyncioTestCase)
         self.assertIn("restore_unverified", str(raised.exception))
         self.assertIn("camera_unavailable_no_scripted_camera", str(raised.exception))
 
+    @slow_test
     async def test_a_failed_restore_is_never_masked_by_the_probe(self) -> None:
         # wait_for_result already raises on a falsy bridge ok, so the probe must
         # not run and must not rewrite that red into a verification verdict.

@@ -26,6 +26,7 @@ from tests.test_doctor import (
     doctor as doctor_module,
 )
 from tests.test_fb_160e import _backup_dir, _hex_dirs, _limits, _seed
+from tests._tiers import slow_test
 
 
 def _permission_error(winerror: int) -> PermissionError:
@@ -80,6 +81,7 @@ class _FakeMonotonic:
 
 
 class Fb88efAtomicReplaceTest(unittest.TestCase):
+    @slow_test
     def test_fb_88ef_replace_succeeds_after_short_windows_reader(self) -> None:
         if os.name != "nt":
             self.skipTest("windows sharing")
@@ -495,6 +497,7 @@ class Fb305aManifestBackupQuarantineTest(unittest.TestCase):
             self.assertEqual(active["event"], armed["event"])
             self.assertEqual(loaded, (raw, receipt))
 
+    @slow_test
     def test_fb_r2_quarantine_rename_retries_a_sharing_violation(self) -> None:
         if os.name != "nt":
             self.skipTest("windows sharing")

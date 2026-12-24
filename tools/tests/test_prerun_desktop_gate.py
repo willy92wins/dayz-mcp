@@ -19,6 +19,7 @@ from tests._tiers import (
     FAST_TIER_ONLY,
     install_fast_tier_desktop_gate_guard,
     reject_real_desktop_gate_in_fast_tier,
+    slow_test,
 )
 from dayz_mcp import server
 from dayz_mcp import steam_preflight
@@ -307,6 +308,7 @@ class PrerunDesktopGateTest(unittest.TestCase):
         self.assertGreater(float(result["mean_brightness"]), 1.0)
         self.assertGreater(float(result["nonblack_ratio"]), 0.01)
 
+    @slow_test
     def test_probe_desktop_brightness_timeout_does_not_wait_for_slow_worker(self) -> None:
         def slow_grab() -> Image.Image:
             time.sleep(0.25)
@@ -537,6 +539,7 @@ class PrerunDesktopDayzTestRunTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "desktop_probe_failed")
         self.assertIn("refused", str(result["remediation"]))
 
+    @slow_test
     async def test_heartbeat_progresses_during_gate_wait(self) -> None:
         ticks = {"n": 0}
 

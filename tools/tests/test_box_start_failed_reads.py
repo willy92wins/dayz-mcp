@@ -91,6 +91,7 @@ class StartCase(unittest.TestCase):
 class AStart(StartCase):
     """A server that creates its run, by a call that has the turn."""
 
+    @slow_test
     def test_a_read_that_fails_for_a_moment_does_not_refuse_it(self) -> None:
         for look in LOOKS:
             for what in (*FAILED, NO_WRITE):
@@ -108,6 +109,7 @@ class AStart(StartCase):
         self.launched(start, start.starts(), 0.0, 0.0)
         self.assertEqual(start.refuses_another(), "box_queue_ahead")
 
+    @slow_test
     def test_ten_seconds_in_a_row_without_a_good_read_refuse_it_as_before(self) -> None:
         for look, stage in LOOKS.items():
             for what, reason in FAILED.items():
@@ -132,6 +134,7 @@ class AStart(StartCase):
         self.refused(start, start.starts(), "box_queue_unreadable", "pre_launch")
         self.assertTrue(10.0 <= start.now <= 11.0, start.now)
 
+    @slow_test
     def test_whoever_has_the_box_refuses_it_at_once(self) -> None:
         for look in LOOKS:
             for who in HOLDERS:
@@ -144,6 +147,7 @@ class AStart(StartCase):
                     self.refused_over(start, start.starts(), who, look)
                     self.assertEqual((start.now, start.pauses), (0.0, []))
 
+    @slow_test
     def test_a_failed_read_does_not_hide_who_another_read_shows(self) -> None:
         # Who only that read shows.
         hidden = {
@@ -231,6 +235,7 @@ class AStart(StartCase):
 class ABuild(StartCase):
     """The two requests of a call that builds: one books the run before the build, the other launches it."""
 
+    @slow_test
     def test_a_read_that_fails_for_a_moment_does_not_refuse_the_booking(self) -> None:
         for look in LOOKS:
             for what in (*FAILED, NO_WRITE):
@@ -256,6 +261,7 @@ class ABuild(StartCase):
                 self.assertEqual(start.refusals(), [("box_queue_unreadable", None)])
                 self.assertTrue(10.0 <= start.now <= soon(what, 12.0), start.now)
 
+    @slow_test
     def test_a_read_that_fails_for_a_moment_does_not_refuse_the_launch(self) -> None:
         for look in LOOKS:
             for what in (*FAILED, NO_WRITE):
@@ -272,6 +278,7 @@ class ABuild(StartCase):
                         self.assertEqual(start.queue(), MINE)
                         self.assertLess(start.claim_age(), 1.0)
 
+    @slow_test
     def test_whoever_has_the_box_by_then_is_not_launched_over(self) -> None:
         for who in HOLDERS:
             with self.subTest(who):
@@ -348,6 +355,7 @@ class AClientOfItsOwnRun(StartCase):
 
 
 class TheRule(unittest.TestCase):
+    @slow_test
     def test_the_pause_ends_with_the_launch(self) -> None:
         lifecycle = Start(self).lifecycle
         pause: Callable[..., bool] = ProcessLifecycle._start_pause
