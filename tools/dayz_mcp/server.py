@@ -17168,12 +17168,10 @@ def _start_refusal_remedy(instance_token: str | None = None) -> str:
 
 
 def _answer_start_refusal(reason: str, instance_token: str | None = None) -> None:
-    """Answer the first host request with why the client did not start.
-
-    The host shows the person nothing of stderr, so a start refused by
-    host configuration answers the first request it gets instead of closing
-    silently. Any other line (notifications, noise) is skipped; if stdin ends
-    or stdout is gone first, there is nobody left to tell.
+    """Answer every request with why the client did not start until one is
+    initialize, stdin ends or stdout closes, because the host shows nothing of
+    stderr and a client that probes the server first takes the error for an
+    older server and falls back to initialize.
     """
     remedy = _start_refusal_remedy(instance_token)
     reader = getattr(sys.stdin, "buffer", sys.stdin)
@@ -17228,9 +17226,12 @@ def _answer_start_refusal(reason: str, instance_token: str | None = None) -> Non
             elif sys.stdout is not None:
                 sys.stdout.write(line)
                 sys.stdout.flush()
+            else:
+                return
         except (OSError, ValueError):
-            pass
-        return
+            return
+        if message.get("method") == "initialize":
+            return
 
 
 def run(argv: list[str] | None = None) -> int:

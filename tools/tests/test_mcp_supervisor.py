@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import math
 import queue
+import subprocess
 import sys
+import textwrap
 import threading
 import time
 import unittest
@@ -1739,6 +1741,105 @@ class ReplayFailureCleanupTest(SupervisorTestBase):
         time.sleep(0.1)
         self.assertEqual(
             self._supervisor_ids(self.host.messages(), self._OBSERVE_PREFIX), []
+        )
+
+
+_REFUSING_WORKER_PROGRAM = textwrap.dedent(
+    """
+    import sys
+    from dayz_mcp.server import _answer_start_refusal
+    _answer_start_refusal("daemon_provenance_conflict")
+    sys.exit(2)
+    """
+)
+
+
+class StartRefusalRealWorkerTest(unittest.TestCase):
+    """A refused real worker answers server/discover first, then initialize."""
+
+    @slow_test
+    def test_a_discover_probe_then_initialize_gets_the_reason_twice(self) -> None:
+        host = _HostStream()
+        logs: list[str] = []
+        spawned: list[subprocess.Popen] = []
+
+        def spawn() -> subprocess.Popen:
+            process = subprocess.Popen(
+                [sys.executable, "-B", "-c", _REFUSING_WORKER_PROGRAM],
+                cwd=str(_TOOLS_DIR),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            spawned.append(process)
+            return process
+
+        def cleanup() -> None:
+            for process in spawned:
+                if process.poll() is None:
+                    process.kill()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        self.addCleanup(cleanup)
+        supervisor = Supervisor(
+            spawn=spawn,
+            out_stream=host,
+            log=logs.append,
+            stdin_close_grace_s=5.0,
+        )
+        host_in = _BlockingLines()
+        runner = threading.Thread(target=supervisor.run, args=(host_in,), daemon=True)
+        runner.start()
+        host_in.push(
+            (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "server-discover-probe-1",
+                        "method": "server/discover",
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        discover = host.wait_for(
+            lambda m: m.get("id") == "server-discover-probe-1", timeout=120.0
+        )
+        host_in.push(
+            (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 0,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-06-18"},
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        initialize = host.wait_for(lambda m: m.get("id") == 0, timeout=120.0)
+        host_in.close()
+        runner.join(timeout=30.0)
+        self.assertFalse(runner.is_alive())
+        for answer in (discover, initialize):
+            self.assertEqual(answer["error"]["code"], -32603)
+            data = answer["error"]["data"]
+            self.assertEqual(data["error"], "client_start_refused")
+            self.assertEqual(data["reason"], "daemon_provenance_conflict")
+        self.assertEqual(
+            [message.get("id") for message in host.messages()],
+            ["server-discover-probe-1", 0],
+        )
+        self.assertFalse(
+            any(
+                "worker transport failed" in json.dumps(message)
+                for message in host.messages()
+            ),
+            host.messages(),
         )
 
 

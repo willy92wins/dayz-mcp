@@ -2236,6 +2236,19 @@ class _RefusingPipeIn:
         self.buffer = io.BytesIO(b"".join(lines))
 
 
+class _StaysOpenPipeIn:
+    """A stdin that never reaches EOF: reading past its lines is a failure."""
+
+    def __init__(self, lines: list[bytes]) -> None:
+        self._lines = list(lines)
+        self.buffer = self
+
+    def readline(self) -> bytes:
+        if not self._lines:
+            raise AssertionError("read past the last line: stdin was still open")
+        return self._lines.pop(0)
+
+
 class _ClosedBuffer:
     def write(self, value: bytes) -> int:
         raise ValueError("write to closed file")
@@ -2259,7 +2272,7 @@ class _RefusingPipeOut:
 
 
 class ClientStartRefusalAnswerTest(unittest.TestCase):
-    """A client-mode start refused by host configuration answers the first request."""
+    """A client-mode start refused by host configuration answers every request."""
 
     def setUp(self) -> None:
         from contextlib import redirect_stderr
@@ -2281,12 +2294,14 @@ class ClientStartRefusalAnswerTest(unittest.TestCase):
         mode: str = "--client",
         out: _RefusingPipeOut | None = None,
         extra: tuple[str, ...] = (),
+        stdin: object | None = None,
     ) -> tuple[int, _RefusingPipeOut, str]:
         writer = out if out is not None else _RefusingPipeOut()
+        reader = stdin if stdin is not None else _RefusingPipeIn(lines)
         stderr = io.StringIO()
         with (
             patch.object(server, "build_app", side_effect=exc),
-            patch.object(sys, "stdin", _RefusingPipeIn(lines)),
+            patch.object(sys, "stdin", reader),
             patch.object(sys, "stdout", writer),
             self._redirect_stderr(stderr),
         ):
@@ -2469,6 +2484,80 @@ class ClientStartRefusalAnswerTest(unittest.TestCase):
             " --instance demo",
             data["remedy"],
         )
+
+    def test_a_discover_probe_then_initialize_gets_both_answers_and_returns(self) -> None:
+        discover = (
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": "server-discover-probe-1",
+                "method": "server/discover",
+            }) + "\n"
+        ).encode("utf-8")
+        notification = (
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+        ).encode("utf-8")
+        # stdin never reaches EOF: after initialize the function must return
+        # without reading again.
+        stdin = _StaysOpenPipeIn([discover, notification, self._request(0)])
+        code, writer, _stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"),
+            [],
+            stdin=stdin,
+        )
+        self.assertEqual(code, 2)
+        lines = writer.lines()
+        self.assertEqual(len(lines), 2)
+        answers = [json.loads(line) for line in lines]
+        self.assertEqual([answer["id"] for answer in answers], ["server-discover-probe-1", 0])
+        for answer in answers:
+            self._assert_refusal(
+                answer, ident=answer["id"], code="daemon_provenance_conflict"
+            )
+
+    def test_two_requests_without_initialize_are_both_answered_at_end_of_stdin(self) -> None:
+        lines = [
+            (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n").encode("utf-8"),
+            (
+                json.dumps({"jsonrpc": "2.0", "id": "probe-2", "method": "server/discover"})
+                + "\n"
+            ).encode("utf-8"),
+        ]
+        code, writer, _stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"), lines
+        )
+        self.assertEqual(code, 2)
+        answers = [json.loads(line) for line in writer.lines()]
+        self.assertEqual([answer["id"] for answer in answers], [1, "probe-2"])
+        for answer in answers:
+            self._assert_refusal(
+                answer, ident=answer["id"], code="daemon_provenance_conflict"
+            )
+
+    def test_initialize_first_gets_one_answer(self) -> None:
+        tools_list = (
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n"
+        ).encode("utf-8")
+        code, writer, _stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"),
+            [self._request(1), tools_list],
+        )
+        self.assertEqual(code, 2)
+        self._assert_refusal(
+            self._answer(writer), ident=1, code="daemon_provenance_conflict"
+        )
+
+    def test_a_closed_output_returns_without_reading_more(self) -> None:
+        tools_list = (
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n"
+        ).encode("utf-8")
+        stdin = _StaysOpenPipeIn([self._request(1), tools_list])
+        code, _writer, _stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"),
+            [],
+            out=_RefusingPipeOut(closed=True),
+            stdin=stdin,
+        )
+        self.assertEqual(code, 2)
 
     def test_embedded_mode_raises_as_today(self) -> None:
         with self.assertRaises(host_config.HostConfigError):
