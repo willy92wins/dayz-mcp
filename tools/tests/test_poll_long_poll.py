@@ -775,7 +775,9 @@ class PollQuotaTest(unittest.TestCase):
         self.assertEqual(server_waits["n"], 1, "server /poll was not its own slot")
         self.assertTrue(server_holder.is_alive())
 
-        status, raw = self.daemon.post_json("/result", {"id": command_id, "ok": 1})
+        status, raw = self.daemon.post_json(
+            "/result", {"id": command_id, "ok": 1}, timeout=_POLL_HTTP_TIMEOUT_S
+        )
         self.assertEqual(status, 200, raw)
         body = json.loads(raw)
         self.assertTrue(body.get("ok"), body)
