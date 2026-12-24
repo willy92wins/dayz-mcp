@@ -28,6 +28,7 @@ from dayz_mcp.daemon_contract import build_daemon_argv, daemon_runtime_cwd
 from dayz_mcp.daemon_policy import AccreditedDaemonPolicy
 from dayz_mcp.native_process_guard import NativeProcessGuard, identity_hashes
 from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 def _unused_port() -> int:
@@ -97,7 +98,9 @@ def _wait_ready(
     port: int,
     key: str,
 ) -> dict[str, object]:
-    deadline = time.monotonic() + 10.0
+    # Only a guard against a hang: the test starts a real daemon process and
+    # waits for its /status, it does not measure how long that takes.
+    deadline = time.monotonic() + HANG_GUARD_S
     while time.monotonic() < deadline:
         payload = _raw_status(port, key)
         if payload is not None:
@@ -117,8 +120,13 @@ def _wait_ready(
 def _finish_owned_fixture(
     child: subprocess.Popen[str],
     *,
-    timeout: float = 12.0,
+    timeout: float = HANG_GUARD_S,
 ) -> tuple[str, str]:
+    """Wait for a fixture daemon to leave on its own (its idle timeout).
+
+    The caller asserts its exit code; the wait only guards against a child
+    that never exits.
+    """
     try:
         return child.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:

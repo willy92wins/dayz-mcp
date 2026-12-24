@@ -24,6 +24,7 @@ if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
 from dayz_mcp import admin_cli, daemon, loopback, runtime_state
+from dayz_mcp import session_coordination as coordination_module
 from dayz_mcp.process_lifecycle import ProcessLifecycle, RunManifestStore, RunRecord
 from dayz_mcp.runtime_state import (
     _coordination_payload,
@@ -47,6 +48,7 @@ from tests.lifecycle_helpers import (
 from tests.steam_helpers import FakeSteamGate
 from tests.process_lifecycle_helpers import FakeGuard, FakeLauncher, process
 from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 # --- helpers from test_bug046_audit_fault_recovery.py ---
@@ -1845,13 +1847,30 @@ class CoordinatorWalIntegrationTests(unittest.TestCase):
             daemon_generation="generation-a",
             utc_now_fn=lambda: "2026-07-22T00:00:00Z",
             audit=audit,
+            # release() clamps the audit wait to cleanup_timeout_s as well.
+            cleanup_timeout_s=HANG_GUARD_S,
             fault_arm=self.fault_store.arm,
             fault_transition=self.fault_store.transition,
             fault_clear=self.fault_store.clear,
             persist_snapshot=self.snapshot_store.write_coordination,
         )
         active = coordinator.acquire(_identity("a"), "drive")[1]
-        released = coordinator.release(_identity("a"), active["lease_token"])
+        # The test asserts the durable fault this terminal audit leaves, not
+        # how long release() holds its HTTP answer for the audit thread:
+        # widen the 50 ms bound (RELEASE_AUDIT_TIMEOUT_S) so the worker's own
+        # end decides, not the scheduler.
+        with mock.patch.object(
+            coordination_module, "RELEASE_AUDIT_TIMEOUT_S", HANG_GUARD_S
+        ):
+            released = coordinator.release(_identity("a"), active["lease_token"])
+        with coordinator._condition:
+            self.assertTrue(
+                coordinator._condition.wait_for(
+                    lambda: coordinator._release_audit_worker_active == 0,
+                    timeout=HANG_GUARD_S,
+                ),
+                "release audit worker did not end",
+            )
         marker, _sha = self.fault_store.load_with_sha()
 
         self.assertIn("audit_failed", released[1]["cleanup_degraded"])

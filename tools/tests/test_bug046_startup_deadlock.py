@@ -35,6 +35,7 @@ from tests._tree_identity import (
     editable_mapped_tools_dir,
 )
 from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 DAEMON_FIXTURE_SITE = Path(__file__).resolve().parent / "fixtures" / "dayz_mcp"
@@ -53,9 +54,9 @@ FIXTURE_DAEMON_EXIT_BUDGET_S = 20.0
 # does not own (a pipe a grandchild still holds after a kill, a lock taken by a
 # process the test did not start) would sit until the CI job's 30 minutes ran
 # out, with nothing in the log. HangGuardedTestCase dumps every thread's stack
-# and exits instead. It sits above the most one test here can spend on bounded
-# waits: the crash-boundary test, 4 x (17 + 40 + 25) s = 328 s.
-HANG_GUARD_S = 480.0
+# and exits instead. HANG_GUARD_S (tests/hang_guard_helpers.py) sits above the
+# most one test here can spend on bounded waits: the crash-boundary test,
+# 4 x (17 + 40 + 25) s = 328 s.
 
 
 class SimulatedCrash(BaseException):

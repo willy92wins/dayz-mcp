@@ -23,6 +23,7 @@ from unittest import mock
 from dayz_mcp import loopback, server
 from tests._answers_at_once import assert_answers_at_once
 from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 _PENDING = b'{"status":"pending"}'
 _HOLDER = {
@@ -98,6 +99,16 @@ class _Daemon:
         if not isinstance(command_id, int) or isinstance(command_id, bool):
             raise AssertionError(f"enqueue id missing: {payload!r}")
         return command_id
+
+
+def _join_all(threads: list[threading.Thread], timeout_s: float) -> None:
+    """Join every thread within one budget, not one budget for each."""
+    deadline = time.monotonic() + timeout_s
+    for thread in threads:
+        if thread.ident is None:
+            # Never started: nothing to wait for.
+            continue
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 class AwaitHttpTest(unittest.TestCase):
@@ -236,20 +247,26 @@ class AwaitHttpTest(unittest.TestCase):
 
     @slow_test
     def test_no_result_returns_pending_after_wait_ms(self) -> None:
+        wait_s = 0.15
         for method, payload in (("GET", None), ("POST", _HOLDER)):
             with self.subTest(method=method):
                 elapsed, status, raw = self._read(
                     method,
-                    {"id": "999999", "wait_ms": "150"},
+                    {"id": "999999", "wait_ms": str(int(wait_s * 1000))},
                     payload,
-                    timeout=2.0,
+                    timeout=HANG_GUARD_S,
                 )
                 self.assertEqual(status, 200, raw)
                 body = json.loads(raw)
                 self.assertEqual(body["status"], "pending")
                 self.assertIs(body.get(loopback.AWAIT_LONG_POLL_FIELD), True)
-                self.assertGreater(elapsed, 0.10)
-                self.assertLess(elapsed, 0.45)
+                # It waited (most of) wait_ms... The clock only goes one way
+                # under load, so the lower bound is not tight.
+                self.assertGreater(elapsed, wait_s / 2)
+                # ...and not the cap: a wait that ran on to AWAIT_LONG_POLL_MAX_S
+                # is what test_wait_ms_above_the_cap_is_clamped pins at
+                # cap - 0.25 s, so anything below that is told apart from it.
+                self.assertLess(elapsed, loopback.AWAIT_LONG_POLL_MAX_S - 0.25)
 
     @slow_test
     def test_wait_ms_above_the_cap_is_clamped(self) -> None:
@@ -465,8 +482,63 @@ class AwaitQuotaTest(unittest.TestCase):
             return original_wait(client, ticket_id, timeout_s)
 
         coordinator.wait = counting_wait  # type: ignore[method-assign]
-        wait_timeout_s = 4.0
+        # POST /session/wait refuses timeout_s > 30.0 (loopback.py, the
+        # product's own ceiling), so 30 s is the widest session wait there is.
+        # Nothing here measures how long one waits: it only has to outlast the
+        # time the pool takes to fill. The invariant is structural: all 64
+        # session waits are still blocked when POST /result answers; the
+        # HANG_GUARD_S timeouts below only guard against a hang.
+        wait_timeout_s = 30.0
+        await_bodies: list[tuple[int, dict]] = []
+        await_lock = threading.Lock()
+
+        def one_await() -> None:
+            try:
+                status_code, raw = daemon.open(
+                    "GET",
+                    {"id": "999999", "wait_ms": "2000"},
+                    timeout=HANG_GUARD_S,
+                )
+                parsed = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                status_code = 0
+                parsed = {"error": repr(exc)}
+            if not isinstance(parsed, dict):
+                parsed = {"error": repr(parsed)}
+            with await_lock:
+                await_bodies.append((status_code, parsed))
+
         wait_threads: list[threading.Thread] = []
+        await_threads = [
+            threading.Thread(target=one_await) for _ in range(await_waits)
+        ]
+
+        def _stop_waiters() -> None:
+            # The session waits block on their queued tickets. Cancelling each
+            # ticket wakes its wait at once; left alone they would sit until
+            # their own timeout, which is here only a hang guard.
+            for identity, ticket in tickets:
+                coordinator.cancel(
+                    ClientIdentity.from_payload(identity), ticket
+                )
+            daemon.state.cancel_pending()
+
+        join_deadline: list[float] = []
+
+        def _join_holders() -> None:
+            # One hang-guard budget shared by the body and the cleanup, started
+            # on the first call: a thread already joined returns at once, so
+            # the cleanup never repeats a wait the body already spent.
+            if not join_deadline:
+                join_deadline.append(time.monotonic() + HANG_GUARD_S)
+            at = join_deadline[0]
+            _stop_waiters()
+            _join_all(await_threads, max(0.0, at - time.monotonic()))
+            _join_all(wait_threads, max(0.0, at - time.monotonic()))
+
+        # Registered before the first thread starts: if a wait below fails, the
+        # threads already started are still cancelled and joined.
+        self.addCleanup(_join_holders)
 
         def session_wait(identity: dict, ticket: str) -> None:
             url = (
@@ -487,7 +559,7 @@ class AwaitQuotaTest(unittest.TestCase):
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(request, timeout=wait_timeout_s + 3.0):
+                with urllib.request.urlopen(request, timeout=HANG_GUARD_S):
                     return
             except Exception:
                 return
@@ -496,43 +568,13 @@ class AwaitQuotaTest(unittest.TestCase):
             thread = threading.Thread(target=session_wait, args=(identity, ticket))
             wait_threads.append(thread)
             thread.start()
-        self.assertTrue(entered.wait(5.0), "session waits did not enter")
+        self.assertTrue(entered.wait(HANG_GUARD_S), "session waits did not enter")
 
-        await_bodies: list[tuple[int, dict]] = []
-        await_lock = threading.Lock()
-
-        def one_await() -> None:
-            try:
-                status_code, raw = daemon.open(
-                    "GET",
-                    {"id": "999999", "wait_ms": "2000"},
-                    timeout=5.0,
-                )
-                parsed = json.loads(raw.decode("utf-8"))
-            except Exception as exc:
-                status_code = 0
-                parsed = {"error": repr(exc)}
-            if not isinstance(parsed, dict):
-                parsed = {"error": repr(parsed)}
-            with await_lock:
-                await_bodies.append((status_code, parsed))
-
-        await_threads = [
-            threading.Thread(target=one_await) for _ in range(await_waits)
-        ]
         for thread in await_threads:
             thread.start()
 
-        def _join_holders() -> None:
-            daemon.state.cancel_pending()
-            for thread in await_threads:
-                thread.join(timeout=3.0)
-            for thread in wait_threads:
-                thread.join(timeout=wait_timeout_s + 2.0)
-
-        self.addCleanup(_join_holders)
         overflow = await_waits - loopback.AWAIT_LONG_POLL_MAX_IN_FLIGHT
-        deadline = time.monotonic() + 1.5
+        deadline = time.monotonic() + HANG_GUARD_S
         while time.monotonic() < deadline:
             with await_lock:
                 immediate = sum(
@@ -541,7 +583,10 @@ class AwaitQuotaTest(unittest.TestCase):
                     if status_code == 200
                     and loopback.AWAIT_LONG_POLL_FIELD not in body
                 )
-            if immediate >= overflow:
+                finished = len(await_bodies)
+            # If every long poll has already answered, waiting on cannot make
+            # an immediate one appear; fail at the check below right away.
+            if immediate >= overflow or finished >= await_waits:
                 break
             time.sleep(0.02)
 
@@ -559,7 +604,7 @@ class AwaitQuotaTest(unittest.TestCase):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(result_request, timeout=2.0) as response:
+            with urllib.request.urlopen(result_request, timeout=HANG_GUARD_S) as response:
                 result_status = int(response.status)
                 result_body = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
@@ -570,6 +615,14 @@ class AwaitQuotaTest(unittest.TestCase):
                 exc.close()
         self.assertEqual(result_status, 200, result_body)
         self.assertTrue(result_body.get("ok"), result_body)
+        # Only a hang guard bounds the POST /result above: the invariant is
+        # that the 64 session waits were still blocked when /result answered.
+        # Checked again here so a regression that blocks /result until they
+        # expire cannot pass silently.
+        self.assertTrue(
+            all(thread.is_alive() for thread in wait_threads),
+            "a session wait returned before POST /result answered",
+        )
         stored = daemon.state.take_result(command_id)
         self.assertIsNotNone(stored)
         assert stored is not None
@@ -581,11 +634,7 @@ class AwaitQuotaTest(unittest.TestCase):
                 if status_code == 200 and loopback.AWAIT_LONG_POLL_FIELD not in body
             )
         self.assertGreaterEqual(immediate, overflow, await_bodies)
-        daemon.state.cancel_pending()
-        for thread in await_threads:
-            thread.join(timeout=3.0)
-        for thread in wait_threads:
-            thread.join(timeout=wait_timeout_s + 2.0)
+        _join_holders()
         self.assertFalse(any(thread.is_alive() for thread in await_threads))
         self.assertFalse(any(thread.is_alive() for thread in wait_threads))
 
@@ -699,6 +748,48 @@ class ClientPollTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # One hang-guard wait budget for the whole class: what is shared is the
+        # time spent waiting for a slot, not the clock. A leaked slot spends the
+        # budget once, so every later setUp fails fast instead of adding
+        # HANG_GUARD_S per test.
+        cls._slot_budget_s = HANG_GUARD_S
+
+    def setUp(self) -> None:
+        # Slots are per process and a cancelled wait keeps its slot while its
+        # private-pool thread is still in HTTP. Take all eight in setUp, not
+        # tearDown (the addCleanup calls run after it), and give them back.
+        _executor, slots = server._client_long_poll_resources()
+        owner = type(self)
+        taken = 0
+        try:
+            while taken < server.AWAIT_CLIENT_LONG_POLL_SLOTS:
+                started = time.monotonic()
+                # Also with the budget spent: acquire(timeout=0.0) still takes
+                # a slot that is free.
+                got = slots.acquire(timeout=max(0.0, owner._slot_budget_s))
+                owner._slot_budget_s -= time.monotonic() - started
+                if not got:
+                    raise AssertionError(
+                        f"only {taken} of {server.AWAIT_CLIENT_LONG_POLL_SLOTS} "
+                        "long-poll slots were free"
+                    )
+                taken += 1
+        finally:
+            for _index in range(taken):
+                slots.release()
+
+    def _assert_not_default_executor(self, threads: dict[str, str]) -> None:
+        # The test's default executor names its threads default-executor_N, so
+        # a long poll that fell back to it is visible by name.
+        on_default = {
+            command_id: name
+            for command_id, name in threads.items()
+            if name.startswith("default-executor")
+        }
+        self.assertEqual(on_default, {}, threads)
+
     @slow_test
     async def test_budget_expiry_stays_timeout_waiting(self) -> None:
         from dayz_mcp import accredited_daemon_transport as transport
@@ -779,7 +870,7 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
         def block() -> None:
             with entered_lock:
                 entered.append(1)
-            hold.wait(timeout=5.0)
+            hold.wait(timeout=HANG_GUARD_S)
 
         def release() -> None:
             hold.set()
@@ -792,7 +883,7 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
             ]
             last = -1
             stable = 0.0
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + HANG_GUARD_S
             occupied = 0
             while time.monotonic() < deadline:
                 await asyncio.sleep(0.02)
@@ -1177,10 +1268,9 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
 
     @slow_test
     async def test_eight_long_polls_do_not_block_the_ninth_result(self) -> None:
-        # Sol r4 F-08: the default executor is fixed at 8 threads here, so the
-        # result does not depend on the host CPU count. Eight long-polls fill
-        # that executor on 3bfd5fc and the ninth, whose result is already
-        # stored, does not return inside its 400ms budget.
+        # Sol r4 F-08: the eight long polls of a client sit on their own pool,
+        # not on the default executor. The test holds all eight in flight
+        # before asking for the ninth, whose result is already stored.
         import concurrent.futures
 
         from dayz_mcp import accredited_daemon_transport as transport
@@ -1197,8 +1287,11 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(close_once)
         _host, port = daemon.httpd.server_address
         ids = [daemon.enqueue() for _ in range(9)]
-        started = {"n": 0}
-        started_lock = threading.Lock()
+        blocker_ids = {str(command_id) for command_id in ids[:8]}
+        held = threading.Event()
+        held_threads: dict[str, str] = {}
+        held_lock = threading.Lock()
+        self.addCleanup(held.set)
 
         def request_with_refresh(
             *,
@@ -1210,9 +1303,18 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
             deadline,
             **_kwargs,
         ):
-            if path == "/await":
-                with started_lock:
-                    started["n"] += 1
+            command_id = str(query.get("id"))
+            if path == "/await" and command_id in blocker_ids:
+                with held_lock:
+                    held_threads[command_id] = threading.current_thread().name
+                if not held.wait(timeout=HANG_GUARD_S):
+                    raise AssertionError(
+                        f"long poll {command_id} was not released"
+                    )
+                # Answer locally: the teardown sets held after the daemon is
+                # closed and after the patch leaves, so these eight threads
+                # must not open real connections or run accreditation.
+                return 200, b'{"status":"pending"}'
             return transport.verified_daemon_http_request(
                 host="127.0.0.1",
                 port=int(port),
@@ -1242,7 +1344,9 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
 
         runtime._liveness_message = liveness
         loop = asyncio.get_running_loop()
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=8, thread_name_prefix="default-executor"
+        )
         loop.set_default_executor(pool)
         self.addCleanup(pool.shutdown, wait=False, cancel_futures=True)
 
@@ -1260,27 +1364,37 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
                 transport, "_connected_daemon_identity_verified", verify
             ):
                 blockers = [
-                    asyncio.create_task(await_id(command_id, 3.0))
+                    asyncio.create_task(await_id(command_id, HANG_GUARD_S))
                     for command_id in ids[:8]
                 ]
-                limit = time.monotonic() + 2.0
-                while time.monotonic() < limit and started["n"] < 8:
+                limit = time.monotonic() + HANG_GUARD_S
+                while time.monotonic() < limit:
+                    with held_lock:
+                        if set(held_threads) == blocker_ids:
+                            break
                     await asyncio.sleep(0.02)
-                self.assertGreaterEqual(started["n"], 8, started["n"])
-                await asyncio.sleep(0.05)
+                with held_lock:
+                    threads = dict(held_threads)
+                self.assertEqual(set(threads), blocker_ids, threads)
+                self._assert_not_default_executor(threads)
                 code, stored = daemon.state.store_result(
                     {"id": ids[8], "ok": 1, "marker": 9}
                 )
                 self.assertEqual(code, 200, stored)
-                started_at = time.monotonic()
-                result = await asyncio.wait_for(
-                    await_id(ids[8], 0.4), timeout=0.5
+                ninth = asyncio.create_task(await_id(ids[8], HANG_GUARD_S))
+                result = await asyncio.wait_for(ninth, timeout=HANG_GUARD_S)
+                still_held = not held.is_set() and not any(
+                    task.done() for task in blockers
                 )
             # y belongs to surface_query, so camera_get's prune drops it.
             self.assertEqual(result.get("marker"), 9, result)
-            self.assertLess(time.monotonic() - started_at, 0.4)
+            self.assertTrue(
+                still_held,
+                "the ninth wait returned only after a long poll was released",
+            )
         finally:
             close_once()
+            held.set()
             for task in blockers:
                 task.cancel()
             if blockers:
@@ -1297,6 +1411,11 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
         seen_lock = threading.Lock()
         hold = threading.Event()
         boom = threading.Event()
+        poll_threads: dict[str, str] = {}
+        # Filled by each held wait's own thread when its guard runs out, just
+        # before raising: the thread gives its slot back before the loop marks
+        # the task done, so task.done() would come too late.
+        gave_up: list[str] = []
         self.addCleanup(hold.set)
         self.addCleanup(boom.set)
 
@@ -1305,6 +1424,10 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
             copied = dict(query or {})
             with seen_lock:
                 seen.append(copied)
+                if "wait_ms" in copied:
+                    poll_threads.setdefault(
+                        str(copied.get("id")), threading.current_thread().name
+                    )
             command_id = copied.get("id")
             if command_id == "9":
                 raise RuntimeError("boom")
@@ -1313,10 +1436,13 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
             if command_id == "10":
                 return 200, {"status": "done", "result": {"ok": 1, "y": 10}}
             if command_id == "1":
-                if not boom.wait(timeout=3.0):
+                if not boom.wait(timeout=HANG_GUARD_S):
+                    gave_up.append(str(command_id))
                     raise AssertionError("id 1 was not signalled")
                 raise RuntimeError("slot")
-            hold.wait(timeout=3.0)
+            if not hold.wait(timeout=HANG_GUARD_S):
+                gave_up.append(str(command_id))
+                raise AssertionError(f"long poll {command_id} was not released")
             return 200, {"status": "pending"}
 
         runtime = object.__new__(server.ClientRuntime)
@@ -1329,40 +1455,81 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
 
         runtime._liveness_message = liveness
         loop = asyncio.get_running_loop()
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=8, thread_name_prefix="default-executor"
+        )
         loop.set_default_executor(pool)
         self.addCleanup(pool.shutdown, wait=False, cancel_futures=True)
         blockers: list[asyncio.Task] = []
         try:
             blockers = [
                 asyncio.create_task(
-                    runtime._await_result("camera_get", command_id, "client", 3.0)
+                    runtime._await_result(
+                        "camera_get", command_id, "client", HANG_GUARD_S
+                    )
                 )
                 for command_id in range(1, 9)
             ]
-            limit = time.monotonic() + 2.0
+            limit = time.monotonic() + HANG_GUARD_S
             while time.monotonic() < limit:
                 with seen_lock:
-                    entered = sum(1 for query in seen if "wait_ms" in query)
+                    entered = len(poll_threads)
                 if entered >= 8:
                     break
                 await asyncio.sleep(0.02)
-            self.assertGreaterEqual(entered, 8, seen)
+            with seen_lock:
+                threads = dict(poll_threads)
+            self.assertEqual(
+                set(threads),
+                {str(command_id) for command_id in range(1, 9)},
+                seen,
+            )
+            self._assert_not_default_executor(threads)
             with self.assertRaises(RuntimeError) as caught:
                 await asyncio.wait_for(
-                    runtime._await_result("camera_get", 9, "client", 3.0),
-                    timeout=0.3,
+                    runtime._await_result("camera_get", 9, "client", HANG_GUARD_S),
+                    timeout=HANG_GUARD_S,
                 )
             self.assertEqual(str(caught.exception), "boom")
+            with seen_lock:
+                ninth = [query for query in seen if query.get("id") == "9"]
+                gave_up_before_boom = list(gave_up)
+            self.assertTrue(ninth, seen)
+            self.assertNotIn(
+                "wait_ms",
+                ninth[0],
+                "the ninth call sent wait_ms, so it waited for a slot while "
+                f"the eight held waits still had all eight: {(gave_up_before_boom, ninth)}",
+            )
+            self.assertEqual(
+                gave_up_before_boom,
+                [],
+                "a held long poll ran out its guard before the ninth call "
+                f"answered, and its slot is the one the ninth could have used: "
+                f"{(gave_up_before_boom, ninth)}",
+            )
             boom.set()
             with self.assertRaises(RuntimeError) as slot_error:
-                await asyncio.wait_for(blockers[0], timeout=1.0)
+                await asyncio.wait_for(blockers[0], timeout=HANG_GUARD_S)
             self.assertEqual(str(slot_error.exception), "slot")
-            await runtime._await_result("camera_get", 10, "client", 3.0)
+            await runtime._await_result("camera_get", 10, "client", HANG_GUARD_S)
             with seen_lock:
                 follower = [query for query in seen if query.get("id") == "10"]
+                gave_up_after_tenth = list(gave_up)
             self.assertTrue(follower, seen)
-            self.assertIn("wait_ms", follower[0], follower)
+            self.assertIn(
+                "wait_ms",
+                follower[0],
+                "the tenth call found no slot left by the raised wait, so it "
+                f"did not release its slot: {follower}",
+            )
+            self.assertEqual(
+                gave_up_after_tenth,
+                [],
+                "a held long poll ran out its guard before the tenth call "
+                f"answered, and its slot is the one the tenth could have used: "
+                f"{(gave_up_after_tenth, follower)}",
+            )
         finally:
             hold.set()
             boom.set()
@@ -2023,20 +2190,21 @@ class EmbeddedWaitTest(unittest.IsolatedAsyncioTestCase):
     @slow_test
     async def test_result_arrives_while_the_default_executor_is_full(self) -> None:
         hold = threading.Event()
+        self.addCleanup(hold.set)
         entered: list[int] = []
         entered_lock = threading.Lock()
 
         def block() -> None:
             with entered_lock:
                 entered.append(1)
-            hold.wait(timeout=3.0)
+            hold.wait(timeout=HANG_GUARD_S)
 
         blockers = [
             asyncio.create_task(asyncio.to_thread(block)) for _ in range(40)
         ]
         last = -1
         stable = 0.0
-        fill_deadline = time.monotonic() + 2.0
+        fill_deadline = time.monotonic() + HANG_GUARD_S
         filled = False
         while time.monotonic() < fill_deadline:
             await asyncio.sleep(0.02)
@@ -2062,27 +2230,30 @@ class EmbeddedWaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200, payload)
         command_id = int(payload["id"])
         runtime = self._runtime(state)
-        started = time.monotonic()
+        # The result is stored 50 ms in and the blockers are released only in
+        # the finally: a wait that held an executor thread could not return a
+        # result here, whatever the clock says. HANG_GUARD_S only fails a
+        # wait that never returns; the test's own wait carries it too, so a
+        # wait queued behind the blockers fails at the guard instead of
+        # draining every wave of them.
         task = asyncio.create_task(
-            runtime.wait_for_result("camera_get", command_id, "client", 0.4)
+            runtime.wait_for_result("camera_get", command_id, "client", HANG_GUARD_S)
         )
         await asyncio.sleep(0.05)
         code, stored = state.store_result({"id": command_id, "ok": 1})
         self.assertEqual(code, 200, stored)
         try:
-            result = await asyncio.wait_for(asyncio.shield(task), timeout=0.35)
-        except TimeoutError:
-            self.fail(
-                "embedded wait did not deliver a result published at 50ms "
-                f"before its 400ms timeout (elapsed={time.monotonic() - started:.3f})"
-            )
+            result = await asyncio.wait_for(task, timeout=HANG_GUARD_S)
+            still_full = not any(blocker.done() for blocker in blockers)
         finally:
             hold.set()
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, *blockers, return_exceptions=True)
         self.assertEqual(result["ok"], 1)
-        self.assertLess(time.monotonic() - started, 0.4)
+        self.assertTrue(
+            still_full, "the embedded wait returned only after the executor freed a thread"
+        )
 
 
 class BenchTest(unittest.TestCase):
