@@ -61,6 +61,7 @@ from tests.dayz_test_tool_helpers import (
     _terminal,
 )
 from tests.server_boot_helpers import FakeBootClock
+from tests._tiers import slow_test
 
 DOOR_FILE = "desktop-door.json"
 GRACE_S = mcp_supervisor.STDIN_CLOSE_GRACE_S
@@ -648,6 +649,7 @@ class _DoorCase(unittest.TestCase):
         return peer
 
 
+@slow_test
 class DesktopDoorBytesTest(_DoorCase):
     def test_one_mib_each_direction_at_the_same_time_arrives_unchanged(self) -> None:
         serve = self._serve(self._child("echo_child.py", ECHO_CHILD))
@@ -692,6 +694,7 @@ class DesktopDoorBytesTest(_DoorCase):
         self.assertEqual(marker.read_bytes(), b"stdin=hello\r\n\x00\x1a|eof")
 
 
+@slow_test
 class DesktopDoorLifecycleTest(_DoorCase):
     def test_killed_connect_ends_the_child(self) -> None:
         pid_file = self.base / "child.pid"
@@ -878,6 +881,7 @@ class _RecordingConnection:
 
 
 class DesktopDoorHandshakeAndBudgetTest(unittest.TestCase):
+    @slow_test
     def test_the_handshake_closes_the_connection_once_on_failure_and_never_on_success(self) -> None:
         key = b"k" * desktop_door.KEY_BYTES
         with self.subTest(outcome="failure"):
@@ -958,6 +962,7 @@ class DesktopDoorHandshakeAndBudgetTest(unittest.TestCase):
         process.kill.assert_not_called()
 
 
+@slow_test
 class DesktopDoorHandshakeDeadlineTest(unittest.TestCase):
     """In process: the thread that reads the handshake is the one that gives up."""
 
@@ -1083,6 +1088,7 @@ class DesktopDoorHandshakeDeadlineTest(unittest.TestCase):
             self.assertTrue(accepted[0].closed)
 
 
+@slow_test
 class DesktopDoorHandshakeTimeoutTest(_DoorCase):
     def test_silent_and_partial_peers_are_closed_at_the_limit_and_start_no_child(self) -> None:
         starts = self.base / "starts"
@@ -1168,6 +1174,7 @@ class DesktopDoorHandshakeTimeoutTest(_DoorCase):
         self.assertEqual(len(pids), 1, f"unexpected children started: {pids}")
 
 
+@slow_test
 class DesktopDoorChildRetirementTest(_DoorCase):
     def test_child_that_retires_like_the_supervisor_ends_by_itself(self) -> None:
         worker_pid_file = self.base / "worker.pid"
@@ -1226,6 +1233,7 @@ class DesktopDoorChildRetirementTest(_DoorCase):
         self.assertIsNone(serve.poll())
 
 
+@slow_test
 class DesktopDoorRecordTest(_DoorCase):
     def test_door_file_names_loopback_and_is_restricted(self) -> None:
         serve = self._serve(self._child("echo_child.py", ECHO_CHILD))
@@ -1535,6 +1543,7 @@ class DesktopDoorRecordTest(_DoorCase):
 
 
 class DesktopDoorListenerBacklogTest(unittest.TestCase):
+    @slow_test
     def test_twelve_simultaneous_connections_are_queued_before_any_accept(self) -> None:
         listener = desktop_door._open_listener()
         self.addCleanup(listener.close)
@@ -1631,6 +1640,7 @@ class ServiceSessionTest(unittest.TestCase):
         self.assertIs(result, sentinel)
         gate.assert_called_once_with()
 
+    @slow_test
     def test_daemon_status_says_no_desktop_only_in_session_zero(self) -> None:
         snapshot = {
             "peers": {
@@ -1778,6 +1788,7 @@ class DaemonNoDesktopRefusalTest(unittest.IsolatedAsyncioTestCase):
             ["process_launch", "readiness", "initialization_evidence"],
         )
 
+    @slow_test
     async def test_server_mode_is_not_refused_by_a_daemon_without_desktop(self) -> None:
         policy = _policy()
         launch = self._launch()
@@ -1790,6 +1801,7 @@ class DaemonNoDesktopRefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(result["run_id"], RUN_ID)
 
+    @slow_test
     async def test_unreadable_daemon_status_refuses_nothing(self) -> None:
         policy = _policy()
         launch = self._launch()
@@ -1801,6 +1813,7 @@ class DaemonNoDesktopRefusalTest(unittest.IsolatedAsyncioTestCase):
         launch.assert_awaited_once()
         self.assertEqual(result["status"], "succeeded")
 
+    @slow_test
     async def test_daemon_status_without_no_desktop_refuses_nothing(self) -> None:
         policy = _policy()
         launch = self._launch()
