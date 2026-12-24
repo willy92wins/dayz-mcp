@@ -342,6 +342,24 @@ marker.write_text("retired")
 sys.exit(0)
 """
 
+CHILD_FILLS_OUTPUT_THEN_WAITS_FOR_INPUT_END = """
+import os, sys
+from pathlib import Path
+
+marker, pid_file = Path(sys.argv[1]), Path(sys.argv[2])
+pid_file.write_text(str(os.getpid()))
+chunk = b"x" * 65536
+for _ in range(128):
+    view = memoryview(chunk)
+    while view:
+        view = view[os.write(1, view):]
+while True:
+    data = os.read(0, 65536)
+    if not data:
+        break
+marker.write_text("ended")
+"""
+
 CHILD_IGNORES_STDIN_AND_LEAVES_GRANDCHILD = """
 import os, subprocess, sys, time
 from pathlib import Path
@@ -758,6 +776,29 @@ class DesktopDoorLifecycleTest(_DoorCase):
             message="the child with a full stdin pipe stayed alive after the peer left",
         )
         self.assertGreaterEqual(time.monotonic() - left_at, CHILD_RETIRE_WAIT_S - 0.5)
+        self.assertIsNone(serve.poll())
+
+    def test_peer_leaving_while_child_writes_a_large_output_lets_it_end_by_itself(self) -> None:
+        marker = self.base / "child-ended.txt"
+        pid_file = self.base / "child.pid"
+        command = self._child(
+            "child.py",
+            CHILD_FILLS_OUTPUT_THEN_WAITS_FOR_INPUT_END,
+            str(marker),
+            str(pid_file),
+        )
+        serve = self._serve(command)
+        record = self._wait_door(serve)
+        peer = self._open_peer(record)
+        pid = _wait_pid(pid_file)
+        self._pids.add(pid)
+        peer.recv_bytes()
+        peer.close()
+        _wait_until(
+            lambda: marker.exists() and not _pid_alive(pid),
+            timeout=CHILD_RETIRE_WAIT_S / 2.0,
+            message="the child stayed blocked on its output after the peer left",
+        )
         self.assertIsNone(serve.poll())
 
     def test_serve_stop_ends_the_child_when_its_input_pipe_is_full(self) -> None:

@@ -371,7 +371,9 @@ class _Session:
                 if not chunk:
                     return
                 if not self._send_frame(channel, chunk):
-                    return
+                    # The peer left: keep draining so the child is not held on a full pipe.
+                    if self._ended:
+                        return
         except (OSError, ValueError):
             return
 
