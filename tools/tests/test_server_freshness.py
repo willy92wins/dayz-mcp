@@ -519,6 +519,46 @@ print(json.dumps({'before': before, 'after': after, 'missing_imports': missing})
         self.assertEqual(payload["after"]["status"], "fresh")
 
     @slow_test
+    @unittest.skipUnless(sys.platform == "win32", "Windows Python launcher path")
+    async def test_python_launcher_start_loads_no_module_after_server_snapshot(self) -> None:
+        code = r"""
+import asyncio, json, sys
+from dayz_mcp import server
+before = {name for name in sys.modules if name.startswith('dayz_mcp')}
+from dayz_mcp import native_launcher_backend, windows_launcher
+opened = object.__new__(windows_launcher.WindowsOpenedLauncher)
+async def attempt():
+    try:
+        await native_launcher_backend.launch_registered_native(
+            opened,
+            verified_bundle=object(),
+            identity_json='{"client":"freshness-probe"}',
+            lease_token='freshness-probe-lease',
+            daemon_policy_json='{}',
+            canonical_request=b'{"probe":true}',
+            cancel_event=asyncio.Event(),
+        )
+    except native_launcher_backend.NativeLauncherBackendError as error:
+        assert getattr(error, 'code', None) == 'invalid_windows_launcher_runtime', error
+    else:
+        raise AssertionError('the probe start unexpectedly succeeded')
+asyncio.run(attempt())
+after = {name for name in sys.modules if name.startswith('dayz_mcp')}
+loaded = sorted(after - before)
+status = server._SERVER_SOURCES.snapshot().get('status')
+print(json.dumps({'loaded': loaded, 'status': status}))
+"""
+        result = await asyncio.to_thread(
+            subprocess.run, [sys.executable, "-B", "-c", code],
+            cwd=Path(server.__file__).resolve().parents[1],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["loaded"], [])
+        self.assertEqual(payload["status"], "fresh")
+
+    @slow_test
     async def test_detached_hook_is_unknown_in_real_bridge_status_payload(self) -> None:
         from mcp.shared.memory import create_connected_server_and_client_session
         lowlevel = self.app._mcp_server
