@@ -72,8 +72,8 @@ CHILD_RETIRE_WAIT_S = desktop_door.CHILD_RETIRE_WAIT_S
 ECHO_CHILD = """
 import os, sys
 if len(sys.argv) > 1:
-    with open(sys.argv[1], "a", encoding="utf-8") as handle:
-        handle.write(str(os.getpid()) + "\\n")
+    os.makedirs(sys.argv[1], exist_ok=True)
+    open(os.path.join(sys.argv[1], str(os.getpid())), "wb").close()
 while True:
     chunk = os.read(0, 65536)
     if not chunk:
@@ -321,6 +321,14 @@ def _wait_pid(pid_file: Path, *, timeout: float = 30.0) -> int:
             return int(text)
         time.sleep(0.05)
     raise AssertionError(f"{pid_file.name} did not appear")
+
+
+def _started_pids(starts: Path) -> list[int]:
+    """Reads the pids recorded in `starts`, one empty file per child: on Windows two
+    processes appending to the same file at once can lose a line."""
+    if not starts.is_dir():
+        return []
+    return sorted(int(path.name) for path in starts.iterdir())
 
 
 def _connection_closed_within(conn: Connection, timeout: float) -> bool:
@@ -687,7 +695,7 @@ class DesktopDoorLifecycleTest(_DoorCase):
         self.assertLess(elapsed, GRACE_S + 8.0)
 
     def test_two_connections_have_a_child_each_and_one_end_leaves_the_other_working(self) -> None:
-        starts = self.base / "starts.txt"
+        starts = self.base / "starts"
         command = self._child("echo_child.py", ECHO_CHILD, str(starts))
         serve = self._serve(command)
         self._wait_door(serve)
@@ -708,12 +716,10 @@ class DesktopDoorLifecycleTest(_DoorCase):
         self.assertEqual(second_out.take(5, 30.0), b"three")
         second.stdin.close()
         self.assertEqual(second.wait(timeout=GRACE_S + 20.0), 0)
-        pids = starts.read_text(encoding="utf-8").split()
-        self.assertEqual(len(pids), 2)
-        self.assertEqual(len(set(pids)), 2)
+        self.assertEqual(len(_started_pids(starts)), 2)
 
     def test_peers_without_the_key_start_no_child_and_the_next_connection_works(self) -> None:
-        starts = self.base / "starts.txt"
+        starts = self.base / "starts"
         command = self._child("echo_child.py", ECHO_CHILD, str(starts))
         serve = self._serve(command)
         record = self._wait_door(serve)
@@ -733,7 +739,7 @@ class DesktopDoorLifecycleTest(_DoorCase):
             first = self._connect_run(b"ok")
             self.assertEqual(first.returncode, 0, first.stderr)
             self.assertEqual(first.stdout, b"ok")
-            self.assertEqual(len(starts.read_text(encoding="utf-8").split()), 1)
+            self.assertEqual(len(_started_pids(starts)), 1)
             second = self._connect_run(b"again")
             self.assertEqual(second.returncode, 0, second.stderr)
             self.assertEqual(second.stdout, b"again")
@@ -989,7 +995,7 @@ class DesktopDoorHandshakeDeadlineTest(unittest.TestCase):
 
 class DesktopDoorHandshakeTimeoutTest(_DoorCase):
     def test_silent_and_partial_peers_are_closed_at_the_limit_and_start_no_child(self) -> None:
-        starts = self.base / "starts.txt"
+        starts = self.base / "starts"
         command = self._child("echo_child.py", ECHO_CHILD, str(starts))
         limit = 0.5
         serve = self._serve_wrapper(SHORT_HANDSHAKE_WRAPPER, [str(limit)], command)
@@ -1011,7 +1017,7 @@ class DesktopDoorHandshakeTimeoutTest(_DoorCase):
             self._closed_within(partial, limit + 10.0),
             "the peer with a partial answer stayed open",
         )
-        pids = starts.read_text(encoding="utf-8").split()
+        pids = _started_pids(starts)
         self.assertEqual(len(pids), 1, f"peers without a finished handshake started {pids}")
 
     def test_open_session_idle_longer_than_the_limit_still_answers(self) -> None:
@@ -1033,7 +1039,7 @@ class DesktopDoorHandshakeTimeoutTest(_DoorCase):
         self.assertIsNone(serve.poll())
 
     def test_peer_that_stalls_in_answer_challenge_is_closed_and_its_thread_ends(self) -> None:
-        starts = self.base / "starts.txt"
+        starts = self.base / "starts"
         ended_log = self.base / "handshake-threads.txt"
         command = self._child("echo_child.py", ECHO_CHILD, str(starts))
         limit = 0.5
@@ -1068,7 +1074,7 @@ class DesktopDoorHandshakeTimeoutTest(_DoorCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b"ok")
         self.assertIsNone(serve.poll())
-        pids = starts.read_text(encoding="utf-8").split()
+        pids = _started_pids(starts)
         self.assertEqual(len(pids), 1, f"unexpected children started: {pids}")
 
 
