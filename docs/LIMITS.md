@@ -56,6 +56,11 @@ the next test would load that world as its own.
 `dayz_test_run(storage_policy="keep")` does not set the world aside: it loads
 it with the mods of the test.
 
+Nothing removes these copies, and every change of mods leaves another one
+(about 10 MB each for short tests on Chernarus). With DayZ closed, delete the
+`storage_1.modset-*` folders that you do not need, each with its
+`.marker.json`.
+
 **`SetTimeMultiplier(0)` freezes the entire simulation**, animations included
 (`world.c:14`; `dayz-mcp-architecture.md:185-187`). Condition lighting and
 weather after seating and animations have finished, not before a pending

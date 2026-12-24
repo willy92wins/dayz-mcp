@@ -114,7 +114,7 @@ Documentos `.md` de la raíz; el mapa se excluye del inventario para evitar auto
 - `docs/INSTALL.md` - 26 KB, touched 2026-12-24 (UTC)
 - `docs/TOOLS.md` - 12 KB, touched 2026-12-11 (UTC)
 - `docs/HOW-IT-WORKS.md` - 3 KB, touched 2026-12-11 (UTC)
-- `docs/LIMITS.md` - 10 KB, touched 2026-12-11 (UTC)
+- `docs/LIMITS.md` - 11 KB, touched 2026-12-11 (UTC)
 
 ## Reparse points omitidos
 
