@@ -558,7 +558,7 @@ class _WalHarness:
                 return True  # the daemon died before this clear: it stays
         return self.store.clear(fault_id, sha256)
 
-    def build(self) -> SessionCoordinator:
+    def build(self, *, cleanup_timeout_s: float = HANG_GUARD_S) -> SessionCoordinator:
         ids = itertools.count(1)
         fault_ids = itertools.count(1)
         self.coordinator = SessionCoordinator(
@@ -569,6 +569,7 @@ class _WalHarness:
             utc_now_fn=lambda: "2026-07-22T00:00:00Z",
             audit=self.audit,
             cleanup=lambda _s, _l, _r, _v: {"cancelled": 0},
+            cleanup_timeout_s=cleanup_timeout_s,
             attached_run_probe=lambda _s, _l: False,
             fault_arm=self.store.arm,
             fault_transition=self.transition,
@@ -1211,7 +1212,8 @@ class RollbackCoordinatorTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         harness = _WalHarness(Path(folder.name), freeze_wal=True)
-        coordinator = harness.build()
+        # release() clamps the audit wait to cleanup_timeout_s too.
+        coordinator = harness.build(cleanup_timeout_s=HANG_GUARD_S)
         owner = _identity("owner")
         token = coordinator.acquire(owner, "drive")[1]["lease_token"]
         reason = "owner asked" if priority == "high" else None
@@ -1280,19 +1282,26 @@ class RollbackCoordinatorTests(unittest.TestCase):
     def test_a_normal_snapshot_is_read_by_the_previous_build(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             harness = _WalHarness(Path(root))
-            coordinator = harness.build()
+            coordinator = harness.build(cleanup_timeout_s=HANG_GUARD_S)
             owner = _identity("owner")
             token = coordinator.acquire(owner, "drive")[1]["lease_token"]
             high = coordinator.acquire(
                 _identity("h"), "high", priority="high", priority_reason="hotfix"
             )[1]["ticket"]
             normal = coordinator.acquire(_identity("n"), "normal")[1]["ticket"]
-            self.assertEqual(coordinator.release(owner, token)[0], 200)
+            with patch.object(
+                coordination_module, "RELEASE_AUDIT_TIMEOUT_S", HANG_GUARD_S
+            ):
+                self.assertEqual(coordinator.release(owner, token)[0], 200)
             with coordinator._condition:
                 self.assertTrue(
                     coordinator._condition.wait_for(
-                        lambda: coordinator._wal_marker is None, timeout=1.0
-                    )
+                        lambda: coordinator._wal_marker is None
+                        and coordinator._release_audit_worker_active == 0
+                        and not coordinator._handoff_pending,
+                        timeout=HANG_GUARD_S,
+                    ),
+                    "the release audit worker did not end",
                 )
 
             main = _main_runtime_module()

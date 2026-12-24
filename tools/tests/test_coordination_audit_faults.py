@@ -1847,6 +1847,8 @@ class CoordinatorWalIntegrationTests(unittest.TestCase):
             daemon_generation="generation-a",
             utc_now_fn=lambda: "2026-07-22T00:00:00Z",
             audit=audit,
+            # release() clamps the audit wait to cleanup_timeout_s as well.
+            cleanup_timeout_s=HANG_GUARD_S,
             fault_arm=self.fault_store.arm,
             fault_transition=self.fault_store.transition,
             fault_clear=self.fault_store.clear,
@@ -1861,6 +1863,14 @@ class CoordinatorWalIntegrationTests(unittest.TestCase):
             coordination_module, "RELEASE_AUDIT_TIMEOUT_S", HANG_GUARD_S
         ):
             released = coordinator.release(_identity("a"), active["lease_token"])
+        with coordinator._condition:
+            self.assertTrue(
+                coordinator._condition.wait_for(
+                    lambda: coordinator._release_audit_worker_active == 0,
+                    timeout=HANG_GUARD_S,
+                ),
+                "release audit worker did not end",
+            )
         marker, _sha = self.fault_store.load_with_sha()
 
         self.assertIn("audit_failed", released[1]["cleanup_degraded"])

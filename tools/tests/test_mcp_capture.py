@@ -274,11 +274,17 @@ class MCPCaptureTest(unittest.TestCase):
         real_run = mcp_capture._run_window_captures
 
         def with_guard_budget(*args, **kwargs):
-            kwargs["timeout_s"] = HANG_GUARD_S
+            if len(args) >= 3:
+                args = (*args[:2], HANG_GUARD_S, *args[3:])
+            else:
+                kwargs["timeout_s"] = HANG_GUARD_S
             return real_run(*args, **kwargs)
 
-        with mock.patch.object(
-            mcp_capture, "_run_window_captures", side_effect=with_guard_budget
+        with (
+            mock.patch.object(mcp_capture, "CAPTURE_START_BUDGET_S", HANG_GUARD_S),
+            mock.patch.object(
+                mcp_capture, "_run_window_captures", side_effect=with_guard_budget
+            ),
         ):
             result = mcp_capture.capture_screenshot(
                 scale="tiny",

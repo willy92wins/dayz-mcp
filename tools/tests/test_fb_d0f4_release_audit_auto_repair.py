@@ -156,10 +156,9 @@ class ReleaseAuditFixture:
                 if cleanup is not None
                 else (lambda _s, _l, _r, _v: {"cancelled": 0})
             ),
-            **(
-                {"cleanup_timeout_s": cleanup_timeout_s}
-                if cleanup_timeout_s is not None
-                else {}
+            # release() clamps the audit wait to cleanup_timeout_s too.
+            cleanup_timeout_s=(
+                cleanup_timeout_s if cleanup_timeout_s is not None else HANG_GUARD_S
             ),
             attached_run_probe=lambda _s, _l: False,
             fault_arm=self.store.arm,

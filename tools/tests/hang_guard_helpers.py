@@ -10,6 +10,7 @@ from __future__ import annotations
 
 # Only a guard against a hang: no test measures it. It sits above the longest
 # bounded wait of one test here (test_bug046_startup_deadlock: 4 x (17 + 40 +
-# 25) s = 328 s) and below the shortest CI job timeout (25 min for the fast
-# tier, 30 for a shard of the whole suite, .github/workflows/tests.yml).
+# 25) s = 328 s) and below the shortest CI job timeout (15 min for the Linux
+# tier, 25 for the fast tier, 30 for a shard of the whole suite,
+# .github/workflows/tests.yml).
 HANG_GUARD_S = 480.0

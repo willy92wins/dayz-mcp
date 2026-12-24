@@ -567,7 +567,10 @@ class AwaitQuotaTest(unittest.TestCase):
                     if status_code == 200
                     and loopback.AWAIT_LONG_POLL_FIELD not in body
                 )
-            if immediate >= overflow:
+                finished = len(await_bodies)
+            # If every long poll has already answered, waiting on cannot make
+            # an immediate one appear; fail at the check below right away.
+            if immediate >= overflow or finished >= await_waits:
                 break
             time.sleep(0.02)
 
@@ -1223,6 +1226,15 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
         ids = [daemon.enqueue() for _ in range(9)]
         started = {"n": 0}
         started_lock = threading.Lock()
+        loop = asyncio.get_running_loop()
+        # A blocker hop sleeps on the daemon for wait_ms: a ninth wait that
+        # sends its request only after one of them returned was queued behind
+        # it, which is the regression this test is for.
+        blocker_ids = {str(command_id) for command_id in ids[:8]}
+        ninth_id = str(ids[8])
+        hop_returns: list[float] = []
+        ninth_starts: list[float] = []
+        hop_returned = asyncio.Event()
 
         def request_with_refresh(
             *,
@@ -1237,7 +1249,9 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
             if path == "/await":
                 with started_lock:
                     started["n"] += 1
-            return transport.verified_daemon_http_request(
+                    if str(query.get("id")) == ninth_id:
+                        ninth_starts.append(time.monotonic())
+            response = transport.verified_daemon_http_request(
                 host="127.0.0.1",
                 port=int(port),
                 key=daemon.key,
@@ -1251,6 +1265,11 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
                 expected_argv=["dayz-mcp-test"],
                 expected_cwd="C:\\dayz-mcp-test",
             )
+            if path == "/await" and str(query.get("id")) in blocker_ids:
+                with started_lock:
+                    hop_returns.append(time.monotonic())
+                loop.call_soon_threadsafe(hop_returned.set)
+            return response
 
         runtime = object.__new__(server.ClientRuntime)
         runtime._time_fn = time.monotonic
@@ -1296,15 +1315,43 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
                     {"id": ids[8], "ok": 1, "marker": 9}
                 )
                 self.assertEqual(code, 200, stored)
-                result = await await_id(ids[8], HANG_GUARD_S)
+                ninth = asyncio.create_task(await_id(ids[8], HANG_GUARD_S))
+                hop_ended = asyncio.create_task(hop_returned.wait())
+                done, _pending = await asyncio.wait(
+                    {ninth, hop_ended},
+                    timeout=HANG_GUARD_S,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if ninth in done:
+                    result = ninth.result()
+                else:
+                    ninth.cancel()
+                    hop_ended.cancel()
+                    await asyncio.gather(
+                        ninth, hop_ended, return_exceptions=True
+                    )
+                    self.fail(
+                        "the ninth wait did not return before a long poll ended"
+                    )
+                hop_ended.cancel()
+                await asyncio.gather(hop_ended, return_exceptions=True)
+                with started_lock:
+                    started_before_hop_return = bool(ninth_starts) and (
+                        not hop_returns or ninth_starts[0] < min(hop_returns)
+                    )
                 # Told apart from a wait that queued behind the eight: the
-                # result is there while every one of them is still in flight.
+                # result is there while every one of them is still in flight
+                # and before any long poll has answered.
                 still_in_flight = not any(task.done() for task in blockers)
             # y belongs to surface_query, so camera_get's prune drops it.
             self.assertEqual(result.get("marker"), 9, result)
             self.assertTrue(
                 still_in_flight,
                 "the ninth wait returned only after a long poll had ended",
+            )
+            self.assertTrue(
+                started_before_hop_return,
+                "the ninth wait sent its request only after a long poll had returned",
             )
         finally:
             close_once()
@@ -2092,7 +2139,9 @@ class EmbeddedWaitTest(unittest.IsolatedAsyncioTestCase):
         # The result is stored 50 ms in and the blockers are released only in
         # the finally: a wait that held an executor thread could not return a
         # result here, whatever the clock says. HANG_GUARD_S only fails a
-        # wait that never returns.
+        # wait that never returns; the test's own wait carries it too, so a
+        # wait queued behind the blockers fails at the guard instead of
+        # draining every wave of them.
         task = asyncio.create_task(
             runtime.wait_for_result("camera_get", command_id, "client", HANG_GUARD_S)
         )
@@ -2100,7 +2149,7 @@ class EmbeddedWaitTest(unittest.IsolatedAsyncioTestCase):
         code, stored = state.store_result({"id": command_id, "ok": 1})
         self.assertEqual(code, 200, stored)
         try:
-            result = await task
+            result = await asyncio.wait_for(task, timeout=HANG_GUARD_S)
             still_full = not any(blocker.done() for blocker in blockers)
         finally:
             hold.set()
