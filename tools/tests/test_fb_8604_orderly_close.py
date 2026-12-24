@@ -1089,6 +1089,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         real_iterdir = Path.iterdir
         real_open = Path.open
         real_stat = Path.stat
+        real_scandir = os.scandir
 
         def iterdir(self):
             touches.append(("iterdir", str(self)))
@@ -1101,6 +1102,10 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         def stat(self, *args, **kwargs):
             touches.append(("stat", str(self)))
             return real_stat(self, *args, **kwargs)
+
+        def scandir(path):
+            touches.append(("scandir", str(path)))
+            return real_scandir(path)
 
         def assert_untouched() -> None:
             outside = [
@@ -1122,6 +1127,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
                 patch.object(Path, "iterdir", iterdir),
                 patch.object(Path, "open", path_open),
                 patch.object(Path, "stat", stat),
+                patch.object(os, "scandir", scandir),
             ):
                 try:
                     result = await _close_tool(runtime, graceful_timeout_s=0.2)
@@ -1138,6 +1144,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             patch.object(Path, "iterdir", iterdir),
             patch.object(Path, "open", path_open),
             patch.object(Path, "stat", stat),
+            patch.object(os, "scandir", scandir),
         ):
             try:
                 result = await _close_tool(runtime, graceful_timeout_s=0.2)
