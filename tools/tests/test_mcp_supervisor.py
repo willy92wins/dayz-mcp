@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import math
 import queue
+import subprocess
 import sys
+import textwrap
 import threading
 import time
 import unittest
@@ -16,6 +18,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp.mcp_supervisor import (  # noqa: E402
     HEARTBEAT_ID,
+    LEASE_STATUS_TIMEOUT_S,
     RELOAD_TOOL_NAME,
     REPLAY_ID,
     Supervisor,
@@ -510,11 +513,15 @@ class WorkerDeathTest(SupervisorTestBase):
         self.assertEqual(payload["status"], "recycled")
         self.assertEqual(payload["generation"], 2)
 
-    def test_replacement_eof_during_replay_fails_the_reload_and_refuses_later_calls(self) -> None:
-        first = self.start()
+    def test_replacement_eof_during_replay_fails_the_reload_and_the_next_call_starts_a_worker(self) -> None:
+        self.start()
         self.handshake()
+        dying = [True]
 
         def dying_spawn() -> FakeWorker:
+            if not dying[0]:
+                return self._spawn()
+            dying[0] = False
             replacement = FakeWorker(2000, auto_answer=self.auto_answer)
             replacement.stdout.close()
             # It died at startup, as a worker without its registration does
@@ -531,13 +538,19 @@ class WorkerDeathTest(SupervisorTestBase):
             result_text(message),
             {"error": "initialize_replay_failed", "replacement_exit_code": 1},
         )
-        # The replacement that died mid-replay is the current generation; it is
-        # refused from here, never forwarded into.
+        # The replacement that died mid-replay is retired and parked: the next
+        # call starts a new worker instead of meeting the dead one.
+        dead = self.workers[-1]
+        self.assertTrue(dead.stdin_closed.is_set())
         self.supervisor.handle_host_line(self._call(8))
-        late = self.host.wait_for(lambda m: m.get("id") == 8)
-        self.assertEqual(result_text(late)["error"], "worker_died")
-        self.assertEqual(result_text(late)["generation"], 2)
-        self.assertFalse(any(m.get("id") == 8 for m in self.workers[-1].sent))
+        self.assertEqual(len(self.workers), 3)
+        fresh = self.workers[-1]
+        fresh.wait_for_sent(lambda m: m.get("id") == 8)
+        fresh.answer(8, {"ok": True})
+        self.assertEqual(
+            self.host.wait_for(lambda m: m.get("id") == 8)["result"], {"ok": True}
+        )
+        self.assertFalse(any(m.get("id") == 8 for m in dead.sent))
 
     def test_a_reserved_failure_keeps_itself_off_the_host_wire(self) -> None:
         # A heartbeat whose write fails is the supervisor's own request: its failure
@@ -606,7 +619,12 @@ class WorkerDeathTest(SupervisorTestBase):
 
         self.supervisor._log = notice_death
 
+        dying = [True]
+
         def dying_spawn() -> FakeWorker:
+            if not dying[0]:
+                return self._spawn()
+            dying[0] = False
             replacement = _DyingAtInitializedWorker(
                 2000, death_pending=death_pending, auto_answer=self.auto_answer
             )
@@ -621,11 +639,19 @@ class WorkerDeathTest(SupervisorTestBase):
         message = self.host.wait_for(lambda m: m.get("id") == 7)
         self.assertTrue(message["result"]["isError"])
         self.assertEqual(result_text(message)["error"], "initialize_replay_failed")
-        # The dead replacement is the current generation: the next call is refused.
+        # The dead replacement is retired and parked: the next call starts a new
+        # worker and is served there, never by the generation that died.
+        dead = self.workers[-1]
+        self.assertTrue(dead.stdin_closed.is_set())
         self.supervisor.handle_host_line(self._call(8))
-        late = self.host.wait_for(lambda m: m.get("id") == 8)
-        self.assertEqual(result_text(late)["error"], "worker_died")
-        self.assertEqual(result_text(late)["generation"], 2)
+        self.assertEqual(len(self.workers), 3)
+        fresh = self.workers[-1]
+        fresh.wait_for_sent(lambda m: m.get("id") == 8)
+        fresh.answer(8, {"ok": True})
+        self.assertEqual(
+            self.host.wait_for(lambda m: m.get("id") == 8)["result"], {"ok": True}
+        )
+        self.assertFalse(any(m.get("id") == 8 for m in dead.sent))
 
     @slow_test
     def test_a_live_worker_drain_timeout_does_not_fail_the_generation(self) -> None:
@@ -1387,6 +1413,434 @@ class InvalidIdAnswerTest(SupervisorTestBase):
                 and type(m["id"]) is type(ident)
             )
         self.assertEqual(self.supervisor._current.inflight, {})
+
+
+class _ReplayRefusingWorker(FakeWorker):
+    """A replacement whose client refuses to start and answers the replay with an error."""
+
+    def __init__(
+        self,
+        pid: int,
+        *,
+        reason: object = "daemon_provenance_conflict",
+        data: object = None,
+    ) -> None:
+        super().__init__(pid, auto_answer=False)
+        self._reason = reason
+        self._data = data
+
+    def record(self, raw: bytes) -> None:
+        super().record(raw)
+        try:
+            message = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(message, dict) or message.get("id") != REPLAY_ID:
+            return
+        data: object = {"error": "client_start_refused", "remedy": "run doctor"}
+        if self._reason is not None:
+            data = {"error": "client_start_refused", "remedy": "run doctor",
+                    "reason": self._reason}
+        if self._data is not None:
+            data = self._data
+        self.answer_error(
+            REPLAY_ID,
+            {"code": -32603, "message": "dayz-mcp did not start", "data": data},
+        )
+
+
+class ReplayErrorRefusalTest(SupervisorTestBase):
+    """A start refusal that answers the replayed initialize is not a handshake."""
+
+    def _refusing_spawn(self, **kwargs):
+        def spawn() -> FakeWorker:
+            worker = _ReplayRefusingWorker(2000 + len(self.workers), **kwargs)
+            self.workers.append(worker)
+            return worker
+
+        return spawn
+
+    def test_a_healthy_replacement_is_still_recycled(self) -> None:
+        self.start()
+        self.handshake()
+        self.supervisor.handle_host_line(reload_call(7))
+        message = self.host.wait_for(lambda m: m.get("id") == 7)
+        self.assertEqual(result_text(message)["status"], "recycled")
+        self.assertNotIn("reason", result_text(message))
+
+    def test_a_refused_replay_fails_the_reload_and_names_the_reason(self) -> None:
+        self.start()
+        self.handshake()
+        self.supervisor._spawn = self._refusing_spawn()  # type: ignore[method-assign]
+        self.supervisor.handle_host_line(reload_call(7))
+        message = self.host.wait_for(lambda m: m.get("id") == 7)
+        self.assertTrue(message["result"]["isError"])
+        self.assertEqual(
+            result_text(message),
+            {
+                "error": "initialize_replay_failed",
+                "replacement_exit_code": None,
+                "reason": "daemon_provenance_conflict",
+            },
+        )
+        self.assertNotIn(
+            "notifications/tools/list_changed",
+            [m.get("method") for m in self.host.messages()],
+        )
+
+    def test_a_refused_replay_without_a_code_shaped_reason_omits_it(self) -> None:
+        cases = (
+            ("word-shaped", {"reason": "Not A Code"}),
+            ("missing", None),
+            ("not-a-dict", {"error": "client_start_refused", "remedy": "x", "reason": ["a"]}),
+        )
+        for name, data in cases:
+            with self.subTest(name=name):
+                self.host = _HostStream()
+                self.workers = []
+                self.logs = []
+                self.supervisor = Supervisor(
+                    spawn=self._spawn,
+                    out_stream=self.host,
+                    log=self.logs.append,
+                    drain_timeout_s=0.5,
+                    stdin_close_grace_s=0.5,
+                    replay_timeout_s=1.0,
+                    heartbeat_timeout_s=0.5,
+                )
+                self.start()
+                self.handshake()
+                self.supervisor._spawn = self._refusing_spawn(  # type: ignore[method-assign]
+                    reason=None if data is None else data.get("reason"), data=data
+                )
+                self.supervisor.handle_host_line(reload_call(7))
+                message = self.host.wait_for(lambda m: m.get("id") == 7)
+                self.assertTrue(message["result"]["isError"])
+                self.assertEqual(
+                    result_text(message),
+                    {"error": "initialize_replay_failed", "replacement_exit_code": None},
+                )
+
+
+class WakeRefusalReasonTest(SupervisorTestBase):
+    """After an idle retirement, the request that woke a refusing worker says why."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ahead_s = 0.0
+        self.supervisor = self._supervisor(60.0)
+        import dayz_mcp.mcp_supervisor as module
+        from unittest.mock import patch
+
+        refuse = patch.object(
+            module, "terminate_tree", side_effect=AssertionError("terminate_tree")
+        )
+        refuse.start()
+        self.addCleanup(refuse.stop)
+
+    def _supervisor(self, idle_timeout_s: float) -> Supervisor:
+        return Supervisor(
+            spawn=self._spawn,
+            out_stream=self.host,
+            log=self.logs.append,
+            monotonic=self._clock,
+            drain_timeout_s=0.5,
+            stdin_close_grace_s=0.5,
+            replay_timeout_s=1.0,
+            heartbeat_timeout_s=0.5,
+            idle_timeout_s=idle_timeout_s,
+        )
+
+    def _clock(self) -> float:
+        return math.floor(time.monotonic() * 1024) / 1024 + self.ahead_s
+
+    def _handshake(self) -> None:
+        self.handshake()
+        self.host.wait_for(lambda m: m.get("id") == 1)
+
+    @staticmethod
+    def _call(ident: object) -> bytes:
+        return (
+            json.dumps({"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+                        "params": {"name": "ping"}}) + "\n"
+        ).encode("utf-8")
+
+    def _park(self) -> None:
+        self.start()
+        self._handshake()
+        self.ahead_s += 60.0
+        self.assertTrue(self.supervisor.park_if_idle())
+
+    def _refusing_spawn(self, **kwargs):
+        def spawn() -> FakeWorker:
+            worker = _ReplayRefusingWorker(2000 + len(self.workers), **kwargs)
+            self.workers.append(worker)
+            return worker
+
+        return spawn
+
+    def test_the_waking_request_gets_worker_died_with_start_refused(self) -> None:
+        self._park()
+        self.supervisor._spawn = self._refusing_spawn()  # type: ignore[method-assign]
+        self.supervisor.handle_host_line(self._call(9))
+        message = self.host.wait_for(lambda m: m.get("id") == 9)
+        self.assertTrue(message["result"]["isError"])
+        answer = result_text(message)
+        self.assertEqual(answer["error"], "worker_died")
+        self.assertEqual(answer["generation"], 2)
+        self.assertEqual(answer["completion"], "unknown")
+        self.assertEqual(answer["start_refused"], "daemon_provenance_conflict")
+        self.assertEqual(
+            [m for m in self.host.messages() if m.get("id") == 9], [message]
+        )
+        self.assertNotIn(
+            "notifications/tools/list_changed",
+            [m.get("method") for m in self.host.messages()],
+        )
+        self.assertFalse(
+            any(m.get("id") == 9 for m in self.workers[-1].sent),
+            "the waking line is not written into the refusing worker",
+        )
+
+    def test_a_refusal_without_a_code_shaped_reason_has_no_start_refused(self) -> None:
+        for kwargs in ({"reason": "Not A Code"}, {"reason": None}):
+            with self.subTest(kwargs=kwargs):
+                self.host = _HostStream()
+                self.workers = []
+                self.logs = []
+                self.supervisor = self._supervisor(60.0)
+                self._park()
+                self.supervisor._spawn = self._refusing_spawn(  # type: ignore[method-assign]
+                    **kwargs
+                )
+                self.supervisor.handle_host_line(self._call(9))
+                answer = result_text(self.host.wait_for(lambda m: m.get("id") == 9))
+                self.assertEqual(answer["error"], "worker_died")
+                self.assertEqual(answer["generation"], 2)
+                self.assertNotIn("start_refused", answer)
+
+
+class _RefusingThenClosingWorker(_ReplayRefusingWorker):
+    """Refuses the replay and closes its output 20 ms after the answer."""
+
+    def record(self, raw: bytes) -> None:
+        super().record(raw)
+        try:
+            message = json.loads(raw)
+        except ValueError:
+            return
+        if isinstance(message, dict) and message.get("id") == REPLAY_ID:
+            timer = threading.Timer(0.02, self.stdout.close)
+            timer.daemon = True
+            timer.start()
+
+
+class ReplayFailureCleanupTest(SupervisorTestBase):
+    """A failed replacement is retired and parked, and never answers the host."""
+
+    _OBSERVE_PREFIX = "__dayz_mcp_supervisor_obs_"
+
+    def _call(self, ident: object) -> bytes:
+        return (
+            json.dumps({"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+                        "params": {"name": "ping"}}) + "\n"
+        ).encode("utf-8")
+
+    def _spawn_refusing(self, worker_class):
+        def spawn() -> FakeWorker:
+            if len(self.workers) == 1:
+                worker = worker_class(2000 + len(self.workers))
+                self.workers.append(worker)
+                return worker
+            return self._spawn()
+
+        return spawn
+
+    @staticmethod
+    def _supervisor_ids(
+        messages: list[dict], prefix: str = "__dayz_mcp_supervisor_"
+    ) -> list[object]:
+        return [
+            message.get("id")
+            for message in messages
+            if isinstance(message.get("id"), str)
+            and message["id"].startswith(prefix)
+        ]
+
+    def _assert_failed_reload_cleans_up(self, worker_class) -> None:
+        self.start()
+        self.handshake()
+        # A lease probe would wait this long; the reload answer must not.
+        self.supervisor._lease_status_timeout_s = 3.0
+        self.supervisor._spawn = self._spawn_refusing(worker_class)  # type: ignore[method-assign]
+        started = time.monotonic()
+        self.supervisor.handle_host_line(reload_call(7))
+        message = self.host.wait_for(lambda m: m.get("id") == 7)
+        elapsed = time.monotonic() - started
+        self.assertTrue(message["result"]["isError"])
+        self.assertEqual(
+            result_text(message),
+            {
+                "error": "initialize_replay_failed",
+                "replacement_exit_code": None,
+                "reason": "daemon_provenance_conflict",
+            },
+        )
+        self.assertLess(elapsed, LEASE_STATUS_TIMEOUT_S)
+        time.sleep(0.1)
+        self.assertEqual(self._supervisor_ids(self.host.messages()), [])
+        refused = self.workers[1]
+        self.assertTrue(refused.stdin_closed.is_set())
+        # The next request starts a new worker instead of meeting the one that
+        # never got its handshake.
+        self.supervisor.handle_host_line(self._call(8))
+        self.assertEqual(len(self.workers), 3)
+        fresh = self.workers[-1]
+        fresh.wait_for_sent(lambda m: m.get("id") == 8)
+        fresh.answer(8, {"ok": True})
+        self.assertEqual(
+            self.host.wait_for(lambda m: m.get("id") == 8)["result"], {"ok": True}
+        )
+        self.assertFalse(any(m.get("id") == 8 for m in refused.sent))
+        self.assertEqual(self._supervisor_ids(self.host.messages()), [])
+
+    def test_a_refusing_replacement_that_closes_its_output_leaks_no_supervisor_id(self) -> None:
+        self._assert_failed_reload_cleans_up(_RefusingThenClosingWorker)
+
+    def test_a_refusing_replacement_that_stays_alive_leaks_no_supervisor_id(self) -> None:
+        self._assert_failed_reload_cleans_up(_ReplayRefusingWorker)
+
+    def test_a_failing_generation_never_answers_a_lease_probe_to_the_host(self) -> None:
+        self.auto_answer = False
+        worker = self.start()
+        self.handshake()
+
+        def close_at_the_probe() -> None:
+            worker.wait_for_sent(
+                lambda m: isinstance(m.get("id"), str)
+                and m["id"].startswith(self._OBSERVE_PREFIX)
+            )
+            worker.stdout.close()
+
+        closer = threading.Thread(target=close_at_the_probe, daemon=True)
+        closer.start()
+        # A host id the supervisor reserves is refused, and that refusal's lease
+        # probe is still in flight when the transport fails.
+        self.supervisor.handle_host_line(
+            (
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": REPLAY_ID, "method": "tools/call",
+                     "params": {"name": "ping"}}
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        closer.join(timeout=DEADLINE_S)
+        refused = self.host.wait_for(lambda m: m.get("id") == REPLAY_ID)
+        self.assertTrue(refused["result"]["isError"])
+        time.sleep(0.1)
+        self.assertEqual(
+            self._supervisor_ids(self.host.messages(), self._OBSERVE_PREFIX), []
+        )
+
+
+_REFUSING_WORKER_PROGRAM = textwrap.dedent(
+    """
+    import sys
+    from dayz_mcp.server import _answer_start_refusal
+    _answer_start_refusal("daemon_provenance_conflict")
+    sys.exit(2)
+    """
+)
+
+
+class StartRefusalRealWorkerTest(unittest.TestCase):
+    """A refused real worker answers server/discover first, then initialize."""
+
+    @slow_test
+    def test_a_discover_probe_then_initialize_gets_the_reason_twice(self) -> None:
+        host = _HostStream()
+        logs: list[str] = []
+        spawned: list[subprocess.Popen] = []
+
+        def spawn() -> subprocess.Popen:
+            process = subprocess.Popen(
+                [sys.executable, "-B", "-c", _REFUSING_WORKER_PROGRAM],
+                cwd=str(_TOOLS_DIR),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            spawned.append(process)
+            return process
+
+        def cleanup() -> None:
+            for process in spawned:
+                if process.poll() is None:
+                    process.kill()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        self.addCleanup(cleanup)
+        supervisor = Supervisor(
+            spawn=spawn,
+            out_stream=host,
+            log=logs.append,
+            stdin_close_grace_s=5.0,
+        )
+        host_in = _BlockingLines()
+        runner = threading.Thread(target=supervisor.run, args=(host_in,), daemon=True)
+        runner.start()
+        host_in.push(
+            (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "server-discover-probe-1",
+                        "method": "server/discover",
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        discover = host.wait_for(
+            lambda m: m.get("id") == "server-discover-probe-1", timeout=120.0
+        )
+        host_in.push(
+            (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 0,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-06-18"},
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        initialize = host.wait_for(lambda m: m.get("id") == 0, timeout=120.0)
+        host_in.close()
+        runner.join(timeout=30.0)
+        self.assertFalse(runner.is_alive())
+        for answer in (discover, initialize):
+            self.assertEqual(answer["error"]["code"], -32603)
+            data = answer["error"]["data"]
+            self.assertEqual(data["error"], "client_start_refused")
+            self.assertEqual(data["reason"], "daemon_provenance_conflict")
+        self.assertEqual(
+            [message.get("id") for message in host.messages()],
+            ["server-discover-probe-1", 0],
+        )
+        self.assertFalse(
+            any(
+                "worker transport failed" in json.dumps(message)
+                for message in host.messages()
+            ),
+            host.messages(),
+        )
 
 
 if __name__ == "__main__":
