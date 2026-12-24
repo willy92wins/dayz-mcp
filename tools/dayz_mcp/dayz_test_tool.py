@@ -4714,6 +4714,50 @@ def _failed_stop_envelope(
     return payload
 
 
+def _retire_blocked_of(row: dict[str, object]) -> tuple[str, list[int]] | None:
+    """The reason and the PIDs of the DayZ processes that keep a dead run's
+    record, or None when the row carries no readable ``retire_blocked``."""
+    blocked = row.get("retire_blocked")
+    if not isinstance(blocked, dict):
+        return None
+    reason = blocked.get("reason")
+    processes = blocked.get("processes")
+    if (
+        not isinstance(reason, str)
+        or not _STOP_ENVELOPE_REASON.fullmatch(reason)
+        or not isinstance(processes, list)
+        or not processes
+    ):
+        return None
+    pids: list[int] = []
+    for item in processes:
+        if not isinstance(item, dict):
+            return None
+        pid = item.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return None
+        pids.append(pid)
+    return reason, pids
+
+
+def _retire_blocked_remediation(pids: list[int]) -> str:
+    """The next step for a stop over a dead run a foreign DayZ keeps listed."""
+    listed = ", ".join(f"PID {pid}" for pid in pids)
+    if len(pids) == 1:
+        return (
+            "The run is already dead and nothing has to be stopped. Its record "
+            f"stays because the DayZ of {listed} cannot be told apart from it. "
+            "The daemon retires the record by itself after that process ends. "
+            "Do not close that DayZ unless this session started it."
+        )
+    return (
+        "The run is already dead and nothing has to be stopped. Its record "
+        f"stays because the DayZ of {listed} cannot be told apart from it. "
+        "The daemon retires the record by itself after those processes end. "
+        "Do not close those DayZ processes unless this session started them."
+    )
+
+
 def _h14_caller_session(runtime: _Runtime) -> str | None:
     identity = getattr(runtime, "identity", None)
     if identity is None:
@@ -5126,13 +5170,14 @@ async def execute_dayz_test_stop(
                 )
                 if stop_failed_reconcile or not_adoptable_reconcile:
                     reconciled = False
+                    stopped_row: dict[str, object] | None = None
                     try:
                         snapshot = await runtime.lifecycle_status()
                     except Exception:
                         pass
                     else:
                         try:
-                            stopped = _exact_run(snapshot, run_id)
+                            stopped_row = _exact_run(snapshot, run_id)
                         except DayzTestToolError as exc:
                             # fb-20260918-165857-744a / fb-20261116-020242-8bed:
                             # a reaped/missing row after the worker already
@@ -5143,7 +5188,7 @@ async def execute_dayz_test_stop(
                         except Exception:
                             pass
                         else:
-                            processes = stopped.get("processes")
+                            processes = stopped_row.get("processes")
                             # fb-20261212-123521-3b07: a row that still claims
                             # RUNNING/RUNNING_IDLE is still the row the box
                             # lists, so an empty process list is not a finished
@@ -5153,10 +5198,10 @@ async def execute_dayz_test_stop(
                                 stop_failed_reconcile
                                 and isinstance(processes, list)
                                 and not processes
-                                and stopped.get("state") != "RUNNING_IDLE"
-                                and stopped.get("state") != "RUNNING"
+                                and stopped_row.get("state") != "RUNNING_IDLE"
+                                and stopped_row.get("state") != "RUNNING"
                             )
-                            if stopped.get("state") == "EXITED" or processes_gone:
+                            if stopped_row.get("state") == "EXITED" or processes_gone:
                                 reconciled = True
                     if reconciled:
                         result.update(
@@ -5166,6 +5211,14 @@ async def execute_dayz_test_stop(
                             cleanup_degraded=False,
                             run_id=run_id,
                         )
+                    elif stop_failed_reconcile and stopped_row is not None:
+                        # fb-20261223-191218-3477: the record of an already-dead
+                        # run stays while a DayZ nothing accounts for is open.
+                        blocked = _retire_blocked_of(stopped_row)
+                        if blocked is not None:
+                            reason, pids = blocked
+                            result["reason"] = reason
+                            result["remediation"] = _retire_blocked_remediation(pids)
             # 2edd-2: dayz_test_stop always drives the kill path today. Surface
             # that on the MCP envelope so "succeeded" is not read as "exit
             # metrics were collected" (Leaked lines, Destroying game, etc.).
