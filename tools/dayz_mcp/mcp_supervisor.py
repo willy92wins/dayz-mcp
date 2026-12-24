@@ -95,6 +95,10 @@ RELOAD_TOOL = {
 # flight; 30 s is generous for the drain and still leaves the lease three quarters alive.
 DRAIN_TIMEOUT_S = 30.0
 STDIN_CLOSE_GRACE_S = 5.0
+# Bound for taskkill in terminate_tree before it falls back to process.kill().
+TERMINATE_TREE_TIMEOUT_S = 10.0
+# Worst case of Supervisor._retire: close stdin, wait, end the tree, wait again.
+RETIRE_TIMEOUT_S = 2 * STDIN_CLOSE_GRACE_S + TERMINATE_TREE_TIMEOUT_S
 REPLAY_TIMEOUT_S = 15.0
 HEARTBEAT_TIMEOUT_S = 5.0
 # Bound for the session_status the supervisor reads before it annotates a
@@ -167,7 +171,7 @@ def terminate_tree(process: WorkerProcess, *, log: Callable[[str], None]) -> Non
                 ["taskkill", "/T", "/F", "/PID", str(pid)],
                 capture_output=True,
                 check=False,
-                timeout=10.0,
+                timeout=TERMINATE_TREE_TIMEOUT_S,
             )
             return
         except (OSError, subprocess.SubprocessError) as exc:

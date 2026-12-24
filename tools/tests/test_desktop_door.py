@@ -23,7 +23,12 @@ import tempfile
 import threading
 import time
 import unittest
-from multiprocessing.connection import AuthenticationError, Client
+from multiprocessing.connection import (
+    AuthenticationError,
+    Client,
+    Connection,
+    answer_challenge,
+)
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -56,8 +61,10 @@ from tests.server_boot_helpers import FakeBootClock
 
 DOOR_FILE = "desktop-door.json"
 GRACE_S = mcp_supervisor.STDIN_CLOSE_GRACE_S
-# A supervisor can spend up to two stdin-close graces retiring its worker.
-SUPERVISOR_RETIRE_S = 2 * GRACE_S
+# A supervisor can spend up to its whole retirement bound on its worker.
+SUPERVISOR_RETIRE_S = mcp_supervisor.RETIRE_TIMEOUT_S
+# How long the door waits for that retirement before ending the child's tree.
+CHILD_RETIRE_WAIT_S = desktop_door.CHILD_RETIRE_WAIT_S
 
 ECHO_CHILD = """
 import os, sys
@@ -184,6 +191,26 @@ desktop_door.HANDSHAKE_TIMEOUT_S = float(sys.argv[1])
 raise SystemExit(desktop_door.main(sys.argv[2:]))
 """
 
+SHORT_HANDSHAKE_TRACKED_WRAPPER = """
+import sys
+from pathlib import Path
+from dayz_mcp import desktop_door
+
+desktop_door.HANDSHAKE_TIMEOUT_S = float(sys.argv[1])
+ended_log = Path(sys.argv[2])
+real = desktop_door._handle_connection
+
+def tracked(*args, **kwargs):
+    try:
+        return real(*args, **kwargs)
+    finally:
+        with open(ended_log, "a", encoding="utf-8") as handle:
+            handle.write("ended\\n")
+
+desktop_door._handle_connection = tracked
+raise SystemExit(desktop_door.main(sys.argv[3:]))
+"""
+
 CHILD_RETIRES_LIKE_SUPERVISOR = """
 import os, subprocess, sys, time
 from pathlib import Path
@@ -280,6 +307,17 @@ def _wait_pid(pid_file: Path, *, timeout: float = 30.0) -> int:
             return int(text)
         time.sleep(0.05)
     raise AssertionError(f"{pid_file.name} did not appear")
+
+
+def _connection_closed_within(conn: Connection, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if conn.poll(max(0.05, deadline - time.monotonic())):
+            try:
+                conn.recv_bytes(4096)
+            except (EOFError, OSError):
+                return True
+    return False
 
 
 def _free_port() -> int:
@@ -472,7 +510,12 @@ class _DoorCase(unittest.TestCase):
         self.fail("desktop-door.json did not appear")
         raise AssertionError("unreachable")
 
-    def _stop_serve(self, proc: subprocess.Popen, *, timeout: float = 30.0) -> int:
+    def _stop_serve(
+        self,
+        proc: subprocess.Popen,
+        *,
+        timeout: float = desktop_door.SERVE_STOP_WAIT_S + 15.0,
+    ) -> int:
         if os.name == "nt":
             os.kill(proc.pid, signal.CTRL_BREAK_EVENT)
         else:
@@ -576,10 +619,10 @@ class DesktopDoorLifecycleTest(_DoorCase):
         self.assertTrue(_pid_alive(pid), "terminated before the stdin-close grace")
         _wait_until(
             lambda: not _pid_alive(pid),
-            timeout=SUPERVISOR_RETIRE_S + GRACE_S + 8.0,
+            timeout=CHILD_RETIRE_WAIT_S + 8.0,
             message="the child that ignores its input was not terminated",
         )
-        self.assertGreaterEqual(time.monotonic() - killed_at, SUPERVISOR_RETIRE_S - 0.5)
+        self.assertGreaterEqual(time.monotonic() - killed_at, CHILD_RETIRE_WAIT_S - 0.5)
         self.assertIsNone(serve.poll())
 
     def test_child_whose_input_pipe_is_full_ends_when_the_peer_leaves(self) -> None:
@@ -596,10 +639,10 @@ class DesktopDoorLifecycleTest(_DoorCase):
         left_at = time.monotonic()
         _wait_until(
             lambda: not _pid_alive(pid),
-            timeout=SUPERVISOR_RETIRE_S + GRACE_S + 8.0,
+            timeout=CHILD_RETIRE_WAIT_S + 8.0,
             message="the child with a full stdin pipe stayed alive after the peer left",
         )
-        self.assertGreaterEqual(time.monotonic() - left_at, SUPERVISOR_RETIRE_S - 0.5)
+        self.assertGreaterEqual(time.monotonic() - left_at, CHILD_RETIRE_WAIT_S - 0.5)
         self.assertIsNone(serve.poll())
 
     def test_serve_stop_ends_the_child_when_its_input_pipe_is_full(self) -> None:
@@ -709,6 +752,130 @@ class DesktopDoorLifecycleTest(_DoorCase):
         self.assertEqual(self._stop_serve(proc), 0)
 
 
+class _RecordingConnection:
+    """A fake connection that records the calls the handshake makes on it."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self.calls: list[str] = []
+        self.on_recv = None
+        self.on_close = None
+
+    def send_bytes(self, _data: bytes) -> None:
+        self.calls.append("send_bytes")
+
+    def recv_bytes(self, _maxlength: int = 0) -> bytes:
+        self.calls.append("recv_bytes")
+        action = self.on_recv
+        if action is not None:
+            self.on_recv = None
+            action()
+        raise EOFError
+
+    def fileno(self) -> int:
+        self.calls.append("fileno")
+        return self._fd
+
+    def close(self) -> None:
+        self.calls.append("close")
+        action = self.on_close
+        if action is not None:
+            self.on_close = None
+            action()
+
+
+class _CapturingTimer:
+    """Stands in for threading.Timer so the test decides when the expiry runs."""
+
+    def __init__(self, interval: float, function, args=None, kwargs=None) -> None:
+        self.interval = interval
+        self.function = function
+        self.started = False
+        self.cancelled = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+class DesktopDoorHandshakeTimerTest(unittest.TestCase):
+    def _run_handshake(
+        self, conn: _RecordingConnection, captured: list[_CapturingTimer]
+    ) -> None:
+        class _Timer(_CapturingTimer):
+            def __init__(self, interval, function, args=None, kwargs=None) -> None:
+                super().__init__(interval, function, args, kwargs)
+                captured.append(self)
+
+        with mock.patch.object(desktop_door.threading, "Timer", _Timer):
+            desktop_door._handle_connection(
+                conn,
+                [],
+                b"k" * desktop_door.KEY_BYTES,
+                threading.Event(),
+                set(),
+                threading.Lock(),
+            )
+
+    def test_timer_that_expires_when_the_connection_ends_touches_nothing_after_close(self) -> None:
+        local, remote = socket.socketpair()
+        self.addCleanup(local.close)
+        self.addCleanup(remote.close)
+        conn = _RecordingConnection(local.fileno())
+        captured: list[_CapturingTimer] = []
+        conn.on_close = lambda: captured[0].function()
+        self._run_handshake(conn, captured)
+        self.assertEqual(len(captured), 1)
+        self.assertTrue(captured[0].cancelled)
+        self.assertEqual(conn.calls, ["send_bytes", "recv_bytes", "close"])
+
+    def test_timer_that_expires_during_the_handshake_closes_once(self) -> None:
+        local, remote = socket.socketpair()
+        self.addCleanup(local.close)
+        self.addCleanup(remote.close)
+        remote.settimeout(2.0)
+        conn = _RecordingConnection(local.fileno())
+        captured: list[_CapturingTimer] = []
+        conn.on_recv = lambda: captured[0].function()
+        self._run_handshake(conn, captured)
+        self.assertEqual(len(captured), 1)
+        self.assertTrue(captured[0].cancelled)
+        self.assertEqual(conn.calls, ["send_bytes", "recv_bytes", "fileno", "close"])
+        self.assertEqual(remote.recv(1), b"")
+
+    def test_the_shutdown_deadlines_cover_the_whole_worst_case(self) -> None:
+        self.assertEqual(
+            mcp_supervisor.RETIRE_TIMEOUT_S,
+            2 * mcp_supervisor.STDIN_CLOSE_GRACE_S
+            + mcp_supervisor.TERMINATE_TREE_TIMEOUT_S,
+        )
+        self.assertGreater(
+            desktop_door.CHILD_RETIRE_WAIT_S, mcp_supervisor.RETIRE_TIMEOUT_S
+        )
+        self.assertEqual(
+            desktop_door.CHILD_END_WAIT_S,
+            desktop_door.CHILD_RETIRE_WAIT_S
+            + mcp_supervisor.TERMINATE_TREE_TIMEOUT_S
+            + mcp_supervisor.STDIN_CLOSE_GRACE_S,
+        )
+        self.assertGreater(desktop_door.SERVE_STOP_WAIT_S, desktop_door.CHILD_END_WAIT_S)
+
+    def test_terminate_tree_uses_the_named_timeout(self) -> None:
+        process = SimpleNamespace(pid=4242, kill=mock.Mock())
+        run = mock.Mock()
+        fake_subprocess = SimpleNamespace(run=run, SubprocessError=Exception)
+        with mock.patch.object(
+            mcp_supervisor, "sys", SimpleNamespace(platform="win32")
+        ), mock.patch.object(mcp_supervisor, "subprocess", fake_subprocess):
+            mcp_supervisor.terminate_tree(process, log=lambda _line: None)
+        self.assertEqual(
+            run.call_args.kwargs["timeout"], mcp_supervisor.TERMINATE_TREE_TIMEOUT_S
+        )
+        process.kill.assert_not_called()
+
+
 class DesktopDoorHandshakeTimeoutTest(_DoorCase):
     def test_silent_and_partial_peers_are_closed_at_the_limit_and_start_no_child(self) -> None:
         starts = self.base / "starts.txt"
@@ -753,6 +920,45 @@ class DesktopDoorHandshakeTimeoutTest(_DoorCase):
         connect.stdin.close()
         self.assertEqual(connect.wait(timeout=30.0), 0)
         self.assertIsNone(serve.poll())
+
+    def test_peer_that_stalls_in_answer_challenge_is_closed_and_its_thread_ends(self) -> None:
+        starts = self.base / "starts.txt"
+        ended_log = self.base / "handshake-threads.txt"
+        command = self._child("echo_child.py", ECHO_CHILD, str(starts))
+        limit = 0.5
+        serve = self._serve_wrapper(
+            SHORT_HANDSHAKE_TRACKED_WRAPPER,
+            [str(limit), str(ended_log)],
+            command,
+        )
+        record = self._wait_door(serve)
+        port = int(record["port"])
+        key = bytes.fromhex(record["key"])
+        peer = socket.create_connection(("127.0.0.1", port), timeout=20.0)
+        peer.settimeout(None)
+        conn = Connection(peer.detach())
+        self.addCleanup(conn.close)
+        # Complete the server's deliver_challenge; the server then waits for
+        # this peer's challenge in answer_challenge and the peer says nothing.
+        answer_challenge(conn, key)
+        self.assertTrue(
+            _connection_closed_within(conn, limit + 10.0),
+            "the peer that stalled in answer_challenge stayed open",
+        )
+        conn.close()
+        _wait_until(
+            lambda: ended_log.exists()
+            and len(ended_log.read_text(encoding="utf-8").splitlines()) >= 1,
+            timeout=10.0,
+            message="the handshake thread of the stalled peer did not end",
+        )
+        self.assertFalse(starts.exists(), "the stalled peer started a child")
+        result = self._connect_run(b"ok")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"ok")
+        self.assertIsNone(serve.poll())
+        pids = starts.read_text(encoding="utf-8").split()
+        self.assertEqual(len(pids), 1, f"unexpected children started: {pids}")
 
 
 class DesktopDoorChildRetirementTest(_DoorCase):

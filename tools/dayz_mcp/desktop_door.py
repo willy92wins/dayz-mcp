@@ -45,9 +45,19 @@ SERVE_POLL_S = 0.2
 # The real peer is `connect` on the same machine and answers at once; 30 s is
 # far above what a loaded machine needs.
 HANDSHAKE_TIMEOUT_S = 30.0
-# The supervisor spends up to two STDIN_CLOSE_GRACE_S retiring its worker
-# (Supervisor._retire); the door waits one more before ending the child's tree.
-CHILD_RETIRE_WAIT_S = 3 * mcp_supervisor.STDIN_CLOSE_GRACE_S
+# The supervisor spends up to RETIRE_TIMEOUT_S retiring its worker
+# (Supervisor._retire); the door waits one more grace before ending the child's tree.
+CHILD_RETIRE_WAIT_S = (
+    mcp_supervisor.RETIRE_TIMEOUT_S + mcp_supervisor.STDIN_CLOSE_GRACE_S
+)
+# Worst case of _end_child: that wait, its own terminate_tree and the final wait.
+CHILD_END_WAIT_S = (
+    CHILD_RETIRE_WAIT_S
+    + mcp_supervisor.TERMINATE_TREE_TIMEOUT_S
+    + mcp_supervisor.STDIN_CLOSE_GRACE_S
+)
+# serve waits for every session to finish: the whole _end_child plus one grace.
+SERVE_STOP_WAIT_S = CHILD_END_WAIT_S + mcp_supervisor.STDIN_CLOSE_GRACE_S
 
 # Exit codes of connect (sysexits) and of a refused serve.
 EXIT_USAGE = 2
@@ -111,23 +121,23 @@ def _close_quietly(target: Any) -> None:
         pass
 
 
-def _abort_connection(conn: Any) -> None:
-    """Wake a thread blocked on this connection, then close it."""
+def _wake_connection(conn: Any) -> None:
+    """Wake a thread blocked on this connection without closing it."""
     try:
         fd = conn.fileno()
     except Exception:
         fd = None
+    if fd is None:
+        return
     sock = None
-    if fd is not None:
-        try:
-            sock = socket.socket(fileno=fd)
-            sock.shutdown(socket.SHUT_RDWR)
-        except Exception:
-            pass
-        finally:
-            if sock is not None:
-                sock.detach()
-    _close_quietly(conn)
+    try:
+        sock = socket.socket(fileno=fd)
+        sock.shutdown(socket.SHUT_RDWR)
+    except Exception:
+        pass
+    finally:
+        if sock is not None:
+            sock.detach()
 
 
 def _unlink_quietly(path: Path) -> None:
@@ -368,23 +378,24 @@ def _handle_connection(
             if finished:
                 return
             expired.set()
-        _abort_connection(conn)
+            _wake_connection(conn)
 
     timer = threading.Timer(HANDSHAKE_TIMEOUT_S, _expire)
     timer.daemon = True
     timer.start()
+    ok = False
     try:
         deliver_challenge(conn, key)
         answer_challenge(conn, key)
+        ok = True
     except Exception:
         # A wrong key, garbage or a peer that left: no child, serve goes on.
-        _close_quietly(conn)
-        return
+        pass
     finally:
         with handshake_guard:
             finished = True
         timer.cancel()
-    if expired.is_set():
+    if not ok or expired.is_set():
         _close_quietly(conn)
         return
     session = _Session(conn, command)
@@ -475,11 +486,7 @@ def _serve(command: list[str]) -> int:
             active = list(sessions)
         for session in active:
             session.close_connection()
-        deadline = (
-            time.monotonic()
-            + CHILD_RETIRE_WAIT_S
-            + 2 * mcp_supervisor.STDIN_CLOSE_GRACE_S
-        )
+        deadline = time.monotonic() + SERVE_STOP_WAIT_S
         for session in active:
             session.wait_finished(max(0.0, deadline - time.monotonic()))
         _remove_record_if_own(record_path, key)
