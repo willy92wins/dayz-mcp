@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -53,6 +54,84 @@ LAUNCHER_BUILD_STEP = (
 
 def _completed(returncode: int, stdout: str, stderr: str = "") -> SimpleNamespace:
     return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+_PROBE_BUDGET_S = 60.0
+
+
+class _HeldJoinThread:
+    """A Thread whose join returns without spending the budget on the clock.
+
+    ``join(timeout)`` returns when the worker has ended or when this worker is
+    the one inside the held read (``held["thread"]``). A missing timeout, or
+    one over the budget, fails the test: an unbounded join would hang, and a
+    join over the budget would give a probe more than it was promised.
+    """
+
+    def __init__(
+        self,
+        target: Callable[[], None],
+        held: dict[str, object],
+        budget_s: float,
+        *,
+        name: str | None = None,
+        daemon: bool | None = None,
+    ) -> None:
+        self._held = held
+        self._budget_s = budget_s
+        self._done = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, args=(target,), name=name, daemon=daemon
+        )
+
+    def _run(self, target: Callable[[], None]) -> None:
+        try:
+            target()
+        finally:
+            self._done.set()
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def is_alive(self) -> bool:
+        # _done is set inside the worker just before it ends, so the thread
+        # can still be alive for a moment after its target has returned.
+        return not self._done.is_set() and self._thread.is_alive()
+
+    def join(self, timeout: float | None = None) -> None:
+        if timeout is None or timeout > self._budget_s:
+            raise AssertionError(
+                f"join(timeout={timeout!r}) is not within the {self._budget_s:g}s budget"
+            )
+        limit = time.monotonic() + timeout
+        while not self._done.is_set():
+            if self._held["thread"] is self._thread:
+                return
+            left = limit - time.monotonic()
+            if left <= 0.0:
+                return
+            self._done.wait(min(0.005, left))
+
+
+@contextmanager
+def _held_joins(held: dict[str, object], budget_s: float):
+    """setup_cmd.threading with the join of ``_HeldJoinThread``."""
+
+    class _Threading:
+        def __getattr__(self, name: str) -> object:
+            return getattr(threading, name)
+
+        def Thread(
+            self,
+            *,
+            target: Callable[[], None],
+            name: str | None = None,
+            daemon: bool | None = None,
+        ) -> _HeldJoinThread:
+            return _HeldJoinThread(target, held, budget_s, name=name, daemon=daemon)
+
+    with mock.patch.object(setup_cmd, "threading", _Threading()):
+        yield
 
 
 class FakeRunner:
@@ -1485,12 +1564,13 @@ class SetupDayzTestRunTest(unittest.TestCase):
 
     def _lexists_held_on_call(
         self, target: Path, held_from_call: int
-    ) -> tuple[threading.Event, dict[str, int], object]:
+    ) -> tuple[threading.Event, dict[str, int], object, dict[str, object]]:
         release = threading.Event()
         self.addCleanup(release.set)
         real_lexists = os.path.lexists
         normalized = os.path.normcase(os.path.normpath(str(target)))
         calls = {"count": 0}
+        held: dict[str, object] = {"thread": None}
         lock = threading.Lock()
 
         def hanging_lexists(candidate: object) -> bool:
@@ -1499,22 +1579,28 @@ class SetupDayzTestRunTest(unittest.TestCase):
                     calls["count"] += 1
                     position = calls["count"]
                 if position >= held_from_call:
+                    held["thread"] = threading.current_thread()
                     release.wait(10)
             return real_lexists(str(candidate))
 
-        return release, calls, hanging_lexists
+        return release, calls, hanging_lexists, held
 
     def test_repeated_policy_rule_check_runs_under_the_probe_deadline(self) -> None:
         self.install_prerequisites()
-        release, calls, hanging_lexists = self._lexists_held_on_call(
+        release, calls, hanging_lexists, held = self._lexists_held_on_call(
             self.state / "build-temp", 2
         )
         started = time.monotonic()
-        with mock.patch.object(
-            setup_cmd.os.path, "lexists", side_effect=hanging_lexists
+        with (
+            _held_joins(held, _PROBE_BUDGET_S),
+            mock.patch.object(
+                setup_cmd.os.path, "lexists", side_effect=hanging_lexists
+            ),
         ):
             code, payload, _text = self.run_setup(
-                self.policy_args(), launcher_probe=True, probe_timeout_s=1.0
+                self.policy_args(),
+                launcher_probe=True,
+                probe_timeout_s=_PROBE_BUDGET_S,
             )
         elapsed = time.monotonic() - started
         release.set()
@@ -1531,15 +1617,20 @@ class SetupDayzTestRunTest(unittest.TestCase):
 
     def test_post_junction_policy_rule_check_runs_under_the_probe_deadline(self) -> None:
         self.install_prerequisites()
-        release, calls, hanging_lexists = self._lexists_held_on_call(
+        release, calls, hanging_lexists, held = self._lexists_held_on_call(
             self.state / "build-temp", 3
         )
         started = time.monotonic()
-        with mock.patch.object(
-            setup_cmd.os.path, "lexists", side_effect=hanging_lexists
+        with (
+            _held_joins(held, _PROBE_BUDGET_S),
+            mock.patch.object(
+                setup_cmd.os.path, "lexists", side_effect=hanging_lexists
+            ),
         ):
             code, payload, _text = self.run_setup(
-                self.policy_args(), launcher_probe=True, probe_timeout_s=1.0
+                self.policy_args(),
+                launcher_probe=True,
+                probe_timeout_s=_PROBE_BUDGET_S,
             )
         elapsed = time.monotonic() - started
         release.set()
