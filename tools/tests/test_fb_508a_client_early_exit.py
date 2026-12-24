@@ -43,6 +43,7 @@ from tests.dayz_test_tool_helpers import (
     _policy,
     _sealed,
     _terminal,
+    no_server_boot_wait,
 )
 from tests.lifecycle_helpers import (
     HASH_A,
@@ -1474,6 +1475,7 @@ def _status(client_pid: object, *, diag: object = "spontaneous") -> dict[str, ob
 
 class DayzTestRun508aTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
+        no_server_boot_wait(self)
         for target, value in (
             (
                 "evaluate_steam_session",

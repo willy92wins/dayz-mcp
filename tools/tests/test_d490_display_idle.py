@@ -27,6 +27,7 @@ from tests.dayz_test_tool_helpers import (
     _policy,
     _sealed,
     _terminal,
+    no_server_boot_wait,
 )
 
 # The GUIDs Microsoft documents for the display-off timeout (powercfg VIDEOIDLE).
@@ -328,6 +329,7 @@ def _steam(error_code: str | None = None) -> steam_preflight.SteamSessionResult:
 
 class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
+        no_server_boot_wait(self)
         self.terminal = {
             "cleanup_degraded": False,
             "error_code": None,

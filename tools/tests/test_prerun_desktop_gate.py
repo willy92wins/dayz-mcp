@@ -30,6 +30,7 @@ from tests.dayz_test_tool_helpers import (
     _policy,
     _sealed,
     _terminal,
+    no_server_boot_wait,
 )
 
 
@@ -347,6 +348,9 @@ class PrerunDesktopGateTest(unittest.TestCase):
 
 
 class PrerunDesktopDayzTestRunTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        no_server_boot_wait(self)
+
     async def test_locked_desktop_refuses_before_launch(self) -> None:
         policy = _policy()
         launch = AsyncMock()
