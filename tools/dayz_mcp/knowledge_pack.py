@@ -20,6 +20,8 @@ GIT_MISSING_REMEDY = (
 )
 # Names the in-package entry point: package strings must not reference shell
 # scripts (supply-chain static-evidence guard in test_dependency_lock).
+# The generic form, for text that goes to every client (a tool description);
+# a remedy names this Python and the instance through install_command().
 INSTALLER_REMEDY = "python -m dayz_mcp.knowledge_pack install"
 _TARGET_BUILD = re.compile(
     # Split so the "build:" token and the "\s" escape never share a source
@@ -40,6 +42,21 @@ class KnowledgePackError(RuntimeError):
 
 class CommandRunner(Protocol):
     def __call__(self, argv: Sequence[str], **kwargs: object) -> object: ...
+
+
+def install_command(instance_token: str | None = None) -> str:
+    """The install command of a remedy: this Python, and a named instance.
+
+    An installed copy does not put its Python on PATH, so a bare `python` is
+    not a command the person can run. The interpreter comes from
+    python_command() and the instance from command_instance_selector().
+    """
+    from dayz_mcp.instance_context import command_instance_selector, python_command
+
+    return (
+        f"{python_command()} -m dayz_mcp.knowledge_pack install"
+        f"{command_instance_selector(instance_token)}"
+    )
 
 
 def resolve_pack_dir() -> Path:

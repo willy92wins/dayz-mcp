@@ -12,6 +12,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from dayz_mcp import doctor
+from dayz_mcp.instance_context import python_command
 
 
 def clean_status() -> dict[str, object]:
@@ -149,8 +150,14 @@ class DoctorKnowledgePackPairingTest(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(finding["severity"], "WARN")
         self.assertEqual(finding["path"], str(self.pack.resolve()))
+        # The remedy names the Python that runs doctor, not a bare `python`.
+        remedy = finding["remedy"]
+        self.assertTrue(
+            remedy.startswith(python_command() + " -m dayz_mcp.knowledge_pack install"),
+            remedy,
+        )
         self.assertEqual(
-            finding["remedy"], "python -m dayz_mcp.knowledge_pack install"
+            remedy, f"{python_command()} -m dayz_mcp.knowledge_pack install"
         )
 
     def test_pack_game_drift_warns_when_doctor_knows_the_game_version(self) -> None:

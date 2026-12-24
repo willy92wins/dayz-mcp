@@ -565,9 +565,12 @@ _PHASE_TWO_REMEDIES: dict[str, str] = {
         "or close the installer holding it, then run dayz-mcp setup --json again"
     ),
     "registration_probe_failed": (
-        "the Claude or Codex CLI did not answer `mcp get dayz-mcp`. Run "
-        "`claude mcp get dayz-mcp` and `codex mcp get dayz-mcp --json` by hand, "
-        "reinstall or update the failing CLI, then run dayz-mcp setup --json again"
+        "the Claude or Codex CLI did not answer `mcp get dayz-mcp`, or the entry "
+        "has something that dayz-mcp did not write. Run `claude mcp get dayz-mcp` "
+        "and `codex mcp get dayz-mcp --json` by hand. If the CLI does not answer, "
+        "reinstall or update it; if the entry has something that dayz-mcp did "
+        "not write, remove it by hand (`claude mcp remove -s user dayz-mcp`, "
+        "`codex mcp remove dayz-mcp`) and run dayz-mcp setup --json again"
     ),
     "registration_probe_ambiguous": (
         "the Claude or Codex CLI printed an unexpected answer to `mcp get`. "

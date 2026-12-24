@@ -282,6 +282,7 @@ class DependencyLockTest(unittest.TestCase):
         self.assertNotIn("dayz-test.ps1", REGISTRY_PATH.read_text(encoding="utf-8").casefold())
         static_inspection_exclusions = {
             "dayz_mcp/doctor.py": {"dayz-test.ps1"},
+            "dayz_mcp/server.py": {"in powershell, run: "},
             "dayz_mcp/setup_cmd.py": {
                 "localappdata is not set. run setup from a normal windows session (cmd.exe or powershell) where %localappdata% is %userprofile%\\appdata\\local",
                 "run dayz-mcp setup from a normal windows terminal (cmd.exe or powershell), outside the packaged app (for example the claude desktop app): a packaged app virtualizes %localappdata% and part of hkcu, so the daemon and the mcp clients outside cannot see the keyfile, journal or registration it writes. if this process is not packaged, pass --allow-packaged-shell",
@@ -320,9 +321,9 @@ class DependencyLockTest(unittest.TestCase):
                             for ancestor in ancestors
                         )
                     )
-                elif relative == "dayz_mcp/setup_cmd.py":
-                    # Remedy text naming the terminal a user may run setup
-                    # from, never an argument of a shell launch.
+                elif relative in {"dayz_mcp/setup_cmd.py", "dayz_mcp/server.py"}:
+                    # Remedy text naming the shell a user may paste a command
+                    # in, never an argument of a shell launch.
                     for ancestor in ancestors:
                         if not isinstance(ancestor, ast.Call):
                             continue

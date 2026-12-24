@@ -2,8 +2,8 @@
 
 The whole suite runs by default. With DAYZ_MCP_FAST_TESTS=1 every test marked
 @slow_test skips with its reason named, which leaves a fast tier for the
-edit-run loop: three to five minutes on a GitHub Windows runner, of the 25 to
-32 the whole suite takes there (2026-12-24). Any other value, or none, runs
+edit-run loop: two to three minutes on a GitHub Windows runner, of the 22 to
+26 the whole suite takes there (2026-12-24). Any other value, or none, runs
 everything, so a typo costs time and never coverage.
 
 A slow test is as required as any other; the split only decides when it runs.

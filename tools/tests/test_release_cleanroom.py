@@ -13,10 +13,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
@@ -32,10 +35,33 @@ import cleanroom  # noqa: E402
 VERSION = "1.6"
 PBO_BYTES = b"\x00DayZ_MCP cleanroom fixture PBO\xff"
 WHEEL_BYTES = b"synthetic cleanroom wheel bytes\n"
+OTHER_REQUIREMENT_LINES = (
+    "# pinned dependencies\n"
+    "annotated-types==0.8.0 \\\n"
+    "    --hash=sha256:13b2beaad985e05e2d6407ee4c4f35590b11f8d693a258a561055cac8f64cab7\n"
+)
 
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def wheel_name(version: str = VERSION) -> str:
+    return f"dayz_mcp_tools-{version}-py3-none-any.whl"
+
+
+def published_wheel_url(version: str = VERSION) -> str:
+    return (
+        f"https://github.com/{cleanroom.GITHUB_REPOSITORY}/releases/download/"
+        f"v{version}/{wheel_name(version)}"
+    )
+
+
+def wheel_requirement_line(version: str = VERSION) -> str:
+    return (
+        f"dayz-mcp-tools @ {published_wheel_url(version)} "
+        f"--hash=sha256:{sha256_hex(WHEEL_BYTES)}\n"
+    )
 
 
 def make_assets(directory: Path, version: str = VERSION) -> Path:
@@ -49,13 +75,9 @@ def make_assets(directory: Path, version: str = VERSION) -> Path:
     }
     version_bytes = (json.dumps(version_payload, indent=2) + "\n").encode("utf-8")
     (directory / "VERSION.json").write_bytes(version_bytes)
-    (directory / f"dayz_mcp_tools-{version}-py3-none-any.whl").write_bytes(
-        WHEEL_BYTES
-    )
+    (directory / wheel_name(version)).write_bytes(WHEEL_BYTES)
     (directory / "dayz-mcp-requirements.txt").write_text(
-        "dayz-mcp-tools @ https://example.invalid/"
-        f"dayz_mcp_tools-{version}-py3-none-any.whl "
-        f"--hash=sha256:{sha256_hex(WHEEL_BYTES)}\n",
+        OTHER_REQUIREMENT_LINES + wheel_requirement_line(version),
         encoding="utf-8",
     )
     addon = directory / f"DayZ_MCP-v{version}-addon.zip"
@@ -90,16 +112,27 @@ class FakeRunner:
         *,
         fail_on: str | None = None,
         setup_failure: dict | None = None,
+        setup_failures: list[dict | None] | None = None,
         setup_stdout: str | None = None,
         touch_real_config: Path | None = None,
+        real_home: Path | None = None,
+        rewrite_claude: Callable[[dict], None] | None = None,
+        rewrite_codex: Callable[[str], str] | None = None,
         report_dir: Path | None = None,
     ) -> None:
         self.assets_dir = assets_dir
         self.fail_on = fail_on
         self.setup_failure = setup_failure
+        self.setup_failures = (
+            None if setup_failures is None else list(setup_failures)
+        )
         self.setup_stdout = setup_stdout
         self.touch_real_config = touch_real_config
+        self.real_home = real_home
+        self.rewrite_claude = rewrite_claude
+        self.rewrite_codex = rewrite_codex
         self.calls: list[tuple[list[str], dict]] = []
+        self.codex_home_ready: list[bool] = []
 
     def __call__(self, cmd, **kwargs):
         arguments = [str(part) for part in cmd]
@@ -109,6 +142,9 @@ class FakeRunner:
         stdout = ""
         stderr = ""
         env = {str(k).upper(): str(v) for k, v in (kwargs.get("env") or {}).items()}
+        self.codex_home_ready.append(
+            bool(env.get("CODEX_HOME")) and Path(env["CODEX_HOME"]).is_dir()
+        )
         if self.fail_on and self.fail_on in text:
             return subprocess_result(arguments, 1, "", "simulated failure")
         if arguments[0].casefold().endswith("uv.exe"):
@@ -129,6 +165,12 @@ class FakeRunner:
                     (self.assets_dir / "VERSION.json").read_bytes()
                 )
         elif "setup" in arguments and arguments[0].casefold().endswith(".exe"):
+            self._rewrite_real_configs()
+            failure = self.setup_failure
+            if self.setup_failures:
+                failure = self.setup_failures.pop(0)
+            if failure is not None:
+                return subprocess_result(arguments, 2, json.dumps(failure), "")
             home = Path(env["USERPROFILE"])
             local = Path(env["LOCALAPPDATA"])
             local_dayz = local / "DayZ_MCP"
@@ -171,17 +213,44 @@ class FakeRunner:
                 self.touch_real_config.write_text(
                     "touched by codex\n", encoding="utf-8"
                 )
-            if self.setup_failure is not None:
-                return subprocess_result(
-                    arguments, 2, json.dumps(self.setup_failure), ""
-                )
             if self.setup_stdout is not None:
                 return subprocess_result(arguments, 0, self.setup_stdout, "")
             stdout = json.dumps({"ok": True, "registered": registered})
         return subprocess_result(arguments, rc, stdout, stderr)
 
+    def _rewrite_real_configs(self) -> None:
+        if self.real_home is None:
+            return
+        if self.rewrite_claude is not None:
+            claude_path = self.real_home / ".claude.json"
+            payload = (
+                json.loads(claude_path.read_text(encoding="utf-8"))
+                if claude_path.is_file()
+                else {}
+            )
+            self.rewrite_claude(payload)
+            claude_path.write_text(
+                json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+            )
+        if self.rewrite_codex is not None:
+            codex_path = self.real_home / ".codex" / "config.toml"
+            codex_path.parent.mkdir(parents=True, exist_ok=True)
+            text = codex_path.read_text(encoding="utf-8") if codex_path.is_file() else ""
+            codex_path.write_text(self.rewrite_codex(text), encoding="utf-8")
+
     def command_texts(self) -> list[str]:
         return [" ".join(cmd) for cmd, _ in self.calls]
+
+    def pip_requirements_path(self) -> Path:
+        commands = [
+            cmd
+            for cmd, _ in self.calls
+            if cmd[0].casefold().endswith("uv.exe") and cmd[1:3] == ["pip", "install"]
+        ]
+        if len(commands) != 1:
+            raise AssertionError(f"expected one pip install call, got {commands}")
+        command = commands[0]
+        return Path(command[command.index("-r") + 1])
 
 
 def subprocess_result(arguments: list[str], rc: int, stdout: str, stderr: str):
@@ -246,10 +315,25 @@ class CleanroomTestBase(unittest.TestCase):
         self.real_home = self.tmp / "real-home"
         (self.real_home / ".codex").mkdir(parents=True)
         (self.real_home / ".claude.json").write_text(
-            '{"firstStartTime": "2026-01-01"}\n', encoding="utf-8"
+            json.dumps(
+                {
+                    "firstStartTime": "2026-01-01",
+                    "mcpServers": {"other": {"command": "node"}},
+                    "projects": {
+                        "C:/work/app": {
+                            "allowedTools": [],
+                            "mcpServers": {"other": {"command": "node"}},
+                        }
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
         )
         (self.real_home / ".codex" / "config.toml").write_text(
-            'model = "fixture"\n', encoding="utf-8"
+            'model = "fixture"\n\n[mcp_servers.other]\ncommand = "node"\n',
+            encoding="utf-8",
         )
         self.env_patch = mock.patch.dict(
             os.environ,
@@ -278,7 +362,14 @@ class IsolationTests(CleanroomTestBase):
                 value.is_relative_to(resolved_root),
                 f"{name}={env[name]} escaped {resolved_root}",
             )
-        self.assertNotIn("CODEX_HOME", env)
+        self.assertNotEqual(
+            Path(env["CODEX_HOME"]).resolve(),
+            (self.tmp / "inherited-codex").resolve(),
+        )
+        self.assertEqual(
+            Path(env["CODEX_HOME"]).resolve(),
+            paths["codex_config"].parent.resolve(),
+        )
         self.assertNotIn("CLAUDE_CONFIG_DIR", env)
         for key in ("claude_config", "codex_config", "keyfile"):
             self.assertTrue(paths[key].resolve().is_relative_to(resolved_root))
@@ -339,13 +430,34 @@ class IsolationTests(CleanroomTestBase):
         for _, kwargs in runner.calls:
             env = kwargs.get("env")
             self.assertIsInstance(env, dict)
-            self.assertNotIn("CODEX_HOME", env)
+            self.assertEqual(
+                Path(env["CODEX_HOME"]).resolve(),
+                (root / "home" / ".codex").resolve(),
+            )
             self.assertNotIn("CLAUDE_CONFIG_DIR", env)
             self.assertTrue(
                 Path(env["USERPROFILE"]).resolve().is_relative_to(root.resolve())
             )
             self.assertTrue(
                 Path(env["LOCALAPPDATA"]).resolve().is_relative_to(root.resolve())
+            )
+
+    def test_every_child_gets_codex_home_inside_root_that_already_exists(self) -> None:
+        root = self.tmp / "cell"
+        runner = FakeRunner(self.assets)
+        rc, report = run_cleanroom(root, self.assets, runner=runner, real_home=self.real_home)
+        self.assertEqual(rc, 0, report)
+        expected = (root / "home" / ".codex").resolve()
+        self.assertTrue(expected.is_relative_to(root.resolve()))
+        self.assertTrue(runner.calls)
+        self.assertTrue(
+            all(runner.codex_home_ready),
+            "a child ran before CODEX_HOME existed: " + str(runner.codex_home_ready),
+        )
+        for command, kwargs in runner.calls:
+            env = kwargs.get("env") or {}
+            self.assertEqual(
+                Path(env["CODEX_HOME"]).resolve(), expected, " ".join(command)
             )
 
 
@@ -374,6 +486,414 @@ class RealConfigDetectionTests(CleanroomTestBase):
         self.assertEqual(
             report["real_config"]["before"], report["real_config"]["after"]
         )
+
+
+GUARD_REMEDY = (
+    "run dayz-mcp setup from a normal Windows session without overriding "
+    "USERPROFILE or HOME"
+)
+
+
+def guard_failure(*extra: dict) -> dict:
+    guard = {
+        "code": "client_home_mismatch",
+        "expected": "C:/Users/example",
+        "path": "C:/cleanroom/home",
+        "remedy": GUARD_REMEDY,
+    }
+    missing = [dict(guard), *extra]
+    return {"ok": False, "error": dict(missing[0]), "missing": missing}
+
+
+class RealConfigRegistrationTests(CleanroomTestBase):
+    def test_claude_config_rewritten_outside_registrations_is_not_touched(self) -> None:
+        root = self.tmp / "cell"
+
+        def rewrite(payload: dict) -> None:
+            payload["firstStartTime"] = "2026-12-24T10:00:00Z"
+            payload["lastCost"] = 3.25
+            for entry in payload["projects"].values():
+                entry["lastSessionId"] = "session-2"
+
+        runner = FakeRunner(
+            self.assets, real_home=self.real_home, rewrite_claude=rewrite
+        )
+        rc, report = run_cleanroom(root, self.assets, runner=runner, real_home=self.real_home)
+        self.assertEqual(rc, 0, report)
+        self.assertFalse(report["real_config_touched"])
+        rewritten = json.loads(
+            (self.real_home / ".claude.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(rewritten["firstStartTime"], "2026-12-24T10:00:00Z")
+        self.assertEqual(
+            report["real_config"]["before"], report["real_config"]["after"]
+        )
+
+    def test_one_more_user_claude_server_is_touched(self) -> None:
+        root = self.tmp / "cell"
+
+        def rewrite(payload: dict) -> None:
+            payload["mcpServers"]["late"] = {"command": "node"}
+
+        runner = FakeRunner(
+            self.assets, real_home=self.real_home, rewrite_claude=rewrite
+        )
+        rc, report = run_cleanroom(root, self.assets, runner=runner, real_home=self.real_home)
+        self.assertEqual(rc, 2)
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["real_config_touched"])
+        self.assertEqual(report["failed_step"], "real_config")
+        self.assertEqual(report["code"], "real_config_touched")
+        self.assertNotEqual(
+            report["real_config"]["before"]["claude"],
+            report["real_config"]["after"]["claude"],
+        )
+
+    def test_one_more_project_claude_server_is_touched(self) -> None:
+        root = self.tmp / "cell"
+
+        def rewrite(payload: dict) -> None:
+            payload["projects"]["C:/work/other"] = {
+                "mcpServers": {"late": {"command": "node"}}
+            }
+
+        runner = FakeRunner(
+            self.assets, real_home=self.real_home, rewrite_claude=rewrite
+        )
+        rc, report = run_cleanroom(root, self.assets, runner=runner, real_home=self.real_home)
+        self.assertEqual(rc, 2)
+        self.assertTrue(report["real_config_touched"])
+        self.assertNotEqual(
+            report["real_config"]["before"]["claude"],
+            report["real_config"]["after"]["claude"],
+        )
+
+    def test_codex_config_rewritten_outside_registrations_is_not_touched(self) -> None:
+        root = self.tmp / "cell"
+        runner = FakeRunner(
+            self.assets,
+            real_home=self.real_home,
+            rewrite_codex=lambda text: (
+                text.replace('model = "fixture"', 'model = "other"') + "# note\n"
+            ),
+        )
+        rc, report = run_cleanroom(root, self.assets, runner=runner, real_home=self.real_home)
+        self.assertEqual(rc, 0, report)
+        self.assertFalse(report["real_config_touched"])
+        self.assertIn(
+            'model = "other"',
+            (self.real_home / ".codex" / "config.toml").read_text(encoding="utf-8"),
+        )
+
+    def test_one_more_codex_server_is_touched(self) -> None:
+        root = self.tmp / "cell"
+        runner = FakeRunner(
+            self.assets,
+            real_home=self.real_home,
+            rewrite_codex=lambda text: text + '\n[mcp_servers.late]\ncommand = "node"\n',
+        )
+        rc, report = run_cleanroom(root, self.assets, runner=runner, real_home=self.real_home)
+        self.assertEqual(rc, 2)
+        self.assertTrue(report["real_config_touched"])
+        self.assertNotEqual(
+            report["real_config"]["before"]["codex"],
+            report["real_config"]["after"]["codex"],
+        )
+
+
+class RealConfigDigestTests(unittest.TestCase):
+    def test_unreadable_files_are_compared_by_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            home = Path(name)
+            (home / ".codex").mkdir()
+            claude = home / ".claude.json"
+            codex = home / ".codex" / "config.toml"
+            claude.write_bytes(b"not json\n")
+            codex.write_bytes(b"not = toml = either\n")
+            before = cleanroom.real_config_digests(home)
+            self.assertEqual(before["claude"], hashlib.sha256(b"not json\n").hexdigest())
+            self.assertEqual(
+                before["codex"], hashlib.sha256(b"not = toml = either\n").hexdigest()
+            )
+            claude.write_bytes(b"not json, still\n")
+            codex.write_bytes(b"also = not = toml\n")
+            after = cleanroom.real_config_digests(home)
+            self.assertNotEqual(before["claude"], after["claude"])
+            self.assertNotEqual(before["codex"], after["codex"])
+
+    def test_missing_files_are_none(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            self.assertEqual(
+                cleanroom.real_config_digests(Path(name)),
+                {"claude": None, "codex": None},
+            )
+
+
+class LocalWheelRequirementsTests(CleanroomTestBase):
+    def test_folder_install_gives_uv_a_copy_with_the_wheel_uri(self) -> None:
+        root = self.tmp / "cell"
+        runner = FakeRunner(self.assets)
+        rc, report = run_cleanroom(root, self.assets, runner=runner, real_home=self.real_home)
+        self.assertEqual(rc, 0, report)
+        requirements = runner.pip_requirements_path()
+        self.assertTrue(requirements.resolve().is_relative_to(root.resolve()))
+        self.assertNotEqual(
+            requirements.resolve(),
+            (self.assets / "dayz-mcp-requirements.txt").resolve(),
+        )
+        local_text = requirements.read_text(encoding="utf-8")
+        original_text = (self.assets / "dayz-mcp-requirements.txt").read_text(
+            encoding="utf-8"
+        )
+        wheel_uri = (self.assets / wheel_name()).resolve().as_uri()
+        self.assertTrue(wheel_uri.startswith("file:"))
+        expected_text = original_text.replace(published_wheel_url(), wheel_uri)
+        self.assertNotEqual(expected_text, original_text)
+        self.assertEqual(local_text, expected_text)
+        self.assertIn(
+            f"dayz-mcp-tools @ {wheel_uri} --hash=sha256:{sha256_hex(WHEEL_BYTES)}",
+            local_text,
+        )
+        original_lines = original_text.splitlines()
+        local_lines = local_text.splitlines()
+        self.assertEqual(len(local_lines), len(original_lines))
+        wheel_lines = [i for i, line in enumerate(original_lines) if ".whl" in line]
+        self.assertEqual(len(wheel_lines), 1)
+        for index, (before_line, after_line) in enumerate(zip(original_lines, local_lines)):
+            if index == wheel_lines[0]:
+                self.assertIn(wheel_uri, after_line)
+                self.assertEqual(
+                    after_line.replace(wheel_uri, published_wheel_url()), before_line
+                )
+            else:
+                self.assertEqual(after_line, before_line)
+        self.assertEqual(
+            report["assets"]["requirements"]["mode"], "local_wheel"
+        )
+        self.assertEqual(
+            Path(report["assets"]["requirements"]["path"]).resolve(),
+            requirements.resolve(),
+        )
+
+    def test_folder_install_refuses_anything_but_one_valid_wheel_line(self) -> None:
+        mutations = {
+            "wrong address": lambda text: text.replace("/v1.6/", "/v1.5/"),
+            "wrong wheel name": lambda text: text.replace(
+                f"dayz_mcp_tools-{VERSION}-py3", "dayz_mcp_tools-1.5-py3"
+            ),
+            "wrong hash": lambda text: text.replace(
+                sha256_hex(WHEEL_BYTES), "1" * 64
+            ),
+            "two lines": lambda text: text + wheel_requirement_line(),
+            "no line": lambda text: text.replace(wheel_requirement_line(), ""),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label):
+                assets = make_assets(self.tmp / f"assets-{label.replace(' ', '-')}")
+                requirements = assets / "dayz-mcp-requirements.txt"
+                original_bytes = requirements.read_bytes()
+                original = original_bytes.decode("utf-8").replace("\r\n", "\n")
+                changed = mutate(original)
+                self.assertNotEqual(changed, original)
+                requirements.write_bytes(changed.encode("utf-8"))
+                changed_digest = sha256_hex(requirements.read_bytes())
+                sums = assets / "SHA256SUMS.txt"
+                sums_text = sums.read_text(encoding="utf-8")
+                self.assertIn(sha256_hex(original_bytes), sums_text)
+                sums.write_text(
+                    sums_text.replace(sha256_hex(original_bytes), changed_digest),
+                    encoding="utf-8",
+                )
+                root = self.tmp / f"cell-{label.replace(' ', '-')}"
+                runner = FakeRunner(assets)
+                rc, report = run_cleanroom(
+                    root, assets, runner=runner, real_home=self.real_home
+                )
+                self.assertEqual(rc, 2, report)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_step"], "assets")
+                self.assertEqual(report["code"], "assets_invalid")
+                self.assertFalse(
+                    any("pip" in cmd[1:3] for cmd, _ in runner.calls),
+                    "uv pip install ran for an invalid requirements file",
+                )
+
+    def test_tag_install_keeps_the_published_requirements_file(self) -> None:
+        root = self.tmp / "cell"
+        source = self.assets
+
+        def fake_download(url: str, destination: Path, timeout: float = 180.0) -> None:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / destination.name, destination)
+
+        runner = FakeRunner(self.assets)
+        with mock.patch.object(cleanroom, "_download", side_effect=fake_download):
+            rc, report = run_cleanroom(
+                root, Path("v1.6"), runner=runner, real_home=self.real_home
+            )
+        self.assertEqual(rc, 0, report)
+        requirements = runner.pip_requirements_path()
+        self.assertEqual(
+            requirements.resolve(),
+            (root / "assets" / "v1.6" / "dayz-mcp-requirements.txt").resolve(),
+        )
+        self.assertEqual(
+            requirements.read_text(encoding="utf-8"),
+            (source / "dayz-mcp-requirements.txt").read_text(encoding="utf-8"),
+        )
+        self.assertEqual(report["assets"]["source"], "github:v1.6")
+        self.assertEqual(report["assets"]["requirements"]["mode"], "published")
+        self.assertFalse((root / "requirements").exists())
+
+
+class SetupGuardTests(CleanroomTestBase):
+    def test_setup_accepted_at_the_first_try_writes_no_script(self) -> None:
+        root = self.tmp / "cell"
+        runner = FakeRunner(self.assets)
+        rc, report = run_cleanroom(root, self.assets, runner=runner, real_home=self.real_home)
+        self.assertEqual(rc, 0, report)
+        names = [step["name"] for step in report["steps"]]
+        self.assertEqual(names.count("setup"), 1)
+        self.assertNotIn("setup_isolated", names)
+        self.assertFalse((root / cleanroom.SETUP_ISOLATED_FILENAME).exists())
+
+    def test_guard_only_refusal_is_accepted_and_setup_runs_again_under_root(self) -> None:
+        root = self.tmp / "cell"
+        runner = FakeRunner(self.assets, setup_failures=[guard_failure(), None])
+        rc, report = run_cleanroom(root, self.assets, runner=runner, real_home=self.real_home)
+        self.assertEqual(rc, 0, report)
+        self.assertTrue(report["ok"])
+        steps = report["steps"]
+        names = [step["name"] for step in steps]
+        self.assertEqual(names.count("setup"), 1)
+        self.assertEqual(names.count("setup_isolated"), 1)
+        setup_step = next(step for step in steps if step["name"] == "setup")
+        self.assertEqual(setup_step["exit_code"], 2)
+        self.assertEqual(setup_step["code"], "client_home_mismatch")
+        self.assertTrue(setup_step.get("accepted"))
+        script = root / cleanroom.SETUP_ISOLATED_FILENAME
+        self.assertTrue(script.is_file())
+        self.assertTrue(script.resolve().is_relative_to(root.resolve()))
+        setup_calls = [cmd for cmd, _ in runner.calls if "setup" in cmd]
+        self.assertEqual(len(setup_calls), 2, setup_calls)
+        first, second = setup_calls
+        self.assertEqual(first[0], str(root / "venv" / "Scripts" / "dayz-mcp.exe"))
+        self.assertEqual(second[0], str(root / "venv" / "Scripts" / "python.exe"))
+        self.assertEqual(second[1], str(script))
+        self.assertEqual(second[2:], first[1:])
+        self.assertEqual(report["steps"][-1]["name"], "checks")
+
+    def test_guard_refusal_with_another_complaint_fails_the_step(self) -> None:
+        root = self.tmp / "cell"
+        cli_missing = {
+            "code": "installer_cli_missing",
+            "remedy": "install the native claude CLI, or pass --claude-exe PATH",
+            "role": "claude",
+        }
+        runner = FakeRunner(
+            self.assets, setup_failures=[guard_failure(cli_missing)]
+        )
+        rc, report = run_cleanroom(root, self.assets, runner=runner, real_home=self.real_home)
+        self.assertEqual(rc, 2)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["failed_step"], "setup")
+        self.assertEqual(report["code"], "installer_cli_missing")
+        self.assertEqual(
+            report["remedy"], cli_missing["remedy"]
+        )
+        self.assertNotIn("setup_isolated", [step["name"] for step in report["steps"]])
+        self.assertFalse((root / cleanroom.SETUP_ISOLATED_FILENAME).exists())
+        self.assertEqual(
+            len([cmd for cmd, _ in runner.calls if "setup" in cmd]), 1
+        )
+
+    def test_failure_of_the_setup_under_root_is_reported(self) -> None:
+        root = self.tmp / "cell"
+        other = {
+            "ok": False,
+            "error": {
+                "code": "runs_backup_gate_failed",
+                "remedy": "close every dayz-mcp process and run setup again",
+            },
+            "missing": [
+                {
+                    "code": "runs_backup_gate_failed",
+                    "remedy": "close every dayz-mcp process and run setup again",
+                }
+            ],
+        }
+        runner = FakeRunner(self.assets, setup_failures=[guard_failure(), other])
+        rc, report = run_cleanroom(root, self.assets, runner=runner, real_home=self.real_home)
+        self.assertEqual(rc, 2)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["failed_step"], "setup_isolated")
+        self.assertEqual(report["code"], "runs_backup_gate_failed")
+        self.assertEqual(report["steps"][-1]["name"], "setup_isolated")
+        self.assertEqual(report["steps"][-1]["code"], "runs_backup_gate_failed")
+        names = [step["name"] for step in report["steps"]]
+        self.assertTrue(report["steps"][names.index("setup")].get("accepted"))
+
+
+class SetupIsolatedScriptTests(unittest.TestCase):
+    def test_script_replaces_the_guard_and_returns_the_entry_point_code(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            root = tmp / "cell"
+            script = cleanroom.write_setup_script(root)
+            self.assertEqual(script.name, cleanroom.SETUP_ISOLATED_FILENAME)
+            self.assertTrue(script.resolve().is_relative_to(root.resolve()))
+            standin = tmp / "standin"
+            package = standin / "dayz_mcp"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("", encoding="utf-8")
+            (package / "setup_cmd.py").write_text(
+                "import json\n"
+                "\n"
+                "def _windows_known_profile():\n"
+                "    raise AssertionError('the real guard must have been replaced')\n"
+                "\n"
+                "def main(argv):\n"
+                "    known = _windows_known_profile()\n"
+                "    print(json.dumps({'known_home': str(known), 'argv': list(argv)}))\n"
+                "    return 7\n",
+                encoding="utf-8",
+            )
+            (package / "entry.py").write_text(
+                "import sys\n"
+                "\n"
+                "from dayz_mcp import setup_cmd\n"
+                "\n"
+                "def main(argv=None):\n"
+                "    arguments = list(sys.argv[1:] if argv is None else argv)\n"
+                "    return setup_cmd.main(arguments)\n",
+                encoding="utf-8",
+            )
+            home = root / "home"
+            home.mkdir(parents=True)
+            env = {
+                "USERPROFILE": str(home),
+                "HOME": str(home),
+                "PYTHONPATH": str(standin),
+                "PYTHONIOENCODING": "utf-8",
+                "PATH": os.environ.get("PATH", ""),
+                "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+                "TEMP": str(tmp),
+                "TMP": str(tmp),
+            }
+            completed = subprocess.run(
+                [sys.executable, "-B", str(script), "setup", "--json", "--steam", "x"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                cwd=str(tmp),
+                timeout=120,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 7, completed.stderr)
+            payload = json.loads(completed.stdout)
+            self.assertEqual(payload["known_home"], str(home.resolve()))
+            self.assertEqual(payload["argv"], ["setup", "--json", "--steam", "x"])
 
 
 class RedactionTests(CleanroomTestBase):
