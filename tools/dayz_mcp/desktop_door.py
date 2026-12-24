@@ -20,6 +20,7 @@ import queue
 import secrets
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -121,20 +122,61 @@ def _close_quietly(target: Any) -> None:
         pass
 
 
-def _wake_connection(conn: Any) -> None:
-    """Wake a thread blocked on this connection without closing it."""
-    try:
-        fd = conn.fileno()
-    except Exception:
-        fd = None
-    if fd is None:
-        return
+class _HandshakeWire:
+    """The two calls the challenge makes, under one deadline for all of it.
+
+    The thread that reads is the one that gives up: on Windows a shutdown does
+    not wake a read that is already blocked, and a close from another thread can
+    hit a handle Windows has already given to the next connection.
+
+    Frames are those of multiprocessing.connection.Connection: a signed 4-byte
+    big-endian length and the message, read to the exact size so the bytes the
+    session sends next stay in the socket for Connection.
+    """
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def _arm(self) -> None:
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("handshake deadline")
+        self._sock.settimeout(left)
+
+    def send_bytes(self, data: bytes) -> None:
+        self._arm()
+        self._sock.sendall(struct.pack("!i", len(data)) + data)
+
+    def recv_bytes(self, maxlength: int) -> bytes:
+        (size,) = struct.unpack("!i", self._exactly(4))
+        if not 0 <= size <= maxlength:
+            raise OSError("bad message length")
+        return self._exactly(size)
+
+    def _exactly(self, size: int) -> bytes:
+        data = b""
+        while len(data) < size:
+            self._arm()
+            chunk = self._sock.recv(size - len(data))
+            if not chunk:
+                raise EOFError
+            data += chunk
+        return data
+
+
+def _authenticate(conn: Any, key: bytes) -> bool:
+    """Whether the peer answered both challenges before the deadline."""
     sock = None
     try:
-        sock = socket.socket(fileno=fd)
-        sock.shutdown(socket.SHUT_RDWR)
+        sock = socket.socket(fileno=conn.fileno())
+        wire: Any = _HandshakeWire(sock, time.monotonic() + HANDSHAKE_TIMEOUT_S)
+        deliver_challenge(wire, key)
+        answer_challenge(wire, key)
+        sock.settimeout(None)
+        return True
     except Exception:
-        pass
+        return False
     finally:
         if sock is not None:
             sock.detach()
@@ -369,33 +411,7 @@ def _handle_connection(
     sessions: set[_Session],
     sessions_lock: threading.Lock,
 ) -> None:
-    finished = False
-    expired = threading.Event()
-    handshake_guard = threading.Lock()
-
-    def _expire() -> None:
-        with handshake_guard:
-            if finished:
-                return
-            expired.set()
-            _wake_connection(conn)
-
-    timer = threading.Timer(HANDSHAKE_TIMEOUT_S, _expire)
-    timer.daemon = True
-    timer.start()
-    ok = False
-    try:
-        deliver_challenge(conn, key)
-        answer_challenge(conn, key)
-        ok = True
-    except Exception:
-        # A wrong key, garbage or a peer that left: no child, serve goes on.
-        pass
-    finally:
-        with handshake_guard:
-            finished = True
-        timer.cancel()
-    if not ok or expired.is_set():
+    if not _authenticate(conn, key):
         _close_quietly(conn)
         return
     session = _Session(conn, command)

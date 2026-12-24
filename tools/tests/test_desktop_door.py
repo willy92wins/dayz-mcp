@@ -17,6 +17,7 @@ import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,9 @@ from multiprocessing.connection import (
     AuthenticationError,
     Client,
     Connection,
+    Listener,
     answer_challenge,
+    deliver_challenge,
 )
 from pathlib import Path
 from types import SimpleNamespace
@@ -130,6 +133,17 @@ sys.exit(3)
 STARTS_AND_STOPS = """
 import sys
 open(sys.argv[1], "w").write("started")
+"""
+
+ECHO_INLINE = """
+import os
+while True:
+    chunk = os.read(0, 65536)
+    if not chunk:
+        break
+    view = memoryview(chunk)
+    while view:
+        view = view[os.write(1, view):]
 """
 
 PRIVATE_COPY_WRAPPER = """
@@ -753,24 +767,11 @@ class DesktopDoorLifecycleTest(_DoorCase):
 
 
 class _RecordingConnection:
-    """A fake connection that records the calls the handshake makes on it."""
+    """A connection that records the calls the door makes on it."""
 
     def __init__(self, fd: int) -> None:
         self._fd = fd
         self.calls: list[str] = []
-        self.on_recv = None
-        self.on_close = None
-
-    def send_bytes(self, _data: bytes) -> None:
-        self.calls.append("send_bytes")
-
-    def recv_bytes(self, _maxlength: int = 0) -> bytes:
-        self.calls.append("recv_bytes")
-        action = self.on_recv
-        if action is not None:
-            self.on_recv = None
-            action()
-        raise EOFError
 
     def fileno(self) -> int:
         self.calls.append("fileno")
@@ -778,72 +779,57 @@ class _RecordingConnection:
 
     def close(self) -> None:
         self.calls.append("close")
-        action = self.on_close
-        if action is not None:
-            self.on_close = None
-            action()
 
 
-class _CapturingTimer:
-    """Stands in for threading.Timer so the test decides when the expiry runs."""
+class DesktopDoorHandshakeAndBudgetTest(unittest.TestCase):
+    def test_the_handshake_closes_the_connection_once_on_failure_and_never_on_success(self) -> None:
+        key = b"k" * desktop_door.KEY_BYTES
+        with self.subTest(outcome="failure"):
+            local, remote = socket.socketpair()
+            self.addCleanup(local.close)
+            self.addCleanup(remote.close)
+            conn = _RecordingConnection(local.fileno())
+            with mock.patch.object(desktop_door, "HANDSHAKE_TIMEOUT_S", 0.2):
+                desktop_door._handle_connection(
+                    conn, [], key, threading.Event(), set(), threading.Lock()
+                )
+            self.assertEqual(conn.calls, ["fileno", "close"])
+        with self.subTest(outcome="success"):
+            local, remote = socket.socketpair()
+            self.addCleanup(local.close)
+            server_conn = Connection(local.detach())
+            peer = Connection(remote.detach())
+            self.addCleanup(server_conn.close)
+            self.addCleanup(peer.close)
+            sessions: list[object] = []
 
-    def __init__(self, interval: float, function, args=None, kwargs=None) -> None:
-        self.interval = interval
-        self.function = function
-        self.started = False
-        self.cancelled = False
+            class _StubSession:
+                def __init__(self, inner, _command) -> None:
+                    sessions.append(inner)
 
-    def start(self) -> None:
-        self.started = True
+                def run(self) -> None:
+                    pass
 
-    def cancel(self) -> None:
-        self.cancelled = True
-
-
-class DesktopDoorHandshakeTimerTest(unittest.TestCase):
-    def _run_handshake(
-        self, conn: _RecordingConnection, captured: list[_CapturingTimer]
-    ) -> None:
-        class _Timer(_CapturingTimer):
-            def __init__(self, interval, function, args=None, kwargs=None) -> None:
-                super().__init__(interval, function, args, kwargs)
-                captured.append(self)
-
-        with mock.patch.object(desktop_door.threading, "Timer", _Timer):
-            desktop_door._handle_connection(
-                conn,
-                [],
-                b"k" * desktop_door.KEY_BYTES,
-                threading.Event(),
-                set(),
-                threading.Lock(),
+            thread = threading.Thread(
+                target=desktop_door._handle_connection,
+                args=(
+                    server_conn,
+                    [],
+                    key,
+                    threading.Event(),
+                    set(),
+                    threading.Lock(),
+                ),
+                daemon=True,
             )
-
-    def test_timer_that_expires_when_the_connection_ends_touches_nothing_after_close(self) -> None:
-        local, remote = socket.socketpair()
-        self.addCleanup(local.close)
-        self.addCleanup(remote.close)
-        conn = _RecordingConnection(local.fileno())
-        captured: list[_CapturingTimer] = []
-        conn.on_close = lambda: captured[0].function()
-        self._run_handshake(conn, captured)
-        self.assertEqual(len(captured), 1)
-        self.assertTrue(captured[0].cancelled)
-        self.assertEqual(conn.calls, ["send_bytes", "recv_bytes", "close"])
-
-    def test_timer_that_expires_during_the_handshake_closes_once(self) -> None:
-        local, remote = socket.socketpair()
-        self.addCleanup(local.close)
-        self.addCleanup(remote.close)
-        remote.settimeout(2.0)
-        conn = _RecordingConnection(local.fileno())
-        captured: list[_CapturingTimer] = []
-        conn.on_recv = lambda: captured[0].function()
-        self._run_handshake(conn, captured)
-        self.assertEqual(len(captured), 1)
-        self.assertTrue(captured[0].cancelled)
-        self.assertEqual(conn.calls, ["send_bytes", "recv_bytes", "fileno", "close"])
-        self.assertEqual(remote.recv(1), b"")
+            with mock.patch.object(desktop_door, "_Session", _StubSession):
+                thread.start()
+                answer_challenge(peer, key)
+                deliver_challenge(peer, key)
+                thread.join(10.0)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(sessions, [server_conn])
+            self.assertFalse(server_conn.closed)
 
     def test_the_shutdown_deadlines_cover_the_whole_worst_case(self) -> None:
         self.assertEqual(
@@ -874,6 +860,131 @@ class DesktopDoorHandshakeTimerTest(unittest.TestCase):
             run.call_args.kwargs["timeout"], mcp_supervisor.TERMINATE_TREE_TIMEOUT_S
         )
         process.kill.assert_not_called()
+
+
+class DesktopDoorHandshakeDeadlineTest(unittest.TestCase):
+    """In process: the thread that reads the handshake is the one that gives up."""
+
+    def test_peers_that_stall_or_trickle_end_the_thread_and_close_the_connection(self) -> None:
+        key = b"k" * desktop_door.KEY_BYTES
+        limit = 0.5
+        listener = Listener(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        host, port = listener.address
+        cases = ("silent", "one byte", "trickle", "stalled in answer_challenge")
+        with mock.patch.object(desktop_door, "HANDSHAKE_TIMEOUT_S", limit):
+            for case in cases:
+                with self.subTest(case=case):
+                    peer = socket.create_connection((host, port), timeout=20.0)
+                    server_conn = listener.accept()
+                    thread = threading.Thread(
+                        target=desktop_door._handle_connection,
+                        args=(
+                            server_conn,
+                            [],
+                            key,
+                            threading.Event(),
+                            set(),
+                            threading.Lock(),
+                        ),
+                        name=f"desktop-door-{case}",
+                        daemon=True,
+                    )
+                    thread.start()
+                    peer_conn = None
+                    if case == "one byte":
+                        peer.sendall(b"\x00")
+                    elif case == "trickle":
+
+                        def trickle(sock: socket.socket = peer) -> None:
+                            try:
+                                sock.sendall(struct.pack("!i", 200))
+                                for _ in range(200):
+                                    time.sleep(0.1)
+                                    sock.sendall(b"x")
+                            except OSError:
+                                pass
+
+                        threading.Thread(target=trickle, daemon=True).start()
+                    elif case == "stalled in answer_challenge":
+                        peer.settimeout(None)
+                        peer_conn = Connection(peer.detach())
+                        answer_challenge(peer_conn, key)
+                    try:
+                        thread.join(limit + 5.0)
+                        self.assertFalse(
+                            thread.is_alive(),
+                            f"the {case} peer kept its handshake thread after the limit",
+                        )
+                        self.assertTrue(
+                            server_conn.closed,
+                            f"the {case} peer kept its connection after the limit",
+                        )
+                    finally:
+                        if peer_conn is not None:
+                            peer_conn.close()
+                        else:
+                            peer.close()
+                        server_conn.close()
+                        thread.join(5.0)
+
+    def test_a_real_client_idle_past_the_limit_relays_more_than_a_mib_each_way(self) -> None:
+        key = b"k" * desktop_door.KEY_BYTES
+        limit = 0.5
+        command = [sys.executable, "-B", "-c", ECHO_INLINE]
+        listener = Listener(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        host, port = listener.address
+        accepted: list = []
+
+        def serve_one() -> None:
+            conn = listener.accept()
+            accepted.append(conn)
+            desktop_door._handle_connection(
+                conn, command, key, threading.Event(), set(), threading.Lock()
+            )
+
+        with mock.patch.object(desktop_door, "HANDSHAKE_TIMEOUT_S", limit):
+            thread = threading.Thread(
+                target=serve_one, name="desktop-door-connection", daemon=True
+            )
+            thread.start()
+            client = Client((host, port), authkey=key)
+
+            def cleanup() -> None:
+                with contextlib.suppress(Exception):
+                    client.close()
+                thread.join(30.0)
+
+            self.addCleanup(cleanup)
+            time.sleep(limit + 0.5)
+            blob = bytes(range(256)) * 4096 + b"more-than-one-mib"
+            self.assertGreater(len(blob), 1024 * 1024)
+            client.send_bytes(bytes((desktop_door.CHANNEL_INPUT,)) + blob)
+            received = bytearray()
+            deadline = time.monotonic() + 60.0
+            while len(received) < len(blob):
+                self.assertLess(time.monotonic(), deadline, "the echo did not arrive")
+                frame = client.recv_bytes()
+                self.assertTrue(frame, "an empty frame arrived")
+                self.assertEqual(frame[0], desktop_door.CHANNEL_OUTPUT)
+                received += frame[1:]
+            self.assertEqual(bytes(received), blob)
+            client.send_bytes(bytes((desktop_door.CHANNEL_INPUT,)))
+            while True:
+                frame = client.recv_bytes()
+                self.assertTrue(frame, "an empty frame arrived")
+                if frame[0] == desktop_door.CHANNEL_END:
+                    self.assertEqual(frame[1:], b"0")
+                    break
+                self.assertEqual(frame[0], desktop_door.CHANNEL_OUTPUT)
+                received += frame[1:]
+            self.assertEqual(bytes(received), blob)
+            client.close()
+            thread.join(30.0)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(accepted), 1)
+            self.assertTrue(accepted[0].closed)
 
 
 class DesktopDoorHandshakeTimeoutTest(_DoorCase):
@@ -945,13 +1056,13 @@ class DesktopDoorHandshakeTimeoutTest(_DoorCase):
             _connection_closed_within(conn, limit + 10.0),
             "the peer that stalled in answer_challenge stayed open",
         )
-        conn.close()
         _wait_until(
             lambda: ended_log.exists()
             and len(ended_log.read_text(encoding="utf-8").splitlines()) >= 1,
             timeout=10.0,
             message="the handshake thread of the stalled peer did not end",
         )
+        conn.close()
         self.assertFalse(starts.exists(), "the stalled peer started a child")
         result = self._connect_run(b"ok")
         self.assertEqual(result.returncode, 0, result.stderr)
