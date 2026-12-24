@@ -19,6 +19,7 @@ import os
 import queue
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -32,6 +33,7 @@ from multiprocessing.connection import (
 from pathlib import Path
 from typing import Any
 
+from dayz_mcp import mcp_supervisor
 from dayz_mcp.runtime_state import RuntimePaths
 
 DOOR_FILE = "desktop-door.json"
@@ -40,6 +42,12 @@ KEY_BYTES = 32
 READ_CHUNK_BYTES = 64 * 1024
 # How often serve and its accept thread look at the stop flag.
 SERVE_POLL_S = 0.2
+# The real peer is `connect` on the same machine and answers at once; 30 s is
+# far above what a loaded machine needs.
+HANDSHAKE_TIMEOUT_S = 30.0
+# The supervisor spends up to two STDIN_CLOSE_GRACE_S retiring its worker
+# (Supervisor._retire); the door waits one more before ending the child's tree.
+CHILD_RETIRE_WAIT_S = 3 * mcp_supervisor.STDIN_CLOSE_GRACE_S
 
 # Exit codes of connect (sysexits) and of a refused serve.
 EXIT_USAGE = 2
@@ -101,6 +109,25 @@ def _close_quietly(target: Any) -> None:
         target.close()
     except Exception:
         pass
+
+
+def _abort_connection(conn: Any) -> None:
+    """Wake a thread blocked on this connection, then close it."""
+    try:
+        fd = conn.fileno()
+    except Exception:
+        fd = None
+    sock = None
+    if fd is not None:
+        try:
+            sock = socket.socket(fileno=fd)
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        finally:
+            if sock is not None:
+                sock.detach()
+    _close_quietly(conn)
 
 
 def _unlink_quietly(path: Path) -> None:
@@ -170,8 +197,6 @@ class _Session:
             _close_quietly(self.conn)
 
     def _run(self) -> None:
-        from dayz_mcp import mcp_supervisor
-
         creationflags = 0
         if os.name == "nt":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -217,7 +242,7 @@ class _Session:
             daemon=True,
         ).start()
         if self._pump_input():
-            self._end_child(child, mcp_supervisor.STDIN_CLOSE_GRACE_S)
+            self._end_child(child)
 
     def _pump_input(self) -> bool:
         """Queue input frames for the child's thread. True when the peer is gone."""
@@ -279,8 +304,6 @@ class _Session:
             return True
 
     def _await_child(self, child: Any, readers: list[threading.Thread]) -> None:
-        from dayz_mcp import mcp_supervisor
-
         try:
             exit_code = child.wait()
         except Exception:
@@ -310,23 +333,20 @@ class _Session:
             except Exception:
                 pass
 
-    def _end_child(self, child: Any, grace: float) -> None:
+    def _end_child(self, child: Any) -> None:
         """The peer left: the input thread closes the child's stdin once it
-        has drained what the peer sent, then stop that one process."""
+        has drained what the peer sent, then wait for the supervisor's own
+        retirement before ending the child and what it started."""
         try:
-            child.wait(timeout=grace)
+            child.wait(timeout=CHILD_RETIRE_WAIT_S)
             return
         except subprocess.TimeoutExpired:
             pass
         except Exception:
             return
+        mcp_supervisor.terminate_tree(child, log=_stderr_line)
         try:
-            # The Popen handle holds this process and no other; never by name.
-            child.terminate()
-        except Exception:
-            pass
-        try:
-            child.wait(timeout=grace)
+            child.wait(timeout=mcp_supervisor.STDIN_CLOSE_GRACE_S)
         except Exception:
             pass
 
@@ -339,11 +359,32 @@ def _handle_connection(
     sessions: set[_Session],
     sessions_lock: threading.Lock,
 ) -> None:
+    finished = False
+    expired = threading.Event()
+    handshake_guard = threading.Lock()
+
+    def _expire() -> None:
+        with handshake_guard:
+            if finished:
+                return
+            expired.set()
+        _abort_connection(conn)
+
+    timer = threading.Timer(HANDSHAKE_TIMEOUT_S, _expire)
+    timer.daemon = True
+    timer.start()
     try:
         deliver_challenge(conn, key)
         answer_challenge(conn, key)
     except Exception:
         # A wrong key, garbage or a peer that left: no child, serve goes on.
+        _close_quietly(conn)
+        return
+    finally:
+        with handshake_guard:
+            finished = True
+        timer.cancel()
+    if expired.is_set():
         _close_quietly(conn)
         return
     session = _Session(conn, command)
@@ -360,7 +401,7 @@ def _handle_connection(
 
 
 def _serve(command: list[str]) -> int:
-    from dayz_mcp import app_virtualization, host_config, mcp_supervisor, windows_session
+    from dayz_mcp import app_virtualization, host_config, windows_session
 
     if windows_session.in_service_session():
         _stderr_line(REFUSAL_NO_DESKTOP)
@@ -434,7 +475,11 @@ def _serve(command: list[str]) -> int:
             active = list(sessions)
         for session in active:
             session.close_connection()
-        deadline = time.monotonic() + mcp_supervisor.STDIN_CLOSE_GRACE_S + 1.0
+        deadline = (
+            time.monotonic()
+            + CHILD_RETIRE_WAIT_S
+            + 2 * mcp_supervisor.STDIN_CLOSE_GRACE_S
+        )
         for session in active:
             session.wait_finished(max(0.0, deadline - time.monotonic()))
         _remove_record_if_own(record_path, key)

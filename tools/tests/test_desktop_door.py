@@ -56,6 +56,8 @@ from tests.server_boot_helpers import FakeBootClock
 
 DOOR_FILE = "desktop-door.json"
 GRACE_S = mcp_supervisor.STDIN_CLOSE_GRACE_S
+# A supervisor can spend up to two stdin-close graces retiring its worker.
+SUPERVISOR_RETIRE_S = 2 * GRACE_S
 
 ECHO_CHILD = """
 import os, sys
@@ -172,6 +174,58 @@ class FlakyListener:
 
 desktop_door._open_listener = lambda: FlakyListener(real_open())
 raise SystemExit(desktop_door.main(sys.argv[2:]))
+"""
+
+SHORT_HANDSHAKE_WRAPPER = """
+import sys
+from dayz_mcp import desktop_door
+
+desktop_door.HANDSHAKE_TIMEOUT_S = float(sys.argv[1])
+raise SystemExit(desktop_door.main(sys.argv[2:]))
+"""
+
+CHILD_RETIRES_LIKE_SUPERVISOR = """
+import os, subprocess, sys, time
+from pathlib import Path
+
+worker_pid_file, supervisor_pid_file, marker = (Path(arg) for arg in sys.argv[1:4])
+wait_s = float(sys.argv[4])
+worker_script = (
+    "import os, sys, time; from pathlib import Path; "
+    "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(120)"
+)
+worker = subprocess.Popen(
+    [sys.executable, "-B", "-c", worker_script, str(worker_pid_file)],
+    stdin=subprocess.DEVNULL,
+)
+supervisor_pid_file.write_text(str(os.getpid()))
+while True:
+    chunk = os.read(0, 65536)
+    if not chunk:
+        break
+time.sleep(wait_s)
+worker.kill()
+worker.wait(timeout=30)
+marker.write_text("retired")
+sys.exit(0)
+"""
+
+CHILD_IGNORES_STDIN_AND_LEAVES_GRANDCHILD = """
+import os, subprocess, sys, time
+from pathlib import Path
+
+child_pid_file, grandchild_pid_file = sys.argv[1], sys.argv[2]
+grandchild = (
+    "import os, sys, time; from pathlib import Path; "
+    "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(120)"
+)
+subprocess.Popen(
+    [sys.executable, "-B", "-c", grandchild, grandchild_pid_file],
+    stdin=subprocess.DEVNULL,
+)
+Path(child_pid_file).write_text(str(os.getpid()))
+while True:
+    time.sleep(0.2)
 """
 
 
@@ -332,6 +386,41 @@ class _DoorCase(unittest.TestCase):
         self._procs.append(proc)
         return proc
 
+    def _serve_wrapper(
+        self,
+        wrapper: str,
+        wrapper_args: list[str],
+        command: list[str],
+        *,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.Popen:
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", wrapper, *wrapper_args, "serve", "--", *command],
+            cwd=str(_TOOLS),
+            env=env or self._env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=flags,
+        )
+        self._procs.append(proc)
+        return proc
+
+    def _closed_within(self, sock: socket.socket, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            sock.settimeout(max(0.05, deadline - time.monotonic()))
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                return False
+            except OSError:
+                return True
+            if not chunk:
+                return True
+        return False
+
     def _connect_proc(self, *, env: dict[str, str] | None = None) -> subprocess.Popen:
         proc = subprocess.Popen(
             [sys.executable, "-B", "-m", "dayz_mcp.desktop_door", "connect"],
@@ -487,10 +576,10 @@ class DesktopDoorLifecycleTest(_DoorCase):
         self.assertTrue(_pid_alive(pid), "terminated before the stdin-close grace")
         _wait_until(
             lambda: not _pid_alive(pid),
-            timeout=GRACE_S + 8.0,
+            timeout=SUPERVISOR_RETIRE_S + GRACE_S + 8.0,
             message="the child that ignores its input was not terminated",
         )
-        self.assertGreaterEqual(time.monotonic() - killed_at, GRACE_S - 0.5)
+        self.assertGreaterEqual(time.monotonic() - killed_at, SUPERVISOR_RETIRE_S - 0.5)
         self.assertIsNone(serve.poll())
 
     def test_child_whose_input_pipe_is_full_ends_when_the_peer_leaves(self) -> None:
@@ -507,10 +596,10 @@ class DesktopDoorLifecycleTest(_DoorCase):
         left_at = time.monotonic()
         _wait_until(
             lambda: not _pid_alive(pid),
-            timeout=GRACE_S + 8.0,
+            timeout=SUPERVISOR_RETIRE_S + GRACE_S + 8.0,
             message="the child with a full stdin pipe stayed alive after the peer left",
         )
-        self.assertGreaterEqual(time.monotonic() - left_at, GRACE_S - 0.5)
+        self.assertGreaterEqual(time.monotonic() - left_at, SUPERVISOR_RETIRE_S - 0.5)
         self.assertIsNone(serve.poll())
 
     def test_serve_stop_ends_the_child_when_its_input_pipe_is_full(self) -> None:
@@ -618,6 +707,110 @@ class DesktopDoorLifecycleTest(_DoorCase):
         calls = int(count_file.read_text(encoding="utf-8"))
         self.assertLessEqual(calls, 10, f"{calls} accept calls while accept kept failing")
         self.assertEqual(self._stop_serve(proc), 0)
+
+
+class DesktopDoorHandshakeTimeoutTest(_DoorCase):
+    def test_silent_and_partial_peers_are_closed_at_the_limit_and_start_no_child(self) -> None:
+        starts = self.base / "starts.txt"
+        command = self._child("echo_child.py", ECHO_CHILD, str(starts))
+        limit = 0.5
+        serve = self._serve_wrapper(SHORT_HANDSHAKE_WRAPPER, [str(limit)], command)
+        record = self._wait_door(serve)
+        port = int(record["port"])
+        silent = socket.create_connection(("127.0.0.1", port), timeout=20.0)
+        self.addCleanup(silent.close)
+        partial = socket.create_connection(("127.0.0.1", port), timeout=20.0)
+        self.addCleanup(partial.close)
+        partial.sendall(b"\x00\x00")
+        result = self._connect_run(b"ok")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"ok")
+        self.assertIsNone(serve.poll())
+        self.assertTrue(
+            self._closed_within(silent, limit + 10.0), "the silent peer stayed open"
+        )
+        self.assertTrue(
+            self._closed_within(partial, limit + 10.0),
+            "the peer with a partial answer stayed open",
+        )
+        pids = starts.read_text(encoding="utf-8").split()
+        self.assertEqual(len(pids), 1, f"peers without a finished handshake started {pids}")
+
+    def test_open_session_idle_longer_than_the_limit_still_answers(self) -> None:
+        limit = 0.5
+        command = self._child("echo_child.py", ECHO_CHILD)
+        serve = self._serve_wrapper(SHORT_HANDSHAKE_WRAPPER, [str(limit)], command)
+        self._wait_door(serve)
+        connect = self._connect_proc()
+        reader = _Reader(connect.stdout)
+        connect.stdin.write(b"one")
+        connect.stdin.flush()
+        self.assertEqual(reader.take(3, 30.0), b"one")
+        time.sleep(2 * limit + 1.0)
+        connect.stdin.write(b"two")
+        connect.stdin.flush()
+        self.assertEqual(reader.take(3, 30.0), b"two")
+        connect.stdin.close()
+        self.assertEqual(connect.wait(timeout=30.0), 0)
+        self.assertIsNone(serve.poll())
+
+
+class DesktopDoorChildRetirementTest(_DoorCase):
+    def test_child_that_retires_like_the_supervisor_ends_by_itself(self) -> None:
+        worker_pid_file = self.base / "worker.pid"
+        supervisor_pid_file = self.base / "child.pid"
+        marker = self.base / "retired.txt"
+        command = self._child(
+            "supervisor.py",
+            CHILD_RETIRES_LIKE_SUPERVISOR,
+            str(worker_pid_file),
+            str(supervisor_pid_file),
+            str(marker),
+            str(SUPERVISOR_RETIRE_S),
+        )
+        serve = self._serve(command)
+        self._wait_door(serve)
+        connect = self._connect_proc()
+        child_pid = _wait_pid(supervisor_pid_file)
+        worker_pid = _wait_pid(worker_pid_file)
+        self._pids.update({child_pid, worker_pid})
+        connect.kill()
+        connect.wait(timeout=15.0)
+        _wait_until(
+            lambda: marker.exists(),
+            timeout=SUPERVISOR_RETIRE_S + 15.0,
+            message="the door ended the child before the child retired its worker",
+        )
+        _wait_until(
+            lambda: not _pid_alive(child_pid) and not _pid_alive(worker_pid),
+            timeout=15.0,
+            message="the child or its worker stayed alive after the child retired",
+        )
+        self.assertIsNone(serve.poll())
+
+    def test_child_that_never_ends_is_ended_together_with_its_grandchild(self) -> None:
+        child_pid_file = self.base / "child.pid"
+        grandchild_pid_file = self.base / "grandchild.pid"
+        command = self._child(
+            "child.py",
+            CHILD_IGNORES_STDIN_AND_LEAVES_GRANDCHILD,
+            str(child_pid_file),
+            str(grandchild_pid_file),
+        )
+        serve = self._serve(command)
+        self._wait_door(serve)
+        connect = self._connect_proc()
+        child_pid = _wait_pid(child_pid_file)
+        grandchild_pid = _wait_pid(grandchild_pid_file)
+        self._pids.update({child_pid, grandchild_pid})
+        connect.kill()
+        connect.wait(timeout=15.0)
+        _wait_until(
+            lambda: not _pid_alive(child_pid) and not _pid_alive(grandchild_pid),
+            timeout=SUPERVISOR_RETIRE_S + GRACE_S + 10.0,
+            message="the door did not end the child and the process it started",
+        )
+        self.assertIsNone(serve.poll())
 
 
 class DesktopDoorRecordTest(_DoorCase):
