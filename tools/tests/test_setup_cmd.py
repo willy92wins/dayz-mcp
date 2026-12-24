@@ -1342,6 +1342,22 @@ class FindNativeCliTest(unittest.TestCase):
         self.assertIsNone(found)
 
 
+class RegistrationProbeFailedRemedyTest(unittest.TestCase):
+    """The probe remedy names both causes and the exact commands install_mcp runs."""
+
+    def test_remedy_names_the_silent_cli_and_the_foreign_entry(self) -> None:
+        remedy = setup_cmd._PHASE_TWO_REMEDIES["registration_probe_failed"]
+        self.assertIn("did not answer", remedy)
+        self.assertIn("something that dayz-mcp did not write", remedy)
+        self.assertIn("claude mcp remove -s user dayz-mcp", remedy)
+        self.assertIn("codex mcp remove dayz-mcp", remedy)
+
+    def test_the_removal_commands_match_install_mcp(self) -> None:
+        remedy = setup_cmd._PHASE_TWO_REMEDIES["registration_probe_failed"]
+        self.assertIn(install_mcp._remove_registration_command("claude", "dayz-mcp"), remedy)
+        self.assertIn(install_mcp._remove_registration_command("codex", "dayz-mcp"), remedy)
+
+
 if __name__ == "__main__":
     unittest.main()
 

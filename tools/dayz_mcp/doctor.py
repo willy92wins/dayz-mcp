@@ -106,6 +106,7 @@ DIAGNOSTIC_CHECKS = frozenset(
         "sources",
         "registrations",
         "daemon_authority",
+        "client_start",
         "listeners",
         "daemon_status",
         "processes",
@@ -128,6 +129,7 @@ ProcessArgvSource = Callable[[int], list[str] | None]
 DaemonStatusSource = Callable[[int, str], dict[str, object]]
 ProcessSnapshotSource = Callable[[list[str]], dict[str, object]]
 ProcessIdentitySource = Callable[[int], dict[str, object]]
+ClientProvenanceSource = Callable[[], None]
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,10 @@ class DoctorSources:
     # names one (doctor's --policy). None keeps the argument > env > host
     # default chain renewal.classify() uses.
     renewal_policy_path: Path | None = None
+    # The client's own start rule (host_config.resolve_daemon_provenance). None
+    # (the default for injected sources) skips the check, so a synthetic
+    # diagnosis never reads the host's real configuration.
+    client_provenance: ClientProvenanceSource | None = None
 
 
 @dataclass(frozen=True)
@@ -426,6 +432,15 @@ def default_sources(
     if not installed and codex_config is None:
         codex_expected = False
 
+    authority_dir = (
+        runtime_root / "daemon-authority" if isinstance(runtime_root, Path) else None
+    )
+
+    def client_provenance() -> None:
+        host_config.resolve_daemon_provenance(
+            server_name=selected_name, authority_dir=authority_dir
+        )
+
     sources = DoctorSources(
         claude_config=claude_config,
         codex_config=codex_config,
@@ -445,6 +460,7 @@ def default_sources(
         wheel_version_path=wheel_version_path,
         codex_expected=codex_expected,
         claude_expected=claude_expected,
+        client_provenance=client_provenance,
     )
     # Not passed as None: the field's default is what "the operator named no
     # document" means, and an explicit None would read as a value (1213 r5).
@@ -1846,6 +1862,25 @@ def _diagnose(
 
     step[0] = "daemon_authority"
     authority_report = _check_daemon_authority(sources, registrations, findings)
+    if not findings and sources.client_provenance is not None:
+        # The registrations and the authority record look right: ask the rule the
+        # client itself applies at start, which also reads what they do not.
+        step[0] = "client_start"
+        try:
+            sources.client_provenance()
+        except host_config.HostConfigError as error:
+            code = str(error)
+            findings.append(
+                _finding(
+                    "CLIENT_START_REFUSED",
+                    reason=(
+                        code
+                        if _HOST_CONFIG_CODE.fullmatch(code)
+                        else "host_config_error"
+                    ),
+                    remedy="dayz-mcp setup --json",
+                )
+            )
     step[0] = "listeners"
     listeners: dict[int, tuple[int, _Registration]] = {}
     checked_ports: set[int] = set()

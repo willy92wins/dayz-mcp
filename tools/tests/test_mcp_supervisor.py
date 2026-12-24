@@ -1389,5 +1389,210 @@ class InvalidIdAnswerTest(SupervisorTestBase):
         self.assertEqual(self.supervisor._current.inflight, {})
 
 
+class _ReplayRefusingWorker(FakeWorker):
+    """A replacement whose client refuses to start and answers the replay with an error."""
+
+    def __init__(
+        self,
+        pid: int,
+        *,
+        reason: object = "daemon_provenance_conflict",
+        data: object = None,
+    ) -> None:
+        super().__init__(pid, auto_answer=False)
+        self._reason = reason
+        self._data = data
+
+    def record(self, raw: bytes) -> None:
+        super().record(raw)
+        try:
+            message = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(message, dict) or message.get("id") != REPLAY_ID:
+            return
+        data: object = {"error": "client_start_refused", "remedy": "run doctor"}
+        if self._reason is not None:
+            data = {"error": "client_start_refused", "remedy": "run doctor",
+                    "reason": self._reason}
+        if self._data is not None:
+            data = self._data
+        self.answer_error(
+            REPLAY_ID,
+            {"code": -32603, "message": "dayz-mcp did not start", "data": data},
+        )
+
+
+class ReplayErrorRefusalTest(SupervisorTestBase):
+    """A start refusal that answers the replayed initialize is not a handshake."""
+
+    def _refusing_spawn(self, **kwargs):
+        def spawn() -> FakeWorker:
+            worker = _ReplayRefusingWorker(2000 + len(self.workers), **kwargs)
+            self.workers.append(worker)
+            return worker
+
+        return spawn
+
+    def test_a_healthy_replacement_is_still_recycled(self) -> None:
+        self.start()
+        self.handshake()
+        self.supervisor.handle_host_line(reload_call(7))
+        message = self.host.wait_for(lambda m: m.get("id") == 7)
+        self.assertEqual(result_text(message)["status"], "recycled")
+        self.assertNotIn("reason", result_text(message))
+
+    def test_a_refused_replay_fails_the_reload_and_names_the_reason(self) -> None:
+        self.start()
+        self.handshake()
+        self.supervisor._spawn = self._refusing_spawn()  # type: ignore[method-assign]
+        self.supervisor.handle_host_line(reload_call(7))
+        message = self.host.wait_for(lambda m: m.get("id") == 7)
+        self.assertTrue(message["result"]["isError"])
+        self.assertEqual(
+            result_text(message),
+            {
+                "error": "initialize_replay_failed",
+                "replacement_exit_code": None,
+                "reason": "daemon_provenance_conflict",
+            },
+        )
+        self.assertNotIn(
+            "notifications/tools/list_changed",
+            [m.get("method") for m in self.host.messages()],
+        )
+
+    def test_a_refused_replay_without_a_code_shaped_reason_omits_it(self) -> None:
+        cases = (
+            ("word-shaped", {"reason": "Not A Code"}),
+            ("missing", None),
+            ("not-a-dict", {"error": "client_start_refused", "remedy": "x", "reason": ["a"]}),
+        )
+        for name, data in cases:
+            with self.subTest(name=name):
+                self.host = _HostStream()
+                self.workers = []
+                self.logs = []
+                self.supervisor = Supervisor(
+                    spawn=self._spawn,
+                    out_stream=self.host,
+                    log=self.logs.append,
+                    drain_timeout_s=0.5,
+                    stdin_close_grace_s=0.5,
+                    replay_timeout_s=1.0,
+                    heartbeat_timeout_s=0.5,
+                )
+                self.start()
+                self.handshake()
+                self.supervisor._spawn = self._refusing_spawn(  # type: ignore[method-assign]
+                    reason=None if data is None else data.get("reason"), data=data
+                )
+                self.supervisor.handle_host_line(reload_call(7))
+                message = self.host.wait_for(lambda m: m.get("id") == 7)
+                self.assertTrue(message["result"]["isError"])
+                self.assertEqual(
+                    result_text(message),
+                    {"error": "initialize_replay_failed", "replacement_exit_code": None},
+                )
+
+
+class WakeRefusalReasonTest(SupervisorTestBase):
+    """After an idle retirement, the request that woke a refusing worker says why."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ahead_s = 0.0
+        self.supervisor = self._supervisor(60.0)
+        import dayz_mcp.mcp_supervisor as module
+        from unittest.mock import patch
+
+        refuse = patch.object(
+            module, "terminate_tree", side_effect=AssertionError("terminate_tree")
+        )
+        refuse.start()
+        self.addCleanup(refuse.stop)
+
+    def _supervisor(self, idle_timeout_s: float) -> Supervisor:
+        return Supervisor(
+            spawn=self._spawn,
+            out_stream=self.host,
+            log=self.logs.append,
+            monotonic=self._clock,
+            drain_timeout_s=0.5,
+            stdin_close_grace_s=0.5,
+            replay_timeout_s=1.0,
+            heartbeat_timeout_s=0.5,
+            idle_timeout_s=idle_timeout_s,
+        )
+
+    def _clock(self) -> float:
+        return math.floor(time.monotonic() * 1024) / 1024 + self.ahead_s
+
+    def _handshake(self) -> None:
+        self.handshake()
+        self.host.wait_for(lambda m: m.get("id") == 1)
+
+    @staticmethod
+    def _call(ident: object) -> bytes:
+        return (
+            json.dumps({"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+                        "params": {"name": "ping"}}) + "\n"
+        ).encode("utf-8")
+
+    def _park(self) -> None:
+        self.start()
+        self._handshake()
+        self.ahead_s += 60.0
+        self.assertTrue(self.supervisor.park_if_idle())
+
+    def _refusing_spawn(self, **kwargs):
+        def spawn() -> FakeWorker:
+            worker = _ReplayRefusingWorker(2000 + len(self.workers), **kwargs)
+            self.workers.append(worker)
+            return worker
+
+        return spawn
+
+    def test_the_waking_request_gets_worker_died_with_start_refused(self) -> None:
+        self._park()
+        self.supervisor._spawn = self._refusing_spawn()  # type: ignore[method-assign]
+        self.supervisor.handle_host_line(self._call(9))
+        message = self.host.wait_for(lambda m: m.get("id") == 9)
+        self.assertTrue(message["result"]["isError"])
+        answer = result_text(message)
+        self.assertEqual(answer["error"], "worker_died")
+        self.assertEqual(answer["generation"], 2)
+        self.assertEqual(answer["completion"], "unknown")
+        self.assertEqual(answer["start_refused"], "daemon_provenance_conflict")
+        self.assertEqual(
+            [m for m in self.host.messages() if m.get("id") == 9], [message]
+        )
+        self.assertNotIn(
+            "notifications/tools/list_changed",
+            [m.get("method") for m in self.host.messages()],
+        )
+        self.assertFalse(
+            any(m.get("id") == 9 for m in self.workers[-1].sent),
+            "the waking line is not written into the refusing worker",
+        )
+
+    def test_a_refusal_without_a_code_shaped_reason_has_no_start_refused(self) -> None:
+        for kwargs in ({"reason": "Not A Code"}, {"reason": None}):
+            with self.subTest(kwargs=kwargs):
+                self.host = _HostStream()
+                self.workers = []
+                self.logs = []
+                self.supervisor = self._supervisor(60.0)
+                self._park()
+                self.supervisor._spawn = self._refusing_spawn(  # type: ignore[method-assign]
+                    **kwargs
+                )
+                self.supervisor.handle_host_line(self._call(9))
+                answer = result_text(self.host.wait_for(lambda m: m.get("id") == 9))
+                self.assertEqual(answer["error"], "worker_died")
+                self.assertEqual(answer["generation"], 2)
+                self.assertNotIn("start_refused", answer)
+
+
 if __name__ == "__main__":
     unittest.main()

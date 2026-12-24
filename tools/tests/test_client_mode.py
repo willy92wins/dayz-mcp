@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import sys
 import threading
@@ -2226,6 +2227,222 @@ class ClientStartupHostConfigErrorTest(unittest.TestCase):
                         )
                     self.assertEqual(exit_code, 2)
                     self.assertIn(f"HostConfigError:{code}", stderr.getvalue())
+
+
+class _RefusingPipeIn:
+    def __init__(self, lines: list[bytes]) -> None:
+        self.buffer = io.BytesIO(b"".join(lines))
+
+
+class _ClosedBuffer:
+    def write(self, value: bytes) -> int:
+        raise ValueError("write to closed file")
+
+    def flush(self) -> None:
+        raise ValueError("flush to closed file")
+
+
+class _RefusingPipeOut:
+    def __init__(self, *, closed: bool = False) -> None:
+        self.buffer: object = _ClosedBuffer() if closed else io.BytesIO()
+
+    def write(self, value: bytes) -> int:
+        raise ValueError("write to closed file")
+
+    def flush(self) -> None:
+        return
+
+    def lines(self) -> list[bytes]:
+        return [raw for raw in self.buffer.getvalue().splitlines() if raw]  # type: ignore[attr-defined]
+
+
+class ClientStartRefusalAnswerTest(unittest.TestCase):
+    """A client-mode start refused by host configuration answers the first request."""
+
+    def setUp(self) -> None:
+        from contextlib import redirect_stderr
+
+        self._redirect_stderr = redirect_stderr
+        self.temporary = tempfile.TemporaryDirectory(prefix="client-start-refusal-")
+        self.addCleanup(self.temporary.cleanup)
+        self.keyfile = Path(self.temporary.name) / "daemon.key"
+        self.keyfile.write_text("fixture-key\n", encoding="ascii")
+
+    def _argv(self, *extra: str) -> list[str]:
+        return ["--port", "18765", "--keyfile", str(self.keyfile), *extra]
+
+    def _run(
+        self,
+        exc: host_config.HostConfigError,
+        lines: list[bytes],
+        *,
+        mode: str = "--client",
+        out: _RefusingPipeOut | None = None,
+    ) -> tuple[int, _RefusingPipeOut, str]:
+        writer = out if out is not None else _RefusingPipeOut()
+        stderr = io.StringIO()
+        with (
+            patch.object(server, "build_app", side_effect=exc),
+            patch.object(sys, "stdin", _RefusingPipeIn(lines)),
+            patch.object(sys, "stdout", writer),
+            self._redirect_stderr(stderr),
+        ):
+            code = server.run(self._argv(mode))
+        return code, writer, stderr.getvalue()
+
+    @staticmethod
+    def _request(ident: object = 7) -> bytes:
+        line = {
+            "jsonrpc": "2.0",
+            "id": ident,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        }
+        return (json.dumps(line) + "\n").encode("utf-8")
+
+    def _answer(self, writer: _RefusingPipeOut) -> dict:
+        lines = writer.lines()
+        self.assertEqual(len(lines), 1)
+        return json.loads(lines[0])
+
+    def _assert_refusal(
+        self, answer: dict, *, ident: object, code: str
+    ) -> dict:
+        self.assertEqual(answer["jsonrpc"], "2.0")
+        self.assertEqual(answer["id"], ident)
+        error = answer["error"]
+        self.assertEqual(error["code"], -32603)
+        data = error["data"]
+        self.assertEqual(data["error"], "client_start_refused")
+        self.assertEqual(data["reason"], code)
+        remedy = data["remedy"]
+        self.assertIn(
+            f'"{sys.executable}" -m dayz_mcp.doctor --daemon-policy normal --json',
+            remedy,
+        )
+        self.assertIn("restart the MCP client", remedy)
+        self.assertEqual(
+            error["message"], f"dayz-mcp did not start ({code}). {remedy}"
+        )
+        return data
+
+    def test_a_request_gets_one_answer_with_the_code_and_the_remedy(self) -> None:
+        code, writer, stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"),
+            [self._request(7)],
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("HostConfigError:daemon_provenance_conflict", stderr)
+        answer = self._answer(writer)
+        data = self._assert_refusal(answer, ident=7, code="daemon_provenance_conflict")
+        self.assertNotIn(str(self.keyfile), json.dumps(answer))
+        self.assertNotIn(str(self.keyfile), data["remedy"])
+
+    def test_the_answer_is_also_written_to_a_text_only_stdout(self) -> None:
+        from contextlib import redirect_stdout
+
+        written = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch.object(
+                server,
+                "build_app",
+                side_effect=host_config.HostConfigError("daemon_provenance_incomplete"),
+            ),
+            patch.object(sys, "stdin", io.StringIO(self._request(3).decode("utf-8"))),
+            redirect_stdout(written),
+            self._redirect_stderr(stderr),
+        ):
+            code = server.run(self._argv("--client"))
+        self.assertEqual(code, 2)
+        lines = written.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        answer = json.loads(lines[0])
+        self._assert_refusal(answer, ident=3, code="daemon_provenance_incomplete")
+
+    def test_lines_that_are_not_requests_are_skipped(self) -> None:
+        lines = [
+            b"not json\n",
+            b"[1, 2, 3]\n",
+            b'{"jsonrpc": "2.0", "method": "notifications/initialized"}\n',
+            b'{"jsonrpc": "2.0", "id": null, "method": "tools/list"}\n',
+            b'{"jsonrpc": "2.0", "id": true, "method": "tools/list"}\n',
+            b'{"jsonrpc": "2.0", "id": 1, "method": 42}\n',
+            b'{"jsonrpc": "2.0", "id": 2}\n',
+            self._request(11),
+            self._request(12),
+        ]
+        code, writer, _stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"), lines
+        )
+        self.assertEqual(code, 2)
+        answer = self._answer(writer)
+        self._assert_refusal(answer, ident=11, code="daemon_provenance_conflict")
+
+    def test_a_string_id_is_answered_with_that_id(self) -> None:
+        code, writer, _stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"),
+            [self._request("abc-1")],
+        )
+        self.assertEqual(code, 2)
+        self._assert_refusal(
+            self._answer(writer), ident="abc-1", code="daemon_provenance_conflict"
+        )
+
+    def test_a_notification_alone_gets_no_answer(self) -> None:
+        code, writer, _stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"),
+            [b'{"jsonrpc": "2.0", "method": "notifications/initialized"}\n'],
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(writer.lines(), [])
+
+    def test_a_line_that_is_not_json_and_a_closed_stdin_get_no_answer(self) -> None:
+        for lines in ([b"not json\n"], []):
+            with self.subTest(lines=lines):
+                code, writer, _stderr = self._run(
+                    host_config.HostConfigError("daemon_provenance_conflict"), lines
+                )
+                self.assertEqual(code, 2)
+                self.assertEqual(writer.lines(), [])
+
+    def test_a_closed_output_just_returns(self) -> None:
+        code, _writer, _stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"),
+            [self._request(7)],
+            out=_RefusingPipeOut(closed=True),
+        )
+        self.assertEqual(code, 2)
+
+    def test_a_reason_that_is_not_code_shaped_goes_out_as_host_config_error(self) -> None:
+        for raw in ("Not A Code", "DAEMON_PROVENANCE_CONFLICT", "a" * 65, " "):
+            with self.subTest(raw=raw[:20]):
+                code, writer, stderr = self._run(
+                    host_config.HostConfigError(raw), [self._request(4)]
+                )
+                self.assertEqual(code, 2)
+                answer = self._answer(writer)
+                self._assert_refusal(answer, ident=4, code="host_config_error")
+                if raw.strip():
+                    self.assertNotIn(raw.strip(), answer["error"]["message"])
+                self.assertNotIn("Not A Code", json.dumps(answer))
+                self.assertIn("HostConfigError:", stderr)
+
+    def test_a_sixty_four_character_code_is_kept(self) -> None:
+        code_shaped = "a" * 64
+        code, writer, _stderr = self._run(
+            host_config.HostConfigError(code_shaped), [self._request(4)]
+        )
+        self.assertEqual(code, 2)
+        self._assert_refusal(self._answer(writer), ident=4, code=code_shaped)
+
+    def test_embedded_mode_raises_as_today(self) -> None:
+        with self.assertRaises(host_config.HostConfigError):
+            self._run(
+                host_config.HostConfigError("daemon_provenance_conflict"),
+                [self._request(7)],
+                mode="--embedded",
+            )
 
 
 if __name__ == "__main__":
