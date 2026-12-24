@@ -107,14 +107,14 @@ In a clean PowerShell the `.\` prefix is required; `dayz-mcp` or `dayz-mcp.exe` 
 
 Each version has its own venv (`%USERPROFILE%\dayz-mcp\venv-<version>`), so the earlier one stays as it was. An agent that is connected to dayz-mcp cannot finish its own update: its own client has to be closed. Prepare block 2 from "## Commands" above with the person's folders filled in, give it to the person with these steps, and let them run it in a normal PowerShell window.
 
-1. **The mod first.** Steam updates the Workshop item by itself. If the earlier installation used `--item` with the folder of a release zip, put the folder of the new zip in its place. `halves_mismatch` names the half that is behind (`direction: item_behind` is the mod; `item_ahead` is the wheel).
-2. **Close DayZ and every client that has dayz-mcp** (Claude Code, Codex), then wait until the daemon has ended. This PowerShell lists it (two processes: the venv's python and its child), and an empty answer means it has ended:
+1. **The mod first.** Steam updates the Workshop item by itself. If the earlier installation used `--item` with the folder of a release zip, put the folder of the new zip in its place; close DayZ first if you replace it in place, because a running DayZ locks `Addons\DayZ_MCP.pbo`. `halves_mismatch` names the half that is behind (`direction: item_behind` is the mod; `item_ahead` is the wheel).
+2. **Close DayZ and every client that has dayz-mcp** (Claude Code, Codex), then wait until the daemon has ended. This PowerShell lists it (two processes: the venv's python and its child, and `-m dayz_mcp --daemon` is passed together by the daemon's own argv), and an empty answer means it has ended:
 
    ```powershell
-   Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" | Where-Object CommandLine -match 'dayz_mcp.*--daemon' | Select-Object ProcessId, CreationDate
+   Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" | Where-Object CommandLine -match '-m dayz_mcp --daemon' | Format-List ProcessId, CommandLine
    ```
 
-   It ends by itself after 30 minutes without use (`idle_timeout_s`, 1800 s by default). To end it sooner, do this only with no DayZ of dayz-mcp open, then run:
+   It ends by itself after 30 minutes without use (`idle_timeout_s`, 1800 s by default). To end it sooner, do this only with no DayZ of dayz-mcp open: read the command line of each process it lists first (`--port` and `--instance` say which installation it belongs to; another installation has a daemon of its own), then stop only that one:
 
    ```powershell
    Stop-Process -Id <ProcessId>,<ProcessId>

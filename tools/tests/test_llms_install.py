@@ -111,7 +111,19 @@ def _heading_anchors(rel: str) -> set[str]:
     """GitHub-style anchors of the headings in a document."""
     anchors: set[str] = set()
     seen: dict[str, int] = {}
+    fence_char: str | None = None
+    fence_len = 0
     for line in _read(rel).splitlines():
+        if fence_char is not None:
+            if _is_closing_fence(line, fence_char, fence_len):
+                fence_char = None
+                fence_len = 0
+            continue
+        fence = _FENCE_OPEN_RE.match(line)
+        if fence:
+            fence_char = fence.group(1)[0]
+            fence_len = len(fence.group(1))
+            continue
         match = _HEADING_RE.match(line)
         if not match:
             continue
@@ -1102,6 +1114,103 @@ class UpdatingFromEarlierVersionDocsTest(unittest.TestCase):
                     f"setup_cmd.py no longer knows the error code {code}",
                 )
 
+    def test_llms_section_daemon_listing_prints_the_command_line_it_matches(self) -> None:
+        section = self._llms_section()
+        contract = _read("tools/dayz_mcp/daemon_contract.py")
+        argv = contract[contract.index("def build_daemon_argv") :]
+        positions = [
+            argv.index(token) for token in ('"-m"', '"dayz_mcp"', '"--daemon"')
+        ]
+        self.assertEqual(
+            positions,
+            sorted(positions),
+            "the daemon argv contract no longer passes -m dayz_mcp --daemon in order",
+        )
+        listings = [line for line in section.splitlines() if "Get-CimInstance" in line]
+        self.assertEqual(
+            len(listings),
+            1,
+            "the updating section must have one process-listing command",
+        )
+        command = listings[0]
+        self.assertIn(
+            "-m dayz_mcp --daemon",
+            command,
+            "the listing must match the contiguous daemon argv",
+        )
+        self.assertNotIn(
+            "dayz_mcp.*--daemon",
+            section,
+            "the loose 'dayz_mcp.*--daemon' regex also matches unrelated python "
+            "processes and other --client commands",
+        )
+        self.assertRegex(
+            command,
+            r"\|\s*(Format-List|Select-Object)[^|]*\bCommandLine\b",
+            "the listing must print CommandLine so the reader can see which "
+            "process and --instance each row is",
+        )
+        self.assertIn(
+            "command line",
+            section.casefold(),
+            "the section must tell the reader to read each command line before "
+            "stopping it",
+        )
+
+    def test_install_updating_launcher_errors_are_the_ones_the_loader_raises(self) -> None:
+        section = self._install_section()
+        loader = _read("tools/dayz_mcp/native_bundle.py")
+        tool = _read("tools/dayz_mcp/dayz_test_tool.py")
+        self.assertIn(
+            '_EXTERNAL_DRIFT = "invalid_native_launcher_bundle__external_drift"', tool
+        )
+        self.assertIn("invalid_native_launcher_bundle__{first['key']}", loader)
+        for name in ("src/app_main.py", "src/launcher.cpp"):
+            self.assertIn(name, loader)
+        for token in (
+            "invalid_native_launcher_bundle__external_drift",
+            "launcher_renew",
+            "invalid_native_launcher_bundle__<pin_key>",
+            "invalid_native_launcher_bundle",
+            "src/app_main.py",
+            "src/launcher.cpp",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(
+                    token,
+                    section,
+                    f"docs/INSTALL.md '## Updating' does not name {token}",
+                )
+        for module in (
+            "dayz_test_readiness.py",
+            "dayz_test_request.py",
+            "dayz_test_worker.py",
+            "native_broker_protocol.py",
+        ):
+            with self.subTest(module=module):
+                self.assertIn(module, loader)
+                self.assertIn(
+                    module,
+                    section,
+                    "docs/INSTALL.md '## Updating' does not name the pinned "
+                    f"module {module}",
+                )
+        refused = [
+            line for line in section.splitlines() if "launcher_renewal_refused" in line
+        ]
+        self.assertTrue(
+            refused,
+            "docs/INSTALL.md '## Updating' does not mention "
+            "launcher_renewal_refused_<reason>",
+        )
+        for line in refused:
+            self.assertIn(
+                "external",
+                line.casefold(),
+                "launcher_renewal_refused_<reason> is only the answer when a "
+                "sealed external drifted: state that on the same line",
+            )
+
     def test_llms_section_links_removed_tools_to_the_changelog(self) -> None:
         section = self._llms_section()
         self.assertIn("CHANGELOG.md#removed-breaking", section)
@@ -1114,7 +1223,7 @@ class UpdatingFromEarlierVersionDocsTest(unittest.TestCase):
     def test_readme_and_install_links_to_the_updating_section_resolve(self) -> None:
         anchor = "updating-from-an-earlier-version"
         self.assertIn(anchor, _heading_anchors("llms-install.md"))
-        for doc_name in ("README.md", "docs/INSTALL.md"):
+        for doc_name in ("README.md", "QUICKSTART.md", "docs/INSTALL.md"):
             with self.subTest(doc=doc_name):
                 self.assertIn(
                     f"llms-install.md#{anchor}",

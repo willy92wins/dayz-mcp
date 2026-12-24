@@ -397,21 +397,22 @@ The wheel install: follow "Updating from an earlier version" in
 
 The clone: after `git pull`, do these again:
 
-- **`tools\.venv-mcp`.** From `tools`, `.\install-mcp.ps1` reuses the existing
-  venv, reinstalls the pinned `requirements-mcp.txt` and the package
-  (`pip install -e`), reinstalls the knowledge pack unless `-SkipKnowledgePack`,
-  and keeps the existing keyfile. With `-Register`, an existing registration
-  stops it; re-register with `python tools/install_mcp.py --register` from the
-  repository root, or pass `-ReplaceExistingRegistration`.
-- **The addon.** `.\pack-addon.ps1 -ModName DayZ_MCP` packs the git-tracked
-  `addon/` of `-Ref` (default `HEAD`) again.
-- **The built launcher.** When its sources change, `launcher_renew` reports the
-  refusal and `dayz_test_run` answers `launcher_renewal_refused_<reason>`.
-  Rebuild and replace from `tools`:
-  `python build_native_launcher.py --offline --verify-reproducible`, then
-  `python -m dayz_mcp.launcher_registry_update replace-dayz-test-v1 --expected-sha256 <sha256 of tools/approved-launchers.json>`.
-- **The client session.** Reopen it: a live session keeps the tool code it
-  started with.
+- **`tools\.venv-mcp`.** From `tools`, `.\install-mcp.ps1` reuses the existing venv, reinstalls the pinned `requirements-mcp.txt` and the package
+  (`pip install -e`) and keeps the keyfile. It runs the knowledge pack (`git pull --ff-only` on an existing folder; `--sync` for `~/.agents/skills` only
+  with `-Register` and no `-Instance`) unless `-SkipKnowledgePack`. With `-Register`, an existing registration stops it: re-register with `python tools/install_mcp.py --register`
+  from the repository root, or pass `-ReplaceExistingRegistration`.
+- **The addon.** `.\pack-addon.ps1 -ModName DayZ_MCP` packs the git-tracked `addon/` of `-Ref` (default `HEAD`) again.
+- **The built launcher.** `dayz_test_run` renews by itself only when Steam drifted a sealed external (`invalid_native_launcher_bundle__external_drift`):
+  if `launcher_renew` then refuses that external drift, it answers `launcher_renewal_refused_<reason>`. A changed pinned module (`dayz_test_readiness.py`,
+  `dayz_test_request.py`, `dayz_test_worker.py`, `native_broker_protocol.py`) fails as `invalid_native_launcher_bundle__<pin_key>`, and a changed `src/app_main.py`
+  or `src/launcher.cpp` as `invalid_native_launcher_bundle`; the other packaged modules, `build_native_launcher.py` and `dependency-lock.json` are
+  not compared on load, so the old bundle keeps running until you rebuild and replace it. From `tools`, rebuild with
+  `.\.venv-mcp\Scripts\python.exe relock_toolchain.py` first if `dependency-lock.json` changed (drop `--offline` once if the pinned CPython did), then
+  `.\.venv-mcp\Scripts\python.exe build_native_launcher.py --offline --verify-reproducible`, then
+  `.\.venv-mcp\Scripts\python.exe -m dayz_mcp.launcher_registry_update replace-dayz-test-v1 --expected-sha256 <sha256 of tools/approved-launchers.json>`.
+- **The client session.** Reopen it: a live session keeps the tool code it started with, and a running `--daemon` keeps the pre-pull daemon code
+  until its idle timeout or until you stop it; while it runs, registering again with `python tools/install_mcp.py --register` fails with
+  `runs_backup_gate_failed`.
 
 ## Tests
 

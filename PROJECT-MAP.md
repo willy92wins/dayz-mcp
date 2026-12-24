@@ -111,7 +111,7 @@ Documentos `.md` de la raíz; el mapa se excluye del inventario para evitar auto
 - `QUICKSTART.md` - 15 KB, touched 2026-12-24 (UTC)
 - `README.md` - 8 KB, touched 2026-12-24 (UTC)
 - `docs/README.md` - 2 KB, touched 2026-12-17 (UTC)
-- `docs/INSTALL.md` - 25 KB, touched 2026-12-24 (UTC)
+- `docs/INSTALL.md` - 26 KB, touched 2026-12-24 (UTC)
 - `docs/TOOLS.md` - 12 KB, touched 2026-12-11 (UTC)
 - `docs/HOW-IT-WORKS.md` - 3 KB, touched 2026-12-11 (UTC)
 - `docs/LIMITS.md` - 10 KB, touched 2026-12-11 (UTC)
