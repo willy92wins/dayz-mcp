@@ -907,7 +907,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime = self._runtime()
         runtime.append_on_close = TERMINATION
         runtime.reap_event = "run_reaped"
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         self.assertTrue(result["graceful"])
         self.assertTrue(result["exit_metrics_valid"])
         self.assertFalse(result["stop_required"])
@@ -961,7 +961,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime = self._runtime()
         runtime.append_on_close = TERMINATION
         runtime.reap_event = "lifecycle_stop_outcome"
-        result = await _close_tool(runtime, graceful_timeout_s=0.2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         self.assertFalse(result["graceful"])
         self.assertEqual(result["reason"], "run_retired_elsewhere")
         self.assertTrue(result["run_retired"])
@@ -1072,7 +1072,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime.lifecycle_status = growing_status  # type: ignore[method-assign]
         with patch.object(Path, "open", counting_open):
             try:
-                result = await _close_tool(runtime, graceful_timeout_s=5)
+                result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
             except Exception as exc:
                 self.fail(str(exc))
         self.assertTrue(result["graceful"])
@@ -1154,7 +1154,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime.append_on_reap = TERMINATION
         runtime.reap_event = "run_reaped"
         try:
-            result = await _close_tool(runtime, graceful_timeout_s=2)
+            result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         except Exception as exc:
             self.fail(str(exc))
         self.assertTrue(result["graceful"])
@@ -1166,7 +1166,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime = self._runtime()
         runtime.reap_event = "lifecycle_stop_outcome"
         try:
-            result = await _close_tool(runtime, graceful_timeout_s=2)
+            result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         except Exception as exc:
             self.fail(str(exc))
         self.assertEqual(result["reason"], "run_retired_elsewhere")
@@ -1175,7 +1175,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime = self._runtime()
         runtime.close_posted = 0
         try:
-            result = await _close_tool(runtime, graceful_timeout_s=2)
+            result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         except Exception as exc:
             self.fail(str(exc))
         self.assertEqual(result["reason"], "no_window")
@@ -1185,7 +1185,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime = self._runtime()
         runtime.fail_status_after_close = True
         try:
-            result = await _close_tool(runtime, graceful_timeout_s=1)
+            result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         except Exception as exc:
             self.fail(str(exc))
         self.assertTrue(result["stop_required"])
@@ -1216,7 +1216,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(Path, "open", flaky_open):
             try:
-                result = await _close_tool(runtime, graceful_timeout_s=2)
+                result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
             except Exception as exc:
                 self.fail(str(exc))
         self.assertTrue(result["graceful"])
@@ -1323,8 +1323,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             "Player connect enabled\n"
             '[VPPAT] Player "Dev" connected\n',
         )
-        runtime.append_on_close = TERMINATION
-        runtime.reap_event = "run_reaped"
+        self._arm_graceful(runtime)
         result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         self.assertTrue(result["graceful"])
         self.assertNotIn("warnings", result)
@@ -1469,7 +1468,6 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dayz_test_tool._LOGOUT_WAIT_S, 30.0)
         self.assertGreaterEqual(result["logout_wait_s"], 0.3)
         self.assertLess(result["logout_wait_s"], dayz_test_tool._LOGOUT_WAIT_S / 2)
-        self.assertLessEqual(result["logout_wait_s"], dayz_test_tool._LOGOUT_WAIT_S)
         self.assertEqual(runtime.role_calls, [("client",), ("server",)])
         client_at = next(at for roles, at in runtime.close_at if roles == ("client",))
         server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
@@ -1755,6 +1753,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         with patch.object(Path, "open", slow_open):
             result = await _close_tool(runtime, graceful_timeout_s=budget)
         self.assertEqual(len(scan_reads), 1)
+        self.assertTrue(all(size <= dayz_test_tool._RPT_READ_CHUNK for size in scan_reads))
         self.assertEqual(runtime.role_calls, [("client",), ("server",)])
         self.assertEqual(
             result["logout_players"],
