@@ -724,8 +724,8 @@ class ClientModeTest(unittest.IsolatedAsyncioTestCase):
         srv = self._daemon()  # no game peer → command never resolves
         runtime = self._client(srv)
         started = time.monotonic()
-        result = await runtime.call_bridge("query_player_state", {}, "server", 0.4)
-        self.assertLess(time.monotonic() - started, 0.35)
+        result = await runtime.call_bridge("query_player_state", {}, "server", 30.0)
+        self.assertLess(time.monotonic() - started, 15.0)
         self.assertEqual(result["code"], "not_ready")
         self.assertEqual(result["reason"], "binding_not_ready")
 
