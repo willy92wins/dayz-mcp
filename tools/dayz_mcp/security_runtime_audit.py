@@ -1307,6 +1307,52 @@ _REVIEWED_BUILDERS = {
         "    \"\"\"The daemon's environment limited to what dayzmake and Proton read.\"\"\"\n"
         "    return {key: os.environ[key] for key in _BUILD_ENV_KEYS if os.environ.get(key)}\n"
     ),
+    ("dayz_mcp/windows_relay.py", "_child_argv"): (
+        '''def _child_argv(bundle: VerifiedWindowsBundle, *, lifecycle: bool) -> list[str]:
+    """The host command line: ``-I -S -c <host source> --bundle ...``."""
+    interpreter = getattr(sys, '_base_executable', '') or sys.executable
+    site_packages = Path(psutil.__file__).resolve().parent.parent
+    argv = [interpreter, '-I', '-S', '-c', bundle.host_source.decode('utf-8'), '--bundle', str(bundle.root), '--app-sha256', bundle.app_sha256, '--site-packages', str(site_packages)]
+    if lifecycle:
+        argv.append('--lifecycle-child')
+    return argv
+'''
+    ),
+    ("dayz_mcp/windows_relay.py", "_child_environment"): (
+        '''def _child_environment(extra: dict[str, str]) -> dict[str, str]:
+    if not set(extra) <= _CHILD_EXTRA_ENV_KEYS:
+        raise ValueError('child_environment_extra_key')
+    env = {'SystemRoot': os.environ['SystemRoot']}
+    env.update(extra)
+    return env
+'''
+    ),
+    ("dayz_mcp/windows_relay.py", "_worker_startupinfo"): (
+        '''def _worker_startupinfo(handle: int) -> subprocess.STARTUPINFO:
+    """Only the cancel pipe's read end is added to the inherited handles."""
+    info = subprocess.STARTUPINFO()
+    info.lpAttributeList = {'handle_list': [handle]}
+    return info
+'''
+    ),
+    ("dayz_mcp/windows_relay.py", "_addon_argv"): (
+        '''def _addon_argv(exe: str, source: str, target: str, namespace: str, build_temp: str, include_path: str | None, clear: bool, pack_only: bool) -> str:
+    """BuildAddonCommand from launcher.cpp, composed as one command line."""
+    values = [exe, source, target, namespace, build_temp]
+    if not pack_only:
+        values.append(include_path or '')
+    if any((character == '"' or character < ' ' for value in values for character in value)):
+        raise ValueError('addon_builder_command_invalid')
+    command = f'"{exe}" "{source}" "{target}" "-prefix={namespace}" "-temp={build_temp}"'
+    if not pack_only:
+        command += f' "-include={include_path}"'
+    if clear:
+        command += ' -clear'
+    if pack_only:
+        command += ' -packonly'
+    return command
+'''
+    ),
 }
 _REVIEWED_CONSTANTS = {
     "dayz_mcp/linux_launcher.py": {
@@ -1324,7 +1370,53 @@ _REVIEWED_CONSTANTS = {
         ),
         "MARKER": "MARKER = '$PBOPREFIX$'\n",
     },
+    "dayz_mcp/windows_relay.py": {
+        "CREATE_SUSPENDED": "CREATE_SUSPENDED = 4\n",
+        "_CHILD_CREATION_FLAGS": (
+            "_CHILD_CREATION_FLAGS = subprocess.CREATE_NO_WINDOW | CREATE_SUSPENDED\n"
+        ),
+        "_CHILD_EXTRA_ENV_KEYS": (
+            "_CHILD_EXTRA_ENV_KEYS = frozenset({'TEMP', 'TMP', 'USERPROFILE',"
+            " 'DAYZ_MCP_CANCEL_HANDLE', 'DAYZ_MCP_CLIENT_ID_JSON', 'DAYZ_MCP_LEASE_TOKEN',"
+            " 'DAYZ_MCP_NORMAL_POLICY_JSON'})\n"
+        ),
+    },
 }
+
+# windows_relay.py: the relay of the Python bundle on Windows (see
+# _ProcessCreationVisitor._is_canonical_windows_relay_popen).
+_WINDOWS_RELAY_PATH = "dayz_mcp/windows_relay.py"
+_WINDOWS_RELAY_FUNCTIONS = frozenset(
+    {"_spawn_worker", "_spawn_lifecycle_child", "_spawn_addon_builder"}
+)
+_WINDOWS_POPEN_BUILDERS = {
+    _WINDOWS_RELAY_PATH: ("_child_argv", "_addon_argv", "_child_environment", "_worker_startupinfo"),
+}
+_WINDOWS_POPEN_KEYWORDS = frozenset(
+    {
+        "stdin",
+        "stdout",
+        "stderr",
+        "env",
+        "close_fds",
+        "cwd",
+        "creationflags",
+        "startupinfo",
+        "executable",
+    }
+)
+_WINDOWS_CHILD_EXTRA_ENV_KEYS = frozenset(
+    {
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "DAYZ_MCP_CANCEL_HANDLE",
+        "DAYZ_MCP_CLIENT_ID_JSON",
+        "DAYZ_MCP_LEASE_TOKEN",
+        "DAYZ_MCP_NORMAL_POLICY_JSON",
+    }
+)
+_WINDOWS_ADDON_ARGUMENTS = 8
 
 
 def _module_bindings(module: ast.Module, name: str) -> list[ast.AST]:
@@ -1695,6 +1787,8 @@ _PROCESS_AUDIT_PATHS = frozenset(
         # Off Windows linux_compat installs it under the backend's name.
         "dayz_mcp/linux_launcher.py",
         "dayz_mcp/linux_worker_host.py",
+        # The Python launcher for Windows when no compiled launcher is approved.
+        "dayz_mcp/windows_relay.py",
     }
 )
 _PROCESS_CALLABLES = frozenset(
@@ -1760,6 +1854,7 @@ class _ProcessCreationVisitor(ast.NodeVisitor):
         self.direct_create_process_calls = 0
         self.canonical_create_flags_definitions = 0
         self.linux_relay_popen_calls: dict[str, int] = {}
+        self.windows_relay_popen_calls: dict[str, int] = {}
         self.module: ast.Module | None = None
 
     def visit_Module(self, node: ast.Module) -> None:
@@ -2167,6 +2262,133 @@ class _ProcessCreationVisitor(ast.NodeVisitor):
         self.linux_relay_popen_calls[self.function] = count
         return count == 1
 
+    def _windows_env_call_ok(
+        self, node: ast.Call, enclosing: ast.FunctionDef | ast.AsyncFunctionDef | None
+    ) -> bool:
+        env_call = self._keyword(node, "env")
+        if (
+            not isinstance(env_call, ast.Call)
+            or not self._is_name(env_call.func, "_child_environment")
+            or not _is_sole_top_level_def(self.module, "_child_environment")
+            or len(env_call.args) != 1
+            or env_call.keywords
+        ):
+            return False
+        argument = env_call.args[0]
+        if isinstance(argument, ast.Dict):
+            return all(
+                isinstance(key, ast.Constant)
+                and isinstance(key.value, str)
+                and key.value in _WINDOWS_CHILD_EXTRA_ENV_KEYS
+                for key in argument.keys
+            )
+        if isinstance(argument, ast.Name) and enclosing is not None:
+            return (
+                argument.id in self._parameters(enclosing)
+                and not self._stores_before(enclosing, argument.id, node)
+            )
+        return False
+
+    def _is_canonical_windows_relay_popen(self, node: ast.Call, resolved: str) -> bool:
+        """The Windows counterpart of the canonical CreateProcessW boundary.
+
+        Accepted: exactly one ``subprocess.Popen`` in each of the three spawn
+        functions; argv from the reviewed argv builder (the host argv for the
+        worker and the lifecycle child, the AddonBuilder command line for the
+        build); a required, reviewed ``env``; ``close_fds=True``; the suspended,
+        windowless creation flags; the private folder as ``cwd``; the pinned
+        streams; and a ``handle_list`` startup info only for the worker, whose
+        cancel handle comes from the spawn function's own parameter. Every
+        builder and every constant they read must be AST-equal to the reviewed
+        sources above.
+        """
+        if resolved != "subprocess.Popen":
+            return False
+        builders = _WINDOWS_POPEN_BUILDERS.get(self.relative_path)
+        if builders is None or self.function not in _WINDOWS_RELAY_FUNCTIONS:
+            return False
+        if (
+            len(node.args) != 1
+            or not isinstance(node.args[0], ast.Call)
+            or any(keyword.arg not in _WINDOWS_POPEN_KEYWORDS for keyword in node.keywords)
+            or any(keyword.arg is None for keyword in node.keywords)
+            or any(not _is_sole_top_level_def(self.module, name) for name in builders)
+            or not _builder_contract_ok(self.module, self.relative_path)
+        ):
+            return False
+        enclosing = self._enclosing_def()
+        if enclosing is None or not self._windows_env_call_ok(node, enclosing):
+            return False
+        parameters = self._parameters(enclosing)
+
+        def from_parameter(value: ast.AST | None) -> bool:
+            return (
+                isinstance(value, ast.Name)
+                and value.id in parameters
+                and not self._stores_before(enclosing, value.id, node)
+            )
+
+        argv_call = node.args[0]
+        startupinfo = self._keyword(node, "startupinfo")
+        executable = self._keyword(node, "executable")
+        if self.function == "_spawn_addon_builder":
+            if (
+                not self._is_name(argv_call.func, "_addon_argv")
+                or len(argv_call.args) != _WINDOWS_ADDON_ARGUMENTS
+                or argv_call.keywords
+                or not all(from_parameter(argument) for argument in argv_call.args)
+                or startupinfo is not None
+                or not self._is_name(executable, "exe")
+                or not from_parameter(executable)
+            ):
+                return False
+            streams = ("DEVNULL", None, "STDOUT")
+        else:
+            if executable is not None:
+                return False
+            lifecycle = self.function == "_spawn_lifecycle_child"
+            lifecycle_value = self._keyword(argv_call, "lifecycle")
+            if (
+                not self._is_name(argv_call.func, "_child_argv")
+                or len(argv_call.args) != 1
+                or len(argv_call.keywords) != 1
+                or not from_parameter(argv_call.args[0])
+                or not isinstance(lifecycle_value, ast.Constant)
+                or lifecycle_value.value is not lifecycle
+            ):
+                return False
+            if lifecycle:
+                if startupinfo is not None:
+                    return False
+                streams = ("PIPE", "PIPE", "DEVNULL")
+            else:
+                if not (
+                    isinstance(startupinfo, ast.Call)
+                    and self._is_name(startupinfo.func, "_worker_startupinfo")
+                    and len(startupinfo.args) == 1
+                    and not startupinfo.keywords
+                    and from_parameter(startupinfo.args[0])
+                ):
+                    return False
+                streams = ("PIPE", "PIPE", "PIPE")
+        close_fds = self._keyword(node, "close_fds")
+        if close_fds is None or not self._is_true(close_fds):
+            return False
+        if not self._is_name(self._keyword(node, "creationflags"), "_CHILD_CREATION_FLAGS"):
+            return False
+        if not from_parameter(self._keyword(node, "cwd")):
+            return False
+        for name, expected in zip(("stdin", "stdout", "stderr"), streams):
+            value = self._keyword(node, name)
+            if expected is None:
+                if not from_parameter(value):
+                    return False
+            elif not self._is_subprocess_attr(value, expected):
+                return False
+        count = self.windows_relay_popen_calls.get(self.function, 0) + 1
+        self.windows_relay_popen_calls[self.function] = count
+        return count == 1
+
     @classmethod
     def _is_canonical_create_process_call(cls, node: ast.Call) -> bool:
         return bool(
@@ -2441,7 +2663,10 @@ class _ProcessCreationVisitor(ast.NodeVisitor):
             resolved is not None
             and resolved.startswith("os.spawn")
         ):
-            if not self._is_canonical_linux_relay_popen(node, resolved):
+            if not (
+                self._is_canonical_linux_relay_popen(node, resolved)
+                or self._is_canonical_windows_relay_popen(node, resolved)
+            ):
                 self._record(node, "forbidden_python_process_surface")
         elif resolved in _DYNAMIC_PROCESS_CALLABLES and not self._is_canonical_host_dynamic(
             node, resolved

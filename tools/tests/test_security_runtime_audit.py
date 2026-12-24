@@ -1741,6 +1741,327 @@ def _create_registered_launcher(opened_launcher):
             )
             self.assertNotEqual(auditor.audit_process_creation(root), ())
 
+    @classmethod
+    def _windows_relay_builders(cls) -> str:
+        return (
+            "import os\nimport subprocess\nimport sys\nfrom pathlib import Path\nimport psutil\n"
+            + cls._extract(
+                "dayz_mcp/windows_relay.py",
+                "CREATE_SUSPENDED",
+                "_CHILD_CREATION_FLAGS",
+                "_CHILD_EXTRA_ENV_KEYS",
+                "_child_argv",
+                "_child_environment",
+                "_worker_startupinfo",
+                "_addon_argv",
+            )
+        )
+
+    _WINDOWS_WORKER_CALL = (
+        "subprocess.Popen(_child_argv(bundle, lifecycle=False),"
+        " stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,"
+        " env=_child_environment({'TEMP': temp, 'TMP': temp, 'DAYZ_MCP_CANCEL_HANDLE': str(cancel_handle)}),"
+        " close_fds=True, cwd=temp, creationflags=_CHILD_CREATION_FLAGS,"
+        " startupinfo=_worker_startupinfo(cancel_handle))"
+    )
+    _WINDOWS_LIFECYCLE_CALL = (
+        "subprocess.Popen(_child_argv(bundle, lifecycle=True),"
+        " stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,"
+        " env=_child_environment(secrets_env), close_fds=True, cwd=temp,"
+        " creationflags=_CHILD_CREATION_FLAGS)"
+    )
+    _WINDOWS_ADDON_CALL = (
+        "subprocess.Popen(_addon_argv(exe, source, target, namespace, build_temp, include_path, clear, pack_only),"
+        " executable=exe, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,"
+        " env=_child_environment({'TEMP': temp, 'TMP': temp}), close_fds=True, cwd=temp,"
+        " creationflags=_CHILD_CREATION_FLAGS)"
+    )
+
+    def _windows_relay_source(
+        self,
+        *,
+        builders: str | None = None,
+        worker: str | None = None,
+        lifecycle: str | None = None,
+        addon: str | None = None,
+        extra: str = "",
+    ) -> str:
+        return (
+            (self._windows_relay_builders() if builders is None else builders)
+            + "\ndef _spawn_worker(bundle, temp, cancel_handle):\n    return "
+            + (self._WINDOWS_WORKER_CALL if worker is None else worker)
+            + "\n\ndef _spawn_lifecycle_child(bundle, temp, secrets_env):\n    return "
+            + (self._WINDOWS_LIFECYCLE_CALL if lifecycle is None else lifecycle)
+            + "\n\ndef _spawn_addon_builder(exe, source, target, namespace, build_temp,"
+            " include_path, clear, pack_only, temp, stream):\n    return "
+            + (self._WINDOWS_ADDON_CALL if addon is None else addon)
+            + "\n"
+            + extra
+        )
+
+    def _windows_relay_findings(self, source: str) -> tuple[object, ...]:
+        auditor = self._auditor()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write(root, "dayz_mcp/windows_relay.py", source)
+            return auditor.audit_process_creation(root)
+
+    def test_windows_relay_boundary_accepts_one_reviewed_popen_per_spawn_function(self) -> None:
+        self.assertEqual(self._windows_relay_findings(self._windows_relay_source()), ())
+
+    def test_windows_relay_boundary_rejects_every_call_site_weakening(self) -> None:
+        worker = self._WINDOWS_WORKER_CALL
+        lifecycle = self._WINDOWS_LIFECYCLE_CALL
+        addon = self._WINDOWS_ADDON_CALL
+        worker_env = (
+            "env=_child_environment({'TEMP': temp, 'TMP': temp,"
+            " 'DAYZ_MCP_CANCEL_HANDLE': str(cancel_handle)}), "
+        )
+        fixtures: dict[str, dict[str, str]] = {
+            "worker_shell": {"worker": worker[:-1] + ", shell=True)"},
+            "worker_executable": {"worker": worker[:-1] + ", executable=temp)"},
+            "worker_kwargs_mapping": {"worker": worker[:-1] + ", **{'shell': True})"},
+            "worker_positional": {"worker": worker[:-1] + ", -1)"},
+            "worker_run": {"worker": worker.replace("subprocess.Popen", "subprocess.run")},
+            "worker_close_fds_false": {"worker": worker.replace("close_fds=True", "close_fds=False")},
+            "worker_stdout_devnull": {
+                "worker": worker.replace(
+                    "stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE",
+                    "stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE",
+                )
+            },
+            "worker_no_env": {"worker": worker.replace(worker_env, "")},
+            "worker_env_from_os": {
+                "worker": worker.replace(
+                    "env=_child_environment({'TEMP': temp, 'TMP': temp,"
+                    " 'DAYZ_MCP_CANCEL_HANDLE': str(cancel_handle)})",
+                    "env=_child_environment(dict(os.environ))",
+                )
+            },
+            "worker_env_foreign": {
+                "worker": worker.replace(
+                    "env=_child_environment({'TEMP': temp, 'TMP': temp,"
+                    " 'DAYZ_MCP_CANCEL_HANDLE': str(cancel_handle)})",
+                    "env=dict(os.environ)",
+                )
+            },
+            "worker_env_extra_key": {
+                "worker": worker.replace(
+                    "{'TEMP': temp, 'TMP': temp, 'DAYZ_MCP_CANCEL_HANDLE': str(cancel_handle)}",
+                    "{'TEMP': temp, 'TMP': temp, 'LD_PRELOAD': 'x'}",
+                )
+            },
+            "worker_cwd_constant": {"worker": worker.replace("cwd=temp", "cwd='/'")},
+            "worker_cwd_foreign_name": {"worker": worker.replace("cwd=temp", "cwd=build_temp")},
+            "worker_creationflags_zero": {
+                "worker": worker.replace("creationflags=_CHILD_CREATION_FLAGS", "creationflags=0")
+            },
+            "worker_creationflags_unpinned": {
+                "worker": worker.replace(
+                    "creationflags=_CHILD_CREATION_FLAGS", "creationflags=CREATE_SUSPENDED"
+                )
+            },
+            "worker_no_creationflags": {
+                "worker": worker.replace(", creationflags=_CHILD_CREATION_FLAGS", "")
+            },
+            "worker_no_startupinfo": {
+                "worker": worker.replace(", startupinfo=_worker_startupinfo(cancel_handle)", "")
+            },
+            "worker_startupinfo_none": {
+                "worker": worker.replace(
+                    "startupinfo=_worker_startupinfo(cancel_handle)", "startupinfo=None"
+                )
+            },
+            "worker_startupinfo_foreign": {
+                "worker": worker.replace(
+                    "startupinfo=_worker_startupinfo(cancel_handle)",
+                    "startupinfo=_worker_startupinfo(other)",
+                )
+            },
+            "worker_argv_lifecycle": {
+                "worker": worker.replace(
+                    "_child_argv(bundle, lifecycle=False)", "_child_argv(bundle, lifecycle=True)"
+                )
+            },
+            "worker_argv_foreign": {
+                "worker": worker.replace(
+                    "_child_argv(bundle, lifecycle=False)", "_child_argv(other, lifecycle=False)"
+                )
+            },
+            "worker_argv_no_keyword": {
+                "worker": worker.replace(
+                    "_child_argv(bundle, lifecycle=False)", "_child_argv(bundle)"
+                )
+            },
+            "worker_argv_other_builder": {
+                "worker": worker.replace("_child_argv(bundle,", "_other_argv(bundle,")
+            },
+            "worker_second_popen": {"worker": "None\n    " + worker + "\n    " + worker},
+            "second_function": {
+                "extra": "\ndef _elsewhere(bundle, temp, cancel_handle):\n    return " + worker + "\n"
+            },
+            "lifecycle_close_fds_false": {
+                "lifecycle": lifecycle.replace("close_fds=True", "close_fds=False")
+            },
+            "lifecycle_startupinfo": {
+                "lifecycle": lifecycle[:-1] + ", startupinfo=_worker_startupinfo(bundle))"
+            },
+            "lifecycle_argv_not_child": {
+                "lifecycle": lifecycle.replace(
+                    "_child_argv(bundle, lifecycle=True)", "_child_argv(bundle, lifecycle=False)"
+                )
+            },
+            "lifecycle_env_foreign_key": {
+                "lifecycle": lifecycle.replace(
+                    "env=_child_environment(secrets_env)",
+                    "env=_child_environment({'TEMP': temp, 'TMP': temp, 'LD_PRELOAD': 'x'})",
+                )
+            },
+            "lifecycle_cwd_constant": {"lifecycle": lifecycle.replace("cwd=temp", "cwd='/'" )},
+            "lifecycle_stdout_devnull": {
+                "lifecycle": lifecycle.replace(
+                    "stdout=subprocess.PIPE, stderr=subprocess.DEVNULL",
+                    "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL",
+                )
+            },
+            "addon_stdin_pipe": {
+                "addon": addon.replace("stdin=subprocess.DEVNULL", "stdin=subprocess.PIPE")
+            },
+            "addon_stdout_pipe": {
+                "addon": addon.replace("stdout=stream", "stdout=subprocess.PIPE")
+            },
+            "addon_env_foreign": {
+                "addon": addon.replace(
+                    "env=_child_environment({'TEMP': temp, 'TMP': temp})", "env=os.environ"
+                )
+            },
+            "addon_argv_seven": {
+                "addon": addon.replace(
+                    "_addon_argv(exe, source, target, namespace, build_temp, include_path, clear, pack_only)",
+                    "_addon_argv(exe, source, target, namespace, build_temp, include_path, clear)",
+                )
+            },
+            "addon_argv_constant": {
+                "addon": addon.replace(
+                    "include_path, clear, pack_only)",
+                    "include_path, clear, False)",
+                )
+            },
+            "addon_argv_keyword": {
+                "addon": addon.replace("clear, pack_only)", "clear, pack_only=pack_only)")
+            },
+            "addon_startupinfo": {
+                "addon": addon[:-1] + ", startupinfo=_worker_startupinfo(temp))"
+            },
+            "addon_executable_foreign": {"addon": addon.replace("executable=exe", "executable=temp")},
+            "addon_no_executable": {"addon": addon.replace("executable=exe, ", "")},
+        }
+        canonical = self._windows_relay_source()
+        for label, overrides in fixtures.items():
+            with self.subTest(label=label):
+                source = self._windows_relay_source(**overrides)
+                self.assertNotEqual(source, canonical, label)
+                self.assertNotEqual(self._windows_relay_findings(source), (), label)
+
+    def test_windows_relay_boundary_pins_builders_and_constants(self) -> None:
+        base = self._windows_relay_builders()
+
+        def swapped(name: str, updated: str) -> str:
+            original = self._extract("dayz_mcp/windows_relay.py", name)
+            self.assertNotEqual(updated, original, name)
+            self.assertIn(original, base)
+            return base.replace(original, updated)
+
+        child_argv = self._extract("dayz_mcp/windows_relay.py", "_child_argv")
+        child_environment = self._extract("dayz_mcp/windows_relay.py", "_child_environment")
+        startupinfo = self._extract("dayz_mcp/windows_relay.py", "_worker_startupinfo")
+        addon_argv = self._extract("dayz_mcp/windows_relay.py", "_addon_argv")
+        cases: dict[str, tuple[str, str]] = {
+            "free_child_argv": (
+                "_child_argv",
+                "def _child_argv(bundle, *, lifecycle):\n    return ['unapproved']\n",
+            ),
+            "child_argv_without_site_flag": (
+                "_child_argv",
+                child_argv.replace('"-S"', '"-B"'),
+            ),
+            "environment_from_os": (
+                "_child_environment",
+                "def _child_environment(extra: dict[str, str]) -> dict[str, str]:\n"
+                "    return dict(os.environ)\n",
+            ),
+            "environment_systemroot_key": (
+                "_child_environment",
+                child_environment.replace('"SystemRoot": os.environ["SystemRoot"]', '"PATH": os.environ["SystemRoot"]'),
+            ),
+            "startupinfo_without_handle_list": (
+                "_worker_startupinfo",
+                "def _worker_startupinfo(handle: int) -> subprocess.STARTUPINFO:\n"
+                "    info = subprocess.STARTUPINFO()\n"
+                "    return info\n",
+            ),
+            "startupinfo_extra_attribute": (
+                "_worker_startupinfo",
+                startupinfo.replace(
+                    '{"handle_list": [handle]}', '{"handle_list": [handle], "parent": []}'
+                ),
+            ),
+            "addon_command_free": (
+                "_addon_argv",
+                "def _addon_argv(exe, source, target, namespace, build_temp, include_path,"
+                " clear, pack_only):\n    return exe\n",
+            ),
+            "addon_command_flag_order": (
+                "_addon_argv",
+                addon_argv.replace('command += " -clear"', 'command += "  -clear"'),
+            ),
+            "addon_command_drops_quote_check": (
+                "_addon_argv",
+                addon_argv.replace("if any(", "if False and any("),
+            ),
+            "creation_flags_drop_no_window": (
+                "_CHILD_CREATION_FLAGS",
+                "_CHILD_CREATION_FLAGS = CREATE_SUSPENDED\n",
+            ),
+            "creation_flags_drop_suspended": (
+                "_CHILD_CREATION_FLAGS",
+                "_CHILD_CREATION_FLAGS = subprocess.CREATE_NO_WINDOW\n",
+            ),
+            "create_suspended_changed": ("CREATE_SUSPENDED", "CREATE_SUSPENDED = 0\n"),
+        }
+        for label, (name, updated) in cases.items():
+            with self.subTest(label=label):
+                builders = swapped(name, updated)
+                self.assertNotEqual(builders, base, label)
+                self.assertNotEqual(
+                    self._windows_relay_findings(self._windows_relay_source(builders=builders)),
+                    (),
+                    label,
+                )
+        extra_builders = {
+            "child_env_keys_widened": base.replace(
+                self._extract("dayz_mcp/windows_relay.py", "_CHILD_EXTRA_ENV_KEYS"),
+                "_CHILD_EXTRA_ENV_KEYS = frozenset({'LD_PRELOAD', 'TEMP', 'TMP',"
+                " 'USERPROFILE', 'DAYZ_MCP_CANCEL_HANDLE', 'DAYZ_MCP_CLIENT_ID_JSON',"
+                " 'DAYZ_MCP_LEASE_TOKEN', 'DAYZ_MCP_NORMAL_POLICY_JSON'})\n",
+            ),
+            "child_env_keys_augassign": base
+            + '\n_CHILD_EXTRA_ENV_KEYS |= frozenset({"LD_PRELOAD"})\n',
+            "startupinfo_missing": base.replace("def _worker_startupinfo", "def _other_startupinfo"),
+            "child_argv_rebound": base
+            + "\n_child_argv = lambda bundle, lifecycle: ['unapproved']\n",
+            "creation_flags_rebound": base
+            + "\n_CHILD_CREATION_FLAGS = subprocess.CREATE_NO_WINDOW\n",
+        }
+        for label, builders in extra_builders.items():
+            with self.subTest(label=label):
+                self.assertNotEqual(builders, base, label)
+                self.assertNotEqual(
+                    self._windows_relay_findings(self._windows_relay_source(builders=builders)),
+                    (),
+                    label,
+                )
+
     def test_process_auditor_rejects_alias_getattr_and_dynamic_lookup(self) -> None:
         auditor = self._auditor()
         bodies = {
