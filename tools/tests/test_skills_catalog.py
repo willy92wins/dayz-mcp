@@ -24,6 +24,7 @@ from mcp.types import JSONRPCMessage
 
 from dayz_mcp import dual_era, server, skills_catalog
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -298,6 +299,7 @@ class LegacyFallbackTest(unittest.IsolatedAsyncioTestCase):
         )
 
 
+@real_tool_models
 class ShippedSkillsTest(unittest.IsolatedAsyncioTestCase):
     SKILL_URI = "skill://dayz-test-run/SKILL.md"
 

@@ -31,8 +31,10 @@ from dayz_mcp.server import ServerConfig, ToolError, build_app
 from dayz_mcp.tool_catalog import _INITIAL_CATALOG_NAMES, _compact_description
 from tests.mcp_helpers import _content_json
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 
+@real_tool_models
 class PublishedDescriptionCaveatsTest(unittest.TestCase):
     """449e/d490 wording on the post-build_app published metadata."""
 

@@ -10,12 +10,14 @@ from dayz_mcp.effective_schema import (
     resolve_effective_schemas,
 )
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 
 def _param(required: bool, enum=None):
     return {"required": required, "default": None, "type": "string", "enum": enum}
 
 
+@real_tool_models
 class EffectiveSchemaTests(unittest.TestCase):
     def test_scene_raycast_exposes_from_not_from_pos(self) -> None:
         schemas = resolve_effective_schemas()

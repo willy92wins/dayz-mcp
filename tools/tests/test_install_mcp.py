@@ -50,6 +50,7 @@ from install_mcp import (
     register_transaction,
 )
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 
 def _short_path_name(path: Path) -> str | None:
@@ -2284,6 +2285,7 @@ class PublicBoundaryPinLocalTest(unittest.TestCase):
         self.assertNotIn("reports\\security", gate_source)
 
 
+@real_tool_models
 class PublicToolCountDocsTest(unittest.TestCase):
     @slow_test
     def test_readme_tool_count_matches_instantiated_app(self) -> None:

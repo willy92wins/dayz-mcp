@@ -22,6 +22,7 @@ from dayz_mcp.server import ServerConfig, build_app
 from dayz_mcp.session_coordination import command_requires_lease
 from tests.camera_tool_helpers import _ToolCase
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 REMOVED_TOOLS = frozenset(
     {
@@ -223,6 +224,7 @@ FOREIGN_PARAMETERS = (
 )
 
 
+@real_tool_models
 class ToolSurfaceTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
