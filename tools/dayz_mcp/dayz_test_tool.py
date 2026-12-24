@@ -2319,7 +2319,7 @@ def _bridge_status_cause(exc: BaseException) -> str:
         transport = getattr(exc, "winerror", None)
     if isinstance(transport, int) and not isinstance(transport, bool):
         return f"{name}:{transport}"
-    token = str(exc).strip()
+    token = str(exc).split(":", 1)[0].strip()
     if (
         3 <= len(token) <= 64
         and token[0].isascii()

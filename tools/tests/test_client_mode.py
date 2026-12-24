@@ -1840,6 +1840,149 @@ class ClientDaemonSpawnAgainTest(unittest.TestCase):
         self.assertEqual(spawns, [100.0])
         self.assertEqual(results, [False, False])
 
+    def _blocking_prober(self, in_poll: threading.Event, release_poll: threading.Event):
+        """A probe that parks the poller's loop probe until the test releases it."""
+        poller: list[threading.Thread] = []
+        probes = [0]
+
+        def probe(*_a, **_k):
+            if poller and threading.current_thread() is poller[0]:
+                probes[0] += 1
+                if probes[0] >= 3:
+                    in_poll.set()
+                    release_poll.wait(5.0)
+            return False
+
+        return poller, probe
+
+    def test_a_waiting_call_does_not_hold_the_lock_past_another_calls_deadline(self) -> None:
+        clock = self.Clock()
+        spawns: list[float] = []
+        in_poll = threading.Event()
+        release_poll = threading.Event()
+        poller, probe = self._blocking_prober(in_poll, release_poll)
+        runtime = self._runtime(
+            clock,
+            spawn_fn=lambda: spawns.append(clock.now()) or 4321,
+            probe_fn=probe,
+        )
+        # One launch at 100.0 uses up the budget at 101.0 and serves nothing.
+        self.assertFalse(runtime._ensure_daemon(deadline=clock.now() + 1.0))
+        self.assertEqual(spawns, [100.0])
+        self.assertAlmostEqual(clock.value, 101.0, places=6)
+        # A non-spawning waiter, inside the budget of that launch.
+        waiter_results: list[bool] = []
+
+        def wait_for_the_launch() -> None:
+            waiter_results.append(runtime._ensure_daemon(deadline=clock.now() + 10.0))
+
+        waiter = threading.Thread(target=wait_for_the_launch)
+        poller.append(waiter)
+        waiter.start()
+        self.assertTrue(in_poll.wait(5.0), "the waiter never reached its poll loop")
+        # Another call with its own short deadline arrives while it polls.
+        short_results: list[bool] = []
+
+        def short_call() -> None:
+            short_results.append(runtime._ensure_daemon(deadline=clock.now() + 0.8))
+
+        short = threading.Thread(target=short_call)
+        short.start()
+        short.join(2.0)
+        returned_in_time = not short.is_alive()
+        clock_at_return = clock.value
+        release_poll.set()
+        waiter.join(5.0)
+        self.assertTrue(
+            returned_in_time,
+            "a waiting call held the launch lock past another call's deadline",
+        )
+        self.assertEqual(short_results, [False])
+        self.assertAlmostEqual(clock_at_return, 101.8, places=6)
+        self.assertEqual(waiter_results, [False])
+        self.assertEqual(spawns, [100.0])
+
+    def test_a_late_waiter_does_not_block_the_next_launch(self) -> None:
+        clock = self.Clock()
+        spawns: list[float] = []
+        in_poll = threading.Event()
+        release_poll = threading.Event()
+        poller, probe = self._blocking_prober(in_poll, release_poll)
+        runtime = self._runtime(
+            clock,
+            spawn_fn=lambda: spawns.append(clock.now()) or 4321,
+            probe_fn=probe,
+        )
+        self.assertFalse(runtime._ensure_daemon(deadline=clock.now() + 1.0))
+        self.assertEqual(spawns, [100.0])
+        # A non-spawning waiter enters late in that launch's budget.
+        clock.value = 109.0
+        waiter_results: list[bool] = []
+
+        def wait_late() -> None:
+            waiter_results.append(runtime._ensure_daemon(deadline=clock.now() + 10.0))
+
+        waiter = threading.Thread(target=wait_late)
+        poller.append(waiter)
+        waiter.start()
+        self.assertTrue(in_poll.wait(5.0), "the waiter never reached its poll loop")
+        # Once the budget is over, the next call launches without waiting for it.
+        clock.value = 110.5
+        later_results: list[bool] = []
+
+        def launch_now() -> None:
+            later_results.append(runtime._ensure_daemon(deadline=clock.now() + 0.5))
+
+        later = threading.Thread(target=launch_now)
+        later.start()
+        later.join(2.0)
+        launched_in_time = not later.is_alive()
+        spawns_at_return = list(spawns)
+        release_poll.set()
+        waiter.join(5.0)
+        self.assertTrue(launched_in_time, "a late waiter blocked the next launch")
+        self.assertEqual(later_results, [False])
+        self.assertEqual(spawns_at_return, [100.0, 110.5])
+        self.assertEqual(waiter_results, [False])
+
+    def test_a_healthy_probe_does_not_clear_a_launch_that_started_after_it(self) -> None:
+        clock = self.Clock()
+        clock.value = 99.9
+        spawns: list[float] = []
+        first_call: list[threading.Thread] = []
+        probe_entered = threading.Event()
+        probe_may_answer = threading.Event()
+
+        def probe(*_a, **_k):
+            if first_call and threading.current_thread() is first_call[0]:
+                probe_entered.set()
+                probe_may_answer.wait(5.0)
+                return True
+            return False
+
+        runtime = self._runtime(
+            clock,
+            spawn_fn=lambda: spawns.append(clock.now()) or 4321,
+            probe_fn=probe,
+        )
+        answers: list[bool] = []
+
+        def first() -> None:
+            answers.append(runtime._ensure_daemon(deadline=clock.now() + 10.0))
+
+        thread = threading.Thread(target=first)
+        first_call.append(thread)
+        thread.start()
+        self.assertTrue(probe_entered.wait(5.0))
+        # While that probe is out, another call launches on a short deadline.
+        clock.value = 100.0
+        self.assertFalse(runtime._ensure_daemon(deadline=clock.now() + 1.0))
+        self.assertEqual(spawns, [100.0])
+        probe_may_answer.set()
+        thread.join(5.0)
+        self.assertEqual(answers, [True])
+        self.assertEqual(runtime._spawn_attempted_at, 100.0)
+
 
 class ClientDaemonMissingTextTest(unittest.IsolatedAsyncioTestCase):
     """fb-20261224-063357-ba54: one autospawn miss text, compared by its code."""

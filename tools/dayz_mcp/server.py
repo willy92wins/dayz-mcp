@@ -3261,8 +3261,9 @@ class ClientRuntime:
         if deadline is not None:
             startup_deadline = min(startup_deadline, float(deadline))
         deadline = startup_deadline
+        probed_at = self._time_fn()
         if self._daemon_healthy(deadline):
-            self._spawn_attempted_at = None
+            self._clear_spawn_mark(probed_at)
             return True
         if self._time_fn() >= deadline:
             return False
@@ -3285,18 +3286,27 @@ class ClientRuntime:
                 self._spawn_attempted_at = now
                 self._log(f"CLIENT: no daemon on 127.0.0.1:{self.port}; spawning")
                 self._spawn_fn()
-            while True:
-                remaining = deadline - self._time_fn()
-                if remaining <= 0.0:
-                    break
-                if self._daemon_healthy(deadline):
-                    self._spawn_attempted_at = None
-                    return True
-                remaining = deadline - self._time_fn()
-                if remaining <= 0.0:
-                    break
-                self._sleep_fn(min(0.1, remaining))
+        # The lock covers the launch only: each waiter polls to its own deadline.
+        while True:
+            remaining = deadline - self._time_fn()
+            if remaining <= 0.0:
+                break
+            probed_at = self._time_fn()
+            if self._daemon_healthy(deadline):
+                self._clear_spawn_mark(probed_at)
+                return True
+            remaining = deadline - self._time_fn()
+            if remaining <= 0.0:
+                break
+            self._sleep_fn(min(0.1, remaining))
         return False
+
+    def _clear_spawn_mark(self, probed_at: float) -> None:
+        """Clear the launch moment unless a launch started after the probe did."""
+        with self._spawn_lock:
+            last_spawn = getattr(self, "_spawn_attempted_at", None)
+            if last_spawn is None or last_spawn < probed_at:
+                self._spawn_attempted_at = None
 
     @staticmethod
     def _decode_body(body: str) -> dict[str, Any]:
