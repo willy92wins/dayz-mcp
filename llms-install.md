@@ -107,7 +107,7 @@ In a clean PowerShell the `.\` prefix is required; `dayz-mcp` or `dayz-mcp.exe` 
 
 Each version has its own venv (`%USERPROFILE%\dayz-mcp\venv-<version>`), so the earlier one stays as it was. An agent that is connected to dayz-mcp cannot finish its own update: its own client has to be closed. Prepare block 2 from "## Commands" above with the person's folders filled in, give it to the person with these steps, and let them run it in a normal PowerShell window.
 
-1. **The mod first.** Steam updates the Workshop item by itself. If the earlier installation used `--item` with the folder of a release zip, put the folder of the new zip in its place; close DayZ first if you replace it in place, because a running DayZ locks `Addons\DayZ_MCP.pbo`. `halves_mismatch` names the half that is behind (`direction: item_behind` is the mod; `item_ahead` is the wheel).
+1. **The mod first.** 1.6 was not on the Workshop: have the person subscribe to the item now and leave `--item` out of block 2. If they prefer the release zip, put the folder of the new zip in place of the old one and keep `--item`; close DayZ first, because a running DayZ locks `Addons\DayZ_MCP.pbo`. From 2.0 on, Steam updates the item by itself. `halves_mismatch` names the half that is behind (`direction: item_behind` is the mod; `item_ahead` is the wheel).
 2. **Close DayZ and every client that has dayz-mcp** (Claude Code, Codex), then wait until the daemon has ended. This PowerShell lists it (two processes: the venv's python and its child, and `-m dayz_mcp --daemon` is passed together by the daemon's own argv), and an empty answer means it has ended:
 
    ```powershell
@@ -120,7 +120,7 @@ Each version has its own venv (`%USERPROFILE%\dayz-mcp\venv-<version>`), so the 
    Stop-Process -Id <ProcessId>,<ProcessId>
    ```
 
-3. **Run block 2** in a normal PowerShell window, with the same options as the first time (`--port`, `--instance`, `--item` if they were used). The key, the port and both `dayz_mcp.json` files stay as they are. While anything of dayz-mcp is still running, `setup` answers exit code 2 with `runs_backup_gate_failed` and changes nothing: close it and run the block again.
+3. **Run block 2** in a normal PowerShell window, with the same `--port` and `--instance` as the first time, if they were used, and `--item` only if the mod still comes from a zip. The key, the port and both `dayz_mcp.json` files stay as they are. While anything of dayz-mcp is still running, `setup` answers exit code 2 with `runs_backup_gate_failed` and changes nothing: close it and run the block again.
 4. **Open the client, call `session_status`, and run doctor**, as in a new installation.
 5. **Removed tools.** Prompts, scripts and lists of allowed tools that name a tool removed in 2.0: "Removed (breaking)" in [CHANGELOG.md](CHANGELOG.md#removed-breaking) lists the 26 and what replaces each one.
 6. **Going back** works with nothing of dayz-mcp running: run the `setup` of the old venv with the mod of that version in its place. Delete the folder of the old venv only when the new one works.
