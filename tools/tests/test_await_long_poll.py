@@ -105,6 +105,9 @@ def _join_all(threads: list[threading.Thread], timeout_s: float) -> None:
     """Join every thread within one budget, not one budget for each."""
     deadline = time.monotonic() + timeout_s
     for thread in threads:
+        if thread.ident is None:
+            # Never started: nothing to wait for.
+            continue
         thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
@@ -486,7 +489,56 @@ class AwaitQuotaTest(unittest.TestCase):
         # session waits are still blocked when POST /result answers; the
         # HANG_GUARD_S timeouts below only guard against a hang.
         wait_timeout_s = 30.0
+        await_bodies: list[tuple[int, dict]] = []
+        await_lock = threading.Lock()
+
+        def one_await() -> None:
+            try:
+                status_code, raw = daemon.open(
+                    "GET",
+                    {"id": "999999", "wait_ms": "2000"},
+                    timeout=HANG_GUARD_S,
+                )
+                parsed = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                status_code = 0
+                parsed = {"error": repr(exc)}
+            if not isinstance(parsed, dict):
+                parsed = {"error": repr(parsed)}
+            with await_lock:
+                await_bodies.append((status_code, parsed))
+
         wait_threads: list[threading.Thread] = []
+        await_threads = [
+            threading.Thread(target=one_await) for _ in range(await_waits)
+        ]
+
+        def _stop_waiters() -> None:
+            # The session waits block on their queued tickets. Cancelling each
+            # ticket wakes its wait at once; left alone they would sit until
+            # their own timeout, which is here only a hang guard.
+            for identity, ticket in tickets:
+                coordinator.cancel(
+                    ClientIdentity.from_payload(identity), ticket
+                )
+            daemon.state.cancel_pending()
+
+        join_deadline: list[float] = []
+
+        def _join_holders() -> None:
+            # One hang-guard budget shared by the body and the cleanup, started
+            # on the first call: a thread already joined returns at once, so
+            # the cleanup never repeats a wait the body already spent.
+            if not join_deadline:
+                join_deadline.append(time.monotonic() + HANG_GUARD_S)
+            at = join_deadline[0]
+            _stop_waiters()
+            _join_all(await_threads, max(0.0, at - time.monotonic()))
+            _join_all(wait_threads, max(0.0, at - time.monotonic()))
+
+        # Registered before the first thread starts: if a wait below fails, the
+        # threads already started are still cancelled and joined.
+        self.addCleanup(_join_holders)
 
         def session_wait(identity: dict, ticket: str) -> None:
             url = (
@@ -518,52 +570,9 @@ class AwaitQuotaTest(unittest.TestCase):
             thread.start()
         self.assertTrue(entered.wait(HANG_GUARD_S), "session waits did not enter")
 
-        await_bodies: list[tuple[int, dict]] = []
-        await_lock = threading.Lock()
-
-        def one_await() -> None:
-            try:
-                status_code, raw = daemon.open(
-                    "GET",
-                    {"id": "999999", "wait_ms": "2000"},
-                    timeout=HANG_GUARD_S,
-                )
-                parsed = json.loads(raw.decode("utf-8"))
-            except Exception as exc:
-                status_code = 0
-                parsed = {"error": repr(exc)}
-            if not isinstance(parsed, dict):
-                parsed = {"error": repr(parsed)}
-            with await_lock:
-                await_bodies.append((status_code, parsed))
-
-        await_threads = [
-            threading.Thread(target=one_await) for _ in range(await_waits)
-        ]
         for thread in await_threads:
             thread.start()
 
-        def _stop_waiters() -> None:
-            # The session waits block on their queued tickets. Cancelling each
-            # ticket wakes its wait at once; left alone they would sit until
-            # their own timeout, which is here only a hang guard.
-            for identity, ticket in tickets:
-                coordinator.cancel(
-                    ClientIdentity.from_payload(identity), ticket
-                )
-            daemon.state.cancel_pending()
-
-        join_deadline = time.monotonic() + HANG_GUARD_S
-
-        def _join_holders() -> None:
-            # One hang-guard budget shared by the body and the cleanup: a
-            # thread already joined returns at once, so the cleanup never
-            # repeats a wait the body already spent.
-            _stop_waiters()
-            _join_all(await_threads, max(0.0, join_deadline - time.monotonic()))
-            _join_all(wait_threads, max(0.0, join_deadline - time.monotonic()))
-
-        self.addCleanup(_join_holders)
         overflow = await_waits - loopback.AWAIT_LONG_POLL_MAX_IN_FLIGHT
         deadline = time.monotonic() + HANG_GUARD_S
         while time.monotonic() < deadline:
@@ -625,7 +634,6 @@ class AwaitQuotaTest(unittest.TestCase):
                 if status_code == 200 and loopback.AWAIT_LONG_POLL_FIELD not in body
             )
         self.assertGreaterEqual(immediate, overflow, await_bodies)
-        _stop_waiters()
         _join_holders()
         self.assertFalse(any(thread.is_alive() for thread in await_threads))
         self.assertFalse(any(thread.is_alive() for thread in wait_threads))
@@ -742,21 +750,27 @@ class ClientPollTest(unittest.IsolatedAsyncioTestCase):
 class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        # One hang-guard budget for the whole class: a leaked slot fails every
-        # later setUp fast instead of adding HANG_GUARD_S per test.
-        cls._slot_deadline = time.monotonic() + HANG_GUARD_S
+        # One hang-guard wait budget for the whole class: what is shared is the
+        # time spent waiting for a slot, not the clock. A leaked slot spends the
+        # budget once, so every later setUp fails fast instead of adding
+        # HANG_GUARD_S per test.
+        cls._slot_budget_s = HANG_GUARD_S
 
     def setUp(self) -> None:
         # Slots are per process and a cancelled wait keeps its slot while its
         # private-pool thread is still in HTTP. Take all eight in setUp, not
         # tearDown (the addCleanup calls run after it), and give them back.
         _executor, slots = server._client_long_poll_resources()
-        deadline = type(self)._slot_deadline
+        owner = type(self)
         taken = 0
         try:
             while taken < server.AWAIT_CLIENT_LONG_POLL_SLOTS:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0 or not slots.acquire(timeout=remaining):
+                started = time.monotonic()
+                # Also with the budget spent: acquire(timeout=0.0) still takes
+                # a slot that is free.
+                got = slots.acquire(timeout=max(0.0, owner._slot_budget_s))
+                owner._slot_budget_s -= time.monotonic() - started
+                if not got:
                     raise AssertionError(
                         f"only {taken} of {server.AWAIT_CLIENT_LONG_POLL_SLOTS} "
                         "long-poll slots were free"
@@ -1398,6 +1412,10 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
         hold = threading.Event()
         boom = threading.Event()
         poll_threads: dict[str, str] = {}
+        # Filled by each held wait's own thread when its guard runs out, just
+        # before raising: the thread gives its slot back before the loop marks
+        # the task done, so task.done() would come too late.
+        gave_up: list[str] = []
         self.addCleanup(hold.set)
         self.addCleanup(boom.set)
 
@@ -1419,9 +1437,11 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
                 return 200, {"status": "done", "result": {"ok": 1, "y": 10}}
             if command_id == "1":
                 if not boom.wait(timeout=HANG_GUARD_S):
+                    gave_up.append(str(command_id))
                     raise AssertionError("id 1 was not signalled")
                 raise RuntimeError("slot")
             if not hold.wait(timeout=HANG_GUARD_S):
+                gave_up.append(str(command_id))
                 raise AssertionError(f"long poll {command_id} was not released")
             return 200, {"status": "pending"}
 
@@ -1471,6 +1491,23 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
                     timeout=HANG_GUARD_S,
                 )
             self.assertEqual(str(caught.exception), "boom")
+            with seen_lock:
+                ninth = [query for query in seen if query.get("id") == "9"]
+                gave_up_before_boom = list(gave_up)
+            self.assertTrue(ninth, seen)
+            self.assertNotIn(
+                "wait_ms",
+                ninth[0],
+                "the ninth call sent wait_ms, so it waited for a slot while "
+                f"the eight held waits still had all eight: {(gave_up_before_boom, ninth)}",
+            )
+            self.assertEqual(
+                gave_up_before_boom,
+                [],
+                "a held long poll ran out its guard before the ninth call "
+                f"answered, and its slot is the one the ninth could have used: "
+                f"{(gave_up_before_boom, ninth)}",
+            )
             boom.set()
             with self.assertRaises(RuntimeError) as slot_error:
                 await asyncio.wait_for(blockers[0], timeout=HANG_GUARD_S)
@@ -1478,8 +1515,21 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
             await runtime._await_result("camera_get", 10, "client", HANG_GUARD_S)
             with seen_lock:
                 follower = [query for query in seen if query.get("id") == "10"]
+                gave_up_after_tenth = list(gave_up)
             self.assertTrue(follower, seen)
-            self.assertIn("wait_ms", follower[0], follower)
+            self.assertIn(
+                "wait_ms",
+                follower[0],
+                "the tenth call found no slot left by the raised wait, so it "
+                f"did not release its slot: {follower}",
+            )
+            self.assertEqual(
+                gave_up_after_tenth,
+                [],
+                "a held long poll ran out its guard before the tenth call "
+                f"answered, and its slot is the one the tenth could have used: "
+                f"{(gave_up_after_tenth, follower)}",
+            )
         finally:
             hold.set()
             boom.set()
