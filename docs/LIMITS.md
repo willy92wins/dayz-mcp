@@ -41,6 +41,21 @@ travels as `?key=` (`addon/scripts/5_Mission/MCPBridge.c:231`). The listener
 binds `127.0.0.1`; there is no `0.0.0.0` mode and no remote mode
 (`product-spec.md:168`).
 
+**A test run sets aside the saved world of the mission.** The policy that
+`setup` writes points at the missions of the `DayZServer` on this machine
+(`steamapps\common\DayZServer\mpmissions`), and DayZ keeps the world of a
+mission inside its folder, in `storage_1`. When another set of mods wrote that
+world, or it is not known which one did, `dayz_test_run` renames it to
+`storage_1.modset-<date>-<seal>` before the server starts, and the answer says
+so (`storage_rotated`, `storage_backup`, `storage_reset_notice`). Nothing is
+deleted. To get a world back, with DayZ closed: give the `storage_1` of the
+test another name, rename the backup to `storage_1`, and put the backup's
+`.marker.json` in the place of `storage_1.modset.json`, or delete
+`storage_1.modset.json` when the backup has none. With that file left as it is,
+the next test would load that world as its own.
+`dayz_test_run(storage_policy="keep")` does not set the world aside: it loads
+it with the mods of the test.
+
 **`SetTimeMultiplier(0)` freezes the entire simulation**, animations included
 (`world.c:14`; `dayz-mcp-architecture.md:185-187`). Condition lighting and
 weather after seating and animations have finished, not before a pending
