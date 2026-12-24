@@ -489,6 +489,8 @@ The MCP entry on machine 1 reaches the door over SSH:
 
     ssh -T -o ServerAliveInterval=15 <user>@<machine 2> "<python> -m dayz_mcp.desktop_door connect"
 
+Log in once by hand over SSH before adding the entry: the MCP client cannot answer a password prompt or the host-key question, so that connection must use a key and run without prompts.
+
 When the package is installed, `<python> -m dayz_mcp.desktop_door connect` works from any folder. When it runs from a clone, the package folder is `tools/dayz_mcp`, so the remote command has to run with the clone's `tools` folder as its working directory (or on `PYTHONPATH`): `cd /d <clone>\tools && <python> -m dayz_mcp.desktop_door connect` under `cmd.exe` (`cd /d` because the clone can be on another drive), or `cd <clone>/tools && <python> -m dayz_mcp.desktop_door connect` in a POSIX shell. `pythonw.exe` in `$python` runs `serve` without a console window.
 
 What the door opens: a listening port on `127.0.0.1` only, on a port the system chooses, and a key file `%LOCALAPPDATA%\DayZ_MCP\desktop-door.json` that only that user can read (a restricted DACL: SYSTEM and the owner), rewritten with a new 32-byte key at every start of `serve`. Whoever can read that file can connect to that port and start that one command; it cannot choose or change the command. `connect` never prints the key and never starts anything by itself: without a reachable door, or with one that does not know the key, it prints a line starting with `desktop_door_unavailable` (start `serve` in the logged-on session of this user) and exits 69; if the connection is lost before the exit code arrives, it prints `desktop_door_lost` and exits 70.
