@@ -3302,11 +3302,19 @@ class ClientRuntime:
         return False
 
     def _clear_spawn_mark(self, probed_at: float) -> None:
-        """Clear the launch moment unless a launch started after the probe did."""
-        with self._spawn_lock:
+        """Clear the launch moment unless a launch started after the probe did.
+
+        Never waits for the lock: the holder is probing or launching, and a mark
+        left behind only makes the next call wait what is left of a budget.
+        """
+        if not self._spawn_lock.acquire(blocking=False):
+            return
+        try:
             last_spawn = getattr(self, "_spawn_attempted_at", None)
             if last_spawn is None or last_spawn < probed_at:
                 self._spawn_attempted_at = None
+        finally:
+            self._spawn_lock.release()
 
     @staticmethod
     def _decode_body(body: str) -> dict[str, Any]:

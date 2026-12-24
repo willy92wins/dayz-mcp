@@ -1983,6 +1983,53 @@ class ClientDaemonSpawnAgainTest(unittest.TestCase):
         self.assertEqual(answers, [True])
         self.assertEqual(runtime._spawn_attempted_at, 100.0)
 
+    def test_a_healthy_call_does_not_wait_for_a_running_launch(self) -> None:
+        clock = self.Clock()
+        serving = [False]
+        launching = threading.Event()
+        release_launch = threading.Event()
+
+        def spawn():
+            launching.set()
+            release_launch.wait(5.0)
+            return 4321
+
+        runtime = self._runtime(
+            clock,
+            spawn_fn=spawn,
+            probe_fn=lambda *_a, **_k: serving[0],
+        )
+        launcher_results: list[bool] = []
+        healthy_results: list[bool] = []
+
+        def launch() -> None:
+            launcher_results.append(runtime._ensure_daemon(deadline=clock.now() + 10.0))
+
+        launcher = threading.Thread(target=launch)
+        launcher.start()
+        self.assertTrue(launching.wait(5.0), "the launcher never reached its spawn")
+        # Another client has the daemon serving while this one is still launching.
+        serving[0] = True
+
+        def healthy_call() -> None:
+            healthy_results.append(runtime._ensure_daemon(deadline=clock.now() + 0.5))
+
+        healthy = threading.Thread(target=healthy_call)
+        healthy.start()
+        try:
+            healthy.join(2.0)
+            answered_while_launching = not healthy.is_alive()
+        finally:
+            release_launch.set()
+            launcher.join(5.0)
+            healthy.join(5.0)
+        self.assertTrue(
+            answered_while_launching,
+            "a healthy call waited for a launch another call was holding",
+        )
+        self.assertEqual(healthy_results, [True])
+        self.assertEqual(launcher_results, [True])
+
 
 class ClientDaemonMissingTextTest(unittest.IsolatedAsyncioTestCase):
     """fb-20261224-063357-ba54: one autospawn miss text, compared by its code."""
