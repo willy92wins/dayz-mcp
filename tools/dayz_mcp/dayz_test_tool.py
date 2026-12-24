@@ -1352,13 +1352,19 @@ _RPT_LAUNCH_STAMP_RE = re.compile(
 
 def _server_boot_script_log(rpt: Path) -> Path | None:
     """Current-launch ``script*.log`` beside ``rpt`` from ``_script_log_for_server_rpt``."""
+    stamp_match = _RPT_LAUNCH_STAMP_RE.search(rpt.stem)
+    expected = None
+    if stamp_match is not None:
+        # The launch poll asks again on every pass until the game writes this
+        # file. While it is missing the answer is None, so do not list the folder.
+        expected = f"script_{stamp_match.group(1)}.log"
+        if not os.path.exists(rpt.with_name(expected)):
+            return None
     candidate = _script_log_for_server_rpt(rpt)
     if candidate is None:
         return None
-    stamp_match = _RPT_LAUNCH_STAMP_RE.search(rpt.stem)
-    if stamp_match is not None:
-        expected = f"script_{stamp_match.group(1)}.log".casefold()
-        if candidate.name.casefold() != expected:
+    if expected is not None:
+        if candidate.name.casefold() != expected.casefold():
             return None
         return candidate
     if not candidate.name.casefold().startswith("script"):
@@ -1661,7 +1667,9 @@ async def _collect_server_boot(
                 if _past_deadline():
                     break
                 if selected_script is None:
-                    selected_script = _server_boot_script_log(selected_rpt)
+                    selected_script = await asyncio.to_thread(
+                        _server_boot_script_log, selected_rpt
+                    )
                     if _past_deadline():
                         break
                 if selected_script is None:
@@ -5494,21 +5502,21 @@ def _close_role_folder(
     return folder
 
 
-def _list_rpt_files(profiles_dir: Path) -> list[Path] | None:
-    """RPT files in a profile directory, in one ``scandir`` pass.
+def _list_files(profiles_dir: Path, suffix: str) -> list[Path] | None:
+    """Files with this lower-case suffix in a profile directory, in one pass.
 
     The suffix is checked before asking the disk: a profile directory holds
-    thousands of files that are not RPT, and ``Path.is_file`` issues a fresh
-    status call per entry while ``DirEntry.is_file`` reuses the directory
-    listing on Windows. An entry that cannot be read is skipped, and a folder
-    that cannot be listed returns ``None``.
+    thousands of other files, and ``Path.is_file`` issues a fresh status call
+    per entry while ``DirEntry.is_file`` reuses the directory listing on
+    Windows. An entry that cannot be read is skipped, and a folder that cannot
+    be listed returns ``None``.
     """
     found: list[Path] = []
     try:
         with os.scandir(profiles_dir) as scan:
             for entry in scan:
                 item = profiles_dir / entry.name
-                if item.suffix.casefold() != ".rpt":
+                if item.suffix.casefold() != suffix:
                     continue
                 try:
                     if not entry.is_file():
@@ -5519,6 +5527,23 @@ def _list_rpt_files(profiles_dir: Path) -> list[Path] | None:
     except OSError:
         return None
     return found
+
+
+def _list_rpt_files(profiles_dir: Path) -> list[Path] | None:
+    """RPT files in a profile directory."""
+    return _list_files(profiles_dir, ".rpt")
+
+
+def _list_script_logs(profiles_dir: Path) -> list[Path] | None:
+    """Files `_script_log_for_server_rpt` can return: ``.log``, not ``crash*``.
+
+    `_logout_boundary` takes the same list, so it cannot leave out a file that
+    the close reads later.
+    """
+    logs = _list_files(profiles_dir, ".log")
+    if logs is None:
+        return None
+    return [item for item in logs if not item.name.casefold().startswith("crash")]
 
 
 def _newest_rpt(profiles_dir: Path) -> Path | None:
@@ -5690,30 +5715,30 @@ def _script_log_for_server_rpt(rpt: Path) -> Path | None:
         floor = rpt.stat().st_ctime - 2.0
     except OSError:
         return None
-    try:
-        files = [item for item in rpt.parent.iterdir() if item.is_file()]
-    except OSError:
+    logs = _list_script_logs(rpt.parent)
+    if logs is None:
         return None
-    current: list[tuple[float, Path]] = []
-    for item in files:
-        if item.suffix.casefold() != ".log":
-            continue
-        if item.name.casefold().startswith("crash"):
-            continue
-        try:
-            mtime = item.stat().st_mtime
-        except OSError:
-            continue
-        if mtime < floor:
-            continue
-        current.append((mtime, item))
-    if not current:
-        return None
-    scripts = [
-        pair for pair in current if pair[1].name.casefold().startswith("script")
-    ]
-    pool = scripts or current
-    return max(pool, key=lambda pair: pair[0])[1]
+    scripts: list[Path] = []
+    others: list[Path] = []
+    for item in logs:
+        if item.name.casefold().startswith("script"):
+            scripts.append(item)
+        else:
+            others.append(item)
+    for pool in (scripts, others):
+        current: list[tuple[float, Path]] = []
+        for item in pool:
+            try:
+                # Not ``DirEntry.stat``: for a log that is still open, Windows
+                # lists its creation date and 0 bytes.
+                mtime = item.stat().st_mtime
+            except OSError:
+                continue
+            if mtime >= floor:
+                current.append((mtime, item))
+        if current:
+            return max(current, key=lambda pair: pair[0])[1]
+    return None
 
 
 def _player_state_warnings(server_rpt: Path) -> list[str]:
@@ -5764,7 +5789,8 @@ def _logout_id(plain_id: str) -> str:
 class _LogoutBoundary:
     """Byte sizes taken before the client close. A later line is verifiable
     only at or past that size on the same file, or in a file the directory
-    listing did not contain yet.
+    listing did not contain yet. Holds the files the close can read: the
+    server RPT and the logs of `_list_script_logs`.
     """
 
     files: dict[str, tuple[int, int]]
@@ -5772,31 +5798,23 @@ class _LogoutBoundary:
 
 
 def _logout_boundary(server_rpt: Path | None) -> _LogoutBoundary:
-    files: dict[str, tuple[int, int]] = {}
     if server_rpt is None:
-        return _LogoutBoundary(files, False)
-    listed = False
-    try:
-        entries = list(server_rpt.parent.iterdir())
-        listed = True
-    except OSError:
-        entries = []
-    for item in entries:
+        return _LogoutBoundary({}, False)
+    files: dict[str, tuple[int, int]] = {}
+    logs = _list_script_logs(server_rpt.parent)
+    listed = logs is not None
+    for item in logs or ():
         try:
-            if not item.is_file():
-                continue
             stat = item.stat()
         except OSError:
             continue
         files[str(item)] = (int(stat.st_ino), int(stat.st_size))
-    key = str(server_rpt)
-    if key not in files:
-        try:
-            stat = server_rpt.stat()
-        except OSError:
-            pass
-        else:
-            files[key] = (int(stat.st_ino), int(stat.st_size))
+    try:
+        stat = server_rpt.stat()
+    except OSError:
+        pass
+    else:
+        files[str(server_rpt)] = (int(stat.st_ino), int(stat.st_size))
     return _LogoutBoundary(files, listed)
 
 
@@ -6077,7 +6095,10 @@ async def _wait_for_connected_logouts(
     def _elapsed() -> float:
         return max(0.0, time.monotonic() - started)
 
-    if not watch.consume_tree(server_rpt, deadline) or watch.unverified:
+    if (
+        not await asyncio.to_thread(watch.consume_tree, server_rpt, deadline)
+        or watch.unverified
+    ):
         return watch.rows(), _elapsed(), True
     rows = watch.rows()
     if not rows or not wait:
@@ -6090,7 +6111,10 @@ async def _wait_for_connected_logouts(
         if remaining <= 0.0:
             return rows, _elapsed(), True
         await asyncio.sleep(min(_CLOSE_POLL_S, remaining))
-        if not watch.consume_tree(server_rpt, deadline) or watch.unverified:
+        if (
+            not await asyncio.to_thread(watch.consume_tree, server_rpt, deadline)
+            or watch.unverified
+        ):
             return watch.rows(), _elapsed(), True
 
 
@@ -6392,7 +6416,7 @@ async def execute_dayz_test_close(
         close_roles = getattr(runtime, "lifecycle_close_roles", None)
         server_watch = watches.get("server")
         server_rpt = None if server_watch is None else Path(server_watch.path)
-        boundary = _logout_boundary(server_rpt)
+        boundary = await asyncio.to_thread(_logout_boundary, server_rpt)
         client_close = await _checked_role_close(close_roles, run_id, ["client"])
         client_row = _close_role_row(client_close, "client")
         players, logout_wait_s, timed_out = await _wait_for_connected_logouts(
@@ -6607,7 +6631,9 @@ async def execute_dayz_test_close(
     elif graceful:
         server_watch = watches.get("server")
         if server_watch is not None:
-            warnings = _player_state_warnings(Path(server_watch.path))
+            warnings = await asyncio.to_thread(
+                _player_state_warnings, Path(server_watch.path)
+            )
             if warnings:
                 payload["warnings"] = warnings
     return _whitelist_close_result(payload)

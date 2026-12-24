@@ -1558,7 +1558,8 @@ class UiMenuToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(second.args[1], wire)
                 self.assertEqual(second.args[2], "client")
                 self.assertGreater(second.args[3], 0.0)
-                self.assertLessEqual(second.args[3], expected_timeout)
+                # (now + budget) - now can round a hair above the budget.
+                self.assertLessEqual(second.args[3], expected_timeout + 1e-6)
 
     async def test_ui_menu_set_bad_args_never_reach_the_bridge(self) -> None:
         # Through the public entry (app.call_tool), not tool.fn: the
