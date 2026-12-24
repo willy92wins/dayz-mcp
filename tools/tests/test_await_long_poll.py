@@ -726,6 +726,36 @@ class ClientPollTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        # Slots are per process and a cancelled wait keeps its slot while its
+        # private-pool thread is still in HTTP. Take all eight in setUp, not
+        # tearDown (the addCleanup calls run after it), and give them back.
+        _executor, slots = server._client_long_poll_resources()
+        deadline = time.monotonic() + HANG_GUARD_S
+        taken = 0
+        try:
+            while taken < server.AWAIT_CLIENT_LONG_POLL_SLOTS:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0 or not slots.acquire(timeout=remaining):
+                    raise AssertionError(
+                        f"only {taken} of {server.AWAIT_CLIENT_LONG_POLL_SLOTS} "
+                        "long-poll slots were free"
+                    )
+                taken += 1
+        finally:
+            for _index in range(taken):
+                slots.release()
+
+    def _assert_not_default_executor(self, threads: dict[str, str]) -> None:
+        # The test's default executor names its threads default-executor_N, so
+        # a long poll that fell back to it is visible by name.
+        on_default = {
+            command_id: name
+            for command_id, name in threads.items()
+            if name.startswith("default-executor")
+        }
+        self.assertEqual(on_default, {}, threads)
+
     @slow_test
     async def test_budget_expiry_stays_timeout_waiting(self) -> None:
         from dayz_mcp import accredited_daemon_transport as transport
@@ -1204,10 +1234,9 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
 
     @slow_test
     async def test_eight_long_polls_do_not_block_the_ninth_result(self) -> None:
-        # Sol r4 F-08: the default executor is fixed at 8 threads here, so the
-        # result does not depend on the host CPU count. Eight long-polls fill
-        # that executor on 3bfd5fc and the ninth, whose result is already
-        # stored, does not return while they are in flight.
+        # Sol r4 F-08: the eight long polls of a client sit on their own pool,
+        # not on the default executor. The test holds all eight in flight
+        # before asking for the ninth, whose result is already stored.
         import concurrent.futures
 
         from dayz_mcp import accredited_daemon_transport as transport
@@ -1224,17 +1253,11 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(close_once)
         _host, port = daemon.httpd.server_address
         ids = [daemon.enqueue() for _ in range(9)]
-        started = {"n": 0}
-        started_lock = threading.Lock()
-        loop = asyncio.get_running_loop()
-        # A blocker hop sleeps on the daemon for wait_ms: a ninth wait that
-        # sends its request only after one of them returned was queued behind
-        # it, which is the regression this test is for.
         blocker_ids = {str(command_id) for command_id in ids[:8]}
-        ninth_id = str(ids[8])
-        hop_returns: list[float] = []
-        ninth_starts: list[float] = []
-        hop_returned = asyncio.Event()
+        held = threading.Event()
+        held_threads: dict[str, str] = {}
+        held_lock = threading.Lock()
+        self.addCleanup(held.set)
 
         def request_with_refresh(
             *,
@@ -1246,12 +1269,15 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
             deadline,
             **_kwargs,
         ):
-            if path == "/await":
-                with started_lock:
-                    started["n"] += 1
-                    if str(query.get("id")) == ninth_id:
-                        ninth_starts.append(time.monotonic())
-            response = transport.verified_daemon_http_request(
+            command_id = str(query.get("id"))
+            if path == "/await" and command_id in blocker_ids:
+                with held_lock:
+                    held_threads[command_id] = threading.current_thread().name
+                if not held.wait(timeout=HANG_GUARD_S):
+                    raise AssertionError(
+                        f"long poll {command_id} was not released"
+                    )
+            return transport.verified_daemon_http_request(
                 host="127.0.0.1",
                 port=int(port),
                 key=daemon.key,
@@ -1265,11 +1291,6 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
                 expected_argv=["dayz-mcp-test"],
                 expected_cwd="C:\\dayz-mcp-test",
             )
-            if path == "/await" and str(query.get("id")) in blocker_ids:
-                with started_lock:
-                    hop_returns.append(time.monotonic())
-                loop.call_soon_threadsafe(hop_returned.set)
-            return response
 
         runtime = object.__new__(server.ClientRuntime)
         runtime._time_fn = time.monotonic
@@ -1285,7 +1306,9 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
 
         runtime._liveness_message = liveness
         loop = asyncio.get_running_loop()
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=8, thread_name_prefix="default-executor"
+        )
         loop.set_default_executor(pool)
         self.addCleanup(pool.shutdown, wait=False, cancel_futures=True)
 
@@ -1307,54 +1330,33 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
                     for command_id in ids[:8]
                 ]
                 limit = time.monotonic() + HANG_GUARD_S
-                while time.monotonic() < limit and started["n"] < 8:
+                while time.monotonic() < limit:
+                    with held_lock:
+                        if set(held_threads) == blocker_ids:
+                            break
                     await asyncio.sleep(0.02)
-                self.assertGreaterEqual(started["n"], 8, started["n"])
-                await asyncio.sleep(0.05)
+                with held_lock:
+                    threads = dict(held_threads)
+                self.assertEqual(set(threads), blocker_ids, threads)
+                self._assert_not_default_executor(threads)
                 code, stored = daemon.state.store_result(
                     {"id": ids[8], "ok": 1, "marker": 9}
                 )
                 self.assertEqual(code, 200, stored)
                 ninth = asyncio.create_task(await_id(ids[8], HANG_GUARD_S))
-                hop_ended = asyncio.create_task(hop_returned.wait())
-                done, _pending = await asyncio.wait(
-                    {ninth, hop_ended},
-                    timeout=HANG_GUARD_S,
-                    return_when=asyncio.FIRST_COMPLETED,
+                result = await asyncio.wait_for(ninth, timeout=HANG_GUARD_S)
+                still_held = not held.is_set() and not any(
+                    task.done() for task in blockers
                 )
-                if ninth in done:
-                    result = ninth.result()
-                else:
-                    ninth.cancel()
-                    hop_ended.cancel()
-                    await asyncio.gather(
-                        ninth, hop_ended, return_exceptions=True
-                    )
-                    self.fail(
-                        "the ninth wait did not return before a long poll ended"
-                    )
-                hop_ended.cancel()
-                await asyncio.gather(hop_ended, return_exceptions=True)
-                with started_lock:
-                    started_before_hop_return = bool(ninth_starts) and (
-                        not hop_returns or ninth_starts[0] < min(hop_returns)
-                    )
-                # Told apart from a wait that queued behind the eight: the
-                # result is there while every one of them is still in flight
-                # and before any long poll has answered.
-                still_in_flight = not any(task.done() for task in blockers)
             # y belongs to surface_query, so camera_get's prune drops it.
             self.assertEqual(result.get("marker"), 9, result)
             self.assertTrue(
-                still_in_flight,
-                "the ninth wait returned only after a long poll had ended",
-            )
-            self.assertTrue(
-                started_before_hop_return,
-                "the ninth wait sent its request only after a long poll had returned",
+                still_held,
+                "the ninth wait returned only after a long poll was released",
             )
         finally:
             close_once()
+            held.set()
             for task in blockers:
                 task.cancel()
             if blockers:
@@ -1371,6 +1373,7 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
         seen_lock = threading.Lock()
         hold = threading.Event()
         boom = threading.Event()
+        poll_threads: dict[str, str] = {}
         self.addCleanup(hold.set)
         self.addCleanup(boom.set)
 
@@ -1379,6 +1382,10 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
             copied = dict(query or {})
             with seen_lock:
                 seen.append(copied)
+                if "wait_ms" in copied:
+                    poll_threads.setdefault(
+                        str(copied.get("id")), threading.current_thread().name
+                    )
             command_id = copied.get("id")
             if command_id == "9":
                 raise RuntimeError("boom")
@@ -1387,10 +1394,11 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
             if command_id == "10":
                 return 200, {"status": "done", "result": {"ok": 1, "y": 10}}
             if command_id == "1":
-                if not boom.wait(timeout=3.0):
+                if not boom.wait(timeout=HANG_GUARD_S):
                     raise AssertionError("id 1 was not signalled")
                 raise RuntimeError("slot")
-            hold.wait(timeout=3.0)
+            if not hold.wait(timeout=HANG_GUARD_S):
+                raise AssertionError(f"long poll {command_id} was not released")
             return 200, {"status": "pending"}
 
         runtime = object.__new__(server.ClientRuntime)
@@ -1403,36 +1411,47 @@ class SlowAccreditationTest(unittest.IsolatedAsyncioTestCase):
 
         runtime._liveness_message = liveness
         loop = asyncio.get_running_loop()
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=8, thread_name_prefix="default-executor"
+        )
         loop.set_default_executor(pool)
         self.addCleanup(pool.shutdown, wait=False, cancel_futures=True)
         blockers: list[asyncio.Task] = []
         try:
             blockers = [
                 asyncio.create_task(
-                    runtime._await_result("camera_get", command_id, "client", 3.0)
+                    runtime._await_result(
+                        "camera_get", command_id, "client", HANG_GUARD_S
+                    )
                 )
                 for command_id in range(1, 9)
             ]
-            limit = time.monotonic() + 2.0
+            limit = time.monotonic() + HANG_GUARD_S
             while time.monotonic() < limit:
                 with seen_lock:
-                    entered = sum(1 for query in seen if "wait_ms" in query)
+                    entered = len(poll_threads)
                 if entered >= 8:
                     break
                 await asyncio.sleep(0.02)
-            self.assertGreaterEqual(entered, 8, seen)
+            with seen_lock:
+                threads = dict(poll_threads)
+            self.assertEqual(
+                set(threads),
+                {str(command_id) for command_id in range(1, 9)},
+                seen,
+            )
+            self._assert_not_default_executor(threads)
             with self.assertRaises(RuntimeError) as caught:
                 await asyncio.wait_for(
-                    runtime._await_result("camera_get", 9, "client", 3.0),
-                    timeout=0.3,
+                    runtime._await_result("camera_get", 9, "client", HANG_GUARD_S),
+                    timeout=HANG_GUARD_S,
                 )
             self.assertEqual(str(caught.exception), "boom")
             boom.set()
             with self.assertRaises(RuntimeError) as slot_error:
-                await asyncio.wait_for(blockers[0], timeout=1.0)
+                await asyncio.wait_for(blockers[0], timeout=HANG_GUARD_S)
             self.assertEqual(str(slot_error.exception), "slot")
-            await runtime._await_result("camera_get", 10, "client", 3.0)
+            await runtime._await_result("camera_get", 10, "client", HANG_GUARD_S)
             with seen_lock:
                 follower = [query for query in seen if query.get("id") == "10"]
             self.assertTrue(follower, seen)
