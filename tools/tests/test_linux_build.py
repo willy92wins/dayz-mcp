@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import io
 import json
 import os
 import signal
@@ -47,11 +48,16 @@ printf pbo > "$last"
 """
 
 
+# A process that is being reaped is X (or x on older kernels) for an instant,
+# right after Z; proc(5). Neither is alive for a kill.
+_DEAD_STATES = frozenset({"Z", "X", "x"})
+
+
 def _running(pid: int) -> bool:
-    """Alive and not a zombie: a killed orphan stays a zombie until init reaps it."""
+    """Alive and not dead: a zombie awaiting init, or one being reaped."""
     try:
         with open(f"/proc/{pid}/stat", encoding="ascii") as stream:
-            return stream.read().rsplit(")", 1)[1].split()[0] != "Z"
+            return stream.read().rsplit(")", 1)[1].split()[0] not in _DEAD_STATES
     except FileNotFoundError:
         return False
     except OSError:
@@ -69,6 +75,32 @@ def _gone_soon(pid: int, timeout_s: float = 5.0) -> bool:
             return False
         time.sleep(0.05)
     return True
+
+
+class RunningStateTest(unittest.TestCase):
+    """_running reads the state field of /proc/<pid>/stat, without a proc."""
+
+    def _running_with(self, state: str) -> bool:
+        stat_line = f"4242 (dayzmake) {state} 1 4242 4242 0 -1 4194304\n"
+        real_open = open
+
+        def fake_open(file, *args, **kwargs):
+            if str(file) == "/proc/4242/stat":
+                return io.StringIO(stat_line)
+            return real_open(file, *args, **kwargs)
+
+        with mock.patch("builtins.open", fake_open):
+            return _running(4242)
+
+    def test_a_zombie_and_a_process_being_reaped_are_not_running(self) -> None:
+        # X (or x on older kernels) is what a reaped child shows for an
+        # instant right after Z; the kill in a finally then found nobody.
+        for state in ("Z", "X", "x"):
+            with self.subTest(state=state):
+                self.assertFalse(self._running_with(state))
+        for state in ("R", "S", "D", "T"):
+            with self.subTest(state=state):
+                self.assertTrue(self._running_with(state))
 
 
 @unittest.skipUnless(POSIX, "dayzmake relay")

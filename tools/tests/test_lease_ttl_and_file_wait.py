@@ -809,33 +809,48 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
     @slow_test
     async def test_f3_policy_budget_and_cancel_stops_reader(self) -> None:
         original = server._profiles_dir_for_role
+        loop = asyncio.get_running_loop()
 
-        def slow(run, role):
-            time.sleep(0.2)
-            return original(run, role)
+        async def wait_on_a_stuck_read() -> tuple[dict, float, bool]:
+            """One call whose read ends after it: answer, seconds, loop turned."""
+            reading = asyncio.Event()
+            returned = threading.Event()
 
-        ran = asyncio.Event()
+            def slow(run, role):
+                # The budget is the case; the slow part ends when the call has
+                # returned, so the clock cannot decide it.
+                loop.call_soon_threadsafe(reading.set)
+                returned.wait(30.0)
+                return original(run, role)
 
-        async def other() -> None:
-            await asyncio.sleep(0.01)
-            ran.set()
+            other = asyncio.create_task(reading.wait())
+            started = time.monotonic()
+            try:
+                with patch.object(server, "_profiles_dir_for_role", side_effect=slow):
+                    result = await _wait_for_result(
+                        self.runtime, "file_matches", pattern="READY",
+                        profile_file="mission.log", timeout_s=0.05, poll_interval_s=0.5,
+                    )
+                return result, time.monotonic() - started, other.done()
+            finally:
+                returned.set()
+                other.cancel()
 
-        task = asyncio.create_task(other())
-        started = time.monotonic()
-        with patch.object(server, "_profiles_dir_for_role", side_effect=slow):
-            result = await _wait_for_result(
-                self.runtime, "file_matches", pattern="READY", profile_file="mission.log",
-                timeout_s=0.05, poll_interval_s=0.5,
-            )
-        elapsed = time.monotonic() - started
-        await task
-        self.assertFalse(result["satisfied"])
-        self.assertLess(elapsed, 0.15)
+        # A stall can spend the 0.05 s before the read starts, and then nothing
+        # wakes the other task in time. That is luck, so the call is repeated;
+        # a loop held by the read does not turn in any of them.
+        for _ in range(20):
+            result, elapsed, turned = await wait_on_a_stuck_read()
+            self.assertFalse(result["satisfied"])
+            self.assertLess(elapsed, 15.0)
+            if turned:
+                break
+        self.assertTrue(turned)
         self.assertEqual(self.runtime.beats, [])
-        self.assertTrue(ran.is_set())
 
         started_read = threading.Event()
         release = threading.Event()
+        self.addCleanup(release.set)
         state = {"alive": None, "finished": False}
 
         def block(*_args, **_kwargs):
@@ -849,14 +864,17 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(server, "_read_contained_handle", side_effect=block):
             waiting = asyncio.create_task(execute_wait_for(
                 self.runtime, "file_matches", pattern="READY", profile_file="mission.log",
-                timeout_s=5.0, poll_interval_s=0.5, lookback_lines=0,
+                timeout_s=60.0, poll_interval_s=0.5, lookback_lines=0,
             ))
-            await asyncio.to_thread(started_read.wait, 2.0)
+            await asyncio.to_thread(started_read.wait, 30.0)
             waiting.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await waiting
-        self.assertFalse(state["finished"])
+        # The call gives the reader 50 ms to leave and returns; on a busy
+        # machine it can need longer. Nothing but the cancel can end it.
+        await asyncio.to_thread(state["alive"].join, 30.0)
         self.assertFalse(state["alive"].is_alive())
+        self.assertFalse(state["finished"])
 
     @slow_test
     async def test_f8_read_oserror_stays_in_scan(self) -> None:

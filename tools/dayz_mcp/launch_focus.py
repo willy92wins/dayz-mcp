@@ -87,32 +87,35 @@ only when a re-read says "none", false, or "not_needed"; release_rule is
 
 The recenter (inbox 62f0, second round): the clip is not the cause, so every
 pointer reading also says whether the cursor sits within RUN_CENTER_TOLERANCE_PX
-of the centre of the client area of a run window ("at_run_center", a boolean or
+of the point where DayZ holds it in a run window -- the origin of the client
+area plus half the size of the window rectangle ("at_run_center", a boolean or
 "unknown" when no run window is usable -- a minimized window answers no usable
-rectangle -- or a reader is missing), and whether the GUI thread of a run window
-holds the mouse capture ("capture", from GetGUIThreadInfo, a boolean or
-"unknown"). After a give-back the guard takes one cursor sample per readers
-phase for RECENTER_WINDOW_S, without waiting, and records in "recenter" how many
-samples it took and how many times the cursor came back within 2 px of that
-centre after a sample at least RECENTER_ESCAPE_PX away ("snaps"): a cursor DayZ
-recenters every frame snaps back; one the person left alone does not. Cursor and
-client rectangles are read in the same per-monitor-DPI context, and the centre
-must fall inside the virtual screen. No coordinate reaches the log.
+rectangle, and so does a window rectangle that cannot be read, is empty or is
+smaller than the client area -- or a reader is missing) -- and whether the GUI
+thread of a run window holds the mouse capture ("capture", from
+GetGUIThreadInfo, a boolean or "unknown"). After a give-back the guard takes
+one cursor sample per readers phase for RECENTER_WINDOW_S, without waiting, and
+records in "recenter" how many samples it took and how many times the cursor
+came back within 2 px of that point after a sample at least
+RECENTER_ESCAPE_PX away ("snaps"): a cursor DayZ recenters every frame snaps
+back; one the person left alone does not. Cursor, client and window rectangles
+are read in the same per-monitor-DPI context, and the point must fall inside
+the virtual screen. No coordinate reaches the log.
 
 The candidate fix (inbox 62f0, second round) is behind an environment switch of
 the daemon, off by default: DAYZ_MCP_FOCUS_DEACTIVATE=1 (also true/yes/on) makes
 the guard tell a run window that it is no longer active after a give-back that
 leaves the front outside the run, but only when that reading says the cursor is
-at a run centre or a capture is held. It posts, with PostMessageW and never
-SendMessage, WM_CANCELMODE when a capture is held, then
+at a run window's held point or a capture is held. It posts, with PostMessageW
+and never SendMessage, WM_CANCELMODE when a capture is held, then
 WM_ACTIVATE(WA_INACTIVE, 0), WM_ACTIVATEAPP(FALSE, 0) and WM_KILLFOCUS(0, 0) to
 the window that took the front; it never injects input and never asks for the
-foreground. The window it posts to is the one whose capture or centre produced
-the signal, else the one that took the front, and the front (readable, not the
-run's, with the run's live PIDs) is asked again before every message, with the
-disarm lock held for the whole sequence, so a DayZ that takes the front back or
-a disarm that would let foreground_verb activate it cannot interleave and gets
-no further message. The attempt lands in
+foreground. The window it posts to is the one whose capture or held point
+produced the signal, else the one that took the front, and the front (readable,
+not the run's, with the run's live PIDs) is asked again before every message,
+with the disarm lock held for the whole sequence, so a DayZ that takes the front
+back or a disarm that would let foreground_verb activate it cannot interleave
+and gets no further message. The attempt lands in
 pointer.deactivate: sent, failed, skipped ("no_give_back", "front_unknown",
 "front_in_run", "not_needed", "no_window", "no_reader", "front_returned") and
 what the two readings say afterwards. The switch changes nothing else: with it
@@ -142,9 +145,9 @@ POINTER_LATER_S = 1.0
 POINTER_BASELINE_S = 5.0
 POINTER_BASELINE_POLL_S = 0.5
 # The recenter measurement of the second round (inbox 62f0): a cursor within
-# this many pixels of a run window's client centre; a sample this far away
-# counts as having left it; and how long the guard keeps sampling after a
-# give-back, one sample per readers phase.
+# this many pixels of the point where a run window holds the pointer; a sample
+# this far away counts as having left it; and how long the guard keeps sampling
+# after a give-back, one sample per readers phase.
 RUN_CENTER_TOLERANCE_PX = 2
 RECENTER_ESCAPE_PX = 8
 RECENTER_WINDOW_S = 2.0
@@ -583,8 +586,20 @@ def _contains(outer: tuple[int, int, int, int], inner: tuple[int, int, int, int]
     )
 
 
-def _centre_of(rect: tuple[int, int, int, int]) -> tuple[int, int]:
-    return ((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+def _held_point(
+    client: tuple[int, int, int, int], window: tuple[int, int, int, int]
+) -> tuple[int, int] | None:
+    """Where DayZ holds the pointer: the client origin plus half the window size.
+
+    An empty window rectangle or one smaller than the client area gives None.
+    """
+    width = window[2] - window[0]
+    height = window[3] - window[1]
+    if width <= 0 or height <= 0:
+        return None
+    if width < client[2] - client[0] or height < client[3] - client[1]:
+        return None
+    return (client[0] + width // 2, client[1] + height // 2)
 
 
 def _within(point: tuple[int, int], centre: tuple[int, int], pixels: int) -> bool:
@@ -1316,9 +1331,11 @@ class FocusGuard:
         self, windows: Iterable[int]
     ) -> tuple[bool, list[tuple[int, tuple[int, int]]]]:
         # A minimized window answers GetWindowRect with (-32000, ...) and its
-        # client area is no target DayZ recenters to, so it is skipped; a
-        # centre outside the virtual screen is skipped as well (a hidden window
-        # parked off-screen). With no usable window the answer is "unknown".
+        # client area is no target DayZ recenters to, so it is skipped; so is a
+        # window whose window rectangle cannot be read, is empty or is smaller
+        # than its client area; and a point outside the virtual screen is
+        # skipped as well (a hidden window parked off-screen). With no usable
+        # window the answer is "unknown".
         screen = self._read_rect(self.fns.virtual_screen_rect)
         centres: list[tuple[int, tuple[int, int]]] = []
         usable = False
@@ -1333,7 +1350,12 @@ class FocusGuard:
             rect = self._read_rect(self.fns.client_rect, hwnd)
             if rect is None or rect[2] <= rect[0] or rect[3] <= rect[1]:
                 continue
-            centre = _centre_of(rect)
+            window = self._read_rect(self.fns.window_rect, hwnd)
+            if window is None:
+                continue
+            centre = _held_point(rect, window)
+            if centre is None:
+                continue
             if screen is not None and (
                 centre[0] < screen[0]
                 or centre[0] > screen[2]
@@ -1490,9 +1512,9 @@ class FocusGuard:
         # The candidate fix of 62f0, behind FOCUS_DEACTIVATE_ENV. It only runs
         # after a give-back whose front is outside the run -- the same condition
         # the clip release uses -- and only when the reading says the cursor is
-        # at a run centre or a run thread holds the capture. The messages are
-        # posted, never sent: no input, no foreground request. The whole
-        # sequence runs under the disarm lock, so a disarm that would let
+        # at a run window's held point or a run thread holds the capture. The
+        # messages are posted, never sent: no input, no foreground request. The
+        # whole sequence runs under the disarm lock, so a disarm that would let
         # another thread activate DayZ cannot interleave with it, and the PIDs
         # of the run are read live, not from the phase's snapshot: an extend
         # that adds a window mid-sequence waits for the lock too.

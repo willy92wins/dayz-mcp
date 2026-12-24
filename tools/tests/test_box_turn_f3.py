@@ -16,14 +16,16 @@ _TOOLS = Path(__file__).resolve().parents[1]
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
+from dayz_mcp import shared_box_queue
 from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
 from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 _ESPERA = (
     "import os, pathlib, sys, time\n"
     "pathlib.Path(os.environ['READY']).write_text('up', encoding='utf-8')\n"
-    "limit = time.time() + 30\n"
+    f"limit = time.time() + {HANG_GUARD_S}\n"
     "while time.time() < limit:\n"
     "    if pathlib.Path(os.environ['RELEASE']).exists():\n"
     "        raise SystemExit(0)\n"
@@ -35,7 +37,7 @@ _DAYZ_CHILD = (
     "import os, pathlib, time\n"
     "pathlib.Path(os.environ['CHILD_PIDFILE']).write_text("
     "str(os.getpid()), encoding='utf-8')\n"
-    "time.sleep(60)\n"
+    f"time.sleep({HANG_GUARD_S})\n"
 )
 
 
@@ -105,13 +107,32 @@ class BoxTurnF3(unittest.TestCase):
             env=env or self._env(),
             capture_output=True,
             text=True,
-            timeout=40,
+            timeout=HANG_GUARD_S,
         )
 
     def _line(self, completed: subprocess.CompletedProcess) -> dict:
         text = (completed.stderr or "").strip().splitlines()
         self.assertTrue(text, completed.stderr)
         return json.loads(text[-1])
+
+    def _follow_place(self, proc: subprocess.Popen, writes: int, until=lambda _place: False) -> list[dict]:
+        """The place of ``hb`` in the queue after each write of box_turn, up to ``writes`` or until ``until``.
+
+        box_turn writes its place once per pass, so its passes bound this wait and seconds do not.
+        """
+        deadline = time.time() + HANG_GUARD_S
+        places: list[dict] = []
+        while time.time() < deadline and len(places) < writes and proc.poll() is None:
+            entries = shared_box_queue.read_view(
+                now=time.time(), root=self.root, write_purge=False
+            )["entries"]
+            place = next((entry for entry in entries if entry.get("holder") == "hb"), None)
+            if place is not None and (not places or place != places[-1]):
+                places.append(place)
+                if until(place):
+                    break
+            time.sleep(0.02)
+        return places
 
     @slow_test
     def test_f3_neg3_missing_or_empty_purpose_writes_nothing(self) -> None:
@@ -241,7 +262,7 @@ class BoxTurnF3(unittest.TestCase):
                 "--holder",
                 "hb",
                 "--wait-s",
-                "20",
+                str(HANG_GUARD_S),
                 "--",
                 sys.executable,
                 "-c",
@@ -254,11 +275,16 @@ class BoxTurnF3(unittest.TestCase):
             text=True,
         )
         try:
-            time.sleep(0.6)
+            places = self._follow_place(proc, writes=3)
             self.assertFalse(ready.exists(), "box_turn ran while the MCP claim was held")
+            self.assertEqual(
+                [place["state"] for place in places],
+                ["waiting"] * 3,
+                "box_turn did not wait behind the MCP claim",
+            )
             coord.box_wait_touch(owner, held.get("box_ticket"), done=True)
             held = None
-            deadline = time.time() + 15
+            deadline = time.time() + HANG_GUARD_S
             while time.time() < deadline and not ready.exists():
                 if proc.poll() is not None:
                     break
@@ -324,13 +350,15 @@ class BoxTurnF3(unittest.TestCase):
             coord.release(other, lease["lease_token"])
 
             release.write_text("go", encoding="utf-8")
-            stdout, stderr = proc.communicate(timeout=20)
+            stdout, stderr = proc.communicate(timeout=HANG_GUARD_S)
         finally:
             if held is not None:
                 coord.box_wait_touch(owner, held.get("box_ticket"), done=True)
             if proc.poll() is None:
                 proc.kill()
-                proc.communicate(timeout=10)
+                # Its command outlives it and keeps the pipes open.
+                release.write_text("go", encoding="utf-8")
+                proc.communicate(timeout=HANG_GUARD_S)
         self.assertEqual(proc.returncode, 0, stderr)
         self.assertEqual(json.loads(stderr.strip().splitlines()[-1]), {"box_turn": "ran", "exit": 0})
         self.assertEqual(stdout, "")
@@ -354,7 +382,7 @@ class BoxTurnF3(unittest.TestCase):
                 "--holder",
                 "hb",
                 "--wait-s",
-                "10",
+                str(HANG_GUARD_S),
                 "--",
                 sys.executable,
                 "-c",
@@ -367,15 +395,24 @@ class BoxTurnF3(unittest.TestCase):
         )
         child = 0
         try:
-            deadline = time.time() + 15
-            while time.time() < deadline and not pidfile.is_file():
+            deadline = time.time() + HANG_GUARD_S
+            while time.time() < deadline and not (
+                pidfile.is_file() and pidfile.read_text(encoding="utf-8").strip()
+            ):
                 if proc.poll() is not None:
                     break
                 time.sleep(0.05)
             self.assertTrue(pidfile.is_file(), "the child did not publish its pid")
             child = int(pidfile.read_text(encoding="utf-8").strip())
+            # box_turn passes its place to the child just after it starts it. A kill
+            # before that drops the place, so wait for it, but not for ever.
+            self._follow_place(
+                proc,
+                writes=10,
+                until=lambda place: place["owner_pid"] != int(place["session_id"].split(":")[1]),
+            )
             proc.kill()
-            proc.wait(timeout=10)
+            proc.wait(timeout=HANG_GUARD_S)
             self.assertTrue(_alive(child), "the DayZ child died with box_turn")
             status = self._run(
                 ["status", "--json"],
@@ -389,7 +426,7 @@ class BoxTurnF3(unittest.TestCase):
         finally:
             if proc.poll() is None:
                 proc.kill()
-                proc.wait(timeout=10)
+                proc.wait(timeout=HANG_GUARD_S)
             if child:
                 _stop_pid(child)
         gone = self._run(

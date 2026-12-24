@@ -4226,6 +4226,8 @@ class DayzTestServerBootTest(unittest.IsolatedAsyncioTestCase):
                 # The folder probe opens no log, and the poll awaits it to the
                 # end: it cannot leave a read running past the deadline.
                 dayz_test_tool._probe_server_boot_rpt,
+                # The script-log lookup is awaited whole, like the folder probe.
+                dayz_test_tool._server_boot_script_log,
             ):
                 boot_to_thread_calls.append(func)
             return await real_to_thread(func, *args, **kwargs)
