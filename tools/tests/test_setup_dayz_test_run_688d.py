@@ -103,6 +103,11 @@ class _HeldJoinThread:
             raise AssertionError(
                 f"join(timeout={timeout!r}) is not within the {self._budget_s:g}s budget"
             )
+        if timeout < self._budget_s / 2.0:
+            raise AssertionError(
+                f"join(timeout={timeout!r}) is under half the {self._budget_s:g}s "
+                "budget: the read was not given the budget this test asked for"
+            )
         limit = time.monotonic() + timeout
         while not self._done.is_set():
             if self._held["thread"] is self._thread:
@@ -1566,12 +1571,23 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self, target: Path, held_from_call: int
     ) -> tuple[threading.Event, dict[str, int], object, dict[str, object]]:
         release = threading.Event()
-        self.addCleanup(release.set)
         real_lexists = os.path.lexists
         normalized = os.path.normcase(os.path.normpath(str(target)))
         calls = {"count": 0}
         held: dict[str, object] = {"thread": None}
         lock = threading.Lock()
+
+        def release_and_join() -> None:
+            release.set()
+            thread = held["thread"]
+            if isinstance(thread, threading.Thread) and (
+                thread is not threading.current_thread()
+            ):
+                # The abandoned read would otherwise run on while the
+                # temporary directory is cleaned up.
+                thread.join()
+
+        self.addCleanup(release_and_join)
 
         def hanging_lexists(candidate: object) -> bool:
             if os.path.normcase(os.path.normpath(str(candidate))) == normalized:
@@ -1580,7 +1596,9 @@ class SetupDayzTestRunTest(unittest.TestCase):
                     position = calls["count"]
                 if position >= held_from_call:
                     held["thread"] = threading.current_thread()
-                    release.wait(10)
+                    # The read waits out the whole probe budget: a stall that
+                    # lets it finish would already fail the test's bound.
+                    release.wait(_PROBE_BUDGET_S)
             return real_lexists(str(candidate))
 
         return release, calls, hanging_lexists, held
@@ -1610,7 +1628,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         policy = payload["dayz_test_run"]["policy"]
         self.assertEqual(policy["state"], "blocked")
         self.assertEqual(policy.get("error"), "probe_timeout")
-        self.assertLess(elapsed, 8)
+        self.assertLess(elapsed, _PROBE_BUDGET_S / 2.0)
         self.assertFalse(self.policy_path().exists())
         for name in ("mods", "mods-store", "build-temp", "dayz-test-dev"):
             self.assertFalse(os.path.lexists(str(self.state / name)))
@@ -1640,7 +1658,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertEqual(policy["state"], "blocked")
         self.assertEqual(policy.get("error"), "probe_timeout")
         self.assertGreaterEqual(calls["count"], 3)
-        self.assertLess(elapsed, 8)
+        self.assertLess(elapsed, _PROBE_BUDGET_S / 2.0)
         self.assertFalse(self.policy_path().exists())
         dev_root = self.state / "dayz-test-dev" / "ExampleMod"
         self.assertFalse(os.path.lexists(str(dev_root / "_server")))
