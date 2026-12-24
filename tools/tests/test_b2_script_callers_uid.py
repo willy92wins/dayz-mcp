@@ -30,6 +30,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 import g0_site_gate as gate
 from dayz_mcp import loopback
+from tests._tiers import slow_test
 
 UID = "76561198000000001"
 OTHER_UID = "76561198000000002"
@@ -281,6 +282,7 @@ class ScanTest(unittest.TestCase):
 
 
 class ScriptCallersSendUidTest(unittest.TestCase):
+    @slow_test
     def test_no_tools_script_calls_a_uid_command_without_uid(self) -> None:
         offenders: list[str] = []
         checked = 0

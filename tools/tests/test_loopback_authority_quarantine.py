@@ -269,6 +269,7 @@ class AuthorityIoBoundaryTest(unittest.TestCase):
             worker.join(2.0)
             poller.join(2.0)
 
+    @slow_test
     def test_release_invalidates_during_blocked_audit_and_old_reservation_rolls_back(self) -> None:
         state, coordinator, acquired, resume, worker, result = self._blocked_authorize()
         released: list[tuple[int, dict[str, object]]] = []
@@ -865,6 +866,7 @@ class ExecEnforceCapacityReservationTest(unittest.TestCase):
 
 
 class OwnerReadRevalidationTest(unittest.TestCase):
+    @slow_test
     def test_stale_owner_read_is_published_unowned_after_l2_wins(self) -> None:
         audit_entered = threading.Event()
         resume_audit = threading.Event()

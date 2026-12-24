@@ -38,6 +38,7 @@ from tests.dayz_test_tool_helpers import (
     _terminal,
 )
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 def _pbo(entries: dict[str, bytes], *, mime: int = 0) -> bytes:
@@ -250,6 +251,7 @@ class AttestationTests(unittest.TestCase):
             live_hash = hashlib.sha256(handle.read()).hexdigest()
         self.assertNotEqual(rows[0]["sha256"], live_hash)
 
+    @slow_test
     def test_c561_failure_cleans_only_new_run(self) -> None:
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
@@ -553,6 +555,7 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
         launch.assert_not_awaited()
         self.assertEqual(runtime.reconcile_calls, 0)
 
+    @slow_test
     async def test_31d2_preflight_takeover_never_evicts(self) -> None:
         from tests.client_helpers import _fixture_client_runtime
 
@@ -1598,6 +1601,7 @@ class Round5RegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["preflight"])
         self.assertIsNone(result["error_code"])
 
+    @slow_test
     def test_r5_preflight_loader_is_not_dynamic_http(self) -> None:
         """Previous tree: getattr loader in _execute_preflight is a dynamic_http finding."""
         from dayz_mcp.security_runtime_audit import audit_runtime_http

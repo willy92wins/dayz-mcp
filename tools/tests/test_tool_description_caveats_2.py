@@ -30,6 +30,7 @@ from dayz_mcp.effective_schema import resolve_effective_schemas
 from dayz_mcp.server import ServerConfig, ToolError, build_app
 from dayz_mcp.tool_catalog import _INITIAL_CATALOG_NAMES, _compact_description
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 class PublishedDescriptionCaveatsTest(unittest.TestCase):
@@ -177,6 +178,7 @@ class SceneRaycastBehaviorUnchangedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args["method"], "rvproxy")
         self.assertEqual(args["radius"], 0.0)  # zero reaches the bridge, not rewritten Python-side
 
+    @slow_test
     async def test_negative_radius_is_still_rejected_before_the_bridge(self) -> None:
         app, runtime = build_app(ServerConfig(log_sink=lambda _message: None))
         with patch.object(runtime, "call_bridge", new=AsyncMock()) as call:

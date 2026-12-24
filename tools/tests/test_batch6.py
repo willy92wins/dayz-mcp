@@ -12,6 +12,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import core, loopback, server
 from tests._addon_paths import addon_root
+from tests._tiers import slow_test
 
 
 _GOOD_POS = [100.0, 10.0, 200.0]
@@ -150,6 +151,7 @@ class Batch6Test(unittest.TestCase):
         self.assertIn("radius", required)
         self.assertNotIn("limit", required)
 
+    @slow_test
     def test_uid_params_on_existing_tools(self) -> None:
         app, _runtime = server.build_app(server.ServerConfig())
         for name in ("player_teleport", "inventory_give", "notify_players"):

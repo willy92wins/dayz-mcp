@@ -11,9 +11,11 @@ from unittest.mock import AsyncMock
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from tests._tiers import slow_test
 
 
 class ClientRuntimeControlCompositionTests(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_client_runtime_has_one_control_state_machine(self) -> None:
         server = importlib.import_module("dayz_mcp.server")
         source_path = Path(server.__file__ or "")
@@ -784,6 +786,7 @@ class ClientRuntimeHostConfigSharingRetryTests(unittest.TestCase):
             log_sink=lambda _message: None,
         )
 
+    @slow_test
     def test_a_sharing_violation_on_the_first_read_is_retried(self) -> None:
         server = importlib.import_module("dayz_mcp.server")
         with tempfile.TemporaryDirectory() as temporary:

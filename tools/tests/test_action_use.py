@@ -430,6 +430,7 @@ class ActionUseCanBeStartedTest(unittest.TestCase):
     def test_can_be_started_is_asked_after_can_and_before_any_start(self) -> None:
         verify_can_be_started_guard(self.source)
 
+    @slow_test
     def test_harmless_edits_keep_the_guard_green(self) -> None:
         for label, variant in _variants(self.source).items():
             with self.subTest(variant=label):

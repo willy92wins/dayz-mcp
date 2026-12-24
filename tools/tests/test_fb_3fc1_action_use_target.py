@@ -319,6 +319,7 @@ class Fb3fc1ActionUseToolTest(unittest.IsolatedAsyncioTestCase):
             message = _tool_error_text(raised.exception)
             self.assertIn("target_not_supported", message)
 
+    @slow_test
     async def test_3fc1_hands_with_echo_returns_the_result_unchanged(self) -> None:
         with _exceptions_are_fails(self):
             echoed = {

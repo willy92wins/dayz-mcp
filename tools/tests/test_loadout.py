@@ -1203,12 +1203,14 @@ class LoadoutToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(_classes(result["loadout"]), _classes(PRESET_8))
                 self.assertEqual(result["type"], "SurvivorM_Mirek")
 
+    @slow_test
     async def test_get_refuses_both_targets_before_the_bridge(self) -> None:
         text = await self._refused(GET, object_id=3, uid="76561198000000000")
         self.assertIn("bad_args", text)
         self.assertIn("must not both be given", text)
         self.assertIn("bad_args", await self._refused(GET, object_id=-2))
 
+    @slow_test
     async def test_apply_sends_the_rows_in_apply_order(self) -> None:
         result, call = await self._call(
             APPLY, _all_created(_rows(PRESET_8)), loadout=PRESET_8, object_id=5, timeout_s=3.0
@@ -1259,6 +1261,7 @@ class LoadoutToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["status"], "ok")
                 self.assertEqual(len(result["items"]), 8)
 
+    @slow_test
     async def test_a_clear_past_its_deadline_still_applies_and_says_so(self) -> None:
         tree = {"attachments": [
             {"type": "TShirt_White", "slot": "Body"},
@@ -1301,6 +1304,7 @@ class LoadoutToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("clear=deleted", text)
                 self.assertEqual([command for command, *_rest in sent], [CLEAR])
 
+    @slow_test
     async def test_a_clear_without_the_uid_it_acted_on_sends_nothing_more(self) -> None:
         # B2: with neither target (or an empty uid and no object_id) the
         # apply is refused before the bridge, so nothing is sent at all.
@@ -1383,6 +1387,7 @@ class LoadoutToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(text.endswith(": busy"), text)
         self.assertEqual([command for command, *_rest in sent], [APPLY])
 
+    @slow_test
     async def test_apply_refuses_a_bad_loadout_before_the_bridge(self) -> None:
         missing_slot = {"attachments": [
             {"type": "TShirt_White", "slot": "Body"},
@@ -1419,6 +1424,7 @@ class LoadoutToolTest(unittest.IsolatedAsyncioTestCase):
                         text,
                     )
 
+    @slow_test
     async def test_apply_refuses_a_null_list_with_its_path_before_the_bridge(self) -> None:
         for tree, path in _NULL_LISTS:
             for clear_first in (False, True):
@@ -1455,6 +1461,7 @@ class LoadoutToolTest(unittest.IsolatedAsyncioTestCase):
             patch.object(self.runtime, "loopback", SimpleNamespace(state=state)),
         )
 
+    @slow_test
     async def test_a_bridge_refusal_reaches_the_caller(self) -> None:
         # The embedded runtime's own call_bridge and wait_for_result, with only
         # the loopback state and the readiness snapshot faked (fb99 NEG).
@@ -1487,6 +1494,7 @@ class LoadoutToolTest(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual([entry[0] for entry in enqueued], verbs)
 
+    @slow_test
     async def test_an_apply_refused_after_its_clear_reports_the_clear(self) -> None:
         # The runtime's own call_bridge: the clear answers, then the session
         # has lost its lease before the rows go out.
@@ -2318,6 +2326,7 @@ class LoadoutBridgeRunTest(unittest.TestCase):
         self.assertIs(survivor.inventory.FindAttachment(_SLOT_IDS["Body"]), shirt)
         self.assertIs(survivor.hands, weapon)
 
+    @slow_test
     def test_an_item_made_elsewhere_than_asked_is_deleted_again(self) -> None:
         # U13: each postcondition has to delete what it caught.
         for dest, error in (("cargo", "no_room"), ("attachment", "cannot_attach"), ("hands", "cannot_attach")):
@@ -2391,6 +2400,7 @@ class LoadoutBridgeRunTest(unittest.TestCase):
         self.assertEqual(dressed.loadout.applied.Count(), 0)
         self.assertEqual(bridge.world.changes(), (0, 0))
 
+    @slow_test
     def test_a_read_past_the_caps_is_loadout_too_large_with_no_read(self) -> None:
         # Five levels down, or 65 items (a bag and 64 apples); a bag and 63
         # apples, 64 items, still read.
@@ -2503,6 +2513,7 @@ class LoadoutClearFirstTargetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b.inventory.attachments, [])
         self.assertIsNone(self.b.hands)
 
+    @slow_test
     async def test_a_first_human_who_left_after_the_clear_is_refused_and_no_one_is_dressed(self) -> None:
         self.between = lambda: self.bridge.game.players.remove(self.a)
         with patch.object(self.runtime, "call_bridge", new=self._call_bridge):
@@ -2522,6 +2533,7 @@ class LoadoutClearFirstTargetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.world.created, [])
         self._b_untouched()
 
+    @slow_test
     async def test_a_first_human_who_is_second_by_the_creates_is_still_the_one_dressed(self) -> None:
         self.between = lambda: self.bridge.game.players.reverse()
         with patch.object(self.runtime, "call_bridge", new=self._call_bridge):
@@ -2539,6 +2551,7 @@ class LoadoutClearFirstTargetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.a.hands.type.text, "Apple")
         self._b_untouched()
 
+    @slow_test
     async def test_clear_first_with_neither_target_is_refused_and_sends_nothing(self) -> None:
         with patch.object(self.runtime, "call_bridge", new=self._call_bridge):
             with self.assertRaises(ToolError) as raised:

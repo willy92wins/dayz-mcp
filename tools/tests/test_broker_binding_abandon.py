@@ -29,6 +29,7 @@ from tests.fence_helpers import (
     PID_SERVER,
     poll_census_query,
 )
+from tests._tiers import slow_test
 
 _CTIME = "2026-08-18T00:00:00.000000Z"
 
@@ -270,6 +271,7 @@ class BrokerBindingAbandonTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotEqual(token, fixture.state.bound_instance_token("run-b", "client"))
 
+    @slow_test
     async def test_cancel_cleanup(self) -> None:
         fixture = self._open()
         fixture.bind(INST_SERVER, "server", PID_SERVER)
@@ -351,6 +353,7 @@ class BrokerBindingAbandonTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ToolError):
             runtime._call("POST", "/enqueue", {}, None, 1.0)
 
+    @slow_test
     async def test_cancel_while_enqueue_in_flight(self) -> None:
         fixture = self._open()
         fixture.bind(INST_SERVER, "server", PID_SERVER)
@@ -378,6 +381,7 @@ class BrokerBindingAbandonTest(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertEqual(fixture.state._bound_queues[INST_SERVER], [])
 
+    @slow_test
     async def test_abandon_transport_stops_at_the_budget(self) -> None:
         runtime = self._open().runtime
         attempts: list[float] = []
@@ -414,6 +418,7 @@ class BrokerBindingAbandonTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(attempts), 1)
 
+    @slow_test
     async def test_timeout_split(self) -> None:
         fixture = self._open()
         fixture.bind(INST_SERVER, "server", PID_SERVER)
@@ -868,6 +873,7 @@ class BrokerBindingAbandonTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fixture.state._holds[minted]["delivered"])
         return command_id, minted
 
+    @slow_test
     async def test_f13_cancelled_await_queues_one_directed_cancel(self) -> None:
         fixture = self._hold_fixture()
         command_id, minted = await self._deliver_hold(fixture)

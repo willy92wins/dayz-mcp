@@ -82,6 +82,7 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(tool, "fn", async_spy if tool.is_async else sync_spy):
             return await self.app.call_tool(name, arguments)
 
+    @slow_test
     def test_census_includes_alias_optional_vectors_and_conditional_tool(self):
         rows = set(self.rows)
         # 123 baseline + 4 from main (object_doors pos/object_id/timeout_s, input_describe timeout_s)
@@ -289,6 +290,7 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("weapon_fire", "timeout_s", "float"), rows)
         self.assertIn(("weapon_sights", "timeout_s", "float"), rows)
 
+    @slow_test
     async def test_every_numeric_parameter_rejects_both_booleans_before_handler(self):
         for name, param, shape in self.rows:
             wire_param = "from" if (name, param) in FROM_ALIASES else param
@@ -322,6 +324,7 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(seen[param], value)
                     self.assertIsNot(type(seen[param]), bool)
 
+    @slow_test
     async def test_optional_null_and_omitted_defaults_still_reach_handler(self):
         for name, param, _shape in self.rows:
             tool = self.app._tool_manager.get_tool(name)
@@ -339,6 +342,7 @@ class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
                     await self.probe(name, args, seen)
                     self.assertIsNone(seen[param])
 
+    @slow_test
     async def test_real_bridge_handlers_preserve_zero_and_integer_float_values(self):
         cases = (
             ("object_anim", {"source": "door", "object_id": 1, "phase": 0}, "phase", 0.0),

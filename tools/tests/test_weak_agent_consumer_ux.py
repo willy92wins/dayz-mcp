@@ -21,6 +21,7 @@ from dayz_mcp.server import ServerConfig, build_app
 from tests.fence_helpers import announced_capabilities
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 LOW_LEVEL_TOOLS = (
@@ -30,6 +31,7 @@ LOW_LEVEL_TOOLS = (
 
 
 class WeakAgentCatalogTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_session_catalog_marks_low_level_without_alias(self) -> None:
         app, _runtime = build_app(ServerConfig(log_sink=lambda _m: None))
         tools = {tool.name: tool for tool in await app.list_tools()}
@@ -78,6 +80,7 @@ class WeakAgentCatalogTest(unittest.IsolatedAsyncioTestCase):
                 f"{name}={first!r}",
             )
 
+    @slow_test
     async def test_playbook_run_unknown_name_is_bad_args(self) -> None:
         app, _runtime = build_app(ServerConfig(log_sink=lambda _m: None))
         with self.assertRaises(Exception) as ctx:
@@ -86,6 +89,7 @@ class WeakAgentCatalogTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bad_args: name", message)
         self.assertIn("not_in_dictionary", message)
 
+    @slow_test
     def test_fastmcp_instructions_name_the_junior_flow(self) -> None:
         app, _runtime = build_app(ServerConfig(log_sink=lambda _m: None))
         text = app.instructions or ""
@@ -597,7 +601,17 @@ class WeakAgentAutospawnTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--no-daemon-autospawn", message)
 
     def test_failed_autospawn_attempted_once_then_named_error(self) -> None:
-        spawns: list[int] = []
+        class Clock:
+            value = 100.0
+
+            def now(self) -> float:
+                return self.value
+
+            def sleep(self, duration: float) -> None:
+                self.value += duration
+
+        clock = Clock()
+        spawns: list[float] = []
         runtime = _fixture_client_runtime(
             ServerConfig(
                 mode="client",
@@ -606,13 +620,20 @@ class WeakAgentAutospawnTest(unittest.IsolatedAsyncioTestCase):
                 auto_spawn_daemon=True,
                 log_sink=lambda _m: None,
             ),
-            spawn_fn=lambda: spawns.append(1) or 4321,
+            spawn_fn=lambda: spawns.append(clock.now()) or 4321,
             probe_fn=lambda *_a, **_k: False,
-            startup_budget_s=0.01,
+            time_fn=clock.now,
+            sleep_fn=clock.sleep,
+            startup_budget_s=10.0,
         )
-        self.assertFalse(runtime._ensure_daemon())
-        self.assertFalse(runtime._ensure_daemon())
-        self.assertEqual(len(spawns), 1)
+        # One launch inside the budget: the next call right after it launches nothing.
+        self.assertFalse(runtime._ensure_daemon(deadline=clock.now() + 1.0))
+        self.assertFalse(runtime._ensure_daemon(deadline=clock.now() + 1.0))
+        self.assertEqual(spawns, [100.0])
+        # A budget after that launch, the next call launches again.
+        clock.value = 110.0
+        self.assertFalse(runtime._ensure_daemon(deadline=clock.now() + 1.0))
+        self.assertEqual(spawns, [100.0, 110.0])
         from dayz_mcp.accredited_daemon_transport import AccreditedTransportError
 
         def boom(*_a, **_k):
@@ -625,7 +646,11 @@ class WeakAgentAutospawnTest(unittest.IsolatedAsyncioTestCase):
         runtime._request_once = boom
         with self.assertRaises(server.ToolError) as ctx:
             runtime._call("GET", "/status", timeout=0.2)
-        self.assertIn("autospawn already attempted", str(ctx.exception))
+        message = str(ctx.exception)
+        self.assertTrue(message.startswith("daemon_unavailable: "), message)
+        self.assertIn("call again", message)
+        self.assertIn("--daemon", message)
+        self.assertNotIn("--no-daemon-autospawn", message)
 
 
 class WeakAgentInboxFieldTest(unittest.TestCase):

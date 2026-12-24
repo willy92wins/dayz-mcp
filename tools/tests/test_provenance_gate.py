@@ -202,6 +202,7 @@ class ProvenanceGateTests(unittest.TestCase):
             self._status()
         self.send.assert_not_called()
 
+    @slow_test
     def test_t3_rejection_cause_is_separate_safe_and_actionable(self):
         # Real loader paths: missing registration versus an I/O failure.
         self.paths["codex"].unlink()

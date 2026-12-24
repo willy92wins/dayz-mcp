@@ -27,6 +27,7 @@ from dayz_mcp import server  # noqa: E402
 from dayz_mcp.server import ServerConfig, build_app  # noqa: E402
 
 from tests.client_helpers import _fixture_client_runtime
+from tests._tiers import slow_test
 
 
 class TelemetryReadNamesTheBadFieldTest(unittest.IsolatedAsyncioTestCase):
@@ -57,12 +58,14 @@ class TelemetryReadNamesTheBadFieldTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("bad_type", message)
         self.assertNotIn("bad_radius", message)
 
+    @slow_test
     async def test_object_at_without_type_says_type(self) -> None:
         message = await self._error_for(
             mode="object_at", pos=[1.0, 2.0, 3.0], radius=5.0
         )
         self.assertIn("bad_type", message)
 
+    @slow_test
     async def test_object_at_with_bad_radius_says_radius(self) -> None:
         message = await self._error_for(
             mode="object_at", type="CivilianSedan", pos=[1.0, 2.0, 3.0], radius=0.0

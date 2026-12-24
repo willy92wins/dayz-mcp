@@ -868,6 +868,7 @@ class ResultSameInstanceAuditTest(unittest.TestCase):
         a peer that never polled does not count)."""
         return self._band(clock() - max(t for t in state._last_poll_at.values() if t is not None))
 
+    @slow_test
     def test_a_late_result_of_a_server_or_offline_binding_is_audited(self) -> None:
         # The other positive tests here use a client binding (last review of
         # PR 419, P3). The trigger does not look at the role: a server
@@ -1770,6 +1771,7 @@ class ExitedBindingInvariantTest(unittest.TestCase):
         "recover_after_restart": None,
     }
 
+    @slow_test
     def test_every_literal_exited_site_has_a_runtime_retirement_order_test(self) -> None:
         """Does not prove that every path retires; a CFG is not attempted.
 
@@ -1806,6 +1808,7 @@ class ExitedBindingInvariantTest(unittest.TestCase):
         order_error = _commit_retirement_order_error(tree)
         self.assertIsNone(order_error, order_error)
 
+    @slow_test
     def test_every_exited_path_retires_bindings(self) -> None:
         """Oracle T2b still addresses this unittest id (order heuristic)."""
         self.test_every_literal_exited_site_has_a_runtime_retirement_order_test()

@@ -384,13 +384,21 @@ class JsonlAuditWriter:
                     if not path.exists():
                         continue
                     try:
-                        lines = path.read_text(encoding="utf-8").splitlines()
-                    except (OSError, UnicodeError) as exc:
+                        # Rows end at the b"\n" write() appends. str.splitlines()
+                        # also broke at U+0085, U+2028 and U+2029, which
+                        # ensure_ascii=False leaves raw (a901).
+                        with path.open("rb") as handle:
+                            raw_lines = handle.readlines()
+                    except OSError as exc:
                         raise ValueError("invalid_audit_jsonl") from exc
-                    for line in lines:
+                    for raw_line in raw_lines:
                         try:
-                            existing = json.loads(line)
-                        except (json.JSONDecodeError, TypeError) as exc:
+                            existing = json.loads(raw_line.decode("utf-8"))
+                        except (
+                            UnicodeDecodeError,
+                            json.JSONDecodeError,
+                            TypeError,
+                        ) as exc:
                             raise ValueError("invalid_audit_jsonl") from exc
                         if not isinstance(existing, dict):
                             raise ValueError("invalid_audit_jsonl")

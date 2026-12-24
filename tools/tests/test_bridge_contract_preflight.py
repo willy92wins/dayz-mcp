@@ -208,6 +208,7 @@ class HostBridgePboReaderTest(unittest.TestCase):
 
 class DayzTestRunContractGateTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
+        fixtures.no_server_boot_wait(self)
         self.policy = fixtures._policy()
         self.runtime = fixtures._Runtime({"runs": []})
         self.vpp = SimpleNamespace(error_code=None, missing=(), warnings=(), hint="")

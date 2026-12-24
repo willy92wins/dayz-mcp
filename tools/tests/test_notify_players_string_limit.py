@@ -10,6 +10,7 @@ from dayz_mcp import loopback, server
 from dayz_mcp.server import ServerConfig, build_app
 from tests.fence_helpers import bind_both_peers
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 FIELDS = ("title", "detail", "icon")
@@ -61,6 +62,7 @@ class NotifyPlayersStringLimitToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(message.startswith(wrapper), message)
         return message[len(wrapper):]
 
+    @slow_test
     def test_constant_is_the_measured_bound(self) -> None:
         self.assertEqual(loopback.NOTIFY_STRING_MAX_BYTES, 1023)
 
@@ -79,6 +81,7 @@ class NotifyPlayersStringLimitToolTest(unittest.IsolatedAsyncioTestCase):
                 self._assert_limit_refusal(message, field, ASCII_OVER)
                 self.assertEqual(self.bridge_calls, [])
 
+    @slow_test
     async def test_utf8_byte_count_not_char_count_per_field(self) -> None:
         cases = (
             (TWO_BYTE_AT, True),
@@ -113,6 +116,7 @@ class NotifyPlayersStringLimitToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("was not measured", message)
         self.assertNotIn(value, message)
 
+    @slow_test
     async def test_all_fields_at_bound_together_pass(self) -> None:
         # Per-field check only: the bound comes from a one-string probe and
         # the combined size of the three strings in one RPC was not
@@ -124,6 +128,7 @@ class NotifyPlayersStringLimitToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(self.bridge_calls, ["query_all_players", "notify_players"])
 
+    @slow_test
     async def test_existing_empty_title_and_type_refusals_still_hold(self) -> None:
         self.bridge_calls = []
         message = await self._refusal(_args("title", ""))

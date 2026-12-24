@@ -517,6 +517,7 @@ class DayzTestRunReservationTest(unittest.IsolatedAsyncioTestCase):
         self.box.foreign = []
         self.flag.unlink()
 
+    @slow_test
     async def test_without_the_file_the_call_launches(self) -> None:
         payload = await self._call(_launch_ok)
 
@@ -524,6 +525,7 @@ class DayzTestRunReservationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.reserved_at_launch, [False])
         self.assertNotIn("reservation", payload)
 
+    @slow_test
     async def test_an_immediate_call_is_refused_naming_the_file_and_its_age(
         self,
     ) -> None:
@@ -688,6 +690,7 @@ class DayzTestRunReservationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(payload["box_requeued"], True)
         self.assertTrue(self._fifo_empty())
 
+    @slow_test
     async def test_a_reserved_box_offers_no_takeover(self) -> None:
         self.box.runs = [dict(_OTHER_RUN)]
         _write_flag(self.flag)
@@ -699,6 +702,7 @@ class DayzTestRunReservationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["reason"], "box_reserved")
         self.assertEqual(payload["occupied_by_run_id"], _OTHER_RUN["run_id"])
 
+    @slow_test
     async def test_takeover_evicts_nothing_while_the_file_exists(self) -> None:
         self.box.runs = [dict(_OTHER_RUN)]
         _write_flag(self.flag)
@@ -715,6 +719,7 @@ class DayzTestRunReservationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["reason"], "box_reserved")
         self.assertNotIn("evicted_run_id", payload)
 
+    @slow_test
     async def test_takeover_does_not_stop_while_someone_is_waiting(self) -> None:
         self.box.runs = [dict(_OTHER_RUN)]
         waiter = ClientIdentity(

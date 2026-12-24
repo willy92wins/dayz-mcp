@@ -289,6 +289,7 @@ class PythonBacklogFixesTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("timeout waiting for", message)
         self.assertNotIn("daemon_unavailable", message)
 
+    @slow_test
     async def test_bug024_timeout_reaps_state_and_never_delivers_zombie(self) -> None:
         state = loopback.ServerState("fixture-key")
         runtime = server.Runtime(

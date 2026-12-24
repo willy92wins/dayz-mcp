@@ -18,6 +18,7 @@ from unittest import mock
 
 import mcp_capture
 from tests._frame_state_isolation import OPEN_FRAME_STATE_DIRS
+from tests._tiers import slow_test
 
 _CAPTURING = (
     "MCPCaptureTest",
@@ -91,9 +92,11 @@ class CaptureFrameStateIsolationTest(unittest.TestCase):
         for class_name in _CAPTURING:
             self.assertTrue(any(class_name in test_id for test_id in by_module), class_name)
 
+    @slow_test
     def test_writer_stays_isolated_with_inherited_override(self) -> None:
         self._assert_writer_stays_isolated(inherited=True)
 
+    @slow_test
     def test_writer_stays_isolated_without_override(self) -> None:
         self._assert_writer_stays_isolated(inherited=False)
 
@@ -153,6 +156,7 @@ class CaptureFrameStateIsolationTest(unittest.TestCase):
         fallback = os.path.join(sentinel.name, "DayZ_MCP", mcp_capture.FRAME_STATE_FILENAME)
         self.assertFalse(os.path.exists(fallback))
 
+    @slow_test
     def test_guard_fails_when_the_fixture_is_removed(self) -> None:
         """A swallowed writer assertion must not report success once isolation is gone."""
         capture = importlib.import_module("tests.test_mcp_capture")

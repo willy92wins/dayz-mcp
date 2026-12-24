@@ -14,6 +14,7 @@ if str(_TOOLS_DIR) not in sys.path:
 from dayz_mcp import loopback, result_prune, server, ui_dialog
 from dayz_mcp.server import ServerConfig, build_app
 from tests.client_helpers import _fixture_client_runtime
+from tests._tiers import slow_test
 
 
 def _seven_fields() -> list[dict[str, object]]:
@@ -497,6 +498,7 @@ class UiDialogExecuteTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bad_args: fields has 7 items, max 6", str(ctx.exception))
         self.assertEqual(runtime.enqueued, [])
 
+    @slow_test
     async def test_tool_rejects_n_plus_one_without_loopback(self) -> None:
         app, _runtime = build_app(ServerConfig(log_sink=lambda _m: None))
         with self.assertRaises(Exception) as ctx:
@@ -511,6 +513,7 @@ class UiDialogExecuteTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bad_args", str(ctx.exception))
         self.assertNotIn("loopback not started", str(ctx.exception))
 
+    @slow_test
     async def test_sixty_second_wait_does_not_hold_tool_lock(self) -> None:
         runtime = _FakeDialogRuntime()
         acquired = asyncio.Event()

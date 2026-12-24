@@ -50,6 +50,7 @@ class TelemetryReadModesContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(enum), set(server.TELEMETRY_READ_MODES))
         self.assertEqual({"object_at", "fixture_jsonl"}, set(enum))
 
+    @slow_test
     async def test_list_tools_schema_matches_the_manager_enum(self) -> None:
         listed = {
             tool.name: tool
@@ -94,6 +95,7 @@ class TelemetryReadModesContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("object_at", message)
         self.assertIn("fixture_jsonl", message)
 
+    @slow_test
     async def test_each_published_mode_forwards_only_its_args(self) -> None:
         calls: list[tuple] = []
 

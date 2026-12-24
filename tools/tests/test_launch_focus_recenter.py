@@ -35,6 +35,7 @@ from tests.launch_focus_helpers import (
     FakeClock,
     FakeDesktop,
 )
+from tests._tiers import slow_test
 
 READING_KEYS = {"clip", "showing", "suppressed", "at_run_center", "capture"}
 SWITCH_ENV = "DAYZ_MCP_FOCUS_DEACTIVATE"
@@ -412,6 +413,7 @@ class DeactivateSwitchTest(RecenterCase):
         self.assertIs(deactivate["sent"], False)
         self.assertEqual(deactivate["skipped"], "front_returned")
 
+    @slow_test
     def test_a_disarm_from_another_thread_waits_for_the_whole_sequence(self) -> None:
         # Round 2 of the review: disarm("foreground_verb") must not return
         # while messages are still being queued.

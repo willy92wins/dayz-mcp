@@ -268,6 +268,7 @@ class SessionToolsCarryTheAdvisoryTest(unittest.IsolatedAsyncioTestCase):
     def expire(self) -> None:
         server._steam_app_view_cache["expires"] = 0.0
 
+    @slow_test
     async def test_each_session_tool_warns_and_keeps_its_answer(self) -> None:
         for tool in _TOOLS:
             with self.subTest(tool), self.observed(return_value=dict(_ADVISORY)):
@@ -279,6 +280,7 @@ class SessionToolsCarryTheAdvisoryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["warnings"][-1], sp.STEAM_APP_VIEW_STALE)
                 self.assertEqual(result["steam_app_view"], _ADVISORY)
 
+    @slow_test
     async def test_the_observation_runs_in_its_own_daemon_thread_outside_the_tool_lock(
         self,
     ) -> None:
@@ -893,6 +895,7 @@ def _preference_mutants(script: str) -> dict[str, str]:
 class ClearAppSteamShadowScriptTest(unittest.TestCase):
     """tools/clear-app-steam-shadow.ps1, read by PowerShell's own parser: nothing runs it."""
 
+    @slow_test
     def test_reg_exe_is_judged_by_its_exit_code_alone(self) -> None:
         # Fifth Codex review of #239 (T1): in PowerShell 7.3 and later, a caller's
         # $PSNativeCommandUseErrorActionPreference = $true makes a failed `reg unload`

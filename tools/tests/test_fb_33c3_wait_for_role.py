@@ -27,6 +27,7 @@ from dayz_mcp import server
 from dayz_mcp.server import ServerConfig, build_app
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 _CLIENT_LINE = 'SCRIPT : Module: World; loaded 2349x files defines: "DAYZ_1_30,PLATFORM_WINDOWS,DIAG"'
 _SERVER_LINE = 'SCRIPT : Module: World; loaded 2351x files defines: "DAYZ_1_30,SERVER_FOR_WINDOWS,SERVER"'
@@ -140,6 +141,7 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(result["observed"], line)
                             self.assertEqual(_sides(result), {side})
 
+    @slow_test
     async def test_without_role_both_sides_are_read(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             dirs = _two_sides(directory)
@@ -158,6 +160,7 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                 await self._wait([client_profiles], role="server", lookback_from="launch")
         self.assertEqual(str(raised.exception), "profile_unresolved")
 
+    @slow_test
     async def test_a_side_folder_with_no_log_of_this_launch_waits(self) -> None:
         # The folder decides profile_unresolved, not its logs: a folder kept from
         # an earlier launch, or one with no log yet, is waited on (inbox 33c3).
@@ -177,6 +180,7 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(result["satisfied"])
                     self.assertEqual(result["scanned"]["files"], [])
 
+    @slow_test
     async def test_a_marker_with_role_reads_only_that_side(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             dirs = _two_sides(directory)
@@ -217,6 +221,7 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(result["satisfied"], satisfied)
                             self.assertEqual(_sides(result), sides)
 
+    @slow_test
     async def test_the_tool_without_role_reads_both_sides(self) -> None:
         # The tool's own default, not only the executor's (inbox 33c3).
         with tempfile.TemporaryDirectory() as directory:

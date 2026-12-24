@@ -1963,6 +1963,7 @@ class RotationModelTest(unittest.TestCase):
                 self.assertEqual(result.reason, "storage_not_a_directory")
                 self.assertEqual(_auth_key(after), _auth_key(before))
 
+    @slow_test
     def test_r3_d1_same_caller_walks_t1_t2_and_t3(self) -> None:
         """Retained aborts come from deaths of this same caller, not from planted files.
 
@@ -2088,6 +2089,7 @@ class RotationModelTest(unittest.TestCase):
         self.assertEqual(code, "storage_recovery_required")
         self.assertEqual(stub._last_storage_recovery_reason, "marker_type_unsupported")
 
+    @slow_test
     def test_r3_d3_cap_spies_nested_marker_and_tail(self) -> None:
         nested = b"[" * 30000 + b"0" + b"]" * 30000
         with TemporaryDirectory() as room:

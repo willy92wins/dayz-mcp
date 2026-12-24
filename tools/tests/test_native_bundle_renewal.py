@@ -22,6 +22,7 @@ from unittest.mock import patch
 from dayz_mcp import launcher_registry_update as updater
 from dayz_mcp import native_bundle
 from dayz_mcp import native_bundle_renewal as renewal
+from tests._tiers import slow_test
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
 BASELINE = b'{\n  "format_version": 1,\n  "launchers": []\n}\n'
@@ -384,6 +385,7 @@ class ClassifyTest(unittest.TestCase):
             _classify(self.fixture)
         self.assertEqual(caught.exception.reason, "external_set_changed")
 
+    @slow_test
     def test_guards_refuse_a_deliberate_change(self) -> None:
         self.fixture.drift("game.exe")
         cases = (
@@ -740,6 +742,7 @@ class RenewTest(unittest.TestCase):
         self.assertEqual(again.exception.reason, "build_failed")
         self.assertEqual(len(builds), 2)
 
+    @slow_test
     def test_two_concurrent_renewals_build_once(self) -> None:
         self.fixture.drift("game.exe")
         builds: list[str] = []

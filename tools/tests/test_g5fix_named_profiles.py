@@ -49,6 +49,7 @@ from dayz_mcp.server_cli import (
 )
 from tests.mcp_helpers import _content_json
 from tests.wait_for_helpers import PinnedClosePolicy
+from tests._tiers import slow_test
 
 TOKEN = "130"
 LEAF = "profiles-130"
@@ -125,6 +126,7 @@ class NamedPrepareTest(unittest.TestCase):
             self.assertTrue(client.is_dir())
             self.assertTrue(client_id)
 
+    @slow_test
     def test_missing_role_root_file_leaf_escape_denial_and_foreign_endpoint(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -409,6 +411,7 @@ class LogAndWaitTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
             self.assertIn(str(server_leaf), from_client)
             self.assertNotIn(str(legacy_server), from_client)
 
+    @slow_test
     async def test_logs_since_cursor_and_log_matches_ignore_foreign_leaves(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -705,6 +708,7 @@ class CloseAndDiagnosisTest(unittest.IsolatedAsyncioTestCase):
         runtime.lifecycle_close = lifecycle_close
         return runtime
 
+    @slow_test
     async def test_named_logout_completes_and_absence_warns(self) -> None:
         self._write(self.server_rpt, "boot\n" + CONNECT + LINK)
         self._write(self.client_rpt, "boot client\n")
@@ -1128,6 +1132,7 @@ class Round3FixesTest(unittest.IsolatedAsyncioTestCase):
 
         return _match
 
+    @slow_test
     async def test_unresolved_project_anchor_is_rejected_and_loader_consulted(self) -> None:
         """A row whose project cannot resolve never reaches the log readers.
 

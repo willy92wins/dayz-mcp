@@ -14,6 +14,7 @@ import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from tests._tiers import slow_test
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(os.environ.get("NIGHT0909_SERVER_SOURCE", str(ROOT / "tools/dayz_mcp/server.py")))
@@ -132,6 +133,7 @@ class EntityWaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["satisfied"])
         self.assertEqual(runtime.calls[0][0], "query_all_players")
 
+    @slow_test
     async def test_public_tool_schema_and_handler_forward_predicate(self):
         runtime = Runtime([reading(cargo_count=1)])
         config = subject.ServerConfig(mode="client", key="offline-test", client_platform="codex", log_sink=lambda _: None)

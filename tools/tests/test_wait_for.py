@@ -21,7 +21,7 @@ from dayz_mcp import loopback, server
 from dayz_mcp.server import ServerConfig, build_app
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
-from tests.wait_for_helpers import PinnedClosePolicy, _ExactWaitClock
+from tests.wait_for_helpers import PinnedClosePolicy, _ExactWaitClock, _FakeRuntime
 from tests._tiers import slow_test
 
 def _live_run(profiles: Path) -> dict:
@@ -41,31 +41,6 @@ def _live_run(profiles: Path) -> dict:
         "profiles": str(profiles),
         "processes": [{"pid": 4242, "creation_time_utc": stamp}],
     }
-
-
-class _FakeRuntime:
-    def __init__(
-        self, player_counts: list[object] | None = None, fallback: object = 0
-    ) -> None:
-        self.tool_lock = asyncio.Lock()
-        self._counts = list(player_counts or [])
-        self._fallback = fallback
-        self.lifecycle_status = None
-        self.lock_acquisitions = 0
-        self.bridge_calls = 0
-
-    async def call_bridge(
-        self, cmd: str, args: dict, peer: str, timeout_s: float
-    ) -> dict:
-        self.bridge_calls += 1
-        if cmd != "query_all_players":
-            raise server.ToolError(f"unexpected:{cmd}")
-        count = self._counts.pop(0) if self._counts else self._fallback
-        if isinstance(count, str):
-            raise server.ToolError(count)
-        if isinstance(count, dict):
-            return count
-        return {"ok": 1, "players": [{} for _ in range(count)]}
 
 
 _MAPPED_CLIENT_NOT_POLLING = "game_not_ready:reason=client_not_polling"
@@ -460,6 +435,7 @@ class WaitForTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clock.sleeps, [0.1])
         self.assertLess(wall, 0.3, f"deadline exceeded: {wall:.3f}s for timeout_s=0.1")
 
+    @slow_test
     async def test_sleep_does_not_hold_tool_lock(self) -> None:
         # Fails if wait_for wraps its whole body in `async with runtime.tool_lock`.
         # Holding the lock across the inter-probe sleep would starve every other
@@ -870,6 +846,7 @@ class WaitForBug086EvidenceTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestC
         self.assertTrue(result["satisfied"])
         self.assertIn(needle, str(result["observed"]))
 
+    @slow_test
     async def test_the_public_tool_default_also_sees_the_earlier_response(self) -> None:
         """Same sequence, but through the tool an agent actually calls.
 

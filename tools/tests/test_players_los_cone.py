@@ -67,6 +67,7 @@ from tests.enforce_subset_helpers import (
 )
 from tests.fence_helpers import bind_both_peers
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 COMMAND = "players_los_cone"
@@ -1955,6 +1956,7 @@ class DispatchPlayersLosConeTest(unittest.TestCase):
         self.assertIs(normalized["players_los_cone"]["truncated"], True)
         self.assertIs(normalized["evidence"]["truncated"], True)
 
+    @slow_test
     def test_t13_dispatch_cardinal_headings_real_body(self) -> None:
         # Cardinal headings with nonzero yaw catch sign flips in Math.Atan2(dx, dz):
         # Math.Atan2(-dx, dz) casts west instead of east at yaw 90, flips yaw_off_deg
@@ -2338,6 +2340,7 @@ class PlayersLosConeToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(COMMAND, tools)
         return tools[COMMAND].description or ""
 
+    @slow_test
     async def test_t16_registered_closed_schema_peer_errors_and_description(self) -> None:
         self.assertIn(COMMAND, server._CLOSED_SCHEMA_TOOLS)
         description = await self._description()

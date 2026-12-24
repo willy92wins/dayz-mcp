@@ -25,6 +25,7 @@ from dayz_mcp.bridge_readiness import EXPECTED_SERVER_ARG_CONTRACT_HASH, SERVER_
 from dayz_mcp.core import EXPECTED_BRIDGE_VERSION
 from tests._addon_paths import addon_root
 from tests.fence_helpers import INST_SERVER, PID_SERVER, bound_queue
+from tests._tiers import slow_test
 
 # What the PBOs before this fix announce (main 70672814, #519 E5118502).
 OLDER_PBO_ARG_CONTRACT_HASH = "49cc1290c4293fcb"
@@ -175,6 +176,7 @@ class SceneRaycastToolBlankUidTest(unittest.IsolatedAsyncioTestCase):
                 return call, str(exc)
         return call, None
 
+    @slow_test
     async def test_a_blank_uid_is_refused_before_the_bridge_whatever_ignore_says(self) -> None:
         for ignore in ("", "player"):
             with self.subTest(ignore=ignore):
@@ -185,6 +187,7 @@ class SceneRaycastToolBlankUidTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(error)
                 self.assertIn("uid", error)
 
+    @slow_test
     async def test_ignore_player_without_uid_says_how_to_migrate(self) -> None:
         call, error = await self._call(
             {"from_pos": [0.0, 1.0, 0.0], "to": [0.0, 0.0, 0.0], "ignore": "player"}
@@ -212,12 +215,14 @@ class SceneRaycastSurfaceTextTest(unittest.IsolatedAsyncioTestCase):
         names = [n for n in self.tools["scene_raycast"].inputSchema["properties"] if n not in ("from", "from_pos")]
         self.assertEqual(names, ["to", "method", "ignore", "radius", "intersect", "timeout_s", "uid"])
 
+    @slow_test
     async def test_players_visibility_says_the_ray_excludes_the_players_gear(self) -> None:
         text = self.tools["players_visibility"].description
         self.assertNotIn("not checked", text)
         self.assertIn("wears, carries or holds", text)
         self.assertIn("raycast_budget_exhausted", text)
 
+    @slow_test
     async def test_the_cones_say_an_exhausted_ray_is_ray_hit_without_hit_fields(self) -> None:
         for name in ("players_los_cone", "loot_los_cone"):
             with self.subTest(tool=name):
@@ -226,6 +231,7 @@ class SceneRaycastSurfaceTextTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("never a clear line", text)
                 self.assertNotIn("ray_hit is also true", text)
 
+    @slow_test
     async def test_scene_raycast_tells_the_two_budgets_apart(self) -> None:
         text = self.tools["scene_raycast"].description
         self.assertIn("it is not the cones' gap_kind=ray_budget_exceeded", text)

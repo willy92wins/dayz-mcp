@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from dayz_mcp import pack_only
+from tests._tiers import slow_test
 
 
 # IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_CLOUD.
@@ -40,6 +41,7 @@ def _remove_junction(link: Path) -> None:
 
 
 class PackOnlyJunctionTest(unittest.TestCase):
+    @slow_test
     @unittest.skipUnless(os.name == "nt", "directory junctions are a Windows feature")
     def test_self_junction_without_assets_returns_false_within_bound(self) -> None:
         """Pre-fix rglob follows the junction. A bounded child must still finish."""

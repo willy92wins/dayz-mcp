@@ -27,6 +27,7 @@ from tests.enforce_subset_helpers import (
     translate,
 )
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = addon_root() / "scripts"
@@ -509,6 +510,7 @@ class PythonToolTest(unittest.IsolatedAsyncioTestCase):
                     payloads.append(_content_json(await app.call_tool("query_player_state", {**arguments, "timeout_s": 2.0})))
         return payloads, enqueued
 
+    @slow_test
     async def test_cursor_filter_next_and_overflow(self) -> None:
         events = [{"seq": n, "kind": "enter"} for n in (1, 2, 3, 4)]
         (payload,), _ = await self._call({"trigger_cursor": 2, "trigger_run": 4242}, _answer(events, evicted=3))
@@ -520,6 +522,7 @@ class PythonToolTest(unittest.IsolatedAsyncioTestCase):
         (payload,), _ = await self._call({"trigger_cursor": 3, "trigger_run": 4242}, _answer(events, evicted=3))
         self.assertEqual(payload["state"]["trigger_events_overflow"], False)
 
+    @slow_test
     async def test_other_run_resets_and_returns_every_event(self) -> None:
         events = [{"seq": n, "kind": "enter"} for n in (1, 2, 3)]
         (payload,), _ = await self._call({"trigger_cursor": 2, "trigger_run": 999}, _answer(events))
@@ -528,6 +531,7 @@ class PythonToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["seq"] for e in state["trigger_events"]], [1, 2, 3])
         self.assertEqual(state["trigger_next_cursor"], 3)
 
+    @slow_test
     async def test_bad_args_refused_without_bridge_call(self) -> None:
         for arguments in ({"trigger_cursor": -1}, {"trigger_run": -1}, {"trigger_cursor": 1, "trigger_run": 0}):
             with self.subTest(arguments=arguments):
@@ -541,6 +545,7 @@ class PythonToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("bad_args", str(caught.exception))
                 self.assertEqual(enqueued, [])
 
+    @slow_test
     async def test_older_pbo_passes_through(self) -> None:
         answer = _answer(None)
         (payload,), _ = await self._call({}, answer)

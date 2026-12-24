@@ -126,6 +126,7 @@ class DayzTestRunTakeoverTests(unittest.IsolatedAsyncioTestCase):
         ):
             return _content_json(await app.call_tool("dayz_test_run", args))
 
+    @slow_test
     async def test_p5_foreign_running_is_takeover_required(self) -> None:
         execute = AsyncMock(side_effect=AssertionError("must not launch"))
         payload = await self._call(
@@ -159,6 +160,7 @@ class DayzTestRunTakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("takeover=true", hint)
         self.assertNotIn("stop it with dayz_test_stop", hint)
 
+    @slow_test
     async def test_p6_takeover_stops_then_launches(self) -> None:
         run_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         stop = AsyncMock(
@@ -195,6 +197,7 @@ class DayzTestRunTakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.get("evicted_run_id"), run_id)
         kill.assert_not_called()
 
+    @slow_test
     async def test_takeover_is_published_on_the_tool(self) -> None:
         app, _ = server_module.build_app(
             ServerConfig(key="k", port=0, log_sink=lambda _m: None)
@@ -238,6 +241,7 @@ class DayzTestRunIdentityR9Tests(unittest.IsolatedAsyncioTestCase):
             "queue": [],
         }
 
+    @slow_test
     async def test_takeover_defaults_false_and_does_not_stop(self) -> None:
         run_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         execute = AsyncMock(side_effect=AssertionError("must not launch"))
@@ -274,6 +278,7 @@ class DayzTestRunIdentityR9Tests(unittest.IsolatedAsyncioTestCase):
         stop.assert_not_awaited()
         self.assertEqual(payload.get("error_code"), TAKEOVER_REQUIRED)
 
+    @slow_test
     async def test_owned_running_does_not_takeover_stop(self) -> None:
         run_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         execute = AsyncMock(
@@ -421,6 +426,7 @@ class DayzTestRunAdmissionServerBootTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("server_boot", payload)
         self.assertIsNone(payload["server_boot"])
 
+    @slow_test
     async def test_takeover_required_answer_has_null_server_boot(self) -> None:
         payload = await self._call(
             box=self._box(self._run(state="RUNNING", owner="other")),
@@ -429,6 +435,7 @@ class DayzTestRunAdmissionServerBootTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.get("error_code"), TAKEOVER_REQUIRED)
         self._assert_null_server_boot(payload)
 
+    @slow_test
     async def test_protected_run_answer_has_null_server_boot(self) -> None:
         payload = await self._call(
             box=self._box(self._run(state="RUNNING_IDLE", owner=None)),
@@ -437,6 +444,7 @@ class DayzTestRunAdmissionServerBootTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.get("error_code"), "run_protected")
         self._assert_null_server_boot(payload)
 
+    @slow_test
     async def test_queue_refusal_has_null_server_boot(self) -> None:
         box = self._box(port_scan_known=False)
         wait = AsyncMock(return_value={"ok": False, "ticket": None, "box": box, "error": "port_scan_unknown"})
@@ -445,6 +453,7 @@ class DayzTestRunAdmissionServerBootTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.get("error_code"), "port_scan_unknown")
         self._assert_null_server_boot(payload)
 
+    @slow_test
     async def test_failed_box_wait_has_null_server_boot(self) -> None:
         box = self._box(self._run(state="RUNNING", owner="other"))
         wait = AsyncMock(return_value={"ok": False, "ticket": None, "box": box})
@@ -453,6 +462,7 @@ class DayzTestRunAdmissionServerBootTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.get("error_code"), TAKEOVER_REQUIRED)
         self._assert_null_server_boot(payload)
 
+    @slow_test
     async def test_launch_refused_as_active_run_has_null_server_boot(self) -> None:
         execute = AsyncMock(
             side_effect=server_module.dayz_test_tool.DayzTestToolError(
@@ -464,6 +474,7 @@ class DayzTestRunAdmissionServerBootTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.get("error_code"), "active_run_exists")
         self._assert_null_server_boot(payload)
 
+    @slow_test
     async def test_failed_takeover_stop_gains_only_null_server_boot(self) -> None:
         envelope = server_module.dayz_test_tool._failed_stop_envelope(
             self._OTHER_RUN,

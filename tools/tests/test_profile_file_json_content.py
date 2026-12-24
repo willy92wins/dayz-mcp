@@ -24,6 +24,7 @@ if str(_TOOLS_DIR) not in sys.path:
 from dayz_mcp import server
 from dayz_mcp.server import ServerConfig, build_app
 from tests.client_helpers import _fixture_client_runtime
+from tests._tiers import slow_test
 
 PATH = "LFHeli/crash/1_2_3_4.json"
 
@@ -61,6 +62,7 @@ class ProfileFileContentTest(unittest.IsolatedAsyncioTestCase):
     async def test_no_content_arrives_as_none(self) -> None:
         self.assertIsNone(await self._write())
 
+    @slow_test
     async def test_a_non_string_content_is_still_refused(self) -> None:
         for content in (5, 1.5, True, {"Crashed": 1}, ["a"]):
             with self.subTest(content=content):
@@ -72,12 +74,14 @@ class ProfileFileContentTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("valid string", str(raised.exception))
                 self.assertEqual(len(self.seen), before)
 
+    @slow_test
     async def test_the_schema_keeps_content_optional_among_its_parameters(self) -> None:
         tools = {tool.name: tool for tool in await self.app.list_tools()}
         schema = tools["profile_file"].inputSchema
         self.assertEqual(set(schema["properties"]), {"mode", "path", "content", "project"})
         self.assertNotIn("content", schema.get("required", []))
 
+    @slow_test
     def test_the_annotation_names_the_pre_parse(self) -> None:
         source = Path(server.__file__).read_text(encoding="utf-8")
         start = source.index("    async def profile_file(")

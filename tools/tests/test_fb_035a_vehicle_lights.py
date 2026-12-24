@@ -31,6 +31,7 @@ from tests.enforce_subset_helpers import (
     method_body,
     translate,
 )
+from tests._tiers import slow_test
 
 SCRIPTS = addon_root() / "scripts" / "5_Mission"
 CLIENT_BRIDGE = SCRIPTS / "MCPClientBridge.c"
@@ -514,6 +515,7 @@ class VehicleTelemetryToolPosTest(unittest.IsolatedAsyncioTestCase):
             "vehicle_telemetry", {"pos": [1.0, 2.0, 3.0]}, "client", 1.0
         )
 
+    @slow_test
     async def test_without_pos_forwards_empty_args(self) -> None:
         self.runtime.call_bridge = AsyncMock(return_value={"ok": True, "found": False})
         await self.app.call_tool("vehicle_telemetry", {"timeout_s": 1.0})
@@ -521,6 +523,7 @@ class VehicleTelemetryToolPosTest(unittest.IsolatedAsyncioTestCase):
             "vehicle_telemetry", {}, "client", 1.0
         )
 
+    @slow_test
     async def test_null_pos_forwards_empty_args(self) -> None:
         # pos is optional, so null is the same as leaving it out, not a
         # schema failure (H1, Codex's second review).
@@ -690,6 +693,7 @@ class TelemetryReadDescriptionLightsTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(server, "ClientRuntime", return_value=runtime):
             self.app, _runtime = build_app(config)
 
+    @slow_test
     def test_telemetry_read_lists_lights_on_server(self) -> None:
         tool = self.app._tool_manager.get_tool("telemetry_read")
         description = tool.description or ""

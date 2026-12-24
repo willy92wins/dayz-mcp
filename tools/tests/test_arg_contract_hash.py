@@ -33,6 +33,7 @@ from tests.enforce_subset_helpers import (
     method_body,
     translate,
 )
+from tests._tiers import slow_test
 
 
 BRIDGE_PATH = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
@@ -508,10 +509,12 @@ class ArgContractHashTest(unittest.TestCase):
             server_module.EXPECTED_SERVER_ARG_CONTRACT_HASH,
         )
 
+    @slow_test
     def test_enforce_declares_and_wires_the_same_hash(self) -> None:
         source = BRIDGE_PATH.read_text(encoding="utf-8")
         verify_enforce_arg_contract_hash(source)
 
+    @slow_test
     def test_innocuous_reads_of_cached_hash_are_allowed(self) -> None:
         source = BRIDGE_PATH.read_text(encoding="utf-8")
         ctor_head = "\tvoid MCPBridge()\n"
@@ -669,6 +672,7 @@ class ArgContractHashTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, _UNVERIFIED_PROFILE):
             verify_enforce_arg_contract_hash(mutant)
 
+    @slow_test
     def test_receiver_out_declaration_and_arity_are_rejected(self) -> None:
         source = BRIDGE_PATH.read_text(encoding="utf-8")
         try_init_head = "\tprotected void TryInit()\n\t{\n"
@@ -699,6 +703,7 @@ class ArgContractHashTest(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, _TOO_MANY_ARGUMENTS):
                 verify_enforce_arg_contract_hash(mutant)
 
+    @slow_test
     def test_gate_resolves_only_its_subset(self) -> None:
         """Sol d2-r8: see the server-capabilities test of the same name."""
         source = BRIDGE_PATH.read_text(encoding="utf-8")
@@ -727,6 +732,7 @@ class ArgContractHashTest(unittest.TestCase):
         ) + _FOREIGN_OUT_PRINT_ONLY
         verify_enforce_arg_contract_hash(control)
 
+    @slow_test
     def test_inheritance_and_container_aliases(self) -> None:
         try_init_head = "\tprotected void TryInit()\n\t{\n"
         source = BRIDGE_PATH.read_text(encoding="utf-8")
@@ -806,6 +812,7 @@ class ArgContractHashTest(unittest.TestCase):
         with self.subTest(case="vanilla_typedef_is_a_container"):
             verify_enforce_arg_contract_hash(vanilla)
 
+    @slow_test
     def test_enforce_hash_cache_mutants_are_rejected(self) -> None:
         source = BRIDGE_PATH.read_text(encoding="utf-8")
         decl_line = f'\tprotected const string SERVER_ARG_CONTRACT_HASH = "{server_module.EXPECTED_SERVER_ARG_CONTRACT_HASH}";\n'

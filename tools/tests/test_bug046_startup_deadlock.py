@@ -35,6 +35,7 @@ from tests._tree_identity import (
     editable_mapped_tools_dir,
 )
 from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 DAEMON_FIXTURE_SITE = Path(__file__).resolve().parent / "fixtures" / "dayz_mcp"
@@ -53,9 +54,9 @@ FIXTURE_DAEMON_EXIT_BUDGET_S = 20.0
 # does not own (a pipe a grandchild still holds after a kill, a lock taken by a
 # process the test did not start) would sit until the CI job's 30 minutes ran
 # out, with nothing in the log. HangGuardedTestCase dumps every thread's stack
-# and exits instead. It sits above the most one test here can spend on bounded
-# waits: the crash-boundary test, 4 x (17 + 40 + 25) s = 328 s.
-HANG_GUARD_S = 480.0
+# and exits instead. HANG_GUARD_S (tests/hang_guard_helpers.py) sits above the
+# most one test here can spend on bounded waits: the crash-boundary test,
+# 4 x (17 + 40 + 25) s = 328 s.
 
 
 class SimulatedCrash(BaseException):
@@ -1296,6 +1297,7 @@ with daemon_startup_election(paths) as elected:
             with daemon_startup_election(paths) as elected:
                 self.assertTrue(elected)
 
+    @slow_test
     def test_runtime_root_lock_has_cross_process_ownership_and_recovers(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1393,6 +1395,7 @@ class TreeIdentityTest(HangGuardedTestCase):
             "fixture cwd still follows the editable mapping",
         )
 
+    @slow_test
     def test_fixture_child_loads_dayz_mcp_from_this_checkout(self) -> None:
         """A child with only the fixture on PYTHONPATH must still import this copy.
 
@@ -1507,6 +1510,7 @@ class TreeIdentityTest(HangGuardedTestCase):
             f"live cwd still imported the editable mapping: {loaded}",
         )
 
+    @slow_test
     def test_fixture_child_drops_editable_finder(self) -> None:
         """Sitecustomize must call the helper; a path insert does not drop the finder."""
         self.assertIsNotNone(editable_mapped_tools_dir())

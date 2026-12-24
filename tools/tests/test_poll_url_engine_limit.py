@@ -49,6 +49,7 @@ from urllib.parse import parse_qs, urlparse
 from dayz_mcp import loopback
 from dayz_mcp.bridge_readiness import EXPANSION_AI_VERB_BITS, parse_capability_mask
 from tests.poll_harness_helpers import _MISSION, _bridge_harness, _dispatch_branches
+from tests._tiers import slow_test
 
 
 ENGINE_URL_MAX = 1024
@@ -143,6 +144,7 @@ class PollUrlEngineLimitTest(unittest.TestCase):
         self.assertIn("&pc=106&lpims=1100&cc=12", url)
         self.assertLessEqual(len(url), ENGINE_URL_MAX, f"server poll URL is {len(url)} characters")
 
+    @slow_test
     def test_every_counter_value_fits_on_both_bridges(self) -> None:
         for name in ("MCPBridge.c", "MCPClientBridge.c"):
             with self.subTest(bridge=name):
@@ -166,6 +168,7 @@ class PollUrlEngineLimitTest(unittest.TestCase):
         self.assertLessEqual(len(_saturated_url("MCPBridge.c")) + extra,
                              ENGINE_URL_MAX)
 
+    @slow_test
     def test_full_256_bit_mask_stays_within_the_limit(self) -> None:
         # Every verb the tables can ever hold: a 256-bit mask is 64 hex
         # digits. Replacing the announced cm value in the saturated poll

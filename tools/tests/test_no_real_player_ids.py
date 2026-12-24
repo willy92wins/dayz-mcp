@@ -26,6 +26,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from tests._tiers import slow_test
 
 ALLOWED_STEAM_IDS: tuple[str, ...] = (
     "76561198000000000",
@@ -932,6 +933,7 @@ class WalkHelpersTest(unittest.TestCase):
 
 
 class TestsTreeScanTest(unittest.TestCase):
+    @slow_test
     def test_no_real_player_ids_under_tests(self) -> None:
         problems = _scan_directory(_TESTS_DIR)
 

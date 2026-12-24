@@ -24,6 +24,7 @@ from tests.enforce_subset_helpers import (
 )
 from tests.fence_helpers import INST_CLIENT, INST_SERVER, PID_CLIENT, PID_SERVER, bound_queue
 from tests.player_move_helpers import _LogString, _without_comments
+from tests._tiers import slow_test
 
 
 REPO = _TOOLS_DIR.parent
@@ -435,6 +436,7 @@ class PlayerSetStanceSchemaTest(unittest.IsolatedAsyncioTestCase):
         call.assert_not_awaited()
         return _tool_error_text(caught.exception)
 
+    @slow_test
     def test_uid_stance_and_recover_are_the_closed_schema(self) -> None:
         tool = self.tools[CMD]
         self.assertEqual(set(tool.parameters["properties"]), {"uid", "stance", "recover", "timeout_s"})
@@ -444,6 +446,7 @@ class PlayerSetStanceSchemaTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(CMD, loopback.SERVER_COMMANDS)
         self.assertNotIn(CMD, loopback.LIVE_ADMIN_COMMANDS)
 
+    @slow_test
     async def test_wire_always_sends_uid_stance_and_recover(self) -> None:
         self.assertEqual(
             await self._forwarded({"uid": UID, "stance": "erect"}),
@@ -458,6 +461,7 @@ class PlayerSetStanceSchemaTest(unittest.IsolatedAsyncioTestCase):
             (CMD, {"uid": UID, "stance": "prone", "recover": False}, "server", 15.0),
         )
 
+    @slow_test
     async def test_empty_uid_unknown_stance_and_unknown_keys_are_rejected(self) -> None:
         for arguments, part in (
             ({}, "uid"),
@@ -793,6 +797,7 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
         self.assertIn('MCPStanceCancel("timeout")', pending_tail)
         self.assertNotIn("m_MCPStanceRequestId <= m_MCPStanceClosedFloor", pending_tail)
 
+    @slow_test
     def test_p1_1_owner_checks_guards_and_move_before_sending_start_iud(self) -> None:
         # Sol P1 #1a: when the owner is impeded (no_move_command or busy) while
         # the server is ready, the owner must NOT emit a start IUD early; on
@@ -876,6 +881,7 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
             self.assertFalse(pair.server.active_now())
             self.assertFalse(pair.server.busy_now())
 
+    @slow_test
     def test_p1_2_cancel_ack_after_owner_apply_keeps_server_start_until_applied_then_unlocks(self) -> None:
         # Sol P1 #2: owner applies; server accepts start IUD but waits on
         # busy/no_move_command; lease_close arrives and owner sends cancel ACK;
@@ -938,6 +944,7 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
                     self.assertFalse(pair.server.active_now())
                     self.assertFalse(pair.server.busy_now())
 
+    @slow_test
     def test_r2_p1_1_server_keeps_owner_applied_start_across_server_refusals(self) -> None:
         # Sol r2 P1 #1: once the server accepts a start IUD (the owner already
         # applied ForceStance), server-side hard/terminal refusals while that
@@ -1019,6 +1026,7 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
             self.assertFalse(pair.server.active_now())
             self.assertFalse(pair.server.busy_now())
 
+    @slow_test
     def test_r2_p1_2_stale_or_duplicate_cancel_never_cancels_next_request_and_close_deduplicates(self) -> None:
         # Sol r2 P1 #2: duplicate/stale cancel RPCs must be idempotent and bound
         # to their request id without cancelling subsequent starts; server close
@@ -1235,6 +1243,7 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
         self.assertEqual(pair.owner.stance_idx, _STANCE_CONSTS.STANCEIDX_ERECT)
         self.assertEqual(pair.server.stance_idx, _STANCE_CONSTS.STANCEIDX_ERECT)
 
+    @slow_test
     def test_r3_p2_1_death_after_apply_clears_unlock_while_living_no_move_keeps_retry(self) -> None:
         # Sol r3 P2 #1: dying after apply (Pending=false, Unlock=true) removes
         # HumanCommandMove and must clear the unlock/close state instead of
@@ -1696,6 +1705,7 @@ class PlayerSetStanceM1RegressionTest(unittest.TestCase):
             self.assertEqual(pair.owner.force_calls, [])
             self.assertEqual(pair.server.force_calls, [])
 
+    @slow_test
     def test_r7_p1_respawned_owner_conn_gen_and_bounded_cancel_expiry(self) -> None:
         # #542 round 3 (bench): a respawned body's owner never answered the
         # stance start because m_MCPConnGen was 0 (InvokeOnConnect skipped by

@@ -19,6 +19,7 @@ if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
 from tests.lifecycle_helpers import _wait_for_dayz_mcp_background_workers
+from tests._tiers import slow_test
 
 
 # --- from test_task7_review_regressions.py ---
@@ -62,6 +63,7 @@ class DayzMcpWorkerWaitTest(unittest.TestCase):
 
 
 class SettlementFlakeProbeExitTest(unittest.TestCase):
+    @slow_test
     def test_setup_import_failure_exits_nonzero_and_keeps_fail_counts(self) -> None:
         # Reviewer: CLASS -> tests.__missing_codex_review__, one loop,
         # unittest FAILED (errors=1), loops=1 fails=1, but harness exit 0.

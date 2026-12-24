@@ -1708,7 +1708,10 @@ async def _collect_server_boot(
             if _past_deadline():
                 break
             if selected_rpt is None:
-                retryable, selected_rpt = _probe_server_boot_rpt(
+                # Listing a full profile folder and reading the dates of its RPT
+                # files takes long enough to hold up every other call on the loop.
+                retryable, selected_rpt = await asyncio.to_thread(
+                    _probe_server_boot_rpt,
                     profiles_dir,
                     policy.dev_root,
                     floor_s,
@@ -2388,7 +2391,7 @@ def _bridge_status_cause(exc: BaseException) -> str:
         transport = getattr(exc, "winerror", None)
     if isinstance(transport, int) and not isinstance(transport, bool):
         return f"{name}:{transport}"
-    token = str(exc).strip()
+    token = str(exc).split(":", 1)[0].strip()
     if (
         3 <= len(token) <= 64
         and token[0].isascii()
@@ -4797,6 +4800,50 @@ def _failed_stop_envelope(
     return payload
 
 
+def _retire_blocked_of(row: dict[str, object]) -> tuple[str, list[int]] | None:
+    """The reason and the PIDs of the DayZ processes that keep a dead run's
+    record, or None when the row carries no readable ``retire_blocked``."""
+    blocked = row.get("retire_blocked")
+    if not isinstance(blocked, dict):
+        return None
+    reason = blocked.get("reason")
+    processes = blocked.get("processes")
+    if (
+        not isinstance(reason, str)
+        or not _STOP_ENVELOPE_REASON.fullmatch(reason)
+        or not isinstance(processes, list)
+        or not processes
+    ):
+        return None
+    pids: list[int] = []
+    for item in processes:
+        if not isinstance(item, dict):
+            return None
+        pid = item.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return None
+        pids.append(pid)
+    return reason, pids
+
+
+def _retire_blocked_remediation(pids: list[int]) -> str:
+    """The next step for a stop over a dead run a foreign DayZ keeps listed."""
+    listed = ", ".join(f"PID {pid}" for pid in pids)
+    if len(pids) == 1:
+        return (
+            "The run is already dead and nothing has to be stopped. Its record "
+            f"stays because the DayZ of {listed} cannot be told apart from it. "
+            "The daemon retires the record by itself after that process ends. "
+            "Do not close that DayZ unless this session started it."
+        )
+    return (
+        "The run is already dead and nothing has to be stopped. Its record "
+        f"stays because the DayZ of {listed} cannot be told apart from it. "
+        "The daemon retires the record by itself after those processes end. "
+        "Do not close those DayZ processes unless this session started them."
+    )
+
+
 def _h14_caller_session(runtime: _Runtime) -> str | None:
     identity = getattr(runtime, "identity", None)
     if identity is None:
@@ -5209,13 +5256,15 @@ async def execute_dayz_test_stop(
                 )
                 if stop_failed_reconcile or not_adoptable_reconcile:
                     reconciled = False
+                    stopped_row: dict[str, object] | None = None
+                    blocked: tuple[str, list[int]] | None = None
                     try:
                         snapshot = await runtime.lifecycle_status()
                     except Exception:
                         pass
                     else:
                         try:
-                            stopped = _exact_run(snapshot, run_id)
+                            stopped_row = _exact_run(snapshot, run_id)
                         except DayzTestToolError as exc:
                             # fb-20260918-165857-744a / fb-20261116-020242-8bed:
                             # a reaped/missing row after the worker already
@@ -5226,20 +5275,24 @@ async def execute_dayz_test_stop(
                         except Exception:
                             pass
                         else:
-                            processes = stopped.get("processes")
+                            processes = stopped_row.get("processes")
+                            blocked = _retire_blocked_of(stopped_row)
                             # fb-20261212-123521-3b07: a row that still claims
                             # RUNNING/RUNNING_IDLE is still the row the box
                             # lists, so an empty process list is not a finished
                             # stop; only a settled row (EXITED, or the
                             # UNRECONCILED 744a case) reconciles.
+                            # fb-20261223-191218-3477: nor does one a DayZ
+                            # nothing accounts for still holds.
                             processes_gone = (
                                 stop_failed_reconcile
+                                and blocked is None
                                 and isinstance(processes, list)
                                 and not processes
-                                and stopped.get("state") != "RUNNING_IDLE"
-                                and stopped.get("state") != "RUNNING"
+                                and stopped_row.get("state") != "RUNNING_IDLE"
+                                and stopped_row.get("state") != "RUNNING"
                             )
-                            if stopped.get("state") == "EXITED" or processes_gone:
+                            if stopped_row.get("state") == "EXITED" or processes_gone:
                                 reconciled = True
                     if reconciled:
                         result.update(
@@ -5249,6 +5302,13 @@ async def execute_dayz_test_stop(
                             cleanup_degraded=False,
                             run_id=run_id,
                         )
+                    elif stop_failed_reconcile and stopped_row is not None:
+                        # fb-20261223-191218-3477: the record of an already-dead
+                        # run stays while a DayZ nothing accounts for is open.
+                        if blocked is not None:
+                            reason, pids = blocked
+                            result["reason"] = reason
+                            result["remediation"] = _retire_blocked_remediation(pids)
             # 2edd-2: dayz_test_stop always drives the kill path today. Surface
             # that on the MCP envelope so "succeeded" is not read as "exit
             # metrics were collected" (Leaked lines, Destroying game, etc.).
@@ -5518,14 +5578,30 @@ def _close_role_folder(
 
 
 def _list_rpt_files(profiles_dir: Path) -> list[Path] | None:
+    """RPT files in a profile directory, in one ``scandir`` pass.
+
+    The suffix is checked before asking the disk: a profile directory holds
+    thousands of files that are not RPT, and ``Path.is_file`` issues a fresh
+    status call per entry while ``DirEntry.is_file`` reuses the directory
+    listing on Windows. An entry that cannot be read is skipped, and a folder
+    that cannot be listed returns ``None``.
+    """
+    found: list[Path] = []
     try:
-        return [
-            item
-            for item in profiles_dir.iterdir()
-            if item.is_file() and item.suffix.casefold() == ".rpt"
-        ]
+        with os.scandir(profiles_dir) as scan:
+            for entry in scan:
+                item = profiles_dir / entry.name
+                if item.suffix.casefold() != ".rpt":
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                found.append(item)
     except OSError:
         return None
+    return found
 
 
 def _newest_rpt(profiles_dir: Path) -> Path | None:
@@ -6382,8 +6458,7 @@ async def execute_dayz_test_close(
             if folder is None:
                 missing_rpt.append(role)
                 continue
-            listed = _list_rpt_files(Path(folder))
-            newest = None if listed is None else _newest_rpt(Path(folder))
+            newest = await asyncio.to_thread(_newest_rpt, Path(folder))
             if newest is None:
                 missing_rpt.append(role)
                 continue
@@ -6492,9 +6567,9 @@ async def execute_dayz_test_close(
         event = _retired_event(current, run_id)
         if event is not None:
             retired_event = event
-        _read_rpts()
+        await asyncio.to_thread(_read_rpts)
         if retired_event == "run_reaped":
-            _read_rpts()
+            await asyncio.to_thread(_read_rpts)
             return
         if retired_event is not None:
             return
@@ -6519,7 +6594,7 @@ async def execute_dayz_test_close(
         if event is not None:
             retired_event = event
         if retired_event == "run_reaped":
-            _read_rpts()
+            await asyncio.to_thread(_read_rpts)
 
     if not no_window:
         await _observe()

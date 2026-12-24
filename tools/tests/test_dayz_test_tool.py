@@ -25,7 +25,9 @@ from tests.dayz_test_tool_helpers import (
     _policy,
     _sealed,
     _terminal,
+    no_server_boot_wait,
 )
+from tests._tiers import slow_test
 
 
 def _worker_mod_arg(
@@ -1013,6 +1015,7 @@ class DayzTestTerminalTest(unittest.TestCase):
 
 class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
+        no_server_boot_wait(self)
         patcher = patch.object(
             dayz_test_tool,
             "evaluate_steam_session",
@@ -1055,17 +1058,6 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
         )
         vpp_patcher.start()
         self.addCleanup(vpp_patcher.stop)
-        boot_clock = _FakeBootClock()
-        clock_patcher = patch.object(
-            dayz_test_tool, "_server_boot_clock", side_effect=boot_clock.now
-        )
-        clock_patcher.start()
-        self.addCleanup(clock_patcher.stop)
-        sleep_patcher = patch.object(
-            dayz_test_tool, "_server_boot_sleep", side_effect=boot_clock.sleep
-        )
-        sleep_patcher.start()
-        self.addCleanup(sleep_patcher.stop)
 
     async def _launch_and_capture(self, **kwargs: object):
         policy = kwargs.pop("policy", _policy())
@@ -3027,6 +3019,7 @@ class PeerAgeTest(unittest.TestCase):
 
 class SteamAutoRemediationTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
+        no_server_boot_wait(self)
         vpp_patcher = patch.object(
             dayz_test_tool,
             "preflight_vpp_request",
@@ -3039,17 +3032,6 @@ class SteamAutoRemediationTest(unittest.IsolatedAsyncioTestCase):
         )
         vpp_patcher.start()
         self.addCleanup(vpp_patcher.stop)
-        boot_clock = _FakeBootClock()
-        clock_patcher = patch.object(
-            dayz_test_tool, "_server_boot_clock", side_effect=boot_clock.now
-        )
-        clock_patcher.start()
-        self.addCleanup(clock_patcher.stop)
-        sleep_patcher = patch.object(
-            dayz_test_tool, "_server_boot_sleep", side_effect=boot_clock.sleep
-        )
-        sleep_patcher.start()
-        self.addCleanup(sleep_patcher.stop)
         desktop_patcher = patch.object(
             dayz_test_tool,
             "evaluate_prerun_desktop",
@@ -3712,6 +3694,7 @@ class DayzTestServerBootTest(unittest.IsolatedAsyncioTestCase):
             {"GameLib": 1, "Game": 2, "World": 4, "Mission": 3},
         )
 
+    @slow_test
     async def test_server_mode_without_mission_honors_server_wait_s_and_caps_at_sixty(
         self,
     ) -> None:
@@ -3850,6 +3833,7 @@ class DayzTestServerBootTest(unittest.IsolatedAsyncioTestCase):
         denied_copy = dict(denied, elapsed_s=0.0)
         self.assertEqual(denied_copy, baseline_copy)
 
+    @slow_test
     async def test_rpt_without_script_log_or_with_non_script_log_is_null_while_empty_script_reports(
         self,
     ) -> None:
@@ -4218,6 +4202,7 @@ class DayzTestServerBootTest(unittest.IsolatedAsyncioTestCase):
             {"GameLib": 1, "Game": 2, "World": 4},
         )
 
+    @slow_test
     async def test_slow_read_past_deadline_stops_without_further_read_pbo_or_sleep(
         self,
     ) -> None:
@@ -4238,6 +4223,9 @@ class DayzTestServerBootTest(unittest.IsolatedAsyncioTestCase):
                 dayz_test_tool.preflight_bridge_contract_request,
                 # #578: the mod fingerprint report is not the boot probe.
                 dayz_test_tool.server_boot.mod_fingerprints,
+                # The folder probe opens no log, and the poll awaits it to the
+                # end: it cannot leave a read running past the deadline.
+                dayz_test_tool._probe_server_boot_rpt,
             ):
                 boot_to_thread_calls.append(func)
             return await real_to_thread(func, *args, **kwargs)

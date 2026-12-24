@@ -21,6 +21,7 @@ if str(TOOLS_DIR) not in sys.path:
 import install_mcp as installer
 from dayz_mcp import knowledge
 from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 try:
     knowledge_pack = importlib.import_module("dayz_mcp.knowledge_pack")
@@ -46,7 +47,9 @@ def _run_knowledge_prepare(
 ) -> None:
     def before_replace() -> None:
         ready.set()
-        if not release.wait(10.0):
+        # A spawned child imports the whole server before it gets here: this
+        # is the parent's barrier, not a deadline the test measures.
+        if not release.wait(HANG_GUARD_S):
             raise RuntimeError("prepare test barrier timeout")
         if fail_before_replace:
             raise OSError("injected before replace")
@@ -378,16 +381,16 @@ class KnowledgePackInstallTest(unittest.TestCase):
                 winner.start()
                 loser = None
                 try:
-                    self.assertTrue(ready.wait(10.0), "winner did not reach prepare barrier")
+                    self.assertTrue(ready.wait(HANG_GUARD_S), "winner did not reach prepare barrier")
                     loser = context.Process(
                         target=_run_knowledge_prepare,
                         args=(str(index_path), outcomes, context.Event(), context.Event(), False),
                     )
                     loser.start()
-                    loser.join(10.0)
+                    loser.join(HANG_GUARD_S)
                     self.assertFalse(loser.is_alive(), "loser did not return immediately")
                     release.set()
-                    winner.join(10.0)
+                    winner.join(HANG_GUARD_S)
                     self.assertFalse(winner.is_alive(), "winner did not finish")
                 finally:
                     release.set()
@@ -398,7 +401,7 @@ class KnowledgePackInstallTest(unittest.TestCase):
                                 process.terminate()
                                 process.join(5.0)
 
-                results = {outcomes.get(timeout=2.0), outcomes.get(timeout=2.0)}
+                results = {outcomes.get(timeout=HANG_GUARD_S), outcomes.get(timeout=HANG_GUARD_S)}
                 self.assertIn("KnowledgePrepareConflict:knowledge_prepare_conflict", results)
                 if fail_before_replace:
                     self.assertIn("OSError:injected before replace", results)

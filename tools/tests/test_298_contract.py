@@ -20,6 +20,7 @@ from dayz_mcp import loadout as loadout_contract
 from dayz_mcp.loopback import peer_for_command, validate_command_args
 from dayz_mcp.world_results import _scene_clear_reply
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 class VehicleDeleteContractTest(unittest.IsolatedAsyncioTestCase):
@@ -29,6 +30,7 @@ class VehicleDeleteContractTest(unittest.IsolatedAsyncioTestCase):
         )
         self.tools = {tool.name: tool for tool in self.app._tool_manager.list_tools()}
 
+    @slow_test
     def test_input_contract_stays_unchanged_and_has_no_eject_bypass(self) -> None:
         for verb, args, peer in (
             ("object_delete", {"object_id": 7}, "server"),
@@ -64,6 +66,7 @@ class VehicleDeleteContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("object_delete", description)
         self.assertIn("release=True", description)
 
+    @slow_test
     async def test_object_delete_success_and_unknown_keep_the_existing_reply(self) -> None:
         for deleted in (0, 1):
             with self.subTest(deleted=deleted):
@@ -104,6 +107,7 @@ class VehicleDeleteContractTest(unittest.IsolatedAsyncioTestCase):
             result = await self.runtime.wait_for_result("object_delete", 17, "server", 8.0)
         self.assertEqual(result, {"id": 17, "ok": 1, "object_id": 7, "deleted": 0})
 
+    @slow_test
     async def test_public_spawn_rollback_error_keeps_id_and_scene_registration(self) -> None:
         from tests import scene_helpers as scenes
         from tests.enforce_subset_helpers import EnforceArray, EnforceString
@@ -171,6 +175,7 @@ class VehicleDeleteContractTest(unittest.IsolatedAsyncioTestCase):
                 await self.runtime.wait_for_result("scene_clear", 18, "server", 8.0)
         self.assertEqual(_scene_clear_reply(copy.deepcopy(wire)), wire)
 
+    @slow_test
     async def test_scene_success_keeps_existing_counts_without_new_fields(self) -> None:
         reply = {
             "id": 18,
@@ -205,6 +210,7 @@ class VehicleDeleteContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("vehicle_eject_failed", description)
         self.assertIn("rollback", description)
 
+    @slow_test
     async def test_clear_first_ejection_failure_never_sends_apply(self) -> None:
         call = AsyncMock(side_effect=ToolError("vehicle_eject_failed"))
         with patch.object(self.runtime, "call_bridge", new=call):

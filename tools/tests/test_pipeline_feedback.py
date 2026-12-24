@@ -17,6 +17,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import inbox, server
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 _ID_RE = r"^fb-\d{8}-\d{6}-[0-9a-f]{4}$"
@@ -628,6 +629,7 @@ class PipelineToolsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("evidence_ref", rs_props)
         self.assertNotIn("evidence_ref", rs_required)
 
+    @slow_test
     async def test_feedback_tool_rejects_bad_kind(self) -> None:
         app, _runtime = server.build_app(server.ServerConfig())
         with self.assertRaises(Exception) as ctx:
@@ -659,6 +661,7 @@ class PipelineResolveUnknownIdToolTest(unittest.IsolatedAsyncioTestCase):
         inbox.FEEDBACK_PATH = self._orig_path
         self._tmp.cleanup()
 
+    @slow_test
     async def test_unknown_id_is_a_tool_error_that_writes_nothing(self) -> None:
         before = _seed_store(_jsonl(_entry(_REAL_ID)))
         app, _runtime = server.build_app(server.ServerConfig())
@@ -678,6 +681,7 @@ class PipelineResolveUnknownIdToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("bad_args", message)
         self.assertEqual(inbox.FEEDBACK_PATH.read_bytes(), before)
 
+    @slow_test
     async def test_known_id_reply_says_whether_it_was_already_resolved(self) -> None:
         _seed_store(_jsonl(_entry(_REAL_ID)))
         app, _runtime = server.build_app(server.ServerConfig())
@@ -706,6 +710,7 @@ class PipelineInboxRawLineBreakToolTest(unittest.IsolatedAsyncioTestCase):
         inbox.FEEDBACK_PATH = self._orig_path
         self._tmp.cleanup()
 
+    @slow_test
     async def test_an_entry_filed_with_u2028_is_listed_by_pipeline_inbox(self) -> None:
         # fb-20260930-172204-2adc was filed with a U+2028 in its body; after
         # that pipeline_inbox did not list it and malformed went from 0 to 2.
@@ -764,6 +769,7 @@ class PipelineFeedbackInputSchemaLimitsTest(unittest.IsolatedAsyncioTestCase):
         tools = {tool.name: tool for tool in await app.list_tools()}
         return (tools["pipeline_feedback"].inputSchema or {}).get("properties") or {}
 
+    @slow_test
     async def test_input_schema_publishes_title_body_project_lengths(self) -> None:
         self.assertEqual(inbox.TITLE_MIN_CHARS, 1)
         self.assertEqual(inbox.TITLE_MAX_CHARS, 120)
@@ -824,6 +830,7 @@ class PipelineFeedbackInputSchemaLimitsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("bad_args", message)
         self.assertFalse(inbox.FEEDBACK_PATH.is_file())
 
+    @slow_test
     async def test_call_tool_whitespace_title_is_schema_legal_then_empty(
         self,
     ) -> None:
@@ -853,6 +860,7 @@ class PipelineFeedbackInputSchemaLimitsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("string_too_long", message)
         self.assertFalse(inbox.FEEDBACK_PATH.is_file())
 
+    @slow_test
     async def test_resolve_schema_publishes_resolution_max_length(self) -> None:
         self.assertEqual(inbox.RESOLUTION_MAX_CHARS, 2000)
         app, _runtime = server.build_app(server.ServerConfig())
@@ -892,6 +900,7 @@ class PipelineToolDescriptionsDeclareLimitsTest(unittest.IsolatedAsyncioTestCase
         self.assertIn("title empty", text)
         self.assertIn("schema-legal", text)
 
+    @slow_test
     def test_e2b645b_server_overlay_fails_head_description_pins(self) -> None:
         # R26 overlay: HEAD description pins vs leftover parent server.py.
         repo = Path(__file__).resolve().parents[2]
@@ -909,6 +918,7 @@ class PipelineToolDescriptionsDeclareLimitsTest(unittest.IsolatedAsyncioTestCase
             parent,
         )
 
+    @slow_test
     async def test_resolve_declares_the_evidence_ref_shape_and_both_caps(self) -> None:
         text = (await self._tool_descriptions())["pipeline_resolve"]
         # inbox.append_resolution: resolution 1..2000.
@@ -934,6 +944,7 @@ class PipelineToolDescriptionsDeclareLimitsTest(unittest.IsolatedAsyncioTestCase
         self.assertNotIn("2087 > 2000", text)
         self.assertNotIn("naming its real count", text)
 
+    @slow_test
     async def test_resolve_declares_the_unknown_id_refusal(self) -> None:
         # Ficha fb-20260930-165220-6211: a caller must learn from the catalog
         # that an unknown id is refused, not only by tripping it.

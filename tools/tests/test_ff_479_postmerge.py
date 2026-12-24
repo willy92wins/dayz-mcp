@@ -23,6 +23,7 @@ from tests.box_queue_helpers import (
     box_entry as _entry,
     box_identity as _identity,
 )
+from tests._tiers import slow_test
 
 
 def _bad_kind_document(entry: dict | None = None) -> dict:
@@ -100,6 +101,7 @@ class BoundTicketTest(BoxQueueFixture, unittest.TestCase):
 class BindClockTest(BoxQueueFixture, unittest.TestCase):
     """P1-2: TTL is judged with a clock taken after the queue lock is held."""
 
+    @slow_test
     def test_p1_2_a_claim_that_expires_while_waiting_for_the_lock_is_refused(self) -> None:
         now = [0.0]
         coordinator, lifecycle, launcher, game = self._lifecycle(now)
@@ -251,6 +253,7 @@ class M1WindowTest(BoxQueueFixture, unittest.TestCase):
 class TakeoverLosesTheTurnTest(unittest.IsolatedAsyncioTestCase):
     """P1-5: takeover must reserve the turn before it stops the live run."""
 
+    @slow_test
     async def test_p1_5_a_waiter_that_arrives_during_status_blocks_stop(self) -> None:
         from unittest.mock import AsyncMock, patch
 

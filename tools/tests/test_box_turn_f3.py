@@ -17,6 +17,7 @@ if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
 from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
+from tests._tiers import slow_test
 
 
 _ESPERA = (
@@ -112,6 +113,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertTrue(text, completed.stderr)
         return json.loads(text[-1])
 
+    @slow_test
     def test_f3_neg3_missing_or_empty_purpose_writes_nothing(self) -> None:
         missing = self._run(["run", "--", sys.executable, "-c", "print('no')"])
         self.assertEqual(missing.returncode, 2)
@@ -128,6 +130,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertEqual(self._line(absent), {"box_turn": "bad_args", "exit": 2})
         self.assertFalse((self.root / "box-queue.json").exists())
 
+    @slow_test
     def test_f3_exit_command_75_is_ran_and_timeout_is_wait_expired(self) -> None:
         ran = self._run(
             [
@@ -170,6 +173,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertEqual(self._line(expired), {"box_turn": "wait_expired", "exit": 75})
         self.assertFalse(marker.exists())
 
+    @slow_test
     def test_f3_pos4_tcp_listen_is_free_reservation_or_unknown_occupies(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.bind(("127.0.0.1", 0))
@@ -203,6 +207,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertIs(unknown_payload["occupied"], True)
         self.assertEqual(unknown_payload["reason"], "scan_unknown")
 
+    @slow_test
     def test_f3_pos3_waits_for_mcp_run_then_occupies_as_foreign_holder(self) -> None:
         from dayz_mcp.process_lifecycle import ProcessLifecycle, RunManifestStore
         from dayz_mcp.runtime_state import RuntimePaths
@@ -333,6 +338,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertEqual(json.loads(free.stdout)["occupied"], False)
         self.assertEqual(json.loads(free.stdout)["queue"], [])
 
+    @slow_test
     def test_f3_neg4_kill_purges_owner_and_live_child_keeps_the_box(self) -> None:
         pidfile = self.root / "dayz-pids"
         spec = self._spec(pidfile=str(pidfile))
@@ -393,6 +399,7 @@ class BoxTurnF3(unittest.TestCase):
         )
         self.assertIs(json.loads(gone.stdout)["occupied"], False)
 
+    @slow_test
     def test_p1_1_reads_that_never_work_exit_70_without_starting_the_command(self) -> None:
         marker = self.root / "must-not-run"
         command = [sys.executable, "-c", f"import pathlib; pathlib.Path({str(marker)!r}).touch()"]
@@ -412,6 +419,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertEqual(document.read_text(encoding="utf-8"), "{")
         self.assertFalse(marker.exists())
 
+    @slow_test
     def test_a_udp_port_without_a_name_in_the_first_reads_does_not_stop_the_command(self) -> None:
         proc = self._run(
             ["run", "--purpose", "t", "--wait-s", "20", "--", sys.executable, "-c", "import sys; sys.exit(7)"],
@@ -420,6 +428,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertEqual(proc.returncode, 7)
         self.assertEqual(self._line(proc), {"box_turn": "ran", "exit": 7})
 
+    @slow_test
     def test_p1_2_command_stdio_is_inherited(self) -> None:
         proc = self._run(
             [
@@ -438,6 +447,7 @@ class BoxTurnF3(unittest.TestCase):
         self.assertIn("CMD_STDOUT", proc.stdout)
         self.assertIn("CMD_STDERR", proc.stderr)
 
+    @slow_test
     def test_p1_3_ctrl_c_does_not_free_the_box_under_a_live_child(self) -> None:
         import signal
         import threading
@@ -513,6 +523,7 @@ class BoxTurnF3(unittest.TestCase):
                 os.environ.pop("DAYZ_BOX_TURN_RESERVATION", None)
             self.assertIs(bypassed["occupied"], True)
 
+    @slow_test
     def test_p3_wait_s_isfinite_udp_unknown_wins_and_invalid_ticket_clears(self) -> None:
         from dayz_mcp import box_turn
 

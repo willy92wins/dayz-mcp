@@ -48,6 +48,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import shared_box_queue
 from dayz_mcp import loopback
+from dayz_mcp import session_coordination as coordination_module
 from dayz_mcp.runtime_state import (
     CoordinationFaultStore,
     CoordinationSnapshotStore,
@@ -68,6 +69,8 @@ from tests.lease_helpers import (
     _coord,
     _identity,
 )
+from tests.hang_guard_helpers import HANG_GUARD_S
+from tests._tiers import slow_test
 
 _MAIN_MODULES: dict[str, object] = {}
 
@@ -352,6 +355,7 @@ class ClaimInFlightSeatTests(unittest.TestCase):
             self.assertFalse(coordinator._head_committed_locked())
             self.assertEqual(coordinator._level_head_index_locked("normal"), 0)
 
+    @slow_test
     def test_a_high_joining_during_a_claim_does_not_displace_the_claiming_head(
         self,
     ) -> None:
@@ -556,7 +560,7 @@ class _WalHarness:
                 return True  # the daemon died before this clear: it stays
         return self.store.clear(fault_id, sha256)
 
-    def build(self) -> SessionCoordinator:
+    def build(self, *, cleanup_timeout_s: float = HANG_GUARD_S) -> SessionCoordinator:
         ids = itertools.count(1)
         fault_ids = itertools.count(1)
         self.coordinator = SessionCoordinator(
@@ -567,6 +571,7 @@ class _WalHarness:
             utc_now_fn=lambda: "2026-07-22T00:00:00Z",
             audit=self.audit,
             cleanup=lambda _s, _l, _r, _v: {"cancelled": 0},
+            cleanup_timeout_s=cleanup_timeout_s,
             attached_run_probe=lambda _s, _l: False,
             fault_arm=self.store.arm,
             fault_transition=self.transition,
@@ -1110,6 +1115,7 @@ class PrioritySiblingFailureTests(_BoxQueueCase):
             [("H1", "claimed")],
         )
 
+    @slow_test
     def test_a_read_only_sibling_does_not_fail_a_normal_bind_or_reset(self) -> None:
         self._write_priority(["ghost"])
         path = self._priority_path()
@@ -1153,6 +1159,7 @@ class PrioritySiblingFailureTests(_BoxQueueCase):
 class CrossVersionBoxDocumentTests(_BoxQueueCase):
     """A document written here is read by the previous build, in its order."""
 
+    @slow_test
     def test_the_previous_build_parses_the_document_and_sees_the_queue_order(self) -> None:
         old = _main_box_module()
         self._write([self._entry(ticket="n1", purpose="p-n1")])
@@ -1209,7 +1216,8 @@ class RollbackCoordinatorTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         harness = _WalHarness(Path(folder.name), freeze_wal=True)
-        coordinator = harness.build()
+        # release() clamps the audit wait to cleanup_timeout_s too.
+        coordinator = harness.build(cleanup_timeout_s=HANG_GUARD_S)
         owner = _identity("owner")
         token = coordinator.acquire(owner, "drive")[1]["lease_token"]
         reason = "owner asked" if priority == "high" else None
@@ -1219,7 +1227,24 @@ class RollbackCoordinatorTests(unittest.TestCase):
         # The grant of the queued turn arms the WAL marker with its ticket;
         # that clear is the one the dead process never made.
         harness.freeze_ticket = ticket
-        self.assertEqual(coordinator.release(owner, token)[0], 200)
+        # What the test reads is the marker the frozen clear leaves, not how
+        # long release() waits (RELEASE_AUDIT_TIMEOUT_S, 50 ms) for its audit
+        # thread: widen it so the worker's own end decides, not the scheduler.
+        with patch.object(
+            coordination_module, "RELEASE_AUDIT_TIMEOUT_S", HANG_GUARD_S
+        ):
+            self.assertEqual(coordinator.release(owner, token)[0], 200)
+        # The audit thread writes the snapshot into the folder this test later
+        # removes: wait for its end before anything else reads or deletes.
+        with coordinator._condition:
+            self.assertTrue(
+                coordinator._condition.wait_for(
+                    lambda: coordinator._release_audit_worker_active == 0
+                    and not coordinator._handoff_pending,
+                    timeout=HANG_GUARD_S,
+                ),
+                "release audit worker did not end",
+            )
         status, payload = coordinator.wait(_identity("h"), ticket, 0.0)
         self.assertEqual((status, payload.get("status")), (200, "active"))
         marker_path = harness.paths.coordination_fault_path
@@ -1242,6 +1267,7 @@ class RollbackCoordinatorTests(unittest.TestCase):
         self.assertIsNone(recovered.audit_fault)
         self.assertEqual(recovered.snapshot_status, "valid")
 
+    @slow_test
     def test_a_high_marker_is_refused_by_the_previous_build(self) -> None:
         marker_path, marker = self._frozen_marker("high")
         self.assertEqual(marker["ticket_priority"], "high")
@@ -1261,19 +1287,26 @@ class RollbackCoordinatorTests(unittest.TestCase):
     def test_a_normal_snapshot_is_read_by_the_previous_build(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             harness = _WalHarness(Path(root))
-            coordinator = harness.build()
+            coordinator = harness.build(cleanup_timeout_s=HANG_GUARD_S)
             owner = _identity("owner")
             token = coordinator.acquire(owner, "drive")[1]["lease_token"]
             high = coordinator.acquire(
                 _identity("h"), "high", priority="high", priority_reason="hotfix"
             )[1]["ticket"]
             normal = coordinator.acquire(_identity("n"), "normal")[1]["ticket"]
-            self.assertEqual(coordinator.release(owner, token)[0], 200)
+            with patch.object(
+                coordination_module, "RELEASE_AUDIT_TIMEOUT_S", HANG_GUARD_S
+            ):
+                self.assertEqual(coordinator.release(owner, token)[0], 200)
             with coordinator._condition:
                 self.assertTrue(
                     coordinator._condition.wait_for(
-                        lambda: coordinator._wal_marker is None, timeout=1.0
-                    )
+                        lambda: coordinator._wal_marker is None
+                        and coordinator._release_audit_worker_active == 0
+                        and not coordinator._handoff_pending,
+                        timeout=HANG_GUARD_S,
+                    ),
+                    "the release audit worker did not end",
                 )
 
             main = _main_runtime_module()
@@ -1490,6 +1523,7 @@ class PriorityArgMessageTests(unittest.TestCase):
 
 
 class ToolArgsTests(unittest.TestCase):
+    @slow_test
     def test_the_tools_refuse_a_priority_request_locally(self) -> None:
         from dayz_mcp.server import ServerConfig, build_app
         from tests.client_helpers import _fixture_client_runtime

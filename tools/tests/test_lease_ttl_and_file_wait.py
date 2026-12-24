@@ -31,7 +31,9 @@ from dayz_mcp.lease_result_ttl import (
     classify_status,
 )
 from dayz_mcp.server import ServerConfig, ToolError, build_app, execute_wait_for
+from tests.hang_guard_helpers import HANG_GUARD_S
 from tests.lease_helpers import FakeClock, _coord, _identity
+from tests._tiers import slow_test
 
 
 SESSION = "session-584e-owner-0001"
@@ -227,6 +229,7 @@ class ProtocolTtlTest(unittest.IsolatedAsyncioTestCase):
         self.runtime.session_heartbeat = AsyncMock(return_value={"ok": True})
         self.runtime.session_acquire_wait = AsyncMock(return_value={"ok": True, "status": "active"})
 
+    @slow_test
     async def test_584e_all_tool_results_carry_owned_ttl(self) -> None:
         dictionary = await _protocol(self.app, "bridge_status")
         alias = await _protocol(self.app, "session_acquire_wait", {"purpose": "drive"})
@@ -260,6 +263,7 @@ class ProtocolTtlTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parsed["lease_ttl_s"], 42.0)
         self.assertEqual(self.runtime.session_heartbeat.await_count, 0)
 
+    @slow_test
     async def test_584e_local_reads_show_declining_ttl(self) -> None:
         # capture_screenshot also reads session_status once for camera_unverified
         # (06a6) before the result decorator reads it again. The published TTL
@@ -288,6 +292,7 @@ class ProtocolTtlTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.session_heartbeat.await_count, 0)
         self.runtime.session_acquire_wait.assert_not_awaited()
 
+    @slow_test
     async def test_584e_foreign_or_replaced_lease_ttl_is_not_leaked(self) -> None:
         async def swapped():
             self.runtime._control.active_lease_id = "lease-other"
@@ -319,6 +324,7 @@ class ProtocolTtlTest(unittest.IsolatedAsyncioTestCase):
         }
         self.assertNotIn("77", json.dumps(lease_meta))
 
+    @slow_test
     async def test_584e_unknown_expired_pin_release_and_freshness(self) -> None:
         self.runtime._control.session_status = AsyncMock(side_effect=OSError("down"))
         unknown = await _protocol(self.app, "bridge_status")
@@ -353,6 +359,7 @@ class ProtocolTtlTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_ttl_of(again), 11.0)
         self.assertTrue(again.content)
 
+    @slow_test
     async def test_584e_catalogs_full_and_compact_still_annotate(self) -> None:
         full_app, full_runtime = self._build("claude")
         full_runtime._control.active_lease_id = LEASE
@@ -563,6 +570,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         self._policy.stop()
         self._tmp.cleanup()
 
+    @slow_test
     async def test_d17cb_profile_file_matches_and_heartbeats_each_poll(self) -> None:
         self.server_file.write_text("idle\n", encoding="utf-8")
 
@@ -585,6 +593,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.runtime.beats), result["probes"])
         self.assertEqual(self.runtime.acquire_calls, 0)
 
+    @slow_test
     async def test_d17cb_missing_file_still_renews(self) -> None:
         async def beat(token: str) -> dict:
             self.runtime.beats.append(token)
@@ -620,6 +629,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("no_active_run", str(raised.exception))
         self.assertEqual(bare.beats, [])
 
+    @slow_test
     async def test_d17cb_rejects_profile_escape(self) -> None:
         outside = self.root / "outside.txt"
         outside.write_text("OUTSIDE-SECRET\n", encoding="utf-8")
@@ -661,6 +671,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bad_marker", str(raised.exception))
         self.assertEqual(outside.read_text(encoding="utf-8"), "OUTSIDE-SECRET\n")
 
+    @slow_test
     async def test_d17cb_lease_loss_aborts_without_reacquire(self) -> None:
         self.server_file.write_text("nope\n", encoding="utf-8")
 
@@ -680,6 +691,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.runtime.beats), 2)
         self.assertEqual(self.runtime.acquire_calls, 0)
 
+    @slow_test
     async def test_d17cb_marker_excludes_old_result(self) -> None:
         self.server_file.write_text("old MARKER\n", encoding="utf-8")
         missed = await _wait_for_result(
@@ -702,6 +714,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fresh["satisfied"])
         self.assertIn("new MARKER", fresh["observed"])
 
+    @slow_test
     async def test_d17cb_role_partial_truncation_cancel_deadline_and_lock(self) -> None:
         self.server_file.write_text("SERVER-ONLY\n", encoding="utf-8")
         self.client_file.write_text("CLIENT-ONLY\n", encoding="utf-8")
@@ -793,6 +806,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
                 timeout_s=1.0, poll_interval_s=121.0,
             )
 
+    @slow_test
     async def test_f3_policy_budget_and_cancel_stops_reader(self) -> None:
         original = server._profiles_dir_for_role
 
@@ -844,6 +858,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(state["finished"])
         self.assertFalse(state["alive"].is_alive())
 
+    @slow_test
     async def test_f8_read_oserror_stays_in_scan(self) -> None:
         # The budget must not run out before the first read. With
         # timeout_s=0.2 it did on a loaded CI runner: two off-loop hops
@@ -884,30 +899,38 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
             item.get("readable") is False for item in result["scanned"].get("files", [])
         ))
 
+    @slow_test
     async def test_f10_lease_released_during_read_aborts(self) -> None:
         self.server_file.write_text("READY\n", encoding="utf-8")
+        loop = asyncio.get_running_loop()
+        reading = asyncio.Event()
+        released = threading.Event()
 
         def slow(*_args, **_kwargs):
-            time.sleep(0.05)
+            loop.call_soon_threadsafe(reading.set)
+            released.wait(HANG_GUARD_S)
             marker = log_tail.TailMarker(path=str(self.server_file), offset=0, size=6, identity=1)
             return {"state": "ok", "path": str(self.server_file), "lines": ["READY"], "marker": marker, "count": 1}
 
         async def thief() -> None:
-            await asyncio.sleep(0.01)
+            await reading.wait()
             await self.runtime.tool_lock.acquire()
             self.runtime._control.active_lease_id = None
             self.runtime.tool_lock.release()
+            released.set()
 
+        self.addCleanup(released.set)
         thief_task = asyncio.create_task(thief())
         with patch.object(server, "_read_contained_handle", side_effect=slow):
             with self.assertRaises(ToolError) as raised:
                 await _wait_for_result(
                     self.runtime, "file_matches", pattern="READY", profile_file="mission.log",
-                    timeout_s=2.0, poll_interval_s=0.5, lookback_lines=0,
+                    timeout_s=60.0, poll_interval_s=0.5, lookback_lines=0,
                 )
-        await thief_task
         self.assertIn("lease_expired", str(raised.exception))
+        await asyncio.wait_for(thief_task, HANG_GUARD_S)
 
+    @slow_test
     async def test_f3_blocked_reader_is_stopped_joined_or_reported(self) -> None:
         # Each part records the joins the server asks for on the reader
         # thread through asyncio.to_thread, as _thread_bounded asks for them:
@@ -1218,6 +1241,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
 
 
 class Round3SupervisorTest(unittest.TestCase):
+    @slow_test
     def test_f5_unknown_without_prior_confirm_and_owner_mismatch(self) -> None:
         workers: list[_Worker] = []
 
@@ -1304,6 +1328,7 @@ class Round3SupervisorTest(unittest.TestCase):
         self.assertEqual(meta.get("lease_ttl_status"), "unknown")
         self.assertIn("lease_ttl_s=unknown", result["content"][-1]["text"])
 
+    @slow_test
     def test_f11_late_observation_cannot_satisfy_the_next(self) -> None:
         workers: list[_Worker] = []
 
@@ -1349,6 +1374,7 @@ class Round3SupervisorTest(unittest.TestCase):
         self.assertIn("lease_ttl_s", text)
         self.assertIn("no renueva", text)
 
+    @slow_test
     def test_f5_wrapped_probe_release_during_status_is_unknown(self) -> None:
         """Real build_app handlers, not a worker that answers the local probe inline.
 

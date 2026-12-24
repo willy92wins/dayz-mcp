@@ -450,6 +450,7 @@ class PrivateIncrementalRedactorTests(unittest.TestCase):
                     _legacy_pop0_redact(secrets, chunks),
                 )
 
+    @slow_test
     def test_unmatched_feed_is_linear_not_pop0(self) -> None:
         payload = bytes(range(256)) * 400
         secret = b"this-secret-does-not-appear"

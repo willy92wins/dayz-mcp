@@ -23,6 +23,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import server
 from tests.fence_helpers import announced_capabilities
+from tests._tiers import slow_test
 
 REPO = Path(__file__).resolve().parents[2]
 MESSAGES = (REPO / "addon/scripts/5_Mission/MCPMessages.c").read_text(encoding="utf-8")
@@ -107,6 +108,7 @@ class QueryAllPlayersNameTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(structured["candidates"], [{"name": "Bea", "uid": "76561198000000003"}])
         self.assertEqual(runtime.loopback.state.calls, ["query_all_players"])
 
+    @slow_test
     async def test_several_matches_error_lists_all_and_mutates_nothing(self) -> None:
         app, runtime = await self._call("ALEX")
         with self.assertRaisesRegex(server.ToolError, "ambiguous_player_name") as caught:
@@ -117,6 +119,7 @@ class QueryAllPlayersNameTest(unittest.IsolatedAsyncioTestCase):
         # The read is the only bridge call: nothing was dispatched or mutated.
         self.assertEqual(runtime.loopback.state.calls, ["query_all_players"])
 
+    @slow_test
     async def test_no_match_is_player_not_found(self) -> None:
         app, _runtime = await self._call("Nobody")
         with self.assertRaisesRegex(server.ToolError, "player_not_found"):
@@ -149,6 +152,7 @@ class QueryAllPlayersNameTest(unittest.IsolatedAsyncioTestCase):
             await app.call_tool("query_all_players", {"name": "Bea"})
         self.assertEqual(runtime.loopback.state.calls, ["query_all_players"])
 
+    @slow_test
     async def test_unicode_name_matches_case_insensitively(self) -> None:
         app, _runtime = await self._call("ñANDÚ", players=[_row("Ñandú", "76561198000000009")])
         _content, structured = await app.call_tool("query_all_players", {"name": "ñANDÚ"})
@@ -156,6 +160,7 @@ class QueryAllPlayersNameTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(structured["uid"], "76561198000000009")
         self.assertEqual(structured["candidates"], [{"name": "Ñandú", "uid": "76561198000000009"}])
 
+    @slow_test
     async def test_blank_name_is_bad_args_before_any_bridge_call(self) -> None:
         app, runtime = await self._call("   ")
         with self.assertRaisesRegex(server.ToolError, "bad_args"):

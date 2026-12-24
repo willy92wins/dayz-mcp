@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 from tests._addon_paths import addon_root
 from dayz_mcp import loopback, server
 from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_lease
+from tests._tiers import slow_test
 
 
 COMMAND = "inventory_give"
@@ -155,6 +156,7 @@ class InventoryGiveEnforceContractTest(unittest.TestCase):
 
 
 class InventoryGiveAppToolTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_app_tool_registered_and_forwards(self) -> None:
         app, runtime = server.build_app(
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)

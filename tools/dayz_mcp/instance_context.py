@@ -35,6 +35,7 @@ __all__ = [
     "RootWriterLease",
     "accredited_package_dir",
     "bind_instance_context",
+    "command_instance_selector",
     "contract_marker_present",
     "current_game_path",
     "current_instance_token",
@@ -45,6 +46,19 @@ __all__ = [
     "validate_game_path",
     "validate_instance_token",
 ]
+
+
+def command_instance_selector(token: str | None) -> str:
+    """Selector flags for a command printed to the operator, '' for default.
+
+    The daemon of a named instance resolves from its registration name alone
+    (daemon_policy.load_normal_daemon_policy), so no --game-path is printed:
+    the answer is public and carries no path of this machine.
+    """
+    validated = validate_instance_token(token)
+    if validated is None:
+        return ""
+    return f" --instance {validated}"
 
 
 def contract_marker_present(package_dir: Path) -> bool:

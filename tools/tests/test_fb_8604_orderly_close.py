@@ -42,6 +42,9 @@ HASH_A = "a" * 64
 HASH_B = "b" * 64
 RUN_ID = "run-existing"
 TERMINATION = "--- Termination successfully completed ---\n"
+# A budget far from what a healthy close needs: a test that comes back early
+# cannot be confused with one that waited its budget out.
+FAR_BUDGET_S = 30.0
 
 
 class AuditSink:
@@ -904,7 +907,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime = self._runtime()
         runtime.append_on_close = TERMINATION
         runtime.reap_event = "run_reaped"
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         self.assertTrue(result["graceful"])
         self.assertTrue(result["exit_metrics_valid"])
         self.assertFalse(result["stop_required"])
@@ -958,7 +961,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime = self._runtime()
         runtime.append_on_close = TERMINATION
         runtime.reap_event = "lifecycle_stop_outcome"
-        result = await _close_tool(runtime, graceful_timeout_s=0.2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         self.assertFalse(result["graceful"])
         self.assertEqual(result["reason"], "run_retired_elsewhere")
         self.assertTrue(result["run_retired"])
@@ -1069,7 +1072,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime.lifecycle_status = growing_status  # type: ignore[method-assign]
         with patch.object(Path, "open", counting_open):
             try:
-                result = await _close_tool(runtime, graceful_timeout_s=5)
+                result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
             except Exception as exc:
                 self.fail(str(exc))
         self.assertTrue(result["graceful"])
@@ -1086,6 +1089,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         real_iterdir = Path.iterdir
         real_open = Path.open
         real_stat = Path.stat
+        real_scandir = os.scandir
 
         def iterdir(self):
             touches.append(("iterdir", str(self)))
@@ -1098,6 +1102,10 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         def stat(self, *args, **kwargs):
             touches.append(("stat", str(self)))
             return real_stat(self, *args, **kwargs)
+
+        def scandir(path):
+            touches.append(("scandir", str(path)))
+            return real_scandir(path)
 
         def assert_untouched() -> None:
             outside = [
@@ -1119,6 +1127,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
                 patch.object(Path, "iterdir", iterdir),
                 patch.object(Path, "open", path_open),
                 patch.object(Path, "stat", stat),
+                patch.object(os, "scandir", scandir),
             ):
                 try:
                     result = await _close_tool(runtime, graceful_timeout_s=0.2)
@@ -1135,6 +1144,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             patch.object(Path, "iterdir", iterdir),
             patch.object(Path, "open", path_open),
             patch.object(Path, "stat", stat),
+            patch.object(os, "scandir", scandir),
         ):
             try:
                 result = await _close_tool(runtime, graceful_timeout_s=0.2)
@@ -1151,7 +1161,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime.append_on_reap = TERMINATION
         runtime.reap_event = "run_reaped"
         try:
-            result = await _close_tool(runtime, graceful_timeout_s=2)
+            result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         except Exception as exc:
             self.fail(str(exc))
         self.assertTrue(result["graceful"])
@@ -1163,7 +1173,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime = self._runtime()
         runtime.reap_event = "lifecycle_stop_outcome"
         try:
-            result = await _close_tool(runtime, graceful_timeout_s=2)
+            result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         except Exception as exc:
             self.fail(str(exc))
         self.assertEqual(result["reason"], "run_retired_elsewhere")
@@ -1172,7 +1182,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime = self._runtime()
         runtime.close_posted = 0
         try:
-            result = await _close_tool(runtime, graceful_timeout_s=2)
+            result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         except Exception as exc:
             self.fail(str(exc))
         self.assertEqual(result["reason"], "no_window")
@@ -1182,7 +1192,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime = self._runtime()
         runtime.fail_status_after_close = True
         try:
-            result = await _close_tool(runtime, graceful_timeout_s=1)
+            result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         except Exception as exc:
             self.fail(str(exc))
         self.assertTrue(result["stop_required"])
@@ -1213,7 +1223,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(Path, "open", flaky_open):
             try:
-                result = await _close_tool(runtime, graceful_timeout_s=2)
+                result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
             except Exception as exc:
                 self.fail(str(exc))
         self.assertTrue(result["graceful"])
@@ -1282,6 +1292,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(_serialized_has_host_path(result, self.root))
 
+    @slow_test
     async def test_62c5_logout_finished_in_script_log_adds_no_warning(self) -> None:
         # The finished line lives in the script log, and it has to be the
         # linked uid written after the client close. A line already on disk
@@ -1302,7 +1313,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             )
 
         writer = asyncio.create_task(write_logout())
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         await writer
         self.assertTrue(result["graceful"])
         self.assertNotIn("warnings", result)
@@ -1320,7 +1331,8 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             "Player connect enabled\n"
             '[VPPAT] Player "Dev" connected\n',
         )
-        result = await self._graceful_close(runtime)
+        self._arm_graceful(runtime)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         self.assertTrue(result["graceful"])
         self.assertNotIn("warnings", result)
         self.assertFalse(_serialized_has_host_path(result, self.root))
@@ -1383,7 +1395,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
 
         runtime.logout_at = None
         writer = asyncio.create_task(write_logout())
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         await writer
         client_at = next(at for roles, at in runtime.close_at if roles == ("client",))
         server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
@@ -1398,7 +1410,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             result["logout_players"],
             [{"player": "Dev", "logout_finished": True}],
         )
-        self.assertLess(result["logout_wait_s"], 1.5)
+        self.assertLess(result["logout_wait_s"], FAR_BUDGET_S / 2)
         self.assertGreater(result["logout_wait_s"], 0.05)
         self.assertNotIn("warnings", result)
         self.assertTrue(result["graceful"])
@@ -1438,7 +1450,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime.first_logout_at = None
         runtime.second_logout_at = None
         writer = asyncio.create_task(write_logouts())
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         await writer
         server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
         # >=, not >: see the coarse-clock note in the client-first test above.
@@ -1463,8 +1475,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         result = await _close_tool(runtime, graceful_timeout_s=budget)
         self.assertEqual(dayz_test_tool._LOGOUT_WAIT_S, 30.0)
         self.assertGreaterEqual(result["logout_wait_s"], 0.3)
-        self.assertLess(result["logout_wait_s"], 1.5)
-        self.assertLessEqual(result["logout_wait_s"], dayz_test_tool._LOGOUT_WAIT_S)
+        self.assertLess(result["logout_wait_s"], dayz_test_tool._LOGOUT_WAIT_S / 2)
         self.assertEqual(runtime.role_calls, [("client",), ("server",)])
         client_at = next(at for roles, at in runtime.close_at if roles == ("client",))
         server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
@@ -1485,8 +1496,8 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         )
         self._arm_graceful(runtime)
         started = time.monotonic()
-        result = await _close_tool(runtime, graceful_timeout_s=2)
-        self.assertLess(time.monotonic() - started, 0.6)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
+        self.assertLess(time.monotonic() - started, FAR_BUDGET_S / 2)
         self.assertEqual(result["logout_wait_s"], 0.0)
         self.assertEqual(result["logout_players"], [])
         self.assertEqual(result["close_order"], ["client", "server"])
@@ -1521,7 +1532,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             [{"player": "Dev", "logout_finished": False}],
         )
         self.assertGreaterEqual(result["logout_wait_s"], 0.3)
-        self.assertLess(result["logout_wait_s"], 1.0)
+        self.assertLess(result["logout_wait_s"], dayz_test_tool._LOGOUT_WAIT_S / 2)
         self.assertEqual(
             result.get("warnings"), [dayz_test_tool._PLAYER_STATE_NOT_SAVED]
         )
@@ -1536,8 +1547,8 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self._connect_dev(runtime)
         self._arm_graceful(runtime)
         started = time.monotonic()
-        result = await _close_tool(runtime, graceful_timeout_s=1.5)
-        self.assertLess(time.monotonic() - started, 0.7)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
+        self.assertLess(time.monotonic() - started, FAR_BUDGET_S / 2)
         self.assertEqual(runtime.close_calls, 1)
         self.assertEqual(runtime.role_calls, [])
         self.assertNotIn("close_order", result)
@@ -1572,6 +1583,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["graceful"])
         self.assertFalse(_serialized_has_host_path(result, self.root))
 
+    @slow_test
     async def test_62c5_rejoined_player_accepts_only_a_logout_after_close(
         self,
     ) -> None:
@@ -1598,7 +1610,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
 
         runtime.logout_at = None
         writer = asyncio.create_task(write_current_logout())
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         await writer
         server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
         # >=, not >: see the coarse-clock note in the client-first test above.
@@ -1608,7 +1620,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             [{"player": "Dev", "logout_finished": True}],
         )
         self.assertGreater(result["logout_wait_s"], 0.05)
-        self.assertLess(result["logout_wait_s"], 1.5)
+        self.assertLess(result["logout_wait_s"], FAR_BUDGET_S / 2)
         self.assertNotIn("warnings", result)
         self.assertTrue(result["graceful"])
 
@@ -1722,6 +1734,8 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self._arm_graceful(runtime)
         with runtime.server_rpt.open("ab") as handle:
             handle.write(b"x" * (1024 * 1024 * 3))
+        budget = 1.0
+        scan_reads: list[int] = []
         real_open = Path.open
 
         def slow_open(self, *args, **kwargs):
@@ -1732,22 +1746,23 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
 
                 def read(size=-1):
                     data = orig() if size is None or size < 0 else orig(size)
-                    server_closed = any(
-                        roles == ("server",) for roles, _at in runtime.close_at
-                    )
-                    if data and not server_closed:
-                        time.sleep(0.08)
+                    closed = [roles for roles, _at in runtime.close_at]
+                    scanning = ("client",) in closed and ("server",) not in closed
+                    if data and scanning:
+                        scan_reads.append(len(data))
+                        # The first block holds the scan inside the read until
+                        # the budget is over, whatever the machine did before.
+                        if len(scan_reads) == 1:
+                            time.sleep(budget + 0.05)
                     return data
 
                 handle.read = read  # type: ignore[method-assign]
             return handle
 
         with patch.object(Path, "open", slow_open):
-            result = await _close_tool(runtime, graceful_timeout_s=0.1)
-        client_at = next(at for roles, at in runtime.close_at if roles == ("client",))
-        server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
-        self.assertGreaterEqual(server_at - client_at, 0.08)
-        self.assertLess(server_at - client_at, 0.28)
+            result = await _close_tool(runtime, graceful_timeout_s=budget)
+        self.assertEqual(len(scan_reads), 1)
+        self.assertTrue(all(size <= dayz_test_tool._RPT_READ_CHUNK for size in scan_reads))
         self.assertEqual(runtime.role_calls, [("client",), ("server",)])
         self.assertEqual(
             result["logout_players"],
@@ -1763,8 +1778,8 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self._connect_dev(runtime)
         self._arm_graceful(runtime)
         started = time.monotonic()
-        result = await _close_tool(runtime, graceful_timeout_s=1.5)
-        self.assertLess(time.monotonic() - started, 0.7)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
+        self.assertLess(time.monotonic() - started, FAR_BUDGET_S / 2)
         self.assertEqual(runtime.close_calls, 1)
         self.assertEqual(runtime.role_calls, [])
         self.assertNotIn("close_order", result)
@@ -1849,6 +1864,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime.logout_at = time.monotonic()
         script.write_text(script.read_text(encoding="utf-8") + text, encoding="utf-8")
 
+    @slow_test
     async def test_2986_130_script_log_connect_waits_for_the_logout(self) -> None:
         # The RPT on disk has no connect line; the script log's addon line
         # and its derived uid keep the server open until the logout line.
@@ -1862,7 +1878,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         writer = asyncio.create_task(
             self._append_after_client_close(runtime, script, self._SCRIPT_130_LOGOUT)
         )
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         await writer
         server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
         # >=, not >: see the coarse-clock note in the client-first test above.
@@ -1876,6 +1892,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["graceful"])
         self.assertFalse(_serialized_has_host_path(result, self.root))
 
+    @slow_test
     async def test_2986_129_script_log_connect_adds_no_second_row(self) -> None:
         # 1.29 has both connect lines on disk: one player, one row.
         runtime = self._runtime()
@@ -1885,7 +1902,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         writer = asyncio.create_task(
             self._append_after_client_close(runtime, script, self._SCRIPT_129_LOGOUT)
         )
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         await writer
         server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
         self.assertGreaterEqual(server_at, runtime.logout_at)
@@ -1931,8 +1948,8 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime.append_on_close = self._RPT_130_AT_EXIT + TERMINATION
         runtime.reap_event = "run_reaped"
         started = time.monotonic()
-        result = await _close_tool(runtime, graceful_timeout_s=2)
-        self.assertLess(time.monotonic() - started, 0.6)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
+        self.assertLess(time.monotonic() - started, FAR_BUDGET_S / 2)
         self.assertEqual(result["logout_wait_s"], 0.0)
         self.assertEqual(result["logout_players"], [])
         self.assertNotIn("warnings", result)

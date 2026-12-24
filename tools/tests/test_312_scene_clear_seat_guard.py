@@ -15,6 +15,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 from dayz_mcp import server
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 _SCENE = "fixture_312"
 _CLEARED = {
@@ -60,6 +61,7 @@ class SceneClearSeatGuardTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("vehicle_enter", result["hint"])
                 call.assert_awaited_once_with("vehicle_telemetry", {}, "client", 2.0)
 
+    @slow_test
     async def test_no_client_seat_clears_and_keeps_the_reply(self) -> None:
         for telemetry in (
             {"ok": 1, "seated": 0, "is_authority_owner": 0},
@@ -97,6 +99,7 @@ class SceneClearSeatGuardTest(unittest.IsolatedAsyncioTestCase):
                 self._assert_refused(result, "vehicle_seat_unverified")
                 call.assert_awaited_once_with("vehicle_telemetry", {}, "client", 2.0)
 
+    @slow_test
     async def test_unprobeable_client_never_probes_or_clears(self) -> None:
         for status in (
             {},
@@ -159,6 +162,7 @@ class SceneClearSeatGuardTest(unittest.IsolatedAsyncioTestCase):
         self.runtime.bridge_status_payload.assert_not_awaited()
         call.assert_not_awaited()
 
+    @slow_test
     async def test_live_profile_refuses_without_any_bridge_call(self) -> None:
         app, runtime = server.build_app(server.ServerConfig(
             key="test-key", port=0, live_profile=True, live_admin_enabled=True,
@@ -175,6 +179,7 @@ class SceneClearSeatGuardTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("live", result["hint"])
         call.assert_not_awaited()
 
+    @slow_test
     def test_description_states_the_seat_check(self) -> None:
         tools = {tool.name: tool for tool in self.app._tool_manager.list_tools()}
         clear = tools["object_delete"].description

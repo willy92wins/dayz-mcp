@@ -35,6 +35,7 @@ from tests.enforce_subset_helpers import (
 )
 from tests.fence_helpers import INST_SERVER, PID_SERVER, bound_queue
 from tests.lease_helpers import SequentialIds
+from tests._tiers import slow_test
 
 
 COMMAND = "infected_drive"
@@ -258,6 +259,7 @@ class InfectedDriveToolTest(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertNotIn(stale, self.tool.description)
 
+    @slow_test
     async def test_drive_and_release_reach_the_server_with_presence_flags(self) -> None:
         args = await self._forwarded(
             {"type": INFECTED_TYPE, "pos": list(POS), "heading": 90.0, "speed": 2.5}

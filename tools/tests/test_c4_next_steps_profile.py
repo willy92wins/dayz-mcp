@@ -25,6 +25,7 @@ if str(_TOOLS_DIR) not in sys.path:
 from mcp import types
 
 from dayz_mcp import agent_loop, daemon, loopback, server, tool_pack
+from tests._tiers import slow_test
 
 
 def _profiles() -> dict[str, frozenset[str]]:
@@ -456,6 +457,7 @@ class McpErrorProfileFilterTest(unittest.IsolatedAsyncioTestCase):
             block.text for block in result.content if isinstance(block, types.TextContent)
         )
 
+    @slow_test
     async def test_live_profile_strips_knowledge_next_step_from_real_error(self) -> None:
         text = await self._knowledge_find_error_text(live=True)
         # The error really is the no-index knowledge error...
@@ -466,10 +468,12 @@ class McpErrorProfileFilterTest(unittest.IsolatedAsyncioTestCase):
         for token in text.split("next_step=")[1:]:
             self.assertIn(token.split(";")[0].split()[0], live)
 
+    @slow_test
     async def test_profile_off_keeps_knowledge_next_step_in_real_error(self) -> None:
         text = await self._knowledge_find_error_text(live=False)
         self.assertIn("next_step=dayz_knowledge_status", text)
 
+    @slow_test
     async def test_serving_state_off_keeps_hint_despite_local_env_on(self) -> None:
         # Sol repro in embedded: the serving state has the profile off
         # and nothing declares it, while the local environment says on.
@@ -481,6 +485,7 @@ class McpErrorProfileFilterTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("next_step=dayz_knowledge_status", text)
 
+    @slow_test
     async def test_serving_state_on_strips_hint_despite_local_env_off(self) -> None:
         text = await self._knowledge_find_error_text(
             live=False,

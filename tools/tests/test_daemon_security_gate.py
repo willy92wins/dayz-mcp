@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from dayz_mcp import daemon
 from dayz_mcp.identity_migration import RunsBackupGateError
+from tests._tiers import slow_test
 
 
 def config() -> SimpleNamespace:
@@ -338,6 +339,7 @@ class DaemonIdentityMigrationGateTest(unittest.TestCase):
 
         self.assertEqual(result, daemon.DAEMON_STARTUP_CONTENDED)
 
+    @slow_test
     def test_foreign_listener_never_receives_key_and_candidate_is_contended(self) -> None:
         logs: list[str] = []
         daemon_config = config()

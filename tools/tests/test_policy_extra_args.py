@@ -31,6 +31,7 @@ from dayz_mcp import (
     native_broker_protocol,
     server,
 )
+from tests._tiers import slow_test
 
 
 def _policy(
@@ -544,6 +545,7 @@ class RequestCannotCarryExtraArgsTest(unittest.TestCase):
 
 
 class PublicToolCannotCarryExtraArgsTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_schema_has_no_extra_args_and_a_call_naming_them_never_runs(self) -> None:
         app, _runtime = server.build_app(server.ServerConfig(log_sink=lambda _message: None))
         tool = app._tool_manager.get_tool("dayz_test_run")

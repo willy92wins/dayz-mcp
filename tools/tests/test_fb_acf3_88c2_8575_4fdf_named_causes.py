@@ -1080,6 +1080,7 @@ class StaleServerInternalFailureTest(unittest.IsolatedAsyncioTestCase):
             execute_payload,
         )
 
+    @slow_test
     async def test_stale_or_unknown_sources_name_server_reload_or_a_new_client(
         self,
     ) -> None:
@@ -1111,6 +1112,7 @@ class StaleServerInternalFailureTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result["caller_tool_registry_stale"], True)
         self.assertIsNone(result["remediation"])
 
+    @slow_test
     async def test_dayz_test_stop_names_the_same_fix_only_when_stale(self) -> None:
         stop_failure = dict(_internal_failure_result(), run_id=None)
         stale = await self._call_stop(_stale_snapshot(), stop_failure)

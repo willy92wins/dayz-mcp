@@ -9,6 +9,7 @@ from dayz_mcp.effective_schema import (
     audit_contracts,
     resolve_effective_schemas,
 )
+from tests._tiers import slow_test
 
 
 def _param(required: bool, enum=None):
@@ -25,6 +26,7 @@ class EffectiveSchemaTests(unittest.TestCase):
         self.assertIs(True, params["from"]["required"])
         self.assertEqual(params["from"]["type"], "array")
 
+    @slow_test
     def test_resolve_shape_has_description_and_params(self) -> None:
         schemas = resolve_effective_schemas()
         self.assertGreaterEqual(len(schemas), 40)
@@ -34,6 +36,7 @@ class EffectiveSchemaTests(unittest.TestCase):
         entry = sample["params"]["from"]
         self.assertGreaterEqual(set(entry), {"required", "default", "type", "enum"})
 
+    @slow_test
     def test_live_audit_flags_type_classname_divergence(self) -> None:
         findings = audit_contracts()
         self.assertTrue(findings, "live tree splits type/classname; auditor must report it")
@@ -47,6 +50,7 @@ class EffectiveSchemaTests(unittest.TestCase):
         self.assertIn("world_spawn", text)
         self.assertIn("inventory_give", text)
 
+    @slow_test
     def test_live_audit_does_not_flag_scene_raycast_from_alias(self) -> None:
         findings = audit_contracts()
         aliased = [

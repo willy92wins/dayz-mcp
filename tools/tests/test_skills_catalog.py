@@ -23,6 +23,7 @@ from mcp.shared.message import SessionMessage
 from mcp.types import JSONRPCMessage
 
 from dayz_mcp import dual_era, server, skills_catalog
+from tests._tiers import slow_test
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -466,6 +467,7 @@ class ServerCatalogLoadingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(catalog.list_entries(), [])
         self.assertIn("warning", stderr.getvalue())
 
+    @slow_test
     async def test_an_invalid_skills_folder_degrades_to_an_empty_catalog_with_a_warning(self) -> None:
         root = self._bad_root()
         stderr = io.StringIO()
@@ -485,6 +487,7 @@ class ServerCatalogLoadingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(answers[0]["result"]["skills"], [])
         self.assertIn("tools", answers[1]["result"])
 
+    @slow_test
     async def test_the_catalog_is_loaded_once_for_build_app_and_run_stdio(self) -> None:
         real_load = skills_catalog.SkillCatalog.load
         roots: list[object] = []

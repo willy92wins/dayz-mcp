@@ -43,6 +43,7 @@ from tests.fence_helpers import (
     bound_queue,
     poll_census_query,
 )
+from tests._tiers import slow_test
 
 
 COMMAND = "player_view_set"
@@ -1126,6 +1127,7 @@ class PlayerViewSetEnforceRunTest(unittest.TestCase):
         self.assertEqual((job.sample_start_s, job.sample_s_target), (1.0, settle))
         self.assertEqual(job.deadline_s, 1.0 + settle + model.constants["CAMERA_JOB_TIMEOUT_S"])
 
+    @slow_test
     def test_the_reply_waits_for_the_settle_and_e3_is_caught(self) -> None:
         settled = [(7, True, "", "third", "DayZPlayerCamera3rdPersonErc")]
         self.assertEqual(self._settle(), [[], [], settled])
@@ -1134,11 +1136,13 @@ class PlayerViewSetEnforceRunTest(unittest.TestCase):
         self.assertNotEqual(mutant, [[], [], settled])
         self.assertEqual(mutant[0], settled)
 
+    @slow_test
     def test_each_refusal_answers_before_the_view_changes(self) -> None:
         for case, view, setup, code in REFUSALS:
             with self.subTest(case=case):
                 self.assertEqual(self._refusal(setup, view), ([(7, False, code, "", "")], [], []))
 
+    @slow_test
     def test_e2_a_busy_branch_that_goes_on_is_caught(self) -> None:
         def busy(model: _ClientModel) -> None:
             model.add_job("camera_set")
@@ -1162,6 +1166,7 @@ class PlayerViewSetEnforceRunTest(unittest.TestCase):
         self.assertEqual(model.replies()[1], (8, False, "no_player", "", ""))
         self.assertEqual(model.handled, [COMMAND])
 
+    @slow_test
     def test_the_six_kinds_left_out_of_exclusive_jobs_do_not_refuse(self) -> None:
         exclusive = _method_body(_source(CLIENT_PATH), EXCLUSIVE)
         left_out = re.findall(r'(?:CountExcluding|CountOfKind)\("(\w+)"\)', exclusive)
@@ -1177,6 +1182,7 @@ class PlayerViewSetEnforceRunTest(unittest.TestCase):
                 # The view job itself counts: camera_set answers busy until the reply.
                 self.assertTrue(model.ns["HasExclusiveJob"]())
 
+    @slow_test
     def test_a_view_the_engine_did_not_keep_is_not_ok_and_e4_is_caught(self) -> None:
         refused = ([(7, False, "view_not_applied", "first", "DayZPlayerCamera1stPerson")], [True])
         self.assertEqual(self._not_kept(), refused)
@@ -1184,6 +1190,7 @@ class PlayerViewSetEnforceRunTest(unittest.TestCase):
         mutant = self._not_kept(_mutate(_source(CLIENT_PATH), *E4_MISMATCH_OK))
         self.assertEqual(mutant, ([(7, True, "view_not_applied", "first", "DayZPlayerCamera1stPerson")], [True]))
 
+    @slow_test
     def test_camera_class_is_the_cameras_own_whatever_the_flag_and_n2_n6_are_caught(self) -> None:
         # Whatever the flag, the engine can pick another camera than the one it
         # names on foot: with third a first-person one (ADS), a vehicle's or a
@@ -1210,6 +1217,7 @@ class PlayerViewSetEnforceRunTest(unittest.TestCase):
                 with self.subTest(view=view, camera=camera, mutant=name):
                     self.assertEqual(self._read_back(camera, mutant, view), [(7, True, "", view, made_up)])
 
+    @slow_test
     def test_a_job_error_ends_through_the_failure_hook_and_h1_is_caught(self) -> None:
         # Nothing sets job.error on a dispatched view job, so this one is built
         # by hand, its settle reached, and the runner takes its failure branch
@@ -1230,6 +1238,7 @@ class PlayerViewSetEnforceRunTest(unittest.TestCase):
         mutant = self._ended_by_hand("review_error", 0.15, 600.0, _mutate(_source(CLIENT_PATH), *H1_FAILURE_OK))
         self.assertEqual(mutant[0], [(70, True, "review_error", "", "")])
 
+    @slow_test
     def test_a_deadline_before_the_settle_ends_through_the_timeout_hook_and_h2_is_caught(self) -> None:
         # A dispatched view job ends through the success hook even when one tick
         # carries it past its deadline: the runner checks completion first.
@@ -1256,6 +1265,7 @@ class PlayerViewSetEnforceRunTest(unittest.TestCase):
         model.tick(0.2)
         self.assertEqual(model.replies(), [(7, True, "", "third", "")])
 
+    @slow_test
     def test_after_the_settle_a_lost_player_or_a_mounted_camera_answer_with_the_view_set(self) -> None:
         for case, change, code in (
             ("player gone", lambda model: setattr(model, "player", None), "no_player"),
@@ -1287,6 +1297,7 @@ class PlayerViewSetMessageMembersTest(unittest.TestCase):
                 found[name] = twice
         return found
 
+    @slow_test
     def test_every_message_class_declares_each_member_once(self) -> None:
         messages = _source(MESSAGES_PATH)
         self.assertEqual(self._twice(messages), {})
@@ -1297,12 +1308,14 @@ class PlayerViewSetMessageMembersTest(unittest.TestCase):
             with self.subTest(field=field):
                 self.assertEqual([member for member in result if member[1] == field], [("string", field)])
 
+    @slow_test
     def test_m2_a_second_view_of_another_type_is_caught(self) -> None:
         mutant = _mutate(_source(MESSAGES_PATH), *M2_SECOND_VIEW)
         self.assertEqual(self._twice(mutant), {"MCPArgs": ["view"]})
         with self.assertRaisesRegex(AssertionError, r"MCPArgs declares \['view'\] more than once"):
             _ClientModel(messages=mutant)
 
+    @slow_test
     def test_n1_an_initialized_second_view_is_caught(self) -> None:
         mutant = _mutate(_source(MESSAGES_PATH), *N1_INITIALIZED_VIEW)
         self.assertIn(("int", "view"), _message_members(mutant, "MCPArgs"))
@@ -1344,6 +1357,7 @@ class PlayerViewSetMessageMembersTest(unittest.TestCase):
         self.assertIsNot(build().pos, args.pos)
         self.assertIsNone(args.cursor_pos)
 
+    @slow_test
     def test_n5_n7_a_job_error_set_at_construction_ends_the_job_through_the_failure_hook(self) -> None:
         def run(messages: str | None) -> tuple[list[tuple[int, bool, str, str, str]], list[str]]:
             model = _ClientModel(messages=messages)
@@ -1496,6 +1510,7 @@ class PlayerViewSetToolTest(unittest.IsolatedAsyncioTestCase):
         tools = {tool.name: tool for tool in await self.app.list_tools()}
         return tools[COMMAND]
 
+    @slow_test
     async def test_description_states_the_contract_and_its_limits(self) -> None:
         description = (await self._tool()).description or ""
         self.assertTrue(description.startswith(LEASE_TOOL_LINE), description)
@@ -1539,6 +1554,7 @@ class PlayerViewSetToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema["properties"]["view"]["enum"], ["first", "third"])
         self.assertEqual(schema["required"], ["view"])
 
+    @slow_test
     async def test_the_tool_sends_its_view_on_the_client(self) -> None:
         for view in ("first", "third"):
             with self.subTest(view=view):
@@ -1552,6 +1568,7 @@ class PlayerViewSetToolTest(unittest.IsolatedAsyncioTestCase):
             await self.app.call_tool(COMMAND, {"view": "third"})
         self.assertEqual(call.await_args.args[3], DEFAULT_TOOL_TIMEOUT_S)
 
+    @slow_test
     async def test_bad_views_raise_before_the_bridge(self) -> None:
         await self._tool()
         for arguments in [{}] + [{"view": view} for view in BAD_VIEWS]:
@@ -1563,6 +1580,7 @@ class PlayerViewSetToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("view", _tool_error_text(raised.exception))
                 call.assert_not_awaited()
 
+    @slow_test
     async def test_an_older_client_is_refused_before_an_id(self) -> None:
         state = loopback.ServerState("test-key")
         bind_both_peers(state)

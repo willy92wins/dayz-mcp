@@ -16,6 +16,7 @@ from dayz_mcp.bridge_readiness import encode_capability_mask
 from dayz_mcp.instance_fence import BINDING_BOUND
 from tests.enforce_subset_helpers import EnforceString
 from tests.poll_harness_helpers import _MISSION, _bridge_harness, _dispatch_branches
+from tests._tiers import slow_test
 
 
 # #308: both bridges append the /poll long-poll cap last (StartPoll).
@@ -55,6 +56,7 @@ def _null_load(load: dict) -> None:
 
 
 class LoadCountersTest(unittest.TestCase):
+    @slow_test
     def test_real_dispatch_paths_measure_work_and_idle_stays_flat(self) -> None:
         for name in ("MCPBridge.c", "MCPClientBridge.c"):
             with self.subTest(bridge=name):
@@ -96,6 +98,7 @@ class LoadCountersTest(unittest.TestCase):
                 self.assertEqual(ns["m_LastCmdsPerPoll"], 1)
                 self.assertEqual(ns["m_Cmds"], 6)
 
+    @slow_test
     def test_dispatch_tick_deltas_preserve_fractional_milliseconds(self) -> None:
         for name in ("MCPBridge.c", "MCPClientBridge.c"):
             for ticks, milliseconds in ((-2_147_483_648, 0), (-30_000, 0), (-1, 0),
@@ -109,6 +112,7 @@ class LoadCountersTest(unittest.TestCase):
                     self.assertIs(type(ns["m_BusyMs"]), int)
                     self.assertEqual(ns["m_BusyTicksRemainder"], max(ticks, 0) % 10_000)
 
+    @slow_test
     def test_fast_dispatches_accumulate_and_carry_remainder(self) -> None:
         for name in ("MCPBridge.c", "MCPClientBridge.c"):
             with self.subTest(bridge=name):
@@ -126,6 +130,7 @@ class LoadCountersTest(unittest.TestCase):
                     self.assertEqual(ns["m_BusyMs"], milliseconds)
                     self.assertEqual(ns["m_BusyTicksRemainder"], remainder)
 
+    @slow_test
     def test_max_tick_delta_with_remainder_and_saturated_counter(self) -> None:
         for name in ("MCPBridge.c", "MCPClientBridge.c"):
             for busy_ms in (0, _CAP - 1, _CAP):
@@ -149,6 +154,7 @@ class LoadCountersTest(unittest.TestCase):
         ns["DrainPending"]()
         self.assertEqual(ns["m_Cmds"], 2)
 
+    @slow_test
     def test_counter_arithmetic_saturates_without_overflow(self) -> None:
         for name in ("MCPBridge.c", "MCPClientBridge.c"):
             ns = _bridge_harness(name)
@@ -161,6 +167,7 @@ class LoadCountersTest(unittest.TestCase):
             ns["DispatchMeasured"](_command(1))
             self.assertEqual([ns[k] for k in ("m_Cmds", "m_CmdBytes", "m_BusyMs")], [_CAP] * 3)
 
+    @slow_test
     def test_null_failed_parse_failed_serialization_and_clock_regression(self) -> None:
         for name in ("MCPBridge.c", "MCPClientBridge.c"):
             ns = _bridge_harness(name)
@@ -349,6 +356,7 @@ class LoadCountersTest(unittest.TestCase):
         )
         self.assertEqual(ns["ctor_encode_calls"], expected_ctor_calls)
 
+    @slow_test
     def test_start_poll_reuses_preencoded_constants_and_keeps_exact_wire_query(self) -> None:
         query_count = 0
         for name in ("MCPBridge.c", "MCPClientBridge.c"):
@@ -422,6 +430,7 @@ class LoadCountersTest(unittest.TestCase):
                                     query_count += 1
         self.assertEqual(query_count, 96)
 
+    @slow_test
     def test_constructor_cache_mutants_fail_translated_poll_gate(self) -> None:
         server_source = (_MISSION / "MCPBridge.c").read_text(encoding="utf-8")
         client_source = (_MISSION / "MCPClientBridge.c").read_text(encoding="utf-8")
@@ -665,6 +674,7 @@ class LoadCountersTest(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._run_translated_constructor_and_polls(name, mutant, expected_caps_raw)
 
+    @slow_test
     def test_translated_poll_allows_copy_transform_and_hex_read_of_cache(self) -> None:
         server_source = (_MISSION / "MCPBridge.c").read_text(encoding="utf-8")
         client_source = (_MISSION / "MCPClientBridge.c").read_text(encoding="utf-8")

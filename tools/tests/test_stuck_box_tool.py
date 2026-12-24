@@ -6,6 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from tests._tiers import slow_test
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
@@ -43,6 +44,7 @@ class ControlClientUnstickTest(unittest.IsolatedAsyncioTestCase):
 
 
 class StuckBoxToolTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_tool_is_registered_without_a_lease_and_calls_runtime(self) -> None:
         from tests.client_helpers import _fixture_client_runtime
         from tests.mcp_helpers import _content_json

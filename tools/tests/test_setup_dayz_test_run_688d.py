@@ -31,6 +31,7 @@ import install_mcp
 from dayz_mcp import setup_cmd
 from dayz_mcp.server_cli import reset_instance_context_for_tests
 from tests.pe_helpers import write_fake_x64_pe
+from tests._tiers import slow_test
 
 VANILLA_MISSIONS = (
     "dayzOffline.chernarusplus",
@@ -593,6 +594,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
 
     # -- informative probes: deadline and isolation (review R1 P1-2) ----------
 
+    @slow_test
     def test_probe_timeout_is_reported_per_prerequisite_and_keeps_ok(self) -> None:
         self.install_prerequisites()
         release = threading.Event()
@@ -1108,6 +1110,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
 
     # -- R2 P1: preparation runs on the main thread, no write in a probe thread -
 
+    @slow_test
     def test_policy_preparation_runs_in_main_thread_after_probe_timeout(self) -> None:
         self.install_prerequisites()
         release = threading.Event()
@@ -1331,6 +1334,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertFalse(self.policy_path().exists())
 
 
+    @slow_test
     def test_existing_policy_read_runs_under_the_probe_deadline(self) -> None:
         self.install_prerequisites()
         path = self.policy_path()
@@ -1367,6 +1371,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         for name in ("mods", "mods-store", "build-temp", "dayz-test-dev"):
             self.assertFalse(os.path.lexists(str(self.state / name)))
 
+    @slow_test
     def test_policy_layout_read_runs_under_the_probe_deadline(self) -> None:
         self.install_prerequisites()
         release = threading.Event()
@@ -1504,6 +1509,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
 
         return release, calls, hanging_lexists
 
+    @slow_test
     def test_repeated_policy_rule_check_runs_under_the_probe_deadline(self) -> None:
         self.install_prerequisites()
         release, calls, hanging_lexists = self._lexists_held_on_call(
@@ -1529,6 +1535,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         for name in ("mods", "mods-store", "build-temp", "dayz-test-dev"):
             self.assertFalse(os.path.lexists(str(self.state / name)))
 
+    @slow_test
     def test_post_junction_policy_rule_check_runs_under_the_probe_deadline(self) -> None:
         self.install_prerequisites()
         release, calls, hanging_lexists = self._lexists_held_on_call(

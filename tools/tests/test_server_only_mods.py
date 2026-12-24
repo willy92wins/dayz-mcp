@@ -8,9 +8,11 @@ from unittest.mock import AsyncMock, patch
 from dayz_mcp import dayz_test_tool, native_launcher_transaction, server
 from tests.client_helpers import _fixture_client_runtime
 from tests.dayz_test_tool_helpers import RUN_ID, _Bundle, _Opened, _Runtime, _policy, _sealed
+from tests._tiers import slow_test
 
 
 class ServerOnlyPublicTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_public_schema_and_forwarding(self) -> None:
         config = server.ServerConfig(mode="client", key="test-key", port=12345,
                                      client_platform="codex", log_sink=lambda _: None)

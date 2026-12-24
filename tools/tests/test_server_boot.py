@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from dayz_mcp import server_boot
+from tests._tiers import slow_test
 
 # Verbatim lines and surrounding context from FACTS.md section 1.
 FACTS_SECTION_1_LOG = """\
@@ -302,6 +303,7 @@ class PboHeaderCountsTest(unittest.TestCase):
             {"GameLib": 1, "Game": 0, "World": 1, "Mission": 0},
         )
 
+    @slow_test
     def test_truncated_unterminated_and_over_entry_cap_headers_return_none(self) -> None:
         valid = _build_pbo_header([r"3_Game\a.c", r"4_World\x.c"])
         half = valid[: len(valid) // 2]
@@ -316,6 +318,7 @@ class PboHeaderCountsTest(unittest.TestCase):
         over_entries = single_record * 500_001 + b"\x00" * 21
         self.assertIsNone(server_boot.read_pbo_header_counts(io.BytesIO(over_entries)))
 
+    @slow_test
     def test_header_over_sixteen_mib_cap_returns_none(self) -> None:
         long_record = (b"x" * 90) + b"\x00" + (b"\x00" * 20)
         over_bytes = long_record * 160_000 + b"\x00" * 21

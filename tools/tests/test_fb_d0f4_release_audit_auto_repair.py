@@ -21,6 +21,7 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
 for _path in (_TOOLS_DIR, _TOOLS_DIR.parent):
@@ -28,6 +29,7 @@ for _path in (_TOOLS_DIR, _TOOLS_DIR.parent):
         sys.path.insert(0, str(_path))
 
 from dayz_mcp import coordination_auto_repair, loopback, server
+from dayz_mcp import session_coordination as coordination_module
 from dayz_mcp.process_lifecycle import RunRecord
 from dayz_mcp.runtime_state import (
     CoordinationFaultStore,
@@ -42,6 +44,7 @@ from dayz_mcp.session_coordination import (
     _Lease,
 )
 from tests.process_lifecycle_helpers import process
+from tests.hang_guard_helpers import HANG_GUARD_S
 from tests.fault_repair_helpers import (
     ARMED_AT,
     ELIGIBLE_AT,
@@ -53,6 +56,7 @@ from tests.fault_repair_helpers import (
     _empty_box,
     _grant_fault_marker,
 )
+from tests._tiers import slow_test
 
 RELEASE_FAULT_ID = "fault-release-1"
 
@@ -153,10 +157,9 @@ class ReleaseAuditFixture:
                 if cleanup is not None
                 else (lambda _s, _l, _r, _v: {"cancelled": 0})
             ),
-            **(
-                {"cleanup_timeout_s": cleanup_timeout_s}
-                if cleanup_timeout_s is not None
-                else {}
+            # release() clamps the audit wait to cleanup_timeout_s too.
+            cleanup_timeout_s=(
+                cleanup_timeout_s if cleanup_timeout_s is not None else HANG_GUARD_S
             ),
             attached_run_probe=lambda _s, _l: False,
             fault_arm=self.store.arm,
@@ -186,14 +189,20 @@ class ReleaseAuditFixture:
             if (queued[0], queued[1].get("status")) != (202, "queued"):
                 raise AssertionError(queued)
         self.fail_events.add("session_release_finished")
-        released = self.coordinator.release(owner, acquired[1]["lease_token"])
+        # What the test asserts is the latched fault, not the 50 ms HTTP wait
+        # bound (RELEASE_AUDIT_TIMEOUT_S, a product deadline) for the audit
+        # thread: widen it so the worker's own end decides, not the scheduler.
+        with patch.object(
+            coordination_module, "RELEASE_AUDIT_TIMEOUT_S", HANG_GUARD_S
+        ):
+            released = self.coordinator.release(owner, acquired[1]["lease_token"])
         if "audit_failed" not in released[1].get("cleanup_degraded", []):
             raise AssertionError(released)
         with self.coordinator._condition:
             if not self.coordinator._condition.wait_for(
                 lambda: self.coordinator._audit_fault is not None
                 and self.coordinator._release_audit_worker_active == 0,
-                timeout=5.0,
+                timeout=HANG_GUARD_S,
             ):
                 raise AssertionError("release audit fault did not latch")
         marker = self.store.load_with_sha()[0]
@@ -782,6 +791,7 @@ class ReleaseNextStepTests(unittest.TestCase):
 class ReleaseCleanupTerminalTests(unittest.TestCase):
     """P1-1: a release is repaired unattended only with durable terminal cleanup."""
 
+    @slow_test
     def test_a_timed_out_cleanup_with_a_failed_audit_is_not_repaired(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             gate = threading.Event()

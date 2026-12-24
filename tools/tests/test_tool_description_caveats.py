@@ -24,6 +24,7 @@ from PIL import Image
 import mcp_capture
 from dayz_mcp.effective_schema import resolve_effective_schemas
 from tests._frame_state_isolation import isolate_capture_frame_state
+from tests._tiers import slow_test
 
 
 @functools.lru_cache(maxsize=1)
@@ -39,6 +40,7 @@ def _description(name: str) -> str:
 class CaptureScreenshotFullresWordingTest(unittest.TestCase):
     """4d7e: fullres_path is the cropped effective surface, not the whole window."""
 
+    @slow_test
     def test_fullres_is_described_as_the_effective_surface(self) -> None:
         text = _description("capture_screenshot")
         self.assertIn(

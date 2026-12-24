@@ -36,6 +36,7 @@ from tests.enforce_subset_helpers import (
     translate,
 )
 from tests.rest_holder_harness import make_forwarder, make_holder
+from tests._tiers import slow_test
 
 CLIENT_PATH = addon_root() / "scripts" / "5_Mission" / "MCPClientBridge.c"
 WORLD_PATH = addon_root() / "scripts" / "4_World" / "MCP_ClientRestCallbacks.c"
@@ -325,6 +326,7 @@ class ClientModel:
 
 
 class ClientResultPoolBehaviorTest(unittest.TestCase):
+    @slow_test
     def test_2000_successes_allocate_one_and_preserve_every_body(self) -> None:
         model = ClientModel()
         for identity in range(2000):
@@ -334,6 +336,7 @@ class ClientResultPoolBehaviorTest(unittest.TestCase):
         self.assertEqual([row[2]["id"] for row in model.ctx.requests], list(range(2000)))
         self.assertEqual({row[1] for row in model.ctx.requests}, {"result?key=test"})
 
+    @slow_test
     def test_an_idle_callback_holds_no_sink(self) -> None:
         # The sink forwarder holds the bridge: an idle pooled callback
         # that kept its sink would pin the bridge through it.
@@ -345,6 +348,7 @@ class ClientResultPoolBehaviorTest(unittest.TestCase):
         self.assertIs(model.post(2), idle)
         self.assertIs(idle.m_Sink, model.sink)
 
+    @slow_test
     def test_multiple_inflight_out_of_order_reuses_only_the_completed_slot(self) -> None:
         model = ClientModel()
         callbacks = [model.post(identity) for identity in range(8)]
@@ -359,6 +363,7 @@ class ClientResultPoolBehaviorTest(unittest.TestCase):
         self.assertEqual(len(model.allocations), 8)
         self.assertEqual([row[2]["id"] for row in model.ctx.requests], list(range(9)))
 
+    @slow_test
     def test_two_full_128_request_waves_reuse_peak_without_serializing(self) -> None:
         model = ClientModel()
         for wave in range(2):
@@ -371,6 +376,7 @@ class ClientResultPoolBehaviorTest(unittest.TestCase):
         self.assertEqual(model.pool.Count(), 128)
         self.assertEqual(len(model.ctx.requests), 256)
 
+    @slow_test
     def test_the_pool_is_bounded_by_max_callback_refs(self) -> None:
         model = ClientModel()
         callbacks = [model.post(identity) for identity in range(130)]
@@ -378,6 +384,7 @@ class ClientResultPoolBehaviorTest(unittest.TestCase):
             model.complete(callback)
         self.assertEqual(model.pool.Count(), model.ns["MAX_CALLBACK_REFS"])
 
+    @slow_test
     def test_failed_identity_never_recycled_and_late_events_cannot_release_new_work(self) -> None:
         for event in ("Error", "Timeout"):
             with self.subTest(event=event):
@@ -398,6 +405,7 @@ class ClientResultPoolBehaviorTest(unittest.TestCase):
                 model.complete(survivor)
                 self.assertEqual(len(model.allocations), 3)
 
+    @slow_test
     def test_shutdown_detaches_live_and_idle_without_native_reset_and_is_repeatable(self) -> None:
         model = ClientModel()
         idle, active = model.post(1), model.post(2)
@@ -421,6 +429,7 @@ class ClientResultPoolBehaviorTest(unittest.TestCase):
         self.assertIsNone(model.pool)
         self.assertEqual(model.holder.callbacks, [])
 
+    @slow_test
     def test_a_shutdown_terminal_post_takes_a_pooled_callback_before_the_pool_empties(self) -> None:
         # The hold terminal POST runs inside Shutdown, before the pool is
         # emptied: it reuses an idle callback, which the detach pass then
@@ -446,6 +455,7 @@ class ClientResultPoolBehaviorTest(unittest.TestCase):
         self.assertEqual(model.holder.callbacks, [])
         self.assertEqual(len(model.allocations), 1)
 
+    @slow_test
     def test_serialization_failure_does_not_acquire_or_send(self) -> None:
         model = ClientModel()
         model.serializable = False
@@ -453,6 +463,7 @@ class ClientResultPoolBehaviorTest(unittest.TestCase):
         self.assertEqual(model.allocations, [])
         self.assertEqual(model.ctx.requests, [])
 
+    @slow_test
     def test_foreign_and_duplicate_completed_callbacks_cannot_drop_other_holds(self) -> None:
         model = ClientModel()
         first, second = model.post(1), model.post(2)
@@ -466,6 +477,7 @@ class ClientResultPoolBehaviorTest(unittest.TestCase):
 class ClientResultDrainTest(unittest.TestCase):
     """Admission (OutstandingWork, StartPoll's guard) drains as results complete."""
 
+    @slow_test
     def test_success_error_and_timeout_completions_all_drain(self) -> None:
         for event in ("Success", "Error", "Timeout"):
             with self.subTest(event=event):
@@ -477,6 +489,7 @@ class ClientResultDrainTest(unittest.TestCase):
                     self.assertEqual(model.refs.Count(), 0)
                     self.assertFalse(model.blocked())
 
+    @slow_test
     def test_backpressure_reopens_after_a_result_ack_and_idle_callbacks_owe_nothing(self) -> None:
         model = ClientModel()
         results = [model.post(identity) for identity in range(65)]
@@ -505,6 +518,7 @@ class ClientResultPoolMutationTest(unittest.TestCase):
         self.assertEqual(source.count(old), 1, old)
         return ClientModel(callback_source=source.replace(old, new))
 
+    @slow_test
     def test_omitting_the_pool_pop_is_detected_as_live_identity_reuse(self) -> None:
         model = self._mutant("m_ResultCallbackPool.Remove(last);")
         model.complete(model.post(1))
@@ -512,18 +526,21 @@ class ClientResultPoolMutationTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "reused while"):
             model.post(3)
 
+    @slow_test
     def test_omitting_the_rebind_is_detected_at_native_handoff(self) -> None:
         model = self._mutant("cb.AttachSink(m_RestSink);")
         model.complete(model.post(1))
         with self.assertRaisesRegex(AssertionError, "not rebound"):
             model.post(2)
 
+    @slow_test
     def test_omitting_the_recycle_allocates_one_callback_per_result(self) -> None:
         model = self._callback_mutant("m_Sink.SinkRecycleResultCallback(this);")
         for identity in range(50):
             model.complete(model.post(identity))
         self.assertEqual(len(model.allocations), 50)
 
+    @slow_test
     def test_omitting_the_release_keeps_admission_debt(self) -> None:
         source = WORLD_PATH.read_text(encoding="utf-8")
         start = source.index(CALLBACK_CLASS)

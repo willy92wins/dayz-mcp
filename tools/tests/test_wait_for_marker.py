@@ -97,12 +97,14 @@ class WaitForMarkerTest(unittest.IsolatedAsyncioTestCase):
         payload.update(arguments)
         return _content_json(await self.app.call_tool("wait_for", payload))
 
+    @slow_test
     async def test_lookback_can_match_a_line_written_before_the_action(self) -> None:
         result = await self._wait(lookback_lines=200)
 
         self.assertTrue(result["satisfied"])
         self.assertIn("before", result["observed"])
 
+    @slow_test
     async def test_marker_only_matches_the_post_marker_occurrence(self) -> None:
         marker = await self._capture_marker()
         with self.log.open("a", encoding="utf-8") as handle:
@@ -131,6 +133,7 @@ class WaitForMarkerTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(result["satisfied"])
 
+    @slow_test
     async def test_invalid_marker_is_a_typed_bad_marker_error(self) -> None:
         with self.assertRaises(Exception) as caught:
             await self._wait(marker="{not json")

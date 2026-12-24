@@ -501,6 +501,7 @@ class IngressSchemaCoherenceTest(unittest.IsolatedAsyncioTestCase):
                         f"{tool} sent {command} {args!r}, which the ingress refuses",
                     )
 
+    @slow_test
     async def test_player_teleport_clearance_raycast_passes_the_ingress(self) -> None:
         calls = await _captured_calls("player_teleport", {"pos": [10.0, 0.0, 20.0], "uid": "76561198000000000"})
         rays = [args for command, args, _peer in calls if command == "scene_raycast"]

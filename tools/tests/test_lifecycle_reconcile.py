@@ -600,9 +600,12 @@ class LifecycleReconcileTest(unittest.TestCase):
         died. +3600 s was already refused; this is the case that was not.
         """
         self.bridge.last_poll_age_s = 0.1
-        result = self._replacement(
-            replace_if_not_polling_since=int((time.time() + 1.0) * 1000)
-        )
+        now = time.time()
+        # The second is the case: it must not be spent before the decision.
+        with patch.object(process_lifecycle.time, "time", return_value=now):
+            result = self._replacement(
+                replace_if_not_polling_since=int((now + 1.0) * 1000)
+            )
         self._assert_nothing_was_touched(result, "replace_witness_stale")
 
     def test_f04_a_partially_unreadable_row_is_no_answer(self) -> None:
@@ -1922,6 +1925,20 @@ class ClientReplacementGateTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "bridge_status_unknown")
         self.assertEqual(result["client_replace_reason"], "bridge_status_unknown")
         self.assertEqual(result["client_terminated"], 0)
+        self.assertEqual(
+            result["bridge_status_cause"], "ToolError:daemon_unavailable"
+        )
+
+    async def test_the_autospawn_miss_sentence_publishes_its_code(self) -> None:
+        """ToolError now carries a sentence whose code comes before the colon."""
+        from dayz_mcp.server import DAEMON_AUTOSPAWN_UNAVAILABLE
+
+        result, sent = await self.run_extension(
+            bridge_error=ToolError(DAEMON_AUTOSPAWN_UNAVAILABLE)
+        )
+
+        self.assertEqual(sent, [])
+        self.assertEqual(result["error_code"], "bridge_status_unknown")
         self.assertEqual(
             result["bridge_status_cause"], "ToolError:daemon_unavailable"
         )

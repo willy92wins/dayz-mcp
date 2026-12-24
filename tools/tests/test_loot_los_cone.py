@@ -72,6 +72,7 @@ from tests.enforce_subset_helpers import (
 )
 from tests.fence_helpers import INST_SERVER, bind_both_peers, bound_queue
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 COMMAND = "loot_los_cone"
@@ -2643,6 +2644,7 @@ class DispatchLootLosConeTest(unittest.TestCase):
         self.assertIs(normalized["loot_los_cone"]["truncated"], True)
         self.assertIs(normalized["evidence"]["truncated"], True)
 
+    @slow_test
     def test_t11_dispatch_cardinal_headings_real_body(self) -> None:
         obs_east = _FakePlayer("obs-east", (100.0, 1.7, 200.0), heading_rad=-math.pi / 2.0)
         item_east = _FakeItem("EastCan", (105.0, 1.7, 200.0))
@@ -3137,6 +3139,7 @@ class LootLosConeToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(COMMAND, tools)
         return tools[COMMAND].description or ""
 
+    @slow_test
     async def test_t13_registered_closed_schema_peer_errors_and_description(self) -> None:
         self.assertIn(COMMAND, server._CLOSED_SCHEMA_TOOLS)
         description = await self._description()

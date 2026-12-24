@@ -17,6 +17,7 @@ from dayz_mcp.server import ServerConfig, build_app
 from tests.catalog_helpers import list_tools_after_lease
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 LEASE_BLOCKED_ON = (
@@ -78,6 +79,7 @@ class SessionStatusBlockedOnTest(unittest.IsolatedAsyncioTestCase):
         status.assert_awaited_once_with()
         return result
 
+    @slow_test
     async def test_free_state_has_nothing_to_wait_for(self) -> None:
         result = await self._session_status(
             _status_payload(claimable=True, occupied=False)
@@ -86,6 +88,7 @@ class SessionStatusBlockedOnTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("blocked_on", result)
         self.assertIsNone(result["blocked_on"])
 
+    @slow_test
     async def test_foreign_lease_points_to_the_lease_fifo(self) -> None:
         owner = {
             "state": "active",
@@ -105,6 +108,7 @@ class SessionStatusBlockedOnTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.get("blocked_on"), LEASE_BLOCKED_ON)
 
+    @slow_test
     async def test_occupied_box_with_free_lease_points_to_the_box_fifo(self) -> None:
         result = await self._session_status(
             _status_payload(claimable=False, occupied=True)

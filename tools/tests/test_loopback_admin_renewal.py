@@ -17,6 +17,7 @@ from dayz_mcp import loopback
 from dayz_mcp import native_bundle_renewal as renewal
 from tests.native_bundle_helpers import Fixture, _environment, _materialize_policy
 from tests.session_http_helpers import _http
+from tests._tiers import slow_test
 
 # Any drive-letter path: the shape that must never reach an agent.
 _ABSOLUTE_PATH = re.compile(r"[A-Za-z]:[\\/]")
@@ -389,6 +390,7 @@ class AdminRenewalRealRenewTest(unittest.TestCase):
         # `"policy_changed"` (a reason token) is not the key.
         self.assertNotRegex(wire, r'"policy"\s*:')
 
+    @slow_test
     def test_the_three_200_bodies_carry_no_policy_and_no_path(self) -> None:
         self.fixture.seal(policy=self.iso_policy)
         self.fixture.observe()

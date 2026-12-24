@@ -36,6 +36,7 @@ from tests.process_lifecycle_helpers import (
     snapshot,
 )
 from tests.steam_helpers import FakeSteamGate
+from tests._tiers import slow_test
 
 
 GENERATION = "gen-now"
@@ -537,6 +538,7 @@ class BoxUseStateTest(unittest.TestCase):
         self.guard.snapshots[pid] = reused
         self.assertEqual(self.human_input(at, pid=pid), [])
 
+    @slow_test
     def test_r3_a_live_exclusion_is_never_pruned(self) -> None:
         # Review #125 R3: past the prune threshold only records no active run
         # holds any more go away; the live exclusion of run-x stays.

@@ -24,6 +24,7 @@ from dayz_mcp.server import ServerConfig, ToolError, build_app
 from tests._addon_paths import addon_root
 from tests.enforce_subset_helpers import EnforceArray, EnforceString, method_body, translate
 from tests.fence_helpers import INST_CLIENT, PID_CLIENT, bind_both_peers
+from tests._tiers import slow_test
 
 TOOL = "player_respawn"
 PINNED = "player_respawn_survivor"
@@ -408,6 +409,7 @@ class ToolTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(_tool_error_text(raised.exception), TEXT)
                     self.assertEqual([{k: v for k, v in c.items() if k != "id"} for c in sent], [wire])
 
+    @slow_test
     async def test_the_description_names_the_refusal(self) -> None:
         tools = {tool.name: tool for tool in await self.app.list_tools()}
         description = tools[TOOL].description or ""

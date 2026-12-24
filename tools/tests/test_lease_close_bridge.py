@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 from tests._addon_paths import addon_root
 from tests.enforce_subset_helpers import EnforceArray, EnforceMap, EnforceString, method_body, translate
+from tests._tiers import slow_test
 
 
 SCRIPTS = addon_root() / "scripts" / "5_Mission"
@@ -430,6 +431,7 @@ class LeaseCloseBridgeTests(unittest.TestCase):
         self._poll(ns_no_arm, batch)
         self.assertIn((2, True), ns_no_arm["_dispatched"], "without the arm, world_spawn runs in the callback")
 
+    @slow_test
     def test_k25_reserved_slot_and_callback_budget(self) -> None:
         for peer in ("server", "client"):
             with self.subTest(peer=peer):
@@ -741,6 +743,7 @@ class LeaseCloseCensusTests(unittest.TestCase):
         self._last_client_ns = ns
         return ns["BuildLeaseCloseCensus"](args)
 
+    @slow_test
     def test_k26_client_census_clean_and_residue(self):
         source = _read(CLIENT_PATH)
         census = self._client_census(source)
@@ -838,6 +841,7 @@ class LeaseCloseCensusTests(unittest.TestCase):
         ns["MaintainMCPEmoteStarted"]()
         return ns["m_MCPEmoteStarted"]
 
+    @slow_test
     def test_emote_close_census_pos_neg(self):
         source = _read(CLIENT_PATH)
         # POS: MCP-started emote still playing is the only residue, and
@@ -1217,6 +1221,7 @@ class LeaseCloseCensusTests(unittest.TestCase):
                         notify.find("NotificationSystem.SendNotificationToPlayerIdentityExtended("))
         self.assertNotIn("LiquidateLeaseCloseRpc", notify)
 
+    @slow_test
     def test_h4_never_sent_rpc_leaves_no_row_translated(self):
         source = _read(SERVER_PATH)
         # POS inventory_move: each pre-Send error leaves no row, no job,
@@ -1393,6 +1398,7 @@ class LeaseCloseCensusTests(unittest.TestCase):
         args = type("Args", (), {"close_generation": "g1", "close_lease_id": "l1"})()
         return ns["BuildLeaseCloseCensus"](args)
 
+    @slow_test
     def test_k27_server_census_translated(self):
         source = _read(SERVER_PATH)
         census = self._server_census(source)
@@ -1686,6 +1692,7 @@ class LeaseCloseCensusTests(unittest.TestCase):
         self.assertTrue(ns["MCPLookActiveNow"]())
         self.assertEqual(ns["MCPLookServerFloor"](), 11)
 
+    @slow_test
     def test_look_close_client_and_server_census_translated(self):
         from types import SimpleNamespace as _NS
         look_src = _read(SCRIPTS.parent / "4_World" / "MCP_LookAt.c")
@@ -3218,6 +3225,7 @@ class LeaseCloseDeliverable5Tests(unittest.TestCase):
 
         return hold_ns, amc_ns, mgr, player, env, _make_action, _build_client_census
 
+    @slow_test
     def test_action_start_and_end_input_debt_by_type_translated(self):
         UA_START = 10
         SJ_ACTION_ACK_ACCEPT = 6
@@ -3390,6 +3398,7 @@ class LeaseCloseDeliverable5Tests(unittest.TestCase):
         self.assertTrue(h5["s_EndDebt"])
         self.assertTrue(h5["InputInFlight"]())
 
+    @slow_test
     def test_vanilla_interrupt_after_ack_and_manager_interrupt_translated(self):
         UA_START = 10
         SJ_ACTION_ACK_ACCEPT = 6
@@ -3600,6 +3609,7 @@ class LeaseCloseDeliverable5Tests(unittest.TestCase):
         mgrm_for.Update()
         self.assertTrue(hm_for["InputInFlight"]())
 
+    @slow_test
     def test_animated_callback_interrupt_debt_translated(self):
         UA_PROCESSING = 12
         SJ_ACTION_ACK_ACCEPT = 6
@@ -3819,6 +3829,7 @@ class LeaseCloseDeliverable5Tests(unittest.TestCase):
         hm3["Take"]()
         self.assertFalse(hm3["InputInFlight"]())
 
+    @slow_test
     def test_manual_vs_mcp_action_attribution_translated(self):
         UA_PROCESSING = 12
         SJ_ACTION_ACK_ACCEPT = 6

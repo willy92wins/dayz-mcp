@@ -12,7 +12,9 @@ from dayz_mcp import dayz_test_request, dayz_test_tool, server
 from tests.client_helpers import _fixture_client_runtime
 from tests.dayz_test_tool_helpers import (
     RUN_ID, _Bundle, _Opened, _Runtime, _policy, _sealed, _terminal,
+    no_server_boot_wait,
 )
+from tests._tiers import slow_test
 
 
 class NavmeshRequestTest(unittest.TestCase):
@@ -82,6 +84,7 @@ class NavmeshPublicTest(unittest.IsolatedAsyncioTestCase):
             app, _ = server.build_app(config)
         return app, runtime
 
+    @slow_test
     async def test_public_schema_and_forwarding(self):
         app, runtime = self.app()
         tool = app._tool_manager.get_tool("dayz_test_run")
@@ -101,6 +104,7 @@ class NavmeshPublicTest(unittest.IsolatedAsyncioTestCase):
                 })
                 self.assertIs(execute.call_args.kwargs["navmesh_data_server"], flag)
 
+    @slow_test
     async def test_invalid_request_cannot_queue_or_take_over(self):
         app, runtime = self.app()
         with patch.object(runtime, "session_status", new=AsyncMock()) as status, \
@@ -121,6 +125,7 @@ class NavmeshPublicTest(unittest.IsolatedAsyncioTestCase):
             run.assert_not_awaited()
             stop.assert_not_awaited()
 
+    @slow_test
     async def test_public_api_rejects_coerced_booleans(self):
         app, runtime = self.app()
         with patch.object(runtime, "session_status", new=AsyncMock()) as status:
@@ -133,6 +138,8 @@ class NavmeshPublicTest(unittest.IsolatedAsyncioTestCase):
             status.assert_not_awaited()
 
     async def test_adapter_seals_option_without_claiming_generator_ready(self):
+        no_server_boot_wait(self)
+
         async def launch(raw_request, **kwargs):
             self.assertIs(json.loads(raw_request)["navmesh_data_server"], True)
             await kwargs["execution_started_cb"]()

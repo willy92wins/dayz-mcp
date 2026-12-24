@@ -250,6 +250,7 @@ class LoopbackTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body, {"ok": True})
 
+    @slow_test
     def test_set_poll_delay_applies_once_and_range_checks(self) -> None:
         status, body = self.request("POST", "/set_poll_delay", {"ms": -1})
         self.assertEqual(status, 400)
@@ -453,6 +454,7 @@ class LoopbackTest(unittest.TestCase):
                 return data
             data += chunk
 
+    @slow_test
     def test_keyless_post_answers_401_after_a_late_body(self) -> None:
         # http.client sends the headers and the body in two send() calls
         # (fb-20261220-172511-ff2a). On a loaded box the server could read
@@ -487,6 +489,7 @@ class LoopbackTest(unittest.TestCase):
         self.assertIn(b" 401 ", raw.split(b"\r\n", 1)[0])
         self.assertTrue(raw.endswith(b'{"error":"unauthorized"}'), raw[-80:])
 
+    @slow_test
     def test_keyless_post_body_read_ends_at_the_connection_deadline(self) -> None:
         # A client that never sends the body it declared holds the worker
         # only until the connection's own timeout; then the 401 goes out.
@@ -533,6 +536,7 @@ class LoopbackTest(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertEqual(body, {"error": "bad_peer"})
 
+    @slow_test
     def test_vehicle_tramo_a_tools_are_registered(self) -> None:
         app, _runtime = server.build_app(
             server.ServerConfig(mode="embedded", key="test-key", port=0, log_sink=lambda _message: None)

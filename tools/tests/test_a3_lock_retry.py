@@ -15,6 +15,7 @@ from unittest import mock
 from dayz_mcp import dayz_test_request, dayz_test_tool, launcher_registry, registry_lock
 from dayz_mcp import launcher_registry_update as updater
 from dayz_mcp.server_cli import reset_instance_context_for_tests
+from tests._tiers import slow_test
 
 
 class _FakeClock:
@@ -176,6 +177,7 @@ class RegistryLockRetryTest(unittest.TestCase):
         self.assertGreaterEqual(len(calls), 2)
         self.assertTrue(all(call["exclusive"] is True for call in calls))
 
+    @slow_test
     def test_busy_past_deadline_fails_clearly_without_hanging(self) -> None:
         with registry_lock.acquire_registry_lock(
             exclusive=True, path=self.lock_path
@@ -286,6 +288,7 @@ class CallerRetryTest(unittest.TestCase):
         return registry, lock, root / "receipts"
 
     # -- open_approved_launcher (shared) --------------------------------
+    @slow_test
     def test_open_retries_transient_busy(self) -> None:
         fake_lock = _FakeLock()
         opened = mock.Mock()
@@ -311,6 +314,7 @@ class CallerRetryTest(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertTrue(all(c["exclusive"] is False for c in calls))
 
+    @slow_test
     def test_open_exhausted_fails_busy_timeout(self) -> None:
         calls: list = []
         with (
@@ -328,6 +332,7 @@ class CallerRetryTest(unittest.TestCase):
         self.assertGreaterEqual(len(calls), 2)
 
     # -- _install_transition (exclusive) --------------------------------
+    @slow_test
     def test_install_retries_transient_busy(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -354,6 +359,7 @@ class CallerRetryTest(unittest.TestCase):
             self.assertEqual(len(calls), 3)
             self.assertTrue(all(c["exclusive"] is True for c in calls))
 
+    @slow_test
     def test_install_exhausted_fails_and_leaves_registry(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -392,6 +398,7 @@ class CallerRetryTest(unittest.TestCase):
         self._paths(root, raw)
         return raw
 
+    @slow_test
     def test_replace_retries_transient_busy(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -421,6 +428,7 @@ class CallerRetryTest(unittest.TestCase):
             self.assertTrue(all(c["exclusive"] is True for c in calls))
             self.assertIn("B" * 64, registry.read_text(encoding="utf-8"))
 
+    @slow_test
     def test_replace_exhausted_fails_and_leaves_registry(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -455,6 +463,7 @@ class CallerRetryTest(unittest.TestCase):
             self.assertEqual(registry.read_bytes(), raw)
 
     # -- describe_registry_provenance (shared) ---------------------------
+    @slow_test
     def test_describe_retries_transient_busy(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -472,6 +481,7 @@ class CallerRetryTest(unittest.TestCase):
             self.assertEqual(len(calls), 3)
             self.assertTrue(all(c["exclusive"] is False for c in calls))
 
+    @slow_test
     def test_describe_exhausted_fails_busy_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -508,6 +518,7 @@ class CallerRetryTest(unittest.TestCase):
             )
         return registry, lock, receipts
 
+    @slow_test
     def test_rollback_retries_transient_busy(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -526,6 +537,7 @@ class CallerRetryTest(unittest.TestCase):
             self.assertEqual(len(calls), 3)
             self.assertTrue(all(c["exclusive"] is True for c in calls))
 
+    @slow_test
     def test_rollback_exhausted_fails_and_leaves_registry(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -879,6 +891,7 @@ class CloseNonBlockingLogoutTest(unittest.IsolatedAsyncioTestCase):
         )
         return result, timer_latency, max_tick_gap, elapsed
 
+    @slow_test
     async def test_close_busy_no_cache_returns_promptly_and_waits_logout(self) -> None:
         self._write(self.server_rpt, "boot\n")
         self._write(self.client_rpt, "boot client\n")
@@ -905,6 +918,7 @@ class CloseNonBlockingLogoutTest(unittest.IsolatedAsyncioTestCase):
             result.get("warnings"), [dayz_test_tool._PLAYER_STATE_NOT_SAVED]
         )
 
+    @slow_test
     @unittest.skipUnless(
         os.name == "nt", "registry lock (LockFileEx) is Windows-only"
     )
@@ -956,6 +970,7 @@ class CloseNonBlockingLogoutTest(unittest.IsolatedAsyncioTestCase):
             result.get("warnings"), [dayz_test_tool._PLAYER_STATE_NOT_SAVED]
         )
 
+    @slow_test
     @unittest.skipIf(os.name != "nt", "Windows launcher registry: off Windows launcher_registry opens the installed Linux bundle")
     async def test_close_with_policy_ungraceful_retired_elsewhere_no_warn(
         self,
@@ -1005,6 +1020,7 @@ class CloseNonBlockingLogoutTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(float(result["logout_wait_s"]), 0.4)
         self.assertNotIn("warnings", result)
 
+    @slow_test
     async def test_close_loop_gate_rejects_late_sync_pause(self) -> None:
         # Sol r6 P2: a 1 s synchronous pause during the server close
         # happens after the last ticker tick and after the first timer
@@ -1071,6 +1087,7 @@ class CloseNonBlockingLogoutTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("warnings", result)
 
+    @slow_test
     async def test_close_role_without_rpt_with_policy_warns_on_timeout(
         self,
     ) -> None:
@@ -1113,6 +1130,7 @@ class CloseNonBlockingLogoutTest(unittest.IsolatedAsyncioTestCase):
             result.get("warnings"), [dayz_test_tool._PLAYER_STATE_NOT_SAVED]
         )
 
+    @slow_test
     async def test_close_loop_gate_rejects_injected_sync_pause(self) -> None:
         # P3 negative control: a 1 s synchronous pause on the loop
         # (as a blocking registry call would cause) must fail the
@@ -1423,6 +1441,7 @@ class AsyncApprovedLauncherTest(unittest.IsolatedAsyncioTestCase):
         max_gap = max(b - a for a, b in zip(points, points[1:]))
         return max_gap, ended - started
 
+    @slow_test
     @unittest.skipIf(os.name != "nt", "Windows launcher registry: off Windows launcher_registry opens the installed Linux bundle")
 
     async def test_async_open_keeps_loop_responsive_while_busy(self) -> None:
@@ -1501,6 +1520,7 @@ class AsyncApprovedLauncherTest(unittest.IsolatedAsyncioTestCase):
             + " in every sample: event loop stalled"
         )
 
+    @slow_test
     @unittest.skipIf(os.name != "nt", "Windows launcher registry: off Windows launcher_registry opens the installed Linux bundle")
 
     async def test_blocking_open_would_stall_the_loop(self) -> None:
