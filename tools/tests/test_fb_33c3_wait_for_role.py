@@ -117,24 +117,28 @@ class _JumpClock:
 
 
 @contextlib.contextmanager
-def _one_check_waits():
-    """The wait's clock jumps past its deadline after the first check.
+def _two_check_waits():
+    """An unsatisfied wait makes its first check and its relist check, then ends.
 
-    The first check is the deciding read. When the loop then goes to sleep it
-    moves the server's clock past the deadline and says no early check is due,
-    so an unsatisfied wait ends after that one check instead of sitting out
-    its budget.
+    The first check lists the launch and the second one relists its profile
+    folders, filtered again by role; both decide the answer. When the loop
+    goes to sleep after the first check the clock moves to the next regular
+    one; after the second it moves past the deadline and says no early check
+    is due, so the wait ends there instead of sitting out its budget.
     """
     clock = _JumpClock()
+    sleeps = {"n": 0}
 
-    async def past_deadline(
+    async def two_checks(
         next_regular: float, deadline: float, look: object
     ) -> bool:
-        clock.offset = deadline - clock.monotonic() + 1.0
+        sleeps["n"] += 1
+        target = next_regular if sleeps["n"] == 1 else deadline + 1.0
+        clock.offset += target - clock.monotonic()
         return False
 
     with patch.object(server, "time", clock), patch.object(
-        server, "_sleep_until_check", past_deadline
+        server, "_sleep_until_check", two_checks
     ):
         yield
 
@@ -145,7 +149,7 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
         # so they ask for the unsatisfied answer: the default is a
         # wait_for_timeout error now (3eef).
         kwargs.setdefault("on_timeout", "return")
-        with _one_check_waits(), patch.object(
+        with _two_check_waits(), patch.object(
             server, "_profile_dirs_from_runs", return_value=[str(item) for item in dirs]
         ):
             return await server.execute_wait_for(
@@ -237,7 +241,7 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                 ):
                     for lookback_from in ("launch", "lines"):
                         with self.subTest(role=role, lookback_from=lookback_from):
-                            with _one_check_waits():
+                            with _two_check_waits():
                                 result = _content_json(
                                     await app.call_tool(
                                         "wait_for",
@@ -274,18 +278,21 @@ class WaitForRoleTest(unittest.IsolatedAsyncioTestCase):
                         "_profile_dirs_from_runs",
                         return_value=[str(item) for item in order],
                     ):
-                        result = _content_json(
-                            await app.call_tool(
-                                "wait_for",
-                                {
-                                    "condition": "log_matches",
-                                    "pattern": "loaded 2349x",
-                                    "lookback_from": "launch",
-                                    "timeout_s": _WAIT_BUDGET_S,
-                                    "poll_interval_s": 0.5,
-                                },
+                        # Without role the answer satisfies at the first check;
+                        # the waits only stay off the wall clock.
+                        with _two_check_waits():
+                            result = _content_json(
+                                await app.call_tool(
+                                    "wait_for",
+                                    {
+                                        "condition": "log_matches",
+                                        "pattern": "loaded 2349x",
+                                        "lookback_from": "launch",
+                                        "timeout_s": _WAIT_BUDGET_S,
+                                        "poll_interval_s": 0.5,
+                                    },
+                                )
                             )
-                        )
                     self.assertTrue(result["satisfied"])
                     self.assertEqual(result["observed"], _CLIENT_LINE)
 
