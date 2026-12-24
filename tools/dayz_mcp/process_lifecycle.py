@@ -427,6 +427,23 @@ def _public_profiles_label(value: object) -> str | None:
     return parts[-1]
 
 
+def _same_folder(first: str, second: str) -> bool | None:
+    """Whether two paths name one folder; None when that cannot be told.
+
+    A path that does not exist is no folder of a live process, so it is not
+    the same one. Compared as files, not as text, so an alias of the folder
+    (a subst drive, a junction) still matches.
+    """
+    try:
+        return os.path.samefile(first, second)
+    except FileNotFoundError:
+        return False
+    except ValueError:
+        return None
+    except OSError:
+        return None
+
+
 def _summarize_mod_tokens(raw: list[str]) -> list[str]:
     names: list[str] = []
     for item in raw:
@@ -2918,6 +2935,10 @@ class ProcessLifecycle:
         self._reaped_owners: dict[
             tuple[str, str], tuple[str, str, tuple[ProcessRecord, ...]]
         ] = {}
+        # fb-20261223-191218-3477: what a refused reap named as holding a dead
+        # run, by activity key. Daemon memory under the same lock, bounded, never
+        # persisted; status projects it and never scans for it.
+        self._retire_blocked: dict[tuple[str, str], dict[str, object]] = {}
         # Per client-process identity (generation, run, pid, creation time).
         # A reused pid is a different key. Status reads this; it never
         # terminates. Ordered so the bound drops the oldest identity.
@@ -3262,6 +3283,7 @@ class ProcessLifecycle:
         except Exception:
             return False
         if getattr(run, "state", None) == "EXITED":
+            self._forget_retire_blocked(run.run_id)
             self._release_box_run(run.run_id, session_id=getattr(run, "owner_session_id", None))
         # §2.12: only the lifecycle proves processes gone, and only after
         # the manifest write succeeded. A failed write calls nothing.
@@ -3437,6 +3459,9 @@ class ProcessLifecycle:
         row = run.to_payload()
         row.update(_generation_projection(run, self._current_generation()))
         row["client_diagnostics"] = self._client_role_diagnostics(run)
+        blocked = self._retire_blocked_view(run.run_id)
+        if blocked is not None:
+            row["retire_blocked"] = blocked
         return row
 
     @staticmethod
@@ -5467,6 +5492,7 @@ class ProcessLifecycle:
                 target = RunRecord.from_payload(dataclasses.asdict(provisional))
                 target.state = "UNRECONCILED"
                 target.starting_phase = None
+                self._forget_retire_blocked(provisional.run_id)
                 if release_owner_on_unreconciled:
                     # S5: the row the audit outcome will describe is already
                     # ownerless. The ordinary stop releases the owner of an
@@ -7296,6 +7322,10 @@ class ProcessLifecycle:
                         attempt_started_at=attempt_started_at,
                     )
                 self._anchor_parents_locked(completed)
+                if existing is not None:
+                    # The extension added a live process: an older dead-run
+                    # blocker no longer describes the run.
+                    self._forget_retire_blocked(run_id)
                 if intent is not None:
                     # What recover_launch_intent would conclude about this very
                     # process after a crash. A mismatch changes nothing here;
@@ -8005,8 +8035,10 @@ class ProcessLifecycle:
         """Records a partial stop or a reconcile still owns (inbox 7417, H7).
 
         While a reporter stays, or with keep_parents, the run's parent
-        records stay too.
+        records stay too. A run that keeps a process is no longer a dead
+        record, so an older retire blocker no longer describes it.
         """
+        self._forget_retire_blocked(run.run_id)
         kept = list(survivors)
         keep_parent_roles = keep_parents or any(
             item.role == "crash_reporter" for item in kept
@@ -8924,6 +8956,7 @@ class ProcessLifecycle:
                 run.owner_session_id = None
                 run.owner_lease_id = None
                 run.state = "UNRECONCILED"
+                self._forget_retire_blocked(run.run_id)
                 self._retire_run_bindings(run.run_id, "stopped")
                 try:
                     self.manifest.replace(run)
@@ -11947,39 +11980,74 @@ class ProcessLifecycle:
             result["manifest_sha256"] = manifest_sha256
         return result
 
-    def _run_all_dead(self, run: RunRecord) -> tuple[bool, str]:
+    def _run_all_dead(
+        self, run: RunRecord
+    ) -> tuple[bool, str, list[dict[str, object]]]:
         """True if every registered process is gone or foreign and the diag
         snapshot is known to hold no DayZ of this install. A still-owned
-        survivor, an unknown snapshot, or an unexpected DayZ returns (False,
-        reason). Identity mismatch is treated as foreign (not ours) and does
-        not block reap. Never a basis to terminate."""
+        survivor, an unknown snapshot, or an unexpected DayZ returns
+        (False, reason, blockers): the DayZ processes nothing accounts for,
+        each with its public profiles label. Identity mismatch is treated as
+        foreign (not ours) and does not block reap. Never a basis to terminate."""
         buckets, unknown_reason = self._partition_registered_processes(run.processes)
         if buckets["owned"]:
-            return False, "process_alive"
+            return False, "process_alive", []
         if buckets["unknown"]:
-            return False, unknown_reason or "process_identity_mismatch"
-        diag_ok, diag_reason = self._diag_snapshot_clear_of_run(run)
-        if not diag_ok:
-            return False, diag_reason
-        return True, ""
+            return False, unknown_reason or "process_identity_mismatch", []
+        return self._diag_snapshot_clear_of_run(run)
 
-    def _diag_snapshot_clear_of_run(self, run: RunRecord) -> tuple[bool, str]:
-        """No DayZ the diag probe lists can be a survivor of ``run``."""
+    def _diag_snapshot_clear_of_run(
+        self, run: RunRecord
+    ) -> tuple[bool, str, list[dict[str, object]]]:
+        """No DayZ the diag probe lists can be a survivor of ``run``, and the
+        processes that hold the reap when one can."""
         reason, observed = self._diag_snapshot()
         if reason is not None or observed is None:
-            return False, reason or "diag_snapshot_unknown"
+            return False, reason or "diag_snapshot_unknown", []
+        blockers: list[tuple[int, dict[str, object]]] = []
+        seen: set[int] = set()
         for process in observed:
-            if not self._not_of_run(run, process["pid"]):
-                return False, "manual_cleanup_required"
-        return True, ""
+            pid = process.get("pid")
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                continue
+            if pid in seen:
+                continue
+            seen.add(pid)
+            if not self._not_of_run(run, pid):
+                blockers.append((pid, self._blocker_row(pid)))
+        if blockers:
+            blockers.sort(key=lambda item: item[0])
+            return False, "manual_cleanup_required", [row for _pid, row in blockers]
+        return True, "", []
+
+    def _blocker_row(self, pid: int) -> dict[str, object]:
+        """A DayZ that holds a reap, as a reader may see it: no host path."""
+        try:
+            parsed = parse_dayz_launch_argv(self.argv_of(pid))
+        except Exception:
+            parsed = {}
+        return {
+            "pid": pid,
+            "profiles": _public_profiles_label(parsed.get("profiles")),
+        }
 
     def _not_of_run(self, run: RunRecord, pid: int) -> bool:
         """True only when evidence shows pid is not an unregistered survivor of run."""
-        return self._of_another_install(pid) or self._of_another_holder(run, pid)
+        if self._of_another_install(pid):
+            return True
+        accounted = self._of_another_holder(run, pid)
+        if accounted is None:
+            # A holder record of this instance names this run, or cannot be read.
+            return False
+        if accounted:
+            return True
+        return self._of_another_profiles_folder(run, pid)
 
-    def _of_another_holder(self, run: RunRecord, pid: int) -> bool:
-        """True only when another holder of the box accounts for pid
-        (fb-20261222-172046-9956).
+    def _of_another_holder(self, run: RunRecord, pid: int) -> bool | None:
+        """True when another holder of the box accounts for pid
+        (fb-20261222-172046-9956). None when a holder record of this instance
+        stands in the way: it names this run, or it cannot be read. False when
+        nothing accounts for pid.
 
         Two records count. The box-holder record of another daemon that names
         this process, unless its run is in this manifest: a record that an
@@ -11989,23 +12057,32 @@ class ProcessLifecycle:
         that turn when every process of ``run`` is older than the claim. The
         turn does not count for an UNRECONCILED run, whose record can lack a
         process that an extension started before the daemon died, nor against a
-        holder record that names one of our runs. A creation time or a record
-        that cannot be read accounts for nothing.
+        holder record that names one of our runs. A holder record is read by
+        PID even when the creation time cannot be read: an unreadable record
+        and one that names a run of this manifest return None. A record of
+        another daemon accounts for pid only when the creation time is known;
+        without it the answer is False and the profiles folder decides. A
+        holder record that cannot be read stands in the way, as does a turn
+        that cannot be read. A creation time that cannot be read leaves the
+        turn out.
         """
         created = self._process_created(pid)
-        if created is None:
-            return False
         try:
             holder = box_holder.holder_for_pid(pid, created=created)
             if holder is box_holder.UNKNOWN_HOLDER:
-                return False
+                return None
             if holder is not None:
-                return self.manifest.get(holder["run_id"]) is None
+                if self.manifest.get(holder["run_id"]) is not None:
+                    return None
+                # A PID alone proves nothing: Windows reuses PIDs.
+                return created is not None
+            if created is None:
+                return False
             if run.state not in {"RUNNING", "RUNNING_IDLE"}:
                 return False
             claimed_at = shared_box_queue.external_claimed_at(now=time.time())
         except Exception:
-            return False
+            return None
         if claimed_at is None or created <= claimed_at:
             return False
         for record in run.processes:
@@ -12013,6 +12090,66 @@ class ProcessLifecycle:
             if launched is None or launched >= claimed_at:
                 return False
         return True
+
+    def _of_another_profiles_folder(self, run: RunRecord, pid: int) -> bool:
+        """True only when pid's -profiles folder is neither run's nor its sibling.
+
+        Every DayZ a run launches names its folder: <dev_root>\\_server\\<leaf>
+        for a server and <dev_root>\\_client\\<leaf> for a client or an offline
+        run, and an extension keeps the same leaf under the other parent. A
+        process that names any other folder is not a survivor of ``run``,
+        whatever its state. An argv or folder that cannot be read or compared
+        accounts for nothing, and a folder of the run that does not exist is
+        no folder of a live process.
+        """
+        folder = self._dayz_profiles_folder(pid)
+        if folder is None:
+            return False
+        run_folder, sibling = self._run_profiles_folders(run)
+        if run_folder is None or sibling is None:
+            return False
+        for own in (run_folder, sibling):
+            same = _same_folder(own, folder)
+            if same is None or same:
+                return False
+        return True
+
+    def _dayz_profiles_folder(self, pid: int) -> str | None:
+        """The absolute -profiles folder of pid's argv, when it exists."""
+        try:
+            parsed = parse_dayz_launch_argv(self.argv_of(pid))
+        except Exception:
+            return None
+        profiles = parsed.get("profiles")
+        if not isinstance(profiles, str) or not profiles:
+            return None
+        try:
+            folder = Path(profiles)
+            if not folder.is_absolute() or not folder.is_dir():
+                return None
+        except (OSError, ValueError):
+            return None
+        return profiles
+
+    @staticmethod
+    def _run_profiles_folders(
+        run: RunRecord,
+    ) -> tuple[str | None, str | None]:
+        """The run's profiles folder, and the same leaf under the other parent."""
+        profiles = getattr(run, "profiles", None)
+        if not isinstance(profiles, str) or not profiles:
+            return None, None
+        try:
+            folder = Path(profiles)
+            if not folder.is_absolute():
+                return None, None
+        except (OSError, ValueError):
+            return None, None
+        name = folder.parent.name.casefold()
+        if name not in {"_server", "_client"}:
+            return None, None
+        other = "_client" if name == "_server" else "_server"
+        return str(folder), str(folder.parent.parent / other / folder.name)
 
     def _of_another_install(self, pid: int) -> bool:
         """True only when pid's image is read and is not one of this install's.
@@ -12114,13 +12251,58 @@ class ProcessLifecycle:
             if run.state not in _REAPABLE_STATES:
                 continue
             if self._register_crash_reporters_locked(run) is not None:
+                self._note_retire_blocked(run.run_id, "", [])
                 continue
-            all_dead, _reason = self._run_all_dead(run)
+            all_dead, reason, blockers = self._run_all_dead(run)
             if not all_dead:
+                self._note_retire_blocked(run.run_id, reason, blockers)
                 continue
+            # All dead is a newer answer than an older blocker, even when the
+            # retire itself fails.
+            self._forget_retire_blocked(run.run_id)
             if not self._reap_run_locked(run, client=None):
                 reaped.append(run.run_id)
         return reaped
+
+    def _note_retire_blocked(
+        self, run_id: str, reason: str, blockers: list[dict[str, object]]
+    ) -> None:
+        """Remember why a dead run cannot be retired, or forget an older answer.
+
+        Daemon memory under _activity_lock, bounded, never persisted: the row
+        that status projects carries it only while a DayZ nothing accounts for
+        holds the reap, and a status read never scans for it.
+        """
+        key = self._activity_key(run_id)
+        with self._activity_lock:
+            self._retire_blocked.pop(key, None)
+            if not blockers:
+                return
+            self._retire_blocked[key] = {
+                "reason": reason,
+                "processes": [dict(row) for row in blockers],
+            }
+            while len(self._retire_blocked) > _REAPED_OWNER_MEMORY:
+                del self._retire_blocked[next(iter(self._retire_blocked))]
+
+    def _forget_retire_blocked(self, run_id: str) -> None:
+        with self._activity_lock:
+            self._retire_blocked.pop(self._activity_key(run_id), None)
+
+    def _retire_blocked_view(self, run_id: str) -> dict[str, object] | None:
+        with self._activity_lock:
+            stored = self._retire_blocked.get(self._activity_key(run_id))
+            if stored is None:
+                return None
+            processes = stored.get("processes")
+            return {
+                "reason": stored.get("reason"),
+                "processes": [
+                    dict(row) for row in processes if isinstance(row, dict)
+                ]
+                if isinstance(processes, list)
+                else [],
+            }
 
     def reap_dead_runs(self) -> list[str]:
         """Daemon housekeeping: retire every reapable run whose processes are all
@@ -12174,10 +12356,17 @@ class ProcessLifecycle:
             if run.state not in _REAPABLE_STATES:
                 return self._reject_reserved(authority, command, "run_not_reapable")
             if self._register_crash_reporters_locked(run) is not None:
+                self._note_retire_blocked(run_id, "", [])
                 return self._reject_reserved(authority, command, "run_not_reapable")
-            all_dead, _reason = self._run_all_dead(run)
+            all_dead, reason, blockers = self._run_all_dead(run)
             if not all_dead:
-                return self._reject_reserved(authority, command, "run_not_reapable")
+                self._note_retire_blocked(run_id, reason, blockers)
+                result = self._reject_reserved(authority, command, "run_not_reapable")
+                if blockers:
+                    result["reason"] = reason
+                    result["processes"] = [dict(row) for row in blockers]
+                return result
+            self._forget_retire_blocked(run_id)
             command_id = self._commit_reserved(authority, command)
             if command_id is None:
                 return self._error("lease_invalid", 409)
