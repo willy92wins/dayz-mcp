@@ -885,7 +885,7 @@ class ReapPastAnotherFolderTest(ReapPastAnotherInstallTest):
 
         self._held()
 
-    def test_a_holder_record_of_another_run_accounts_for_the_dayz_without_a_creation_time(
+    def test_a_dayz_of_another_profiles_folder_is_accounted_for_despite_another_runs_record_without_a_creation_time(
         self,
     ) -> None:
         self._dayz_in(160000, self.elsewhere)
@@ -896,6 +896,20 @@ class ReapPastAnotherFolderTest(ReapPastAnotherInstallTest):
 
         self.assertEqual(lifecycle.reap_dead_runs(), ["run-dead"])
         self.assertEqual(self.store.get("run-dead").state, "EXITED")
+
+    def test_a_dayz_in_the_runs_own_folder_holds_the_reap_despite_another_runs_record_without_a_creation_time(
+        self,
+    ) -> None:
+        self._dayz_in(160000, self.server_folder)
+        self.guard.snapshots[160000] = {"error": "guard_unavailable", "exit_code": 3}
+        self._holder(160000, "their-run")
+
+        self._held()
+        lifecycle = self._probed()
+        result = lifecycle.reap_dead_run(IDENTITY_A, self.token_a, "run-dead")
+
+        self.assertEqual(result.get("error"), "run_not_reapable")
+        self.assertEqual(self.store.get("run-dead").state, "RUNNING_IDLE")
 
     def test_the_refusal_names_the_dayz_that_holds_the_reap(self) -> None:
         self._dayz_in(160000, self.server_folder)
@@ -1374,6 +1388,57 @@ class StaleRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.lifecycle.reap_dead_runs(), [])
 
         self.assertEqual(self.store.get(RUN_ID).state, "RUNNING")
+        self.assertNotIn("retire_blocked", self._row())
+
+    def test_a_stop_that_leaves_an_unknown_process_forgets_the_old_blocker(
+        self,
+    ) -> None:
+        self.lifecycle._note_retire_blocked(
+            RUN_ID,
+            "manual_cleanup_required",
+            [{"pid": 160000, "profiles": "run-a"}],
+        )
+        self.guard.snapshots[152944] = {
+            "error": "guard_unavailable",
+            "exit_code": 3,
+        }
+
+        result = self.lifecycle.stop_run(IDENTITY_A, self.token_a, RUN_ID)
+
+        self.assertEqual(result.get("error"), "guard_unavailable")
+        stored = self.store.get(RUN_ID)
+        self.assertEqual(stored.state, "UNRECONCILED")
+        self.assertEqual([record.pid for record in stored.processes], [152944])
+        self.assertNotIn("retire_blocked", self._row())
+
+    def test_a_failed_launch_that_cannot_close_its_process_forgets_the_old_blocker(
+        self,
+    ) -> None:
+        class _Unconfirmed:
+            def terminate(self) -> None:
+                raise PermissionError(5, "Access is denied")
+
+            def poll(self) -> None:
+                return None
+
+        self.lifecycle._note_retire_blocked(
+            RUN_ID,
+            "manual_cleanup_required",
+            [{"pid": 160000, "profiles": "run-a"}],
+        )
+        provisional = replace(self.store.get(RUN_ID))
+
+        result = self.lifecycle._settle_failed_launch(
+            client=IDENTITY_A,
+            previous=None,
+            provisional=provisional,
+            launched=_Unconfirmed(),
+            record=None,
+            confirmed_error="lifecycle_start_failed",
+        )
+
+        self.assertEqual(result.get("error"), "manual_cleanup_required")
+        self.assertEqual(self.store.get(RUN_ID).state, "UNRECONCILED")
         self.assertNotIn("retire_blocked", self._row())
 
     async def test_the_stop_answer_after_an_extension_does_not_repeat_the_old_blocker(

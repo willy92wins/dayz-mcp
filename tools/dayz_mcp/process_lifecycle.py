@@ -5492,6 +5492,7 @@ class ProcessLifecycle:
                 target = RunRecord.from_payload(dataclasses.asdict(provisional))
                 target.state = "UNRECONCILED"
                 target.starting_phase = None
+                self._forget_retire_blocked(provisional.run_id)
                 if release_owner_on_unreconciled:
                     # S5: the row the audit outcome will describe is already
                     # ownerless. The ordinary stop releases the owner of an
@@ -8955,6 +8956,7 @@ class ProcessLifecycle:
                 run.owner_session_id = None
                 run.owner_lease_id = None
                 run.state = "UNRECONCILED"
+                self._forget_retire_blocked(run.run_id)
                 self._retire_run_bindings(run.run_id, "stopped")
                 try:
                     self.manifest.replace(run)
@@ -12056,9 +12058,13 @@ class ProcessLifecycle:
         turn does not count for an UNRECONCILED run, whose record can lack a
         process that an extension started before the daemon died, nor against a
         holder record that names one of our runs. A holder record is read by
-        PID even when the creation time cannot be read, and one that cannot be
-        read stands in the way, as does a turn that cannot be read. A creation
-        time that cannot be read leaves the turn out.
+        PID even when the creation time cannot be read: an unreadable record
+        and one that names a run of this manifest return None. A record of
+        another daemon accounts for pid only when the creation time is known;
+        without it the answer is False and the profiles folder decides. A
+        holder record that cannot be read stands in the way, as does a turn
+        that cannot be read. A creation time that cannot be read leaves the
+        turn out.
         """
         created = self._process_created(pid)
         try:
@@ -12066,7 +12072,10 @@ class ProcessLifecycle:
             if holder is box_holder.UNKNOWN_HOLDER:
                 return None
             if holder is not None:
-                return True if self.manifest.get(holder["run_id"]) is None else None
+                if self.manifest.get(holder["run_id"]) is not None:
+                    return None
+                # A PID alone proves nothing: Windows reuses PIDs.
+                return created is not None
             if created is None:
                 return False
             if run.state not in {"RUNNING", "RUNNING_IDLE"}:
