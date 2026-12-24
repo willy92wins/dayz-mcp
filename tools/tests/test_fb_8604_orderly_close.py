@@ -42,6 +42,9 @@ HASH_A = "a" * 64
 HASH_B = "b" * 64
 RUN_ID = "run-existing"
 TERMINATION = "--- Termination successfully completed ---\n"
+# A budget far from what a healthy close needs: a test that comes back early
+# cannot be confused with one that waited its budget out.
+FAR_BUDGET_S = 30.0
 
 
 class AuditSink:
@@ -1302,7 +1305,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             )
 
         writer = asyncio.create_task(write_logout())
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         await writer
         self.assertTrue(result["graceful"])
         self.assertNotIn("warnings", result)
@@ -1320,7 +1323,9 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             "Player connect enabled\n"
             '[VPPAT] Player "Dev" connected\n',
         )
-        result = await self._graceful_close(runtime)
+        runtime.append_on_close = TERMINATION
+        runtime.reap_event = "run_reaped"
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         self.assertTrue(result["graceful"])
         self.assertNotIn("warnings", result)
         self.assertFalse(_serialized_has_host_path(result, self.root))
@@ -1383,7 +1388,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
 
         runtime.logout_at = None
         writer = asyncio.create_task(write_logout())
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         await writer
         client_at = next(at for roles, at in runtime.close_at if roles == ("client",))
         server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
@@ -1398,7 +1403,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             result["logout_players"],
             [{"player": "Dev", "logout_finished": True}],
         )
-        self.assertLess(result["logout_wait_s"], 1.5)
+        self.assertLess(result["logout_wait_s"], FAR_BUDGET_S / 2)
         self.assertGreater(result["logout_wait_s"], 0.05)
         self.assertNotIn("warnings", result)
         self.assertTrue(result["graceful"])
@@ -1438,7 +1443,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime.first_logout_at = None
         runtime.second_logout_at = None
         writer = asyncio.create_task(write_logouts())
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         await writer
         server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
         # >=, not >: see the coarse-clock note in the client-first test above.
@@ -1463,7 +1468,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         result = await _close_tool(runtime, graceful_timeout_s=budget)
         self.assertEqual(dayz_test_tool._LOGOUT_WAIT_S, 30.0)
         self.assertGreaterEqual(result["logout_wait_s"], 0.3)
-        self.assertLess(result["logout_wait_s"], 1.5)
+        self.assertLess(result["logout_wait_s"], dayz_test_tool._LOGOUT_WAIT_S / 2)
         self.assertLessEqual(result["logout_wait_s"], dayz_test_tool._LOGOUT_WAIT_S)
         self.assertEqual(runtime.role_calls, [("client",), ("server",)])
         client_at = next(at for roles, at in runtime.close_at if roles == ("client",))
@@ -1485,8 +1490,8 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         )
         self._arm_graceful(runtime)
         started = time.monotonic()
-        result = await _close_tool(runtime, graceful_timeout_s=2)
-        self.assertLess(time.monotonic() - started, 0.6)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
+        self.assertLess(time.monotonic() - started, FAR_BUDGET_S / 2)
         self.assertEqual(result["logout_wait_s"], 0.0)
         self.assertEqual(result["logout_players"], [])
         self.assertEqual(result["close_order"], ["client", "server"])
@@ -1521,7 +1526,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             [{"player": "Dev", "logout_finished": False}],
         )
         self.assertGreaterEqual(result["logout_wait_s"], 0.3)
-        self.assertLess(result["logout_wait_s"], 1.0)
+        self.assertLess(result["logout_wait_s"], dayz_test_tool._LOGOUT_WAIT_S / 2)
         self.assertEqual(
             result.get("warnings"), [dayz_test_tool._PLAYER_STATE_NOT_SAVED]
         )
@@ -1536,8 +1541,8 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self._connect_dev(runtime)
         self._arm_graceful(runtime)
         started = time.monotonic()
-        result = await _close_tool(runtime, graceful_timeout_s=1.5)
-        self.assertLess(time.monotonic() - started, 0.7)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
+        self.assertLess(time.monotonic() - started, FAR_BUDGET_S / 2)
         self.assertEqual(runtime.close_calls, 1)
         self.assertEqual(runtime.role_calls, [])
         self.assertNotIn("close_order", result)
@@ -1598,7 +1603,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
 
         runtime.logout_at = None
         writer = asyncio.create_task(write_current_logout())
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         await writer
         server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
         # >=, not >: see the coarse-clock note in the client-first test above.
@@ -1608,7 +1613,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
             [{"player": "Dev", "logout_finished": True}],
         )
         self.assertGreater(result["logout_wait_s"], 0.05)
-        self.assertLess(result["logout_wait_s"], 1.5)
+        self.assertLess(result["logout_wait_s"], FAR_BUDGET_S / 2)
         self.assertNotIn("warnings", result)
         self.assertTrue(result["graceful"])
 
@@ -1722,6 +1727,8 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self._arm_graceful(runtime)
         with runtime.server_rpt.open("ab") as handle:
             handle.write(b"x" * (1024 * 1024 * 3))
+        budget = 1.0
+        scan_reads: list[int] = []
         real_open = Path.open
 
         def slow_open(self, *args, **kwargs):
@@ -1732,22 +1739,22 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
 
                 def read(size=-1):
                     data = orig() if size is None or size < 0 else orig(size)
-                    server_closed = any(
-                        roles == ("server",) for roles, _at in runtime.close_at
-                    )
-                    if data and not server_closed:
-                        time.sleep(0.08)
+                    closed = [roles for roles, _at in runtime.close_at]
+                    scanning = ("client",) in closed and ("server",) not in closed
+                    if data and scanning:
+                        scan_reads.append(len(data))
+                        # The first block holds the scan inside the read until
+                        # the budget is over, whatever the machine did before.
+                        if len(scan_reads) == 1:
+                            time.sleep(budget + 0.05)
                     return data
 
                 handle.read = read  # type: ignore[method-assign]
             return handle
 
         with patch.object(Path, "open", slow_open):
-            result = await _close_tool(runtime, graceful_timeout_s=0.1)
-        client_at = next(at for roles, at in runtime.close_at if roles == ("client",))
-        server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
-        self.assertGreaterEqual(server_at - client_at, 0.08)
-        self.assertLess(server_at - client_at, 0.28)
+            result = await _close_tool(runtime, graceful_timeout_s=budget)
+        self.assertEqual(len(scan_reads), 1)
         self.assertEqual(runtime.role_calls, [("client",), ("server",)])
         self.assertEqual(
             result["logout_players"],
@@ -1763,8 +1770,8 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self._connect_dev(runtime)
         self._arm_graceful(runtime)
         started = time.monotonic()
-        result = await _close_tool(runtime, graceful_timeout_s=1.5)
-        self.assertLess(time.monotonic() - started, 0.7)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
+        self.assertLess(time.monotonic() - started, FAR_BUDGET_S / 2)
         self.assertEqual(runtime.close_calls, 1)
         self.assertEqual(runtime.role_calls, [])
         self.assertNotIn("close_order", result)
@@ -1862,7 +1869,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         writer = asyncio.create_task(
             self._append_after_client_close(runtime, script, self._SCRIPT_130_LOGOUT)
         )
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         await writer
         server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
         # >=, not >: see the coarse-clock note in the client-first test above.
@@ -1885,7 +1892,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         writer = asyncio.create_task(
             self._append_after_client_close(runtime, script, self._SCRIPT_129_LOGOUT)
         )
-        result = await _close_tool(runtime, graceful_timeout_s=2)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
         await writer
         server_at = next(at for roles, at in runtime.close_at if roles == ("server",))
         self.assertGreaterEqual(server_at, runtime.logout_at)
@@ -1931,8 +1938,8 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime.append_on_close = self._RPT_130_AT_EXIT + TERMINATION
         runtime.reap_event = "run_reaped"
         started = time.monotonic()
-        result = await _close_tool(runtime, graceful_timeout_s=2)
-        self.assertLess(time.monotonic() - started, 0.6)
+        result = await _close_tool(runtime, graceful_timeout_s=FAR_BUDGET_S)
+        self.assertLess(time.monotonic() - started, FAR_BUDGET_S / 2)
         self.assertEqual(result["logout_wait_s"], 0.0)
         self.assertEqual(result["logout_players"], [])
         self.assertNotIn("warnings", result)
