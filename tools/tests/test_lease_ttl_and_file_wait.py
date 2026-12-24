@@ -795,9 +795,12 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_f3_policy_budget_and_cancel_stops_reader(self) -> None:
         original = server._profiles_dir_for_role
+        returned = threading.Event()
 
         def slow(run, role):
-            time.sleep(0.2)
+            # The budget is the case; the slow part ends when the call has
+            # returned, so the clock cannot decide it.
+            returned.wait(30.0)
             return original(run, role)
 
         ran = asyncio.Event()
@@ -814,11 +817,13 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
                 timeout_s=0.05, poll_interval_s=0.5,
             )
         elapsed = time.monotonic() - started
+        ran_while_waiting = ran.is_set()
+        returned.set()
         await task
         self.assertFalse(result["satisfied"])
-        self.assertLess(elapsed, 0.15)
+        self.assertLess(elapsed, 15.0)
         self.assertEqual(self.runtime.beats, [])
-        self.assertTrue(ran.is_set())
+        self.assertTrue(ran_while_waiting)
 
         started_read = threading.Event()
         release = threading.Event()
@@ -835,9 +840,9 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(server, "_read_contained_handle", side_effect=block):
             waiting = asyncio.create_task(execute_wait_for(
                 self.runtime, "file_matches", pattern="READY", profile_file="mission.log",
-                timeout_s=5.0, poll_interval_s=0.5, lookback_lines=0,
+                timeout_s=60.0, poll_interval_s=0.5, lookback_lines=0,
             ))
-            await asyncio.to_thread(started_read.wait, 2.0)
+            await asyncio.to_thread(started_read.wait, 30.0)
             waiting.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await waiting
