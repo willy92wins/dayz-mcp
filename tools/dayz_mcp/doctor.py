@@ -797,6 +797,11 @@ def _check_native_bundle_closure(
         from dayz_mcp.native_bundle import source_pin_status
 
         with open_approved_launcher(launcher_id) as opened:
+            from dayz_mcp.windows_launcher import WindowsOpenedLauncher
+
+            if isinstance(opened, WindowsOpenedLauncher):
+                # The Python bundle seals no closure manifest and no source pins.
+                return
             manifest_path = opened.root / "closure-manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             entries = manifest.get("entries")

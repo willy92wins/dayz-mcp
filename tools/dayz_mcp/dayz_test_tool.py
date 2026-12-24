@@ -67,6 +67,19 @@ async def _open_launcher():
 # source pins are fresh, every bundle entry verified and the Tools root is the
 # sealed one, so a Steam update is the only plausible cause (fb-20261016-144210-11b4).
 _EXTERNAL_DRIFT = "invalid_native_launcher_bundle__external_drift"
+# The Python launcher bundle of Windows, raised by windows_launcher. The tool
+# publishes the remedy after the code, as it does for its other launcher errors.
+_PYTHON_LAUNCHER_ERRORS = frozenset(
+    {
+        "invalid_windows_launcher_bundle",
+        "invalid_windows_launcher_bundle__stale",
+        "windows_launcher_not_installed",
+    }
+)
+_PYTHON_LAUNCHER_REMEDY = (
+    "run dayz-mcp setup --json again (from a clone, "
+    "python -m dayz_mcp.windows_launcher install)"
+)
 # Set by _verified_bundle when the daemon renewed and the bundle then loaded, so
 # the tool's answer can say so without threading a new value through every
 # return of the run body.
@@ -143,13 +156,28 @@ async def _open_verified() -> tuple[AsyncExitStack, object, object] | None:
         )
     except ValueError as error:
         await stack.aclose()
-        if str(error) == _EXTERNAL_DRIFT:
+        token = str(error)
+        if token == _EXTERNAL_DRIFT:
             return None
+        if token in _PYTHON_LAUNCHER_ERRORS:
+            raise DayzTestToolError(f"{token}: {_PYTHON_LAUNCHER_REMEDY}") from None
         raise
     except BaseException:
         await stack.aclose()
         raise
     return stack, opened, bundle
+
+
+@contextmanager
+def _python_launcher_remedy() -> Iterator[None]:
+    """Publish the remedy when the Python launcher bundle cannot be loaded."""
+    try:
+        yield
+    except ValueError as error:
+        token = str(error)
+        if token in _PYTHON_LAUNCHER_ERRORS:
+            raise DayzTestToolError(f"{token}: {_PYTHON_LAUNCHER_REMEDY}") from None
+        raise
 
 
 @asynccontextmanager
@@ -1792,11 +1820,30 @@ def list_project_names() -> dict[str, object]:
     """Approved `dayz_test_run` project names. No host paths or file ids.
 
     The sealed policy is a build artifact of build_native_launcher.py and is
-    gitignored, so a clone does not have it until that build runs.
+    gitignored, so a clone does not have it until that build runs; the Python
+    launcher bundle that `dayz-mcp setup` also produces carries its own. When
+    that bundle applies, its verified request policy is the source.
     FileNotFoundError is that absence (launcher_policy_missing). A present
     file that cannot be read or parsed, or a document that is not an object,
     stays launcher_policy_invalid.
     """
+    from dayz_mcp.launcher_registry import python_launcher_applies
+
+    if python_launcher_applies():
+        from dayz_mcp import windows_launcher
+
+        try:
+            with windows_launcher.open_launcher() as opened:
+                with windows_launcher.load_verified_bundle(opened) as bundle:
+                    return {
+                        "projects": [
+                            {"name": item.policy.mod} for item in bundle.sealed_policies
+                        ]
+                    }
+        except ValueError as error:
+            if str(error) == "windows_launcher_not_installed":
+                _fail("launcher_policy_missing")
+            _fail("launcher_policy_invalid")
     path = (
         Path(__file__).resolve().parents[1]
         / "native-launchers"
@@ -5104,7 +5151,7 @@ async def execute_dayz_test_stop(
     await _require_idle_session(runtime, tool="dayz_test_stop")
     async with _open_launcher() as opened:
         opened.validate_native_pe()
-        with secure_launcher.load_verified_bundle(opened) as bundle:
+        with _python_launcher_remedy(), secure_launcher.load_verified_bundle(opened) as bundle:
             with _h14_stale_policy(runtime):
                 status_snapshot = await runtime.lifecycle_status()
             if not isinstance(run_id, str) or not run_id:

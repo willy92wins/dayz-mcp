@@ -1228,6 +1228,11 @@ def installed_source_pin_status(launcher_id: str = "dayz-test-v1") -> dict[str, 
 
     try:
         with open_approved_launcher(launcher_id) as opened:
+            from dayz_mcp import windows_launcher
+
+            if isinstance(opened, windows_launcher.WindowsOpenedLauncher):
+                # The Python bundle has no closure manifest to pin.
+                return {"status": "not_applicable", "failures": []}
             with _open_pinned_read(opened.root / "closure-manifest.json") as stream:
                 manifest = _canonical_json(
                     _read_bounded(stream, _MAX_MANIFEST_BYTES), maximum=_MAX_MANIFEST_BYTES
@@ -1807,6 +1812,12 @@ def load_verified_bundle(
 
         if type(opened_launcher) is linux_launcher.LinuxOpenedLauncher:
             return linux_launcher.load_verified_bundle(opened_launcher)
+    if os.name == "nt" and type(opened_launcher).__name__ == "WindowsOpenedLauncher":
+        # The Python launcher bundle of Windows: no signer baseline to record.
+        from dayz_mcp import windows_launcher
+
+        if type(opened_launcher) is windows_launcher.WindowsOpenedLauncher:
+            return windows_launcher.load_verified_bundle(opened_launcher)
     if type(opened_launcher) is not _OpenedLauncher:
         _invalid()
     opened_launcher.revalidate()

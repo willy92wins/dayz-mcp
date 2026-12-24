@@ -1,0 +1,1083 @@
+"""The Windows Python dayz-test-v1 path: bundle, worker host, launcher choice, wheel."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import types
+import unittest
+import zipfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+from tests._tiers import slow_test
+
+WINDOWS = os.name == "nt"
+
+if WINDOWS:
+    from dayz_mcp import (
+        dayz_test_tool,
+        launcher_registry,
+        native_bundle,
+        native_broker_protocol,
+        registry_lock,
+        secure_launcher,
+        windows_launcher,
+        windows_worker_host,
+    )
+
+TOOLS = Path(__file__).resolve().parent.parent
+REPO = TOOLS.parent
+
+
+def _write_policy(root: Path, mod: str = "DayZ_MCP") -> Path:
+    """A launcher policy whose roots are real directories under ``root``."""
+    missions = root / "dev" / "_server" / "mpmissions"
+    for path in (root / "source", root / "mods", root / "temp", missions):
+        path.mkdir(parents=True, exist_ok=True)
+    for name in ("dayzOffline.chernarusplus", "dayzOffline.enoch", "dayzOffline.sakhal"):
+        (missions / name).mkdir()
+    server = root / "DayZServer"
+    server.mkdir()
+    (server / "DayZServer").write_bytes(b"")
+
+    def intent(path: Path) -> dict[str, object]:
+        return {"path": str(path), "allow_root_junction": False}
+
+    policy = {
+        "format_version": 1,
+        "projects": [
+            {
+                "mod": mod,
+                "default_base_mods": [],
+                "default_source": intent(root / "source"),
+                "dev_root": intent(root / "dev"),
+                "mission_roots": [intent(missions)],
+                "mod_roots": [intent(root / "mods")],
+                "build_temp_root": str(root / "temp"),
+                "build_source_basename": None,
+                "diag_executable": str(server / "DayZServer"),
+                "game_directory": str(server),
+                "mission_aliases": {
+                    "chernarus": str(missions / "dayzOffline.chernarusplus"),
+                    "livonia": str(missions / "dayzOffline.enoch"),
+                    "sakhal": str(missions / "dayzOffline.sakhal"),
+                },
+                "mods_root": str(root / "mods"),
+                "server_extra_args": [],
+                "client_extra_args": [],
+            }
+        ],
+    }
+    path = root.parent / "launcher-policy.json"
+    path.write_text(json.dumps(policy), encoding="utf-8")
+    return path
+
+
+def _site_packages() -> str:
+    candidate = Path(sys.executable).parent / "Lib" / "site-packages"
+    if candidate.is_dir():
+        return os.path.normpath(str(candidate))
+    return os.path.normpath(sysconfig.get_paths()["purelib"])
+
+
+def _minimal_env(**extra: str) -> dict[str, str]:
+    env = {
+        "SystemRoot": os.environ.get("SystemRoot", ""),
+        "TEMP": tempfile.gettempdir(),
+        "TMP": tempfile.gettempdir(),
+    }
+    env.update(extra)
+    return env
+
+
+@unittest.skipUnless(WINDOWS, "the Windows launcher bundle")
+class WindowsBundleTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self.temporary.name))
+        self.state = self.root / "state"
+        self.state.mkdir()
+        patcher = patch.dict(os.environ, {"LOCALAPPDATA": str(self.state)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.policy = _write_policy(self.root / "project")
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def install_and_open(self):
+        windows_launcher.install(self.policy)
+        opened = windows_launcher.open_launcher()
+        return windows_launcher.load_verified_bundle(opened)
+
+    def bundle_root(self) -> Path:
+        return self.state / "DayZ_MCP" / "windows-launchers" / "dayz-test-v1"
+
+    def test_installed_bundle_verifies_and_carries_the_policy(self) -> None:
+        bundle = self.install_and_open()
+        self.assertEqual([item.policy.mod for item in bundle.sealed_policies], ["DayZ_MCP"])
+        runtime = bundle.validated_worker_runtime("DayZ_MCP", str(self.root / "project" / "dev"))
+        self.assertTrue(runtime.diag_executable.endswith("DayZServer"))
+        self.assertEqual(
+            sorted(entry.name for entry in self.bundle_root().iterdir()),
+            ["app.pyz", "bundle-manifest.json", "request-policy.json", "worker-runtime.json"],
+        )
+
+    def test_reinstall_replaces_the_bundle(self) -> None:
+        first = self.install_and_open().manifest_sha256
+        second = self.install_and_open().manifest_sha256
+        self.assertEqual(first, second)
+        self.assertEqual(
+            sorted(entry.name for entry in (self.state / "DayZ_MCP" / "windows-launchers").iterdir()),
+            ["dayz-test-v1"],
+        )
+
+    def test_the_bundle_folder_is_private_and_not_a_reparse_point(self) -> None:
+        self.install_and_open()
+        root = self.bundle_root()
+        from dayz_mcp import host_config
+
+        self.assertTrue(host_config._authority_path_acl_restricted(root, directory=True))
+
+    def test_tampered_extra_or_missing_files_are_refused(self) -> None:
+        self.install_and_open()
+        root = self.bundle_root()
+        for name in ("app.pyz", "worker-runtime.json", "request-policy.json", "bundle-manifest.json"):
+            original = (root / name).read_bytes()
+            (root / name).write_bytes(original + b" ")
+            with self.subTest(name=name), self.assertRaises(ValueError) as caught:
+                windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+                self.assertEqual(str(caught.exception), "invalid_windows_launcher_bundle")
+            (root / name).write_bytes(original)
+        (root / "extra").write_bytes(b"x")
+        with self.assertRaises(ValueError):
+            windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        (root / "extra").unlink()
+        for name in ("app.pyz", "worker-runtime.json", "request-policy.json"):
+            original = (root / name).read_bytes()
+            (root / name).unlink()
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+            (root / name).write_bytes(original)
+        (root / "bundle-manifest.json").unlink()
+        with self.assertRaises(ValueError) as caught:
+            windows_launcher.open_launcher()
+        self.assertEqual(str(caught.exception), "windows_launcher_not_installed")
+
+    def test_manifest_with_another_key_or_launcher_id_is_refused(self) -> None:
+        self.install_and_open()
+        manifest_path = self.bundle_root() / "bundle-manifest.json"
+        original = manifest_path.read_bytes()
+        manifest = json.loads(original.decode("utf-8"))
+        manifest["unexpected"] = 1
+        manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        with self.assertRaises(ValueError) as caught:
+            windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        self.assertEqual(str(caught.exception), "invalid_windows_launcher_bundle")
+        manifest = json.loads(original.decode("utf-8"))
+        manifest["launcher_id"] = "another-launcher"
+        manifest_path.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        with self.assertRaises(ValueError) as caught:
+            windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        self.assertEqual(str(caught.exception), "invalid_windows_launcher_bundle")
+        manifest_path.write_bytes(original)
+
+    def test_a_boolean_format_version_or_extra_file_keys_are_refused(self) -> None:
+        self.install_and_open()
+        manifest_path = self.bundle_root() / "bundle-manifest.json"
+        original = manifest_path.read_bytes()
+
+        def rewritten(change) -> bytes:
+            manifest = json.loads(original.decode("utf-8"))
+            change(manifest)
+            return json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+        changes = {
+            "boolean_format_version": lambda manifest: manifest.__setitem__("format_version", True),
+            "extra_file_key": lambda manifest: manifest["files"]["app.pyz"].__setitem__("extra", 1),
+        }
+        for label, change in changes.items():
+            with self.subTest(label=label):
+                manifest_path.write_bytes(rewritten(change))
+                try:
+                    with self.assertRaises(ValueError) as caught:
+                        windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+                    self.assertEqual(str(caught.exception), "invalid_windows_launcher_bundle")
+                finally:
+                    manifest_path.write_bytes(original)
+
+    def test_a_schema_invalid_policy_with_a_matching_hash_is_a_damaged_bundle(self) -> None:
+        self.install_and_open()
+        root = self.bundle_root()
+        policy_path = root / "request-policy.json"
+        manifest_path = root / "bundle-manifest.json"
+        original_policy = policy_path.read_bytes()
+        original_manifest = manifest_path.read_bytes()
+        try:
+            policy = json.loads(original_policy.decode("utf-8"))
+            policy.pop("projects")
+            changed = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            manifest = json.loads(original_manifest.decode("utf-8"))
+            manifest["files"]["request-policy.json"] = {
+                "sha256": windows_launcher.linux_launcher._sha256(changed),
+                "size": len(changed),
+            }
+            policy_path.write_bytes(changed)
+            manifest_path.write_bytes(
+                json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            )
+            with self.assertRaises(ValueError) as caught:
+                windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        finally:
+            policy_path.write_bytes(original_policy)
+            manifest_path.write_bytes(original_manifest)
+        self.assertEqual(str(caught.exception), "invalid_windows_launcher_bundle")
+
+    def test_an_unreadable_bundle_folder_is_a_damaged_bundle(self) -> None:
+        self.install_and_open()
+        with patch("os.scandir", side_effect=PermissionError("injected_denied")):
+            with self.assertRaises(ValueError) as caught:
+                windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        self.assertEqual(str(caught.exception), "invalid_windows_launcher_bundle")
+
+    def test_hard_link_is_refused(self) -> None:
+        self.install_and_open()
+        root = self.bundle_root()
+        target = root / "request-policy.json"
+        outside = self.root / "shared-policy.json"
+        outside.write_bytes(target.read_bytes())
+        target.unlink()
+        os.link(outside, target)
+        self.assertGreaterEqual(os.stat(target).st_nlink, 2)
+        with self.assertRaises(ValueError) as caught:
+            windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        self.assertEqual(str(caught.exception), "invalid_windows_launcher_bundle")
+
+    def test_junction_in_place_of_the_folder_is_refused(self) -> None:
+        import _winapi
+
+        self.install_and_open()
+        root = self.bundle_root()
+        moved = root.parent / ".dayz-test-v1.moved"
+        os.rename(root, moved)
+        _winapi.CreateJunction(str(moved), str(root))
+        try:
+            with self.assertRaises(ValueError) as caught:
+                windows_launcher.open_launcher()
+            self.assertEqual(str(caught.exception), "invalid_windows_launcher_bundle")
+        finally:
+            os.rmdir(root)
+
+    def _unprotected_bundle_copy(self, mod: str) -> Path:
+        """A valid bundle of another policy in a folder anyone can write."""
+        state = self.root / "other-state"
+        state.mkdir()
+        policy = _write_policy(self.root / "other-project", mod=mod)
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(state)}):
+            windows_launcher.install(policy)
+        source = state / "DayZ_MCP" / "windows-launchers" / "dayz-test-v1"
+        target = self.root / "unprotected-bundle"
+        shutil.copytree(source, target)
+        return target
+
+    def test_a_folder_swap_after_revalidation_is_refused(self) -> None:
+        import _winapi
+
+        from dayz_mcp import host_config
+
+        self.install_and_open()
+        root = self.bundle_root()
+        evil = self._unprotected_bundle_copy("EVIL_MOD")
+        self.assertFalse(host_config._authority_path_acl_restricted(evil, directory=True))
+        aside = root.parent / ".dayz-test-v1.aside"
+        real_revalidate = windows_launcher.WindowsOpenedLauncher.revalidate
+        swapped: list[bool] = []
+
+        def swapping(opened) -> None:
+            real_revalidate(opened)
+            if not swapped:
+                swapped.append(True)
+                os.rename(root, aside)
+                _winapi.CreateJunction(str(evil), str(root))
+
+        try:
+            with patch.object(windows_launcher.WindowsOpenedLauncher, "revalidate", swapping):
+                with self.assertRaises(ValueError) as caught:
+                    windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+            self.assertEqual(str(caught.exception), "invalid_windows_launcher_bundle")
+        finally:
+            if os.path.lexists(root) and os.lstat(root).st_file_attributes & 0x400:
+                os.rmdir(root)
+            if os.path.lexists(aside):
+                os.rename(aside, root)
+
+    def test_the_bundle_folder_cannot_be_renamed_while_it_verifies(self) -> None:
+        self.install_and_open()
+        root = self.bundle_root()
+        aside = root.parent / ".dayz-test-v1.aside"
+        real_read = windows_launcher._read_pinned
+        attempts: list[object] = []
+
+        def probing(path, *args, **kwargs) -> bytes:
+            raw = real_read(path, *args, **kwargs)
+            if not attempts:
+                try:
+                    os.rename(root, aside)
+                except OSError as error:
+                    attempts.append(error)
+                else:
+                    attempts.append(None)
+                    os.rename(aside, root)
+            return raw
+
+        with patch.object(windows_launcher, "_read_pinned", probing):
+            bundle = windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        self.assertEqual([item.policy.mod for item in bundle.sealed_policies], ["DayZ_MCP"])
+        self.assertIsInstance(attempts[0], OSError)
+
+    def test_every_bundle_file_has_the_private_protected_acl(self) -> None:
+        from dayz_mcp import host_config
+
+        self.install_and_open()
+        root = self.bundle_root()
+        for name in ("app.pyz", "request-policy.json", "worker-runtime.json", "bundle-manifest.json"):
+            with self.subTest(name=name):
+                pinned = host_config._PinnedAuthorityPath(root / name, directory=False)
+                try:
+                    self.assertTrue(pinned.acl_restricted(require_protected=True))
+                finally:
+                    pinned.close()
+
+    def test_a_file_moved_in_from_an_open_folder_is_refused(self) -> None:
+        self.install_and_open()
+        root = self.bundle_root()
+        loose = self.root / "loose-policy.json"
+        shutil.copyfile(root / "request-policy.json", loose)
+        os.replace(loose, root / "request-policy.json")
+        with self.assertRaises(ValueError) as caught:
+            windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        self.assertEqual(str(caught.exception), "invalid_windows_launcher_bundle")
+
+    def test_changed_lock_or_worker_host_is_stale_not_damaged(self) -> None:
+        self.install_and_open()
+        lock_path, app_main_path = windows_launcher._source_paths()
+        drifted = json.loads(lock_path.read_text(encoding="utf-8"))
+        key = next(name for name in drifted["files"] if name.startswith("tools/dayz_mcp/"))
+        drifted["files"][key] = "0" * 64
+        drifted_lock = self.root / "drifted-lock.json"
+        drifted_lock.write_text(json.dumps(drifted), encoding="utf-8")
+        with patch.object(
+            windows_launcher, "_source_paths", return_value=(drifted_lock, app_main_path)
+        ):
+            with self.assertRaises(ValueError) as caught:
+                windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        self.assertEqual(str(caught.exception), "invalid_windows_launcher_bundle__stale")
+        with patch.object(windows_launcher, "_worker_host_bytes", return_value=b"# other host\n"):
+            with self.assertRaises(ValueError) as caught:
+                windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        self.assertEqual(str(caught.exception), "invalid_windows_launcher_bundle__stale")
+
+    def _assert_previous_bundle_loads(self, manifest_sha256: str) -> None:
+        bundle = windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        self.assertEqual(bundle.manifest_sha256, manifest_sha256)
+        self.assertEqual(
+            sorted(entry.name for entry in (self.state / "DayZ_MCP" / "windows-launchers").iterdir()),
+            ["dayz-test-v1"],
+        )
+
+    def test_failed_install_before_the_first_rename_keeps_the_previous_bundle(self) -> None:
+        previous = self.install_and_open().manifest_sha256
+        with patch.object(
+            windows_launcher, "_verify_app_bytes", side_effect=ValueError("injected_before_rename")
+        ):
+            with self.assertRaisesRegex(ValueError, "injected_before_rename"):
+                windows_launcher.install(self.policy)
+        self._assert_previous_bundle_loads(previous)
+
+    def test_failed_second_rename_keeps_the_previous_bundle(self) -> None:
+        previous = self.install_and_open().manifest_sha256
+        real_rename = windows_launcher._rename
+        calls: list[tuple[Path, Path]] = []
+
+        def failing(source: Path, destination: Path) -> None:
+            calls.append((source, destination))
+            if len(calls) == 2:
+                raise OSError("injected_second_rename")
+            real_rename(source, destination)
+
+        with patch.object(windows_launcher, "_rename", failing):
+            with self.assertRaisesRegex(OSError, "injected_second_rename"):
+                windows_launcher.install(self.policy)
+        self.assertEqual(len(calls), 2)
+        self._assert_previous_bundle_loads(previous)
+
+    def test_busy_second_rename_names_the_error_and_keeps_the_previous_bundle(self) -> None:
+        previous = self.install_and_open().manifest_sha256
+        real_rename = os.rename
+        calls: list[int] = []
+
+        def busy(source: object, destination: object) -> None:
+            calls.append(1)
+            if len(calls) == 2:
+                raise PermissionError("injected_busy")
+            real_rename(source, destination)
+
+        with patch("os.rename", busy):
+            with self.assertRaises(windows_launcher.WindowsLauncherError) as caught:
+                windows_launcher.install(self.policy)
+        self.assertIn("windows_launcher_bundle_in_use", str(caught.exception))
+        self.assertIn("try again", str(caught.exception))
+        self.assertEqual(len(calls), 3)
+        self._assert_previous_bundle_loads(previous)
+
+    def test_a_folder_with_an_open_file_is_in_use_and_the_old_bundle_stays(self) -> None:
+        previous = self.install_and_open().manifest_sha256
+        handle = open(self.bundle_root() / "app.pyz", "rb")
+        try:
+            with self.assertRaises(windows_launcher.WindowsLauncherError) as caught:
+                windows_launcher.install(self.policy)
+            self.assertIn("windows_launcher_bundle_in_use", str(caught.exception))
+            self.assertIn("try again", str(caught.exception))
+        finally:
+            handle.close()
+        self._assert_previous_bundle_loads(previous)
+
+    def test_open_launcher_errors(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            windows_launcher.open_launcher("other-launcher")
+        self.assertEqual(str(caught.exception), "unknown_launcher")
+        with self.assertRaises(ValueError) as caught:
+            windows_launcher.open_launcher()
+        self.assertEqual(str(caught.exception), "windows_launcher_not_installed")
+        with patch.dict(os.environ, {"LOCALAPPDATA": ""}):
+            with self.assertRaises(ValueError) as caught:
+                windows_launcher.launchers_root()
+            self.assertEqual(str(caught.exception), "local_cache_unavailable")
+        with self.assertRaises(ValueError) as caught:
+            windows_launcher.install(self.policy, "other-launcher")
+        self.assertEqual(str(caught.exception), "unknown_launcher")
+        self.assertFalse((self.state / "DayZ_MCP" / "windows-launchers" / "other-launcher").exists())
+
+    def test_the_app_pyz_holds_the_lock_members_and_the_running_host(self) -> None:
+        bundle = self.install_and_open()
+        expected = windows_launcher.sealed_sources()
+        with zipfile.ZipFile(self.bundle_root() / "app.pyz") as archive:
+            members = {item.filename: archive.read(item) for item in archive.infolist()}
+        self.assertEqual(set(members), set(expected))
+        self.assertEqual(members, expected)
+        self.assertNotIn("dayz_mcp/launcher.cpp", members)
+        self.assertEqual(
+            members["__main__.py"],
+            (TOOLS / "native-launchers" / "dayz-test-v1" / "src" / "app_main.py").read_bytes(),
+        )
+        self.assertEqual(
+            members["dayz_mcp/windows_worker_host.py"],
+            (TOOLS / "dayz_mcp" / "windows_worker_host.py").read_bytes(),
+        )
+        self.assertEqual(bundle.host_source, members["dayz_mcp/windows_worker_host.py"])
+
+    def test_native_bundle_and_secure_launcher_hand_the_python_bundle_over(self) -> None:
+        self.install_and_open()
+        opened = windows_launcher.open_launcher()
+        bundle = native_bundle.load_verified_bundle(opened, record_signers=False)
+        self.assertIsInstance(bundle, windows_launcher.VerifiedWindowsBundle)
+        self.assertEqual([item.policy.mod for item in bundle.sealed_policies], ["DayZ_MCP"])
+        via_secure = secure_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        self.assertIsInstance(via_secure, windows_launcher.VerifiedWindowsBundle)
+
+    def test_the_windows_sealed_set_is_import_closed(self) -> None:
+        import ast
+
+        sealed = set(native_bundle._APP_PACKAGED_MODULES) | {
+            "__init__.py",
+            "windows_worker_host.py",
+        }
+        package = TOOLS / "dayz_mcp"
+        missing: list[str] = []
+
+        def runtime_nodes(tree: ast.AST):
+            """Every node except the bodies of `if TYPE_CHECKING:` blocks."""
+            for node in ast.iter_child_nodes(tree):
+                if isinstance(node, ast.If) and (
+                    (isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING")
+                    or (isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING")
+                ):
+                    for branch in node.orelse:
+                        yield branch
+                        yield from runtime_nodes(branch)
+                    continue
+                yield node
+                yield from runtime_nodes(node)
+
+        for name in sorted(sealed):
+            tree = ast.parse((package / name).read_text(encoding="utf-8"), filename=name)
+            for node in runtime_nodes(tree):
+                imported: list[str] = []
+                if isinstance(node, ast.ImportFrom):
+                    module = node.module or ""
+                    if node.level:
+                        if module:
+                            imported.append(module.split(".")[0] + ".py")
+                        else:
+                            imported.extend(alias.name + ".py" for alias in node.names)
+                    elif module == "dayz_mcp":
+                        imported.extend(alias.name + ".py" for alias in node.names)
+                    elif module.startswith("dayz_mcp."):
+                        imported.append(module.split(".")[1] + ".py")
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        parts = alias.name.split(".")
+                        if parts[0] == "dayz_mcp" and len(parts) > 1:
+                            imported.append(parts[1] + ".py")
+                for sibling in imported:
+                    if sibling not in sealed and (package / sibling).is_file():
+                        missing.append(f"{name} imports {sibling}, which is not sealed")
+        self.assertEqual(missing, [])
+
+    def test_the_cli_installs_and_reports_status(self) -> None:
+        env = dict(os.environ, LOCALAPPDATA=str(self.state))
+        installed = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "dayz_mcp.windows_launcher",
+                "install",
+                "--policy",
+                str(self.policy),
+            ],
+            cwd=str(TOOLS),
+            input=b"",
+            capture_output=True,
+            env=env,
+            timeout=120,
+        )
+        self.assertEqual(installed.returncode, 0, installed.stderr[-2000:])
+        result = json.loads(installed.stdout.decode("utf-8"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["projects"], ["DayZ_MCP"])
+        status = subprocess.run(
+            [sys.executable, "-B", "-m", "dayz_mcp.windows_launcher", "status"],
+            cwd=str(TOOLS),
+            input=b"",
+            capture_output=True,
+            env=env,
+            timeout=120,
+        )
+        self.assertEqual(status.returncode, 0, status.stderr[-2000:])
+        report = json.loads(status.stdout.decode("utf-8"))
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["projects"], ["DayZ_MCP"])
+        self.assertEqual(report["manifest_sha256"], result["manifest_sha256"])
+        empty = dict(env, LOCALAPPDATA=str(self.root / "empty-state"))
+        (self.root / "empty-state").mkdir()
+        missing = subprocess.run(
+            [sys.executable, "-B", "-m", "dayz_mcp.windows_launcher", "status"],
+            cwd=str(TOOLS),
+            input=b"",
+            capture_output=True,
+            env=empty,
+            timeout=120,
+        )
+        self.assertEqual(missing.returncode, 1)
+        self.assertEqual(
+            json.loads(missing.stdout.decode("utf-8")),
+            {"ok": False, "error": "windows_launcher_not_installed"},
+        )
+
+    def test_list_project_names_reads_the_installed_bundle(self) -> None:
+        self.install_and_open()
+        registry = self.root / "approved-launchers.json"
+        with patch.object(launcher_registry, "_CANONICAL_REGISTRY", registry):
+            self.assertEqual(
+                dayz_test_tool.list_project_names(), {"projects": [{"name": "DayZ_MCP"}]}
+            )
+
+    def test_python_launcher_errors_carry_the_remedy(self) -> None:
+        class _Runtime:
+            pass
+
+        class _Opened:
+            def validate_native_pe(self) -> None:
+                pass
+
+        @asynccontextmanager
+        async def fake_open():
+            yield _Opened()
+
+        for token in sorted(dayz_test_tool._PYTHON_LAUNCHER_ERRORS):
+            with self.subTest(token=token):
+
+                async def scenario() -> str:
+                    with patch.object(dayz_test_tool, "_open_launcher", fake_open), patch.object(
+                        dayz_test_tool.secure_launcher,
+                        "load_verified_bundle",
+                        side_effect=ValueError(token),
+                    ):
+                        try:
+                            async with dayz_test_tool._verified_bundle(_Runtime(), renew=False):
+                                pass
+                        except dayz_test_tool.DayzTestToolError as error:
+                            return error.code
+                    return "no error"
+
+                code = asyncio.run(scenario())
+                self.assertTrue(code.startswith(token + ": "), code)
+                self.assertIn("dayz-mcp setup --json again", code)
+                self.assertIn("python -m dayz_mcp.windows_launcher install", code)
+
+    def test_stop_publishes_the_python_launcher_remedy(self) -> None:
+        class _Opened:
+            def validate_native_pe(self) -> None:
+                pass
+
+        @asynccontextmanager
+        async def fake_open():
+            yield _Opened()
+
+        async def scenario() -> str:
+            with patch.object(dayz_test_tool, "_open_launcher", fake_open), patch.object(
+                dayz_test_tool.secure_launcher,
+                "load_verified_bundle",
+                side_effect=ValueError("invalid_windows_launcher_bundle__stale"),
+            ):
+                try:
+                    await dayz_test_tool.execute_dayz_test_stop(types.SimpleNamespace(), "run-id")  # type: ignore[arg-type]
+                except dayz_test_tool.DayzTestToolError as error:
+                    return error.code
+            return "no error"
+
+        code = asyncio.run(scenario())
+        self.assertTrue(code.startswith("invalid_windows_launcher_bundle__stale: "), code)
+        self.assertIn("dayz-mcp setup --json again", code)
+
+    def test_the_python_bundle_satisfies_the_doctor_closure_and_source_pin_probe(self) -> None:
+        from dayz_mcp import doctor
+
+        self.install_and_open()
+        registry = self.root / "approved-launchers.json"
+        with patch.object(launcher_registry, "_CANONICAL_REGISTRY", registry):
+            self.assertEqual(
+                native_bundle.installed_source_pin_status(),
+                {"status": "not_applicable", "failures": []},
+            )
+            findings: list[dict[str, object]] = []
+            doctor._check_native_bundle_closure(
+                types.SimpleNamespace(native_launcher_id="dayz-test-v1"),  # type: ignore[arg-type]
+                findings,
+            )
+        self.assertEqual(findings, [])
+
+    def _worker_argv(self, bundle, *, lifecycle: bool, site_packages: str | None = None) -> list[str]:
+        return windows_launcher._host_argv(
+            bundle, site_packages or _site_packages(), lifecycle=lifecycle
+        )
+
+    def test_the_real_host_refuses_a_wrong_frame_as_worker_and_lifecycle_child(self) -> None:
+        bundle = self.install_and_open()
+        worker_frame = native_broker_protocol.encode_request(
+            native_broker_protocol.BrokerKind.LIFECYCLE_CLI,
+            {"command": "status", "launch_operation_id": None, "run_id": None},
+        )
+        done = subprocess.run(
+            self._worker_argv(bundle, lifecycle=False),
+            input=worker_frame,
+            capture_output=True,
+            env=_minimal_env(DAYZ_MCP_CANCEL_HANDLE="999999"),
+            timeout=120,
+        )
+        self.assertEqual(done.returncode, 2, done.stderr[-2000:])
+        size = int.from_bytes(done.stdout[:4], "little")
+        body = done.stdout[4 : 4 + size]
+        self.assertTrue(body.startswith(b"DZW1"), done.stderr[-2000:])
+        terminal = json.loads(body[4:])
+        self.assertEqual(terminal["error_code"], "internal_failure")
+
+        stdin = b"not the worker"
+        lifecycle_frame = native_broker_protocol.encode_request(
+            native_broker_protocol.BrokerKind.PRIVATE_WORKER,
+            {"request_sha256": __import__("hashlib").sha256(stdin).hexdigest()},
+            stdin=stdin,
+        )
+        child = subprocess.run(
+            self._worker_argv(bundle, lifecycle=True),
+            input=lifecycle_frame,
+            capture_output=True,
+            env=_minimal_env(
+                DAYZ_MCP_CLIENT_ID_JSON="{}", DAYZ_MCP_LEASE_TOKEN="lease-token-for-test"
+            ),
+            timeout=120,
+        )
+        self.assertEqual(child.returncode, 2, child.stderr[-2000:])
+        self.assertNotIn(b"DZW1", child.stdout)
+
+    def test_a_planted_package_and_pth_are_not_what_runs(self) -> None:
+        bundle = self.install_and_open()
+        planted = self.root / "planted"
+        site = planted / "site-packages"
+        cwd = planted / "cwd"
+        markers = [planted / "cwd-ran", planted / "site-ran", planted / "pth-ran"]
+        for target, marker in ((cwd, markers[0]), (site, markers[1])):
+            package = target / "dayz_mcp"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text(
+                f"import pathlib\npathlib.Path({str(marker)!r}).write_text('x')\n"
+                "raise RuntimeError('planted')\n",
+                encoding="utf-8",
+            )
+            (package / "windows_worker_host.py").write_text(
+                "raise RuntimeError('planted host')\n", encoding="utf-8"
+            )
+        (site / "startup_hook.pth").write_text(
+            f"import pathlib; pathlib.Path({str(markers[2])!r}).write_text('x')\n",
+            encoding="utf-8",
+        )
+        frame = native_broker_protocol.encode_request(
+            native_broker_protocol.BrokerKind.LIFECYCLE_CLI,
+            {"command": "status", "launch_operation_id": None, "run_id": None},
+        )
+        done = subprocess.run(
+            self._worker_argv(bundle, lifecycle=False, site_packages=str(site)),
+            input=frame,
+            capture_output=True,
+            env=_minimal_env(DAYZ_MCP_CANCEL_HANDLE="999999"),
+            cwd=str(cwd),
+            timeout=120,
+        )
+        self.assertEqual(done.returncode, 2, done.stderr[-2000:])
+        size = int.from_bytes(done.stdout[:4], "little")
+        self.assertTrue(done.stdout[4 : 4 + size].startswith(b"DZW1"))
+        for marker in markers:
+            self.assertFalse(marker.exists(), marker)
+
+    def test_the_host_command_line_fits_windows_limit_with_260_char_folders(self) -> None:
+        bundle = self.install_and_open()
+        long_bundle = "C:\\" + "b" * 257
+        long_site = "C:\\" + "s" * 257
+        self.assertEqual(len(long_bundle), 260)
+        self.assertEqual(len(long_site), 260)
+        stub = types.SimpleNamespace(
+            host_source=bundle.host_source,
+            app_sha256=bundle.app_sha256,
+            root=long_bundle,
+        )
+        for lifecycle in (False, True):
+            with self.subTest(lifecycle=lifecycle):
+                argv = windows_launcher._host_argv(stub, long_site, lifecycle=lifecycle)
+                self.assertEqual(argv[1:4], ["-I", "-S", "-c"])
+                self.assertNotIn("-m", argv)
+                self.assertEqual(argv[4], bundle.host_source.decode("utf-8"))
+                self.assertEqual(argv[argv.index("--app-sha256") + 1], bundle.app_sha256)
+                self.assertEqual(argv[argv.index("--site-packages") + 1], long_site)
+                self.assertEqual(argv[-1] == "--lifecycle-child", lifecycle)
+                command_line = subprocess.list2cmdline(argv)
+                self.assertLess(len(command_line), 32_767)
+                self.assertLess(len(command_line), len(bundle.host_source) + 2 * 260 + 512)
+
+    def test_the_host_refuses_an_archive_with_another_hash(self) -> None:
+        bundle = self.install_and_open()
+        argv = self._worker_argv(bundle, lifecycle=False)
+        argv[argv.index("--app-sha256") + 1] = "0" * 64
+        done = subprocess.run(
+            argv,
+            input=b"",
+            capture_output=True,
+            env=_minimal_env(DAYZ_MCP_CANCEL_HANDLE="999999"),
+            timeout=120,
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn(b"DZW1", done.stdout)
+
+    def test_the_host_refuses_a_site_packages_that_is_not_absolute_normalized_or_there(self) -> None:
+        bundle = self.install_and_open()
+        for bad in ("relative\\site", str(self.root) + "\\", str(self.root / "missing")):
+            with self.subTest(bad=bad):
+                argv = windows_launcher._host_argv(bundle, "placeholder", lifecycle=False)
+                argv[argv.index("--site-packages") + 1] = bad
+                done = subprocess.run(
+                    argv,
+                    input=b"",
+                    capture_output=True,
+                    env=_minimal_env(DAYZ_MCP_CANCEL_HANDLE="999999"),
+                    timeout=120,
+                )
+                self.assertEqual(done.returncode, 2)
+                self.assertEqual(done.stdout, b"")
+
+
+class _FakeLock:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@unittest.skipUnless(WINDOWS, "the launcher registry choice of Windows")
+class LauncherChoiceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self.temporary.name))
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.registry = self.root / "approved-launchers.json"
+        patcher = patch.dict(os.environ, {"LOCALAPPDATA": str(self.state)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name, value in (
+            ("_CANONICAL_REGISTRY", self.registry),
+            ("acquire_registry_lock", lambda **_kw: _FakeLock()),
+            ("acquire_registry_lock_with_retry", lambda **_kw: _FakeLock()),
+        ):
+            patcher = patch.object(
+                registry_lock if name != "_CANONICAL_REGISTRY" else launcher_registry, name, value
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.policy = _write_policy(self.root / "project")
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def install_bundle(self) -> None:
+        windows_launcher.install(self.policy)
+
+    def write_registry(self, content: bytes) -> None:
+        self.registry.write_bytes(content)
+
+    def write_valid_registry(self) -> None:
+        launcher_root = self.root / "compiled"
+        launcher_root.mkdir()
+        (launcher_root / "dayz-test-launcher.exe").write_bytes(b"MZ-compiled")
+        entry = launcher_registry._create_registry_entry_for_test(
+            "dayz-test-v1", launcher_root, "dayz-test-launcher.exe"
+        )
+        self.write_registry(
+            json.dumps({"format_version": 1, "launchers": [entry]}).encode("utf-8")
+        )
+
+    def open_all(self) -> list[object]:
+        results: list[object] = [
+            launcher_registry.open_approved_launcher("dayz-test-v1"),
+            launcher_registry.read_approved_launcher("dayz-test-v1"),
+            launcher_registry.try_open_approved_launcher("dayz-test-v1"),
+        ]
+
+        async def open_async() -> object:
+            async with launcher_registry.open_approved_launcher_async("dayz-test-v1") as opened:
+                return opened
+
+        results.append(asyncio.run(open_async()))
+        return results
+
+    def error_all(self) -> list[tuple[str, str]]:
+        errors: list[tuple[str, str]] = []
+
+        def record(name: str, call) -> None:
+            try:
+                call()
+            except Exception as error:  # noqa: BLE001 - the agreement is the point
+                errors.append((name, f"{type(error).__name__}:{error}"))
+            else:
+                errors.append((name, "no error"))
+
+        record("open", lambda: launcher_registry.open_approved_launcher("dayz-test-v1"))
+        record("read", lambda: launcher_registry.read_approved_launcher("dayz-test-v1"))
+        record("try_open", lambda: launcher_registry.try_open_approved_launcher("dayz-test-v1"))
+
+        async def open_async() -> None:
+            async with launcher_registry.open_approved_launcher_async("dayz-test-v1"):
+                pass
+
+        record("open_async", lambda: asyncio.run(open_async()))
+        return errors
+
+    def test_no_registry_and_no_bundle_keeps_todays_answer(self) -> None:
+        self.assertFalse(launcher_registry.python_launcher_applies())
+        errors = self.error_all()
+        self.assertEqual(len(errors), 4)
+        for name, error in errors:
+            self.assertEqual(error, "ValueError:invalid_launcher_registry", name)
+
+    def test_no_registry_and_a_bundle_opens_the_python_launcher_from_all_four(self) -> None:
+        self.install_bundle()
+        self.assertTrue(launcher_registry.python_launcher_applies())
+        with patch.object(
+            registry_lock, "acquire_registry_lock", side_effect=AssertionError("lock taken")
+        ), patch.object(
+            registry_lock,
+            "acquire_registry_lock_with_retry",
+            side_effect=AssertionError("lock taken"),
+        ):
+            opened = self.open_all()
+        for item in opened:
+            self.assertIsInstance(item, windows_launcher.WindowsOpenedLauncher)
+            item.close()
+        self.assertFalse((self.root / "approved-launchers.lock").exists())
+
+    def test_a_registry_wins_and_the_python_bundle_is_not_opened(self) -> None:
+        self.install_bundle()
+        self.write_valid_registry()
+        self.assertFalse(launcher_registry.python_launcher_applies())
+        with patch.object(
+            windows_launcher, "open_launcher", side_effect=AssertionError("python launcher opened")
+        ):
+            opened = self.open_all()
+        for item in opened:
+            self.assertIsInstance(item, launcher_registry._OpenedLauncher)
+            item.close()
+
+    def test_a_broken_registry_fails_closed_and_the_python_bundle_is_not_opened(self) -> None:
+        self.install_bundle()
+        self.write_registry(b"{broken")
+        self.assertFalse(launcher_registry.python_launcher_applies())
+        with patch.object(
+            windows_launcher, "open_launcher", side_effect=AssertionError("python launcher opened")
+        ):
+            errors = self.error_all()
+        self.assertEqual(len(errors), 4)
+        for name, error in errors:
+            self.assertEqual(error, "ValueError:invalid_launcher_registry", name)
+
+    def test_a_directory_in_place_of_the_registry_counts_as_present(self) -> None:
+        self.install_bundle()
+        self.registry.mkdir()
+        self.assertFalse(launcher_registry.python_launcher_applies())
+        with patch.object(
+            windows_launcher, "open_launcher", side_effect=AssertionError("python launcher opened")
+        ):
+            errors = self.error_all()
+        self.assertEqual(len(errors), 4)
+        for name, error in errors:
+            self.assertEqual(error, "ValueError:invalid_launcher_registry", name)
+
+
+@unittest.skipUnless(WINDOWS, "the Windows wheel")
+class WindowsWheelTest(unittest.TestCase):
+    def test_stage_copies_the_launcher_sources_from_their_only_place(self) -> None:
+        import build_wheel
+
+        self.assertFalse((TOOLS / "dayz_mcp" / "launcher_src").exists())
+        with tempfile.TemporaryDirectory() as temporary:
+            stage = Path(temporary) / "stage"
+            build_wheel.stage_wheel_tree(TOOLS, REPO / "playbooks", stage, b"{}")
+            self.assertEqual(
+                (stage / "build_native_launcher.py").read_bytes(),
+                (TOOLS / "build_native_launcher.py").read_bytes(),
+            )
+            launcher_src = stage / "dayz_mcp" / "launcher_src"
+            self.assertEqual(
+                (launcher_src / "packaged-modules.lock.json").read_bytes(),
+                (TOOLS / "packaged-modules.lock.json").read_bytes(),
+            )
+            self.assertEqual(
+                (launcher_src / "app_main.py").read_bytes(),
+                (TOOLS / "native-launchers" / "dayz-test-v1" / "src" / "app_main.py").read_bytes(),
+            )
+
+    @slow_test
+    def test_the_wheel_installs_and_loads_without_the_clone(self) -> None:
+        import build_wheel
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(os.path.realpath(temporary))
+            stage = build_wheel.stage_wheel_tree(
+                TOOLS, REPO / "playbooks", base / "stage", b'{"version":"test"}'
+            )
+            wheel = build_wheel.build_wheel(stage, base / "out")
+            unpacked = base / "unpacked"
+            with zipfile.ZipFile(wheel) as archive:
+                archive.extractall(unpacked)
+            state = base / "state"
+            state.mkdir()
+            elsewhere = base / "elsewhere"
+            elsewhere.mkdir()
+            policy = _write_policy(base / "project")
+            script = (
+                "import json, os, sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "os.environ['LOCALAPPDATA'] = sys.argv[2]\n"
+                "tools = os.path.normcase(os.path.abspath(sys.argv[4]))\n"
+                "assert tools not in [os.path.normcase(os.path.abspath(p)) for p in sys.path], sys.path\n"
+                "from dayz_mcp import windows_launcher\n"
+                "result = windows_launcher.install(sys.argv[3])\n"
+                "bundle = windows_launcher.load_verified_bundle(windows_launcher.open_launcher())\n"
+                "print(json.dumps({'module': windows_launcher.__file__,\n"
+                "  'root': str(bundle.root), 'app_sha256': bundle.app_sha256,\n"
+                "  'mods': [item.policy.mod for item in bundle.sealed_policies],\n"
+                "  'projects': result['projects']}))\n"
+            )
+            done = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    "-c",
+                    script,
+                    str(unpacked),
+                    str(state),
+                    str(policy),
+                    str(TOOLS),
+                ],
+                cwd=str(elsewhere),
+                input=b"",
+                capture_output=True,
+                env={"SystemRoot": os.environ.get("SystemRoot", ""), "TEMP": str(base), "TMP": str(base)},
+                timeout=600,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+            result = json.loads(done.stdout.decode("utf-8"))
+            self.assertTrue(
+                os.path.normcase(result["module"]).startswith(os.path.normcase(str(unpacked)))
+            )
+            self.assertEqual(result["mods"], ["DayZ_MCP"])
+            self.assertEqual(result["projects"], ["DayZ_MCP"])
+            installed_root = Path(result["root"])
+            expected = windows_launcher.sealed_sources()
+            with zipfile.ZipFile(installed_root / "app.pyz") as archive:
+                members = {item.filename: archive.read(item) for item in archive.infolist()}
+            self.assertEqual(members, expected)
+
+            import_script = (
+                "import os, sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "os.chdir(sys.argv[2])\n"
+                "import build_native_launcher\n"
+                "print(build_native_launcher.__file__)\n"
+            )
+            clean = base / "clean-cwd"
+            clean.mkdir()
+            imported = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    "-c",
+                    import_script,
+                    str(unpacked),
+                    str(clean),
+                ],
+                cwd=str(clean),
+                input=b"",
+                capture_output=True,
+                env={"SystemRoot": os.environ.get("SystemRoot", ""), "TEMP": str(base), "TMP": str(base)},
+                timeout=180,
+            )
+            self.assertEqual(imported.returncode, 0, imported.stderr[-3000:])
+            self.assertEqual(
+                os.path.normcase(imported.stdout.decode("utf-8").strip()),
+                os.path.normcase(str(unpacked / "build_native_launcher.py")),
+            )
+            self.assertEqual(list(clean.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2976,7 +2976,7 @@ class ProcessLifecycle:
             from dayz_mcp.native_bundle import installed_source_pin_status
 
             seal = installed_source_pin_status()
-            if seal["status"] != "fresh":
+            if seal["status"] not in {"fresh", "not_applicable"}:
                 logging.getLogger(__name__).warning("native_launcher_source_seal: %s", seal)
         self._recover_unconfirmed_adoption()
 
