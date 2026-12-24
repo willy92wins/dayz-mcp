@@ -114,6 +114,7 @@ DIAGNOSTIC_CHECKS = frozenset(
         "manifest_backup_quarantine",
         "launchers",
         "native_bundle",
+        "python_launcher",
         "knowledge_pack",
         "halves",
         "summary",
@@ -148,6 +149,10 @@ class DoctorSources:
     # disk. None (the default for injected sources) skips the check entirely, so a
     # synthetic diagnosis never opens the host's real registry.
     native_launcher_id: str | None = None
+    # Installed copy without a compiled launcher registry: verifies the Python
+    # launcher bundle the way the tool does. None (injected sources, or a host
+    # with a compiled launcher) skips the check.
+    python_launcher_ready: Callable[[], bool] | None = None
     installed: bool = False
     item_root: Path | None = None
     wheel_version_path: Path | None = None
@@ -334,6 +339,7 @@ def default_sources(
         codex_file_exists = False
     item_root: Path | None = None
     wheel_version_path: Path | None = None
+    python_launcher_ready: Callable[[], bool] | None = None
     if installed:
         import install_mcp
 
@@ -341,6 +347,8 @@ def default_sources(
 
         wheel_version_path = setup_cmd._wheel_version_path()
         item_root = Path(item) if item is not None else setup_cmd.workshop_item_root()
+        if setup_cmd._python_launcher_selected():
+            python_launcher_ready = lambda: bool(setup_cmd._launcher_bundle_ready())
         manifest_payload: object = None
         try:
             manifest_payload = json.loads(
@@ -440,6 +448,7 @@ def default_sources(
         knowledge_pack_dir=knowledge_pack_dir,
         knowledge_pack_manifest_path=default_manifest_path(knowledge_pack_dir),
         native_launcher_id=None if installed else "dayz-test-v1",
+        python_launcher_ready=python_launcher_ready,
         installed=installed,
         item_root=item_root,
         wheel_version_path=wheel_version_path,
@@ -845,6 +854,34 @@ def _check_native_bundle_closure(
             # A launcher that cannot be opened or a manifest that cannot be read is not
             # "unknown": with a launcher id configured it is a failed check.
             _finding("NATIVE_BUNDLE_MANIFEST_UNREADABLE", severity="FAIL")
+        )
+
+
+_PYTHON_LAUNCHER_REMEDY = "dayz-mcp setup --json"
+
+
+def _check_python_launcher(
+    sources: DoctorSources, findings: list[dict[str, object]]
+) -> None:
+    """One warning when the installed Python launcher is missing, stale or damaged.
+
+    The probe is the verification the tool itself runs before a launch; a
+    launcher that verifies reports nothing.
+    """
+    probe = sources.python_launcher_ready
+    if probe is None:
+        return
+    try:
+        ready = bool(probe())
+    except Exception:
+        ready = False
+    if not ready:
+        findings.append(
+            _finding(
+                "PYTHON_LAUNCHER_NOT_READY",
+                severity="WARN",
+                remedy=_PYTHON_LAUNCHER_REMEDY,
+            )
         )
 
 
@@ -2002,6 +2039,8 @@ def _diagnose(
     _check_launchers(sources.scan_roots, findings)
     step[0] = "native_bundle"
     _check_native_bundle_closure(sources, findings)
+    step[0] = "python_launcher"
+    _check_python_launcher(sources, findings)
     step[0] = "knowledge_pack"
     _check_knowledge_pack(sources, registrations, findings)
     if sources.installed:

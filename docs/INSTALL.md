@@ -253,11 +253,13 @@ Each of these fails closed with a named error instead of guessing (#93):
   such as `DayZ Exp`, start the daemon with `DAYZ_GAME_PATH` set to it.
 - **DayZ Tools on another drive.** The bundle builder and the bundle verifier
   find DayZ Tools the same way: `DAYZ_TOOLS_PATH` if it points at them, then
-  the registry, then the default `C:` path. `dayz_test_run(build=true)` runs
-  the AddonBuilder sealed into the native launcher when it was built, so the
-  daemon must find the same DayZ Tools. If DayZ Tools move, build and register
-  the launcher again (steps 2 and 3 under "What is deliberately not in this
-  repo").
+  the registry, then the default `C:` path. `dayz_test_run(build=true)` runs the
+  AddonBuilder sealed into the compiled native launcher when it was built, or,
+  with the Python launcher, the AddonBuilder found in DayZ Tools the same way,
+  so the daemon must find the same DayZ Tools. Without DayZ Tools a run without
+  a build still works (`build_ready` is false). If DayZ Tools move, build and
+  register the compiled launcher again (steps 2 and 3 under "What is
+  deliberately not in this repo").
 
 ## A DayZ started by hand cannot find Steam
 
@@ -308,6 +310,14 @@ manifest path inside it. Lock files under `DayZ_MCP_shared\build-locks` had
 been created there as well: a lock file made inside the app and the one the
 daemon makes are two files, and they do not exclude each other.
 
+This is why, for the Python launcher, a policy that setup writes keeps `mods`
+(a junction to `mods-store`), `build-temp` and the dev root
+(`dayz-test-dev\<mod>`) under `%USERPROFILE%\DayZ_MCP\`, which the app's shells
+do not virtualize: the worker and AddonBuilder run inside the app, and DayZ is
+started by the daemon outside it. The policy file itself stays at
+`%LOCALAPPDATA%\DayZ_MCP\launcher-policy.json`. A policy that already exists
+keeps the folders it names.
+
 `python -m dayz_mcp.box_turn` refuses to join the shared queue from the app's
 shells with `private_queue_copy` (exit code 76): a new file in the shared root
 lands in the app's copy, so this process sees a queue nobody else sees and the
@@ -354,7 +364,14 @@ turn would exclude nobody. `dayz-mcp setup` refuses the same condition with
 ## What is deliberately not in this repo — and how to generate it
 
 Three pieces are machine-local by design. Each one is generated on your
-machine, in this order:
+machine, in this order. They belong to the compiled native launcher. A wheel
+installed with `dayz-mcp setup` needs none of them: with no
+`approved-launchers.json` beside the package, setup writes the launcher policy,
+creates the starter mod `MyFirstMod` (`%USERPROFILE%\DayZ_MCP\projects\MyFirstMod`)
+when no project was given, and installs the Python launcher bundle under
+`%LOCALAPPDATA%\DayZ_MCP\windows-launchers\dayz-test-v1`; `dayz_test_run` then
+starts DayZ through it. Where the registry exists the compiled launcher always
+wins. The Python launcher does not approve each program that a child loads.
 
 1. **The launcher policy.** The builder reads a host file outside the repo and
    never loads the published example. Copy `tools/launcher-policy.example.json`

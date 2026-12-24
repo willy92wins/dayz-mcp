@@ -352,9 +352,9 @@ tests; neither can start the game, so the measurements above are not repeated th
 .\.venv-mcp\Scripts\python.exe -m dayz_mcp.doctor --daemon-policy normal --json --require-clean
 ```
 
-Doctor exit codes are `0` for clean or warning-only output, `1` for findings with severity `FAIL`, and `2` when no stable diagnosis can be produced. Externally opened retail DayZ is `RETAIL_MANUAL_CLOSE_REQUIRED`: warning/exit 0 normally and fail/exit 1 with `--require-clean`, including in the installed mode from a wheel's venv. Installed mode still does not report `PROCESS_UNREGISTERED`: `dayz-mcp setup` installs no native launcher, so `dayz_test_run` starts no game there, and the DayZ server and client on the machine are the person's own. Close retail through its UI and rerun doctor; the doctor never stops, adopts, reclaims, or assigns ownership to a process.
+Doctor exit codes are `0` for clean or warning-only output, `1` for findings with severity `FAIL`, and `2` when no stable diagnosis can be produced. Externally opened retail DayZ is `RETAIL_MANUAL_CLOSE_REQUIRED`: warning/exit 0 normally and fail/exit 1 with `--require-clean`, including in the installed mode from a wheel's venv. Installed mode still does not report `PROCESS_UNREGISTERED`: a DayZ server or client the person started is their own, not an unregistered run. It reports `PYTHON_LAUNCHER_NOT_READY` (WARN, remedy `dayz-mcp setup --json`) when no compiled launcher registry exists beside the package and the installed Python launcher bundle does not verify; nothing is reported when it does. Close retail through its UI and rerun doctor; the doctor never stops, adopts, reclaims, or assigns ownership to a process.
 
-An exit `2` payload is `error: diagnostic_failure` with no findings, so its `fail: 0, warn: 0` does not mean healthy. It names `failed_check`, the step that raised (`daemon_policy`, `sources`, `registrations`, `listeners`, `daemon_status`, `processes`, `runs`, `manifest_backup_retention`, `manifest_backup_quarantine`, `launchers`, `native_bundle`, `knowledge_pack` or `summary`), and `exception_class`. No exception message is printed, because it can hold a host path or the key; the one exception is a `HostConfigError`, whose literal code (for example `daemon_provenance_conflict`) travels as `exception_code`.
+An exit `2` payload is `error: diagnostic_failure` with no findings, so its `fail: 0, warn: 0` does not mean healthy. It names `failed_check`, the step that raised (`daemon_policy`, `sources`, `registrations`, `listeners`, `daemon_status`, `processes`, `runs`, `manifest_backup_retention`, `manifest_backup_quarantine`, `launchers`, `native_bundle`, `python_launcher`, `knowledge_pack` or `summary`), and `exception_class`. No exception message is printed, because it can hold a host path or the key; the one exception is a `HostConfigError`, whose literal code (for example `daemon_provenance_conflict`) travels as `exception_code`.
 
 There is no embedded fallback for interactive agent sessions. If client/daemon discovery fails, diagnose it; do not start another bare or `--embedded` server on the shared port. Explicit embedded mode exists only for CI/backcompat harnesses:
 
@@ -504,6 +504,41 @@ The builder reads a host-only intent file. It never loads the published example.
    run this cycle.
    Live MCP client sessions keep the tool code and the bundle layout they started with: after a
    tools deploy, a daemon restart or a bundle layout change, reopen the client session.
+
+### The Python launcher on Windows (wheel installs)
+
+The compiled launcher always wins: if `approved-launchers.json` exists beside
+the package, in whatever state, everything works as above and `dayz-mcp setup`
+answers and writes as before. Where that file is absent (a wheel install),
+`dayz_test_run` on Windows uses the Python launcher instead (`dayz_mcp/windows_launcher.py`):
+the same sealed `app.pyz` over the modules of `tools/packaged-modules.lock.json`
+and the same two policy documents, installed under
+`%LOCALAPPDATA%\DayZ_MCP\windows-launchers\dayz-test-v1`.
+
+- **When it is used:** Windows only, when no launcher registry exists beside
+  the package and `dayz-mcp setup` has installed the bundle.
+- **What setup does for it:** writes the launcher policy (a new policy keeps
+  `mods` (a junction to `mods-store`), `build-temp` and `dayz-test-dev\<mod>`
+  under `%USERPROFILE%\DayZ_MCP\`, because the worker and AddonBuilder can run
+  inside a packaged app that virtualizes `%LOCALAPPDATA%` while the daemon
+  starts DayZ outside it; creates `@<mod>\Addons` in the mods store; with no
+  project flags and no policy creates the starter mod `MyFirstMod` in
+  `%USERPROFILE%\DayZ_MCP\projects\MyFirstMod`; with an existing valid policy
+  adds an unknown project and keeps the previous file as
+  `launcher-policy.json.previous`), and calls `windows_launcher.install(policy)`
+  on every run whose policy is `written`, `updated` or `existing`, which also
+  repairs a bundle an update of the package left stale. Its `dayz_test_run`
+  report answers `ready`, `build_ready` and `launcher` (`kind`, `ok`,
+  `projects`, and `error` and `remedy` when it is not ok).
+- **What it checks:** the bundle is verified again on every open, the same
+  verification `_launcher_bundle_ready` uses; an existing policy is checked
+  with the builder's own `validate_launcher_policy_source` and refused
+  (`blocked`, untouched) when it does not pass. In an installed copy doctor
+  warns `PYTHON_LAUNCHER_NOT_READY` with the `dayz-mcp setup --json` remedy
+  when that verification fails, and says nothing when it passes.
+- **What it does not do:** it does not approve each program that a child
+  loads; the compiled launcher's debugger gate does that and this one does not.
+  No real game has been started with it yet.
 
 ### Automatic renewal after a Steam update
 
