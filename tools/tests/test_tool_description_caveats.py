@@ -25,9 +25,11 @@ import mcp_capture
 from dayz_mcp.effective_schema import resolve_effective_schemas
 from tests._frame_state_isolation import isolate_capture_frame_state
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 
 @functools.lru_cache(maxsize=1)
+@real_tool_models
 def _published() -> dict[str, dict]:
     """The post-build_app published schema of every tool, resolved once."""
     return resolve_effective_schemas()

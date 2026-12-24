@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 from dayz_mcp import server
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 
 # Tools whose public argument "from" is the Python parameter from_pos.
@@ -56,6 +57,7 @@ def sample(schema):
             "boolean": False, "array": [1.0, 2.0, 3.0], "object": {}}.get(schema.get("type"))
 
 
+@real_tool_models
 class NumericBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.app, self.runtime = server.build_app(server.ServerConfig(

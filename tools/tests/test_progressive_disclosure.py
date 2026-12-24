@@ -52,6 +52,7 @@ from dayz_mcp.server import ServerConfig, build_app
 from dayz_mcp.tool_catalog import _drop_generated_titles
 from tests.camera_tool_helpers import _FakeClientRuntime
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 
 LEASE_REVEAL_PREFIXES = ("world_", "vehicle_", "ui_")
@@ -127,6 +128,7 @@ async def _protocol_list_tools(app) -> list[object]:
     return list(listed.tools)
 
 
+@real_tool_models
 class ProgressiveDisclosureTest(unittest.IsolatedAsyncioTestCase):
     def _client_app(self):
         config = ServerConfig(
