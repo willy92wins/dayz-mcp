@@ -273,7 +273,9 @@ class LaunchScanIsBoundedTest(PinnedClosePolicy, unittest.IsolatedAsyncioTestCas
                 _FakeRuntime(profiles),
                 "log_matches",
                 pattern="HIT",
-                timeout_s=0.6,
+                # The scan hits on its first read; this budget is only there
+                # so a loaded machine cannot run it out before that read.
+                timeout_s=60.0,
                 poll_interval_s=0.5,
                 lookback_from="launch",
             )

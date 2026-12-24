@@ -23,9 +23,10 @@ from pathlib import Path
 
 from dayz_mcp import loopback
 from tests._addon_paths import addon_root
-from tests._answers_at_once import assert_answers_at_once
+from tests._answers_at_once import WaitEntries, assert_answers_at_once
 from tests._tiers import slow_test
 from tests.enforce_subset_helpers import EnforceArray, method_body, translate
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 _EMPTY = b'{"commands":[]}'
@@ -230,7 +231,7 @@ class PollLongPollTest(unittest.TestCase):
 
         def late() -> None:
             try:
-                if not read.wait(2.0):
+                if not read.wait(HANG_GUARD_S):
                     raise AssertionError("poll did not read the queue")
                 self.daemon.enqueue()
             except BaseException as exc:
@@ -238,13 +239,17 @@ class PollLongPollTest(unittest.TestCase):
 
         worker = threading.Thread(target=late, daemon=True)
         worker.start()
-        self.addCleanup(lambda: worker.join(timeout=2))
-        elapsed, status, raw = self._read({"peer": "client"})
-        worker.join(timeout=2)
+        self.addCleanup(lambda: worker.join(timeout=HANG_GUARD_S))
+        self.addCleanup(read.set)
+        with WaitEntries(self.daemon.state._command_cv["client"]) as waits:
+            status, raw = self.daemon.open({"peer": "client"}, HANG_GUARD_S)
+        worker.join(timeout=HANG_GUARD_S)
         self.assertEqual(errors, [])
         self.assertEqual(status, 200)
         self.assertEqual(raw, _EMPTY)
-        self.assertLess(elapsed, 0.2)
+        self.assertEqual(
+            waits.count, 0, "GET /poll without wait_ms entered the client queue wait"
+        )
         code, polled = self.daemon.state.record_poll("client")
         self.assertEqual(code, 200)
         self.assertEqual(polled["commands"][0]["cmd"], "camera_get")
