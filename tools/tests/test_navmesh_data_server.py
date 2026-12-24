@@ -12,6 +12,7 @@ from dayz_mcp import dayz_test_request, dayz_test_tool, server
 from tests.client_helpers import _fixture_client_runtime
 from tests.dayz_test_tool_helpers import (
     RUN_ID, _Bundle, _Opened, _Runtime, _policy, _sealed, _terminal,
+    no_server_boot_wait,
 )
 
 
@@ -133,6 +134,8 @@ class NavmeshPublicTest(unittest.IsolatedAsyncioTestCase):
             status.assert_not_awaited()
 
     async def test_adapter_seals_option_without_claiming_generator_ready(self):
+        no_server_boot_wait(self)
+
         async def launch(raw_request, **kwargs):
             self.assertIs(json.loads(raw_request)["navmesh_data_server"], True)
             await kwargs["execution_started_cb"]()

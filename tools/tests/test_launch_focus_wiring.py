@@ -39,6 +39,7 @@ from tests.dayz_test_tool_helpers import (
     _policy,
     _sealed,
     _terminal,
+    no_server_boot_wait,
 )
 from tests.lifecycle_helpers import IDENTITY_PAYLOAD
 from tests.process_lifecycle_helpers import (
@@ -568,6 +569,7 @@ class LaunchFocusEndToEndTest(unittest.IsolatedAsyncioTestCase):
     RUN_ID = "12345678-1234-4234-8234-1234567890ab"
 
     def setUp(self) -> None:
+        no_server_boot_wait(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -607,8 +609,6 @@ class LaunchFocusEndToEndTest(unittest.IsolatedAsyncioTestCase):
                 ),
             ),
         ]
-        # The fake server writes no RPT: do not wait the advisory boot report's 60 s.
-        patchers.append(patch.object(dayz_test_tool, "_SERVER_BOOT_MAX_WAIT_S", 0.0))
         for patcher in patchers:
             patcher.start()
             self.addCleanup(patcher.stop)

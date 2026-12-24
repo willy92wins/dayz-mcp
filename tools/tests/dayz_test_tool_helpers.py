@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 import types
+import unittest
+from unittest.mock import patch
 
-from dayz_mcp import dayz_test_request
+from dayz_mcp import dayz_test_request, dayz_test_tool
 
 
 RUN_ID = "12345678-1234-4234-8234-1234567890ab"
@@ -43,6 +45,21 @@ def _terminal(value: dict[str, object]) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
+
+
+def no_server_boot_wait(case: unittest.TestCase) -> None:
+    """Until ``case`` ends, dayz_test_run does not wait for the server's log.
+
+    After a launch in mode server or all it polls for the RPT of that server, for
+    up to _SERVER_BOOT_MAX_WAIT_S (60 s) of real time. A fake launch writes no
+    RPT, so the test would spend the whole minute. A fake clock is not enough:
+    every poll still lists the real folder of the project, if the PC has one, and
+    takes the log of a server that runs there for its own. Only a test of the
+    wait itself drives the clock (server_boot_helpers.FakeBootClock).
+    """
+    patcher = patch.object(dayz_test_tool, "_SERVER_BOOT_MAX_WAIT_S", 0.0)
+    patcher.start()
+    case.addCleanup(patcher.stop)
 
 
 class _Opened:
