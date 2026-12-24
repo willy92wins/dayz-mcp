@@ -796,17 +796,26 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
     async def test_f3_policy_budget_and_cancel_stops_reader(self) -> None:
         original = server._profiles_dir_for_role
         returned = threading.Event()
+        self.addCleanup(returned.set)
+        loop = asyncio.get_running_loop()
+        wake_queued = threading.Event()
+        reading = asyncio.Event()
 
         def slow(run, role):
             # The budget is the case; the slow part ends when the call has
             # returned, so the clock cannot decide it.
+            loop.call_soon_threadsafe(reading.set)
+            wake_queued.set()
             returned.wait(30.0)
             return original(run, role)
 
         ran = asyncio.Event()
 
         async def other() -> None:
-            await asyncio.sleep(0.01)
+            # Woken by the slow read itself, so no clock has to line up with
+            # the 0.05 s budget: what it sees is the loop turning while the
+            # read is off it.
+            await reading.wait()
             ran.set()
 
         task = asyncio.create_task(other())
@@ -819,11 +828,18 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         elapsed = time.monotonic() - started
         ran_while_waiting = ran.is_set()
         returned.set()
-        await task
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
         self.assertFalse(result["satisfied"])
         self.assertLess(elapsed, 15.0)
         self.assertEqual(self.runtime.beats, [])
-        self.assertTrue(ran_while_waiting)
+        if wake_queued.is_set():
+            # A stall that spends the budget before the read starts returns
+            # without the loop turning; once the wake was queued it must run.
+            self.assertTrue(ran_while_waiting)
 
         started_read = threading.Event()
         release = threading.Event()
