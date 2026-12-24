@@ -41,6 +41,7 @@ from supervisor.types import MonitorThresholds, StopOutcomeKind
 from supervisor.windows_metrics import bytes_to_gib
 from tests.lifecycle_helpers import stamp_launcher
 from tests.test_starting_cancel import RUN_ID, _Fixture, _LoopbackSurface
+from tests._tiers import slow_test
 
 _EVIDENCE: dict[str, object] = {}
 
@@ -193,6 +194,7 @@ class RealLifecycleStopAcceptanceTest(unittest.TestCase):
         except Exception:
             pass
 
+    @slow_test
     def test_real_lifecycle_observes_pid_and_creation(self) -> None:
         snapshot = self.lifecycle.get_run(RUN_ID)
         self.assertIsNotNone(snapshot)
@@ -227,6 +229,7 @@ class RealLifecycleStopAcceptanceTest(unittest.TestCase):
             "path_exposed_by_lifecycle": False,
         }
 
+    @slow_test
     def test_real_stop_through_public_tool_kills_only_own_process(self) -> None:
         before = self.lifecycle.get_run(RUN_ID)
         self.assertIsNotNone(before)

@@ -53,6 +53,7 @@ from tests.process_lifecycle_helpers import (
 )
 from tests.session_http_helpers import SessionLoopback
 from tests.steam_helpers import FakeSteamGate
+from tests._tiers import slow_test
 
 RUN_ID = "run-focus"
 TOOLS = Path(__file__).resolve().parents[1]
@@ -531,6 +532,7 @@ class LaunchFocusToolTest(unittest.IsolatedAsyncioTestCase):
             app, _ = server.build_app(config)
         return app, runtime
 
+    @slow_test
     async def test_the_parameter_defaults_to_keep_and_an_unknown_mode_is_refused_first(
         self,
     ) -> None:

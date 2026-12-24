@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 from dayz_mcp import anim_timeline, loopback, result_prune, server
 from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_lease
+from tests._tiers import slow_test
 
 
 TRACE_ID = "0123456789abcdef0123456789abcdef"
@@ -266,6 +267,7 @@ class AnimTimelineToolTest(unittest.IsolatedAsyncioTestCase):
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
         )
 
+    @slow_test
     async def test_tool_is_registered_with_the_brief_signature(self) -> None:
         tools = {tool.name: tool for tool in await self.app.list_tools()}
         self.assertIn("anim_timeline", tools)
@@ -283,6 +285,7 @@ class AnimTimelineToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(param=name):
                 self.assertEqual(properties[name].get("default"), default)
 
+    @slow_test
     async def test_description_names_the_limits_and_the_recipe(self) -> None:
         tools = {tool.name: tool for tool in await self.app.list_tools()}
         description = tools["anim_timeline"].description or ""
@@ -351,6 +354,7 @@ class AnimTimelineToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.await_args.args[1]["sources"], [])
         self.assertEqual(call.await_args.args[1]["cursor"], 64)
 
+    @slow_test
     async def test_invalid_requests_never_reach_the_bridge(self) -> None:
         cases = (
             ({"mode": "dump", "trace_id": TRACE_ID}, "bad_mode"),

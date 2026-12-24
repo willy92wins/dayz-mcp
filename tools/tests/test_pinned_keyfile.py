@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests.pe_helpers import write_fake_x64_pe
+from tests._tiers import slow_test
 
 
 class PinnedKeyfileTests(unittest.TestCase):
@@ -232,6 +233,7 @@ class PinnedKeyfileTests(unittest.TestCase):
                 module.read_pinned_keyfile(short)
             self.assertGreater(expanded.call_count, 0)
 
+    @slow_test
     def test_long_path_without_list_folder_is_accepted(self) -> None:
         module = importlib.import_module("dayz_mcp.pinned_keyfile")
         host_config = importlib.import_module("dayz_mcp.host_config")

@@ -1751,6 +1751,7 @@ class HealGodmodeToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(self.tools[tool].parameters.get("additionalProperties"), False)
                 self.assertIn(tool, server._CLOSED_SCHEMA_TOOLS)
 
+    @slow_test
     async def test_player_heal_forwards_full_and_a_set_uid_only(self) -> None:
         self.assertEqual(await self._forwarded(HEAL, {"uid": "76561198000000001"}), (HEAL, {"full": True, "uid": "76561198000000001"}, "server", 15.0))
         self.assertEqual(
@@ -1758,6 +1759,7 @@ class HealGodmodeToolTest(unittest.IsolatedAsyncioTestCase):
             (HEAL, {"full": False, "uid": "76561198000000001"}, "server", 2.0),
         )
 
+    @slow_test
     async def test_player_godmode_forwards_the_choice_as_godmode(self) -> None:
         self.assertEqual(await self._forwarded(GODMODE, {"on": False, "uid": "76561198000000001"}), (GODMODE, {"godmode": False, "uid": "76561198000000001"}, "server", 15.0))
         self.assertEqual(
@@ -1765,6 +1767,7 @@ class HealGodmodeToolTest(unittest.IsolatedAsyncioTestCase):
             (GODMODE, {"godmode": True, "uid": "76561198000000001"}, "server", 15.0),
         )
 
+    @slow_test
     async def test_bad_values_and_unknown_keys_never_reach_the_bridge(self) -> None:
         for tool, arguments, expected in (
             (GODMODE, {}, ("\non\n", "Field required")),
@@ -1785,6 +1788,7 @@ class HealGodmodeToolTest(unittest.IsolatedAsyncioTestCase):
                 for part in expected:
                     self.assertIn(part, text)
 
+    @slow_test
     def test_descriptions_state_the_default_and_the_way_back(self) -> None:
         line = server.GODMODE_DEFAULT_LINE
         for phrase in (
@@ -1842,6 +1846,7 @@ class HealGodmodeToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(tool=GODMODE, phrase=phrase):
                 self.assertIn(phrase, godmode)
 
+    @slow_test
     def test_the_heal_description_and_the_changelog_state_the_splint_rule(self) -> None:
         # Review R1 F1: the one inventory change is said in plain words, with the
         # two answer fields, and nothing claims the inventory is never touched.

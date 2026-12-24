@@ -1576,6 +1576,7 @@ class NewInstanceRegistrationProbeTest(unittest.TestCase):
 
                 self.assert_registered("dayz-mcp-perf", desired)
 
+    @slow_test
     def test_cli_output_is_read_as_utf8(self) -> None:
         # A real child process writes the bytes, so subprocess decodes them.
         stderr = (
@@ -2347,6 +2348,7 @@ class PublicToolCountDocsTest(unittest.TestCase):
         self.assertIn("python install_mcp.py --register", tools_readme)
         self.assertNotIn("when run with `-Register`", tools_readme)
 
+    @slow_test
     def test_architecture_tool_count_matches_instantiated_app(self) -> None:
         from dayz_mcp.server import ServerConfig, build_app
 

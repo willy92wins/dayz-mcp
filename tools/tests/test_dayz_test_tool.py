@@ -27,6 +27,7 @@ from tests.dayz_test_tool_helpers import (
     _terminal,
     no_server_boot_wait,
 )
+from tests._tiers import slow_test
 
 
 def _worker_mod_arg(
@@ -3693,6 +3694,7 @@ class DayzTestServerBootTest(unittest.IsolatedAsyncioTestCase):
             {"GameLib": 1, "Game": 2, "World": 4, "Mission": 3},
         )
 
+    @slow_test
     async def test_server_mode_without_mission_honors_server_wait_s_and_caps_at_sixty(
         self,
     ) -> None:
@@ -3831,6 +3833,7 @@ class DayzTestServerBootTest(unittest.IsolatedAsyncioTestCase):
         denied_copy = dict(denied, elapsed_s=0.0)
         self.assertEqual(denied_copy, baseline_copy)
 
+    @slow_test
     async def test_rpt_without_script_log_or_with_non_script_log_is_null_while_empty_script_reports(
         self,
     ) -> None:
@@ -4199,6 +4202,7 @@ class DayzTestServerBootTest(unittest.IsolatedAsyncioTestCase):
             {"GameLib": 1, "Game": 2, "World": 4},
         )
 
+    @slow_test
     async def test_slow_read_past_deadline_stops_without_further_read_pbo_or_sleep(
         self,
     ) -> None:

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 from dayz_mcp import server
 from tests._addon_paths import addon_root
+from tests._tiers import slow_test
 
 
 COMMAND = "inventory_give"
@@ -86,6 +87,7 @@ class InventoryAttachItemIdToolTest(unittest.IsolatedAsyncioTestCase):
         tools = {tool.name: tool for tool in await app.list_tools()}
         return tools[name].description or ""
 
+    @slow_test
     async def test_descriptions_distinguish_owner_and_child(self) -> None:
         attach = await self._description(COMMAND)
         self.assertIn("item_object_id", attach)
@@ -153,6 +155,7 @@ class InventoryAttachItemIdToolTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Do not retry", result["detail"])
         self.assertEqual(bridge.await_count, 1)
 
+    @slow_test
     async def test_child_id_equal_to_owner_keeps_the_receipt(self) -> None:
         app, runtime = self._app()
         payload = {

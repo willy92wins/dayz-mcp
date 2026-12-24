@@ -15,6 +15,7 @@ from dayz_mcp.core import EXPECTED_BRIDGE_VERSION
 from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_lease
 from tests._addon_paths import addon_root
 from tests.fence_helpers import INST_SERVER, PID_SERVER, bind_both_peers, bound_queue
+from tests._tiers import slow_test
 
 
 BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
@@ -225,6 +226,7 @@ class ObjectResolveToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ambiguous_object", text)
         self.assertNotIn("object_id_unavailable", text)
 
+    @slow_test
     async def test_tool_rejects_a_radius_outside_the_window(self) -> None:
         with patch.object(self.runtime, "call_bridge", new=AsyncMock()) as call:
             with self.assertRaises(Exception) as denied:
@@ -271,6 +273,7 @@ class TelemetryLifetimeContractTest(unittest.TestCase):
 
 
 class TelemetryLifetimeForwardTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_object_at_result_is_forwarded_with_lifetime(self) -> None:
         app, runtime = server.build_app(
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
@@ -340,6 +343,7 @@ class InventoryGiveIdToolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("object_id", text)
                 self.assertNotIn("object_id_unavailable", text)
 
+    @slow_test
     async def test_errors_are_not_marked_unavailable(self) -> None:
         text = await self._give("hands", {"ok": False, "error": "hands_occupied"})
         self.assertIn("hands_occupied", text)

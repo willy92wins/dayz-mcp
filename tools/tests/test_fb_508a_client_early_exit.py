@@ -918,6 +918,7 @@ class RptAndLock508aTest(unittest.TestCase):
         for raw, expected in samples:
             self.assertEqual(_redact_diagnostic_text(raw), expected, raw)
 
+    @slow_test
     def test_rpt_over_16384_early_and_partial_dropped_and_bang_cut(self) -> None:
         created = _utc_epoch(CREATED)
         exited = _utc_epoch(EXITED)

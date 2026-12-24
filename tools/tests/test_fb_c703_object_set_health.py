@@ -78,6 +78,7 @@ from tests.enforce_subset_helpers import EnforceArray, EnforceString, fake_class
 from tests.fence_helpers import INST_SERVER, PID_SERVER, bind_both_peers, bound_queue
 from tests.mcp_helpers import _content_json
 from tests.player_move_helpers import _LogString
+from tests._tiers import slow_test
 
 
 COMMAND = "object_set_health"
@@ -437,6 +438,7 @@ class ObjectSetHealthToolTest(unittest.IsolatedAsyncioTestCase):
         call.assert_awaited_once_with(COMMAND, WIRE_SLOT_ZONE, "server", DEFAULT_TOOL_TIMEOUT_S)
         self.assertEqual(set(call.await_args.args[1]), {"object_id", "health01", "slot", "zone"})
 
+    @slow_test
     async def test_p1_empty_slot_is_not_sent(self) -> None:
         # P1 (mutant: the tool sending an empty slot)
         _result, call = await self._call(
@@ -1262,6 +1264,7 @@ class ObjectSetHealthDescriptionTest(unittest.IsolatedAsyncioTestCase):
             ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
         )
 
+    @slow_test
     async def test_the_description_is_the_d1_text(self) -> None:
         tool = self.app._tool_manager.get_tool(COMMAND)
         self.assertEqual(tool.description, f"{LEASE_TOOL_LINE} {D1_DESCRIPTION}")

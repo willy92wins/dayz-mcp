@@ -2381,6 +2381,7 @@ class ProcessLifecycleTest(unittest.TestCase):
         cached = self.lifecycle.box_occupancy()
         self.assertEqual(cached["runs"][0]["state"], "RUNNING_IDLE")
 
+    @slow_test
     def test_release_owner_serializes_with_lifecycle_operations(self) -> None:
         entered = threading.Event()
         original = self.store.release_owner

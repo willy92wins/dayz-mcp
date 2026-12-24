@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, patch
 
 from dayz_mcp import loopback, server
 from tests._addon_paths import addon_root
+from tests._tiers import slow_test
 
 
 MISSION = addon_root() / "scripts" / "5_Mission"
@@ -248,6 +249,7 @@ class PresenceFlagProducerTest(unittest.IsolatedAsyncioTestCase):
         )
         return command, args
 
+    @slow_test
     async def test_object_anim_sends_phase_set_only_beside_phase(self) -> None:
         for arguments in (
             {"object_id": 7, "source": "DoorsDriver"},

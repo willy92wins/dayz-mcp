@@ -20,6 +20,7 @@ from dayz_mcp import agent_loop, bridge_readiness, tool_pack
 from dayz_mcp.server import ServerConfig, build_app
 from dayz_mcp.effective_schema import resolve_effective_schemas
 from tests.camera_tool_helpers import _ToolCase
+from tests._tiers import slow_test
 
 REMOVED_TOOLS = frozenset(
     {
@@ -35,6 +36,7 @@ REMOVED_TOOLS = frozenset(
 )
 
 
+@slow_test
 class ToolSurfaceTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -126,6 +128,7 @@ class FoldedCommandCensusTest(unittest.TestCase):
 
 
 class ReplacementForwardingTest(_ToolCase):
+    @slow_test
     async def test_player_find_is_query_all_players_by_name(self) -> None:
         answer = {
             "ok": 1,
@@ -138,6 +141,7 @@ class ReplacementForwardingTest(_ToolCase):
         self.assertEqual(args[1], {})
         self.assertEqual(result["uid"], "76561198000000001")
 
+    @slow_test
     async def test_blank_player_name_is_refused_before_the_bridge(self) -> None:
         message = await self._refused("query_all_players", {"name": "   "})
         self.assertIn("name", message)
@@ -157,6 +161,7 @@ class ReplacementForwardingTest(_ToolCase):
         self.assertEqual(args[1]["op"], "to_hands")
         self.assertEqual(args[1]["uid"], "76561198000000001")
 
+    @slow_test
     async def test_hands_attach_is_inventory_move_item_zero(self) -> None:
         args, _result = await self._forwarded(
             "inventory_move",
@@ -191,6 +196,7 @@ class ReplacementForwardingTest(_ToolCase):
         )
         self.assertIn("item_object_id", message)
 
+    @slow_test
     async def test_camera_path_release_is_camera_path_play_release(self) -> None:
         args, _result = await self._forwarded(
             "camera_path_play",
@@ -218,6 +224,7 @@ class ReplacementForwardingTest(_ToolCase):
         )
         self.assertIn("bad_release_args", message)
 
+    @slow_test
     async def test_key_press_is_input_trigger_on_the_mission_entry(self) -> None:
         args, _result = await self._forwarded(
             "input_trigger",
@@ -272,6 +279,7 @@ class ReplacementForwardingTest(_ToolCase):
             with self.subTest(mode=mode):
                 await self._refused("camera_path_play", {"mode": mode, "command_id": 7})
 
+    @slow_test
     async def test_vehicle_release_rejects_each_drive_value(self) -> None:
         for field in ("throttle", "steer", "brake", "handbrake", "hold_ttl_s"):
             with self.subTest(field=field):

@@ -17,6 +17,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from dayz_mcp import playbook_tool
 from dayz_mcp.server import ServerConfig, build_app
 from tests._source_snapshot import source_of
+from tests._tiers import slow_test
 
 
 def _playbooks() -> Path:
@@ -504,6 +505,7 @@ class PlaybookRunExecuteTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(ctx.exception), "playbook_runner_missing")
             self.assertNotIn(tmp, str(ctx.exception))
 
+    @slow_test
     async def test_registered_tool_dispatches_and_does_not_hold_lock(self) -> None:
         app, _runtime = build_app(ServerConfig(log_sink=lambda _m: None))
         tool = app._tool_manager.get_tool("playbook_run")
@@ -520,6 +522,7 @@ class PlaybookRunExecuteTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Live", description)
         self.assertTrue(description.startswith("Requires a lease"))
 
+    @slow_test
     async def test_happy_path_uses_registered_tools_and_releases_lock(self) -> None:
         app, runtime = build_app(ServerConfig(log_sink=lambda _m: None))
         calls: list[tuple[str, dict, str]] = []
@@ -680,6 +683,7 @@ class AskRestartRunTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(runtime.tool_lock.locked())
         return result, enqueued, abandoned
 
+    @slow_test
     async def test_registered_ui_dialog_gets_the_confirm_and_yes_passes(self) -> None:
         result, enqueued, abandoned = await self._through_registered_ui_dialog(
             {"state": "completed", "choice": "yes", "elapsed_s": 3.0},
@@ -723,6 +727,7 @@ class AskRestartRunTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(enqueued), 1)
 
+    @slow_test
     async def test_out_of_range_timeout_shows_no_dialog(self) -> None:
         # The bridge would answer Yes; the request must be refused before it.
         result, enqueued, _abandoned = await self._through_registered_ui_dialog(

@@ -28,6 +28,7 @@ from dayz_mcp.effective_schema import resolve_effective_schemas
 from tests._addon_paths import addon_root
 from tests.enforce_subset_helpers import EnforceString, EnforceVector, method_body, translate
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 SCRIPTS = addon_root() / "scripts" / "5_Mission"
 BRIDGE = (SCRIPTS / "MCPBridge.c").read_text(encoding="utf-8")
@@ -641,6 +642,7 @@ class PublicAnswerTest(unittest.IsolatedAsyncioTestCase):
                     payloads.append(_content_json(await app.call_tool(tool, {**arguments, "timeout_s": 2.0})))
         return payloads
 
+    @slow_test
     async def test_object_inspect_passes_the_quantity_on_and_adds_none(self) -> None:
         inspect = {"type": "WaterBottle", "bounding_center": [], "has_bounding_center": False}
         new = {**inspect, "memory_points": [], "has_quantity": True, "quantity": 350.0, "quantity_max": 1000.0}
@@ -653,6 +655,7 @@ class PublicAnswerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(payload["inspect"], answer["inspect"])
                 self.assertNotIn("state", payload)
 
+    @slow_test
     async def test_query_player_state_passes_water_and_energy_on_and_adds_none(self) -> None:
         state = {"name": "Survivor", "pos": [4.0, 5.0, 6.0], "godmode": False}
         answers = [{"inspect": {}, "state": body} for body in ({**state, "water": 1234.5, "energy": 2345.5}, state)]

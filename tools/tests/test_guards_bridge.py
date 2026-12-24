@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import unittest
+from tests._tiers import slow_test
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "addon/scripts/5_Mission"
@@ -70,6 +71,7 @@ class BridgeGuardsTest(unittest.TestCase):
         self.assertLess(post.index('if (!m_Configured || !m_Ctx)'), post.index('new JsonSerializer'))
         self.assertNotIn('m_ResultDropLogged', _body(source, 'void OnTick(float timeslice)'))
 
+    @slow_test
     def test_g2_reserves_next_batch_and_accepted_work_without_dropping_results(self) -> None:
         source = _source('MCPBridge.c')
         cap = _constant(source, 'MAX_CALLBACK_REFS')
@@ -177,6 +179,7 @@ class BridgeGuardsTest(unittest.TestCase):
         self.assertNotIn('postedTerminal', context)
         self.assertNotIn('.reset();', context)
 
+    @slow_test
     def test_g6_client_admission_counts_inflight_and_jobs_not_just_the_queue(self) -> None:
         source = _source('MCPClientBridge.c')
         cap = _constant(source, 'MAX_CALLBACK_REFS')

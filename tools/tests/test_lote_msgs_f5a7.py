@@ -19,6 +19,7 @@ class LoteMsgsF5a7DescriptionsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.tools = {tool.name: tool for tool in await self.app.list_tools()}
 
+    @slow_test
     def test_vehicle_enter_client_authority_says_what_it_is_not(self) -> None:
         description = self.tools["vehicle_enter"].description or ""
         self.assertIn("engine_set", description)

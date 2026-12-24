@@ -20,6 +20,7 @@ import unittest
 
 from tests._addon_paths import addon_root
 from tests.enforce_subset_helpers import clean, method_body
+from tests._tiers import slow_test
 
 
 BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
@@ -312,6 +313,7 @@ class Fb9582FixtureWaitTest(unittest.TestCase):
     def test_fb_9582_a_car_not_ready_after_on_debug_spawn_waits_for_it(self) -> None:
         CONTRACT.assert_fixture_waits(self, self.source)
 
+    @slow_test
     def test_fb_9582_shapes_that_answer_too_early_or_change_the_world_fail(self) -> None:
         mutants = {
             # The dispatch posts its reply in the tick it calls OnDebugSpawn.

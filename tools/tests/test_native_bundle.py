@@ -33,6 +33,7 @@ from tests._bundle_paths import (
     requires_installed_steam,
 )
 from tests.native_bundle_helpers import write_loadable_bundle
+from tests._tiers import slow_test
 
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
@@ -1252,6 +1253,7 @@ class AddonTreeSteamDllTest(unittest.TestCase):
             self.assertFalse(held.exists())
             self.assertIsNotNone(pinned)
 
+    @slow_test
     def test_live_image_swap_during_the_query_does_not_pin(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

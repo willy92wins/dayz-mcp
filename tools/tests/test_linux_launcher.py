@@ -14,6 +14,7 @@ import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from tests._tiers import slow_test
 
 POSIX = os.name != "nt"
 
@@ -606,6 +607,7 @@ class SuperviseWorkerCancelMidReadTest(unittest.TestCase):
             sealed_policies=(), manifest_sha256="0" * 64, app_sha256="0" * 64, root=Path("/bundle")
         )
 
+    @slow_test
     def test_a_cancel_during_the_header_read_is_bounded_by_its_grace(self) -> None:
         cancel = threading.Event()
         result: dict[str, object] = {}
@@ -637,6 +639,7 @@ class SuperviseWorkerCancelMidReadTest(unittest.TestCase):
         [worker] = self.workers
         self.assertTrue(worker.killed)
 
+    @slow_test
     def test_launch_registered_linux_returns_after_a_cancel_mid_read(self) -> None:
         import asyncio
 

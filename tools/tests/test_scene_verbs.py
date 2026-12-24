@@ -49,6 +49,7 @@ from tests.enforce_subset_helpers import (
 )
 from tests.fence_helpers import INST_SERVER, PID_SERVER, bound_queue
 from tests.scene_helpers import SceneBridgeFixture, _Entity, _SCENE_METHODS
+from tests._tiers import slow_test
 
 
 BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
@@ -308,6 +309,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
             result = await self.app.call_tool("world_spawn", arguments)
         return calls, _content_json(result)
 
+    @slow_test
     def test_signatures(self) -> None:
         self.assertEqual(
             set(self.tools["world_spawn"].parameters["properties"]),
@@ -379,6 +381,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("object_delete with scene_id frees no room", server.SCENE_CAP_LINE)
         self.assertIn("keep counting toward the 2048 a scene holds", clear)
 
+    @slow_test
     async def test_world_spawn_sends_scene_id_only_when_one_is_named(self) -> None:
         args, _result = await self._forwarded(
             "world_spawn", {"type": "Barrel_Green", "pos": [1.0, 2.0, 3.0], "scene_id": "take_1"}
@@ -391,6 +394,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("scene_id", args[1])
 
+    @slow_test
     async def test_a_bad_scene_id_is_bad_args_naming_it_on_every_tool(self) -> None:
         calls = (
             ("world_spawn", {"type": "Barrel_Green", "pos": [1.0, 2.0, 3.0]}),
@@ -597,6 +601,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
         for reply in replies:
             self.assertEqual(_content_json(reply)["world_spawn_batch"]["status"], "ok")
 
+    @slow_test
     async def test_item_count_and_per_tick_bounds_refuse_before_anything_is_sent(self) -> None:
         for arguments, part in (
             ({"items": []}, "bad_args: items holds 0 items"),
@@ -651,6 +656,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
                 items = [ITEM, ITEM, ITEM, bad, ITEM]
                 self.assertIn(part, await self._refused("world_spawn", {"items": items, "per_tick": 1}))
 
+    @slow_test
     async def test_batch_reply_rows_carry_only_what_is_true_of_them(self) -> None:
         def answer(group: int, args: dict, first_id: int) -> dict:
             return {
@@ -679,6 +685,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    @slow_test
     def test_a_group_row_the_bridge_did_not_send_is_not_created(self) -> None:
         items = [dict(WIRE_ITEM), {**WIRE_ITEM, "type": "Other"}]
         rows = world_results._spawn_batch_group_rows(
@@ -720,6 +727,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
             result["scene_clear"], {"deleted": 2, "already_deleted": 1, "errors": 0, "error_ids": []}
         )
 
+    @slow_test
     def test_scene_shared_names_the_pair_that_blocked_it(self) -> None:
         wire = {
             "ok": 0,
@@ -742,6 +750,7 @@ class SceneToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(_bridge_error(wire, "world_spawn")), "scene_shared")
         self.assertEqual(str(_bridge_error({**wire, "error": "bad_args"}, "scene_clear")), "bad_args")
 
+    @slow_test
     async def test_scene_entities_rows_publish_deleted_as_a_bool(self) -> None:
         answer = {
             "ok": 1,
@@ -976,6 +985,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
     and arithmetic are the .c source's, against a fake engine."""
 
     # world_spawn_batch
+    @slow_test
     def test_a_command_creates_every_item_in_its_dispatch_and_answers_at_once(self) -> None:
         items = [
             self._item("Barrel_Green", (10.0, 2.0, 20.0)),
@@ -1027,6 +1037,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
         self.assertEqual([row.object_id for row in result.world_spawn_batch.items], [1000000003, 1000000004])
         self.assertIsNone(self._entries(""))
 
+    @slow_test
     def test_a_refused_command_creates_nothing(self) -> None:
         limit = self.ns["SPAWN_BATCH_PER_TICK_MAX"]
         bad_ypr = self._item("Barrel_Green", ypr=(0.0, float("nan"), 0.0))
@@ -1052,6 +1063,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
         _post_now, result = self._batch([self._item() for _ in range(limit)])
         self.assertEqual(result.world_spawn_batch.created, limit)
 
+    @slow_test
     def test_the_scene_cap_is_checked_where_the_group_is_created(self) -> None:
         cap = self.ns["SCENE_ENTRIES_MAX"]
         for index in range(cap - 3):
@@ -1070,6 +1082,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
         self.assertEqual(result.error.text, "scene_full")
         self.assertEqual(len(self.game.created), 3)
 
+    @slow_test
     def test_a_group_registers_every_object_it_creates(self) -> None:
         # More than four valid items: each created object is registered under
         # its row's id and type.
@@ -1089,6 +1102,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
         self.assertEqual([runtime.Get(row.object_id) for row in rows], objects)
 
     # world_spawn with a scene, through Dispatch's own branch
+    @slow_test
     def test_world_spawn_registers_its_own_object_under_its_scene(self) -> None:
         # Each object is registered once, under the scene its command named;
         # one with no scene_id is registered nowhere.
@@ -1110,6 +1124,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
         self.assertEqual(self.ns["m_Scenes"].Count(), 2)
         self.assertIs(self.ns["m_Jobs"].Get(5).subject, spawned[5])
 
+    @slow_test
     def test_world_spawn_registers_nothing_without_its_own_spawn_job(self) -> None:
         # No job for the id: the class is unknown, so nothing was created.
         post_now, result = self._world_spawn(8, "a", "NoSuchClass")
@@ -1127,6 +1142,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
         self.assertEqual(len(self.game.created), 1)
 
     # scene_clear
+    @slow_test
     def test_scene_clear_refuses_a_hierarchy_shared_with_another_scene(self) -> None:
         car = _Entity("CivilianSedan")
         battery = _Entity("CarBattery", holder=car)
@@ -1162,6 +1178,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
         self.assertEqual(self.ns["m_Jobs"].Count(), 0)
         self.assertIn("scene clear refused scene_shared carrier_id=1000000000 carried_id=1000000001", self.logs)
 
+    @slow_test
     def test_scene_clear_deletes_a_holder_and_reads_back_what_it_holds(self) -> None:
         car = _Entity("CivilianSedan")
         battery = _Entity("CarBattery", holder=car)
@@ -1197,6 +1214,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
         self.assertEqual(self.ns["m_Jobs"].Count(), 0)
         self.assertEqual([entry.obj for entry in self._entries("a")], [None, None, None, None])
 
+    @slow_test
     def test_a_seated_object_is_deleted_through_its_own_entry(self) -> None:
         # The bridge first requests every occupant's exit. A seat is not an
         # inventory hold: the registered survivor still gets its own delete.
@@ -1231,6 +1249,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
         report = self.posted[0].scene_clear
         self.assertEqual((report.deleted, report.already_deleted, report.errors), (4, 0, 0))
 
+    @slow_test
     def test_unregistered_objects_follow_their_carrier(self) -> None:
         hands = _Entity("SurvivorM_Mirek")
         held = _Entity("Barrel_Green", holder=hands)
@@ -1248,6 +1267,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
         # with the car, as object_delete leaves it.
         self.assertEqual(self.game.deleted, [held, car, static])
 
+    @slow_test
     def test_a_live_reference_keeps_the_clear_job_waiting_until_its_deadline(self) -> None:
         stays = _Entity("Barrel_Green")
         goes = _Entity("Barrel_Green")
@@ -1273,6 +1293,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
         self.assertEqual(list(report.error_ids), [1000000000])
         self.assertEqual(self.ns["m_Jobs"].Count(), 0)
 
+    @slow_test
     def test_an_unknown_or_emptied_scene_answers_at_once(self) -> None:
         post_now, result = self._clear("nobody")
         self.assertEqual((post_now, result.ok), (True, True))
@@ -1287,6 +1308,7 @@ class SceneBridgeExecutionTest(SceneBridgeFixture, unittest.TestCase):
         _post_now, result = self._clear("a b")
         self.assertEqual((result.ok, result.error.text), (False, "bad_args"))
 
+    @slow_test
     def test_scene_entities_reads_live_and_deleted_rows(self) -> None:
         live = _Entity("Barrel_Green", (5.0, 6.0, 7.0))
         gone = _Entity("CarBattery")
@@ -1432,6 +1454,7 @@ class SceneMessageContractTest(unittest.TestCase):
         cls.bridge = BRIDGE.read_text(encoding="utf-8")
         cls.messages = MESSAGES.read_text(encoding="utf-8")
 
+    @slow_test
     def test_every_member_the_scene_code_uses_is_declared_with_the_type_it_needs(self) -> None:
         used = _scene_member_uses(self.bridge, self.messages)
         self.assertEqual(sorted(used), sorted(_SCENE_MEMBER_TYPES))
@@ -1439,6 +1462,7 @@ class SceneMessageContractTest(unittest.TestCase):
             with self.subTest(member=".".join(key)):
                 self.assertEqual(used[key], kind)
 
+    @slow_test
     def test_the_collector_sees_a_missing_member(self) -> None:
         # Negative control: a body that reads a member MCPSpawnBatchRow lacks.
         broken = self.bridge.replace("row.object_id = m_NextBatchObjectId;", "row.object_ref = m_NextBatchObjectId;")

@@ -17,6 +17,7 @@ import tempfile
 import uuid
 import unittest
 from pathlib import Path
+from tests._tiers import slow_test
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
 PACK_PS1 = TOOLS_DIR / "pack-addon.ps1"
@@ -199,6 +200,7 @@ class PackAddonTempFolderTest(unittest.TestCase):
         self.assertEqual(listed[0][5:], temps[0])
         return temps[0]
 
+    @slow_test
     def test_two_builds_get_distinct_empty_temp_folders(self) -> None:
         seen: list[str] = []
         for _ in range(2):
@@ -224,6 +226,7 @@ class PackAddonTempFolderTest(unittest.TestCase):
             seen.append(temp)
         self.assertNotEqual(seen[0], seen[1])
 
+    @slow_test
     def test_failed_builder_still_removes_temp_folder(self) -> None:
         completed = self._run_pack("fail")
         output = completed.stdout + completed.stderr
@@ -232,6 +235,7 @@ class PackAddonTempFolderTest(unittest.TestCase):
         temp = self._temp_from_logs()
         self.assertFalse(Path(temp).exists(), temp)
 
+    @slow_test
     def test_stage_only_does_not_create_the_temp_folder(self) -> None:
         completed = self._run_pack("ok", stage_only=True)
         self.assertEqual(
@@ -240,6 +244,7 @@ class PackAddonTempFolderTest(unittest.TestCase):
         )
         self.assertEqual(list(self.ps_temp.iterdir()), [])
 
+    @slow_test
     def test_clear_still_passes_clear(self) -> None:
         completed = self._run_pack("ok", clear=True)
         self.assertEqual(
@@ -252,6 +257,7 @@ class PackAddonTempFolderTest(unittest.TestCase):
         self.assertFalse(Path(temp).exists(), temp)
 
 
+    @slow_test
     def test_failed_delivery_keeps_the_built_pbo(self) -> None:
         stale = b"stale-destination\n"
         fresh = b"fresh-build\n"

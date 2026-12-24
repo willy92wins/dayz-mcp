@@ -28,6 +28,7 @@ from dayz_mcp.server import (
     build_app,
 )
 from tests._addon_paths import addon_root
+from tests._tiers import slow_test
 
 
 COMMAND = "chat_read"
@@ -1586,6 +1587,7 @@ class ChatReadEnforceContractTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "seq > marker"):
             verify_read_drops_unbounded(bounded_drops)
 
+    @slow_test
     def test_payload_byte_bounds_drop_utf8_caps_and_line_byte_guard(self) -> None:
         verify_payload_bound_constants(self.chat_log_src)
         verify_record_line_utf8_caps(self.chat_log_src)
@@ -2441,6 +2443,7 @@ class ChatReadToolTest(unittest.IsolatedAsyncioTestCase):
             (False, "bad_args"),
         )
 
+    @slow_test
     async def test_rejects_out_of_range_booleans_nulls_and_unknown_arguments(self) -> None:
         bad_payloads: tuple[dict[str, Any], ...] = (
             {"marker": -1},

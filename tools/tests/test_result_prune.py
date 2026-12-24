@@ -18,6 +18,7 @@ from dayz_mcp.result_prune import (
     prune_unfilled_fields,
 )
 from tests._addon_paths import addon_root
+from tests._tiers import slow_test
 
 # Every command the prune can see: call_bridge sends these names.
 ALL_COMMANDS = (
@@ -538,6 +539,7 @@ class GenericScalarOwnershipTest(unittest.TestCase):
 class PruneResultPathTest(unittest.IsolatedAsyncioTestCase):
     """The four call_bridge result paths all prune before the caller sees the dict."""
 
+    @slow_test
     async def test_embedded_wait_and_probe_drop_unrelated_click_defaults(self) -> None:
         from types import SimpleNamespace
 

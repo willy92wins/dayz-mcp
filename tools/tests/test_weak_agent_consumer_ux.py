@@ -21,6 +21,7 @@ from dayz_mcp.server import ServerConfig, build_app
 from tests.fence_helpers import announced_capabilities
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 LOW_LEVEL_TOOLS = (
@@ -30,6 +31,7 @@ LOW_LEVEL_TOOLS = (
 
 
 class WeakAgentCatalogTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_session_catalog_marks_low_level_without_alias(self) -> None:
         app, _runtime = build_app(ServerConfig(log_sink=lambda _m: None))
         tools = {tool.name: tool for tool in await app.list_tools()}
@@ -78,6 +80,7 @@ class WeakAgentCatalogTest(unittest.IsolatedAsyncioTestCase):
                 f"{name}={first!r}",
             )
 
+    @slow_test
     async def test_playbook_run_unknown_name_is_bad_args(self) -> None:
         app, _runtime = build_app(ServerConfig(log_sink=lambda _m: None))
         with self.assertRaises(Exception) as ctx:
@@ -86,6 +89,7 @@ class WeakAgentCatalogTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bad_args: name", message)
         self.assertIn("not_in_dictionary", message)
 
+    @slow_test
     def test_fastmcp_instructions_name_the_junior_flow(self) -> None:
         app, _runtime = build_app(ServerConfig(log_sink=lambda _m: None))
         text = app.instructions or ""

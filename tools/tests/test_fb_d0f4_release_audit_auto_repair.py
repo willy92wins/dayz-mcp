@@ -56,6 +56,7 @@ from tests.fault_repair_helpers import (
     _empty_box,
     _grant_fault_marker,
 )
+from tests._tiers import slow_test
 
 RELEASE_FAULT_ID = "fault-release-1"
 
@@ -790,6 +791,7 @@ class ReleaseNextStepTests(unittest.TestCase):
 class ReleaseCleanupTerminalTests(unittest.TestCase):
     """P1-1: a release is repaired unattended only with durable terminal cleanup."""
 
+    @slow_test
     def test_a_timed_out_cleanup_with_a_failed_audit_is_not_repaired(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             gate = threading.Event()

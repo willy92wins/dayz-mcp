@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 from tests._addon_paths import addon_root
 from dayz_mcp import loopback, server
 from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_lease
+from tests._tiers import slow_test
 
 
 COMMAND = "object_inspect"
@@ -97,6 +98,7 @@ class ObjectInspectEnforceContractTest(unittest.TestCase):
 
 
 class ObjectInspectAppToolTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_missing_target_names_both_legal_forms_without_empty_echo(self) -> None:
         app, _runtime = server.build_app(
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)

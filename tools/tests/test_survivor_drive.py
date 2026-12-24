@@ -35,6 +35,7 @@ from tests.enforce_subset_helpers import (
 )
 from tests.fence_helpers import INST_SERVER, PID_SERVER, bound_queue
 from tests.lease_helpers import SequentialIds
+from tests._tiers import slow_test
 
 
 COMMAND = "survivor_drive"
@@ -237,6 +238,7 @@ class SurvivorDriveToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("additionalProperties", parameters)
         self.assertIn(TOOL, server._VARIANT_ARGUMENTS)
 
+    @slow_test
     def test_lease_verb_and_not_read_only(self) -> None:
         self.assertTrue(command_requires_lease(COMMAND))
         self.assertNotIn(COMMAND, READ_ONLY_COMMANDS)
@@ -255,6 +257,7 @@ class SurvivorDriveToolTest(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIn(code, self.tool.description)
 
+    @slow_test
     def test_both_descriptions_say_a_driven_survivor_refuses_bot_start(self) -> None:
         self.assertIn(
             "While driven, the survivor refuses bot op='start' the same way (drive_busy) until mode='release'.",
@@ -325,6 +328,7 @@ class SurvivorDriveToolTest(unittest.IsolatedAsyncioTestCase):
         args = await self._forwarded({"object_id": 7, "mode": "release", "timeout_s": 4.0})
         self.assertEqual(args[3], 4.0)
 
+    @slow_test
     async def test_bad_args_never_reach_the_bridge(self) -> None:
         nan = math.nan
         for arguments, part in (
@@ -371,6 +375,7 @@ class SurvivorDriveToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(arguments=arguments):
                 self.assertIn(part, await self._refused(arguments))
 
+    @slow_test
     async def test_the_answer_is_the_bridge_reply(self) -> None:
         with patch.object(
             self.runtime,
@@ -1631,6 +1636,7 @@ class SurvivorDriveModelTest(unittest.TestCase):
         self.assertEqual(self.model.registry(), [])
         self.assertIsNone(first.controller.driving())
 
+    @slow_test
     def test_each_refusal_of_the_drive_handler_changes_nothing(self) -> None:
         def stale(model: _HandlerModel) -> None:
             model.objects[7] = None

@@ -278,6 +278,7 @@ class ClientAcquireWaitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(clock.now, end)
                 self.assertEqual(clock.blocking, [])
 
+    @slow_test
     async def test_the_quota_pause_follows_the_retry_rule(self) -> None:
         # max_wait_s=None has no deadline, so nothing cuts the pause either.
         for max_wait_s in (64.0, None):
@@ -608,6 +609,7 @@ class ClientAcquireWaitTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertEqual(operations["cancel"], operations["enqueue"])
 
+    @slow_test
     async def test_fastmcp_schema_hides_context_and_registers_cancel(self) -> None:
         config = ServerConfig(
             mode="client", key="test-key", port=12345, auto_spawn_daemon=False
@@ -634,6 +636,7 @@ class ClientAcquireWaitTests(unittest.IsolatedAsyncioTestCase):
             {"op", "purpose", "ticket", "timeout_s", "priority", "priority_reason"},
         )
 
+    @slow_test
     async def test_public_acquire_wait_forwards_none_and_any_positive_finite_value(
         self,
     ) -> None:

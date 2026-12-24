@@ -154,6 +154,7 @@ class ClaudeFullCatalogTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(any("outputSchema" in tool for tool in claude.values()))
 
+    @slow_test
     async def test_the_claude_flag_is_still_accepted(self) -> None:
         base = [
             "--client", "--keyfile", "k", "--tool-pack", "full",
@@ -164,6 +165,7 @@ class ClaudeFullCatalogTest(unittest.IsolatedAsyncioTestCase):
                 app, _ = _listing_app(parse_args(argv))
                 self.assertIn("world_spawn", _names(await app.list_tools()))
 
+    @slow_test
     async def test_other_platforms_keep_the_compact_default_and_the_opt_out(self) -> None:
         for platform in ("codex", "unknown"):
             with self.subTest(platform=platform):
@@ -309,6 +311,7 @@ class CatalogChangeNoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(acquired.isError, acquired.content)
         self.assertEqual(runtime.active_lease_token, daemon.token)
 
+    @slow_test
     async def test_acquire_and_release_each_announce_the_flip(self) -> None:
         app, runtime, daemon = self._app()
         async with _recording_session(app) as (session, changed):
@@ -329,6 +332,7 @@ class CatalogChangeNoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("world_spawn", during)
         self.assertEqual(after, before)
 
+    @slow_test
     async def test_a_heartbeat_that_finds_the_lease_expired_announces_the_flip(
         self,
     ) -> None:
@@ -347,6 +351,7 @@ class CatalogChangeNoticeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(changed), 2)
             self.assertNotIn("world_spawn", await _listed(session))
 
+    @slow_test
     async def test_a_verb_that_finds_the_lease_lost_announces_the_flip(self) -> None:
         for code in ("lease_expired", "lease_invalid"):
             with self.subTest(code=code):
@@ -364,6 +369,7 @@ class CatalogChangeNoticeTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(runtime.active_lease_token)
                     self.assertEqual(len(changed), 2)
 
+    @slow_test
     async def test_a_status_that_no_longer_shows_the_lease_announces_the_flip(
         self,
     ) -> None:
@@ -385,6 +391,7 @@ class CatalogChangeNoticeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(changed), 2)
             self.assertNotIn("world_spawn", await _listed(session))
 
+    @slow_test
     async def test_a_grant_while_the_release_notice_is_in_flight_is_announced(
         self,
     ) -> None:
@@ -435,6 +442,7 @@ class CatalogChangeNoticeTest(unittest.IsolatedAsyncioTestCase):
             await session.call_tool("session_release", {"lease_token": daemon.token})
             self.assertEqual(len(changed), 4)
 
+    @slow_test
     async def test_a_call_that_leaves_the_catalog_as_it_was_announces_nothing(
         self,
     ) -> None:
@@ -453,6 +461,7 @@ class CatalogChangeNoticeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(runtime.active_lease_token, daemon.token)
             self.assertEqual(len(changed), 1)
 
+    @slow_test
     async def test_the_full_catalog_platform_is_never_told_about_a_flip(self) -> None:
         app, runtime, daemon = self._app(platform="claude")
         async with _recording_session(app) as (session, changed):
@@ -464,6 +473,7 @@ class CatalogChangeNoticeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await _listed(session), full)
         self.assertIn("world_spawn", full)
 
+    @slow_test
     async def test_a_failed_notification_does_not_fail_the_call_and_is_retried(
         self,
     ) -> None:
@@ -736,6 +746,7 @@ class LeaseFreeReadsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reads - registered, set())
         self.assertEqual(reads - listed, set())
 
+    @slow_test
     async def test_no_tool_that_fronts_a_mutating_command_is_listed(self) -> None:
         app, _runtime = _listing_app(_client_config(client_platform="codex"))
         mutating = _mutating_bridge_tools()
@@ -832,6 +843,7 @@ class CompactDescriptionTest(unittest.IsolatedAsyncioTestCase):
                         f"cut inside a word before {following!r}",
                     )
 
+    @slow_test
     async def test_pipeline_feedback_keeps_the_whole_kind_list(self) -> None:
         # The cut seen live: "kind must be bug | request | find…".
         app, _runtime = _listing_app(_client_config(client_platform="codex"))
@@ -848,6 +860,7 @@ class CompactDescriptionTest(unittest.IsolatedAsyncioTestCase):
 class HiddenToolsStayCallableTest(unittest.IsolatedAsyncioTestCase):
     """b753: the lease gate is the boundary, not the listing."""
 
+    @slow_test
     async def test_a_hidden_read_tool_called_by_name_returns_its_result(self) -> None:
         config = _client_config(
             key="test-key", client_platform="codex", auto_spawn_daemon=False

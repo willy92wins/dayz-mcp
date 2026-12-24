@@ -22,6 +22,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from tests._tiers import slow_test
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
 PACK_PS1 = TOOLS_DIR / "pack-addon.ps1"
@@ -152,6 +153,7 @@ class PackAddonToolsDirectoryTest(unittest.TestCase):
             errors="replace", timeout=_TIMEOUT_S, env=env,
         )
 
+    @slow_test
     def test_tools_directory_arg_reaches_addonbuilder(self) -> None:
         for use_env in (False, True):
             with self.subTest(via_env=use_env):
@@ -165,6 +167,7 @@ class PackAddonToolsDirectoryTest(unittest.TestCase):
                 argv = self.log.read_text(encoding="utf-8").splitlines()
                 self.assertIn(f"-toolsDirectory={self.tools_root}", argv)
 
+    @slow_test
     def test_unknown_tools_path_is_named_not_generic_missing(self) -> None:
         completed = self._run_pack("unknown", use_env=False)
         output = completed.stdout + completed.stderr

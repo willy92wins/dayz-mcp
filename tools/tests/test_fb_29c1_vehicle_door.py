@@ -28,6 +28,7 @@ from dayz_mcp.server import (
 from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_lease
 from tests._addon_paths import addon_root
 from tests.bridge_client_capabilities_helpers import dispatch_census
+from tests._tiers import slow_test
 
 
 COMMAND = "vehicle_door"
@@ -677,6 +678,7 @@ class VehicleDoorToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(pulse)
         self.assertEqual(int(pulse.group(1)), 1000)
 
+    @slow_test
     async def test_description_names_every_error_the_bridge_can_return(self) -> None:
         # #156 R1 F5: read from the Enforce source, so a new refusal there fails
         # here until the description names it.
@@ -748,6 +750,7 @@ class VehicleDoorToolTest(unittest.IsolatedAsyncioTestCase):
                 (True, None),
             )
 
+    @slow_test
     async def test_bad_arguments_raise_before_the_bridge(self) -> None:
         cases = (
             {"object_id": 7, "source": "DoorsDriver"},
@@ -776,6 +779,7 @@ class VehicleDoorToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(_tool_error_text(raised.exception).startswith("bad_args: source"))
         call.assert_not_awaited()
 
+    @slow_test
     async def test_object_anim_points_car_doors_at_vehicle_door(self) -> None:
         description = await self._description("object_anim")
         self.assertIn("For a car door, use vehicle_door.", description)
@@ -783,6 +787,7 @@ class VehicleDoorToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(sentence=sentence):
                 self.assertIn(sentence, description)
 
+    @slow_test
     async def test_door_missing_reaches_the_caller_with_the_empty_slot(self) -> None:
         # Only the ToolError message crosses the MCP wire, so the slot the
         # bridge filled before refusing rides in it (like fixture_not_ready).

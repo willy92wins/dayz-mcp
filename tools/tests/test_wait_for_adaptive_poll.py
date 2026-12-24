@@ -55,6 +55,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import dayz_test_tool, server
 from tests.wait_for_helpers import PinnedClosePolicy, _ExactWaitClock
+from tests._tiers import slow_test
 
 # The tool's default poll_interval_s.
 POLL_S = 2.0
@@ -503,6 +504,7 @@ class LogMatchesLooksBetweenChecksTest(
         self.assertEqual(result.get("last_error"), "log_paths_timeout")
         self.assertAlmostEqual(result["elapsed_s"], TIMEOUT_S, delta=FLOAT_SLACK)
 
+    @slow_test
     async def test_a_look_that_hangs_ends_with_the_call(self) -> None:
         for timeout_s in HUNG_TIMEOUTS_S:
             looked, result = await self._wait_with_a_hung_look(timeout_s)
@@ -559,6 +561,7 @@ class LogMatchesLooksBetweenChecksTest(
             )
         return in_a_look.is_set(), result
 
+    @slow_test
     async def test_cancelling_the_call_during_a_look_ends_it(self) -> None:
         # Real clock: the look has to be in flight when the cancel comes. The
         # next regular check is due after the deadline, so it is a look.
@@ -1017,6 +1020,7 @@ class FileMatchesLooksBetweenRenewalsTest(_ServerLoopCase):
             f"the file that came back at 0.5 s was found at {result['elapsed_s']} s",
         )
 
+    @slow_test
     async def test_a_look_that_hangs_ends_with_the_call(self) -> None:
         self.file.write_text("idle\n", encoding="utf-8")
         for timeout_s in HUNG_TIMEOUTS_S:
@@ -1072,6 +1076,7 @@ class FileMatchesLooksBetweenRenewalsTest(_ServerLoopCase):
             )
         return in_a_look.is_set(), result
 
+    @slow_test
     async def test_cancelling_the_call_during_a_look_ends_it(self) -> None:
         # Real clock: the look has to be in flight when the cancel comes. The
         # next regular check is due after the deadline, so it is a look.

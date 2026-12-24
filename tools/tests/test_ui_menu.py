@@ -1508,6 +1508,7 @@ class UiMenuToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(MENU_COMMAND, server._VARIANT_ARGUMENTS)
         self.assertNotIn(MAP_COMMAND, server._CLOSED_SCHEMA_TOOLS)
 
+    @slow_test
     async def test_ui_menu_set_forwards_open_and_close(self) -> None:
         for open_value in (True, False):
             with self.subTest(open=open_value):
@@ -2088,6 +2089,7 @@ class UiMenuExecutedTest(unittest.TestCase):
         self.assertEqual(reply.menu_id_after, -1)
 
     # -- DispatchUiMenuSet, executed over its branches -------------------
+    @slow_test
     def test_ui_menu_dispatch_branches_executed(self) -> None:
         # bad_args: unknown menu and missing args, before any game check.
         for args in (_exec_args(menu="inventory"), None):
@@ -2127,6 +2129,7 @@ class UiMenuExecutedTest(unittest.TestCase):
         self.assertEqual(_txt(result.error), "no_mission")
         self.assertEqual(self.world.logs, ["ui_menu_set ok=0 error=no_mission"])
 
+    @slow_test
     def test_ui_menu_open_close_and_busy_executed(self) -> None:
         # Open, immediate: EnterScriptedMenu, both input states, mark.
         returned, result = self._menu_dispatch(_exec_args(open_value=True))
@@ -2186,6 +2189,7 @@ class UiMenuExecutedTest(unittest.TestCase):
             ["ui_menu_set menu=map before=-1 after=-1 ok=1 removed=none"],
         )
 
+    @slow_test
     def test_ui_menu_close_variants_executed(self) -> None:
         def closed_world(close_mode="effective", clears=None, marked=True):
             world = _exec_model(self.source, self.messages)
@@ -2253,6 +2257,7 @@ class UiMenuExecutedTest(unittest.TestCase):
         self.assertIs(world.ns["m_MCPMapMenu"], foreign_mark)
         self.assertTrue(world.logs[0].endswith("removed=none"), world.logs)
 
+    @slow_test
     def test_ui_menu_deferred_read_and_post_executed(self) -> None:
         # Deferred open: dispatch queues the one-tick job with every
         # field; Process waits for the next tick; Post reads success.
@@ -2425,6 +2430,7 @@ class UiMenuExecutedTest(unittest.TestCase):
         )
 
     # -- DispatchUiMapSet, executed over its branches --------------------
+    @slow_test
     def test_ui_map_dispatch_branches_executed(self) -> None:
         # +inf is not bad_args at the bridge: the real IsFiniteFloat only
         # rejects NaN. Its cases are in
@@ -2536,6 +2542,7 @@ class UiMenuExecutedTest(unittest.TestCase):
         self.assertEqual(world.runner.jobs, [])
         self.assertEqual(world.logs, ["ui_map_set ok=1 class=MapMenu"])
 
+    @slow_test
     def test_r11_ui_map_nonfinite_bridge_behaviour_executed(self) -> None:
         # The Python ingress rejects +inf before the bridge (see
         # test_ui_map_set_bad_args_never_reach_the_bridge), so these cases
@@ -2611,6 +2618,7 @@ class UiMenuExecutedTest(unittest.TestCase):
                 self.assertEqual(widget.set_pos_calls, [])
                 self.assertEqual(world.runner.jobs, [])
 
+    @slow_test
     def test_r11_old_isfinite_substitution_fails_on_inf(self) -> None:
         # Negative control: putting the old math.isfinite substitution
         # back (in memory only) must make the +inf open cases above
@@ -2633,6 +2641,7 @@ class UiMenuExecutedTest(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     assert_open(mutant)
 
+    @slow_test
     def test_ui_map_set_and_deferred_executed(self) -> None:
         # Scale only, immediate: SetScale called, SetMapPos not, the
         # before read is the widget's previous scale and centre.
@@ -2802,6 +2811,7 @@ class UiMenuExecutedTest(unittest.TestCase):
         self.assertIsNone(menu_out)
 
     # -- Lease-close stop / maintain guards, executed --------------------
+    @slow_test
     def test_lease_stop_and_maintain_guards_executed(self) -> None:
         # No mission and no UI manager: the tool's map is not closed
         # and the mark stays, without crashing.
@@ -2842,6 +2852,7 @@ class UiMenuExecutedTest(unittest.TestCase):
         self.assertIsNone(world.ns["m_MCPMapMenu"])
 
     # -- Round 10: single-line deletions the text contracts cannot see --
+    @slow_test
     def test_r10_idempotent_read_and_ok_executed(self) -> None:
         # Dispatch:8888/8890: the already-in-state branch fills the reply
         # and sets ok itself. The result starts ok=False here, so a
@@ -2888,6 +2899,7 @@ class UiMenuExecutedTest(unittest.TestCase):
             ["ui_menu_set menu=map before=-1 after=-1 ok=1 removed=none"],
         )
 
+    @slow_test
     def test_r10_immediate_success_ok_executed(self) -> None:
         # Dispatch:8973 and DispatchUiMapSet:9306: result.ok on the
         # immediate success paths, again starting from ok=False.
@@ -2911,6 +2923,7 @@ class UiMenuExecutedTest(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertAlmostEqual(result.ui_map.scale_after, 0.5)
 
+    @slow_test
     def test_r10_fill_read_open_after_guard_executed(self) -> None:
         # FillUiMenuRead:8794: class_name is read only when open_after.
         # Open: a stale class is replaced by the FindMenu class.
@@ -2934,6 +2947,7 @@ class UiMenuExecutedTest(unittest.TestCase):
         self.assertEqual(_txt(reply.class_name), "")
         self.assertEqual(reply.menu_id_after, MENU_MAP_ID)
 
+    @slow_test
     def test_r10_map_job_reply_and_post_fields_executed(self) -> None:
         # Dispatch:9284: the queued job carries the reply, with the
         # before read, not a null or a fresh reply made later.
@@ -3017,6 +3031,7 @@ class UiMenuExecutedTest(unittest.TestCase):
         self.assertEqual(_txt(posted.ui_map.class_name), "StaleMenu")
         self.assertEqual(world.logs[-1], "ui_map_set ok=1 class=StaleMenu")
 
+    @slow_test
     def test_r10_lease_stop_foreign_instance_executed(self) -> None:
         # StopLeaseCloseMap:10530: the return on a foreign instance.
         # The mark names another instance than FindMenu returns, so
@@ -3344,6 +3359,7 @@ class UiMenuRunnerExecutedTest(unittest.TestCase):
         )
         self.assertEqual(model.jobs.Count(), 0)
 
+    @slow_test
     def test_open_keeps_the_one_tick_read_through_the_runner(self) -> None:
         # (c) Appears on tick 1: ok on tick 1. Appears only on tick 3:
         # still ui_menu_not_opened on tick 1 (the one-tick open, kept).

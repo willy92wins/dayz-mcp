@@ -147,6 +147,7 @@ class PlaybookReloadTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(server._SERVER_SOURCES, self.watch)
         self.assertEqual(self.watch._hashes, self.boot_hashes)
 
+    @slow_test
     async def test_allowlist_rejects_all_other_targets_before_loading(self):
         with patch.object(adapter, "_load_runner_locked", side_effect=AssertionError("must not load")):
             for target in ("runner", "dayz_mcp.server", "dayz_mcp.playbook_tool",
@@ -280,6 +281,7 @@ class PlaybookReloadTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("SyntaxError", result.content[0].text)
         self.assert_preserved()
 
+    @slow_test
     async def test_missing_source_preserves_old_runner_and_reports_unknown(self):
         self.path.unlink()
         result = await self.reload()

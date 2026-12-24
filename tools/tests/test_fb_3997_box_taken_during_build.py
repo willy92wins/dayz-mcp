@@ -846,6 +846,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
     def _queue_empty(self) -> bool:
         return self.box.coordinator.box_queue_public() == []
 
+    @slow_test
     async def test_without_on_busy_the_answer_names_the_holder_and_the_fifo(
         self,
     ) -> None:
@@ -884,6 +885,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("box_requeued", payload)
 
+    @slow_test
     async def test_a_claim_without_a_run_yet_is_named_by_its_session(self) -> None:
         # The incident's timing: the refusal is read before the claimant's
         # own launch registered its run.
@@ -899,6 +901,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["occupied_by_session"], "a4317999-9c5")
         self.assertEqual(payload["queue_offer"]["waiters"], 1)
 
+    @slow_test
     async def test_without_a_build_the_reason_says_before_launch(self) -> None:
         async def execute(attempt: int) -> dict[str, object]:
             self._take_box()
@@ -913,6 +916,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
             {"tool": "dayz_test_run", "same_args": True, "on_busy": "queue"},
         )
 
+    @slow_test
     async def test_clean_without_build_reports_box_taken_before_launch(self) -> None:
         async def execute(attempt: int) -> dict[str, object]:
             self._take_box()
@@ -927,6 +931,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
             {"tool": "dayz_test_run", "same_args": True, "on_busy": "queue"},
         )
 
+    @slow_test
     async def test_a_box_already_claimed_when_the_call_starts_keeps_its_answer(
         self,
     ) -> None:
@@ -993,6 +998,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.box.done), 2)
         self.assertTrue(self._queue_empty())
 
+    @slow_test
     async def test_queue_does_not_wait_again_once_the_budget_is_spent(self) -> None:
         async def execute(attempt: int) -> dict[str, object]:
             await asyncio.sleep(0.02)  # the build outlasts wait_for_box_s
@@ -1010,6 +1016,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("box_requeued", payload)
         self.assertTrue(self._queue_empty())
 
+    @slow_test
     async def test_a_refusal_no_holder_explains_stays_plain_and_is_not_requeued(
         self,
     ) -> None:
@@ -1033,6 +1040,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("box_requeued", payload)
         self.assertTrue(self._queue_empty())
 
+    @slow_test
     async def test_a_port_refusal_with_the_box_free_before_and_after_is_plain(
         self,
     ) -> None:
@@ -1098,6 +1106,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("box_requeued", payload)
                 self.assertTrue(self._queue_empty())
 
+    @slow_test
     async def test_a_slow_release_does_not_stretch_the_wait_budget(self) -> None:
         clock = Clock()
         clock.now = 1000.0
@@ -1180,6 +1189,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self._queue_empty())
         self.assertEqual(self.box.coordinator.box_claim_public()["claimed"], False)
 
+    @slow_test
     async def test_a_late_second_join_reply_cannot_launch_past_the_budget(
         self,
     ) -> None:
@@ -1187,11 +1197,13 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
             await self._requeue_with_a_late_reply(late="join")
         )
 
+    @slow_test
     async def test_a_late_claim_reply_cannot_launch_past_the_budget(self) -> None:
         self._assert_the_proven_refusal(
             await self._requeue_with_a_late_reply(late="claim")
         )
 
+    @slow_test
     async def test_queue_without_contention_launches_once_with_its_build(self) -> None:
         async def execute(attempt: int) -> dict[str, object]:
             return _launched()
@@ -1227,6 +1239,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["occupied_by_session"], "a4317999-9c5")
         self.assertTrue(self._queue_empty())
 
+    @slow_test
     async def test_the_description_says_what_a_lost_box_does(self) -> None:
         description = self.app._tool_manager.get_tool("dayz_test_run").description
         for phrase in (

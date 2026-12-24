@@ -58,6 +58,7 @@ from tests.process_lifecycle_helpers import (
     snapshot,
 )
 from tests.steam_helpers import FakeSteamGate
+from tests._tiers import slow_test
 
 
 GENERATION = "gen-now"
@@ -908,6 +909,7 @@ class IdleWardenTest(unittest.TestCase):
         self.assertEqual(self.guard.terminate_calls, [])
         self.assertNotEqual(self.store.get("run-x").state, "EXITED")
 
+    @slow_test
     def test_reap_that_crosses_the_deadline_does_not_start_another(self) -> None:
         """A clock jump inside reap does not authorize a reap past EXIT_WAIT_S."""
 
@@ -1888,6 +1890,7 @@ class IdleWardenTest(unittest.TestCase):
         self.assertEqual(thread.name, "dayz-mcp-idle-warden")
         self.assertTrue(thread.daemon)
 
+    @slow_test
     def test_install_retries_release_while_stop_is_set(self) -> None:
         self.abandon()
         self.enable()
@@ -2596,6 +2599,7 @@ class ZeroPlayersCountdownTests(_NoPlayersBase):
         self.assertEqual(self.h.guard.terminate_calls, [])
         self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
 
+    @slow_test
     def test_human_input_while_the_guard_reads_the_pin_aborts_before_wm_close(
         self,
     ) -> None:

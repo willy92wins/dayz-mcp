@@ -22,6 +22,7 @@ from dayz_mcp import bridge_errors, bridge_readiness, core, daemon as daemon_mod
 from dayz_mcp.process_lifecycle import RUN_STATES, RunManifestStore, RunRecord
 
 from tests.opt_in_helpers import IDENTITY, MODS, OPERATION, RUN, OptInDaemon
+from tests._tiers import slow_test
 
 # The keys of a run in runs.json before this change. A run with the bridge keeps
 # exactly these: an older daemon, the status and the recovery hash read them.
@@ -236,6 +237,7 @@ class CommandTest(unittest.TestCase):
     def test_every_command_is_refused_at_once_and_nothing_is_queued(self) -> None:
         self.assert_refused(self.run_without_bridge())
 
+    @slow_test
     def test_nothing_that_a_peer_said_before_answers_first(self) -> None:
         # The gate of the bridge's version looks at the last poll of each peer,
         # which outlives its run, and at whether one is asked for at all.
@@ -269,6 +271,7 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(code, 200, reserved)
         self.assert_refused(self.daemon)
 
+    @slow_test
     def test_in_every_state_but_over(self) -> None:
         daemon = self.run_without_bridge()
         running = daemon.store.get(RUN)

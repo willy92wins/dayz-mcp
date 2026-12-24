@@ -45,6 +45,7 @@ if str(TOOLS_DIR) not in sys.path:
 from dayz_mcp import dayz_test_tool, log_tail, players_kinematics, server  # noqa: E402
 from dayz_mcp.server import ServerConfig, ToolError, build_app, execute_wait_for  # noqa: E402
 from tests.lfheli_a_helpers import LFHELI, LFHELI_TYPES, _doc, _run, _Runtime  # noqa: E402
+from tests._tiers import slow_test
 
 
 ADAPTER_FILE = TOOLS_DIR / "dayz_mcp" / "adapters" / "lfheli.json"
@@ -518,6 +519,7 @@ class ProfileFileTest(unittest.IsolatedAsyncioTestCase):
         await self.refused("escapes the profile", "list", "LFHeli/crash")
         self.assertEqual(sorted(os.listdir(self.outside)), ["secret.json"])
 
+    @slow_test
     async def test_registered_tool_schema_and_forwarding(self) -> None:
         config = ServerConfig(mode="client", key="offline-test", client_platform="codex", log_sink=lambda _m: None)
         with patch.object(server, "ClientRuntime", return_value=self.runtime), patch.object(

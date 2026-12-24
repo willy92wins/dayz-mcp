@@ -349,6 +349,7 @@ class CoordinationFaultStoreTests(unittest.TestCase):
             self.store.materialize_fault(fault | {"reason": "different"})
         self.assertEqual(self.paths.coordination_fault_path.read_bytes(), before)
 
+    @slow_test
     def test_materialize_serializes_two_stores_before_create_replace(self) -> None:
         first_store = CoordinationFaultStore(self.paths)
         second_store = CoordinationFaultStore(self.paths)
@@ -412,6 +413,7 @@ class CoordinationFaultStoreTests(unittest.TestCase):
             list(self.paths.root.glob("coordination-fault.json.tmp.*")), []
         )
 
+    @slow_test
     def test_transition_serializes_two_stores_and_rechecks_observed_sha(self) -> None:
         first_store = CoordinationFaultStore(self.paths)
         second_store = CoordinationFaultStore(self.paths)
@@ -482,6 +484,7 @@ class CoordinationFaultStoreTests(unittest.TestCase):
         persisted = first_store.load()
         self.assertEqual((persisted["state"], persisted["failure"]), ("fault", "audit_failed"))
 
+    @slow_test
     def test_clear_serializes_two_stores_before_exact_unlink(self) -> None:
         first_store = CoordinationFaultStore(self.paths)
         second_store = CoordinationFaultStore(self.paths)
@@ -1728,6 +1731,7 @@ class CoordinatorWalIntegrationTests(unittest.TestCase):
         names = [event["event"] for event in self.events]
         self.assertLess(names.index("session_release_started"), names.index("session_release_finished"))
 
+    @slow_test
     def test_terminal_snapshot_wait_stays_blocked_until_the_write_lands(self) -> None:
         """The memory flag clears before the terminal snapshot write.
 
@@ -2011,6 +2015,7 @@ class DispatchAuditDegradationTest(unittest.TestCase):
 
 
 class CleanupWorkerCapacityTest(unittest.TestCase):
+    @slow_test
     def test_timed_out_workers_are_capped_and_saturation_advances_fifo(self) -> None:
         expected_capacity = 4
         resume_cleanup = threading.Event()

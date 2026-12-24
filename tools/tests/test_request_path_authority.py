@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from tests._source_snapshot import source_of
+from tests._tiers import slow_test
 
 
 def _is_junction(path: Path) -> bool:
@@ -210,6 +211,7 @@ class RequestPathAuthorityTests(unittest.TestCase):
                 with authority.accredit_request_paths(parsed, policies=(sealed,)):
                     pass
 
+    @slow_test
     def test_server_only_mods_physical_alias_conflicts_with_other_roles(self) -> None:
         authority = importlib.import_module("dayz_mcp.request_path_authority")
         with self._server_only_workspace(authority) as root:
@@ -267,6 +269,7 @@ class RequestPathAuthorityTests(unittest.TestCase):
                     ) as accredited:
                         self.assertEqual(accredited.identities, expected)
 
+    @slow_test
     def test_server_only_mods_physical_alias_to_implicit_project_is_rejected(self) -> None:
         authority = importlib.import_module("dayz_mcp.request_path_authority")
         with self._server_only_workspace(authority) as root:
@@ -431,6 +434,7 @@ class RequestPathAuthorityTests(unittest.TestCase):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, source)
 
+    @slow_test
     def test_leaf_mount_point_under_allowed_root_accredits_destination_identity(
         self,
     ) -> None:
@@ -475,6 +479,7 @@ class RequestPathAuthorityTests(unittest.TestCase):
                 _remove_junction(leaf)
                 _remove_junction(mods)
 
+    @slow_test
     def test_leaf_mount_point_under_disallowed_root_is_rejected(self) -> None:
         authority = importlib.import_module("dayz_mcp.request_path_authority")
         with TemporaryDirectory() as temporary:
@@ -494,6 +499,7 @@ class RequestPathAuthorityTests(unittest.TestCase):
             finally:
                 _remove_junction(leaf)
 
+    @slow_test
     def test_leaf_directory_symlink_is_rejected(self) -> None:
         authority = importlib.import_module("dayz_mcp.request_path_authority")
         with TemporaryDirectory() as temporary:
@@ -524,6 +530,7 @@ class RequestPathAuthorityTests(unittest.TestCase):
                     leaf.unlink()
                 _remove_junction(mods)
 
+    @slow_test
     def test_intermediate_reparse_point_is_rejected(self) -> None:
         authority = importlib.import_module("dayz_mcp.request_path_authority")
         with TemporaryDirectory() as temporary:

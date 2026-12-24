@@ -391,6 +391,7 @@ def _toy_exit_codes(root: Path) -> tuple[int, str, int, str]:
 
 
 class ShardRunnerParityTest(unittest.TestCase):
+    @slow_test
     def test_load_tests_suite_matches_unittest_discover(self) -> None:
         """A load_tests suite that records an error in its own run().
 
@@ -439,6 +440,7 @@ class ShardRunnerParityTest(unittest.TestCase):
         self.assertIn("load_tests suite ran", discover_err)
         self.assertIn("load_tests suite ran", shard_err)
 
+    @slow_test
     def test_deprecation_warning_matches_unittest_discover(self) -> None:
         """Without -W, a DeprecationWarning must be emitted, as unittest's CLI does.
 
@@ -478,6 +480,7 @@ class ShardRunnerParityTest(unittest.TestCase):
         self.assertNotIn("DeprecationWarning was not emitted", shard_err)
         self.assertNotIn("DeprecationWarning was not emitted", discover_err)
 
+    @slow_test
     def test_base_test_suite_keeps_a_module_on_one_shard(self) -> None:
         """A case of module A hidden in a BaseTestSuite stays with A's other case.
 
@@ -648,6 +651,7 @@ class ShardRunnerParityTest(unittest.TestCase):
             else:
                 self.assertEqual(code, 0, f"counts={counts} codes={codes}")
 
+    @slow_test
     def test_interleaved_module_keeps_discovery_order(self) -> None:
         """Hooks A1, B, A2, with A1 and A2 cases of one module.
 
@@ -828,6 +832,7 @@ class ShardRunnerParityTest(unittest.TestCase):
             "a discovered child was dropped or duplicated",
         )
 
+    @slow_test
     def test_leafless_wrapper_matches_unittest_discover(self) -> None:
         """load_tests returns a TestSuite whose only child is a custom suite.
 
@@ -935,6 +940,7 @@ class ShardRunnerParityTest(unittest.TestCase):
             detail,
         )
 
+    @slow_test
     def test_iterable_adapter_keeps_a_module_on_one_shard(self) -> None:
         """An iterable adapter that is not a BaseTestSuite still hides a case.
 
@@ -1061,6 +1067,7 @@ class ShardRunnerParityTest(unittest.TestCase):
         self.assertEqual(shard_log.count("ran-one"), 1, detail)
         self.assertEqual(shard_log.count("ran-two"), 1, detail)
 
+    @slow_test
     def test_empty_iterable_adapter_does_not_pass_a_shard(self) -> None:
         """An empty iterable adapter is a suite with no tests, not a passing run.
 
@@ -1138,6 +1145,7 @@ class ShardRunnerParityTest(unittest.TestCase):
         self.assertEqual(shard_log.count("empty-adapter"), 1, detail)
         self.assertEqual(discover.returncode, 0, detail)
 
+    @slow_test
     def test_one_pass_adapter_is_refused_not_skipped(self) -> None:
         """A generator held by an adapter runs once under unittest and must not vanish.
 
@@ -1222,6 +1230,7 @@ class ShardRunnerParityTest(unittest.TestCase):
             detail,
         )
 
+    @slow_test
     def test_iterable_testcase_matches_unittest_discover(self) -> None:
         """An empty iterable TestCase still runs. The shard must match discover.
 
@@ -1280,6 +1289,7 @@ class ShardRunnerParityTest(unittest.TestCase):
         self.assertEqual(discover.returncode, 0, detail)
         self.assertEqual(whole.returncode, discover.returncode, detail)
 
+    @slow_test
     def test_custom_suite_class_root_is_refused(self) -> None:
         """loader.suiteClass replaces discovery's root. That root must not vanish.
 
@@ -1360,6 +1370,7 @@ class ShardRunnerParityTest(unittest.TestCase):
             detail,
         )
 
+    @slow_test
     def test_loader_class_suite_class_is_refused(self) -> None:
         """type(loader).suiteClass still replaces the root. Every shard refuses.
 
@@ -1437,6 +1448,7 @@ class ShardRunnerParityTest(unittest.TestCase):
         self.assertTrue(all(code != 0 for code in codes), detail)
         self.assertTrue(all("tests.test_zclass.MarkingSuite" in err for err in errs), detail)
 
+    @slow_test
     def test_weakref_proxy_keeps_the_module_together(self) -> None:
         """weakref.proxy(case) belongs to the case's class module, not weakref.
 
@@ -1643,6 +1655,7 @@ raise SystemExit(module.main([sys.argv[2]]))
 
 
 class ShardRunnerReleaseTest(unittest.TestCase):
+    @slow_test
     def test_main_frees_a_finished_case_before_the_next_module(self) -> None:
         """A case that has run is freed with what it left on self.
 

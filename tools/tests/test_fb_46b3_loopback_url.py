@@ -233,6 +233,7 @@ class LoopbackUrlRuleTest(unittest.TestCase):
         self.assertEqual(method_body(server, RULE), method_body(client, RULE))
         self.assertEqual(method_body(server, PREFIX), method_body(client, PREFIX))
 
+    @slow_test
     def test_mutants_of_the_rule_disagree_with_the_oracle(self) -> None:
         corpus = NAMED_CASES + PORT_CASES + EDIT_CASES
         mutants = {

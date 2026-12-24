@@ -42,6 +42,7 @@ from tests.process_lifecycle_helpers import (
 )
 from tests.session_http_helpers import SessionLoopback
 from tests.steam_helpers import FakeSteamGate
+from tests._tiers import slow_test
 
 
 RUN_ID = "run-front"
@@ -630,6 +631,7 @@ class ForegroundRunTest(unittest.TestCase):
                 )
                 self.assertGreaterEqual(clock.now, 100.0 + hold_s)
 
+    @slow_test
     def test_a_window_another_takes_back_reads_lost(self) -> None:
         self.add_run()
         self.desktop.taken_after = 2
@@ -639,6 +641,7 @@ class ForegroundRunTest(unittest.TestCase):
         self.assertLess(result["held_s"], 3.0)
         self.assertEqual(self.desktop.asks, [420])
 
+    @slow_test
     def test_a_refused_ask_reads_denied(self) -> None:
         self.add_run()
         self.desktop.grant = False
@@ -661,6 +664,7 @@ class ForegroundRunTest(unittest.TestCase):
         )
         self.assertEqual(self.desktop.asks, [420])
 
+    @slow_test
     def test_hold_s_is_a_number_from_0_to_10(self) -> None:
         self.add_run()
         before = list(self.audit.events)

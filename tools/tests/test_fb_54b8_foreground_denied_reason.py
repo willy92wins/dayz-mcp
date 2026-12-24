@@ -42,6 +42,7 @@ from dayz_mcp.runtime_state import RuntimePaths
 from dayz_mcp.session_coordination import SessionCoordinator
 from tests.process_lifecycle_helpers import IDENTITY_A, AuditSink, FakeGuard, FakeLauncher, process, snapshot
 from tests.steam_helpers import FakeSteamGate
+from tests._tiers import slow_test
 
 RUN_ID = "run-front"
 OTHER = 7
@@ -175,6 +176,7 @@ class DeniedReasonTest(unittest.TestCase):
         self.desktop.grant = False
         self.desktop.shows = False
 
+    @slow_test
     def test_a_denied_answer_says_what_it_read(self) -> None:
         self.deny()
         result = self.foreground(1)
@@ -186,12 +188,14 @@ class DeniedReasonTest(unittest.TestCase):
         self.assertEqual(result["input_idle_s"], 12.5)
         self.assertIs(result["minimized"], False)
 
+    @slow_test
     def test_last_error_is_read_right_after_the_ask(self) -> None:
         self.deny()
         self.foreground(1)
         at = self.desktop.calls.index("ask")
         self.assertEqual(self.desktop.calls[at + 1], "last_error", self.desktop.calls)
 
+    @slow_test
     def test_a_read_that_fails_gives_none_and_the_answer_still_comes(self) -> None:
         for name in ("last_error", "foreground_lock_timeout_ms", "input_idle_s"):
             with self.subTest(read=name):
@@ -206,6 +210,7 @@ class DeniedReasonTest(unittest.TestCase):
                 for other in REASON_KEYS - {name, "minimized"}:
                     self.assertIsNotNone(result[other], other)
 
+    @slow_test
     def test_a_layer_without_the_reads_gives_none(self) -> None:
         self.lifecycle.foreground_fns = self.desktop.foreground_fns(with_reads=False)
         self.deny()
@@ -221,6 +226,7 @@ class DeniedReasonTest(unittest.TestCase):
         self.assertNotIn("foreground_lock_timeout_ms", self.desktop.calls)
         self.assertNotIn("input_idle_s", self.desktop.calls)
 
+    @slow_test
     def test_a_lost_answer_is_unchanged(self) -> None:
         self.desktop.taken_after = 1
         result = self.foreground(1)

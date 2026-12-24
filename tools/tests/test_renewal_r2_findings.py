@@ -40,6 +40,7 @@ from dayz_mcp.registry_lock import (
     acquire_registry_lock,
     acquire_registry_lock_with_retry,
 )
+from tests._tiers import slow_test
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
 SRC_DIR = TOOLS_DIR / "native-launchers" / "dayz-test-v1" / "src"
@@ -395,6 +396,7 @@ class FileIdentityTest(_Base):
         self.assertFalse(verdict["renewable"])
         self.assertIn("external_not_regular", verdict["reasons"])
 
+    @slow_test
     def test_a_junction_above_an_external_is_refused(self) -> None:
         fixture = Fixture(self.base)
         fixture.seal()
@@ -516,6 +518,7 @@ class BuildEnvironmentTest(_Base):
         )
         return target
 
+    @slow_test
     def test_the_sealed_directory_always_wins_and_the_policy_env_is_stripped(self) -> None:
         tools = self.base / "tools"
         tools.mkdir()

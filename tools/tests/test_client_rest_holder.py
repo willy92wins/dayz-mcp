@@ -24,6 +24,7 @@ from tests.enforce_subset_helpers import (
     python_source,
 )
 from tests.rest_holder_harness import WORLD_PATH, make_forwarder, make_holder
+from tests._tiers import slow_test
 
 POLL_CLASS = "class MCPClientPollCallback : RestCallback"
 RESULT_CLASS = "class MCPClientResultCallback : RestCallback"
@@ -319,6 +320,7 @@ class TranslatedForwarderTest(unittest.TestCase):
 class DisconnectedLogLineTest(unittest.TestCase):
     """Item 2: one [MCP-CLIENT] line per post-Shutdown completion."""
 
+    @slow_test
     def test_each_disconnected_event_prints_exactly_one_line(self) -> None:
         cases = (
             ("poll", "Success", (WireString.of("{}"), 57),

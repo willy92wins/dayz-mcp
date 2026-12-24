@@ -36,6 +36,7 @@ from tests.player_move_helpers import (
     _method_body,
     _without_comments,
 )
+from tests._tiers import slow_test
 
 SCRIPTS = addon_root() / "scripts"
 LOOK_PATH = SCRIPTS / "4_World" / "MCP_LookAt.c"
@@ -955,6 +956,7 @@ class LookMirrorTieBreakTest(unittest.TestCase):
         self.assertEqual(model.player.overrides[0][0], "ONE_FRAME")
         return model.player.overrides[0][1]
 
+    @slow_test
     def test_a_target_behind_turns_the_server_right_either_side_of_180(self) -> None:
         # -180 exactly: atan2 of a target a hair left of straight behind; the
         # wrapped error is then -180, and without the tie-break the server
@@ -1026,6 +1028,7 @@ class LookMirrorLatchTest(unittest.TestCase):
         model.tick()
         return model.player.overrides[0][1]
 
+    @slow_test
     def test_owner_and_server_turn_the_same_way_when_they_read_a_little_apart(self) -> None:
         for owner_error, server_error in (
             (-177.9, -178.1), (-178.1, -177.9), (-179.9, 179.9), (179.9, -179.9),
@@ -1349,6 +1352,7 @@ class LookMirrorMoveAndAimReleaseTest(unittest.TestCase):
 
 
 class LookMirrorDescriptionTest(unittest.TestCase):
+    @slow_test
     def test_player_look_at_says_the_server_turns_and_what_a_miss_answers(self) -> None:
         from dayz_mcp import server
 

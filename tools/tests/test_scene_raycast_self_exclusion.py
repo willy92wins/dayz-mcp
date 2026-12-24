@@ -38,6 +38,7 @@ from types import SimpleNamespace
 
 from tests._addon_paths import addon_root
 from tests.enforce_subset_helpers import EnforceArray, EnforceString, EnforceVector, method_body, translate
+from tests._tiers import slow_test
 
 
 def _normalized(self: object) -> object:
@@ -825,15 +826,19 @@ class NoGapPropertyTest(unittest.TestCase):
                 self.assertLessEqual(casts, _constants()["RAYCAST_SELF_SKIP_MAX"] + 1)
         return failures
 
+    @slow_test
     def test_rvproxy_radius_0_05_never_a_false_clear(self) -> None:
         self.assertEqual(self._sweep("rvproxy", 0.05, 1000), [])
 
+    @slow_test
     def test_rvproxy_radius_0_2_never_a_false_clear(self) -> None:
         self.assertEqual(self._sweep("rvproxy", 0.2, 2000), [])
 
+    @slow_test
     def test_rvproxy_radius_0_never_a_false_clear(self) -> None:
         self.assertEqual(self._sweep("rvproxy", 0.0, 3000), [])
 
+    @slow_test
     def test_bullet_never_a_false_clear(self) -> None:
         self.assertEqual(self._sweep("bullet", 0.0, 4000), [])
 
@@ -1060,6 +1065,7 @@ class SolWrongHitTest(unittest.TestCase):
         self.assertIs(hit.gap_unverified, True)
         self.assertEqual(list(hit.pos), [])
 
+    @slow_test
     def test_sols_distribution_0_5_to_19_cm(self) -> None:
         # Random plate 0.5-19 cm on the axis, 1-3 own objects after it, the target
         # face 2-10 m, five engines, nearest-only and all-contacts, 0/100/7500 m.
@@ -1143,6 +1149,7 @@ class AuditorReprosR7Test(unittest.TestCase):
             for gone in ("RaycastAlong", "originAlong", "axisDir", "ADVANCE_M", "backoff"):
                 self.assertNotIn(gone, body)
 
+    @slow_test
     def test_p2_1_quantized_geometry_at_7500_m_has_no_false_clear(self) -> None:
         failures = 0
         rng = random.Random(7500)

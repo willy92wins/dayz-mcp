@@ -21,6 +21,7 @@ from dayz_mcp import agent_loop, playbook_tool, tool_catalog, tool_pack
 from dayz_mcp.server import ServerConfig, build_app
 from dayz_mcp.session_coordination import command_requires_lease
 from tests.camera_tool_helpers import _ToolCase
+from tests._tiers import slow_test
 
 REMOVED_TOOLS = frozenset(
     {
@@ -314,6 +315,7 @@ class MergedToolForwardingTest(_ToolCase):
                 self.assertIn("bad_args", message)
                 self.assertRegex(message, rf"\b{parameter}\b")
 
+    @slow_test
     async def test_an_unknown_key_is_refused_where_the_old_tool_refused_it(self) -> None:
         for tool, arguments, accepted in (
             ("bot", {"op": "stop", "object_id": 4}, "object_id, op, timeout_s"),
@@ -346,6 +348,7 @@ class MergedToolForwardingTest(_ToolCase):
                 self.assertEqual(args[0], command)
                 self.assertNotIn("sceneId", args[1])
 
+    @slow_test
     async def test_the_map_budget_starts_with_the_lock_held(self) -> None:
         sent: list[tuple[str, float]] = []
 
@@ -366,6 +369,7 @@ class MergedToolForwardingTest(_ToolCase):
         self.assertEqual(sent[0][1], 0.3)
         self.assertGreater(sent[1][1], 0.0)
 
+    @slow_test
     async def test_an_unknown_variant_is_refused_before_the_bridge(self) -> None:
         for tool, arguments in (
             ("http_capture", {"op": "arm"}),

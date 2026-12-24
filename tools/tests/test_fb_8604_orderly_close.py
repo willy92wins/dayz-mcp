@@ -1285,6 +1285,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(_serialized_has_host_path(result, self.root))
 
+    @slow_test
     async def test_62c5_logout_finished_in_script_log_adds_no_warning(self) -> None:
         # The finished line lives in the script log, and it has to be the
         # linked uid written after the client close. A line already on disk
@@ -1575,6 +1576,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["graceful"])
         self.assertFalse(_serialized_has_host_path(result, self.root))
 
+    @slow_test
     async def test_62c5_rejoined_player_accepts_only_a_logout_after_close(
         self,
     ) -> None:
@@ -1855,6 +1857,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         runtime.logout_at = time.monotonic()
         script.write_text(script.read_text(encoding="utf-8") + text, encoding="utf-8")
 
+    @slow_test
     async def test_2986_130_script_log_connect_waits_for_the_logout(self) -> None:
         # The RPT on disk has no connect line; the script log's addon line
         # and its derived uid keep the server open until the logout line.
@@ -1882,6 +1885,7 @@ class ToolWait8604Test(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["graceful"])
         self.assertFalse(_serialized_has_host_path(result, self.root))
 
+    @slow_test
     async def test_2986_129_script_log_connect_adds_no_second_row(self) -> None:
         # 1.29 has both connect lines on disk: one player, one row.
         runtime = self._runtime()

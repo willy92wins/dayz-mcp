@@ -21,6 +21,7 @@ if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
 from dayz_mcp import loopback, server
+from tests._tiers import slow_test
 
 UID = "76561198000000001"
 
@@ -68,6 +69,7 @@ class EmptyUidToolRefusalTest(unittest.IsolatedAsyncioTestCase):
                     call.assert_not_awaited()
                     self.assertIn("uid", _error_text(caught.exception))
 
+    @slow_test
     async def test_client_authority_refuses_uid_before_bridge(self) -> None:
         with patch.object(self.runtime, "call_bridge", new=AsyncMock(return_value={"ok": 1})) as call:
             with self.assertRaises(Exception) as caught:

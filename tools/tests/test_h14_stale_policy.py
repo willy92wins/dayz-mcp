@@ -1320,6 +1320,7 @@ class H14OwnedStopWiringTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(runtime.tool_lock.locked())
 
+    @slow_test
     async def test_owned_untrusted_stop_of_idle_run_does_not_reject_tool(
         self,
     ) -> None:
@@ -1338,6 +1339,7 @@ class H14OwnedStopWiringTests(unittest.IsolatedAsyncioTestCase):
             str(outcome),
         )
 
+    @slow_test
     async def test_foreign_untrusted_stop_stays_fail_closed(self) -> None:
         outcome, requests, native_launches = await _mcp_untrusted_dayz_test_stop(
             {

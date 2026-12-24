@@ -16,6 +16,7 @@ from dayz_mcp.server import EXPECTED_SERVER_ARG_CONTRACT_HASH, LEASE_TOOL_LINE
 from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_lease
 from tests._addon_paths import addon_root
 from tests.bridge_client_capabilities_helpers import announced_caps, dispatch_census
+from tests._tiers import slow_test
 
 
 BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
@@ -584,6 +585,7 @@ class WeaponActionAppToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(literal=literal):
                 self.assertIn(literal, weapon)
 
+    @slow_test
     async def test_tools_are_leased_and_report_the_read_back(self) -> None:
         app, runtime = server.build_app(
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
@@ -640,6 +642,7 @@ class WeaponActionAppToolTest(unittest.IsolatedAsyncioTestCase):
                 "weapon_sights", {"mode": "optics"}, "client", 1.0
             )
 
+    @slow_test
     async def test_tool_layer_rejects_out_of_range_before_the_bridge(self) -> None:
         app, runtime = server.build_app(
             server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)

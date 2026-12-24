@@ -18,6 +18,7 @@ from dayz_mcp.dayz_tools_paths import DayZLayout
 from dayz_mcp.server import ServerConfig, build_app
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
+from tests._tiers import slow_test
 
 
 def _acf(app_id: int, flags: str) -> str:
@@ -188,11 +189,13 @@ class SessionToolsCarryTheAdvisoryTest(unittest.IsolatedAsyncioTestCase):
         arguments, _method = _TOOLS[tool]
         return _content_json(await self.app.call_tool(tool, arguments))
 
+    @slow_test
     def test_the_suite_reads_no_manifest(self) -> None:
         self.assertIs(server.observe_steam_update_pending, tests.no_steam_update_pending)
         self.assertIsNot(server.observe_steam_update_pending, sup.observe_steam_update_pending)
         self.assertIsNone(tests.no_steam_update_pending())
 
+    @slow_test
     async def test_each_session_tool_warns_and_keeps_its_answer(self) -> None:
         for tool in _TOOLS:
             with self.subTest(tool), patch.object(
@@ -204,6 +207,7 @@ class SessionToolsCarryTheAdvisoryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["warnings"].count(sup.STEAM_UPDATE_PENDING), 1)
                 self.assertEqual(result["steam_update_pending"], _ADVICE)
 
+    @slow_test
     async def test_a_quiet_or_failed_observation_adds_nothing(self) -> None:
         for name, behaviour in (
             ("quiet", {"return_value": None}),

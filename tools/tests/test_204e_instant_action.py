@@ -43,6 +43,7 @@ from types import SimpleNamespace
 from tests._addon_paths import addon_root
 from tests.deploy_hologram_helpers import Deploy, Hologram, checks_of, model
 from tests.enforce_subset_helpers import clean, method_body, translate
+from tests._tiers import slow_test
 
 BRIDGE_PATH = addon_root() / "scripts" / "5_Mission" / "MCPClientBridge.c"
 HOLD_PATH = addon_root() / "scripts" / "4_World" / "MCP_ActionHold.c"
@@ -617,6 +618,7 @@ class InstantActionStartTest(unittest.TestCase):
     def test_a_start_counts_only_for_the_watched_action_and_target(self) -> None:
         verify_is_watched(self.hold)
 
+    @slow_test
     def test_the_names_occur_only_where_they_are_read(self) -> None:
         self.assertIn(HOLD_PATH, self.sources)
         self.assertIn(BRIDGE_PATH, self.sources)
@@ -657,6 +659,7 @@ class InstantActionStartTest(unittest.TestCase):
                 manager.perform = lambda a, t: manager.ActionStart(a, t, setup=False)
                 self.assertEqual(answer(tail, manager, action, Target()), "setup_failed")
 
+    @slow_test
     def test_mutants_are_red(self) -> None:
         begin = "MCPActionUseWatch.Begin(action, actionTarget);"
         start = "amc.PerformActionStart(action, actionTarget, heldItem, NULL);"
@@ -829,6 +832,7 @@ class InstantActionStartTest(unittest.TestCase):
                     else:
                         verify(mutated)
 
+    @slow_test
     def test_a_layout_change_stays_green(self) -> None:
         def spread(text: str) -> str:
             # A line break after each statement; comments and strings stay.

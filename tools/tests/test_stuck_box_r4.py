@@ -47,6 +47,7 @@ from tests.stuck_box_helpers import (
     MANAGED_PID,
     REPORTER_PID,
 )
+from tests._tiers import slow_test
 
 REPORTER_PATH = r"C:\DayZ\CrashReporter.exe"
 OTHER_PARENT_PID = 9999
@@ -285,6 +286,7 @@ class ReaperLogTest(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         return said
 
+    @slow_test
     def test_run_leased_is_not_logged_as_closed(self) -> None:
         said = self._messages(
             [[{"pid": 7, "outcome": {"status": "run_leased"}}], []]

@@ -542,6 +542,7 @@ class AnnotationClassifierTests(unittest.TestCase):
         self.assertTrue(annotation_is_wire_coercible(_MysteryType))
 
 
+@slow_test
 class RegistryCensusTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -760,6 +761,7 @@ class WireCoercionTests(unittest.IsolatedAsyncioTestCase):
             await self.app.call_tool("query_player_state", {"timeout_s": 0})
         self.assertIn("bad_timeout", str(ctx_zero.exception))
 
+    @slow_test
     async def test_strict_budget_rejects_false_and_numeric_strings(self) -> None:
         for bad in (False, True, "5"):
             with self.subTest(bad=bad), self.assertRaises(ToolError):
@@ -773,6 +775,7 @@ class WireCoercionTests(unittest.IsolatedAsyncioTestCase):
                     },
                 )
 
+    @slow_test
     async def test_strict_dik_rejects_false(self) -> None:
         with self.assertRaises(ToolError):
             await _arrived(self.app, "input_trigger", {"kind": "key", "dik": False})
@@ -794,6 +797,7 @@ class WireCoercionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(seen["value"], 0.0)
                 self.assertIs(type(seen["value"]), float)
 
+    @slow_test
     async def test_strict_false_metadata_false_arrives_as_zero(self) -> None:
         """F2 on the wire: Strict(False) converts; Strict(True) rejects."""
         open_ann = Annotated[float, Strict(False)]

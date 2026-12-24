@@ -52,6 +52,7 @@ from tests.enforce_subset_helpers import (
     assert_no_cache_writes_or_mutations,
     translate,
 )
+from tests._tiers import slow_test
 
 
 BRIDGE_PATH = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
@@ -881,6 +882,7 @@ class BridgeServerCapabilitiesTest(unittest.TestCase):
         two_literals = 'const string SERVER_CAPABILITIES = "%s," + "%s";' % (",".join(names[:half]), ",".join(names[half:]))
         self.assertEqual(_capabilities_literal(two_literals), names)
 
+    @slow_test
     def test_innocuous_reads_of_cached_capabilities_are_allowed(self) -> None:
         fixture = _known_good_source()
         fixture_init = "\t\tm_PollCapabilities = SERVER_CAPABILITIES_MASK;\n"
@@ -1144,6 +1146,7 @@ class BridgeServerCapabilitiesTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, _UNVERIFIED_PROFILE):
                     _assert_contract(self, mutant, expected)
 
+    @slow_test
     def test_receiver_out_declaration_and_arity_are_rejected(self) -> None:
         caps_cache_init = "\t\tm_PollCapabilities = SERVER_CAPABILITIES_MASK;\n"
         try_init_head = "\tprotected void TryInit()\n\t{\n"
@@ -1178,6 +1181,7 @@ class BridgeServerCapabilitiesTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, _TOO_MANY_ARGUMENTS):
                     _assert_contract(self, mutant, expected)
 
+    @slow_test
     def test_gate_resolves_only_its_subset(self) -> None:
         """Sol d2-r8: F10 fixed-size out, an unparsed declaration and a
         class-typed receiver are rejected; a foreign Print(out) is out of
@@ -1214,6 +1218,7 @@ class BridgeServerCapabilitiesTest(unittest.TestCase):
         ) + _FOREIGN_OUT_PRINT_ONLY
         _assert_contract(self, control, EXPECTED_SERVER_CAPABILITIES)
 
+    @slow_test
     def test_inheritance_and_container_aliases(self) -> None:
         try_init_head = "\tprotected void TryInit()\n\t{\n"
         source = BRIDGE_PATH.read_text(encoding="utf-8")

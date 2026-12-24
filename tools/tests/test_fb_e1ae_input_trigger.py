@@ -30,6 +30,7 @@ from dayz_mcp.server import (
 from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_lease
 from tests._addon_paths import addon_root
 from tests.bridge_client_capabilities_helpers import announced_caps, dispatch_census
+from tests._tiers import slow_test
 
 
 COMMAND = "input_trigger"
@@ -862,6 +863,7 @@ class InputTriggerToolTest(unittest.IsolatedAsyncioTestCase):
         tools = {tool.name: tool for tool in await self.app.list_tools()}
         return tools[COMMAND].description or ""
 
+    @slow_test
     async def test_description_states_what_is_promised_and_what_is_not(self) -> None:
         description = await self._description()
         self.assertTrue(description.startswith(LEASE_TOOL_LINE), description)
@@ -1094,6 +1096,7 @@ class InputTriggerErrorDetailTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(server._bridge_error(forged, COMMAND)), "aborted")
         self.assertEqual(str(server._bridge_error({"ok": 0, "error": "not_held"}, COMMAND)), "not_held")
 
+    @slow_test
     async def test_the_detail_reaches_the_caller_through_wait_for_result(self) -> None:
         _app, runtime = build_app(ServerConfig(key="test-key", port=0, log_sink=lambda _message: None))
         wire = _not_drivable_wire()

@@ -26,6 +26,7 @@ from tests.box_turn_helpers import (
     break_udp,
     refused,
 )
+from tests._tiers import slow_test
 
 
 def _dayz_until(wait: Wait, end: float) -> None:
@@ -37,6 +38,7 @@ def _touch_file(path: Path, code: int = 0) -> list[str]:
 
 
 class OneFailedRead(unittest.TestCase):
+    @slow_test
     def test_a_udp_port_without_a_name_keeps_the_place_and_the_command_starts(self) -> None:
         # The other holder leaves at 3 s. The unnamed port shows up once while it is there and once just after.
         with Wait() as wait:
@@ -54,6 +56,7 @@ class OneFailedRead(unittest.TestCase):
             self.assertEqual({place.state for place in wait.places if place.at < 3.5}, {"waiting"})
             self.assertEqual(wait.entries(), [])
 
+    @slow_test
     def test_any_read_may_fail_for_a_while(self) -> None:
         for what, (_read, fail) in {**SCANS, **QUEUE}.items():
             with self.subTest(what), Wait() as wait:
@@ -79,6 +82,7 @@ class OneFailedRead(unittest.TestCase):
 
 
 class NothingStartsOnAFailedRead(unittest.TestCase):
+    @slow_test
     def test_a_free_box_is_not_taken_until_every_read_is_good(self) -> None:
         for what, (_read, fail) in SCANS.items():
             with self.subTest(what), Wait() as wait:
@@ -87,6 +91,7 @@ class NothingStartsOnAFailedRead(unittest.TestCase):
                 self.assertGreaterEqual(wait.clock.elapsed, 5.0)
                 self.assertEqual({place.state for place in wait.places if place.at < 5.0}, {"waiting"})
 
+    @slow_test
     def test_a_claim_that_is_already_written_does_not_start_either(self) -> None:
         # The write that claims can reach the disk and fail afterwards: the next look finds its own claim there.
         for what, (_read, fail) in SCANS.items():
@@ -118,6 +123,7 @@ class TwoThatArriveTogether(unittest.TestCase):
 
 
 class ReadsThatKeepFailing(unittest.TestCase):
+    @slow_test
     def test_after_10_s_in_a_row_it_leaves_and_says_which_read(self) -> None:
         for what, (read, fail) in {**SCANS, **QUEUE}.items():
             with self.subTest(what), Wait() as wait:
@@ -154,6 +160,7 @@ class ReadsThatKeepFailing(unittest.TestCase):
                 self.assertEqual((code, line), (70, {"box_turn": "unreadable", "exit": 70, "read": "box_queue"}))
                 self.assertLess(wait.clock.elapsed, 15.0)
 
+    @slow_test
     def test_a_good_read_starts_the_count_again(self) -> None:
         # Two stretches of 6 s, with 1 s between them in which every read is good and a DayZ is seen.
         for what, (_read, fail) in {**SCANS, **QUEUE}.items():
@@ -167,6 +174,7 @@ class ReadsThatKeepFailing(unittest.TestCase):
                 self.assertGreaterEqual(wait.clock.elapsed, 14.0)
                 self.assertEqual({place.ticket for place in wait.places}, {turn.ticket})
 
+    @slow_test
     def test_a_failed_scan_does_not_count_while_something_else_shows_who_has_the_box(self) -> None:
         def another_in_the_queue(wait: Wait) -> None:
             wait.other_claims()
@@ -204,6 +212,7 @@ class ReadsThatKeepFailing(unittest.TestCase):
                     self.assertGreaterEqual(wait.clock.elapsed, 13.0)
                     self.assertEqual({place.ticket for place in wait.places}, {turn.ticket})
 
+    @slow_test
     def test_one_of_the_two_process_lists_is_enough_to_see_a_dayz(self) -> None:
         unknown, dayz = {"known": False, "processes": []}, DAYZ_NAMES[1]
         for lists in ([unknown, dayz], [dayz, unknown]):
@@ -212,6 +221,7 @@ class ReadsThatKeepFailing(unittest.TestCase):
                 self.assertIsNone(wait.turn().wait_turn())
                 self.assertGreaterEqual(wait.clock.elapsed, 13.0)
 
+    @slow_test
     def test_a_dayz_port_next_to_a_port_without_a_name_is_a_dayz(self) -> None:
         dayz, unnamed = DAYZ_UDP["holders"], UNNAMED_UDP["holders"]
         for holders in ([*dayz, *unnamed], [*unnamed, *dayz]):
@@ -223,6 +233,7 @@ class ReadsThatKeepFailing(unittest.TestCase):
 
 
 class ADroppedPlace(unittest.TestCase):
+    @slow_test
     def test_it_joins_again_at_the_end_and_the_command_starts(self) -> None:
         with Wait() as wait:
             wait.other_claims()
@@ -238,6 +249,7 @@ class ADroppedPlace(unittest.TestCase):
 class ItsOwnPlace(unittest.TestCase):
     """A write of the queue can reach the disk and fail, so a process may have to find its place there."""
 
+    @slow_test
     def test_the_claim_of_another_process_that_had_the_same_pid_is_not_its_own(self) -> None:
         # A ``box_turn`` that is killed leaves its claim on its command, and Windows can use its pid again.
         command = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
@@ -288,6 +300,7 @@ class ItsOwnPlace(unittest.TestCase):
 
 
 class TheEndOfTheWait(unittest.TestCase):
+    @slow_test
     def test_the_line_names_the_read_that_was_failing(self) -> None:
         for what, (read, fail) in {**SCANS, **QUEUE}.items():
             with self.subTest(what), Wait() as wait:
@@ -299,6 +312,7 @@ class TheEndOfTheWait(unittest.TestCase):
                 if read != "box_queue":
                     self.assertEqual(wait.entries(), [])
 
+    @slow_test
     def test_a_read_that_is_good_again_is_not_named(self) -> None:
         for what, (_read, fail) in {**SCANS, **QUEUE}.items():
             with self.subTest(what), Wait() as wait:
@@ -321,6 +335,7 @@ class TheEndOfTheWait(unittest.TestCase):
             self.assertEqual((code, line), (75, {"box_turn": "wait_expired", "exit": 75}))
             self.assertEqual(wait.entries(), [])
 
+    @slow_test
     def test_a_short_wait_without_one_good_read_is_unreadable(self) -> None:
         for what, (read, fail) in {**SCANS, **QUEUE}.items():
             with self.subTest(what), Wait() as wait:

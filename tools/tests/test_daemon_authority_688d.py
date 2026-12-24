@@ -39,6 +39,7 @@ from tests.authority_owner_helpers import (
 )
 from tests.pe_helpers import write_fake_x64_pe
 from tests.setup_safe_helpers import FakeClientRunner
+from tests._tiers import slow_test
 
 
 def _client_args(
@@ -427,6 +428,7 @@ class AuthorityProvenanceTest(unittest.TestCase):
         assert record is not None
         self.assertEqual(record["daemon"]["port"], 18765)
 
+    @slow_test
     def test_read_rejects_junction_ancestor(self) -> None:
         if os.name != "nt":
             self.skipTest("NTFS junction test")
@@ -1065,6 +1067,7 @@ class AuthorityAclRepairTest(unittest.TestCase):
         )
         self.record_path = self.authority_dir / "daemon-authority.json"
 
+    @slow_test
     def test_write_repairs_open_acl_on_existing_record_file(self) -> None:
         host_config.write_daemon_authority(
             self.record, authority_dir=self.authority_dir
@@ -1604,6 +1607,7 @@ class AuthorityDoctorCliTest(unittest.TestCase):
         self.assertEqual(code, 1, payload)
         self.assertIn("REGISTRATION_POINTS_ELSEWHERE", codes, payload)
 
+    @slow_test
     def test_junctioned_authority_dir_main_reports_invalid_not_failure(self) -> None:
         if os.name != "nt":
             self.skipTest("NTFS junction test")

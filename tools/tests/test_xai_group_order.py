@@ -34,6 +34,7 @@ from tests.enforce_subset_helpers import (
 )
 from tests.fence_helpers import INST_CLIENT, PID_CLIENT, bound_queue
 from tests.xai_helpers import GOOD_XAI, announce as _announce, bound_state as _bound_state, good_commands as _good_commands
+from tests._tiers import slow_test
 
 ORDER = "ai_group_order"
 GROUP_ID = 1000000001
@@ -129,6 +130,7 @@ class AiGroupOrderToolTest(unittest.IsolatedAsyncioTestCase):
         text = await self._refused({"group_id": GROUP_ID})
         self.assertIn("bad_args", text)
 
+    @slow_test
     async def test_o3_behaviour_lowercase_or_unknown_is_bad_args(self) -> None:
         # Mutant killed: accepting "hold" or "PATROL" and letting the bridge
         # (or Expansion) guess what was meant.
@@ -160,6 +162,7 @@ class AiGroupOrderToolTest(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertIn("bad_args", text)
 
+    @slow_test
     async def test_o3_bad_speed_is_bad_args(self) -> None:
         # Mutant killed: a speed outside walk/jog/sprint mapping to a
         # movement-speed value the caller never asked for.
@@ -167,6 +170,7 @@ class AiGroupOrderToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bad_args", text)
         self.assertIn("walk", text)
 
+    @slow_test
     async def test_wire_maps_speed_and_flattens_waypoints_to_the_server(self) -> None:
         # Mutant killed: speed travelling as its word (the bridge reads the
         # base float field), or waypoints travelling nested.
@@ -1037,6 +1041,7 @@ class AiGroupOrderBadArgsDetailToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("allowed=", text)
         self.assertNotIn("created", text)
 
+    @slow_test
     async def test_neg_order_with_no_field_to_apply_stays_bare(self) -> None:
         # PX8 d: an order that reaches the bridge with no field to apply
         # (only group_id, or only the empty array of an absent key) is

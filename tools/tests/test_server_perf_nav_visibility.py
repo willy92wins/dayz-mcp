@@ -1043,6 +1043,7 @@ class ReadsToolTest(unittest.IsolatedAsyncioTestCase):
         # The answer the tool was handed is not rewritten.
         self.assertEqual(bridge_answer, handed)
 
+    @slow_test
     async def test_a_bad_window_never_reaches_the_bridge(self) -> None:
         # The handler: a number out of range or not finite is bad_args.
         for window in (0, 0.5, 60.5, 61, -1.0, math.nan, math.inf):
@@ -1133,6 +1134,7 @@ class ReadsToolTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(odd["points"], [1.0, 2.0])
 
+    @slow_test
     async def test_nav_path_query_bad_arguments_never_reach_the_bridge(self) -> None:
         base = {"from": [0.0, 0.0, 0.0], "to": [1.0, 0.0, 1.0]}
         cases = (
@@ -1152,6 +1154,7 @@ class ReadsToolTest(unittest.IsolatedAsyncioTestCase):
         _ok, call = await self._call("nav_path_query", {"ok": 1}, **{**base, "snap_radius": 50})
         self.assertEqual(call.await_args.args[1]["snap_radius"], 50.0)
 
+    @slow_test
     async def test_players_visibility_forwards_pos_and_radius(self) -> None:
         rows = [
             {"uid": "76561198000000001", "distance": 20.0, "in_fov": 1, "line_of_sight": 1, "visible": 1}
@@ -1258,6 +1261,7 @@ class _ListingRuntime:
 
 
 class ReadsCatalogTest(unittest.IsolatedAsyncioTestCase):
+    @slow_test
     async def test_the_compact_catalog_lists_them_before_a_lease(self) -> None:
         with patch("dayz_mcp.server.ClientRuntime", _ListingRuntime):
             app, runtime = build_app(
@@ -1414,6 +1418,7 @@ class ServerReadWithoutClientToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200, polled)
         return list(polled["commands"])
 
+    @slow_test
     async def test_players_visibility_reaches_the_server_bridge_and_returns_its_rows(self) -> None:
         self.assertEqual(
             server.compute_bridge_ready(self.runtime.status())["reason"],
@@ -1462,6 +1467,7 @@ class ServerReadWithoutClientToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error"], "game_not_ready:reason=server_poll_stale")
         self.assertEqual(bound_queue(self.state, "server"), [])
 
+    @slow_test
     async def test_a_client_read_with_no_client_is_refused_as_before(self) -> None:
         result = _content_json(
             await self.app.call_tool("camera_get", {"timeout_s": 1.0})

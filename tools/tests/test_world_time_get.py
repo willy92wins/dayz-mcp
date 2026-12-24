@@ -442,6 +442,7 @@ class WorldTimeGetToolTest(unittest.IsolatedAsyncioTestCase):
                 await self.app.call_tool(COMMAND, {"timeout_s": True})
         call.assert_not_awaited()
 
+    @slow_test
     async def test_a_minute_sixty_read_is_carried_and_the_raw_read_kept(self) -> None:
         cases = (
             (
@@ -498,6 +499,7 @@ class WorldTimeGetToolTest(unittest.IsolatedAsyncioTestCase):
         call.assert_awaited_once_with(COMMAND, {}, "server", 1.0)
         self.assertEqual(result, envelope)
 
+    @slow_test
     async def test_a_bridge_refusal_reaches_the_caller_through_the_tool(self) -> None:
         # The embedded runtime's own call_bridge and wait_for_result, with only
         # the loopback state and the readiness snapshot faked.

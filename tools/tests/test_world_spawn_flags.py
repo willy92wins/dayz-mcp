@@ -15,6 +15,7 @@ from dayz_mcp import server
 from tests._addon_paths import addon_root
 from tests.test_precondition_docs import _assert_world_spawn_copy
 from tests.test_vehicle_trace_contract import _method_body
+from tests._tiers import slow_test
 
 
 SERVER_BRIDGE = addon_root() / "scripts" / "5_Mission" / "MCPBridge.c"
@@ -91,6 +92,7 @@ class WorldSpawnFlagsToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ECE_NOPERSISTENCY_WORLD", delete)
         self.assertIn("does not survive the run", delete)
 
+    @slow_test
     async def test_keepheight_nolifetime_and_unknown_bits_are_bad_flags(self) -> None:
         with patch.object(self.runtime, "call_bridge", new=AsyncMock()) as call:
             for flags in _BAD_CASES:
@@ -108,6 +110,7 @@ class WorldSpawnFlagsToolTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(str(raised.exception), "Error executing tool world_spawn: bad_flags")
         call.assert_not_awaited()
 
+    @slow_test
     async def test_allowed_mask_still_reaches_the_bridge(self) -> None:
         for flags in _ALLOWED_CASES:
             with self.subTest(flags=flags):

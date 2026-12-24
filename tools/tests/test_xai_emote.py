@@ -44,6 +44,7 @@ from tests.xai_helpers import (
     announce as _shared_announce,
     bound_state as _shared_bound_state,
 )
+from tests._tiers import slow_test
 
 EMOTE = "ai_emote"
 GOOD_XAI = EXPECTED_EXPANSION_AI_ARG_CONTRACT_HASH
@@ -185,6 +186,7 @@ class AiEmoteToolTest(unittest.TestCase):
         self.assertNotIn("remote_error", str(raised.exception))
         self.assertNotIn("bad_args", str(raised.exception))
 
+    @slow_test
     def test_description_lists_the_object_id_errors_with_expansion_details(self) -> None:
         # PX8 b H2: with object_id the call is ai_emote, a new mutation
         # behind the close-support gate, and the agent gets
@@ -200,6 +202,7 @@ class AiEmoteToolTest(unittest.TestCase):
             description,
         )
 
+    @slow_test
     def test_o8_server_states_keep_times_only_where_reached(self) -> None:
         # Mutant killed: a cancelled/timed_out answer keeping a start time
         # the watch never reached.
@@ -225,6 +228,7 @@ class AiEmoteToolTest(unittest.TestCase):
             result, {"ok": 1, "emote_state": "cancelled", "emote_pending": False}
         )
 
+    @slow_test
     def test_ai_emote_bad_target_unknown_or_idle_reports_emote_pending_false(self) -> None:
         # P2-2 negative: bad_target (and bad_args) when object_id names no
         # existing member — or an existing member with no pending request —
