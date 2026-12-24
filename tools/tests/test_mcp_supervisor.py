@@ -16,6 +16,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp.mcp_supervisor import (  # noqa: E402
     HEARTBEAT_ID,
+    LEASE_STATUS_TIMEOUT_S,
     RELOAD_TOOL_NAME,
     REPLAY_ID,
     Supervisor,
@@ -510,11 +511,15 @@ class WorkerDeathTest(SupervisorTestBase):
         self.assertEqual(payload["status"], "recycled")
         self.assertEqual(payload["generation"], 2)
 
-    def test_replacement_eof_during_replay_fails_the_reload_and_refuses_later_calls(self) -> None:
-        first = self.start()
+    def test_replacement_eof_during_replay_fails_the_reload_and_the_next_call_starts_a_worker(self) -> None:
+        self.start()
         self.handshake()
+        dying = [True]
 
         def dying_spawn() -> FakeWorker:
+            if not dying[0]:
+                return self._spawn()
+            dying[0] = False
             replacement = FakeWorker(2000, auto_answer=self.auto_answer)
             replacement.stdout.close()
             # It died at startup, as a worker without its registration does
@@ -531,13 +536,19 @@ class WorkerDeathTest(SupervisorTestBase):
             result_text(message),
             {"error": "initialize_replay_failed", "replacement_exit_code": 1},
         )
-        # The replacement that died mid-replay is the current generation; it is
-        # refused from here, never forwarded into.
+        # The replacement that died mid-replay is retired and parked: the next
+        # call starts a new worker instead of meeting the dead one.
+        dead = self.workers[-1]
+        self.assertTrue(dead.stdin_closed.is_set())
         self.supervisor.handle_host_line(self._call(8))
-        late = self.host.wait_for(lambda m: m.get("id") == 8)
-        self.assertEqual(result_text(late)["error"], "worker_died")
-        self.assertEqual(result_text(late)["generation"], 2)
-        self.assertFalse(any(m.get("id") == 8 for m in self.workers[-1].sent))
+        self.assertEqual(len(self.workers), 3)
+        fresh = self.workers[-1]
+        fresh.wait_for_sent(lambda m: m.get("id") == 8)
+        fresh.answer(8, {"ok": True})
+        self.assertEqual(
+            self.host.wait_for(lambda m: m.get("id") == 8)["result"], {"ok": True}
+        )
+        self.assertFalse(any(m.get("id") == 8 for m in dead.sent))
 
     def test_a_reserved_failure_keeps_itself_off_the_host_wire(self) -> None:
         # A heartbeat whose write fails is the supervisor's own request: its failure
@@ -606,7 +617,12 @@ class WorkerDeathTest(SupervisorTestBase):
 
         self.supervisor._log = notice_death
 
+        dying = [True]
+
         def dying_spawn() -> FakeWorker:
+            if not dying[0]:
+                return self._spawn()
+            dying[0] = False
             replacement = _DyingAtInitializedWorker(
                 2000, death_pending=death_pending, auto_answer=self.auto_answer
             )
@@ -621,11 +637,19 @@ class WorkerDeathTest(SupervisorTestBase):
         message = self.host.wait_for(lambda m: m.get("id") == 7)
         self.assertTrue(message["result"]["isError"])
         self.assertEqual(result_text(message)["error"], "initialize_replay_failed")
-        # The dead replacement is the current generation: the next call is refused.
+        # The dead replacement is retired and parked: the next call starts a new
+        # worker and is served there, never by the generation that died.
+        dead = self.workers[-1]
+        self.assertTrue(dead.stdin_closed.is_set())
         self.supervisor.handle_host_line(self._call(8))
-        late = self.host.wait_for(lambda m: m.get("id") == 8)
-        self.assertEqual(result_text(late)["error"], "worker_died")
-        self.assertEqual(result_text(late)["generation"], 2)
+        self.assertEqual(len(self.workers), 3)
+        fresh = self.workers[-1]
+        fresh.wait_for_sent(lambda m: m.get("id") == 8)
+        fresh.answer(8, {"ok": True})
+        self.assertEqual(
+            self.host.wait_for(lambda m: m.get("id") == 8)["result"], {"ok": True}
+        )
+        self.assertFalse(any(m.get("id") == 8 for m in dead.sent))
 
     @slow_test
     def test_a_live_worker_drain_timeout_does_not_fail_the_generation(self) -> None:
@@ -1592,6 +1616,130 @@ class WakeRefusalReasonTest(SupervisorTestBase):
                 self.assertEqual(answer["error"], "worker_died")
                 self.assertEqual(answer["generation"], 2)
                 self.assertNotIn("start_refused", answer)
+
+
+class _RefusingThenClosingWorker(_ReplayRefusingWorker):
+    """Refuses the replay and closes its output 20 ms after the answer."""
+
+    def record(self, raw: bytes) -> None:
+        super().record(raw)
+        try:
+            message = json.loads(raw)
+        except ValueError:
+            return
+        if isinstance(message, dict) and message.get("id") == REPLAY_ID:
+            timer = threading.Timer(0.02, self.stdout.close)
+            timer.daemon = True
+            timer.start()
+
+
+class ReplayFailureCleanupTest(SupervisorTestBase):
+    """A failed replacement is retired and parked, and never answers the host."""
+
+    _OBSERVE_PREFIX = "__dayz_mcp_supervisor_obs_"
+
+    def _call(self, ident: object) -> bytes:
+        return (
+            json.dumps({"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+                        "params": {"name": "ping"}}) + "\n"
+        ).encode("utf-8")
+
+    def _spawn_refusing(self, worker_class):
+        def spawn() -> FakeWorker:
+            if len(self.workers) == 1:
+                worker = worker_class(2000 + len(self.workers))
+                self.workers.append(worker)
+                return worker
+            return self._spawn()
+
+        return spawn
+
+    @staticmethod
+    def _supervisor_ids(
+        messages: list[dict], prefix: str = "__dayz_mcp_supervisor_"
+    ) -> list[object]:
+        return [
+            message.get("id")
+            for message in messages
+            if isinstance(message.get("id"), str)
+            and message["id"].startswith(prefix)
+        ]
+
+    def _assert_failed_reload_cleans_up(self, worker_class) -> None:
+        self.start()
+        self.handshake()
+        # A lease probe would wait this long; the reload answer must not.
+        self.supervisor._lease_status_timeout_s = 3.0
+        self.supervisor._spawn = self._spawn_refusing(worker_class)  # type: ignore[method-assign]
+        started = time.monotonic()
+        self.supervisor.handle_host_line(reload_call(7))
+        message = self.host.wait_for(lambda m: m.get("id") == 7)
+        elapsed = time.monotonic() - started
+        self.assertTrue(message["result"]["isError"])
+        self.assertEqual(
+            result_text(message),
+            {
+                "error": "initialize_replay_failed",
+                "replacement_exit_code": None,
+                "reason": "daemon_provenance_conflict",
+            },
+        )
+        self.assertLess(elapsed, LEASE_STATUS_TIMEOUT_S)
+        time.sleep(0.1)
+        self.assertEqual(self._supervisor_ids(self.host.messages()), [])
+        refused = self.workers[1]
+        self.assertTrue(refused.stdin_closed.is_set())
+        # The next request starts a new worker instead of meeting the one that
+        # never got its handshake.
+        self.supervisor.handle_host_line(self._call(8))
+        self.assertEqual(len(self.workers), 3)
+        fresh = self.workers[-1]
+        fresh.wait_for_sent(lambda m: m.get("id") == 8)
+        fresh.answer(8, {"ok": True})
+        self.assertEqual(
+            self.host.wait_for(lambda m: m.get("id") == 8)["result"], {"ok": True}
+        )
+        self.assertFalse(any(m.get("id") == 8 for m in refused.sent))
+        self.assertEqual(self._supervisor_ids(self.host.messages()), [])
+
+    def test_a_refusing_replacement_that_closes_its_output_leaks_no_supervisor_id(self) -> None:
+        self._assert_failed_reload_cleans_up(_RefusingThenClosingWorker)
+
+    def test_a_refusing_replacement_that_stays_alive_leaks_no_supervisor_id(self) -> None:
+        self._assert_failed_reload_cleans_up(_ReplayRefusingWorker)
+
+    def test_a_failing_generation_never_answers_a_lease_probe_to_the_host(self) -> None:
+        self.auto_answer = False
+        worker = self.start()
+        self.handshake()
+
+        def close_at_the_probe() -> None:
+            worker.wait_for_sent(
+                lambda m: isinstance(m.get("id"), str)
+                and m["id"].startswith(self._OBSERVE_PREFIX)
+            )
+            worker.stdout.close()
+
+        closer = threading.Thread(target=close_at_the_probe, daemon=True)
+        closer.start()
+        # A host id the supervisor reserves is refused, and that refusal's lease
+        # probe is still in flight when the transport fails.
+        self.supervisor.handle_host_line(
+            (
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": REPLAY_ID, "method": "tools/call",
+                     "params": {"name": "ping"}}
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        closer.join(timeout=DEADLINE_S)
+        refused = self.host.wait_for(lambda m: m.get("id") == REPLAY_ID)
+        self.assertTrue(refused["result"]["isError"])
+        time.sleep(0.1)
+        self.assertEqual(
+            self._supervisor_ids(self.host.messages(), self._OBSERVE_PREFIX), []
+        )
 
 
 if __name__ == "__main__":

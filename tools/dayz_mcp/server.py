@@ -160,6 +160,8 @@ from dayz_mcp.instance_context import (
     InstanceSelectionError,
     bind_instance_context,
     command_instance_selector,
+    host_config_code,
+    python_command,
     registration_name,
 )
 from dayz_mcp.server_cli import (
@@ -17147,22 +17149,25 @@ def _run_daemon(config: ServerConfig) -> int:
         daemon.make_status_provider = original  # type: ignore[method-assign]
 
 
-_START_REFUSAL_CODE = re.compile(r"[a-z0-9_]{1,64}")
-
-
 def _start_refusal_reason(exc: host_config.HostConfigError) -> str:
-    code = str(exc).strip()
-    return code if _START_REFUSAL_CODE.fullmatch(code) else "host_config_error"
+    return host_config_code(str(exc)) or "host_config_error"
 
 
-def _start_refusal_remedy() -> str:
+def _start_refusal_remedy(instance_token: str | None = None) -> str:
+    command = (
+        f"{python_command()} -m dayz_mcp.doctor --daemon-policy normal --json"
+        f"{command_instance_selector(instance_token)}"
+    )
+    # Only the Windows shell needs the call operator named; elsewhere the
+    # command runs as shlex quoted it.
+    lead = "In PowerShell, run: " if sys.platform == "win32" else "Run: "
     return (
-        f'Run "{sys.executable}" -m dayz_mcp.doctor --daemon-policy normal --json '
-        "to see what does not match and how to repair it, then restart the MCP client."
+        f"{lead}{command}. It says what does not match and how to repair it. "
+        "Then restart the MCP client."
     )
 
 
-def _answer_start_refusal(reason: str) -> None:
+def _answer_start_refusal(reason: str, instance_token: str | None = None) -> None:
     """Answer the first host request with why the client did not start.
 
     The host shows the person nothing of stderr, so a start refused by
@@ -17170,7 +17175,7 @@ def _answer_start_refusal(reason: str) -> None:
     silently. Any other line (notifications, noise) is skipped; if stdin ends
     or stdout is gone first, there is nobody left to tell.
     """
-    remedy = _start_refusal_remedy()
+    remedy = _start_refusal_remedy(instance_token)
     reader = getattr(sys.stdin, "buffer", sys.stdin)
     if reader is None:
         return
@@ -17245,7 +17250,9 @@ def run(argv: list[str] | None = None) -> int:
         if config.mode == "client":
             code = str(exc).strip() or "host_config_error"
             print(f"HostConfigError:{code}", file=sys.stderr, flush=True)
-            _answer_start_refusal(_start_refusal_reason(exc))
+            _answer_start_refusal(
+                _start_refusal_reason(exc), config.instance_token
+            )
             return 2
         raise
     if config.mode == "embedded":

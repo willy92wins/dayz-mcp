@@ -20,6 +20,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import control_client, core, dayz_test_tool, host_config, server
 from dayz_mcp.accredited_daemon_transport import AccreditedTransportError
+from dayz_mcp.instance_context import python_command
 from dayz_mcp.server import ServerConfig
 from tests.daemon_helpers import (
     DaemonHttpServer,
@@ -2214,6 +2215,7 @@ class ClientStartupHostConfigErrorTest(unittest.TestCase):
                             "resolve_daemon_provenance",
                             side_effect=host_config.HostConfigError(code),
                         ),
+                        patch.object(sys, "stdin", io.StringIO("")),
                         redirect_stderr(stderr),
                     ):
                         exit_code = server.run(
@@ -2278,6 +2280,7 @@ class ClientStartRefusalAnswerTest(unittest.TestCase):
         *,
         mode: str = "--client",
         out: _RefusingPipeOut | None = None,
+        extra: tuple[str, ...] = (),
     ) -> tuple[int, _RefusingPipeOut, str]:
         writer = out if out is not None else _RefusingPipeOut()
         stderr = io.StringIO()
@@ -2287,7 +2290,7 @@ class ClientStartRefusalAnswerTest(unittest.TestCase):
             patch.object(sys, "stdout", writer),
             self._redirect_stderr(stderr),
         ):
-            code = server.run(self._argv(mode))
+            code = server.run(self._argv(mode, *extra))
         return code, writer, stderr.getvalue()
 
     @staticmethod
@@ -2305,8 +2308,22 @@ class ClientStartRefusalAnswerTest(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         return json.loads(lines[0])
 
+    @staticmethod
+    def _expected_remedy(instance_token: str | None = None) -> str:
+        command = (
+            f"{python_command()} -m dayz_mcp.doctor --daemon-policy normal --json"
+        )
+        if instance_token is not None:
+            command += f" --instance {instance_token}"
+        lead = "In PowerShell, run: " if sys.platform == "win32" else "Run: "
+        return (
+            f"{lead}{command}. It says what does not match and how to repair it. "
+            "Then restart the MCP client."
+        )
+
     def _assert_refusal(
-        self, answer: dict, *, ident: object, code: str
+        self, answer: dict, *, ident: object, code: str,
+        instance_token: str | None = None,
     ) -> dict:
         self.assertEqual(answer["jsonrpc"], "2.0")
         self.assertEqual(answer["id"], ident)
@@ -2316,10 +2333,7 @@ class ClientStartRefusalAnswerTest(unittest.TestCase):
         self.assertEqual(data["error"], "client_start_refused")
         self.assertEqual(data["reason"], code)
         remedy = data["remedy"]
-        self.assertIn(
-            f'"{sys.executable}" -m dayz_mcp.doctor --daemon-policy normal --json',
-            remedy,
-        )
+        self.assertEqual(remedy, self._expected_remedy(instance_token))
         self.assertIn("restart the MCP client", remedy)
         self.assertEqual(
             error["message"], f"dayz-mcp did not start ({code}). {remedy}"
@@ -2435,6 +2449,26 @@ class ClientStartRefusalAnswerTest(unittest.TestCase):
         )
         self.assertEqual(code, 2)
         self._assert_refusal(self._answer(writer), ident=4, code=code_shaped)
+
+    def test_a_named_instance_command_carries_its_instance_flag(self) -> None:
+        from dayz_mcp.instance_context import reset_instance_context_for_tests
+
+        self.addCleanup(reset_instance_context_for_tests)
+        code, writer, _stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"),
+            [self._request(7)],
+            extra=("--instance", "demo"),
+        )
+        self.assertEqual(code, 2)
+        data = self._assert_refusal(
+            self._answer(writer), ident=7, code="daemon_provenance_conflict",
+            instance_token="demo",
+        )
+        self.assertIn(
+            f"{python_command()} -m dayz_mcp.doctor --daemon-policy normal --json"
+            " --instance demo",
+            data["remedy"],
+        )
 
     def test_embedded_mode_raises_as_today(self) -> None:
         with self.assertRaises(host_config.HostConfigError):

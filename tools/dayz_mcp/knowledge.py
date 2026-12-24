@@ -44,18 +44,24 @@ KNOWLEDGE_INDEX_INVALID = with_next_step(
     f"knowledge_index_invalid: {KNOWLEDGE_REMEDY}",
     "dayz_knowledge_prepare",
 )
-KNOWLEDGE_PACK_MISSING = with_next_step(
-    f"knowledge_pack_missing: install with {knowledge_pack.INSTALLER_REMEDY}",
-    "dayz_knowledge_status",
-)
-KNOWLEDGE_PACK_INVALID = with_next_step(
-    f"knowledge_pack_invalid: install with {knowledge_pack.INSTALLER_REMEDY}",
-    "dayz_knowledge_status",
-)
 KNOWLEDGE_QUERY_WHEN_PACK_MISSING = (
     "If the index is missing, call dayz_knowledge_status. "
     "Call dayz_knowledge_prepare only when status.can_prepare is true."
 )
+
+
+def _install_command() -> str:
+    from dayz_mcp.instance_context import current_instance_token
+
+    return knowledge_pack.install_command(current_instance_token())
+
+
+def _knowledge_pack_error(code: str) -> str:
+    """A remedy naming this Python and the instance; built when it is sent."""
+    return with_next_step(
+        f"{code}: install with {_install_command()}",
+        "dayz_knowledge_status",
+    )
 
 
 class KnowledgeIndexError(ValueError):
@@ -598,7 +604,7 @@ def _status(path: Path) -> dict[str, Any]:
         "pack_state": pack_state,
         "can_query": index_state == "valid",
         "can_prepare": pack_state == "valid",
-        "install_command": knowledge_pack.INSTALLER_REMEDY,
+        "install_command": _install_command(),
         "index_path": str(path.resolve()),
         "pack_path": str(pack_path.resolve()) if pack_path is not None else None,
         "index_reason": index_reason,
@@ -657,8 +663,8 @@ def _query_unavailable_error(path: Path, *, index_missing: bool) -> str:
     if status["can_prepare"]:
         return KNOWLEDGE_NOT_INSTALLED if index_missing else KNOWLEDGE_INDEX_INVALID
     if status["pack_reason"] == "pack_missing":
-        return KNOWLEDGE_PACK_MISSING
-    return KNOWLEDGE_PACK_INVALID
+        return _knowledge_pack_error("knowledge_pack_missing")
+    return _knowledge_pack_error("knowledge_pack_invalid")
 
 
 def register_knowledge_tools(
@@ -730,16 +736,16 @@ def register_knowledge_tools(
         try:
             pack_path = knowledge_pack.resolve_pack_dir()
         except Exception:
-            raise ToolError(KNOWLEDGE_PACK_INVALID) from None
+            raise ToolError(_knowledge_pack_error("knowledge_pack_invalid")) from None
         if not pack_path.exists():
-            raise ToolError(KNOWLEDGE_PACK_MISSING)
+            raise ToolError(_knowledge_pack_error("knowledge_pack_missing"))
         if not pack_path.is_dir():
-            raise ToolError(KNOWLEDGE_PACK_INVALID)
+            raise ToolError(_knowledge_pack_error("knowledge_pack_invalid"))
         try:
             entries = extract_pack(pack_path)
             validate_index(entries)
         except Exception:
-            raise ToolError(KNOWLEDGE_PACK_INVALID) from None
+            raise ToolError(_knowledge_pack_error("knowledge_pack_invalid")) from None
         try:
             result = _publish_index(path, entries)
         except KnowledgePrepareConflict:

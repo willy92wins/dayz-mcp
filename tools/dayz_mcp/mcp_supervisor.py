@@ -57,13 +57,14 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
+
+from dayz_mcp.instance_context import host_config_code
 
 
 # Reserved ids the supervisor sends on its own behalf. The host never issued them, so
@@ -81,9 +82,6 @@ def _is_observe_id(ident: object) -> bool:
 
 RELOAD_TOOL_NAME = "server_reload"
 _MODERN_PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
-# A start refusal reason travels only when it is shaped like the code the client
-# sends (server._START_REFUSAL_CODE); free text never does.
-_START_REFUSAL_CODE = re.compile(r"[a-z0-9_]{1,64}")
 RELOAD_TOOL = {
     "name": RELOAD_TOOL_NAME,
     "description": (
@@ -170,10 +168,9 @@ def _answer_error_reason(message: dict) -> str | None:
     data = error.get("data")
     if not isinstance(data, dict):
         return None
-    reason = data.get("reason")
-    if isinstance(reason, str) and _START_REFUSAL_CODE.fullmatch(reason):
-        return reason
-    return None
+    # A start refusal reason travels only when it is shaped like a code; free
+    # text never does. One shape, shared with server and doctor.
+    return host_config_code(data.get("reason"))
 
 
 def terminate_tree(process: WorkerProcess, *, log: Callable[[str], None]) -> None:
@@ -291,7 +288,9 @@ class Supervisor:
             generation.detached.update(ident for ident, _ in pending)
             self._state.notify_all()
         host_pending = [
-            (ident, method) for ident, method in pending if ident not in _RESERVED_IDS
+            (ident, method)
+            for ident, method in pending
+            if ident not in _RESERVED_IDS and not _is_observe_id(ident)
         ]
         self._log(
             f"worker generation={generation.number} transport failed ({reason}); "
@@ -506,12 +505,18 @@ class Supervisor:
                 # The replacement's exit code when the reload gave up on it, or
                 # None if it had not exited by then. It does not say whether the
                 # replacement answered initialize first (fb-20261102-134653-e0ce).
+                exit_code = replacement.process.poll()
+                reason = replacement.replay_error_reason
+                # Retired and parked as after a failed wake: a replacement that
+                # never took the handshake must not be left as the current
+                # worker for the next request to reach.
+                self._park_after_failed_wake(replacement)
                 failure: dict[str, object] = {
                     "error": "initialize_replay_failed",
-                    "replacement_exit_code": replacement.process.poll(),
+                    "replacement_exit_code": exit_code,
                 }
-                if replacement.replay_error_reason is not None:
-                    failure["reason"] = replacement.replay_error_reason
+                if reason is not None:
+                    failure["reason"] = reason
                 self._reply(request_id, failure, is_error=True)
                 return
         finally:

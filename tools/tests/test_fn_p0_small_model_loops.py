@@ -386,7 +386,7 @@ class KnowledgeDeadEndTest(unittest.IsolatedAsyncioTestCase):
                     await app.call_tool("dayz_knowledge_find", {"query": "Get"})
             message = str(raised.exception)
             self.assertIn("knowledge_pack_missing", message)
-            self.assertIn(knowledge_pack.INSTALLER_REMEDY, message)
+            self.assertIn(knowledge_pack.install_command(), message)
             self.assertIn("next_step=dayz_knowledge_status", message)
             self.assertNotIn("then dayz_knowledge_prepare", message)
 
@@ -406,7 +406,7 @@ class KnowledgeDeadEndTest(unittest.IsolatedAsyncioTestCase):
                 status = knowledge._status(missing_index)
         self.assertFalse(status["can_prepare"])
         self.assertEqual(status["pack_state"], "missing")
-        self.assertEqual(status["install_command"], knowledge_pack.INSTALLER_REMEDY)
+        self.assertEqual(status["install_command"], knowledge_pack.install_command())
         self.assertNotIn("dayz_knowledge_prepare", status["install_command"])
 
     async def test_find_still_routes_to_prepare_when_pack_is_valid(self) -> None:

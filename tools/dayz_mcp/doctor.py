@@ -19,9 +19,10 @@ from dayz_mcp import accredited_daemon_transport as transport
 from dayz_mcp import daemon_policy, host_config, orphan_guard
 from dayz_mcp import pinned_keyfile
 from dayz_mcp.daemon_policy import AccreditedDaemonPolicy
+from dayz_mcp.instance_context import host_config_code
 from dayz_mcp.knowledge_pack import (
-    INSTALLER_REMEDY,
     default_manifest_path,
+    install_command,
     resolve_pack_dir,
     target_game_build,
 )
@@ -120,7 +121,6 @@ DIAGNOSTIC_CHECKS = frozenset(
         "summary",
     }
 )
-_HOST_CONFIG_CODE = re.compile(r"[a-z][a-z0-9_]{2,63}")
 
 
 CommandSource = Callable[[], tuple[int, str]]
@@ -871,12 +871,14 @@ def _check_knowledge_pack(
     pack = Path(pack_dir).resolve()
     manifest = Path(manifest_path).resolve()
     if not pack.is_dir():
+        from dayz_mcp.instance_context import current_instance_token
+
         findings.append(
             _finding(
                 "KNOWLEDGE_PACK_MISSING",
                 severity="WARN",
                 path=str(pack),
-                remedy=INSTALLER_REMEDY,
+                remedy=install_command(current_instance_token()),
             )
         )
         return
@@ -1869,15 +1871,10 @@ def _diagnose(
         try:
             sources.client_provenance()
         except host_config.HostConfigError as error:
-            code = str(error)
             findings.append(
                 _finding(
                     "CLIENT_START_REFUSED",
-                    reason=(
-                        code
-                        if _HOST_CONFIG_CODE.fullmatch(code)
-                        else "host_config_error"
-                    ),
+                    reason=host_config_code(str(error)) or "host_config_error",
                     remedy="dayz-mcp setup --json",
                 )
             )
@@ -2076,8 +2073,8 @@ def _diagnostic_failure(check: str, error: BaseException) -> dict[str, object]:
         "summary": {"fail": 0, "warn": 0},
     }
     if type(error) is host_config.HostConfigError:
-        code = str(error)
-        if _HOST_CONFIG_CODE.fullmatch(code):
+        code = host_config_code(str(error))
+        if code is not None:
             payload["exception_code"] = code
     return payload
 
