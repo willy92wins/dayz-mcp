@@ -1,6 +1,6 @@
 # Quickstart
 
-Install DayZ-MCP from the Steam Workshop item and the v1.6 GitHub release, in
+Install DayZ-MCP from the Steam Workshop item and the v2.0 GitHub release, in
 five steps, and check the installation and connectivity from your agent. An AI agent
 can follow [llms-install.md](llms-install.md), which carries the exact commands;
 this page is the short form. The clone (development) path is in
@@ -13,11 +13,11 @@ Everything else in this repo is optional until this works.
 and a DayZ server you may load mods on. The daemon binds `127.0.0.1` and drives a game on the same machine;
 there is no remote mode.
 
-You also need **Claude Code** installed as a native Windows executable
-(`claude.exe`). `dayz-mcp setup` requires Claude Code today: a Codex-only host
-stops with `installer_cli_missing` for the claude role, and Codex-only support
-comes later. When a native `codex.exe` is present (or passed with `--codex-exe`),
-`setup` registers Codex too.
+You also need **Claude Code or Codex** installed as a native Windows executable
+(`claude.exe`, `codex.exe`). Either one is enough: `dayz-mcp setup` registers
+every client it finds, and `--clients claude`, `--clients codex` or
+`--clients claude,codex` chooses explicitly. A chosen client with no native
+executable stops with `installer_cli_missing` for its role.
 
 **1 — Subscribe to the mod.** In Steam, subscribe to the
 [DayZ-MCP Workshop item](https://steamcommunity.com/sharedfiles/filedetails/?id=3846741037)
@@ -27,7 +27,7 @@ inside. If the server verifies signatures (`verifySignatures = 2`, the default o
 retail `DayZServer`), copy `Keys\DayZ_MCP.bikey` from that folder into the
 server's `keys` folder.
 
-**2 — Install uv and the v1.6 release** into a persistent venv outside any clone.
+**2 — Install uv and the v2.0 release** into a persistent venv outside any clone.
 The two `## Commands` blocks in [llms-install.md](llms-install.md) are the full
 recipe: block 1 installs uv from winget and Python 3.14; block 2 downloads the
 release assets with `SHA256SUMS.txt` checked, creates the venv with Python's `venv`
@@ -51,9 +51,10 @@ Its JSON returns `mod_arg`, `server_profiles_arg` and `client_profiles_arg`.
 It also returns `stdio_entry` (`name`, `command`, `args` and the ready-to-paste
 `mcpServers` fragment) for MCP clients other than Claude Code and Codex such as
 Cursor or Cline: the process is the one setup registered, and its args carry the
-keyfile path, never the key. Setup still requires a supported client
-(`installer_no_clients` otherwise), so the entry adds another client on a machine
-that already has one.
+keyfile path, never the key. Setup still requires a supported client: with neither
+installed it stops with `installer_cli_missing` for the claude role, and a run
+that registers no client fails with `installer_no_clients`; the entry adds
+another client on a machine that already has one.
 It also returns the informational `dayz_test_run` object (`ready`,
 `prerequisites` with `ok`/`path`/`remedy` and `error` when a probe timed out
 or failed, `missing`, `next_steps`, `policy`); those checks run under a 10 s
@@ -112,8 +113,9 @@ register is printed with the reason. The pre-check uses `claude` / `codex.cmd`;
 registration then needs the native `claude.exe` / `codex.exe` (`install_mcp.py`).
 Without those you get `installer_cli_not_native_exe`. The `claude mcp add` /
 `codex.cmd mcp add` lines the installer prints are only for doing it by hand
-(`tools/install-mcp.ps1`). A Codex-only install registers, but the daemon's
-provenance check still requires a Claude Code registration (see
+(`tools/install-mcp.ps1`). This is the clone installer, which writes no daemon
+authority record: its daemon still requires a Claude Code registration, and also
+the Codex one when `~/.codex/config.toml` exists (see
 [docs/INSTALL.md](docs/INSTALL.md#partial-registrations-and-the-provenance-gate)).
 
 AddonBuilder also needs the **Visual C++ runtimes**. Without any of them it
@@ -125,13 +127,13 @@ but only runs them the first time a game is launched from its UI; on a clean
 machine, run those installers yourself first.
 
 **GitHub Release variant (historical).** Do not use the v1.5 addon zip on a current
-(1.6) clone: that zip ships `bridge_version` 12, and this tree expects 13, so
+(2.0) clone: that zip ships `bridge_version` 12, and this tree expects 13, so
 `bridge_status` stays `ready: false` (`version_mismatch`). The v1.5 zip is only
 valid after `git checkout v1.5`, or pack the PBO from this clone (step 3).
 A labelled historical file from that release is
 [VERSION.json](https://github.com/willy92wins/dayz-mcp/releases/download/v1.5/VERSION.json)
 (v1.5; not an install recipe). The Python half of the clone path is still the
-checkout; the v1.6 release also carries the wheel and `dayz-mcp-requirements.txt`
+checkout; the v2.0 release also carries the wheel and `dayz-mcp-requirements.txt`
 for the install above.
 
 **1 — Map the work drive.** DayZ Tools resolve addon sources through `P:\`, and

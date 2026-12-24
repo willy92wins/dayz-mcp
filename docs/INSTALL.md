@@ -2,7 +2,7 @@
 
 DayZ-MCP runs on Windows, next to the game it drives. This page is the
 reference: the steps, what the installer does, and the host problems that fail
-closed. The user install — Workshop item plus the v1.6 release wheel, finished
+closed. The user install — Workshop item plus the v2.0 release wheel, finished
 with `dayz-mcp setup --json` — is [llms-install.md](../llms-install.md); the
 short version is [QUICKSTART.md](../QUICKSTART.md). The clone path described
 below is the development install.
@@ -13,13 +13,14 @@ below is the development install.
   `DayZDiag_x64`)
 - DayZ 1.30: v1.6 is verified on 1.30.164289
 - Python **3.11 or newer**
-- **Claude Code or Codex** installed as a native Windows executable — the
-  installer registers whichever you have. A host with only Codex registers and
-  then stops at startup: the daemon's provenance check still requires a Claude
-  Code registration (see "Partial registrations and the provenance gate" below).
-  The installed wheel path (`dayz-mcp setup`) requires Claude Code today and
-  does not support a Codex-only host yet; see
-  [llms-install.md](../llms-install.md).
+- **Claude Code or Codex** installed as a native Windows executable — either
+  one is enough, or both. The installed wheel path (`dayz-mcp setup`) registers
+  the clients it finds, and `--clients claude`, `--clients codex` or
+  `--clients claude,codex` chooses; see [llms-install.md](../llms-install.md).
+  The clone installer registers whichever client it finds too, but it writes no
+  daemon authority record: a Codex-only clone install registers and then stops
+  at startup, because the daemon's provenance check still requires a Claude Code
+  registration (see "Partial registrations and the provenance gate" below).
 - A DayZ server you are allowed to run mods on. The daemon binds `127.0.0.1`
   only and sits on the same machine as the game it drives — there is no remote
   mode and no multi-user mode, by design. The reference deployment is a local
@@ -116,13 +117,16 @@ to its JSON result, and `install-mcp.ps1` prints it as
 `dayz-mcp` entry warns the same way. The warning is computed from the host
 files (`~/.claude.json`, `~/.codex/config.toml`), not from the pinned manifest.
 
-The daemon's provenance check is sealed into the native launcher and needs a
-Claude Code registration; when `~/.codex/config.toml` exists it also needs the
-Codex registration. A Codex-only host registers and then stops at client
-startup with `daemon_provenance_incomplete`, and so does a Claude-only install
-on a machine whose Codex config exists without the entry. Register both clients
-(or, for the second case, remove/rename that Codex file) until the gate is
-relaxed; opening it needs a launcher rebuild and the owner's approval.
+The clone installer writes no daemon authority record, so this gate is what its
+daemon applies: the provenance check is sealed into the native launcher and
+needs a Claude Code registration; when `~/.codex/config.toml` exists it also
+needs the Codex registration. A Codex-only clone host registers and then stops
+at client startup with `daemon_provenance_incomplete`, and so does a
+Claude-only clone install on a machine whose Codex config exists without the
+entry. Register both clients (or, for the second case, remove/rename that Codex
+file) until the gate is relaxed; opening it needs a launcher rebuild and the
+owner's approval. With a record from `dayz-mcp setup`, the daemon asks only for
+the clients that were chosen.
 
 `--pin-clis` keeps the other client's pinned entry when its executable is still
 there and unchanged, so pinning one client does not break `dayz-mcp doctor` or

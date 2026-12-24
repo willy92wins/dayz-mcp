@@ -537,7 +537,7 @@ python tools/release/cleanroom.py `
 `--clients` takes `claude,codex`, `claude`, `codex` or `none`; `--claude-exe`
 and `--codex-exe` are passed to `setup` only for the clients requested.
 `--assets` is either a folder holding the five release assets or a tag such as
-`v1.6`, which downloads them from the GitHub release.
+`v2.0`, which downloads them from the GitHub release.
 
 Everything runs inside the empty `--root`: `USERPROFILE`, `HOME`, `APPDATA`,
 `LOCALAPPDATA` and `TEMP`/`TMP` point into it, and `CODEX_HOME` /

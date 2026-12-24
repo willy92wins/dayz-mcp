@@ -515,10 +515,16 @@ class LlmsInstallDocsTest(unittest.TestCase):
         self.assertNotIn("sin clonar", lowered)
         self.assertIn(
             "https://github.com/willy92wins/dayz-mcp/releases/download/"
-            "v1.6/dayz-mcp-requirements.txt",
+            "v2.0/dayz-mcp-requirements.txt",
             body,
-            "llms-install.md must point at the published v1.6 requirements "
+            "llms-install.md must point at the published v2.0 requirements "
             "asset that the wheel install consumes",
+        )
+        self.assertNotIn(
+            "v1.6",
+            body,
+            "llms-install.md still names the v1.6 release that the wheel "
+            "install of this branch does not use",
         )
         for phrase in STALE_CLONE_ONLY_PHRASES:
             self.assertNotIn(
@@ -536,18 +542,57 @@ class LlmsInstallDocsTest(unittest.TestCase):
                         f"{doc_name} still carries the stale phrase {phrase!r}",
                     )
 
-    def test_setup_requires_python_311_and_native_claude_code(self) -> None:
-        body = _read("llms-install.md")
+    def _assert_wheel_path_takes_either_client(self, body: str, label: str) -> None:
         lowered = body.casefold()
-        self.assertNotIn("codex is optional", lowered)
-        self.assertIn("Python 3.11", body)
-        self.assertIn("Claude Code", body)
-        self.assertIn("Codex", body)
-        self.assertIn("native", lowered)
-        self.assertIn("claude.exe", body)
-        self.assertIn("requires Claude Code", body)
-        self.assertIn("Codex-only", body)
-        self.assertIn("installer_cli_missing", body)
+        self.assertNotIn("codex is optional", lowered, label)
+        self.assertIn("Python 3.11", body, label)
+        self.assertIn("Claude Code", body, label)
+        self.assertIn("Codex", body, label)
+        self.assertIn("native", lowered, label)
+        self.assertIn("claude.exe", body, label)
+        self.assertIn("codex.exe", body, label)
+        self.assertIn("installer_cli_missing", body, label)
+        self.assertIn("--clients", body, label)
+        self.assertRegex(
+            body,
+            r"Claude Code or Codex",
+            f"{label}: the release install must name Claude Code and Codex as "
+            "alternative clients",
+        )
+        self.assertRegex(
+            body,
+            r"(?i)either (?:one|client)(?: of the two| of them)? is enough",
+            f"{label}: the release install must say that either client is enough",
+        )
+        for old in ("requires claude code", "codex-only support"):
+            self.assertNotIn(
+                old,
+                lowered,
+                f"{label}: the guide still says that a Codex-only host is not "
+                f"supported yet ({old!r})",
+            )
+
+    def test_setup_accepts_python_311_and_native_claude_code_or_codex(self) -> None:
+        body = _read("llms-install.md")
+        self._assert_wheel_path_takes_either_client(body, "llms-install.md")
+
+    def test_wheel_guide_going_back_to_claude_code_only_turns_red(self) -> None:
+        body = _read("llms-install.md")
+        old_sentence = (
+            " `dayz-mcp setup` requires Claude Code today: a Codex-only host "
+            "stops with `installer_cli_missing` for the claude role, and "
+            "Codex-only support comes later.\n"
+        )
+        with self.assertRaises(AssertionError):
+            self._assert_wheel_path_takes_either_client(
+                body + old_sentence, "llms-install.md + old sentence"
+            )
+        claude_only = body.replace("Claude Code or Codex", "Claude Code")
+        self.assertNotEqual(claude_only, body)
+        with self.assertRaises(AssertionError):
+            self._assert_wheel_path_takes_either_client(
+                claude_only, "llms-install.md without Codex as a choice"
+            )
 
     def test_guide_documents_workshop_mod_and_client_profiles(self) -> None:
         body = _read("llms-install.md")

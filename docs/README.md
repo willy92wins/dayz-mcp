@@ -6,7 +6,7 @@ here, plus the operational guides that were already in `docs/`.
 ## Start here
 
 - [QUICKSTART.md](../QUICKSTART.md) — the five steps from the Workshop item and
-  the v1.6 release to an agent reading live state; the clone (development) route
+  the v2.0 release to an agent reading live state; the clone (development) route
   is in its second half.
 - [llms-install.md](../llms-install.md) — the install guide an AI agent
   follows: the Workshop mod, the release wheel with `uv`, and

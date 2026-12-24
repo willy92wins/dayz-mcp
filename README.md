@@ -49,13 +49,14 @@ to read.
 - Windows, with DayZ and DayZ Tools installed (the server talks to `DayZDiag_x64`).
 - DayZ 1.30 (v1.6 is verified on 1.30.164289).
 - Python **3.11 or newer**.
-- **Claude Code**, installed as a native Windows executable (`claude.exe`).
-  The Workshop + release install (`dayz-mcp setup`) requires it today: a
-  Codex-only host stops with `installer_cli_missing` for the claude role, and
-  Codex-only support comes later. When a native `codex.exe` is present,
-  `setup` registers Codex as well. The clone installer described below
-  registers whichever client it finds; a Codex-only clone registration still
-  needs a Claude Code registration for the daemon's provenance check (see
+- **Claude Code or Codex**, installed as a native Windows executable
+  (`claude.exe`, `codex.exe`). The Workshop + release install (`dayz-mcp setup`)
+  registers whichever of the two it finds: either one is enough, or both. The
+  `--clients claude`, `--clients codex` and `--clients claude,codex` options
+  choose explicitly. The clone installer described below registers whichever
+  client it finds too, but it writes no daemon authority record: there the
+  daemon still requires a Claude Code registration, and also the Codex one when
+  `~/.codex/config.toml` exists (see
   [the provenance note](docs/INSTALL.md#partial-registrations-and-the-provenance-gate)).
 - A DayZ server you are allowed to run mods on. The daemon binds `127.0.0.1` only,
   on the same machine as the game it drives: there is no remote mode.
@@ -63,7 +64,7 @@ to read.
 ## Install
 
 Subscribe to the [DayZ-MCP Workshop item](https://steamcommunity.com/sharedfiles/filedetails/?id=3846741037)
-for the mod; the Python half comes from the v1.6 GitHub release as a wheel
+for the mod; the Python half comes from the v2.0 GitHub release as a wheel
 installed with `uv` into a persistent venv outside any clone, finished with
 `dayz-mcp.exe setup --json`. [llms-install.md](llms-install.md) has the exact
 commands for a person or an AI agent, and [QUICKSTART.md](QUICKSTART.md) is the
