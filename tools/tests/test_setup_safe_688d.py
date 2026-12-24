@@ -1208,6 +1208,88 @@ class SetupSafeTest(unittest.TestCase):
         self.assertNotEqual(self._gate_calls(second_calls), [])
         self.assertNotEqual(self._adds_or_removes(second_calls), [])
 
+    @staticmethod
+    def _profile_config_paths(root: Path) -> tuple[Path, Path]:
+        return (
+            root / "profiles" / "server" / "dayz_mcp.json",
+            root / "profiles" / "client" / "dayz_mcp.json",
+        )
+
+    def test_refused_registration_leaves_existing_profile_configs_untouched(self) -> None:
+        first_port = _free_port()
+        runner = ListenerGateRunner(self.claude_config, self.codex_config)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, first, _text = self.run_setup(
+                runner=runner, args=self._setup_args(first_port)
+            )
+        self.assertEqual(code, 0, first)
+        configs = self._profile_config_paths(self.state)
+        before = tuple(config.read_bytes() for config in configs)
+        key_before = (self.state / "dayz_mcp.key").read_bytes()
+        second_port = _free_port()
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+            _listening(second_port),
+        ):
+            code, payload, _text = self.run_setup(
+                runner=runner, args=self._setup_args(second_port)
+            )
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "runs_backup_gate_failed")
+        self.assertEqual(tuple(config.read_bytes() for config in configs), before)
+        self.assertEqual((self.state / "dayz_mcp.key").read_bytes(), key_before)
+
+    def test_refused_first_registration_creates_no_profile_configs(self) -> None:
+        port = _free_port()
+        runner = ListenerGateRunner(self.claude_config, self.codex_config)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+            _listening(port),
+        ):
+            code, payload, _text = self.run_setup(
+                runner=runner, args=self._setup_args(port)
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["error"]["code"], "runs_backup_gate_failed")
+        self.assertEqual(payload["error"]["gate"], "listener_present")
+        for config in self._profile_config_paths(self.state):
+            self.assertFalse(config.exists(), config)
+
+    def test_registration_with_a_new_port_writes_both_profile_configs(self) -> None:
+        first_port = _free_port()
+        runner = ListenerGateRunner(self.claude_config, self.codex_config)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, first, _text = self.run_setup(
+                runner=runner, args=self._setup_args(first_port)
+            )
+        self.assertEqual(code, 0, first)
+        key_before = (self.state / "dayz_mcp.key").read_bytes()
+        second_port = _free_port()
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, second, _text = self.run_setup(
+                runner=runner, args=self._setup_args(second_port)
+            )
+        self.assertEqual(code, 0, second)
+        self.assertTrue(second["ok"])
+        self.assertEqual((self.state / "dayz_mcp.key").read_bytes(), key_before)
+        expected = (
+            install_mcp.config_payload(second_port, "test-key-123") + "\n"
+        ).encode("ascii")
+        for config in self._profile_config_paths(self.state):
+            self.assertEqual(config.read_bytes(), expected)
+
     def test_second_setup_keeps_configs_another_reader_holds_open(self) -> None:
         port = _free_port()
         args = self._setup_args(port)

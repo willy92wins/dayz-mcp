@@ -2977,9 +2977,6 @@ def _run_setup(
             runner=runner,
         )
         key = install_mcp._load_or_create_key(keyfile, key_factory)
-        payload_text = install_mcp.config_payload(port, key)
-        install_mcp._write_config(server_profiles / "dayz_mcp.json", payload_text)
-        install_mcp._write_config(client_profiles / "dayz_mcp.json", payload_text)
         options = install_mcp.InstallerOptions(
             port=port,
             keyfile=keyfile,
@@ -3011,6 +3008,11 @@ def _run_setup(
             registered_clients = selected_clients
         if not registered_clients:
             raise install_mcp.InstallerContractError("installer_no_clients")
+        # A refused or failed registration must leave the profile configs as
+        # they were: write them only once the registration has committed.
+        payload_text = install_mcp.config_payload(port, key)
+        install_mcp._write_config(server_profiles / "dayz_mcp.json", payload_text)
+        install_mcp._write_config(client_profiles / "dayz_mcp.json", payload_text)
         # The authority record is the installer's own root of trust for the
         # daemon. It is published only after the client registration committed;
         # a rolled-back registration never reaches this point and leaves the
