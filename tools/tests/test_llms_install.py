@@ -103,6 +103,43 @@ def _read(rel: str) -> str:
     return (REPO / rel).read_text(encoding="utf-8")
 
 
+_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_MD_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+
+
+def _heading_anchors(rel: str) -> set[str]:
+    """GitHub-style anchors of the headings in a document."""
+    anchors: set[str] = set()
+    seen: dict[str, int] = {}
+    for line in _read(rel).splitlines():
+        match = _HEADING_RE.match(line)
+        if not match:
+            continue
+        text = re.sub(r"`([^`]*)`", r"\1", match.group(2)).strip().lower()
+        slug = re.sub(r"[^\w\- ]", "", text).replace(" ", "-")
+        count = seen.get(slug, 0)
+        seen[slug] = count + 1
+        anchors.add(slug if count == 0 else f"{slug}-{count}")
+    return anchors
+
+
+def _relative_links(rel: str) -> list[tuple[str, str]]:
+    """(repo-relative target path, anchor) of every relative Markdown link."""
+    document = (REPO / rel).resolve()
+    links: list[tuple[str, str]] = []
+    for target in _MD_LINK_RE.findall(_read(rel)):
+        if "://" in target or target.startswith("mailto:"):
+            continue
+        path, _sep, anchor = target.partition("#")
+        resolved = (document.parent / path).resolve() if path else document
+        try:
+            repo_rel = resolved.relative_to(REPO.resolve())
+        except ValueError:
+            continue
+        links.append((repo_rel.as_posix(), anchor))
+    return links
+
+
 def _module_string_constant(rel: str, name: str) -> str:
     path = REPO / rel
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -964,6 +1001,139 @@ class DocumentedReleaseAssetGetHelpersTest(unittest.TestCase):
         self.assertEqual(failures, [])
         self.assertEqual(len(offline), 1)
 
+
+class UpdatingFromEarlierVersionDocsTest(unittest.TestCase):
+    """A guide says how to update from an earlier version, within its limits."""
+
+    LLMS_HEADING = "## Updating from an earlier version"
+    INSTALL_HEADING = "## Updating"
+    LLMS_MAX_LINES = 35
+    INSTALL_MAX_LINES = 25
+
+    def _llms_section(self) -> str:
+        body = _extract_h2_section(
+            _read("llms-install.md"), self.LLMS_HEADING, doc_name="llms-install.md"
+        )
+        return "\n".join([self.LLMS_HEADING, *body])
+
+    def _install_section(self) -> str:
+        body = _extract_h2_section(
+            _read("docs/INSTALL.md"), self.INSTALL_HEADING, doc_name="docs/INSTALL.md"
+        )
+        return "\n".join([self.INSTALL_HEADING, *body])
+
+    def test_sections_exist_and_respect_their_line_limits(self) -> None:
+        for label, section, limit in (
+            ("llms-install.md '## Updating from an earlier version'", self._llms_section(), self.LLMS_MAX_LINES),
+            ("docs/INSTALL.md '## Updating'", self._install_section(), self.INSTALL_MAX_LINES),
+        ):
+            with self.subTest(section=label):
+                lines = section.splitlines()
+                self.assertLessEqual(
+                    len(lines),
+                    limit,
+                    f"{label} has {len(lines)} lines; limit is {limit}",
+                )
+
+    def test_llms_section_follows_checking_the_installation_later(self) -> None:
+        headings = [
+            line.strip()
+            for line in _read("llms-install.md").splitlines()
+            if line.startswith("## ")
+        ]
+        self.assertIn(
+            "## Checking the installation later",
+            headings,
+            "llms-install.md lost '## Checking the installation later'",
+        )
+        index = headings.index("## Checking the installation later")
+        self.assertLess(index + 1, len(headings))
+        self.assertEqual(
+            headings[index + 1],
+            self.LLMS_HEADING,
+            "the updating section must come right after "
+            "'## Checking the installation later'",
+        )
+
+    def test_install_section_comes_before_tests(self) -> None:
+        headings = [
+            line.strip()
+            for line in _read("docs/INSTALL.md").splitlines()
+            if line.startswith("## ")
+        ]
+        self.assertIn(self.INSTALL_HEADING, headings)
+        self.assertIn("## Tests", headings)
+        self.assertLess(
+            headings.index(self.INSTALL_HEADING),
+            headings.index("## Tests"),
+            "docs/INSTALL.md '## Updating' must come before '## Tests'",
+        )
+
+    def test_llms_section_closes_clients_before_running_block_2(self) -> None:
+        section = self._llms_section().casefold()
+        close_pos = section.find("close dayz")
+        run_pos = section.find("run block 2")
+        self.assertNotEqual(
+            close_pos, -1, "the updating section does not tell to close DayZ"
+        )
+        self.assertNotEqual(
+            run_pos, -1, "the updating section does not tell to run block 2"
+        )
+        self.assertLess(
+            close_pos,
+            run_pos,
+            "closing the clients and waiting for the daemon must come before "
+            "running block 2",
+        )
+
+    def test_llms_section_names_setup_error_codes(self) -> None:
+        section = self._llms_section()
+        setup_source = _read("tools/dayz_mcp/setup_cmd.py")
+        for code in ("runs_backup_gate_failed", "halves_mismatch"):
+            with self.subTest(code=code):
+                self.assertIn(
+                    code,
+                    section,
+                    f"llms-install.md updating section does not name {code}",
+                )
+                self.assertIn(
+                    code,
+                    setup_source,
+                    f"setup_cmd.py no longer knows the error code {code}",
+                )
+
+    def test_llms_section_links_removed_tools_to_the_changelog(self) -> None:
+        section = self._llms_section()
+        self.assertIn("CHANGELOG.md#removed-breaking", section)
+        self.assertIn(
+            "removed-breaking",
+            _heading_anchors("CHANGELOG.md"),
+            "CHANGELOG.md lost the 'Removed (breaking)' heading",
+        )
+
+    def test_readme_and_install_links_to_the_updating_section_resolve(self) -> None:
+        anchor = "updating-from-an-earlier-version"
+        self.assertIn(anchor, _heading_anchors("llms-install.md"))
+        for doc_name in ("README.md", "docs/INSTALL.md"):
+            with self.subTest(doc=doc_name):
+                self.assertIn(
+                    f"llms-install.md#{anchor}",
+                    _read(doc_name),
+                    f"{doc_name} does not link to the updating section of "
+                    "llms-install.md",
+                )
+                checked = 0
+                for path, link_anchor in _relative_links(doc_name):
+                    if path != "llms-install.md" or not link_anchor:
+                        continue
+                    checked += 1
+                    self.assertIn(
+                        link_anchor,
+                        _heading_anchors("llms-install.md"),
+                        f"{doc_name} links to llms-install.md#{link_anchor}, "
+                        "which is not a heading of llms-install.md",
+                    )
+                self.assertGreaterEqual(checked, 1)
 
 
 if __name__ == "__main__":

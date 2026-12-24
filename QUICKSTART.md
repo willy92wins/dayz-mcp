@@ -88,6 +88,9 @@ loaded but not polling — check `dayz_mcp.json` landed in the profiles folder t
 server actually uses) and `version_mismatch` (the Workshop item and the wheel are
 different releases; run `setup --json` again and follow its `remedy`).
 
+To update an installed copy from an earlier version, see
+[Updating from an earlier version](llms-install.md#updating-from-an-earlier-version).
+
 **Recommended next:** install the
 [DayZ Modding Knowledge Pack](https://github.com/willy92wins/DayZ-Modding-Knowledge-Pack).
 This server drives the game; the pack tells the agent how to write the mod. See

@@ -68,7 +68,8 @@ for the mod; the Python half comes from the v2.0 GitHub release as a wheel
 installed with `uv` into a persistent venv outside any clone, finished with
 `dayz-mcp.exe setup --json`. [llms-install.md](llms-install.md) has the exact
 commands for a person or an AI agent, and [QUICKSTART.md](QUICKSTART.md) is the
-short form.
+short form. To update an installed copy from an earlier version, see
+[Updating from an earlier version](llms-install.md#updating-from-an-earlier-version).
 
 ### Development install from a clone
 

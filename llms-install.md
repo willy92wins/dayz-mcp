@@ -103,6 +103,28 @@ From the venv's `Scripts` folder, run doctor:
 
 In a clean PowerShell the `.\` prefix is required; `dayz-mcp` or `dayz-mcp.exe` without it is not found. When the Workshop item and the installed wheel still match, doctor exits 0; otherwise each finding carries a `remedy`. The clone's development install runs the same check as `.\tools\.venv-mcp\Scripts\python.exe -m dayz_mcp.doctor --daemon-policy normal --json` (see `docs/INSTALL.md`).
 
+## Updating from an earlier version
+
+Each version has its own venv (`%USERPROFILE%\dayz-mcp\venv-<version>`), so the earlier one stays as it was. An agent that is connected to dayz-mcp cannot finish its own update: its own client has to be closed. Prepare block 2 from "## Commands" above with the person's folders filled in, give it to the person with these steps, and let them run it in a normal PowerShell window.
+
+1. **The mod first.** Steam updates the Workshop item by itself. If the earlier installation used `--item` with the folder of a release zip, put the folder of the new zip in its place. `halves_mismatch` names the half that is behind (`direction: item_behind` is the mod; `item_ahead` is the wheel).
+2. **Close DayZ and every client that has dayz-mcp** (Claude Code, Codex), then wait until the daemon has ended. This PowerShell lists it (two processes: the venv's python and its child), and an empty answer means it has ended:
+
+   ```powershell
+   Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" | Where-Object CommandLine -match 'dayz_mcp.*--daemon' | Select-Object ProcessId, CreationDate
+   ```
+
+   It ends by itself after 30 minutes without use (`idle_timeout_s`, 1800 s by default). To end it sooner, do this only with no DayZ of dayz-mcp open, then run:
+
+   ```powershell
+   Stop-Process -Id <ProcessId>,<ProcessId>
+   ```
+
+3. **Run block 2** in a normal PowerShell window, with the same options as the first time (`--port`, `--instance`, `--item` if they were used). The key, the port and both `dayz_mcp.json` files stay as they are. While anything of dayz-mcp is still running, `setup` answers exit code 2 with `runs_backup_gate_failed` and changes nothing: close it and run the block again.
+4. **Open the client, call `session_status`, and run doctor**, as in a new installation.
+5. **Removed tools.** Prompts, scripts and lists of allowed tools that name a tool removed in 2.0: "Removed (breaking)" in [CHANGELOG.md](CHANGELOG.md#removed-breaking) lists the 26 and what replaces each one.
+6. **Going back** works with nothing of dayz-mcp running: run the `setup` of the old venv with the mod of that version in its place. Delete the folder of the old venv only when the new one works.
+
 ## Development install from a clone
 
 The clone path (`install-mcp.ps1 -Register`, `P:`, DayZ Tools and AddonBuilder, the Knowledge Pack) remains for development. It is described in [docs/INSTALL.md](docs/INSTALL.md), "Install from a clone", with the clone quickstart in [QUICKSTART.md](QUICKSTART.md).

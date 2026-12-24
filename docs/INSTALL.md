@@ -390,6 +390,29 @@ machine, in this order:
    .\.venv-mcp\Scripts\python.exe -m dayz_mcp.launcher_registry_update install-dayz-test-v1 --expected-sha256 <sha printed by bootstrap>
    ```
 
+## Updating
+
+The wheel install: follow "Updating from an earlier version" in
+[llms-install.md](../llms-install.md#updating-from-an-earlier-version).
+
+The clone: after `git pull`, do these again:
+
+- **`tools\.venv-mcp`.** From `tools`, `.\install-mcp.ps1` reuses the existing
+  venv, reinstalls the pinned `requirements-mcp.txt` and the package
+  (`pip install -e`), reinstalls the knowledge pack unless `-SkipKnowledgePack`,
+  and keeps the existing keyfile. With `-Register`, an existing registration
+  stops it; re-register with `python tools/install_mcp.py --register` from the
+  repository root, or pass `-ReplaceExistingRegistration`.
+- **The addon.** `.\pack-addon.ps1 -ModName DayZ_MCP` packs the git-tracked
+  `addon/` of `-Ref` (default `HEAD`) again.
+- **The built launcher.** When its sources change, `launcher_renew` reports the
+  refusal and `dayz_test_run` answers `launcher_renewal_refused_<reason>`.
+  Rebuild and replace from `tools`:
+  `python build_native_launcher.py --offline --verify-reproducible`, then
+  `python -m dayz_mcp.launcher_registry_update replace-dayz-test-v1 --expected-sha256 <sha256 of tools/approved-launchers.json>`.
+- **The client session.** Reopen it: a live session keeps the tool code it
+  started with.
+
 ## Tests
 
 The MCP server and its test suite are Windows-only.
