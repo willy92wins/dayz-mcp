@@ -884,8 +884,48 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertTrue(config.is_file())
         self.assertEqual(
             config.read_bytes(),
-            b"allowFilePatching = 1;\nvppDisablePassword = 1;\n",
+            b'hostname = "DayZ-MCP test server";\n'
+            b'password = "";\n'
+            b'passwordAdmin = "";\n'
+            b"maxPlayers = 10;\n"
+            b"verifySignatures = 0;\n"
+            b"forceSameBuild = 0;\n"
+            b"disableVoN = 1;\n"
+            b"allowFilePatching = 1;\n"
+            b"instanceId = 1;\n"
+            b"vppDisablePassword = 1;\n"
+            b"class Missions\n"
+            b"{\n"
+            b"    class DayZ\n"
+            b"    {\n"
+            b'        template = "dayzOffline.chernarusplus";\n'
+            b"    };\n"
+            b"};\n",
         )
+
+    def test_setup_server_config_can_start_dayz(self) -> None:
+        from dayz_mcp import dayz_test_storage, native_launcher_transaction
+
+        self.install_prerequisites()
+        code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "written")
+        dev_root = self.state / "dayz-test-dev" / "ExampleMod"
+        config_text = (dev_root / "_server" / "serverDZ.cfg").read_text(encoding="ascii")
+
+        hostname = re.search(r'^\s*hostname\s*=\s*"([^"]*)"\s*;', config_text, re.M)
+        self.assertIsNotNone(hostname, config_text)
+        assert hostname is not None
+        self.assertTrue(hostname.group(1).strip())
+        instance = re.search(r"^\s*instanceId\s*=\s*(\d+)\s*;", config_text, re.M)
+        self.assertIsNotNone(instance, config_text)
+        assert instance is not None
+        self.assertEqual(
+            f"storage_{int(instance.group(1))}",
+            dayz_test_storage.STORAGE_NAME,
+        )
+        self.assertRegex(config_text, r"(?m)^\s*allowFilePatching\s*=\s*1\s*;")
+        self.assertTrue(native_launcher_transaction._vpp_password_is_disabled(config_text))
 
     def test_setup_never_overwrites_existing_dev_root_files(self) -> None:
         self.install_prerequisites()

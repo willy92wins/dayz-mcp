@@ -1047,12 +1047,29 @@ _DAYZ_TEST_RUN_PROBE_TIMEOUT_S = 10.0
 _PROBE_TIMEOUT_ERROR = "probe_timeout"
 _PROBE_FAILED_ERROR = "probe_failed"
 # dev_root resources required before a run (docs/INSTALL.md:228-231,
-# tools/README-mcp.md:225, tools/README-mcp.md:257). The config text is the
-# minimal one tools/tests/test_vpp_preflight.py:128 uses as healthy.
+# tools/README-mcp.md:225, tools/README-mcp.md:257). DayZ closes a server that
+# lacks hostName ("hostName parameter is missing", "Server name must not be
+# empty") or a valid instanceId ("instanceId parameter is mandatory and must be
+# valid 32-bit integer"); instanceId = 1 matches dayz_test_storage.STORAGE_NAME.
 _SERVER_CONFIG_NAME = "serverDZ.cfg"
 _SERVER_CONFIG_BYTES = (
+    'hostname = "DayZ-MCP test server";\n'
+    'password = "";\n'
+    'passwordAdmin = "";\n'
+    "maxPlayers = 10;\n"
+    "verifySignatures = 0;\n"
+    "forceSameBuild = 0;\n"
+    "disableVoN = 1;\n"
     "allowFilePatching = 1;\n"
+    "instanceId = 1;\n"
     "vppDisablePassword = 1;\n"
+    "class Missions\n"
+    "{\n"
+    "    class DayZ\n"
+    "    {\n"
+    '        template = "dayzOffline.chernarusplus";\n'
+    "    };\n"
+    "};\n"
 ).encode("ascii")
 # Directory layout of the repo-owned mods area (review R1 P1-3): request_path_authority
 # only accredits a leaf mount point under a root that is itself a mount point with

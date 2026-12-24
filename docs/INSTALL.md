@@ -236,7 +236,8 @@ Each of these fails closed with a named error instead of guessing (#93):
   daemon is rejected and nothing above the leaf is created. Named VPP
   SuperAdmins and credentials are not copied; put them in the named server
   leaf when that instance should have them. Without the server config the
-  server exits with "Could not find server config". A profile the launcher
+  server exits with "Could not find server config". The file also needs a
+  `hostname` and `instanceId = 1` (DayZ closes the server without them). A profile the launcher
   cannot seed is `instance_config_missing`.
 - **Mission storage that does not classify.** A launch refuses with
   `storage_recovery_required` and does not delete world bytes. The precise
