@@ -1660,13 +1660,33 @@ def config_payload(port: int, key: str) -> str:
     )
 
 
+def _plain_file_holds(path: Path, data: bytes) -> bool:
+    """Whether ``path`` is a regular file, not a link, that already holds ``data``."""
+    try:
+        metadata = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(metadata.st_mode):
+        return False
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if getattr(metadata, "st_file_attributes", 0) & reparse:
+        return False
+    try:
+        return path.read_bytes() == data
+    except OSError:
+        return False
+
+
 def _write_config(path: Path, payload: str) -> None:
     # The payload carries the key: 0600 from the open, like the key itself.
+    data = (payload + "\n").encode("ascii")
+    if os.name != "posix" and _plain_file_holds(path, data):
+        # Windows rewrites in place (truncate, then write): a second setup
+        # with the same bytes must not show a live daemon an empty file.
+        return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        _write_private_file(
-            path, (payload + "\n").encode("ascii"), exclusive=False
-        )
+        _write_private_file(path, data, exclusive=False)
     except (OSError, UnicodeError) as error:
         raise InstallerExecutionError("config_write_failed") from error
 
@@ -3753,6 +3773,29 @@ def _register_transaction_locked(
         raise RegistrationTransactionError("registration_transaction_failed") from error
 
 
+_GATE_REASON_RE = re.compile(r"[a-z0-9_]{1,64}")
+
+
+def _gate_refusal_reason(stdout: object) -> str | None:
+    """The refusal code the gate printed, when it printed one that looks like a code."""
+    if not isinstance(stdout, str) or len(stdout) > 1024 or "\0" in stdout:
+        return None
+    try:
+        payload = json.loads(stdout)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"status", "error"}
+        or payload.get("status") != "rejected"
+    ):
+        return None
+    reason = payload.get("error")
+    if not isinstance(reason, str) or not _GATE_REASON_RE.fullmatch(reason):
+        return None
+    return reason
+
+
 def run_runs_backup_gate(
     venv_python: Path,
     tools_root: Path,
@@ -3807,7 +3850,11 @@ def run_runs_backup_gate(
         or len(stdout) > 1024
         or "\0" in stdout
     ):
-        raise InstallerExecutionError("runs_backup_gate_failed")
+        error = InstallerExecutionError("runs_backup_gate_failed")
+        reason = _gate_refusal_reason(stdout)
+        if reason is not None:
+            setattr(error, "gate", reason)
+        raise error
     try:
         payload = json.loads(stdout)
     except (TypeError, json.JSONDecodeError) as error:
@@ -4112,6 +4159,22 @@ def _refuse_divergent_client_registrations(
         )
 
 
+def _pending_registration_recovery(server_name: str) -> bool:
+    """Whether an interrupted registration or timeout write still waits.
+
+    The next transaction recovers both journals, so while one of them is there
+    the registration has work to do even if every entry already matches.
+    """
+    from dayz_mcp.host_config import _default_journal_root
+
+    try:
+        registration_journal = _default_registration_journal_root() / server_name
+        host_journal = _default_journal_root()
+    except (InstallerContractError, HostConfigError):
+        return True
+    return os.path.lexists(registration_journal) or os.path.lexists(host_journal)
+
+
 def register_clients(
     options: InstallerOptions,
     venv_python: Path,
@@ -4192,6 +4255,16 @@ def register_clients(
             venv_python, tuple(build_client_args(options, client))
         )
         host_configs.append(host_paths[client])
+    # Nothing to change (every selected client already holds this run's entry)
+    # and no interrupted registration to recover: the gate and the transaction
+    # have no work, and the gate would refuse while an MCP client has the
+    # daemon open.
+    if all(
+        _registered_client_spec(host_paths[client], client, server_name)
+        == desired[_CLIENT_ROLES[client]]
+        for client in selected
+    ) and not _pending_registration_recovery(server_name):
+        return {"clients": selected, "skipped": skipped, "warnings": warnings}
     run_runs_backup_gate(
         venv_python,
         options.tools_root,

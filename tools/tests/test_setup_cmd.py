@@ -31,11 +31,15 @@ class FakeRunner:
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         self.fail_gate = False
+        # (returncode, stdout, stderr) the gate answers with when it refuses.
+        self.gate_refusal: tuple[int, str, str] | None = None
 
     def __call__(self, argv: object, **_kwargs: object) -> SimpleNamespace:
         command = [str(part) for part in argv]  # type: ignore[arg-type]
         self.calls.append(command)
         if any(part.endswith("p0s_gate.py") for part in command):
+            if self.gate_refusal is not None:
+                return _completed(*self.gate_refusal)
             if self.fail_gate:
                 return _completed(1, "", "gate failed\n")
             return _completed(0, '{"source_absent":true,"status":"verified"}\n', "")
@@ -1058,6 +1062,70 @@ class SetupCmdTest(unittest.TestCase):
         self.assertEqual(payload, expected)
         self.assertEqual(text, json.dumps(expected, sort_keys=True) + "\n")
         self.assertEqual(self.register_calls, [])
+
+    def test_gate_refusal_with_listener_present_names_the_running_daemon(self) -> None:
+        for reason in ("listener_present", "dayz_mcp_process_present"):
+            with self.subTest(reason=reason):
+                self.runner.gate_refusal = (
+                    2,
+                    json.dumps({"status": "rejected", "error": reason}) + "\n",
+                    "",
+                )
+                code, payload, _text = self.run_setup(self.good_args())
+                self.assertEqual(code, 2)
+                problem = payload["error"]
+                self.assertEqual(problem["code"], "runs_backup_gate_failed")
+                self.assertEqual(problem["gate"], reason)
+                remedy = problem["remedy"]
+                self.assertIn("dayz-mcp is running on this machine", remedy)
+                self.assertIn("Close the MCP clients", remedy)
+                self.assertNotIn("printed", remedy)
+                self.assertEqual(self.register_calls, [])
+
+    def test_gate_refusal_with_another_reason_does_not_speak_of_printed_output(
+        self,
+    ) -> None:
+        self.runner.gate_refusal = (
+            2,
+            json.dumps({"status": "rejected", "error": "runs_backup_drift"}) + "\n",
+            "",
+        )
+        code, payload, _text = self.run_setup(self.good_args())
+        self.assertEqual(code, 2)
+        problem = payload["error"]
+        self.assertEqual(problem["code"], "runs_backup_gate_failed")
+        self.assertEqual(problem["gate"], "runs_backup_drift")
+        remedy = problem["remedy"]
+        self.assertNotIn("printed", remedy)
+        self.assertIn("dayz-mcp setup --json again", remedy)
+        self.assertEqual(
+            remedy, setup_cmd._PHASE_TWO_REMEDIES["runs_backup_gate_failed"]
+        )
+
+    def test_gate_failure_without_json_carries_no_gate_reason(self) -> None:
+        self.runner.fail_gate = True
+        code, payload, _text = self.run_setup(self.good_args())
+        self.assertEqual(code, 2)
+        problem = payload["error"]
+        self.assertEqual(problem["code"], "runs_backup_gate_failed")
+        self.assertNotIn("gate", problem)
+        self.assertNotIn("printed", problem["remedy"])
+        self.assertEqual(
+            problem["remedy"], setup_cmd._PHASE_TWO_REMEDIES["runs_backup_gate_failed"]
+        )
+
+    def test_gate_reason_that_is_not_a_code_is_not_reported(self) -> None:
+        self.runner.gate_refusal = (
+            2,
+            json.dumps({"status": "rejected", "error": "Listener Present"}) + "\n",
+            "",
+        )
+        code, payload, _text = self.run_setup(self.good_args())
+        self.assertEqual(code, 2)
+        problem = payload["error"]
+        self.assertEqual(problem["code"], "runs_backup_gate_failed")
+        self.assertNotIn("gate", problem)
+        self.assertNotIn("printed", problem["remedy"])
 
     def test_reject_workshop_item_missing_without_url(self) -> None:
         with mock.patch.object(setup_cmd, "WORKSHOP_ITEM_ID", ""):
