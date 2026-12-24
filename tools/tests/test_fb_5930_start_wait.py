@@ -725,13 +725,17 @@ class AServerStartThatTakesLongerThanALauncherChild(unittest.TestCase):
         # only the launches that were never acknowledged. With one ack, the stop gets the lock after it and stops the run.
         broker = _SlowStartBroker(5, held_reads=None, let_go_at_stop=True)
 
-        with mock.patch.object(dayz_test_worker, "START_ANSWER_WAIT_S", 0.7, create=True):
-            with mock.patch.object(dayz_test_worker, "START_STATUS_POLL_S", 0.1, create=True):
-                with self.assertRaises(dayz_test_worker.DayzTestWorkerError) as raised:
-                    run_worker(_raw(), broker)
+        clock = _WorkerClock()
+        with mock.patch.object(dayz_test_worker.asyncio, "get_running_loop", return_value=clock):
+            with mock.patch.object(dayz_test_worker.asyncio, "sleep", clock.sleep):
+                with mock.patch.object(dayz_test_worker, "START_ANSWER_WAIT_S", 7.0, create=True):
+                    with mock.patch.object(dayz_test_worker, "START_STATUS_POLL_S", 1.0, create=True):
+                        with self.assertRaises(dayz_test_worker.DayzTestWorkerError) as raised:
+                            run_worker(_raw(), broker)
 
         error = raised.exception
         self.assertEqual(error.code, "worker_start_timeout")
+        self.assertEqual(clock.now, 7.0)
         self.assertEqual((broker.acks, broker.acknowledged, broker.late_acks), (1, True, 0))
         self.assertEqual(broker.stopped_running, 1)
         self.assertFalse(error.cleanup_degraded)

@@ -36,14 +36,13 @@ machine, run those installers yourself first.
 
 ## Choose the setup
 
-- **Experienced DayZ modder:** install DayZ-MCP by itself. The MCP exposes the
-  live engine without adding a knowledge layer.
-- **New to DayZ modding:** use the paired installer. It installs DayZ-MCP with
-  the [DayZ Modding Knowledge Pack](https://github.com/willy92wins/DayZ-Modding-Knowledge-Pack)
-  by default; pass `-SkipKnowledgePack` to opt out.
-- **Agent with its own DayZ knowledge:** DayZ-MCP also works by itself. Its
-  runtime responses remain actionable: `bad_args` names the rejected field and
-  expected unit or scale; `wait_for` reports `satisfied`, `timed_out`,
+- **Recommended:** DayZ-MCP with the
+  [DayZ Modding Knowledge Pack](https://github.com/willy92wins/DayZ-Modding-Knowledge-Pack).
+  The MCP exposes the live engine and the pack says how to write the mod. The
+  clone installer pairs them by default; pass `-SkipKnowledgePack` to opt out.
+- **DayZ-MCP by itself:** it also works alone, for example for an agent with its
+  own DayZ knowledge. Its runtime responses remain actionable: `bad_args` names
+  the rejected field and expected unit or scale; `wait_for` reports `satisfied`, `timed_out`,
   `observed` and `scanned`, and a wait that runs out is a `wait_for_timeout`
   error carrying them, so a failed wait cannot pass for a condition that held;
   `bridge_status.reason` names the readiness cause.
@@ -404,8 +403,10 @@ For the edit-run loop there is a fast tier. With `DAYZ_MCP_FAST_TESTS=1` the
 tests marked `@slow_test` in `tools/tests/_tiers.py` skip with their reason:
 about 1,800 that take 0.2 s or more, start real processes or wait on real
 time, and most of the suite's run time. The rest takes three to five minutes
-on a GitHub runner. It is a subset, not a verdict: CI runs the whole suite on
-every pull request, as four shards per interpreter
+on a GitHub runner. On Python 3.14 the fast tier's job in CI runs
+`python -B -m tests._fast_tier`, which prints the 30 slowest tests and fails
+when one of them takes 1 s or more. The tier is a subset, not a verdict: CI
+runs the whole suite on every pull request, as four shards per interpreter
 (`python -B -m tests._shard <i>/4` from `tools/`), and that run is the one
 that has to pass.
 

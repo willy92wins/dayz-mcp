@@ -17,6 +17,7 @@ if str(_TOOLS) not in sys.path:
 from dayz_mcp import box_turn, shared_box_queue as queue
 from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
 from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 def _identity(name: str) -> ClientIdentity:
@@ -77,7 +78,7 @@ class BoxTurnFixForward(unittest.TestCase):
             env=env or self._env(),
             capture_output=True,
             text=True,
-            timeout=40,
+            timeout=HANG_GUARD_S,
         )
 
     def _line(self, completed) -> dict:
@@ -269,7 +270,7 @@ class BoxTurnFixForward(unittest.TestCase):
                 "--purpose",
                 "marker",
                 "--wait-s",
-                "2",
+                str(HANG_GUARD_S),
                 "--",
                 sys.executable,
                 "-c",
