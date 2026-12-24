@@ -2113,6 +2113,9 @@ class RegisterClientsNothingToChangeTest(unittest.TestCase):
         self.claude_config = self.home / ".claude.json"
         self.codex_config = self.home / ".codex" / "config.toml"
         self.venv_python = self.root / ".venv-mcp" / "Scripts" / "python.exe"
+        self.venv_python.parent.mkdir(parents=True)
+        self.venv_python.write_bytes(b"python")
+        (self.root / ".dayz_mcp.key").write_bytes(b"k" * 32)
         env = patch.dict(os.environ, {"LOCALAPPDATA": str(self.local)})
         env.start()
         self.addCleanup(env.stop)
@@ -2136,24 +2139,45 @@ class RegisterClientsNothingToChangeTest(unittest.TestCase):
     def _desired(self, options: installer.InstallerOptions, client: str) -> RegistrationSpec:
         return RegistrationSpec(self.venv_python, tuple(build_client_args(options, client)))
 
-    def _write_claude(self, spec: RegistrationSpec, arguments: list[str] | None = None) -> None:
+    BOTH: dict[str, object] = {
+        "clients": ["claude", "codex"],
+        "skipped": [],
+        "warnings": [],
+    }
+
+    def _claude_entry(
+        self, spec: RegistrationSpec, arguments: list[str] | None = None
+    ) -> dict[str, object]:
+        return {
+            "type": "stdio",
+            "command": str(spec.command),
+            "args": list(spec.arguments if arguments is None else arguments),
+            "env": {},
+            "timeout": 604_800_000,
+        }
+
+    def _write_claude(
+        self,
+        spec: RegistrationSpec,
+        arguments: list[str] | None = None,
+        /,
+        **overrides: object,
+    ) -> None:
+        entry = self._claude_entry(spec, arguments)
+        entry.update(overrides)
         self.claude_config.write_text(
-            json.dumps(
-                {
-                    "mcpServers": {
-                        "dayz-mcp": {
-                            "type": "stdio",
-                            "command": str(spec.command),
-                            "args": list(spec.arguments if arguments is None else arguments),
-                            "env": {},
-                        }
-                    }
-                }
-            ),
+            json.dumps({"mcpServers": {"dayz-mcp": entry}}),
             encoding="utf-8",
         )
 
-    def _write_codex(self, spec: RegistrationSpec, arguments: list[str] | None = None) -> None:
+    def _write_codex(
+        self,
+        spec: RegistrationSpec,
+        arguments: list[str] | None = None,
+        *,
+        timeout: int = 604_800,
+        extra: str = "",
+    ) -> None:
         self.codex_config.parent.mkdir(parents=True, exist_ok=True)
         quoted = ", ".join(
             json.dumps(argument) for argument in (spec.arguments if arguments is None else arguments)
@@ -2161,9 +2185,15 @@ class RegisterClientsNothingToChangeTest(unittest.TestCase):
         self.codex_config.write_text(
             "[mcp_servers.dayz-mcp]\n"
             f"command = {json.dumps(str(spec.command))}\n"
-            f"args = [{quoted}]\n",
+            f"args = [{quoted}]\n"
+            f"tool_timeout_sec = {timeout}\n"
+            f"{extra}",
             encoding="utf-8",
         )
+
+    def _write_both(self, options: installer.InstallerOptions) -> None:
+        self._write_claude(self._desired(options, "claude"))
+        self._write_codex(self._desired(options, "codex"))
 
     def _register(self, clients: tuple[str, ...]):
         def no_cli(argv: object, **_kwargs: object) -> object:
@@ -2211,12 +2241,79 @@ class RegisterClientsNothingToChangeTest(unittest.TestCase):
 
     def test_equal_entries_for_both_clients_skip_gate_and_transaction(self) -> None:
         options = self._options(("claude", "codex"))
-        self._write_claude(self._desired(options, "claude"))
+        self._write_both(options)
+        self.assert_skipped(("claude", "codex"), self.BOTH)
+
+    # -- the entry must also be one the client accepts at startup -----------
+    def _mutated_claude(self, **overrides: object) -> None:
+        options = self._options(("claude", "codex"))
         self._write_codex(self._desired(options, "codex"))
-        self.assert_skipped(
-            ("claude", "codex"),
-            {"clients": ["claude", "codex"], "skipped": [], "warnings": []},
+        self._write_claude(self._desired(options, "claude"), **overrides)
+
+    def test_a_claude_entry_with_an_env_variable_runs_the_gate(self) -> None:
+        self._mutated_claude(env={"X": "1"})
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_claude_entry_with_another_timeout_runs_the_gate(self) -> None:
+        self._mutated_claude(timeout=60_000)
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_claude_entry_with_another_type_runs_the_gate(self) -> None:
+        self._mutated_claude(type="sse")
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_claude_entry_with_an_unknown_key_runs_the_gate(self) -> None:
+        self._mutated_claude(description="other")
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_claude_file_with_duplicate_json_keys_runs_the_gate(self) -> None:
+        options = self._options(("claude", "codex"))
+        spec = self._desired(options, "claude")
+        self._write_codex(self._desired(options, "codex"))
+        entry = json.dumps(self._claude_entry(spec))
+        duplicated_entry = entry.replace(
+            '"timeout": 604800000',
+            '"timeout": 604800000, "timeout": 604800000',
+            1,
         )
+        texts = (
+            '{"mcpServers": {"dayz-mcp": ' + duplicated_entry + "}}",
+            '{"mcpServers": {}, "mcpServers": {"dayz-mcp": ' + entry + "}}",
+        )
+        for text in texts:
+            with self.subTest(text=text[:60]):
+                self.claude_config.write_text(text, encoding="utf-8")
+                self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def _mutated_codex(self, *, timeout: int = 604_800, extra: str = "") -> None:
+        options = self._options(("claude", "codex"))
+        self._write_claude(self._desired(options, "claude"))
+        self._write_codex(self._desired(options, "codex"), timeout=timeout, extra=extra)
+
+    def test_a_codex_entry_with_another_tool_timeout_runs_the_gate(self) -> None:
+        self._mutated_codex(timeout=600)
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_disabled_codex_entry_runs_the_gate(self) -> None:
+        self._mutated_codex(extra="enabled = false\n")
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_codex_entry_with_an_unknown_key_runs_the_gate(self) -> None:
+        self._mutated_codex(extra='unknown_key = "x"\n')
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_codex_entry_with_enabled_true_skips_gate_and_transaction(self) -> None:
+        self._mutated_codex(extra="enabled = true\n")
+        self.assert_skipped(("claude", "codex"), self.BOTH)
+
+    def test_a_codex_entry_with_a_tool_approval_mode_skips_the_gate(self) -> None:
+        self._mutated_codex(
+            extra=(
+                "\n[mcp_servers.dayz-mcp.tools.world_spawn]\n"
+                'approval_mode = "always"\n'
+            )
+        )
+        self.assert_skipped(("claude", "codex"), self.BOTH)
 
     def test_missing_entry_runs_the_gate_before_the_transaction(self) -> None:
         self.assert_runs_as_before(

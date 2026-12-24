@@ -4078,6 +4078,68 @@ def _registered_client_spec(
     return RegistrationSpec(Path(command), tuple(arguments))
 
 
+def _client_entry_needs_no_change(
+    host_path: Path, client: str, server_name: str, requested: RegistrationSpec
+) -> bool:
+    """Whether this client's file holds the requested entry and the client accepts it.
+
+    Besides equal command and arguments, the entry must be one the daemon's own
+    provenance check (``host_config._registration_from_entry``) accepts at
+    startup. A file the client refuses -- an env variable, another timeout or
+    type, a disabled Codex entry, an unknown key, duplicate JSON keys -- still
+    has something to repair, so only this exact shape may skip the gate.
+    """
+    from dayz_mcp.host_config import (
+        _registration_from_entry,
+        _reject_duplicate_json_pairs,
+        _reject_json_constant,
+    )
+
+    try:
+        raw = host_path.read_bytes()
+        if client == "claude":
+            parsed = json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_reject_duplicate_json_pairs,
+                parse_constant=_reject_json_constant,
+            )
+            servers = parsed.get("mcpServers") if isinstance(parsed, dict) else None
+        else:
+            parsed = tomllib.loads(raw.decode("utf-8"))
+            servers = parsed.get("mcp_servers") if isinstance(parsed, dict) else None
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        tomllib.TOMLDecodeError,
+        HostConfigError,
+    ):
+        return False
+    entry = servers.get(server_name) if isinstance(servers, dict) else None
+    if not isinstance(entry, dict):
+        return False
+    command = entry.get("command")
+    arguments = entry.get("args")
+    if (
+        not isinstance(command, str)
+        or not command
+        or not isinstance(arguments, list)
+        or any(not isinstance(argument, str) or not argument for argument in arguments)
+        or RegistrationSpec(Path(command), tuple(arguments)) != requested
+    ):
+        return False
+    try:
+        _registration_from_entry(
+            entry,
+            platform=client,
+            server_name=server_name,
+            expected_command=str(requested.command),
+        )
+    except HostConfigError:
+        return False
+    return True
+
+
 def _divergent_client_registration(
     host_path: Path,
     client: str,
@@ -4255,13 +4317,14 @@ def register_clients(
             venv_python, tuple(build_client_args(options, client))
         )
         host_configs.append(host_paths[client])
-    # Nothing to change (every selected client already holds this run's entry)
-    # and no interrupted registration to recover: the gate and the transaction
-    # have no work, and the gate would refuse while an MCP client has the
-    # daemon open.
+    # Nothing to change (every selected client holds this run's entry, and one
+    # the client accepts at startup) and no interrupted registration to
+    # recover: the gate and the transaction have no work, and the gate would
+    # refuse while an MCP client has the daemon open.
     if all(
-        _registered_client_spec(host_paths[client], client, server_name)
-        == desired[_CLIENT_ROLES[client]]
+        _client_entry_needs_no_change(
+            host_paths[client], client, server_name, desired[_CLIENT_ROLES[client]]
+        )
         for client in selected
     ) and not _pending_registration_recovery(server_name):
         return {"clients": selected, "skipped": skipped, "warnings": warnings}

@@ -1181,6 +1181,33 @@ class SetupSafeTest(unittest.TestCase):
         )
         self.assertEqual(self._adds_or_removes(runner.calls[calls_before:]), [])
 
+    def test_second_setup_repairs_an_entry_with_an_env_variable(self) -> None:
+        port = _free_port()
+        args = self._setup_args(port)
+        runner = FakeClientRunner(self.claude_config, self.codex_config)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, first, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 0, first)
+        written = json.loads(self.claude_config.read_text(encoding="utf-8"))
+        written["mcpServers"]["dayz-mcp"]["env"] = {"X": "1"}
+        self.claude_config.write_text(json.dumps(written), encoding="utf-8")
+        calls_before = len(runner.calls)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, second, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 0, second)
+        self.assertTrue(second["ok"])
+        repaired = json.loads(self.claude_config.read_text(encoding="utf-8"))
+        self.assertEqual(repaired["mcpServers"]["dayz-mcp"].get("env"), {})
+        second_calls = runner.calls[calls_before:]
+        self.assertNotEqual(self._gate_calls(second_calls), [])
+        self.assertNotEqual(self._adds_or_removes(second_calls), [])
+
     def test_second_setup_keeps_configs_another_reader_holds_open(self) -> None:
         port = _free_port()
         args = self._setup_args(port)
