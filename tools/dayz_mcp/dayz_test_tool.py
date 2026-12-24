@@ -1639,7 +1639,10 @@ async def _collect_server_boot(
             if _past_deadline():
                 break
             if selected_rpt is None:
-                retryable, selected_rpt = _probe_server_boot_rpt(
+                # Listing a full profile folder and reading the dates of its RPT
+                # files takes long enough to hold up every other call on the loop.
+                retryable, selected_rpt = await asyncio.to_thread(
+                    _probe_server_boot_rpt,
                     profiles_dir,
                     policy.dev_root,
                     floor_s,
@@ -5492,14 +5495,30 @@ def _close_role_folder(
 
 
 def _list_rpt_files(profiles_dir: Path) -> list[Path] | None:
+    """RPT files in a profile directory, in one ``scandir`` pass.
+
+    The suffix is checked before asking the disk: a profile directory holds
+    thousands of files that are not RPT, and ``Path.is_file`` issues a fresh
+    status call per entry while ``DirEntry.is_file`` reuses the directory
+    listing on Windows. An entry that cannot be read is skipped, and a folder
+    that cannot be listed returns ``None``.
+    """
+    found: list[Path] = []
     try:
-        return [
-            item
-            for item in profiles_dir.iterdir()
-            if item.is_file() and item.suffix.casefold() == ".rpt"
-        ]
+        with os.scandir(profiles_dir) as scan:
+            for entry in scan:
+                item = profiles_dir / entry.name
+                if item.suffix.casefold() != ".rpt":
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                found.append(item)
     except OSError:
         return None
+    return found
 
 
 def _newest_rpt(profiles_dir: Path) -> Path | None:
@@ -6356,8 +6375,7 @@ async def execute_dayz_test_close(
             if folder is None:
                 missing_rpt.append(role)
                 continue
-            listed = _list_rpt_files(Path(folder))
-            newest = None if listed is None else _newest_rpt(Path(folder))
+            newest = await asyncio.to_thread(_newest_rpt, Path(folder))
             if newest is None:
                 missing_rpt.append(role)
                 continue
@@ -6466,9 +6484,9 @@ async def execute_dayz_test_close(
         event = _retired_event(current, run_id)
         if event is not None:
             retired_event = event
-        _read_rpts()
+        await asyncio.to_thread(_read_rpts)
         if retired_event == "run_reaped":
-            _read_rpts()
+            await asyncio.to_thread(_read_rpts)
             return
         if retired_event is not None:
             return
@@ -6493,7 +6511,7 @@ async def execute_dayz_test_close(
         if event is not None:
             retired_event = event
         if retired_event == "run_reaped":
-            _read_rpts()
+            await asyncio.to_thread(_read_rpts)
 
     if not no_window:
         await _observe()
