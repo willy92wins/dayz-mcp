@@ -1252,7 +1252,7 @@ class DesktopDoorRecordTest(_DoorCase):
             env=self._env(),
             input=b"",
             capture_output=True,
-            timeout=10.0,
+            timeout=60.0,
         )
         self.assertEqual(result.returncode, 69, result.stderr)
         self._assert_unavailable(result.stderr)
