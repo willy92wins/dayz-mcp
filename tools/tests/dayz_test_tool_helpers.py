@@ -110,7 +110,7 @@ class _Runtime:
         self.bridge_calls = 0
         self.bridge_raises = False
 
-    async def bridge_status_payload(self) -> dict[str, object]:
+    async def bridge_status_payload(self, timeout_s: float | None = None) -> dict[str, object]:
         self.bridge_calls += 1
         if self.bridge_raises:
             raise RuntimeError("snapshot unavailable")

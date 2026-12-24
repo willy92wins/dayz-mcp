@@ -199,6 +199,94 @@ desktop_door._open_listener = lambda: FlakyListener(real_open())
 raise SystemExit(desktop_door.main(sys.argv[2:]))
 """
 
+REPLACE_RETRY_WRAPPER = """
+import errno, json, os, sys
+from pathlib import Path
+from dayz_mcp import desktop_door
+
+mode = sys.argv[1]
+report = Path(sys.argv[2])
+real_replace = os.replace
+attempts = [0]
+
+class TrackingListener:
+    def __init__(self, real):
+        self._real = real
+        self.address = real.address
+        self.closed = False
+
+    def accept(self):
+        return self._real.accept()
+
+    def close(self):
+        self.closed = True
+        self._real.close()
+
+real_open = desktop_door._open_listener
+listeners = []
+
+def tracking_open():
+    listener = TrackingListener(real_open())
+    listeners.append(listener)
+    return listener
+
+def replace_with_failure(src, dst):
+    attempts[0] += 1
+    error = PermissionError(errno.EACCES, "Access is denied")
+    if mode != "no_winerror":
+        error.winerror = 32
+    if mode == "always" or attempts[0] <= 2:
+        raise error
+    return real_replace(src, dst)
+
+if mode == "always":
+    desktop_door.ATOMIC_REPLACE_RETRY_S = 0.25
+    desktop_door.ATOMIC_REPLACE_RETRY_INITIAL_S = 0.01
+    desktop_door.ATOMIC_REPLACE_RETRY_MAX_S = 0.05
+
+desktop_door.os.replace = replace_with_failure
+desktop_door._open_listener = tracking_open
+code = desktop_door.main(sys.argv[3:])
+report.write_text(
+    json.dumps(
+        {
+            "code": code,
+            "attempts": attempts[0],
+            "listener_closed": bool(listeners) and listeners[0].closed,
+        }
+    ),
+    encoding="utf-8",
+)
+raise SystemExit(code)
+"""
+
+REPLACE_HELD_HANDLE_WRAPPER = """
+import json, os, sys
+from pathlib import Path
+from dayz_mcp import desktop_door
+
+record_path = Path(sys.argv[1])
+report = Path(sys.argv[2])
+real_replace = os.replace
+handle = open(record_path, "rb")
+outcomes = []
+
+def replace_while_held(src, dst):
+    try:
+        result = real_replace(src, dst)
+    except PermissionError as error:
+        outcomes.append(["failed", getattr(error, "winerror", None)])
+        handle.close()
+        raise
+    outcomes.append(["replaced", None])
+    return result
+
+desktop_door.os.replace = replace_while_held
+code = desktop_door.main(sys.argv[3:])
+report.write_text(json.dumps({"code": code, "outcomes": outcomes}), encoding="utf-8")
+raise SystemExit(code)
+"""
+
 SHORT_HANDSHAKE_WRAPPER = """
 import sys
 from dayz_mcp import desktop_door
@@ -1172,6 +1260,76 @@ class DesktopDoorRecordTest(_DoorCase):
         self.assertEqual(self._stop_serve(second), 0)
         self.assertFalse(self.door_file.exists())
 
+    def test_serve_publishes_its_file_after_two_sharing_failures(self) -> None:
+        report = self.base / "replace-report.json"
+        command = self._child("echo_child.py", ECHO_CHILD)
+        serve = self._serve_wrapper(
+            REPLACE_RETRY_WRAPPER, ["twice", str(report)], command
+        )
+        self._wait_door(serve)
+        result = self._connect_run(b"ok")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"ok")
+        self.assertEqual(self._stop_serve(serve), 0)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["attempts"], 3)
+
+    @unittest.skipUnless(os.name == "nt", "another handle blocks the replace only on Windows")
+    def test_serve_publishes_once_another_handle_lets_the_record_go(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        old_key = "00" * desktop_door.KEY_BYTES
+        self.door_file.write_text(
+            json.dumps({"host": "127.0.0.1", "port": 1, "key": old_key}),
+            encoding="utf-8",
+        )
+        report = self.base / "replace-report.json"
+        command = self._child("echo_child.py", ECHO_CHILD)
+        serve = self._serve_wrapper(
+            REPLACE_HELD_HANDLE_WRAPPER, [str(self.door_file), str(report)], command
+        )
+        record = self._wait_door(serve, not_key=old_key)
+        self.assertEqual(len(bytes.fromhex(record["key"])), desktop_door.KEY_BYTES)
+        result = self._connect_run(b"ok")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"ok")
+        self.assertEqual(self._stop_serve(serve), 0)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["outcomes"][0][0], "failed")
+        self.assertIn(
+            data["outcomes"][0][1], desktop_door.ATOMIC_REPLACE_RETRY_WINERRORS
+        )
+        self.assertEqual(data["outcomes"][1], ["replaced", None])
+
+    def test_a_permission_error_without_a_retry_winerror_is_tried_once(self) -> None:
+        report = self.base / "replace-report.json"
+        command = self._child("echo_child.py", ECHO_CHILD)
+        serve = self._serve_wrapper(
+            REPLACE_RETRY_WRAPPER, ["no_winerror", str(report)], command
+        )
+        self.assertEqual(serve.wait(timeout=60.0), desktop_door.EXIT_UNAVAILABLE)
+        lines = serve.stderr.read().decode("utf-8", "replace").strip().splitlines()
+        self.assertEqual(lines, ["desktop_door_serve_failed: PermissionError"])
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["attempts"], 1)
+        self.assertTrue(data["listener_closed"])
+        self.assertFalse(self.door_file.exists())
+        self.assertEqual(list(self.root.glob("desktop-door.json.*")), [])
+
+    def test_serve_gives_up_with_69_when_the_record_is_never_released(self) -> None:
+        report = self.base / "replace-report.json"
+        command = self._child("echo_child.py", ECHO_CHILD)
+        serve = self._serve_wrapper(
+            REPLACE_RETRY_WRAPPER, ["always", str(report)], command
+        )
+        self.assertEqual(serve.wait(timeout=60.0), desktop_door.EXIT_UNAVAILABLE)
+        lines = serve.stderr.read().decode("utf-8", "replace").strip().splitlines()
+        self.assertEqual(lines, ["desktop_door_serve_failed: PermissionError"])
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertGreater(data["attempts"], 1)
+        self.assertTrue(data["listener_closed"])
+        self.assertFalse(self.door_file.exists())
+        self.assertEqual(list(self.root.glob("desktop-door.json.*")), [])
+
     def test_serve_refuses_session_0_and_starts_nothing(self) -> None:
         marker = self.base / "started.txt"
         command = [
@@ -1653,6 +1811,11 @@ class DaemonNoDesktopRefusalTest(unittest.IsolatedAsyncioTestCase):
             )
         launch.assert_awaited_once()
         self.assertEqual(result["status"], "succeeded")
+
+    async def test_shared_runtime_double_reports_no_desktop(self) -> None:
+        runtime = _Runtime()
+        runtime.bridge_payload = {"no_desktop": True}
+        self.assertTrue(await dayz_test_tool._daemon_reports_no_desktop(runtime))
 
 
 if __name__ == "__main__":

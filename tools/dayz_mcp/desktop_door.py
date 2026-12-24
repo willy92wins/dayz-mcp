@@ -35,7 +35,13 @@ from pathlib import Path
 from typing import Any
 
 from dayz_mcp import mcp_supervisor
-from dayz_mcp.runtime_state import RuntimePaths
+from dayz_mcp.runtime_state import (
+    ATOMIC_REPLACE_RETRY_INITIAL_S,
+    ATOMIC_REPLACE_RETRY_MAX_S,
+    ATOMIC_REPLACE_RETRY_S,
+    ATOMIC_REPLACE_RETRY_WINERRORS,
+    RuntimePaths,
+)
 
 DOOR_FILE = "desktop-door.json"
 HOST = "127.0.0.1"
@@ -222,6 +228,30 @@ def _remove_record_if_own(path: Path, key: bytes) -> None:
     if not isinstance(current, dict) or current.get("key") != key.hex():
         return
     _unlink_quietly(path)
+
+
+def _publish(staging: Path, record_path: Path) -> None:
+    """Replace the record, retrying while another handle keeps it open."""
+    deadline: float | None = None
+    backoff = ATOMIC_REPLACE_RETRY_INITIAL_S
+    while True:
+        try:
+            os.replace(staging, record_path)
+            return
+        except PermissionError as error:
+            winerror = getattr(error, "winerror", None)
+            if winerror not in ATOMIC_REPLACE_RETRY_WINERRORS:
+                raise
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + ATOMIC_REPLACE_RETRY_S
+            if now >= deadline:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(backoff, remaining))
+            backoff = min(backoff * 2, ATOMIC_REPLACE_RETRY_MAX_S)
 
 
 class _Session:
@@ -450,7 +480,7 @@ def _serve(command: list[str]) -> int:
             {"host": HOST, "port": port, "key": key.hex()}, sort_keys=True
         ).encode("utf-8")
         host_config._write_private(staging, record)
-        os.replace(staging, record_path)
+        _publish(staging, record_path)
     except Exception:
         _unlink_quietly(staging)
         _close_quietly(listener)
