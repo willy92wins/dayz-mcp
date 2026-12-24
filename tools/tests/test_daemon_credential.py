@@ -1047,5 +1047,41 @@ class RefreshingDaemonCredentialTests(unittest.TestCase):
         )
 
 
+class DoctorCommandSelectorTests(unittest.TestCase):
+    """ad33: the printed doctor command carries the running instance selector."""
+
+    def setUp(self) -> None:
+        from dayz_mcp.instance_context import reset_instance_context_for_tests
+
+        self.addCleanup(reset_instance_context_for_tests)
+
+    def test_the_default_instance_command_is_unchanged(self) -> None:
+        from dayz_mcp import daemon_credential
+
+        hint = daemon_credential.reaccreditation_hint("replay_identity")
+        self.assertIsNotNone(hint)
+
+        self.assertIn(
+            "python -m dayz_mcp.doctor --daemon-policy normal --json shows what "
+            "the listener fails.",
+            hint or "",
+        )
+        self.assertNotIn("--instance", hint or "")
+
+    def test_a_bound_instance_is_named_in_the_printed_doctor_command(self) -> None:
+        from dayz_mcp import daemon_credential
+        from dayz_mcp.instance_context import bind_instance_context
+
+        bind_instance_context("alpha", replace=True)
+        hint = daemon_credential.reaccreditation_hint("replay_identity")
+        self.assertIsNotNone(hint)
+
+        self.assertIn(
+            "python -m dayz_mcp.doctor --daemon-policy normal --instance alpha "
+            "--json shows what the listener fails.",
+            hint or "",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

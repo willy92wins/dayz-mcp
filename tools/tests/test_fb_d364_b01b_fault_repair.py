@@ -17,14 +17,17 @@ Todo con fakes y stores en un directorio temporal: ni DayZ, ni daemon, ni red.
 from __future__ import annotations
 
 import itertools
+import io
 import json
+import os
+import shlex
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 from unittest.mock import AsyncMock, patch
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
@@ -32,7 +35,14 @@ for _path in (_TOOLS_DIR, _TOOLS_DIR.parent):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-from dayz_mcp import control_client, coordination_auto_repair, daemon, loopback, server
+from dayz_mcp import (
+    admin_cli,
+    control_client,
+    coordination_auto_repair,
+    daemon,
+    loopback,
+    server,
+)
 from dayz_mcp import shared_box_queue
 from dayz_mcp.runtime_state import (
     CoordinationFaultStore,
@@ -781,6 +791,217 @@ class SessionStatusNextStepTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_fault_keeps_the_plain_next_step(self) -> None:
         result = await self._status(self._payload(verdict=None, fault=False))
         self.assertNotIn("admin_cli", result.get("next_step") or "")
+
+
+class NamedInstanceRepairCommandTests(unittest.IsolatedAsyncioTestCase):
+    """ad33: the printed repair command selects this server's registration."""
+
+    def setUp(self) -> None:
+        from dayz_mcp import host_config
+        from dayz_mcp.instance_context import reset_instance_context_for_tests
+
+        self.addCleanup(reset_instance_context_for_tests)
+        for name in ("DAYZ_MCP_INSTANCE", "DAYZ_MCP_PORT", "DAYZ_MCP_GAME_PATH"):
+            if name in os.environ:
+                value = os.environ.pop(name)
+                self.addCleanup(os.environ.__setitem__, name, value)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        local = root / "localappdata"
+        local.mkdir()
+        env = patch.dict(os.environ, {"LOCALAPPDATA": str(local)})
+        env.start()
+        self.addCleanup(env.stop)
+        keyfiles = {}
+        for name in ("default", "alpha"):
+            keyfile = root / f"daemon-{name}.key"
+            keyfile.write_bytes(b"test-fixture-only")
+            keyfile.chmod(0o600)
+            keyfiles[name] = keyfile
+        claude = root / "claude.json"
+        claude.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "dayz-mcp": self._entry(keyfiles["default"], 18765),
+                        "dayz-mcp-alpha": self._entry(
+                            keyfiles["alpha"], 18766, instance="alpha"
+                        ),
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        codex = root / "missing-codex" / "config.toml"
+        real_resolve = host_config.resolve_daemon_provenance
+
+        def resolve(**kwargs: Any) -> object:
+            options = dict(kwargs)
+            options.pop("claude_path", None)
+            options.pop("codex_path", None)
+            return real_resolve(claude_path=claude, codex_path=codex, **options)
+
+        resolver = patch.object(host_config, "resolve_daemon_provenance", side_effect=resolve)
+        resolver.start()
+        self.addCleanup(resolver.stop)
+
+    @staticmethod
+    def _entry(
+        keyfile: Path, port: int, *, instance: str | None = None
+    ) -> dict[str, object]:
+        from dayz_mcp import host_config
+
+        args = [
+            "-m",
+            "dayz_mcp",
+            "--client",
+            "--port",
+            str(port),
+            "--keyfile",
+            str(keyfile),
+            "--idle-timeout",
+            "12.5",
+            "--client-platform",
+            "claude",
+        ]
+        if instance is not None:
+            args += ["--instance", instance]
+        return {
+            "type": "stdio",
+            "command": str(Path(sys.executable).resolve()),
+            "args": args,
+            "timeout": host_config.CLAUDE_TIMEOUT_MS,
+        }
+
+    @staticmethod
+    def _payload() -> dict[str, object]:
+        return {
+            "owner": None,
+            "queue": [],
+            "self": {"state": "none", "position": None},
+            "claimable": False,
+            "audit_fault": {
+                "fault_id": FAULT_ID,
+                "operation": "grant",
+                "state": "fault",
+                "phase": "audit_failed",
+            },
+            "audit_fault_auto_repair": {
+                "eligible": False,
+                "reason": "box_occupied",
+                "in_s": None,
+                "fault_id": FAULT_ID,
+                "conditions": [],
+            },
+            "lifecycle_recovery_fault": None,
+            "operation_tombstones": {
+                "count": 0,
+                "capacity": 4096,
+                "saturated": False,
+            },
+            "cleanup_degraded": [],
+            "daemon_generation": "gen-a",
+            "pending_commands": 0,
+            "box": _empty_box(),
+        }
+
+    @staticmethod
+    def _command(message: str) -> list[str]:
+        start = message.index("python -m dayz_mcp.admin_cli")
+        end = message.index(" and type ", start)
+        return shlex.split(message[start:end])
+
+    def _run_printed(
+        self, argv: list[str]
+    ) -> tuple[list[tuple[int, str]], dict[str, object]]:
+        requests: list[tuple[int, str]] = []
+        posted: list[dict[str, object]] = []
+
+        def request(
+            policy: Any,
+            method: str,
+            path: str,
+            payload: dict[str, object] | None = None,
+        ) -> tuple[int, dict[str, object]]:
+            requests.append((policy.port, path))
+            if payload is not None:
+                posted.append(payload)
+            if method == "GET":
+                return 200, {
+                    "coordination": {"audit_fault": {"fault_id": FAULT_ID}}
+                }
+            return 200, {"repaired": True}
+
+        tty = type("Tty", (io.StringIO,), {"isatty": lambda _self: True})(
+            f"REPAIR {FAULT_ID}\n"
+        )
+        with (
+            patch.object(admin_cli, "_request", side_effect=request),
+            patch("sys.stdin", tty),
+            patch("sys.stdout", io.StringIO()),
+        ):
+            code = admin_cli.main(argv)
+        self.assertEqual(code, 0)
+        return requests, posted[0] if posted else {}
+
+    async def _next_step(self, instance_token: str | None) -> str:
+        config = ServerConfig(
+            mode="client",
+            key="k",
+            port=12345,
+            client_platform="codex",
+            auto_spawn_daemon=False,
+            log_sink=lambda _message: None,
+            instance_token=instance_token,
+        )
+        # The stub runtime is built without a selector: it never talks to a daemon.
+        runtime = _fixture_client_runtime(
+            ServerConfig(
+                mode="client",
+                key="k",
+                port=12345,
+                client_platform="codex",
+                auto_spawn_daemon=False,
+                log_sink=lambda _message: None,
+            )
+        )
+        with patch.object(server, "ClientRuntime", return_value=runtime):
+            app, _built = server.build_app(config)
+        with patch.object(
+            runtime, "session_status", new=AsyncMock(return_value=self._payload())
+        ):
+            result = _content_json(await app.call_tool("session_status", {}))
+        return result["next_step"]
+
+    async def test_the_named_instance_command_repairs_that_instance(self) -> None:
+        message = await self._next_step("alpha")
+
+        self.assertIn("--instance alpha", message)
+        argv = self._command(message)
+        self.assertEqual(argv[:3], ["python", "-m", "dayz_mcp.admin_cli"])
+        requests, posted = self._run_printed(argv[3:])
+        self.assertEqual(
+            requests, [(18766, "/status"), (18766, "/admin/audit-repair")]
+        )
+        self.assertEqual(posted["fault_id"], FAULT_ID)
+        self.assertEqual(posted["reason"], "audit fault repair")
+        self.assertEqual(posted["confirmation"], f"REPAIR {FAULT_ID}")
+
+    async def test_the_default_instance_command_keeps_its_text(self) -> None:
+        message = await self._next_step(None)
+
+        self.assertNotIn("--instance", message)
+        self.assertIn(
+            "python -m dayz_mcp.admin_cli --daemon-policy normal audit-repair "
+            '--reason "audit fault repair"',
+            message,
+        )
+        argv = self._command(message)
+        requests, _posted = self._run_printed(argv[3:])
+        self.assertEqual(
+            requests, [(18765, "/status"), (18765, "/admin/audit-repair")]
+        )
 
 
 class ClientCoordinationChangedRetryTests(unittest.IsolatedAsyncioTestCase):

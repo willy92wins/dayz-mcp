@@ -40,7 +40,7 @@ _REACCREDITATION_REMEDIES = {
         "itself after its --idle-timeout without game polls or client "
         "requests, or the host operator stops that daemon process outside "
         "MCP; the next call then starts a new one. This client can do neither. "
-        "python -m dayz_mcp.doctor --daemon-policy normal --json shows what "
+        "python -m dayz_mcp.doctor --daemon-policy normal{selector} --json shows what "
         "the listener fails."
     ),
     "replay_transport": (
@@ -87,7 +87,18 @@ def reaccreditation_hint(stage: object) -> str | None:
     known = public_reaccreditation_stage(stage)
     if known is None:
         return None
-    return f"reaccreditation_stage={known}. {_REACCREDITATION_REMEDIES[known]}"
+    remedy = _REACCREDITATION_REMEDIES[known]
+    if "{selector}" in remedy:
+        # Read when printed, not at import: it is the instance of this process.
+        from dayz_mcp.instance_context import (
+            command_instance_selector,
+            current_instance_token,
+        )
+
+        remedy = remedy.replace(
+            "{selector}", command_instance_selector(current_instance_token())
+        )
+    return f"reaccreditation_stage={known}. {remedy}"
 
 
 class CredentialRefreshError(RuntimeError):

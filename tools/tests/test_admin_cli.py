@@ -19,6 +19,11 @@ if str(TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import admin_cli, doctor, lifecycle_cli  # noqa: E402
 from dayz_mcp.daemon_policy import AccreditedDaemonPolicy  # noqa: E402
+from dayz_mcp.instance_context import (  # noqa: E402
+    current_instance_token,
+    registration_name,
+    reset_instance_context_for_tests,
+)
 
 
 def _provenance(keyfile: str) -> SimpleNamespace:
@@ -639,6 +644,129 @@ class ExplicitDaemonPolicyRoutingTest(unittest.TestCase):
             doctor_load.assert_called_once_with("normal")
             execute.assert_called_once_with(require_clean=False, policy=policy)
             self.assertEqual(doctor_code, 0)
+
+
+class AdminCliInstanceSelectorTests(unittest.TestCase):
+    """ad33: admin_cli reads, checks and binds --instance/--game-path."""
+
+    FAULT_ID = "fault-grant-1"
+
+    def setUp(self) -> None:
+        self.addCleanup(reset_instance_context_for_tests)
+        for name in ("DAYZ_MCP_INSTANCE", "DAYZ_MCP_PORT", "DAYZ_MCP_GAME_PATH"):
+            if name in os.environ:
+                value = os.environ.pop(name)
+                self.addCleanup(os.environ.__setitem__, name, value)
+
+    def _run(
+        self, argv: list[str], stdin: str = ""
+    ) -> tuple[int, str, list[tuple[str, str]], list[tuple[str, str]]]:
+        loaded: list[tuple[str, str]] = []
+        requests: list[tuple[str, str]] = []
+
+        def load_policy(kind: str) -> object:
+            loaded.append((kind, registration_name(current_instance_token())))
+            return object()
+
+        def request(
+            policy: object,
+            method: str,
+            path: str,
+            payload: dict[str, object] | None = None,
+        ) -> tuple[int, dict[str, object]]:
+            del policy, payload
+            requests.append((method, path))
+            if method == "GET":
+                return 200, {
+                    "coordination": {"audit_fault": {"fault_id": self.FAULT_ID}}
+                }
+            return 200, {"repaired": True}
+
+        stderr = io.StringIO()
+        tty = type("Tty", (io.StringIO,), {"isatty": lambda _self: True})(stdin)
+        with (
+            patch.object(
+                admin_cli.daemon_policy, "load_daemon_policy", side_effect=load_policy
+            ),
+            patch.object(admin_cli, "_request", side_effect=request),
+            patch("sys.stdin", tty),
+            patch("sys.stdout", io.StringIO()),
+            patch("sys.stderr", stderr),
+        ):
+            code = admin_cli.main(argv)
+        return code, stderr.getvalue(), loaded, requests
+
+    def _audit_repair(self, *selector: str) -> list[str]:
+        return [
+            "--daemon-policy",
+            "normal",
+            *selector,
+            "audit-repair",
+            "--reason",
+            "audit fault repair",
+        ]
+
+    def test_a_named_instance_selects_its_own_registration(self) -> None:
+        code, stderr, loaded, requests = self._run(
+            self._audit_repair("--instance", "alpha"),
+            stdin=f"REPAIR {self.FAULT_ID}\n",
+        )
+
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        self.assertEqual(loaded, [("normal", "dayz-mcp-alpha")])
+        self.assertEqual(
+            requests, [("GET", "/status"), ("POST", "/admin/audit-repair")]
+        )
+
+    def test_without_a_selector_the_default_registration_is_selected(self) -> None:
+        code, stderr, loaded, requests = self._run(
+            self._audit_repair(), stdin=f"REPAIR {self.FAULT_ID}\n"
+        )
+
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(loaded, [("normal", "dayz-mcp")])
+        self.assertEqual(
+            requests, [("GET", "/status"), ("POST", "/admin/audit-repair")]
+        )
+
+    def test_a_refused_selector_is_reported_before_anything_is_sent(self) -> None:
+        cases = (
+            (
+                "repeated",
+                self._audit_repair("--instance", "alpha", "--instance", "beta"),
+                "duplicate_instance_flag",
+            ),
+            (
+                "invalid_name",
+                self._audit_repair("--instance", "Alpha"),
+                "invalid_instance_token",
+            ),
+            (
+                "reserved_name",
+                self._audit_repair("--instance", "default"),
+                "invalid_instance_token",
+            ),
+            ("glued", self._audit_repair("--instance=alpha"), "glued_instance_flag"),
+        )
+        for label, argv, expected in cases:
+            with self.subTest(label=label):
+                code, stderr, loaded, requests = self._run(argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(stderr.strip(), expected)
+                self.assertEqual(loaded, [])
+                self.assertEqual(requests, [])
+
+    def test_a_selector_that_conflicts_with_the_environment_is_refused(self) -> None:
+        with patch.dict(os.environ, {"DAYZ_MCP_INSTANCE": "other"}):
+            code, stderr, loaded, requests = self._run(
+                self._audit_repair("--instance", "alpha")
+            )
+
+        self.assertEqual(code, 2)
+        self.assertEqual(stderr.strip(), "instance_environment_conflict")
+        self.assertEqual(loaded, [])
+        self.assertEqual(requests, [])
 
 
 if __name__ == "__main__":

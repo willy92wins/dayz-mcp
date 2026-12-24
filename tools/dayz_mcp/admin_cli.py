@@ -44,10 +44,14 @@ def _request(
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Interactive DayZ MCP administration")
+    parser = argparse.ArgumentParser(
+        description="Interactive DayZ MCP administration", allow_abbrev=False
+    )
     parser.add_argument(
         "--daemon-policy", choices=("normal", "bootstrap"), required=True
     )
+    parser.add_argument("--instance", default="")
+    parser.add_argument("--game-path", default="")
     commands = parser.add_subparsers(dest="command", required=True)
     release = commands.add_parser("release")
     release.add_argument("--reason", required=True)
@@ -65,7 +69,28 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    from dayz_mcp.server_cli import (
+        InstanceSelectionError,
+        bind_instance_context,
+        reject_conflicting_environment,
+        selector_from_parsed,
+        validate_entry_selector,
+    )
+
+    raw = list(sys.argv[1:] if argv is None else argv)
+    try:
+        token, game_path = validate_entry_selector(raw)
+        args = _parser().parse_args(raw)
+        consumed_token, consumed_game = selector_from_parsed(
+            args.instance, args.game_path
+        )
+        if (consumed_token, consumed_game) != (token, game_path):
+            raise InstanceSelectionError("duplicate_instance_flag")
+        reject_conflicting_environment(token, None, game_path)
+        bind_instance_context(token, game_path, replace=True)
+    except InstanceSelectionError as error:
+        print(error.code, file=sys.stderr)
+        return 2
     if not sys.stdin.isatty():
         print("interactive_tty_required", file=sys.stderr)
         return 2

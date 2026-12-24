@@ -159,6 +159,7 @@ from dayz_mcp.loopback import (
 from dayz_mcp.instance_context import (
     InstanceSelectionError,
     bind_instance_context,
+    command_instance_selector,
     registration_name,
 )
 from dayz_mcp.server_cli import (
@@ -609,13 +610,16 @@ def _effective_next_tools(
     )
 
 
-def _audit_fault_next_step(status: dict[str, Any]) -> str | None:
+def _audit_fault_next_step(
+    status: dict[str, Any], instance_token: str | None = None
+) -> str | None:
     """b01b: what to do about a coordination audit_fault, or None.
 
     A fault the daemon repairs by itself must not send anyone to `admin_cli`;
     everything else names the exact command (TTY, `--reason`, and the
     ``REPAIR <fault_id>`` it will ask for) instead of stopping at
-    ``audit_failed``.
+    ``audit_failed``. The command selects the instance this server is bound
+    to, so it reaches the daemon whose status printed it.
     """
 
     fault = status.get("audit_fault")
@@ -665,7 +669,9 @@ def _audit_fault_next_step(status: dict[str, Any]) -> str | None:
         "terminal cleanup (operation=release, failure=audit_failed) with no active "
         "lease, no owned run and no box claim. "
         "From tools/, in an interactive console (admin_cli refuses without a TTY), run "
-        'python -m dayz_mcp.admin_cli --daemon-policy normal audit-repair --reason '
+        'python -m dayz_mcp.admin_cli --daemon-policy normal'
+        + command_instance_selector(instance_token)
+        + " audit-repair --reason "
         f'"audit fault repair" and type REPAIR {name} when asked.'
     )
 
@@ -8880,7 +8886,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             )
             # b01b: after the profile filter, because this next_step is a
             # sentence, not a public tool name.
-            fault_hint = _audit_fault_next_step(result)
+            fault_hint = _audit_fault_next_step(result, config.instance_token)
             if fault_hint is not None:
                 result["next_step"] = fault_hint
             return result
