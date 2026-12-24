@@ -43,8 +43,8 @@ KEY_BYTES = 32
 READ_CHUNK_BYTES = 64 * 1024
 # How often serve and its accept thread look at the stop flag.
 SERVE_POLL_S = 0.2
-# The real peer is `connect` on the same machine and answers at once; 30 s is
-# far above what a loaded machine needs.
+# Both ends run on the same machine and answer at once; 30 s is far above
+# what a loaded machine needs.
 HANDSHAKE_TIMEOUT_S = 30.0
 # The supervisor spends up to RETIRE_TIMEOUT_S retiring its worker
 # (Supervisor._retire); the door waits one more grace before ending the child's tree.
@@ -165,14 +165,14 @@ class _HandshakeWire:
         return data
 
 
-def _authenticate(conn: Any, key: bytes) -> bool:
+def _authenticate(conn: Any, key: bytes, first: Any, second: Any) -> bool:
     """Whether the peer answered both challenges before the deadline."""
     sock = None
     try:
         sock = socket.socket(fileno=conn.fileno())
         wire: Any = _HandshakeWire(sock, time.monotonic() + HANDSHAKE_TIMEOUT_S)
-        deliver_challenge(wire, key)
-        answer_challenge(wire, key)
+        first(wire, key)
+        second(wire, key)
         sock.settimeout(None)
         return True
     except Exception:
@@ -191,8 +191,9 @@ def _unlink_quietly(path: Path) -> None:
 
 def _open_listener() -> Listener:
     # No authkey here: accept() would then authenticate before it returns, and
-    # one silent peer would keep every other connection out.
-    return Listener((HOST, 0))
+    # one silent peer would keep every other connection out. The default
+    # backlog of 1 refuses simultaneous connections; let the system queue them.
+    return Listener((HOST, 0), backlog=socket.SOMAXCONN)
 
 
 def _state_private_copy(root: Path, app_virtualization: Any) -> Path | None:
@@ -411,7 +412,7 @@ def _handle_connection(
     sessions: set[_Session],
     sessions_lock: threading.Lock,
 ) -> None:
-    if not _authenticate(conn, key):
+    if not _authenticate(conn, key, deliver_challenge, answer_challenge):
         _close_quietly(conn)
         return
     session = _Session(conn, command)
@@ -548,8 +549,11 @@ def _connect() -> int:
     if host != HOST or not 0 < port < 65536 or len(key) != KEY_BYTES:
         return _unavailable()
     try:
-        conn = Client((host, port), authkey=key)
+        conn = Client((host, port))
     except Exception:
+        return _unavailable()
+    if not _authenticate(conn, key, answer_challenge, deliver_challenge):
+        _close_quietly(conn)
         return _unavailable()
 
     exit_code: int | None = None

@@ -1234,6 +1234,29 @@ class DesktopDoorRecordTest(_DoorCase):
         self.assertIn("serve", lines[0])
         self.assertIn("logged-on session", lines[0])
 
+    def test_connect_to_a_silent_port_stops_at_the_handshake_limit_with_69(self) -> None:
+        silent = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(silent.close)
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(socket.SOMAXCONN)
+        port = int(silent.getsockname()[1])
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.door_file.write_text(
+            json.dumps({"host": "127.0.0.1", "port": port, "key": "ab" * 32}),
+            encoding="utf-8",
+        )
+        limit = 0.5
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", SHORT_HANDSHAKE_WRAPPER, str(limit), "connect"],
+            cwd=str(_TOOLS),
+            env=self._env(),
+            input=b"",
+            capture_output=True,
+            timeout=10.0,
+        )
+        self.assertEqual(result.returncode, 69, result.stderr)
+        self._assert_unavailable(result.stderr)
+
     def test_connect_without_door_stale_door_or_wrong_key_is_unavailable_69(self) -> None:
         missing = self._connect_run(b"")
         self.assertEqual(missing.returncode, 69, missing.stderr)
@@ -1349,6 +1372,45 @@ class DesktopDoorRecordTest(_DoorCase):
             "a daemon started through the door",
         )
         self.assertEqual(self._stop_serve(serve), 0)
+
+
+class DesktopDoorListenerBacklogTest(unittest.TestCase):
+    def test_twelve_simultaneous_connections_are_queued_before_any_accept(self) -> None:
+        listener = desktop_door._open_listener()
+        self.addCleanup(listener.close)
+        host, port = listener.address
+        count = 12
+        barrier = threading.Barrier(count)
+        sockets: list[socket.socket] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+
+        def close_sockets() -> None:
+            with lock:
+                for sock in sockets:
+                    with contextlib.suppress(OSError):
+                        sock.close()
+
+        self.addCleanup(close_sockets)
+
+        def connect() -> None:
+            try:
+                barrier.wait(timeout=20.0)
+                sock = socket.create_connection((host, port), timeout=20.0)
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+                return
+            with lock:
+                sockets.append(sock)
+
+        threads = [threading.Thread(target=connect, daemon=True) for _ in range(count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(sockets), count)
 
 
 class ServiceSessionTest(unittest.TestCase):
