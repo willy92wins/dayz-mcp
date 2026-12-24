@@ -843,6 +843,96 @@ class RuntimeStateTest(unittest.TestCase):
                 self.assertNotIn("python --token", text, runtime_file)
 
 
+class AuditWriteOnceRowSplitTests(unittest.TestCase):
+    """a901: a row holding U+0085, U+2028 or U+2029 is one row for the scan."""
+
+    SEPARATORS = ("\u0085", "\u2028", "\u2029")
+
+    def _writer(self, temp_dir: str) -> JsonlAuditWriter:
+        paths = RuntimePaths.from_env({"LOCALAPPDATA": temp_dir})
+        writer = JsonlAuditWriter(
+            paths, "generation-a", utc_now_fn=lambda: "2026-07-15T00:00:00Z"
+        )
+        writer.current_path.parent.mkdir(parents=True, exist_ok=True)
+        return writer
+
+    @staticmethod
+    def _row(reason: str) -> dict[str, object]:
+        return {
+            "event": "session_acquire",
+            "decision": "allowed",
+            "reason": reason,
+            "duration_s": 0.0,
+        }
+
+    @staticmethod
+    def _rows(path: Path) -> list[dict[str, object]]:
+        raw = path.read_bytes()
+        assert raw.endswith(b"\n")
+        return [json.loads(line.decode("utf-8")) for line in raw.split(b"\n")[:-1]]
+
+    def test_write_once_appends_after_a_row_with_a_line_separator(self) -> None:
+        for separator in self.SEPARATORS:
+            with self.subTest(separator=separator), TemporaryDirectory() as temp_dir:
+                writer = self._writer(temp_dir)
+                self.assertTrue(writer.write(self._row(f"before{separator}after")))
+
+                self.assertTrue(writer.write_once("fault-1:repaired", self._row("repair")))
+
+                rows = self._rows(writer.current_path)
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(rows[0]["reason"], f"before{separator}after")
+                self.assertEqual(rows[1]["event_id"], "fault-1:repaired")
+
+    def test_write_once_scans_a_rotated_file_holding_a_line_separator_row(self) -> None:
+        for separator in self.SEPARATORS:
+            with self.subTest(separator=separator), TemporaryDirectory() as temp_dir:
+                writer = self._writer(temp_dir)
+                self.assertTrue(writer.write(self._row(f"before{separator}after")))
+                rotated = Path(f"{writer.current_path}.1")
+                writer.current_path.replace(rotated)
+
+                self.assertTrue(writer.write_once("fault-1:repaired", self._row("repair")))
+
+                self.assertEqual(len(self._rows(rotated)), 1)
+                rows = self._rows(writer.current_path)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["event_id"], "fault-1:repaired")
+
+    def test_the_same_event_id_with_a_line_separator_row_is_written_once(self) -> None:
+        for separator in self.SEPARATORS:
+            with self.subTest(separator=separator), TemporaryDirectory() as temp_dir:
+                writer = self._writer(temp_dir)
+                self.assertTrue(writer.write(self._row(f"before{separator}after")))
+                event = self._row("repair")
+
+                self.assertTrue(writer.write_once("fault-1:repaired", event))
+                self.assertTrue(writer.write_once("fault-1:repaired", event))
+
+                rows = self._rows(writer.current_path)
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(
+                    [row.get("event_id") for row in rows], [None, "fault-1:repaired"]
+                )
+
+    def test_a_row_the_scan_refuses_stays_refused(self) -> None:
+        cases = (
+            ("invalid_utf8", b"\xff\xfe\n"),
+            ("not_json", b"not-json\n"),
+            ("not_an_object", b"[1,2]\n"),
+            ("empty_line_in_the_middle", b'{"reason":"ok"}\n\n{"reason":"ok"}\n'),
+        )
+        for label, raw in cases:
+            with self.subTest(label=label), TemporaryDirectory() as temp_dir:
+                writer = self._writer(temp_dir)
+                writer.current_path.write_bytes(raw)
+
+                with self.assertRaisesRegex(ValueError, "^invalid_audit_jsonl$"):
+                    writer.write_once("fault-2:repaired", self._row("repair"))
+
+                self.assertEqual(writer.current_path.read_bytes(), raw)
+
+
 class CoordinatorSnapshotTest(unittest.TestCase):
     def test_revision_increments_only_when_observable_state_changes(self) -> None:
         clock = FakeClock()
