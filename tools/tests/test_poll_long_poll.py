@@ -550,30 +550,39 @@ class PollLongPollTest(unittest.TestCase):
 
     @slow_test
     def test_a_server_command_does_not_wake_a_client_poll(self) -> None:
-        entered = _on_wait(self.daemon.state, "client", lambda: None)
-        errors: list[BaseException] = []
-
-        def publish() -> None:
-            try:
-                if not entered.wait(2.0):
-                    raise AssertionError("poll did not enter the wait")
-                time.sleep(0.05)
-                self.daemon.enqueue("query_all_players", "server")
-            except BaseException as exc:
-                errors.append(exc)
-
-        worker = threading.Thread(target=publish)
-        worker.start()
-        self.addCleanup(lambda: worker.join(timeout=2))
-        elapsed, status, raw = self._read(
-            {"peer": "client", "wait_ms": "200"}, timeout=2.0
+        # The command is queued from inside the wait of the poll.
+        entered = _on_wait(
+            self.daemon.state,
+            "client",
+            lambda: self.daemon.enqueue("query_all_players", "server"),
         )
-        worker.join(timeout=2)
-        self.assertEqual(errors, [])
+        cv = self.daemon.state._command_cv["client"]
+        real_wait, real_notify = cv.wait, cv.notify
+        asked: list[float] = []
+        wakes: list[int] = []
+
+        def wait(timeout: float) -> bool:
+            asked.append(timeout)
+            return real_wait(timeout=timeout)
+
+        def notify(n: int = 1) -> None:
+            # notify_all() calls this too.
+            wakes.append(n)
+            real_notify(n)
+
+        cv.wait = wait  # type: ignore[method-assign]
+        cv.notify = notify  # type: ignore[method-assign]
+        elapsed, status, raw = self._read(
+            {"peer": "client", "wait_ms": "200"}, timeout=HANG_GUARD_S
+        )
+        self.assertTrue(entered.is_set(), "poll did not enter the wait")
         self.assertEqual(status, 200, raw)
         self.assertEqual(raw, _EMPTY)
+        self.assertEqual(wakes, [], "the server command notified the client's poll")
         self.assertGreater(elapsed, 0.15)
-        self.assertLess(elapsed, 0.45)
+        # What the poll asked for, not how long it took. The time left is a
+        # difference of two clock reads, so it can round up over its 0.2 s.
+        self.assertLess(max(asked), 0.25)
         code, polled = self.daemon.state.record_poll("server")
         self.assertEqual(code, 200)
         self.assertEqual(

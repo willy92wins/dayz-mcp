@@ -311,17 +311,24 @@ class PrerunDesktopGateTest(unittest.TestCase):
 
     @slow_test
     def test_probe_desktop_brightness_timeout_does_not_wait_for_slow_worker(self) -> None:
+        returned = threading.Event()
+        ended = threading.Event()
+        outlasted: list[bool] = []
+
         def slow_grab() -> Image.Image:
-            time.sleep(0.25)
+            # Slower than the probe: it goes on until the probe has returned.
+            outlasted.append(returned.wait(HANG_GUARD_S))
+            ended.set()
             return Image.new("RGB", (16, 16), (80, 80, 80))
 
         with mock.patch.object(mcp_capture.sys, "platform", "win32"):
             with mock.patch("PIL.ImageGrab.grab", side_effect=slow_grab):
-                started = time.monotonic()
                 result = mcp_capture.probe_desktop_brightness(timeout_s=0.05)
-                elapsed = time.monotonic() - started
+                returned.set()
+                # Inside the patch: a late worker would take a real capture.
+                self.assertTrue(ended.wait(HANG_GUARD_S), "the capture did not end")
         self.assertEqual(result, {"ok": False, "error": "desktop_probe_timeout"})
-        self.assertLess(elapsed, 0.18)
+        self.assertEqual(outlasted, [True], "the probe waited for the capture")
 
     def test_probe_desktop_brightness_hung_worker_returns_at_timeout(self) -> None:
         started = threading.Event()
