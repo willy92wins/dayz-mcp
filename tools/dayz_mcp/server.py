@@ -996,10 +996,13 @@ DAEMON_AUTOSPAWN_DISABLED = (
     "daemon_autospawn_disabled: start the daemon (--daemon) or omit "
     "--no-daemon-autospawn"
 )
-DAEMON_AUTOSPAWN_ALREADY = (
-    "daemon_unavailable: autospawn already attempted (start the daemon "
-    "or omit --no-daemon-autospawn)"
+DAEMON_AUTOSPAWN_UNAVAILABLE = (
+    "daemon_unavailable: no daemon answered in the time of this call; this "
+    "client starts one when it finds none, so call again; if it keeps "
+    "failing, start the daemon by hand with --daemon"
 )
+# Facade name kept from the two-text rule; the autospawn miss has one text now.
+DAEMON_AUTOSPAWN_ALREADY = DAEMON_AUTOSPAWN_UNAVAILABLE
 WAIT_FOR_LOOKBACK_MAX = 2000
 # lookback_from="launch" scans each current-launch log from byte 0 instead of
 # rewinding a line count. Measured 2026-08-21: the "[DayZ-MCP] config loaded"
@@ -1050,6 +1053,11 @@ _DAYZ_TEST_VALUE_ERROR_CODES = {
     "run_exists": "run_exists",
     "run_not_found": "run_not_found",
 }
+
+
+def _error_code(text: object) -> str:
+    """The stable code of an error text: what comes before the first colon."""
+    return str(text).split(":", 1)[0].strip()
 
 
 @contextmanager
@@ -2377,7 +2385,7 @@ class ClientRuntime:
         self._daemon_argv = tuple(provenance.argv)
         self._daemon_cwd = provenance.cwd
         self._auto_spawn_daemon = bool(config.auto_spawn_daemon)
-        self._spawn_attempted = False
+        self._spawn_attempted_at: float | None = None
         self._log = config.log_sink or (lambda message: print(message, file=sys.stderr, flush=True))
         self._spawn_lock = threading.Lock()
         self._probe = probe_fn
@@ -3245,25 +3253,23 @@ class ClientRuntime:
     def _daemon_missing_error(self) -> str:
         if not self._auto_spawn_daemon:
             return DAEMON_AUTOSPAWN_DISABLED
-        if getattr(self, "_spawn_attempted", False):
-            return DAEMON_AUTOSPAWN_ALREADY
-        return "daemon_unavailable"
+        return DAEMON_AUTOSPAWN_UNAVAILABLE
 
     def _ensure_daemon(self, deadline: float | None = None) -> bool:
-        """Discover the daemon; spawn at most once per unsuccessful streak.
+        """Discover the daemon; spawn again once the last spawn is a budget old.
 
-        The first spawn can block up to ``_startup_budget_s`` (typically 5-12s)
-        waiting for GET /status. A failed spawn leaves ``_spawn_attempted`` set
-        so later misses fail fast. The flag clears when /status is healthy.
-        Does not attach a parent-death watchdog: the daemon outlives this
-        session.
+        A spawn can block up to ``_startup_budget_s`` (typically 5-12s) waiting
+        for GET /status. Another call within that budget waits for it instead.
+        The moment clears when /status is healthy. Does not attach a
+        parent-death watchdog: the daemon outlives this session.
         """
         startup_deadline = self._time_fn() + self._startup_budget_s
         if deadline is not None:
             startup_deadline = min(startup_deadline, float(deadline))
         deadline = startup_deadline
+        probed_at = self._time_fn()
         if self._daemon_healthy(deadline):
-            self._spawn_attempted = False
+            self._clear_spawn_mark(probed_at)
             return True
         if self._time_fn() >= deadline:
             return False
@@ -3276,27 +3282,45 @@ class ClientRuntime:
             if self._time_fn() >= deadline:
                 return False
             if self._daemon_healthy(deadline):
-                self._spawn_attempted = False
+                self._spawn_attempted_at = None
                 return True
             if self._time_fn() >= deadline:
                 return False
-            if getattr(self, "_spawn_attempted", False):
-                return False
-            self._spawn_attempted = True
-            self._log(f"CLIENT: no daemon on 127.0.0.1:{self.port}; spawning")
-            self._spawn_fn()
-            while True:
-                remaining = deadline - self._time_fn()
-                if remaining <= 0.0:
-                    break
-                if self._daemon_healthy(deadline):
-                    self._spawn_attempted = False
-                    return True
-                remaining = deadline - self._time_fn()
-                if remaining <= 0.0:
-                    break
-                self._sleep_fn(min(0.1, remaining))
+            now = self._time_fn()
+            last_spawn = getattr(self, "_spawn_attempted_at", None)
+            if last_spawn is None or now - last_spawn >= self._startup_budget_s:
+                self._spawn_attempted_at = now
+                self._log(f"CLIENT: no daemon on 127.0.0.1:{self.port}; spawning")
+                self._spawn_fn()
+        # The lock covers the launch only: each waiter polls to its own deadline.
+        while True:
+            remaining = deadline - self._time_fn()
+            if remaining <= 0.0:
+                break
+            probed_at = self._time_fn()
+            if self._daemon_healthy(deadline):
+                self._clear_spawn_mark(probed_at)
+                return True
+            remaining = deadline - self._time_fn()
+            if remaining <= 0.0:
+                break
+            self._sleep_fn(min(0.1, remaining))
         return False
+
+    def _clear_spawn_mark(self, probed_at: float) -> None:
+        """Clear the launch moment unless a launch started after the probe did.
+
+        Never waits for the lock: the holder is probing or launching, and a mark
+        left behind only makes the next call wait what is left of a budget.
+        """
+        if not self._spawn_lock.acquire(blocking=False):
+            return
+        try:
+            last_spawn = getattr(self, "_spawn_attempted_at", None)
+            if last_spawn is None or last_spawn < probed_at:
+                self._spawn_attempted_at = None
+        finally:
+            self._spawn_lock.release()
 
     @staticmethod
     def _decode_body(body: str) -> dict[str, Any]:
@@ -7140,7 +7164,7 @@ async def execute_wait_for(
                         ) from None
                     elif message.startswith("version_blocked") or message.startswith(
                         "game_not_ready"
-                    ) or message in {
+                    ) or _error_code(message) in {
                         "daemon_unavailable",
                         "version_blocked",
                     }:
@@ -8138,9 +8162,9 @@ async def execute_wait_for_box(
                     status = await asyncio.shield(join_task)
                     lost = None
                 except ToolError as error:
-                    if str(error) not in BOX_READ_LOST:
+                    if _error_code(error) not in BOX_READ_LOST:
                         raise
-                    status, lost = None, str(error)
+                    status, lost = None, _error_code(error)
             # Seen, never sent (daemon_unavailable) or swept below: either
             # way the cleanup has no unseen join of this wait left to sweep.
             sweep = unseen and lost == "daemon_response_ambiguous"
@@ -8223,9 +8247,9 @@ async def execute_wait_for_box(
                         try:
                             claimed = await asyncio.shield(join_task)
                         except ToolError as error:
-                            if str(error) not in BOX_READ_LOST:
+                            if _error_code(error) not in BOX_READ_LOST:
                                 raise
-                            claimed, lost = None, str(error)
+                            claimed, lost = None, _error_code(error)
                     answered = _box_from_status(claimed)
                     if isinstance(claimed, dict) and _box_failed_read(answered) is None:
                         box = last_plain_box = answered
@@ -8275,7 +8299,7 @@ async def execute_wait_for_box(
                             ticket = next_ticket
                 elif (
                     isinstance(join_error, ToolError)
-                    and str(join_error) == "daemon_unavailable"
+                    and _error_code(join_error) == "daemon_unavailable"
                 ):
                     # It never went out: it queued nothing.
                     unseen = False
@@ -9339,8 +9363,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 failed["hint"] = "retry with wait_for_box_s=<n>"
             if wait_error in {"own_run", "adopt"}:
                 failed["reason"] = wait_error
-            if wait_error in BOX_READ_LOST:
-                failed["error_code"] = wait_error
+            wait_error_code = _error_code(wait_error)
+            if wait_error_code in BOX_READ_LOST:
+                failed["error_code"] = wait_error_code
             return failed
 
         async def release_box() -> None:

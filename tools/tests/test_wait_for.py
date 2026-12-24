@@ -21,7 +21,7 @@ from dayz_mcp import loopback, server
 from dayz_mcp.server import ServerConfig, build_app
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
-from tests.wait_for_helpers import PinnedClosePolicy, _ExactWaitClock
+from tests.wait_for_helpers import PinnedClosePolicy, _ExactWaitClock, _FakeRuntime
 from tests._tiers import slow_test
 
 def _live_run(profiles: Path) -> dict:
@@ -41,31 +41,6 @@ def _live_run(profiles: Path) -> dict:
         "profiles": str(profiles),
         "processes": [{"pid": 4242, "creation_time_utc": stamp}],
     }
-
-
-class _FakeRuntime:
-    def __init__(
-        self, player_counts: list[object] | None = None, fallback: object = 0
-    ) -> None:
-        self.tool_lock = asyncio.Lock()
-        self._counts = list(player_counts or [])
-        self._fallback = fallback
-        self.lifecycle_status = None
-        self.lock_acquisitions = 0
-        self.bridge_calls = 0
-
-    async def call_bridge(
-        self, cmd: str, args: dict, peer: str, timeout_s: float
-    ) -> dict:
-        self.bridge_calls += 1
-        if cmd != "query_all_players":
-            raise server.ToolError(f"unexpected:{cmd}")
-        count = self._counts.pop(0) if self._counts else self._fallback
-        if isinstance(count, str):
-            raise server.ToolError(count)
-        if isinstance(count, dict):
-            return count
-        return {"ok": 1, "players": [{} for _ in range(count)]}
 
 
 _MAPPED_CLIENT_NOT_POLLING = "game_not_ready:reason=client_not_polling"

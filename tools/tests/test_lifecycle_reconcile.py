@@ -1926,6 +1926,20 @@ class ClientReplacementGateTest(unittest.IsolatedAsyncioTestCase):
             result["bridge_status_cause"], "ToolError:daemon_unavailable"
         )
 
+    async def test_the_autospawn_miss_sentence_publishes_its_code(self) -> None:
+        """ToolError now carries a sentence whose code comes before the colon."""
+        from dayz_mcp.server import DAEMON_AUTOSPAWN_UNAVAILABLE
+
+        result, sent = await self.run_extension(
+            bridge_error=ToolError(DAEMON_AUTOSPAWN_UNAVAILABLE)
+        )
+
+        self.assertEqual(sent, [])
+        self.assertEqual(result["error_code"], "bridge_status_unknown")
+        self.assertEqual(
+            result["bridge_status_cause"], "ToolError:daemon_unavailable"
+        )
+
     @slow_test
     async def test_a_readable_bridge_does_not_publish_a_cause(self) -> None:
         """A successful snapshot must keep today's shape: no sibling field at all."""
