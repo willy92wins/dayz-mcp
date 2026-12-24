@@ -25,6 +25,7 @@ from tests.dayz_test_tool_helpers import (
     _policy,
     _sealed,
     _terminal,
+    no_server_boot_wait,
 )
 
 
@@ -1013,6 +1014,7 @@ class DayzTestTerminalTest(unittest.TestCase):
 
 class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
+        no_server_boot_wait(self)
         patcher = patch.object(
             dayz_test_tool,
             "evaluate_steam_session",
@@ -1055,17 +1057,6 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
         )
         vpp_patcher.start()
         self.addCleanup(vpp_patcher.stop)
-        boot_clock = _FakeBootClock()
-        clock_patcher = patch.object(
-            dayz_test_tool, "_server_boot_clock", side_effect=boot_clock.now
-        )
-        clock_patcher.start()
-        self.addCleanup(clock_patcher.stop)
-        sleep_patcher = patch.object(
-            dayz_test_tool, "_server_boot_sleep", side_effect=boot_clock.sleep
-        )
-        sleep_patcher.start()
-        self.addCleanup(sleep_patcher.stop)
 
     async def _launch_and_capture(self, **kwargs: object):
         policy = kwargs.pop("policy", _policy())
@@ -3027,6 +3018,7 @@ class PeerAgeTest(unittest.TestCase):
 
 class SteamAutoRemediationTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
+        no_server_boot_wait(self)
         vpp_patcher = patch.object(
             dayz_test_tool,
             "preflight_vpp_request",
@@ -3039,17 +3031,6 @@ class SteamAutoRemediationTest(unittest.IsolatedAsyncioTestCase):
         )
         vpp_patcher.start()
         self.addCleanup(vpp_patcher.stop)
-        boot_clock = _FakeBootClock()
-        clock_patcher = patch.object(
-            dayz_test_tool, "_server_boot_clock", side_effect=boot_clock.now
-        )
-        clock_patcher.start()
-        self.addCleanup(clock_patcher.stop)
-        sleep_patcher = patch.object(
-            dayz_test_tool, "_server_boot_sleep", side_effect=boot_clock.sleep
-        )
-        sleep_patcher.start()
-        self.addCleanup(sleep_patcher.stop)
         desktop_patcher = patch.object(
             dayz_test_tool,
             "evaluate_prerun_desktop",
