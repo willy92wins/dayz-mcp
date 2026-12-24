@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw
 import mcp_capture
 from tests._frame_state_isolation import isolate_capture_frame_state, note_frame_state_dir
 from tests._tiers import slow_test
+from tests.hang_guard_helpers import HANG_GUARD_S
 
 
 class _ExitedGrab:
@@ -265,12 +266,26 @@ class MCPCaptureTest(unittest.TestCase):
         # Real backend, missing window. Cold powershell.exe + Add-Type is a
         # start timeout (capture_start_timeout), not this result: a window
         # that is not there stays window_not_found (fb-20260927-141044-76e2).
-        result = mcp_capture.capture_screenshot(
-            scale="tiny",
-            max_tokens=mcp_capture.DEFAULT_MAX_TOKENS,
-            frames=1,
-            process_name="__DayZ_MCP_missing_window__",
-        )
+        # The look-up after the start line gets the tool's 8 s grab budget,
+        # which a loaded host can spend before the script has answered. The
+        # backend takes a capture budget (timeout_s): give this call one that
+        # a cold PowerShell does not use up, so the test tells a missing
+        # window from a timeout and not the host's speed.
+        real_run = mcp_capture._run_window_captures
+
+        def with_guard_budget(*args, **kwargs):
+            kwargs["timeout_s"] = HANG_GUARD_S
+            return real_run(*args, **kwargs)
+
+        with mock.patch.object(
+            mcp_capture, "_run_window_captures", side_effect=with_guard_budget
+        ):
+            result = mcp_capture.capture_screenshot(
+                scale="tiny",
+                max_tokens=mcp_capture.DEFAULT_MAX_TOKENS,
+                frames=1,
+                process_name="__DayZ_MCP_missing_window__",
+            )
 
         self.assertTrue(result.get("isError"))
         self.assertEqual(result.get("error"), "window_not_found")
