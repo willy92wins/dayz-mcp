@@ -20,6 +20,7 @@ from contextlib import (
 )
 from dataclasses import dataclass, replace
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Protocol, cast
 
 from dayz_mcp import (
@@ -1429,26 +1430,47 @@ def _profile_folder_state(folder: str) -> tuple[str, str]:
     'unreadable'. The second item is the path in the way for 'file' (the
     folder itself, or the first parent that exists and is not a folder) and
     the OS error text when unreadable."""
-    path = Path(folder)
+    state = _profile_folder_entry(folder)
+    if state is not None:
+        return state
+    for parent in Path(folder).parents:
+        state = _profile_folder_entry(str(parent))
+        if state is None:
+            continue
+        if state[0] == "ok":
+            # The first folder that is there can be listed: the leaf is absent.
+            return "missing", ""
+        if state[0] == "unreadable":
+            # The OS error text escapes the path; name the folder plainly.
+            return "unreadable", f"{parent}: {state[1]}"
+        return state
+    return "missing", ""
+
+
+def _profile_folder_entry(folder: str) -> tuple[str, str] | None:
+    """The state of ``folder`` itself ('ok', 'file' or 'unreadable', with the
+    detail) or None when nothing has that name and no parent blocks the look."""
     try:
-        if path.is_dir():
-            try:
-                with os.scandir(folder):
-                    pass
-            except OSError as error:
-                return "unreadable", str(error)
-            return "ok", ""
-        if os.path.lexists(folder):
-            # A file, or a link (a broken one too) with the folder's name.
-            return "file", folder
-        for parent in path.parents:
-            if os.path.lexists(parent):
-                if parent.is_dir():
-                    break
-                return "file", str(parent)
-        return "missing", ""
+        info = os.stat(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        try:
+            os.lstat(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as error:
+            return "unreadable", str(error)
+        # A file, or a link (a broken one too) with the folder's name.
+        return "file", folder
     except OSError as error:
         return "unreadable", str(error)
+    if not S_ISDIR(info.st_mode):
+        return "file", folder
+    try:
+        with os.scandir(folder):
+            pass
+    except OSError as error:
+        return "unreadable", str(error)
+    return "ok", ""
 
 
 def _instance_folder_missing(
