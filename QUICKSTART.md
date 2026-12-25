@@ -79,30 +79,40 @@ second such call adds another project (`updated`, previous file kept as
 package still wins, and then building and registering the compiled launcher is
 a separate step:
 [tools/README-mcp.md#native-launcher-host-policy](tools/README-mcp.md#native-launcher-host-policy).
-Restart the MCP client after it succeeds.
 
-**4 — Start the server and the client** with the `-mod=` and `-profiles=` arguments
-`setup` returns. Quote the whole argument if the path has spaces:
-`"-mod=C:\Program Files (x86)\Steam\steamapps\workshop\content\221100\3846741037"`.
-To load the addon only on the server, see [docs/SERVERMOD.md](docs/SERVERMOD.md)
-(`-serverMod=`).
+**4 — Check the installation.** Restart the MCP client after it succeeds: the
+server is registered only after a restart, and the tools answer only there. Call
+`session_status` (it starts the daemon and answers) and run the read-only doctor
+from the venv's `Scripts` folder:
+`.\dayz-mcp.exe doctor --daemon-policy normal --json`. This does not read live game
+state.
 
-**5 — Check the installation and connectivity.** This does not read live game
-state. Call `session_status` (it starts the daemon and answers) and run the
-read-only doctor from the venv's `Scripts` folder:
-`.\dayz-mcp.exe doctor --daemon-policy normal --json`. Then call `list_projects` to see the policy's projects (`MyFirstMod` on a fresh
-install) and `dayz_test_run` with one of them to start the game; once the run
-is up, `bridge_status` reports `ready.ready` true with the server peer polling.
-A game started by hand is not bound to a run, so it reports `ready.ready` false
-with `reason` `legacy_unbound`, and mutating calls are refused with
-`legacy_unbound`; that is expected — relaunch it through `dayz_test_run`. Other
-reasons are `no_run` (no server seen), `server_poll_stale` (mod loaded but not
+**5 — Start the game and check it.** Call `list_projects` to see the policy's
+projects (`MyFirstMod` on a fresh install), then `dayz_test_run` with one of them and
+`mode="all"`. The game opens on the person's screen, so ask before the first start.
+With another DayZ open the call refuses at once: `retail_quarantine` for a retail
+DayZ, `takeover_required` for another session's run (or `run_protected` when no
+session owns it). `on_busy="queue"` waits in the shared queue for the box to be free
+instead, up to 600 s; it does not wait for this session's own run, so stop that one
+first. Once the run is up, `bridge_status` reports `ready.ready` true with the server
+peer polling; try `query_all_players`, then `logs_since`, to show something.
+
+Starting the game by hand with the `-mod=` and `-profiles=` arguments that `setup`
+returns (quote the whole argument if the path has spaces:
+`"-mod=C:\Program Files (x86)\Steam\steamapps\workshop\content\221100\3846741037"`)
+is only good for looking: it is not bound to a run, so `bridge_status` reports
+`ready.ready` false with `reason` `legacy_unbound`, read-only calls answer, and
+mutating calls are refused with `legacy_unbound`. That is expected — relaunch it
+through `dayz_test_run`.
+Other reasons are `no_run` (no server seen), `server_poll_stale` (mod loaded but not
 polling — check `dayz_mcp.json` landed in the profiles folder the server
 actually uses) and `version_mismatch` (the Workshop item and the wheel are
-different releases; run `setup --json` again and follow its `remedy`).
+different releases; run `setup --json` again and follow its `remedy`). To load the
+addon only on the server, see [docs/SERVERMOD.md](docs/SERVERMOD.md) (`-serverMod=`).
 
 To update an installed copy from an earlier version, see
 [Updating from an earlier version](llms-install.md#updating-from-an-earlier-version).
+To remove it from the PC, see [Removing it](llms-install.md#removing-it).
 
 **Recommended next:** install the
 [DayZ Modding Knowledge Pack](https://github.com/willy92wins/DayZ-Modding-Knowledge-Pack).

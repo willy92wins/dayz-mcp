@@ -115,16 +115,33 @@ in [QUICKSTART.md](QUICKSTART.md).
 
 ## First run
 
-Once your server is running with the PBO loaded, ask the agent for
-`bridge_status`. `ready: true` with `server_peer.last_poll_age_s` under a second or
-two means the tools are live — try `query_all_players`, then `logs_since`. If it is
-not ready, `reason` names the cause: `no_run` (no server seen), `server_poll_stale`
-(mod loaded but not polling — check `dayz_mcp.json` landed in the profiles folder the
-server actually uses), `legacy_unbound` (a game launched by hand: its poll has no
-`inst=`, so it is not bound to a run and mutations are refused), or
-`version_mismatch` (the game loaded a different PBO than the wheel: close the game
-and start it again with the `-mod=` and `-profiles=` arguments that
-`dayz-mcp setup --json` prints).
+With the release wheel installed and the client restarted, the agent starts the game
+itself. It calls `list_projects` for the projects the launcher policy holds
+(`MyFirstMod` on a fresh install), then `dayz_test_run` with one of them and
+`mode="all"`; while that run is up, `bridge_status` answers `ready.ready` true with
+`server_peer.last_poll_age_s` under a second or two, and then `query_all_players` and
+`logs_since` show something. Ask before the first start: the game opens on the
+person's screen, and with another DayZ open `dayz_test_run` refuses at once, with
+`retail_quarantine` for a retail DayZ and `takeover_required` (or `run_protected`)
+for another session's run; with `on_busy="queue"` it waits in the shared queue for the
+box to be free instead.
+
+`bridge_status` is the check. When `ready.ready` is false, `ready.reason` names the
+cause: `no_run` (no server seen), `server_poll_stale` (mod loaded but not polling —
+check `dayz_mcp.json` landed in the profiles folder the server actually uses),
+`legacy_unbound` (a game launched by hand with the `-mod=` and `-profiles=`
+arguments that `dayz-mcp setup --json` prints: its poll has no `inst=`, so it is not
+bound to a run and mutations are refused; start it with `dayz_test_run` instead), or
+`version_mismatch` (the game loaded another version of the mod than the wheel expects:
+run `dayz-mcp setup --json` again and follow its `remedy`, then start the run with
+`dayz_test_run`).
+
+## Report a problem
+
+Bugs go to [the issue tracker](https://github.com/willy92wins/dayz-mcp/issues); the
+bug report form lists what to attach. Bring the output of `doctor` and, for a call
+that failed, the tool with its arguments and the whole answer. `pipeline_feedback`
+only writes in the inbox of that PC: nothing of it is sent to anybody.
 
 ## Where everything lives
 
