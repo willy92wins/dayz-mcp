@@ -386,6 +386,7 @@ class SetupCmdTest(unittest.TestCase):
                     self.home / ".claude.json",
                     self.home / ".codex" / "config.toml",
                 ),
+                "managed_options": frozenset({"--game-path"}),
             },
         )
         desired = self.register_calls[0]["desired"]
@@ -454,6 +455,7 @@ class SetupCmdTest(unittest.TestCase):
                 instance_token=None,
                 clients=("claude", "codex"),
                 daemon_authority=True,
+                managed_options=frozenset({"--game-path"}),
             ),
         )
 

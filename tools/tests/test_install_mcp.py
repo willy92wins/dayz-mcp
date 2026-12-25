@@ -858,6 +858,58 @@ class InstallerRegistrationTransactionTest(unittest.TestCase):
         self.assertEqual(provider.events, [("get", "CLAUDE"), ("get", "CODEX")])
         self.assertEqual(provider.states, live)
 
+    def test_a_managed_option_is_not_a_dropped_option(self) -> None:
+        # setup wrote --game-path itself; when the game moves to the default
+        # folder it declares the option as its own and the entry is rewritten.
+        live = self._client(r"C:\old\python.exe", "--game-path", r"D:\Old\DayZ")
+        provider = FakeRegistrationProvider(live)
+        desired = self._client(r"C:\new\python.exe")
+
+        register_transaction(
+            provider, desired, managed_options=frozenset({"--game-path"})
+        )
+
+        self.assertEqual(provider.states, desired)
+
+    def test_a_managed_option_does_not_hide_another_dropped_option(self) -> None:
+        live = self._client(
+            r"C:\old\python.exe",
+            "--game-path",
+            r"D:\Old\DayZ",
+            "--exec-audit-path",
+            r"C:\audit",
+        )
+        provider = FakeRegistrationProvider(live)
+
+        with self.assertRaises(InstallerContractError) as raised:
+            register_transaction(
+                provider,
+                self._client(r"C:\new\python.exe"),
+                managed_options=frozenset({"--game-path"}),
+            )
+
+        self.assertEqual(raised.exception.code, "registration_would_drop_options")
+        self.assertIn(
+            "CLAUDE:--exec-audit-path;CODEX:--exec-audit-path",
+            str(raised.exception),
+        )
+        self.assertNotIn("--game-path", str(raised.exception))
+        self.assertEqual(provider.states, live)
+
+    def test_a_lost_game_path_is_refused_without_a_declaration(self) -> None:
+        # install_mcp --register alone declares nothing: the option is refused.
+        live = self._client(r"C:\old\python.exe", "--game-path", r"D:\Old\DayZ")
+        provider = FakeRegistrationProvider(live)
+
+        with self.assertRaises(InstallerContractError) as raised:
+            register_transaction(provider, self._client(r"C:\new\python.exe"))
+
+        self.assertEqual(raised.exception.code, "registration_would_drop_options")
+        self.assertIn(
+            "CLAUDE:--game-path;CODEX:--game-path", str(raised.exception)
+        )
+        self.assertEqual(provider.states, live)
+
     def test_allow_option_removal_lets_the_registration_drop_options(self) -> None:
         provider = FakeRegistrationProvider(
             self._client(r"C:\old\python.exe", "--supervised")
@@ -1841,6 +1893,7 @@ class InstallerOrchestrationTest(unittest.TestCase):
             *,
             host_configs: tuple[Path, Path] | None = None,
             allow_option_removal: bool = False,
+            managed_options: frozenset[str] = frozenset(),
         ) -> None:
             order.append("register")
             desired_seen.update(desired)

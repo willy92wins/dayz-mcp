@@ -4874,6 +4874,9 @@ def _run_setup(
             instance_token=token,
             clients=selected_clients,
             daemon_authority=True,
+            # Written by setup from _daemon_game_path; it may drop it when the
+            # game returns to the default folder.
+            managed_options=frozenset({"--game-path"}),
             game_path=_daemon_game_path(
                 environ=os.environ,
                 registry_reader=probe_registry,
