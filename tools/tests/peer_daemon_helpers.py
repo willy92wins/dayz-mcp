@@ -1,0 +1,401 @@
+"""A stand-in daemon process with the real HTTP Handler, for the peer tests.
+
+The daemon is started as ``python -m dayz_mcp --daemon --port N --keyfile K``
+(the command line ``accredited_daemon_transport`` checks). Its ``dayz_mcp``
+package loads the rest of the package from the clone named by
+``DAYZ_MCP_TEST_TOOLS``: the real ``loopback.Handler`` and ``ServerState``, the
+real ``box_reserve.production_peer_accreditor`` and a real
+``SessionCoordinator``. Only the lifecycle behind the handler is a stand-in
+(``_Lifecycle``); of the checks the real ``ProcessLifecycle`` owns, the commit
+tie to the reserve's parent is the real ``_sealed_caller_mismatch`` and the
+retail-server refusal reads the real ``box_reserve.sealed_peer_verified()``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from dayz_mcp import daemon_policy_contract, normal_daemon_policy
+from dayz_mcp.native_broker_protocol import BrokerKind, encode_request
+
+_PROGRAM = r'''"""A test daemon: the daemon's real HTTP Handler, a stand-in lifecycle."""
+
+import os
+import sys
+import threading
+from pathlib import Path
+
+import dayz_mcp
+
+_TOOLS = Path(os.environ.pop("DAYZ_MCP_TEST_TOOLS"))
+dayz_mcp.__path__.append(str(_TOOLS / "dayz_mcp"))
+
+from dayz_mcp import linux_compat
+
+linux_compat.install()
+
+from dayz_mcp import box_reserve, launcher_registry, loopback, process_lifecycle
+from dayz_mcp.session_coordination import SessionCoordinator
+
+_LOG = os.environ.get("DAYZ_MCP_TEST_LOG")
+_LOG_LOCK = threading.Lock()
+
+
+def _log(value):
+    if not _LOG:
+        return
+    import json
+
+    with _LOG_LOCK:
+        with open(_LOG, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(value, sort_keys=True) + "\n")
+
+
+class _Run:
+    def __init__(self, row):
+        self.state = row["state"]
+
+
+class _Manifest:
+    def __init__(self, lifecycle):
+        self._lifecycle = lifecycle
+
+    def get(self, run_id):
+        row = self._lifecycle.runs.get(run_id)
+        return None if row is None else _Run(row)
+
+
+class _Lifecycle:
+    """Reserve, commit, ack, status, stop and focus, with no process behind."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.runs = {}
+        self._reserved_callers = {}
+        self.manifest = _Manifest(self)
+
+    def _error(self, error, status=400):
+        return {"error": error, "_http_status": status}
+
+    def start_run(self, client, token, request):
+        phase, spawn, split_error = box_reserve.split_envelope(request)
+        if split_error is not None:
+            return self._error(split_error, 400)
+        if phase is None:
+            return self._error("invalid_start_request", 400)
+        caller = box_reserve.current_sealed_caller()
+        published = caller if isinstance(caller, box_reserve.SealedCaller) else None
+        token_caller = process_lifecycle._START_CALLER.set(published)
+        try:
+            mismatch = process_lifecycle.ProcessLifecycle._sealed_caller_mismatch(
+                self, phase, spawn
+            )
+        finally:
+            process_lifecycle._START_CALLER.reset(token_caller)
+        if mismatch is not None:
+            return mismatch
+        if loopback._start_request_names_retail_server(
+            request
+        ) and not box_reserve.sealed_peer_verified():
+            return self._error("sealed_launcher_required", 403)
+        run_id = spawn.get("new_run_id")
+        _log({"event": "start_run", "phase": phase, "request": request})
+        with self._lock:
+            if phase == "reserve":
+                self.runs[run_id] = {
+                    "run_id": run_id,
+                    "state": "STARTING",
+                    "starting_phase": "reserved",
+                    "processes": [],
+                    "launch_operation_id": spawn.get("launch_operation_id"),
+                }
+                if published is not None:
+                    self._reserved_callers[run_id] = (
+                        published.launcher_pid,
+                        published.launcher_created_utc,
+                    )
+                return {
+                    "ok": True,
+                    "run_id": run_id,
+                    "state": "STARTING",
+                    "starting_phase": "reserved",
+                    "starting_remaining_s": 200.0,
+                }
+            row = self.runs.get(run_id)
+            if row is None:
+                self.runs[run_id] = row = {
+                    "run_id": run_id,
+                    "launch_operation_id": spawn.get("launch_operation_id"),
+                }
+            row.update(
+                {
+                    "state": "RUNNING",
+                    "starting_phase": None,
+                    "processes": [{"role": "server", "pid": os.getpid()}],
+                }
+            )
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "state": "RUNNING",
+                "starting_remaining_s": 200.0,
+                "launch_operation_id": row.get("launch_operation_id"),
+            }
+
+    def ack_run(self, client, token, run_id, launch_operation_id):
+        with self._lock:
+            row = self.runs.get(run_id)
+            if row is not None:
+                row["launch_acknowledged"] = True
+        return {"ok": True, "run_id": run_id, "state": "RUNNING"}
+
+    def status(self, client):
+        with self._lock:
+            return {"ok": True, "runs": [dict(row) for row in self.runs.values()]}
+
+    def stop_run(self, client, token, run_id):
+        with self._lock:
+            row = self.runs.get(run_id)
+            if row is not None:
+                row.update(
+                    {"state": "EXITED", "starting_phase": None, "processes": []}
+                )
+        return {"ok": True, "run_id": run_id, "state": "EXITED"}
+
+    def set_launch_focus(self, client, mode, token):
+        return {"ok": True, "mode": mode}
+
+    def box_occupancy(self):
+        with self._lock:
+            runs = [
+                dict(row)
+                for row in self.runs.values()
+                if row.get("state") in {"STARTING", "RUNNING", "RUNNING_IDLE"}
+            ]
+        return {
+            "occupied": bool(runs),
+            "runs": runs,
+            "foreign": [],
+            "ports_in_use": [],
+            "scan_known": True,
+            "port_scan_known": True,
+        }
+
+
+def main():
+    arguments = sys.argv[1:]
+    port = None
+    keyfile = None
+    for index, argument in enumerate(arguments):
+        if argument == "--port" and index + 1 < len(arguments):
+            port = int(arguments[index + 1])
+        elif argument == "--keyfile" and index + 1 < len(arguments):
+            keyfile = arguments[index + 1]
+    if port is None or keyfile is None:
+        return 2
+    registry = os.environ.get("DAYZ_MCP_TEST_REGISTRY")
+    if registry:
+        launcher_registry._CANONICAL_REGISTRY = Path(registry)
+    key = Path(keyfile).read_text(encoding="utf-8").strip()
+    state = loopback.ServerState(key)
+    state.lifecycle = _Lifecycle()
+    state.coordination = SessionCoordinator()
+    _real_do_post = loopback.Handler.do_POST
+
+    def _recorded_do_post(handler):
+        _log({"path": handler.path.split("?", 1)[0]})
+        _real_do_post(handler)
+
+    loopback.Handler.do_POST = _recorded_do_post
+    server = loopback.create_http_server(
+        port, state, log_sink=lambda _message: None, reclaim_orphans=False
+    )
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def wait_for_port(port: int, timeout_s: float) -> None:
+    """Wait for any HTTP answer: the handler refuses a request without a key."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.2)
+            try:
+                probe.connect(("127.0.0.1", port))
+            except OSError:
+                time.sleep(0.05)
+                continue
+            probe.sendall(
+                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            )
+            if probe.recv(512).startswith(b"HTTP/"):
+                return
+        time.sleep(0.05)
+    raise AssertionError("the test daemon did not answer")
+
+
+class TestDaemon:
+    """The stand-in daemon process, its accredited policy and its command line."""
+
+    def __init__(
+        self,
+        process: subprocess.Popen[bytes],
+        port: int,
+        argv: list[str],
+        cwd: Path,
+        policy: daemon_policy_contract.AccreditedDaemonPolicy,
+    ) -> None:
+        self.process = process
+        self.port = port
+        self.argv = argv
+        self.cwd = cwd
+        self.policy = policy
+
+    @property
+    def policy_json(self) -> str:
+        return normal_daemon_policy.serialize_normal_daemon_policy(self.policy)
+
+    def stop(self) -> None:
+        child = self.process
+        if child.poll() is not None:
+            return
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=5)
+
+
+def start_daemon(
+    root: Path,
+    *,
+    python: str,
+    keyfile: str,
+    env: dict[str, str],
+    tools: Path,
+    registry: str | None = None,
+) -> TestDaemon:
+    """Start ``python -m dayz_mcp --daemon --port N --keyfile K`` under ``root``."""
+    package = root / "dayz_mcp"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__main__.py").write_text(_PROGRAM, encoding="utf-8")
+    port = free_port()
+    argv = [
+        python,
+        "-m",
+        "dayz_mcp",
+        "--daemon",
+        "--port",
+        str(port),
+        "--keyfile",
+        keyfile,
+    ]
+    child_env = dict(env)
+    child_env["DAYZ_MCP_TEST_TOOLS"] = str(tools)
+    if registry is not None:
+        child_env["DAYZ_MCP_TEST_REGISTRY"] = registry
+    # The minimal test environment may hide a user site-packages where the
+    # test interpreter found psutil; name it, as the inherited environment would.
+    import psutil
+
+    psutil_site = str(Path(psutil.__file__).resolve().parent.parent)
+    existing = child_env.get("PYTHONPATH", "")
+    entries = [entry for entry in existing.split(os.pathsep) if entry]
+    if psutil_site not in entries:
+        entries.append(psutil_site)
+    child_env["PYTHONPATH"] = os.pathsep.join(entries)
+    process = subprocess.Popen(
+        argv,
+        cwd=str(root),
+        env=child_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        wait_for_port(port, 30.0)
+    except BaseException:
+        process.kill()
+        process.wait(timeout=5)
+        raise
+    payload = daemon_policy_contract.authority_payload(
+        kind="normal",
+        host="127.0.0.1",
+        port=port,
+        keyfile=keyfile,
+        native_executable=python,
+        argv=tuple(argv),
+        cwd=str(root),
+        security_build_id=None,
+    )
+    policy = daemon_policy_contract.AccreditedDaemonPolicy(
+        kind="normal",
+        host="127.0.0.1",
+        port=port,
+        keyfile=keyfile,
+        native_executable=python,
+        argv=tuple(argv),
+        cwd=str(root),
+        security_build_id=None,
+        authority_sha256=daemon_policy_contract.authority_sha256(**payload),
+    )
+    return TestDaemon(process, port, argv, root, policy)
+
+
+def base_python() -> str:
+    """The base interpreter an installed launcher starts its children with."""
+    return str(
+        Path(getattr(sys, "_base_executable", "") or sys.executable).resolve(strict=True)
+    )
+
+
+def canonical_request(value: object) -> bytes:
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def lifecycle_frame(
+    command: str,
+    *,
+    run_id: str | None = None,
+    operation_id: str | None = None,
+    request: bytes = b"",
+) -> bytes:
+    return encode_request(
+        BrokerKind.LIFECYCLE_CLI,
+        {
+            "command": command,
+            "launch_operation_id": operation_id,
+            "run_id": run_id,
+        },
+        stdin=request,
+    )
+
+
+def start_frame(run_id: str, operation_id: str | None, request: object) -> bytes:
+    return lifecycle_frame(
+        "start",
+        run_id=run_id,
+        operation_id=operation_id,
+        request=canonical_request(request),
+    )

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -23,6 +25,7 @@ WINDOWS = os.name == "nt"
 if WINDOWS:
     from dayz_mcp import (
         dayz_test_tool,
+        host_config,
         launcher_registry,
         native_bundle,
         native_broker_protocol,
@@ -32,6 +35,9 @@ if WINDOWS:
         windows_relay,
         windows_worker_host,
     )
+    from dayz_mcp.session_coordination import ClientIdentity
+
+from tests import peer_daemon_helpers
 
 TOOLS = Path(__file__).resolve().parent.parent
 REPO = TOOLS.parent
@@ -943,6 +949,272 @@ class WindowsBundleTest(unittest.TestCase):
                 )
                 self.assertEqual(done.returncode, 2)
                 self.assertEqual(done.stdout, b"")
+
+
+_PEER_RUN = "11111111-1111-4111-8111-111111111111"
+_PEER_OPERATION = "22222222-2222-4222-8222-222222222222"
+_SPAWNER_PROGRAM = r'''
+import json
+import subprocess
+import sys
+
+spec = json.loads(open(sys.argv[1], encoding="utf-8").read())
+done = subprocess.run(
+    spec["argv"], input=sys.stdin.buffer.read(), capture_output=True, env=spec["env"]
+)
+sys.stdout.buffer.write(done.stdout)
+sys.stderr.buffer.write(done.stderr)
+raise SystemExit(done.returncode)
+'''
+
+
+def _peer_spawn(root: Path, exe: str | None = None) -> dict[str, object]:
+    """A server start body, as the sealed worker writes it."""
+    body: dict[str, object] = {
+        "argv": [exe or str(root / "game" / "server.exe"), "-server", "-port=2302"],
+        "cwd": str(root),
+        "role": "server",
+        "window_style": "normal",
+        "label": "peer",
+        "mod": "@PeerMod",
+        "profiles": "profiles",
+        "mission": str(root / "mission"),
+        "storage_seal": "a" * 64,
+        "new_run_id": _PEER_RUN,
+        "launch_operation_id": _PEER_OPERATION,
+    }
+    body["launch_request_sha256"] = hashlib.sha256(
+        json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    return body
+
+
+def _peer_envelope(phase: str, spawn: dict[str, object]) -> dict[str, object]:
+    return {
+        "start_envelope_version": 1,
+        "start_phase": phase,
+        "spawn_request": spawn,
+        "shared_lock_root": "",
+        "build_lock_wait_s": 30.0,
+        "server_wait_s": 0.0,
+        "launch_mode": "server",
+    }
+
+
+@slow_test
+@unittest.skipUnless(WINDOWS, "the Windows Python launcher peer")
+class PythonLauncherPeerTest(unittest.TestCase):
+    """The daemon's real handler and accreditor against real lifecycle children."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.root = Path(os.path.realpath(cls.temporary.name))
+        cls.state = cls.root / "state"
+        cls.state.mkdir()
+        cls.temp = cls.root / "temp"
+        cls.temp.mkdir()
+        cls.environ = patch.dict(
+            os.environ,
+            {"LOCALAPPDATA": str(cls.state), "TEMP": str(cls.temp), "TMP": str(cls.temp)},
+        )
+        cls.environ.start()
+        windows_launcher.install(_write_policy(cls.root / "project"))
+        cls.bundle = windows_launcher.load_verified_bundle(windows_launcher.open_launcher())
+        cls.keyfile = cls.state / "dayz_mcp.key"
+        host_config._write_private(cls.keyfile, b"peer-test-key")
+        cls.key = "peer-test-key"
+        cls.registry = cls.root / "approved-launchers.json"
+        cls.daemon = peer_daemon_helpers.start_daemon(
+            cls.root / "daemon",
+            python=peer_daemon_helpers.base_python(),
+            keyfile=str(cls.keyfile),
+            env={
+                "SystemRoot": os.environ.get("SystemRoot", ""),
+                "TEMP": str(cls.temp),
+                "TMP": str(cls.temp),
+                "LOCALAPPDATA": str(cls.state),
+                "PATH": os.environ.get("PATH", ""),
+                "DAYZ_MCP_SHARED_ROOT": str(cls.root / "shared"),
+            },
+            tools=TOOLS,
+            registry=str(cls.registry),
+        )
+        cls.addClassCleanup(cls.temporary.cleanup)
+        cls.addClassCleanup(cls.environ.stop)
+        cls.addClassCleanup(cls.daemon.stop)
+
+    def setUp(self) -> None:
+        self.identity = ClientIdentity(
+            "unknown", 21, 1, "2026-12-24T00:00:00Z", "peer-session", "peer"
+        )
+
+    # ------------------------------------------------------------ helpers
+
+    def _argv(self) -> list[str]:
+        return windows_relay._child_argv(self.bundle, lifecycle=True)
+
+    def _child_env(self) -> dict[str, str]:
+        return {
+            "SystemRoot": os.environ.get("SystemRoot", ""),
+            "TEMP": str(self.temp),
+            "TMP": str(self.temp),
+            "DAYZ_MCP_CLIENT_ID_JSON": json.dumps(self.identity.to_payload()),
+            "DAYZ_MCP_LEASE_TOKEN": "lease-token-for-test",
+            "DAYZ_MCP_NORMAL_POLICY_JSON": self.daemon.policy_json,
+        }
+
+    def _start(
+        self,
+        phase: str,
+        spawn: dict[str, object] | None = None,
+        *,
+        argv: list[str] | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        envelope = _peer_envelope(phase, spawn or _peer_spawn(self.root))
+        return subprocess.run(
+            argv or self._argv(),
+            input=peer_daemon_helpers.start_frame(_PEER_RUN, _PEER_OPERATION, envelope),
+            capture_output=True,
+            env=self._child_env(),
+            timeout=120,
+        )
+
+    def _answer(self, done: subprocess.CompletedProcess[bytes]) -> dict[str, object]:
+        return json.loads(done.stdout.decode("utf-8"))
+
+    def _assert_refused(self, done: subprocess.CompletedProcess[bytes]) -> None:
+        self.assertEqual(done.returncode, 1, done.stderr[-2000:])
+        self.assertEqual(self._answer(done), {"error": "sealed_launcher_required"})
+
+    # ------------------------------------------------------------ admitted
+
+    def test_a_real_lifecycle_child_reserves_and_commits(self) -> None:
+        reserved = self._start("reserve")
+        self.assertEqual(reserved.returncode, 0, (reserved.stdout[-2000:], reserved.stderr[-2000:]))
+        answer = self._answer(reserved)
+        self.assertEqual(
+            (answer.get("ok"), answer.get("run_id"), answer.get("state"), answer.get("starting_phase")),
+            (True, _PEER_RUN, "STARTING", "reserved"),
+        )
+        committed = self._start("commit")
+        self.assertEqual(committed.returncode, 0, (committed.stdout[-2000:], committed.stderr[-2000:]))
+        answer = self._answer(committed)
+        self.assertEqual(
+            (answer.get("ok"), answer.get("run_id"), answer.get("state")),
+            (True, _PEER_RUN, "RUNNING"),
+        )
+
+    # ------------------------------------------------------------ refused
+
+    def test_a_child_with_another_app_hash_is_refused(self) -> None:
+        argv = self._argv()
+        argv[argv.index("--app-sha256") + 1] = "0" * 64
+        done = self._start("reserve", argv=argv)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, b"")
+
+    def test_a_bundle_changed_after_the_install_is_refused(self) -> None:
+        policy = self.bundle.root / "request-policy.json"
+        original = policy.read_bytes()
+        policy.write_bytes(original + b" ")
+        try:
+            done = self._start("reserve")
+        finally:
+            policy.write_bytes(original)
+        self._assert_refused(done)
+
+    def test_the_same_command_line_plus_one_argument_is_refused(self) -> None:
+        done = self._start("reserve", argv=self._argv() + ["--lifecycle-child"])
+        self._assert_refused(done)
+
+    def test_a_commit_from_another_parent_is_refused(self) -> None:
+        reserved = self._start("reserve")
+        self.assertEqual(reserved.returncode, 0, (reserved.stdout[-2000:], reserved.stderr[-2000:]))
+        self.assertEqual(self._answer(reserved).get("starting_phase"), "reserved")
+        spawner = self.root / "spawner.py"
+        spawner.write_text(_SPAWNER_PROGRAM, encoding="utf-8")
+        spec = self.root / "spawn.json"
+        spec.write_text(
+            json.dumps({"argv": self._argv(), "env": self._child_env()}), encoding="utf-8"
+        )
+        done = subprocess.run(
+            [peer_daemon_helpers.base_python(), str(spawner), str(spec)],
+            input=peer_daemon_helpers.start_frame(
+                _PEER_RUN, _PEER_OPERATION, _peer_envelope("commit", _peer_spawn(self.root))
+            ),
+            capture_output=True,
+            timeout=120,
+        )
+        self._assert_refused(done)
+
+    def test_a_plain_http_client_with_the_key_is_refused(self) -> None:
+        connection = http.client.HTTPConnection("127.0.0.1", self.daemon.port, timeout=120)
+        try:
+            body = peer_daemon_helpers.canonical_request(
+                {
+                    "identity": self.identity.to_payload(),
+                    "lease_token": "lease-token-for-test",
+                    "request": _peer_envelope("reserve", _peer_spawn(self.root)),
+                }
+            )
+            connection.request(
+                "POST",
+                f"/lifecycle/start?key={self.key}",
+                body=body,
+                headers={"Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            self.assertEqual(response.status, 403)
+            self.assertEqual(
+                json.loads(response.read().decode("utf-8")),
+                {"error": "sealed_launcher_required"},
+            )
+        finally:
+            connection.close()
+
+    def test_a_retail_server_start_is_refused(self) -> None:
+        retail = str(self.root / "game" / "DayZServer_x64.exe")
+        done = self._start("reserve", _peer_spawn(self.root, exe=retail))
+        self._assert_refused(done)
+
+    def test_a_present_launcher_registry_refuses_the_python_child(self) -> None:
+        states = {"broken_json": b"{broken", "directory": None}
+        for label, content in states.items():
+            with self.subTest(registry=label):
+                if content is None:
+                    self.registry.mkdir()
+                else:
+                    self.registry.write_bytes(content)
+                try:
+                    self._assert_refused(self._start("reserve"))
+                finally:
+                    if content is None:
+                        self.registry.rmdir()
+                    else:
+                        self.registry.unlink()
+
+    def test_only_the_compiled_caller_publishes_a_sealed_peer(self) -> None:
+        from dayz_mcp import box_reserve
+
+        python_caller = box_reserve.SealedCaller(1, 1.0, "ab" * 32, sealed=False)
+        compiled_caller = box_reserve.SealedCaller(1, 1.0, "ab" * 32)
+        cases = (
+            (python_caller, False),
+            (compiled_caller, True),
+            (True, True),
+            (False, False),
+            (None, False),
+        )
+        for verdict, expected in cases:
+            with self.subTest(verdict=verdict):
+                token = box_reserve.publish_sealed_peer(verdict)
+                try:
+                    self.assertIs(box_reserve.sealed_peer_verified(), expected)
+                finally:
+                    box_reserve.reset_sealed_peer(token)
 
 
 class _FakeLock:

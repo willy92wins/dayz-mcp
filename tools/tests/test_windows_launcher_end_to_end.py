@@ -25,17 +25,15 @@ import io
 import json
 import os
 import shutil
-import socket
-import subprocess
 import sys
 import tempfile
-import time
 import unittest
 import uuid
 from pathlib import Path
 from unittest import mock
 
 from tests._tiers import slow_test
+from tests import peer_daemon_helpers
 
 WINDOWS = os.name == "nt"
 
@@ -44,7 +42,6 @@ if WINDOWS:
     import mcp_capture
     from dayz_mcp import (
         control_client,
-        daemon_policy_contract,
         dayz_test_tool,
         launcher_registry,
         native_launcher_transaction,
@@ -58,197 +55,6 @@ if WINDOWS:
 
 TOOLS = Path(__file__).resolve().parent.parent
 REPO = TOOLS.parent
-
-
-_DAEMON_PROGRAM = r'''
-"""A small test daemon: the lifecycle and session routes dayz_test_run uses.
-
-It answers the in-process ControlClient and the lifecycle children the same
-way, over HTTP on 127.0.0.1, behind the peer check of
-accredited_daemon_transport (its own process image, command line and folder
-are the ones the accredited policy names).
-"""
-
-import json
-import os
-import sys
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
-
-LOG = os.environ.get("DAYZ_TEST_DAEMON_LOG")
-
-
-def canonical(value):
-    return json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-
-
-class State:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.runs = {}
-        self.ticket = None
-        self.operation_id = None
-        self.lease_token = "lease-token-e2e"
-        self.lease_id = "lease-id-e2e"
-        self.released = False
-
-    def note(self, path, body):
-        if not LOG:
-            return
-        entry = {"path": path, "body": body, "pid": os.getpid()}
-        with open(LOG, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, sort_keys=True) + "\n")
-
-
-STATE = State()
-
-
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, *arguments):
-        pass
-
-    def _reply(self, status, body):
-        raw = canonical(body)
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
-
-    def do_GET(self):
-        if urlsplit(self.path).path == "/health":
-            self._reply(200, {"ok": True})
-        else:
-            self._reply(404, {"error": "not_found"})
-
-    def do_POST(self):
-        path = urlsplit(self.path).path
-        length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-        STATE.note(path, body)
-        if path == "/session/enqueue":
-            with STATE.lock:
-                STATE.ticket = "ticket-e2e"
-                STATE.operation_id = body.get("operation_id")
-                STATE.released = False
-            self._reply(200, {
-                "status": "queued",
-                "ticket": STATE.ticket,
-                "operation_id": STATE.operation_id,
-                "position": 0,
-            })
-        elif path == "/session/wait":
-            self._reply(200, {
-                "status": "active",
-                "ticket": body.get("ticket"),
-                "operation_id": STATE.operation_id,
-                "lease_token": STATE.lease_token,
-                "lease_id": STATE.lease_id,
-                "position": 0,
-            })
-        elif path == "/session/status":
-            with STATE.lock:
-                released = STATE.released
-            own = (
-                {"state": "none"}
-                if released
-                else {"state": "active", "lease_id": STATE.lease_id, "position": 1}
-            )
-            self._reply(200, {
-                "self": own,
-                "daemon_generation": "gen-e2e",
-                "pending_commands": 0,
-                "audit_fault": None,
-                "lifecycle_recovery_fault": None,
-                "cleanup_degraded": [],
-            })
-        elif path == "/session/heartbeat":
-            self._reply(200, {"ok": True, "lease_id": STATE.lease_id})
-        elif path == "/session/release":
-            with STATE.lock:
-                STATE.released = True
-            self._reply(200, {"ok": True, "status": "released"})
-        elif path == "/session/cancel-operation":
-            self._reply(200, {"cancelled": True, "operation_id": body.get("operation_id")})
-        elif path == "/lifecycle/focus":
-            self._reply(200, {"ok": True, "mode": body.get("mode")})
-        elif path == "/lifecycle/start":
-            envelope = body.get("request") or {}
-            phase = envelope.get("start_phase")
-            spawn = envelope.get("spawn_request") or {}
-            run_id = spawn.get("new_run_id")
-            with STATE.lock:
-                row = STATE.runs.setdefault(
-                    run_id, {"run_id": run_id, "state": "STARTING", "processes": []}
-                )
-                if phase == "reserve":
-                    row.update({"state": "STARTING", "starting_phase": "reserved"})
-                    answer = {
-                        "ok": True,
-                        "run_id": run_id,
-                        "state": "STARTING",
-                        "starting_phase": "reserved",
-                        "starting_remaining_s": 200.0,
-                    }
-                else:
-                    row.update({
-                        "state": "RUNNING",
-                        "processes": [{"role": "server", "pid": os.getpid()}],
-                    })
-                    answer = {
-                        "ok": True,
-                        "run_id": run_id,
-                        "state": "RUNNING",
-                        "starting_remaining_s": 200.0,
-                    }
-            self._reply(200, answer)
-        elif path == "/lifecycle/ack":
-            run_id = body.get("run_id")
-            with STATE.lock:
-                row = STATE.runs.get(run_id)
-                if row is not None:
-                    row["launch_acknowledged"] = True
-            self._reply(200, {"ok": True, "run_id": run_id, "state": "RUNNING"})
-        elif path == "/lifecycle/status":
-            run_id = body.get("run_id")
-            with STATE.lock:
-                rows = [
-                    dict(row)
-                    for row in STATE.runs.values()
-                    if run_id is None or row["run_id"] == run_id
-                ]
-            self._reply(200, {"ok": True, "runs": rows})
-        elif path == "/lifecycle/stop":
-            run_id = body.get("run_id")
-            with STATE.lock:
-                row = STATE.runs.get(run_id)
-                if row is not None:
-                    row.update({"state": "EXITED", "processes": []})
-            self._reply(200, {"ok": True, "run_id": run_id, "state": "EXITED"})
-        else:
-            self._reply(404, {"error": "not_found"})
-
-
-def main():
-    port = None
-    for index, argument in enumerate(sys.argv):
-        if argument == "--port" and index + 1 < len(sys.argv):
-            port = int(sys.argv[index + 1])
-    if port is None:
-        return 2
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    server.serve_forever()
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
 
 
 _ADDON_PROGRAM = r'''
@@ -290,29 +96,6 @@ def main():
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
-
-
-def _wait_for_port(port: int, timeout_s: float) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.settimeout(0.2)
-            try:
-                probe.connect(("127.0.0.1", port))
-            except OSError:
-                time.sleep(0.05)
-                continue
-            probe.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            if b"200" in probe.recv(512):
-                return
-        time.sleep(0.05)
-    raise AssertionError("the test daemon did not start listening")
 
 
 @slow_test
@@ -358,7 +141,6 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
             "DAYZ_TOOLS_PATH": str(self.steam.tools),
             "SystemRoot": os.environ.get("SystemRoot", ""),
             "PATH": os.environ.get("PATH", ""),
-            "DAYZ_TEST_DAEMON_LOG": str(self.daemon_log),
         }
         self.env_patch = mock.patch.dict(os.environ, environ, clear=True)
         self.env_patch.start()
@@ -393,8 +175,7 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
         for patcher in self._patches:
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.daemon: subprocess.Popen[bytes] | None = None
-        self.addCleanup(self._stop_daemon)
+        self.daemon: peer_daemon_helpers.TestDaemon | None = None
 
     # ---------------------------------------------------------------- setup
 
@@ -443,73 +224,24 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
     # ---------------------------------------------------------------- daemon
 
     def _start_daemon(self) -> object:
-        port = _free_port()
         server_root = self.base / "test-daemon"
-        package = server_root / "dayz_mcp"
-        package.mkdir(parents=True)
-        (package / "__init__.py").write_text("", encoding="utf-8")
-        (package / "__main__.py").write_text(_DAEMON_PROGRAM, encoding="utf-8")
-        python = str(Path(getattr(sys, "_base_executable", "") or sys.executable).resolve(strict=True))
         keyfile = str(self.state / "dayz_mcp.key")
-        argv = [
-            python,
-            "-m",
-            "dayz_mcp",
-            "--daemon",
-            "--port",
-            str(port),
-            "--keyfile",
-            keyfile,
-        ]
-        child_env = {
-            "SystemRoot": os.environ.get("SystemRoot", ""),
-            "TEMP": str(self.temp),
-            "TMP": str(self.temp),
-            "DAYZ_TEST_DAEMON_LOG": str(self.daemon_log),
-        }
-        self.daemon = subprocess.Popen(
-            argv,
-            cwd=str(server_root),
-            env=child_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        _wait_for_port(port, 20.0)
-        payload = daemon_policy_contract.authority_payload(
-            kind="normal",
-            host="127.0.0.1",
-            port=port,
+        self.daemon = peer_daemon_helpers.start_daemon(
+            server_root,
+            python=peer_daemon_helpers.base_python(),
             keyfile=keyfile,
-            native_executable=python,
-            argv=tuple(argv),
-            cwd=str(server_root),
-            security_build_id=None,
+            env={
+                "SystemRoot": os.environ.get("SystemRoot", ""),
+                "TEMP": str(self.temp),
+                "TMP": str(self.temp),
+                "LOCALAPPDATA": str(self.local_appdata),
+                "PATH": os.environ.get("PATH", ""),
+                "DAYZ_MCP_TEST_LOG": str(self.daemon_log),
+            },
+            tools=TOOLS,
         )
-        policy = daemon_policy_contract.AccreditedDaemonPolicy(
-            kind="normal",
-            host="127.0.0.1",
-            port=port,
-            keyfile=keyfile,
-            native_executable=python,
-            argv=tuple(argv),
-            cwd=str(server_root),
-            security_build_id=None,
-            authority_sha256=daemon_policy_contract.authority_sha256(**payload),
-        )
-        return policy
-
-    def _stop_daemon(self) -> None:
-        child = self.daemon
-        self.daemon = None
-        if child is None or child.poll() is not None:
-            return
-        child.terminate()
-        try:
-            child.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait(timeout=5)
+        self.addCleanup(self.daemon.stop)
+        return self.daemon.policy
 
     def _daemon_entries(self) -> list[dict[str, object]]:
         if not self.daemon_log.exists():
@@ -620,14 +352,14 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
         self.assertEqual(pbo.read_bytes(), b"PBO" * 4)
 
         entries = self._daemon_entries()
-        paths = [entry["path"] for entry in entries]
+        paths = [entry["path"] for entry in entries if "path" in entry]
         self.assertIn("/session/enqueue", paths)
         self.assertIn("/session/wait", paths)
         self.assertIn("/session/release", paths)
-        starts = [entry["body"] for entry in entries if entry["path"] == "/lifecycle/start"]
+        starts = [entry["request"] for entry in entries if entry.get("event") == "start_run"]
         phases = {
-            body["request"]["start_phase"]: body["request"]["spawn_request"]
-            for body in starts
+            request["start_phase"]: request["spawn_request"]
+            for request in starts
         }
         self.assertEqual(sorted(phases), ["commit", "reserve"])
         self.assertEqual(phases["reserve"]["new_run_id"], result["run_id"])
