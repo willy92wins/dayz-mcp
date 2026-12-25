@@ -2770,6 +2770,51 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(self.policy_path().stat().st_mtime_ns, after_mtime)
 
     @slow_test
+    def test_the_source_folder_name_remedy_updates_the_policy_when_followed(self) -> None:
+        import shlex
+
+        from dayz_mcp import build_report
+
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        registered = self.base / "registered-elsewhere"
+        shutil.move(str(self.source), str(registered))
+
+        def register_other_name(document: dict[str, object]) -> None:
+            document["projects"][0]["default_source"]["path"] = str(registered)
+
+        self.edit_policy(register_other_name)
+        report = build_report.source_folder_name_report(str(registered), "ExampleMod")
+        text = build_report.remediation(report)
+        tokens = shlex.split(text, posix=False)
+        start = tokens.index("setup") + 1
+        args: list[str] = []
+        takes_value = False
+        for token in tokens[start:]:
+            if token.startswith("--"):
+                args.append(token)
+                takes_value = token in ("--project-mod", "--project-source")
+            elif takes_value:
+                args.append(token.strip('"'))
+                takes_value = False
+            else:
+                break
+        self.assertEqual(args[:2], ["--json", "--project-mod"])
+        self.assertEqual(args[2], "ExampleMod")
+        self.assertEqual(args[3], "--project-source")
+        moved = Path(args[4])
+        self.assertIn(str(moved), text)
+        self.assertEqual(moved.name, "ExampleMod")
+        registered.rename(moved)
+        code, payload, _text = self.run_setup(args)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "updated")
+        self.assertTrue(moved.is_dir())
+        self.assertEqual(self.policy_document()["projects"][0]["default_source"]["path"], str(moved))
+
+    @slow_test
     def test_invalid_policy_is_blocked_and_left_untouched(self) -> None:
         self.install_prerequisites()
         self.state.mkdir(parents=True, exist_ok=True)

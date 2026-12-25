@@ -602,6 +602,37 @@ def _bundle_game_directories(bundle: VerifiedWindowsBundle) -> tuple[str, ...]:
     return tuple(directories)
 
 
+def _bundle_default_sources(bundle: VerifiedWindowsBundle) -> dict[str, str]:
+    """Each project's ``default_source``, by mod, from the bundle's sealed policies."""
+    sources: dict[str, str] = {}
+    for sealed in getattr(bundle, "sealed_policies", ()) or ():
+        policy = getattr(sealed, "policy", None)
+        mod = getattr(policy, "mod", None)
+        default_source = getattr(policy, "default_source", None)
+        if (
+            isinstance(mod, str)
+            and mod
+            and isinstance(default_source, str)
+            and default_source
+        ):
+            sources[mod.casefold()] = default_source
+    return sources
+
+
+def _source_is_subfolder(source: str, default_source: str | None) -> bool:
+    """True when ``source`` is a folder inside the project's own, not the project's."""
+    if not default_source:
+        return False
+    try:
+        inner = ntpath.normcase(ntpath.normpath(source))
+        root = ntpath.normcase(ntpath.normpath(default_source))
+        if inner == root:
+            return False
+        return ntpath.commonpath((inner, root)) == root
+    except (TypeError, ValueError):
+        return False
+
+
 def _pbo_snapshot(path: Path, *, allow_missing: bool) -> dict[str, object] | None:
     """CapturePboSnapshot: identity, times, size and hash of a regular file."""
     try:
@@ -837,6 +868,7 @@ def _run_addon_builder(
     secrets: tuple[str, ...] = (),
     game_directories: tuple[str, ...] = (),
     project_source: str | None = None,
+    project_default_sources: dict[str, str] | None = None,
 ) -> bytes:
     try:
         exe = _find_addon_builder(game_directories=game_directories)
@@ -858,12 +890,17 @@ def _run_addon_builder(
         folder = ntpath.basename(request.source.rstrip("\\/"))
         if folder.casefold() != request.prefix.casefold():
             if output_sink is not None:
+                shown = project_source or request.source
+                default_source = (project_default_sources or {}).get(
+                    request.prefix.casefold()
+                )
                 output_sink(
                     "stderr",
                     build_report.encode(
                         build_report.source_folder_name_report(
-                            project_source or request.source,
+                            shown,
                             request.prefix,
+                            subfolder=_source_is_subfolder(shown, default_source),
                             secrets=secrets,
                         )
                     ),
@@ -992,6 +1029,7 @@ def _supervise_in_temp(
         if key in ("DAYZ_MCP_LEASE_TOKEN", "DAYZ_MCP_CLIENT_ID_JSON") and value
     )
     project_source = _request_source(canonical_request)
+    project_default_sources = _bundle_default_sources(bundle)
     cancel_read, cancel_write = os.pipe()
     worker: subprocess.Popen[bytes] | None = None
     job: ChildJob | None = None
@@ -1103,6 +1141,7 @@ def _supervise_in_temp(
                                 secrets=build_secrets,
                                 game_directories=_bundle_game_directories(bundle),
                                 project_source=project_source,
+                                project_default_sources=project_default_sources,
                             )
                     except Exception as failure:
                         if prepared is not None:
