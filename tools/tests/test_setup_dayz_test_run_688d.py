@@ -554,7 +554,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
                 "sakhal": str(self.missions_root / "dayzOffline.sakhal"),
             },
         )
-        self.assertEqual(project["default_base_mods"], [str(self.item)])
+        self.assertEqual(project["default_base_mods"], [])
         local_mods = self.state / "mods"
         self.assertEqual(project["mods_root"], str(local_mods))
         self.assertIn(str(local_mods), [item["path"] for item in project["mod_roots"]])
@@ -834,7 +834,9 @@ class SetupDayzTestRunTest(unittest.TestCase):
             ],
         )
         self.assertEqual(project["mods_root"], str(mods_dir))
-        self.assertEqual(project["default_base_mods"], [str(self.item)])
+        # The policy sets no default base mods: the bridge is the junction
+        # mods\@DayZ_MCP the default extra_mods names.
+        self.assertEqual(project["default_base_mods"], [])
         # The consumer's own sealing, request composer and accreditation
         # (dayz_test_tool._execute_preflight calls accredit_request_paths)
         # over the policy setup wrote, without launching anything.
@@ -850,10 +852,8 @@ class SetupDayzTestRunTest(unittest.TestCase):
         with request_path_authority.accredit_request_paths(
             parsed, policies=sealed_policies
         ) as accredited:
-            self.assertEqual(
-                accredited.identities["extra_mods"],
-                accredited.identities["base_mods"],
-            )
+            self.assertEqual(accredited.identities["base_mods"], ())
+            self.assertEqual(len(accredited.identities["extra_mods"]), 1)
 
     def test_existing_plain_mods_directory_is_blocked_not_replaced(self) -> None:
         self.install_prerequisites()
@@ -2148,11 +2148,75 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertIn(remedy, obj["next_steps"])
         self.assertEqual(self.policy_path().read_bytes(), before)
         self.assertEqual(self.install_calls, installs_before)
-        self.assertIsNotNone(
-            host_config.read_daemon_authority(
-                "dayz-mcp", authority_dir=self.state / "daemon-authority"
-            )
+        record = host_config.read_daemon_authority(
+            "dayz-mcp", authority_dir=self.state / "daemon-authority"
         )
+        self.assertIsNotNone(record)
+        assert isinstance(record, dict)
+        argv = list(record["daemon"]["argv"])
+        if "--game-path" in argv:
+            value = argv[argv.index("--game-path") + 1]
+            self.assertNotEqual(
+                os.path.normcase(value), os.path.normcase(str(missing_diag.parent))
+            )
+            self.assertEqual(os.path.normcase(value), os.path.normcase(str(self.dayz)))
+        fields = list(payload["stdio_entry"]["args"])
+        if "--game-path" in fields:
+            value = fields[fields.index("--game-path") + 1]
+            self.assertEqual(os.path.normcase(value), os.path.normcase(str(self.dayz)))
+        self.assertTrue(self.register_calls)
+        spec_args = list(self.register_calls[0]["desired"]["CLAUDE"].arguments)
+        if "--game-path" in spec_args:
+            value = spec_args[spec_args.index("--game-path") + 1]
+            self.assertEqual(os.path.normcase(value), os.path.normcase(str(self.dayz)))
+
+    def test_an_invalid_policy_does_not_fail_setup_or_register_a_relative_game_path(
+        self,
+    ) -> None:
+        from dayz_mcp import host_config, server_cli
+
+        self.install_prerequisites()
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.policy_path().write_text(
+            json.dumps(
+                {
+                    "format_version": 1,
+                    "projects": [
+                        {
+                            "mod": "ExampleMod",
+                            "default_source": {
+                                "path": str(self.source),
+                                "allow_root_junction": False,
+                            },
+                            "diag_executable": r"relative\DayZDiag_x64.exe",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        before = self.policy_path().read_bytes()
+
+        code, payload, _text = self.run_setup(self.policy_args())
+
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"], payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "blocked")
+        self.assertIn("policy_invalid", obj["policy"]["missing"])
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        for args in (
+            list(payload["stdio_entry"]["args"]),
+            list(host_config.read_daemon_authority(
+                "dayz-mcp", authority_dir=self.state / "daemon-authority"
+            )["daemon"]["argv"]),
+            list(self.register_calls[0]["desired"]["CLAUDE"].arguments),
+        ):
+            if "--game-path" in args:
+                value = args[args.index("--game-path") + 1]
+                self.assertIsNotNone(server_cli.validate_game_path(value))
+                self.assertTrue(os.path.isabs(value), value)
+                self.assertTrue(Path(value).is_dir(), value)
 
     # -- first setup ----------------------------------------------------------
 

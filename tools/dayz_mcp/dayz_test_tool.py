@@ -3084,6 +3084,12 @@ _RETAIL_QUARANTINE_REMEDIATION = (
     "could not see; the MCP never closes it; close it, or wait for it with "
     'on_busy="queue"'
 )
+_EXECUTABLE_NOT_ALLOWED_REMEDIATION = (
+    "the daemon refused the game executable: the DayZDiag_x64.exe of this "
+    "launch is not under the game folder the daemon accepts. Run dayz-mcp "
+    "setup --json in a normal Windows terminal so the client entries carry "
+    "the game's folder, then reopen the MCP client and retry."
+)
 
 
 def _retail_processes(value: object) -> list[dict[str, object]]:
@@ -3255,30 +3261,31 @@ async def _execute_request(
     else:
         runtime.pending_start_ticket = None
     try:
-        try:
-            exit_code = await secure_launcher.execute_secure_launcher_request(
-                raw_request,
-                opened_launcher=opened_launcher,
-                verified_bundle=verified_bundle,
-                control_client=runtime,
-                daemon_policy=runtime.daemon_policy,
-                output_sink=capture,
-                max_wait_s=None,
-                queue_progress_cb=report_queued,
-                execution_started_cb=execution_started,
-            )
-        except ValueError as error:
-            # With the Python launcher, name the project folder setup saw that
-            # is gone or made again; any other cause keeps the bare code.
-            if str(error) == "invalid_dayz_test_path_authority":
-                remedy = _bad_mod_authority_remedy(
-                    getattr(verified_bundle, "sealed_policies", None),
-                    policy.mod,
-                    policy.dev_root,
+        with _python_launcher_remedy():
+            try:
+                exit_code = await secure_launcher.execute_secure_launcher_request(
+                    raw_request,
+                    opened_launcher=opened_launcher,
+                    verified_bundle=verified_bundle,
+                    control_client=runtime,
+                    daemon_policy=runtime.daemon_policy,
+                    output_sink=capture,
+                    max_wait_s=None,
+                    queue_progress_cb=report_queued,
+                    execution_started_cb=execution_started,
                 )
-                if remedy is not None:
-                    raise DayzTestToolError(remedy) from None
-            raise
+            except ValueError as error:
+                # With the Python launcher, name the project folder setup saw
+                # that is gone or made again; any other cause keeps the bare code.
+                if str(error) == "invalid_dayz_test_path_authority":
+                    remedy = _bad_mod_authority_remedy(
+                        getattr(verified_bundle, "sealed_policies", None),
+                        policy.mod,
+                        policy.dev_root,
+                    )
+                    if remedy is not None:
+                        raise DayzTestToolError(remedy) from None
+                raise
     finally:
         runtime.pending_start_ticket = None
     await report("finalizing", None)
@@ -3591,6 +3598,8 @@ async def _execute_request(
             if terminal.error_code == SERVER_START_HUNG
             else _NAMESPACE_SOURCE_MISMATCH_REMEDIATION
             if terminal.error_code == _NAMESPACE_SOURCE_MISMATCH
+            else _EXECUTABLE_NOT_ALLOWED_REMEDIATION
+            if terminal.error_code == "executable_not_allowed"
             else build_report.remediation(failure)
             if failure is not None and not terminal.ok
             else None

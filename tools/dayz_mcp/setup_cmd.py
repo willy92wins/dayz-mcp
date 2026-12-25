@@ -1654,7 +1654,10 @@ def _daemon_game_path(
     """Game folder for the client entry's --game-path, or None for the daemon default.
 
     It is the folder of the DayZDiag_x64.exe the policy names (or would name),
-    so the daemon accepts the same executable the policy launches.
+    so the daemon accepts the same executable the policy launches. A policy
+    that is not valid, or whose DayZDiag_x64.exe is not on disk, names no
+    folder for the daemon: a run with it is refused, and discovery below
+    answers instead of registering a path that does not exist.
     """
     folder: str | None = None
     try:
@@ -1667,14 +1670,18 @@ def _daemon_game_path(
         except OSError:
             raw = b""
         document = _load_policy_document(raw) if raw else None
-        if isinstance(document, dict):
+        if isinstance(document, dict) and _policy_document_valid(document) is True:
             projects = document.get("projects")
             if isinstance(projects, list):
                 for project in projects:
                     if not isinstance(project, dict):
                         continue
                     diag = project.get("diag_executable")
-                    if isinstance(diag, str) and diag:
+                    if (
+                        isinstance(diag, str)
+                        and _valid_policy_path(diag)
+                        and _is_file(Path(diag))
+                    ):
                         folder = ntpath.dirname(ntpath.normpath(diag))
                         break
     if folder is None:
@@ -2107,10 +2114,11 @@ def _prepare_dev_root(
 
     docs/INSTALL.md:228-231 and tools/README-mcp.md:225 require
     _server/profiles, _client/profiles and _server/serverDZ.cfg before a run;
-    the config text is the minimal healthy one in
-    tools/tests/test_vpp_preflight.py:128. With probe_timeout_s every
-    read-only check runs under the probe deadline; only mkdir and the create-
-    only file publish run on this thread (review R4).
+    the config text is _SERVER_CONFIG_BYTES (the settings DayZ asks for:
+    hostname, instanceId = 1 for storage_1, verifySignatures = 0 and
+    allowFilePatching = 1). With probe_timeout_s every read-only check runs
+    under the probe deadline; only mkdir and the create-only file publish run
+    on this thread (review R4).
     """
     server = dev_root / "_server"
     client = dev_root / "_client"
@@ -2327,10 +2335,10 @@ def _plan_compiled_launcher_policy(
     temp_text = ntpath.normpath(str(temp_dir))
     project: dict[str, object] = {
         "mod": project_mod,
-        # The bridge Workshop item lives outside %LOCALAPPDATA%; the schema
-        # (build_native_launcher.py:649-653 via _valid_mod_entry) requires
-        # every absolute default_base_mods entry inside one of mod_roots.
-        "default_base_mods": [item_text],
+        # The junction mods\@DayZ_MCP that setup creates is the bridge folder
+        # the default extra_mods names; a base mod does not count as the
+        # bridge (dayz_test_tool._extra_mods_with_bridge_default).
+        "default_base_mods": [],
         "default_source": {"path": source_text, "allow_root_junction": False},
         "dev_root": {"path": dev_text, "allow_root_junction": False},
         "mission_roots": [

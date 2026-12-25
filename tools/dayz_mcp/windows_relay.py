@@ -553,21 +553,9 @@ def _find_addon_builder(environ: dict[str, str] | None = None) -> str | None:
             parts = dayz_tools_paths.resolve_addon_builder_dir(environ, tools_root=candidate)
         except ValueError:
             continue
-        if not candidate.joinpath(*parts, dayz_tools_paths.ADDON_BUILDER_EXE_NAME).is_file():
-            continue
-        # require_dayz_layout rescans every candidate from the first; pin its
-        # environment to this one so the layout it returns belongs to this root.
-        scoped = dict(os.environ if environ is None else environ)
-        scoped[dayz_tools_paths.TOOLS_ENV] = str(candidate)
-        try:
-            layout = dayz_tools_paths.require_dayz_layout(
-                environ=scoped, addon_builder_dir=parts
-            )
-        except ValueError:
-            continue
-        if os.path.normcase(str(layout.tools)) != os.path.normcase(str(candidate)):
-            continue
-        return str(layout.tools.joinpath(*parts, dayz_tools_paths.ADDON_BUILDER_EXE_NAME))
+        exe = candidate.joinpath(*parts, dayz_tools_paths.ADDON_BUILDER_EXE_NAME)
+        if exe.is_file():
+            return str(exe)
     return None
 
 

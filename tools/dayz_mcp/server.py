@@ -421,6 +421,9 @@ from dayz_mcp.box_occupancy import (
 # These imports bind definitions only; they do not launch or acquire anything.
 from dayz_mcp import coordination_auto_repair  # noqa: F401
 if os.name == "nt":
+    # The relay's AddonBuilder include list imports this lazily on a build;
+    # loading it here keeps it inside the server source snapshot below.
+    import build_native_launcher  # noqa: F401
     from dayz_mcp import native_bundle, native_launcher_backend  # noqa: F401
     from dayz_mcp import windows_launcher, windows_relay, windows_worker_host  # noqa: F401
 else:
