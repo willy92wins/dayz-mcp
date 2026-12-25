@@ -4,6 +4,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -325,6 +326,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"status": "created", "path": str(created)}))
         return 0
     if args.command == "backup-runs-v1":
+        # Warnings from the gate's log are not part of its stderr contract.
+        logging.getLogger("dayz_mcp").addHandler(logging.NullHandler())
         from dayz_mcp.identity_migration import (
             RunsBackupGateError,
             ensure_runs_v1_backup,

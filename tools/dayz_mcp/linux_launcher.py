@@ -50,6 +50,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from dayz_mcp import build_report
+
 LAUNCHER_ID = "dayz-test-v1"
 MANIFEST_NAME = "bundle-manifest.json"
 BUNDLE_FILES = ("app.pyz", "request-policy.json", "worker-runtime.json")
@@ -75,6 +77,14 @@ _EXIT_WAIT_S = 5.0
 _LIFECYCLE_DEADLINE_S = {"start": 240.0}
 _LIFECYCLE_DEFAULT_DEADLINE_S = 30.0
 _CHILD_ENV_KEYS = ("HOME", "PATH", "LANG", "LC_ALL", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "LOCALAPPDATA")
+# The only refusals linux_build emits: each is one line opening with one of
+# these. A dayzmake build log that starts with its own name is not a refusal.
+_DAYZMAKE_REFUSALS = (
+    b"dayzmake not found on PATH ",
+    b"dayzmake at ",
+    b"dayzmake_pin_mismatch: ",
+    b"dayzmake_sealed_image_unavailable: ",
+)
 
 
 class LinuxLauncherError(RuntimeError):
@@ -645,14 +655,56 @@ def _run_lifecycle_child(
     return raw
 
 
+def _build_failure_block(
+    response: bytes,
+    text: bytes,
+    text_seen: bool,
+    was_cancelled: bool,
+    payload: dict[str, object],
+    secrets: object,
+) -> bytes | None:
+    """The one build report block for a failed response, if it failed here."""
+    from dayz_mcp import linux_build
+
+    try:
+        value = json.loads(bytes(response).decode("utf-8"))
+    except (TypeError, ValueError, UnicodeDecodeError):
+        return None
+    if type(value) is not dict or value.get("ok") is not False:
+        return None
+    if was_cancelled:
+        return None  # a cancelled call stays as today: no text
+    if not text_seen:
+        return build_report.encode(build_report.timeout_report(linux_build.BUILD_DEADLINE_S))
+    if text.startswith(_DAYZMAKE_REFUSALS):
+        refusal = build_report.decode_text(text)
+        return build_report.encode(build_report.refused_report(refusal, secrets=secrets))
+    target = payload.get("target")
+    prefix = payload.get("prefix")
+    pbo = (
+        os.path.join(target, prefix + ".pbo")
+        if isinstance(target, str) and isinstance(prefix, str)
+        else None
+    )
+    report = build_report.dayzmake_report(text, pbo=pbo, secrets=secrets)
+    return build_report.encode(report)
+
+
 def run_addon_builder_holding_byte1(
     payload: dict[str, object],
     *,
     cancelled: Callable[[], bool],
     output_sink: Callable[[str, bytes], None] | None,
     runner: Callable[..., bytes] | None = None,
+    secrets: object = (),
 ) -> bytes:
-    """Hold build-lock byte 1 while AddonBuilder runs. Busy means no builder."""
+    """Hold build-lock byte 1 while AddonBuilder runs. Busy means no builder.
+
+    The sealed ``linux_build`` keeps sending the builder's text on the stderr
+    channel (its module set is pinned by the Linux lock and cannot import
+    ``build_report``); here that text becomes the one build report block the
+    tool understands.
+    """
 
     from pathlib import Path
 
@@ -670,7 +722,38 @@ def run_addon_builder_holding_byte1(
             return b'{"ok":false,"error":"build_lock_byte1_busy"}'
     try:
         build = runner or linux_build.run_addon_builder
-        return build(payload, cancelled=cancelled, output_sink=output_sink)
+        if output_sink is None:
+            return build(payload, cancelled=cancelled, output_sink=None)
+        collected = bytearray()
+        seen = [False]
+
+        def collect(channel: str, chunk: bytes) -> None:
+            if channel != "stderr" or type(chunk) is not bytes:
+                return
+            seen[0] = True
+            collected.extend(chunk)
+
+        try:
+            response = build(payload, cancelled=cancelled, output_sink=collect)
+        except Exception as failure:
+            if output_sink is not None and not cancelled():
+                detail = str(failure).strip() or type(failure).__name__
+                output_sink(
+                    "stderr",
+                    build_report.encode(
+                        build_report.packer_not_run_report(
+                            f"dayzmake could not finish the build: {detail}",
+                            secrets=secrets,
+                        )
+                    ),
+                )
+            return _BROKER_FAILURE
+        block = _build_failure_block(
+            response, bytes(collected), seen[0], cancelled(), payload, secrets
+        )
+        if block is not None:
+            output_sink("stderr", block)
+        return response
     finally:
         if held:
             release_supervisor_byte(held)
@@ -684,6 +767,18 @@ def _supervise_worker(
     cancel_signal: threading.Event,
     output_sink: Callable[[str, bytes], None] | None,
 ) -> int:
+    send = output_sink
+    if output_sink is not None:
+        output_lock = threading.Lock()
+        target_sink = output_sink
+
+        # stderr is emitted by the drain thread while this thread reports
+        # AddonBuilder failures; the sink behind the relay is not reentrant.
+        def _send(channel: str, chunk: bytes) -> None:
+            with output_lock:
+                target_sink(channel, chunk)
+
+        send = _send
     cancel_read, cancel_write = os.pipe()
     worker: subprocess.Popen[bytes] | None = None
     stderr_thread: threading.Thread | None = None
@@ -706,12 +801,17 @@ def _supervise_worker(
         def drain_stderr() -> None:
             kept = 0
             for chunk in iter(lambda: stderr_stream.read1(4096), b""):
-                if output_sink is not None and kept < 65_536:
-                    output_sink("stderr", chunk[: 65_536 - kept])
+                if send is not None and kept < 65_536:
+                    send("stderr", chunk[: 65_536 - kept])
                     kept += len(chunk)
 
         stderr_thread = threading.Thread(target=drain_stderr, name="dayz-linux-worker-stderr", daemon=True)
         stderr_thread.start()
+        build_secrets = tuple(
+            value
+            for key, value in secrets_env.items()
+            if key in ("DAYZ_MCP_LEASE_TOKEN", "DAYZ_MCP_CLIENT_ID_JSON") and value
+        )
 
         to_worker = worker.stdin.fileno()
         from_worker = worker.stdout.fileno()
@@ -743,6 +843,7 @@ def _supervise_worker(
                 message = _read_exact(from_worker, size, deadline=current_deadline, stop=note_cancel)
             except LinuxLauncherError:
                 break
+            note_cancel()  # it may have arrived during that wait
             if message.startswith(_TERMINAL_MAGIC):
                 terminal = message[len(_TERMINAL_MAGIC) :]
                 break
@@ -764,7 +865,8 @@ def _supervise_worker(
                         response = run_addon_builder_holding_byte1(
                             addon_payload,
                             cancelled=cancel_signal.is_set,
-                            output_sink=output_sink,
+                            output_sink=send,
+                            secrets=build_secrets,
                         )
             except Exception:
                 response = _BROKER_FAILURE
@@ -785,8 +887,8 @@ def _supervise_worker(
             code = 1
         if terminal is None or not terminal:
             return code if code else 1
-        if output_sink is not None:
-            output_sink("stdout", terminal)
+        if send is not None:
+            send("stdout", terminal)
         return code
     finally:
         if worker is not None and worker.poll() is None:

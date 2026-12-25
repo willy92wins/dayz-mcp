@@ -11,6 +11,7 @@ These tests simulate subprocess.Popen only: no PowerShell, no window.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
 import io
@@ -20,6 +21,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from ctypes import wintypes
 from unittest import mock
 
 from PIL import Image
@@ -30,6 +32,130 @@ from tests._tiers import slow_test
 
 WINDOW = {"pid": 4242, "class": "DayZ", "title": "fixture", "left": 0, "top": 0, "width": 16, "height": 16}
 CLIENT = {"left": 0, "top": 0, "width": 16, "height": 16}
+
+_SE_FILE_OBJECT = 1
+_DACL_SECURITY_INFORMATION = 0x00000004
+
+
+def _dacl_sddl(path: str) -> str:
+    """The DACL of ``path`` as an SDDL string (Windows only)."""
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_named = advapi32.GetNamedSecurityInfoW
+    get_named.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    get_named.restype = wintypes.DWORD
+    convert = advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW
+    convert.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    convert.restype = wintypes.BOOL
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+
+    descriptor = ctypes.c_void_p()
+    error = get_named(
+        path,
+        _SE_FILE_OBJECT,
+        _DACL_SECURITY_INFORMATION,
+        None,
+        None,
+        None,
+        None,
+        ctypes.byref(descriptor),
+    )
+    if error != 0:
+        raise ctypes.WinError(error)
+    text = wintypes.LPWSTR()
+    size = wintypes.ULONG()
+    try:
+        if not convert(
+            descriptor,
+            1,
+            _DACL_SECURITY_INFORMATION,
+            ctypes.byref(text),
+            ctypes.byref(size),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return str(text.value)
+    finally:
+        if text:
+            local_free(ctypes.cast(text, ctypes.c_void_p))
+        local_free(descriptor)
+
+
+def _set_directory_dacl(path: str, sddl: str) -> None:
+    """Give ``path`` the DACL ``sddl`` describes (Windows only)."""
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    convert.restype = wintypes.BOOL
+    get_dacl = advapi32.GetSecurityDescriptorDacl
+    get_dacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    get_dacl.restype = wintypes.BOOL
+    set_named = advapi32.SetNamedSecurityInfoW
+    set_named.argtypes = [
+        wintypes.LPWSTR,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    set_named.restype = wintypes.DWORD
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+
+    descriptor = ctypes.c_void_p()
+    if not convert(sddl, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        present = wintypes.BOOL()
+        dacl = ctypes.c_void_p()
+        defaulted = wintypes.BOOL()
+        if not get_dacl(
+            descriptor, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        error = set_named(
+            path, _SE_FILE_OBJECT, _DACL_SECURITY_INFORMATION, None, None, dacl, None
+        )
+        if error != 0:
+            raise ctypes.WinError(error)
+    finally:
+        local_free(descriptor)
+
+
+# A folder like any in a user profile: users besides the owner can read it.
+_DESTINATION_DACL_SDDL = (
+    "D:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)(A;OICI;FR;;;BU)"
+)
 
 
 def _arg(cmd: list[str], name: str) -> str:
@@ -496,22 +622,51 @@ class CaptureOneProcessTest(unittest.TestCase):
                     ],
                 )
 
+    @slow_test
+    @unittest.skipUnless(os.name == "nt", "file DACLs are a Windows rule")
+    def test_published_multi_frame_images_keep_the_destination_dacl(self) -> None:
+        """Both beside-destination staging paths publish inherit-permission files."""
+        levels = (80, 160)
+        real_replace = os.replace
+
+        def per_volume_replace(src: object, dst: object) -> None:
+            dest_dir = os.path.dirname(os.path.abspath(str(dst)))
+            src_abs = os.path.abspath(str(src))
+            if os.path.commonpath([src_abs, dest_dir]) != dest_dir:
+                raise OSError(errno.EXDEV, "cross-device link")
+            real_replace(str(src), str(dst))
+
+        popen = mock.Mock(side_effect=lambda cmd, **kw: _RealHashBatchGrab(cmd, levels))
+        probe, popen_patch = self._patched(popen)
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = os.path.join(tmp, "vol_a")
+            dir_b = os.path.join(tmp, "vol_b")
+            os.makedirs(dir_a)
+            os.makedirs(dir_b)
+            _set_directory_dacl(dir_a, _DESTINATION_DACL_SDDL)
+            _set_directory_dacl(dir_b, _DESTINATION_DACL_SDDL)
+            paths = [os.path.join(dir_a, "a.png"), os.path.join(dir_b, "b.png")]
+            with probe, popen_patch, mock.patch.object(os, "replace", per_volume_replace):
+                results = mcp_capture._run_window_captures(
+                    paths, process_name="DayZDiag_x64", timeout_s=8.0
+                )
+            self.assertEqual([True, True], [r.get("ok") for r in results], results)
+            for directory, path in ((dir_a, paths[0]), (dir_b, paths[1])):
+                control = os.path.join(directory, "control.bin")
+                with open(control, "wb"):
+                    pass
+                self.assertTrue(os.path.exists(path), path)
+                self.assertEqual(_dacl_sddl(control), _dacl_sddl(path), path)
+
     def test_destination_that_admits_no_beside_staging_is_a_public_error(self) -> None:
         """F-06: a destination directory that admits no staging beside it
         fails before any process starts, with no host path in the error."""
-        real_mkdtemp = tempfile.mkdtemp
-
-        def deny_beside(*args: object, **kwargs: object) -> str:
-            if kwargs.get("dir") is not None:
-                raise PermissionError("staging denied")
-            return real_mkdtemp(*args, **kwargs)  # type: ignore[arg-type]
-
         popen = mock.Mock(side_effect=lambda cmd, **kw: _RealHashBatchGrab(cmd, (100, 120)))
         probe, popen_patch = self._patched(popen)
         with tempfile.TemporaryDirectory() as tmp:
             paths = [os.path.join(tmp, "dest_a.png"), os.path.join(tmp, "dest_b.png")]
             with probe, popen_patch, mock.patch.object(
-                tempfile, "mkdtemp", side_effect=deny_beside
+                os, "mkdir", side_effect=PermissionError("staging denied")
             ):
                 results = mcp_capture._run_window_captures(
                     paths, process_name="DayZDiag_x64", timeout_s=8.0

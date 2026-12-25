@@ -22,6 +22,8 @@ Tamaños tomados al generar; KB = KiB (1024 bytes), redondeados al entero más c
 | Expansion AI adapter (optional PBO) | `addon_expansion_ai/` (`$PBOPREFIX$`, `config.cpp`, `scripts/5_Mission/MCPExpansionAI.c`); guide `docs/expansion-ai-adapter.md` |
 | Expansion AI adapter: `ai_group_state` (90f9) | `addon_expansion_ai/scripts/5_Mission/MCPExpansionAI.c` (DispatchAIGroupState); tool en `tools/dayz_mcp/server.py`; admisión en `tools/dayz_mcp/loopback.py` y `tools/dayz_mcp/bridge_readiness.py`; `tools/tests/test_xai_group_state.py`; doc en `docs/expansion-ai-adapter.md` |
 | Expansion AI adapter: `ai_emote` (36fa NPC) | `addon_expansion_ai/scripts/5_Mission/MCPExpansionAI.c` (DispatchAIEmote); parámetro `object_id` de `actor_emote` en `tools/dayz_mcp/server.py`; admisión en `tools/dayz_mcp/loopback.py` y `tools/dayz_mcp/bridge_readiness.py`; `tools/tests/test_xai_emote.py`; doc en `docs/expansion-ai-adapter.md` |
+| Build failure block of `dayz_test_run` (packer errors on stderr) | `tools/dayz_mcp/build_report.py`; pruebas en `tools/tests/test_build_report.py` |
+| Stale AddonBuilder working copy check of `dayz_test_run` | `tools/dayz_mcp/working_copy.py`; pruebas en `tools/tests/test_working_copy.py` |
 | Plans | `plans` |
 | Reviews | `reviews` |
 | Decisions | `decisions` (ausente en este checkout) |

@@ -170,6 +170,64 @@ class FakeRunner:
         raise AssertionError(f"unexpected runner command: {command!r}")
 
 
+def _dacl_sddl(path: Path) -> str:
+    """The DACL of ``path`` in SDDL, as Windows formats it."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.GetNamedSecurityInfoW.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    )
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = (
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.ULONG),
+    )
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = (
+        wintypes.BOOL
+    )
+    kernel32.LocalFree.argtypes = (wintypes.HLOCAL,)
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+    dacl_security_information = 0x00000004
+    descriptor = ctypes.c_void_p()
+    result = advapi32.GetNamedSecurityInfoW(
+        str(path),
+        1,  # SE_FILE_OBJECT
+        dacl_security_information,
+        None,
+        None,
+        None,
+        None,
+        ctypes.byref(descriptor),
+    )
+    if result != 0 or not descriptor.value:
+        raise OSError(result, f"cannot read the DACL of {path}")
+    try:
+        text = ctypes.c_void_p()
+        if not advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor, 1, dacl_security_information, ctypes.byref(text), None
+        ) or not text.value:
+            raise OSError(ctypes.get_last_error(), f"cannot format the DACL of {path}")
+        try:
+            return ctypes.wstring_at(text.value)
+        finally:
+            kernel32.LocalFree(text)
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
 @unittest.skipUnless(sys.platform == "win32", "requires Windows")
 class SetupDayzTestRunTest(unittest.TestCase):
     @classmethod
@@ -1224,6 +1282,30 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertTrue(setup_cmd._is_junction(mods / "@DayZ_MCP"))
         self.assertEqual(Path(mods / "@DayZ_MCP").resolve(), self.item.resolve())
 
+    @slow_test
+    def test_compiled_launcher_answers_as_before_when_the_item_moves(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        before = self.policy_path().read_bytes()
+        item_b = self.base / "ItemB"
+        shutil.copytree(self.item, item_b)
+        code, payload, _text = self.run_setup(
+            self.policy_args() + ["--item", str(item_b)], launcher_probe=True
+        )
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(
+            obj["policy"], {"state": "existing", "path": str(self.policy_path())}
+        )
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertEqual(
+            Path(self.state / "mods" / "@DayZ_MCP").resolve(), self.item.resolve()
+        )
+        self.assertEqual(obj["launcher"]["kind"], "compiled")
+        self.assertTrue(obj["ready"])
+
     # -- R2 P1: a build must not target the bridge PBO -------------------------
 
     def test_project_mod_named_like_the_bridge_is_blocked_with_remedy(self) -> None:
@@ -1242,6 +1324,28 @@ class SetupDayzTestRunTest(unittest.TestCase):
                 self.assertTrue(policy["remedy"].strip())
                 self.assertFalse(self.policy_path().exists())
                 self.assertFalse(os.path.lexists(str(self.state / "mods")))
+
+    def test_blocked_policy_remedy_does_not_lead_next_steps_with_a_compiled_launcher(
+        self,
+    ) -> None:
+        self.install_prerequisites()
+        for probe in (True, False):
+            with self.subTest(launcher_probe=probe):
+                code, payload, _text = self.run_setup(
+                    ["--project-mod", "DayZ_MCP", "--project-source", str(self.source)],
+                    launcher_probe=probe,
+                )
+                self.assertEqual(code, 0, payload)
+                obj = payload["dayz_test_run"]
+                policy = obj["policy"]
+                self.assertEqual(policy["state"], "blocked")
+                self.assertIsInstance(policy.get("remedy"), str)
+                self.assertTrue(policy["remedy"].strip())
+                self.assertNotIn(policy["remedy"], obj["next_steps"])
+                self.assertEqual(
+                    obj["next_steps"],
+                    [] if probe else [LAUNCHER_BUILD_STEP],
+                )
 
     # -- R2 P1: dev_root/junctions never reach inside the source ---------------
 
@@ -1772,6 +1876,72 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(str(dev_root / "_client")))
 
 
+class PythonPolicyExistingOnlyTest(unittest.TestCase):
+    """A policy without project flags is validated even with no mod folder."""
+
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.policy_path = self.root / "launcher-policy.json"
+        self.environ = {"USERPROFILE": str(self.root / "home")}
+
+    def plan(
+        self,
+        item_root: Path | None = None,
+        environ: dict[str, str] | None = None,
+    ) -> dict[str, object]:
+        return setup_cmd._plan_python_existing_policy_only(
+            environ=self.environ if environ is None else environ,
+            policy_path=self.policy_path,
+            item_root=item_root,
+        )
+
+    def test_a_damaged_policy_is_invalid_without_a_mod_folder_or_user_base(self) -> None:
+        self.policy_path.write_bytes(b"not json\n")
+        for item_root, environ in (
+            (None, self.environ),
+            (self.root / "item", {"USERPROFILE": ""}),
+            (None, {"USERPROFILE": ""}),
+        ):
+            with self.subTest(item_root=item_root, environ=environ):
+                result = self.plan(item_root, environ)
+                self.assertEqual(result["state"], "blocked")
+                self.assertEqual(result["missing"], ["policy_invalid"])
+                self.assertIsInstance(result.get("remedy"), str)
+
+    def test_a_policy_the_builder_refuses_is_invalid_without_a_mod_folder(self) -> None:
+        self.policy_path.write_text(
+            '{"format_version": 1, "projects": []}\n', encoding="utf-8"
+        )
+        result = self.plan()
+        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(result["missing"], ["policy_invalid"])
+
+    def test_a_missing_builder_blocks_without_a_mod_folder(self) -> None:
+        self.policy_path.write_text("{}\n", encoding="utf-8")
+        with mock.patch.object(setup_cmd, "_policy_document_valid", return_value=None):
+            result = self.plan()
+        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(result["missing"], [setup_cmd._LAUNCHER_BUILDER_MISSING])
+
+    def test_a_good_policy_stays_existing_without_a_mod_folder(self) -> None:
+        self.policy_path.write_text("{}\n", encoding="utf-8")
+        before = self.policy_path.read_bytes()
+        with mock.patch.object(setup_cmd, "_policy_document_valid", return_value=True):
+            for item_root, environ in (
+                (None, self.environ),
+                (self.root / "item", {"USERPROFILE": ""}),
+            ):
+                with self.subTest(item_root=item_root, environ=environ):
+                    result = self.plan(item_root, environ)
+                    self.assertEqual(
+                        result,
+                        {"state": "existing", "path": str(self.policy_path)},
+                    )
+        self.assertEqual(self.policy_path.read_bytes(), before)
+
+
 @unittest.skipUnless(sys.platform == "win32", "requires Windows")
 class PythonLauncherSetupTest(unittest.TestCase):
     """The Python launcher: starter project, policy updates, install and report."""
@@ -1829,10 +1999,14 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.program_files = self.base / "ProgramFiles"
         self.program_files_x86.mkdir()
         self.program_files.mkdir()
-        self.source = self.base / "ExampleModSource"
+        self.source = self.base / "ExampleMod"
         self.source.mkdir()
-        self.source_two = self.base / "SecondModSource"
+        self.source_two = self.base / "SecondMod"
         self.source_two.mkdir()
+        self.source_third = self.base / "ThirdMod"
+        self.source_third.mkdir()
+        self.source_elsewhere = self.base / "elsewhere" / "ExampleMod"
+        self.source_elsewhere.mkdir(parents=True)
         self.runner = FakeRunner()
         self.register_calls: list[dict[str, object]] = []
         # No approved-launchers.json beside the package: the Python launcher.
@@ -1973,7 +2147,13 @@ class PythonLauncherSetupTest(unittest.TestCase):
     ) -> tuple[int, dict[str, object], str]:
         if args is None:
             args = []
-        probe = launcher_probe if callable(launcher_probe) else (lambda: bool(launcher_probe))
+        probe: Callable[[], bool] | None
+        if launcher_probe is None:
+            probe = None
+        elif callable(launcher_probe):
+            probe = launcher_probe  # type: ignore[assignment]
+        else:
+            probe = lambda: bool(launcher_probe)
         buffer = io.StringIO()
         with redirect_stdout(buffer):
             code = setup_cmd.main(
@@ -2026,6 +2206,78 @@ class PythonLauncherSetupTest(unittest.TestCase):
                     content,
                 )
         return state
+
+    def hashed_tree(self, root: Path) -> dict[str, tuple[int, str]]:
+        result: dict[str, tuple[int, str]] = {}
+        for current, dirs, files in os.walk(root, followlinks=False):
+            base = Path(current)
+            for name in sorted(dirs):
+                path = base / name
+                result[str(path.relative_to(root)) + "\\"] = (0, "dir")
+            for name in sorted(files):
+                path = base / name
+                content = path.read_bytes()
+                result[str(path.relative_to(root))] = (
+                    len(content),
+                    hashlib.sha256(content).hexdigest(),
+                )
+        return result
+
+    def plain_tree(self, root: Path) -> dict[str, tuple[int, str]]:
+        result: dict[str, tuple[int, str]] = {}
+        for current, dirs, files in os.walk(root, followlinks=False):
+            base = Path(current)
+            dirs[:] = [name for name in dirs if not setup_cmd._is_junction(base / name)]
+            for name in sorted(dirs):
+                result[str((base / name).relative_to(root)) + "\\"] = (0, "dir")
+            for name in sorted(files):
+                path = base / name
+                content = path.read_bytes()
+                result[str(path.relative_to(root))] = (
+                    len(content),
+                    hashlib.sha256(content).hexdigest(),
+                )
+        return result
+
+    def copy_item(self, name: str) -> Path:
+        destination = self.base / name
+        shutil.copytree(self.item, destination)
+        return destination
+
+    def bridge_paths(self) -> tuple[Path, Path]:
+        mods_dir = self.user_base / "mods"
+        return mods_dir, mods_dir / "@DayZ_MCP"
+
+    def read_link_target(self, link: Path) -> str:
+        target = os.readlink(str(link))
+        for prefix in ("\\\\?\\", "\\??\\"):
+            if target.startswith(prefix):
+                target = target[len(prefix) :]
+                break
+        return target
+
+    def assert_link_to(self, link: Path, target: Path) -> None:
+        self.assertTrue(setup_cmd._is_junction(link), link)
+        self.assertEqual(
+            os.path.normcase(os.path.normpath(self.read_link_target(link))),
+            os.path.normcase(os.path.normpath(str(target))),
+        )
+
+    def replace_bridge(self, target: Path) -> None:
+        mods_dir, bridge = self.bridge_paths()
+        self.assertTrue(setup_cmd._is_junction(mods_dir))
+        os.rmdir(str(bridge))
+        self.assertTrue(setup_cmd._create_directory_link(bridge, target))
+
+    def edit_policy(self, change: Callable[[dict[str, object]], None]) -> bytes:
+        document = self.policy_document()
+        change(document)
+        self.builder.validate_launcher_policy_source(document)
+        payload = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode(
+            "utf-8"
+        )
+        self.policy_path().write_bytes(payload)
+        return payload
 
     @slow_test
     def test_explicit_steam_is_used_with_explicit_game_and_item(self) -> None:
@@ -2406,6 +2658,29 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertTrue(script.endswith("\t}\n};\n"), script)
         self.assertEqual(script.count("};"), 1)
 
+    def test_starter_folder_and_files_inherit_the_permissions_of_a_plain_one(
+        self,
+    ) -> None:
+        from dayz_mcp import starter_project
+
+        projects = self.base / "inherited-projects"
+        projects.mkdir()
+        starter = projects / "MyFirstMod"
+        self.assertTrue(
+            setup_cmd._prepare_starter_project(
+                starter, starter_project.files("MyFirstMod")
+            )
+        )
+        plain_folder = projects / "plain-folder"
+        os.mkdir(plain_folder)
+        plain_file = projects / "plain-file.txt"
+        with open(plain_file, "wb") as handle:
+            handle.write(b"plain")
+        self.assertEqual(_dacl_sddl(starter), _dacl_sddl(plain_folder))
+        self.assertEqual(
+            _dacl_sddl(starter / "config.cpp"), _dacl_sddl(plain_file)
+        )
+
     # -- flagged project and policy updates -----------------------------------
 
     @slow_test
@@ -2492,16 +2767,163 @@ class PythonLauncherSetupTest(unittest.TestCase):
         first_code, first, _text = self.run_setup(self.policy_args())
         self.assertEqual(first_code, 0, first)
         before = self.policy_path().read_bytes()
-        code, payload, _text = self.run_setup(self.policy_args("ExampleMod", self.source_two))
+        code, payload, _text = self.run_setup(
+            self.policy_args("ExampleMod", self.source_elsewhere)
+        )
         self.assertEqual(code, 0, payload)
-        policy = payload["dayz_test_run"]["policy"]
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
         self.assertEqual(policy["state"], "blocked")
         self.assertEqual(policy["missing"], ["project_source"])
-        self.assertIsInstance(policy.get("remedy"), str)
-        self.assertTrue(policy["remedy"].strip())
+        remedy = policy.get("remedy")
+        self.assertIsInstance(remedy, str)
+        self.assertIn(str(self.source), remedy)
+        self.assertIn("--project-mod", remedy)
+        self.assertIn("move", remedy.casefold())
+        self.assertIn("dayz-mcp setup --json", remedy)
         self.assertEqual(self.policy_path().read_bytes(), before)
         self.assertFalse(self.previous_policy().exists())
-        self.assertEqual(len(self.install_calls), 1)
+        # The installed policy still serves the project the report names.
+        self.assertEqual(
+            obj["launcher"], {"kind": "python", "ok": True, "projects": ["ExampleMod"]}
+        )
+        self.assertEqual(len(self.install_calls), 2)
+
+    @slow_test
+    def test_project_source_folder_must_be_named_like_the_mod(self) -> None:
+        self.install_prerequisites()
+        other = self.base / "otra_carpeta"
+        other.mkdir()
+        spaced = self.base / "mi-mod de prueba"
+        spaced.mkdir()
+        for folder, proposes_mod_flag in ((other, True), (spaced, False)):
+            with self.subTest(folder=folder.name):
+                code, payload, _text = self.run_setup(
+                    self.policy_args("OtroMod", folder)
+                )
+                self.assertEqual(code, 0, payload)
+                policy = payload["dayz_test_run"]["policy"]
+                self.assertEqual(policy["state"], "blocked")
+                self.assertEqual(policy["missing"], ["project_source"])
+                remedy = policy.get("remedy")
+                self.assertIsInstance(remedy, str)
+                self.assertIn(str(folder), remedy)
+                self.assertIn("OtroMod", remedy)
+                if proposes_mod_flag:
+                    self.assertIn("--project-mod otra_carpeta", remedy)
+                else:
+                    self.assertNotIn("--project-mod", remedy)
+                self.assertFalse(self.policy_path().exists())
+
+    @slow_test
+    def test_project_source_folder_name_matches_the_mod_ignoring_case(self) -> None:
+        self.install_prerequisites()
+        folder = self.base / "lower-case" / "examplemod"
+        folder.mkdir(parents=True)
+        code, payload, _text = self.run_setup(self.policy_args("ExampleMod", folder))
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "written")
+        document = self.policy_document()
+        self.assertEqual(
+            document["projects"][0]["default_source"]["path"], str(folder)
+        )
+
+    @slow_test
+    def test_renamed_project_folder_updates_the_policy(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+
+        def change(document: dict[str, object]) -> None:
+            document["projects"][0]["client_extra_args"] = ["-dologs"]
+
+        before = self.edit_policy(change)
+        old_project = json.loads(json.dumps(self.policy_document()["projects"][0]))
+        moved = self.base / "renamed" / "ExampleMod"
+        moved.parent.mkdir()
+        shutil.move(str(self.source), str(moved))
+        installs = len(self.install_calls)
+        code, payload, _text = self.run_setup(self.policy_args("ExampleMod", moved))
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(
+            obj["policy"],
+            {
+                "state": "updated",
+                "path": str(self.policy_path()),
+                "project": {"mod": "ExampleMod", "source": str(moved)},
+            },
+        )
+        document = self.policy_document()
+        self.assertEqual(len(document["projects"]), 1)
+        project = document["projects"][0]
+        old_project["default_source"]["path"] = str(moved)
+        self.assertEqual(project, old_project)
+        self.assertEqual(project["client_extra_args"], ["-dologs"])
+        self.assertEqual(self.previous_policy().read_bytes(), before)
+        self.assertEqual(len(self.install_calls), installs + 1)
+        self.assertEqual(
+            obj["launcher"], {"kind": "python", "ok": True, "projects": ["ExampleMod"]}
+        )
+        self.assertTrue(obj["ready"])
+        # The same flags again change nothing.
+        after_update = self.policy_path().read_bytes()
+        after_mtime = self.policy_path().stat().st_mtime_ns
+        code, repeat, _text = self.run_setup(self.policy_args("ExampleMod", moved))
+        self.assertEqual(code, 0, repeat)
+        self.assertEqual(
+            repeat["dayz_test_run"]["policy"],
+            {"state": "existing", "path": str(self.policy_path())},
+        )
+        self.assertEqual(self.policy_path().read_bytes(), after_update)
+        self.assertEqual(self.policy_path().stat().st_mtime_ns, after_mtime)
+
+    @slow_test
+    def test_the_source_folder_name_remedy_updates_the_policy_when_followed(self) -> None:
+        import shlex
+
+        from dayz_mcp import build_report
+
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        registered = self.base / "registered-elsewhere"
+        shutil.move(str(self.source), str(registered))
+
+        def register_other_name(document: dict[str, object]) -> None:
+            document["projects"][0]["default_source"]["path"] = str(registered)
+
+        self.edit_policy(register_other_name)
+        report = build_report.source_folder_name_report(str(registered), "ExampleMod")
+        text = build_report.remediation(report)
+        tokens = shlex.split(text, posix=False)
+        start = tokens.index("setup") + 1
+        args: list[str] = []
+        takes_value = False
+        for token in tokens[start:]:
+            if token.startswith("--"):
+                args.append(token)
+                takes_value = token in ("--project-mod", "--project-source")
+            elif takes_value:
+                args.append(token.strip('"'))
+                takes_value = False
+            else:
+                break
+        self.assertEqual(args[:2], ["--json", "--project-mod"])
+        self.assertEqual(args[2], "ExampleMod")
+        self.assertEqual(args[3], "--project-source")
+        moved = Path(args[4])
+        self.assertIn(str(moved), text)
+        self.assertEqual(moved.name, "ExampleMod")
+        registered.rename(moved)
+        code, payload, _text = self.run_setup(args)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "updated")
+        self.assertTrue(moved.is_dir())
+        self.assertEqual(self.policy_document()["projects"][0]["default_source"]["path"], str(moved))
 
     @slow_test
     def test_invalid_policy_is_blocked_and_left_untouched(self) -> None:
@@ -2683,6 +3105,75 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertIsInstance(launcher["remedy"], str)
         self.assertIn("dayz-mcp setup --json", launcher["remedy"])
         self.assertIn(launcher["remedy"], obj["next_steps"])
+        self.assertEqual(launcher["detail"], "bundle could not be written")
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_an_identity_open_failure_reports_its_detail_and_names_the_folder(
+        self,
+    ) -> None:
+        self.install_prerequisites()
+        folder = (
+            "C:\\Users\\someone\\AppData\\Local\\..\\..\\..\\..\\DayZ_MCP"
+            "\\projects\\MyFirstMod"
+        )
+        self.install_error = ValueError(
+            f"identity_open_failed:{folder}\nsecond line of the error"
+        )
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        launcher = obj["launcher"]
+        self.assertEqual(launcher["error"], "python_launcher_install_failed")
+        self.assertEqual(launcher["detail"], f"identity_open_failed:{folder}")
+        remedy = launcher["remedy"]
+        self.assertIn(folder, remedy)
+        self.assertIn("cannot open", remedy)
+        self.assertIn(f'icacls "{folder}" /reset /T', remedy)
+        self.assertNotIn("remove", remedy)
+        self.assertIn("dayz-mcp setup --json again", remedy)
+        self.assertIn(remedy, obj["next_steps"])
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_a_long_installer_message_is_cut_to_its_first_line_and_300_chars(
+        self,
+    ) -> None:
+        self.install_prerequisites()
+        self.install_error = ValueError("x" * 500 + "\nTraceback (most recent call last)")
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        launcher = payload["dayz_test_run"]["launcher"]
+        self.assertEqual(launcher["error"], "python_launcher_install_failed")
+        self.assertEqual(launcher["detail"], "x" * 300)
+        self.assertEqual(
+            launcher["remedy"], setup_cmd._PYTHON_LAUNCHER_INSTALL_REMEDY
+        )
+
+    @slow_test
+    def test_a_busy_installed_bundle_names_its_own_error_and_remedy(self) -> None:
+        self.install_prerequisites()
+        self.install_error = windows_launcher.WindowsLauncherError(
+            "windows_launcher_bundle_in_use: a file of the installed bundle is "
+            "open in another process; close it and try again"
+        )
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "written")
+        self.assertFalse(obj["ready"])
+        launcher = obj["launcher"]
+        self.assertEqual(launcher["kind"], "python")
+        self.assertFalse(launcher["ok"])
+        self.assertEqual(launcher["error"], "python_launcher_bundle_in_use")
+        self.assertNotIn("detail", launcher)
+        remedy = launcher["remedy"]
+        self.assertIsInstance(remedy, str)
+        self.assertIn("dayz_test_stop", remedy)
+        self.assertIn("MCP clients", remedy)
+        self.assertIn("dayz-mcp setup --json", remedy)
+        self.assertIn(remedy, obj["next_steps"])
         self.assertEqual(len(self.install_calls), 1)
 
     @slow_test
@@ -2884,39 +3375,186 @@ class PythonLauncherSetupTest(unittest.TestCase):
             + ["--project-dev-root", str(self.source)]
         )
         self.assertEqual(code, 0, payload)
-        policy = payload["dayz_test_run"]["policy"]
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
         self.assertEqual(policy["state"], "blocked")
         self.assertEqual(policy["missing"], ["project_dev_root"])
         self.assertEqual(self.policy_path().read_bytes(), before)
         self.assertFalse((self.source / "_server").exists())
         self.assertFalse((self.source / "_client").exists())
-        self.assertEqual(len(self.install_calls), 1)
+        self.assertEqual(
+            obj["launcher"], {"kind": "python", "ok": True, "projects": ["ExampleMod"]}
+        )
+        self.assertEqual(len(self.install_calls), 2)
 
     # -- the report and the launcher probe budget -------------------------------
 
     @slow_test
-    def test_blocked_policy_reports_the_python_launcher_not_ready(self) -> None:
+    def test_blocked_policy_reports_the_installed_python_launcher(self) -> None:
         self.install_prerequisites()
         code, first, _text = self.run_setup([])
         self.assertEqual(code, 0, first)
         self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        before = self.policy_path().read_bytes()
+        other = self.base / "elsewhere" / "MyFirstMod"
+        other.mkdir(parents=True)
         installs = len(self.install_calls)
-        code, payload, _text = self.run_setup(
-            self.policy_args("MyFirstMod", self.source_two)
-        )
+        code, payload, _text = self.run_setup(self.policy_args("MyFirstMod", other))
         self.assertEqual(code, 0, payload)
         obj = payload["dayz_test_run"]
         self.assertEqual(obj["policy"]["state"], "blocked")
         self.assertEqual(obj["policy"]["missing"], ["project_source"])
-        self.assertEqual(len(self.install_calls), installs)
-        self.assertFalse(obj["ready"])
-        self.assertIn("launcher", obj["missing"])
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertEqual(len(self.install_calls), installs + 1)
+        self.assertTrue(obj["ready"])
+        self.assertEqual(obj["missing"], [])
+        self.assertEqual(
+            obj["launcher"], {"kind": "python", "ok": True, "projects": ["MyFirstMod"]}
+        )
+
+    @slow_test
+    def test_bad_new_project_reports_the_installed_launcher_not_a_missing_one(
+        self,
+    ) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        bad = self.base / "mal nombre"
+        bad.mkdir()
+        code, payload, _text = self.run_setup(self.policy_args("ThirdMod", bad))
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "blocked")
+        self.assertEqual(obj["policy"]["missing"], ["project_source"])
+        self.assertEqual(
+            obj["launcher"], {"kind": "python", "ok": True, "projects": ["ExampleMod"]}
+        )
+        self.assertTrue(obj["ready"])
+        # The installed policy names a folder that is gone: that is the report.
+        moved = self.base / "old-away" / "ExampleMod"
+        moved.parent.mkdir()
+        shutil.move(str(self.source), str(moved))
+        code, payload, _text = self.run_setup(self.policy_args("ThirdMod", bad))
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "blocked")
+        self.assertEqual(obj["policy"]["missing"], ["project_source"])
         launcher = obj["launcher"]
-        self.assertEqual(launcher["kind"], "python")
         self.assertFalse(launcher["ok"])
-        self.assertEqual(launcher["projects"], [])
-        self.assertIsInstance(launcher.get("error"), str)
-        self.assertIsInstance(launcher.get("remedy"), str)
+        self.assertEqual(launcher["error"], "python_launcher_folder_missing")
+        self.assertIn(str(self.source), launcher["remedy"])
+        self.assertIn("ExampleMod", launcher["remedy"])
+
+    @slow_test
+    def test_bad_new_project_checks_the_installed_bundle_without_that_project(
+        self,
+    ) -> None:
+        self.install_prerequisites()
+        calls: list[str | None] = []
+
+        def bundle_ready(
+            opener: object = None, *, project_mod: str | None = None
+        ) -> bool:
+            calls.append(project_mod)
+            return project_mod is None or project_mod == "ExampleMod"
+
+        with mock.patch.object(
+            setup_cmd, "_launcher_bundle_ready", side_effect=bundle_ready
+        ):
+            code, first, _text = self.run_setup(
+                self.policy_args("ExampleMod", self.source), launcher_probe=None
+            )
+            self.assertEqual(code, 0, first)
+            self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+            self.assertEqual(calls, ["ExampleMod"])
+            bad = self.base / "mal nombre"
+            bad.mkdir()
+            code, payload, _text = self.run_setup(
+                self.policy_args("OtroMod", bad), launcher_probe=None
+            )
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["project_source"])
+        self.assertIsInstance(policy.get("remedy"), str)
+        self.assertTrue(policy["remedy"].strip())
+        self.assertEqual(
+            obj["launcher"], {"kind": "python", "ok": True, "projects": ["ExampleMod"]}
+        )
+        self.assertTrue(obj["ready"])
+        self.assertEqual(obj["missing"], [])
+        self.assertEqual(obj["next_steps"], [policy["remedy"]])
+        self.assertEqual(calls, ["ExampleMod", None])
+
+    @slow_test
+    def test_bad_first_project_puts_the_policy_remedy_first(self) -> None:
+        self.install_prerequisites()
+        bad = self.base / "mal nombre"
+        bad.mkdir()
+
+        def bundle_ready(
+            opener: object = None, *, project_mod: str | None = None
+        ) -> bool:
+            return project_mod is None
+
+        with mock.patch.object(
+            setup_cmd, "_launcher_bundle_ready", side_effect=bundle_ready
+        ):
+            code, payload, _text = self.run_setup(
+                self.policy_args("OtroMod", bad), launcher_probe=None
+            )
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["project_source"])
+        self.assertIsInstance(policy.get("remedy"), str)
+        launcher = obj["launcher"]
+        self.assertEqual(launcher["error"], "python_launcher_not_installed")
+        self.assertEqual(obj["next_steps"], [policy["remedy"], launcher["remedy"]])
+
+    @slow_test
+    def test_accepted_projects_check_the_requested_project(self) -> None:
+        self.install_prerequisites()
+        calls: list[str | None] = []
+
+        def bundle_ready(
+            opener: object = None, *, project_mod: str | None = None
+        ) -> bool:
+            calls.append(project_mod)
+            return project_mod is None or project_mod in {"ExampleMod", "SecondMod"}
+
+        with mock.patch.object(
+            setup_cmd, "_launcher_bundle_ready", side_effect=bundle_ready
+        ):
+            code, first, _text = self.run_setup(
+                self.policy_args("ExampleMod", self.source), launcher_probe=None
+            )
+            self.assertEqual(code, 0, first)
+            self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+            code, second, _text = self.run_setup(
+                self.policy_args("SecondMod", self.source_two), launcher_probe=None
+            )
+        self.assertEqual(code, 0, second)
+        self.assertEqual(second["dayz_test_run"]["policy"]["state"], "updated")
+        self.assertEqual(calls, ["ExampleMod", "SecondMod"])
+
+    @slow_test
+    def test_bad_first_project_reports_python_launcher_not_installed(self) -> None:
+        self.install_prerequisites()
+        bad = self.base / "mal nombre"
+        bad.mkdir()
+        code, payload, _text = self.run_setup(self.policy_args("ThirdMod", bad))
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "blocked")
+        launcher = obj["launcher"]
+        self.assertFalse(launcher["ok"])
+        self.assertEqual(launcher["error"], "python_launcher_not_installed")
+        self.assertEqual(self.install_calls, [])
+        self.assertFalse(self.policy_path().exists())
 
     @slow_test
     def test_launcher_probe_after_a_slow_install_gets_its_own_budget(self) -> None:
@@ -2945,6 +3583,1025 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(probe_calls, [True])
         self.assertTrue(obj["launcher"]["ok"])
         self.assertTrue(obj["ready"])
+
+    # -- the mod folder follows the item and the policy -----------------------
+
+    @slow_test
+    def test_moved_mod_folder_policy_and_link_follow_the_item(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        original = self.policy_path().read_bytes()
+        moved = self.base / "ItemMoved"
+        shutil.move(str(self.item), str(moved))
+        before = self.hashed_tree(moved)
+        code, payload, _text = self.run_setup(["--item", str(moved)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(moved))
+        self.assertTrue((self.state / "launcher-policy.json.previous").read_bytes() == original)
+        self.assert_link_to(self.bridge_paths()[1], moved)
+        document = self.policy_document()
+        project = document["projects"][0]
+        self.assertEqual(project["mod_roots"][1]["path"], str(moved))
+        self.assertEqual(self.hashed_tree(moved), before)
+        self.assertTrue(obj["ready"])
+        self.assertTrue(obj["launcher"]["ok"])
+
+    @slow_test
+    def test_item_beside_the_old_one_repoints_policy_and_link(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assert_link_to(self.bridge_paths()[1], item_b)
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(project["mod_roots"][1]["path"], str(item_b))
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_adding_a_project_with_a_new_item_repoints_policy_and_link(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        code, payload, _text = self.run_setup(
+            self.policy_args("ThirdMod", self.source_third) + ["--item", str(item_b)]
+        )
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assertEqual(
+            policy["project"], {"mod": "ThirdMod", "source": str(self.source_third)}
+        )
+        self.assert_link_to(self.bridge_paths()[1], item_b)
+        document = self.policy_document()
+        self.assertEqual([p["mod"] for p in document["projects"]], ["ExampleMod", "ThirdMod"])
+        for project in document["projects"]:
+            self.assertEqual(project["mod_roots"][1]["path"], str(item_b))
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_link_already_right_updates_the_old_policy(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        original = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        self.replace_bridge(item_b)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assertEqual(self.previous_policy().read_bytes(), original)
+        self.assert_link_to(self.bridge_paths()[1], item_b)
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(project["mod_roots"][1]["path"], str(item_b))
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+
+    @slow_test
+    def test_policy_already_right_repoints_the_old_link(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+
+        def change(document: dict[str, object]) -> None:
+            project = document["projects"][0]
+            project["mod_roots"][1]["path"] = str(item_b)
+
+        self.edit_policy(change)
+        before = self.policy_path().read_bytes()
+        before_mtime = self.policy_path().stat().st_mtime_ns
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "existing")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertEqual(self.policy_path().stat().st_mtime_ns, before_mtime)
+        self.assertFalse(self.previous_policy().exists())
+        self.assert_link_to(self.bridge_paths()[1], item_b)
+
+    @slow_test
+    def test_policy_write_failure_puts_the_old_link_back(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        with mock.patch.object(
+            setup_cmd,
+            "_replace_policy_with_previous",
+            return_value={
+                "state": "blocked",
+                "path": str(self.policy_path()),
+                "missing": ["policy_write"],
+            },
+        ):
+            code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["policy_write"])
+        self.assertNotIn("mod_folder", policy)
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assert_link_to(self.bridge_paths()[1], self.item)
+        self.assertFalse(payload["dayz_test_run"]["ready"])
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_real_folder_in_place_of_the_bridge_is_blocked_with_remedy(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before_policy = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        _mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        bridge.mkdir()
+        sentinel = bridge / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("mods_bridge_junction", policy["missing"])
+        remedy = policy.get("remedy")
+        self.assertIsInstance(remedy, str)
+        self.assertIn("dayz-mcp setup --json", remedy)
+        self.assertIn("move", remedy.casefold())
+        self.assertFalse(setup_cmd._is_junction(bridge))
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(self.policy_path().read_bytes(), before_policy)
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_other_roots_and_other_projects_stay_as_they_were(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        code, second, _text = self.run_setup(self.policy_args("SecondMod", self.source_two))
+        self.assertEqual(code, 0, second)
+        item_b = self.copy_item("ItemB")
+        extra_root = self.base / "ExtraModRoot"
+        extra_root.mkdir()
+
+        def change(document: dict[str, object]) -> None:
+            first_project, second_project = document["projects"]
+            first_project["mod_roots"].append(
+                {"path": str(extra_root), "allow_root_junction": False}
+            )
+            first_project["default_base_mods"] = [str(self.item), str(extra_root)]
+            second_project["mod_roots"][1]["path"] = str(item_b)
+            second_project["mod_roots"].append(
+                {"path": str(extra_root), "allow_root_junction": False}
+            )
+            second_project["default_base_mods"] = [str(item_b), str(extra_root)]
+
+        self.edit_policy(change)
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        first_project, second_project = self.policy_document()["projects"]
+        self.assertEqual(
+            [entry["path"] for entry in first_project["mod_roots"]],
+            [str(self.user_base / "mods"), str(item_b), str(extra_root)],
+        )
+        self.assertEqual(
+            first_project["default_base_mods"], [str(item_b), str(extra_root)]
+        )
+        self.assertEqual(
+            [entry["path"] for entry in second_project["mod_roots"]],
+            [str(self.user_base / "mods"), str(item_b), str(extra_root)],
+        )
+        self.assertEqual(
+            second_project["default_base_mods"], [str(item_b), str(extra_root)]
+        )
+        self.assert_link_to(self.bridge_paths()[1], item_b)
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertEqual([entry.name for entry in extra_root.iterdir()], [])
+
+    @slow_test
+    def test_policy_of_a_project_with_another_mods_root_is_untouched(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        other_mods = self.base / "OtherModsRoot"
+        other_mods.mkdir()
+
+        def change(document: dict[str, object]) -> None:
+            project = document["projects"][0]
+            project["mods_root"] = str(other_mods)
+            project["mod_roots"][0]["path"] = str(other_mods)
+
+        self.edit_policy(change)
+        before = self.policy_path().read_bytes()
+        before_mtime = self.policy_path().stat().st_mtime_ns
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "existing")
+        self.assertNotIn("mod_folder", policy)
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertEqual(self.policy_path().stat().st_mtime_ns, before_mtime)
+        self.assert_link_to(self.bridge_paths()[1], self.item)
+
+    @slow_test
+    def test_new_policy_repoints_a_link_left_by_an_earlier_policy(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup([])
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        self.policy_path().unlink()
+        item_b = self.copy_item("ItemB")
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "written")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assert_link_to(self.bridge_paths()[1], item_b)
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(project["mod_roots"][1]["path"], str(item_b))
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_bridge_chain_into_the_project_source_is_still_refused(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        before_source = self.hashed_tree(self.source)
+        self.replace_bridge(self.source)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("mods_bridge_junction", policy["missing"])
+        self.assertNotIn("remedy", policy)
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assert_link_to(self.bridge_paths()[1], self.source)
+        self.assertEqual(self.hashed_tree(self.source), before_source)
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_bridge_looping_to_the_mods_root_is_blocked(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        self.assertTrue(setup_cmd._create_directory_link(bridge, mods_dir))
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["mods_bridge_junction"])
+        self.assertNotIn("remedy", policy)
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_missing_folder_in_policy_reports_the_project_and_remedy(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        code, second, _text = self.run_setup(self.policy_args("SecondMod", self.source_two))
+        self.assertEqual(code, 0, second)
+        extra_root = self.base / "ExtraRootMissing"
+        extra_root.mkdir()
+        extra_missions = self.base / "ExtraMissionsMissing"
+        extra_missions.mkdir()
+
+        def change(document: dict[str, object]) -> None:
+            second_project = document["projects"][1]
+            second_project["mod_roots"].append(
+                {"path": str(extra_root), "allow_root_junction": False}
+            )
+            second_project["mission_roots"].append(
+                {"path": str(extra_missions), "allow_root_junction": False}
+            )
+
+        self.edit_policy(change)
+        dev_root = self.user_base / "dayz-test-dev" / "SecondMod"
+        cases = (
+            ("default_source", self.source_two, None),
+            ("dev_root", dev_root, None),
+            ("mod_roots", extra_root, None),
+            ("mission_roots", extra_missions, None),
+        )
+        for kind, folder, _unused in cases:
+            with self.subTest(kind=kind):
+                backup = self.base / ("Backup" + kind)
+                shutil.move(str(folder), str(backup))
+                installs = len(self.install_calls)
+                code, payload, _text = self.run_setup([])
+                self.assertEqual(code, 0, payload)
+                obj = payload["dayz_test_run"]
+                self.assertEqual(obj["policy"]["state"], "existing")
+                self.assertFalse(obj["ready"])
+                launcher = obj["launcher"]
+                self.assertFalse(launcher["ok"])
+                self.assertEqual(launcher["error"], "python_launcher_folder_missing")
+                remedy = launcher["remedy"]
+                self.assertIsInstance(remedy, str)
+                self.assertIn("SecondMod", remedy)
+                self.assertIn(str(folder), remedy)
+                self.assertIn(str(self.policy_path()), remedy)
+                self.assertIn("put the folder back", remedy)
+                self.assertIn("take that project out", remedy)
+                self.assertIn("dayz-mcp setup --json", remedy)
+                self.assertEqual(len(self.install_calls), installs)
+                shutil.move(str(backup), str(folder))
+                code, payload, _text = self.run_setup([])
+                self.assertEqual(code, 0, payload)
+                obj = payload["dayz_test_run"]
+                self.assertTrue(obj["ready"], obj)
+                self.assertTrue(obj["launcher"]["ok"])
+                self.assertNotIn("error", obj["launcher"])
+
+    @slow_test
+    def test_a_hanging_policy_missing_check_is_bounded_and_reported(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup([])
+        self.assertEqual(code, 0, first)
+        installs = len(self.install_calls)
+        real_diag = setup_cmd._policy_missing_diag
+        real_folder = setup_cmd._policy_missing_folder
+
+        def slow(probe: Callable[[dict[str, object]], object]) -> Callable[[dict[str, object]], object]:
+            def waiting(policy: dict[str, object]) -> object:
+                time.sleep(2.0)
+                return probe(policy)
+
+            return waiting
+
+        for name, patched in (
+            ("_policy_missing_diag", slow(real_diag)),
+            ("_policy_missing_folder", slow(real_folder)),
+        ):
+            with self.subTest(probe=name):
+                with mock.patch.object(setup_cmd, name, patched):
+                    code, payload, _text = self.run_setup([], probe_timeout_s=1.0)
+                self.assertEqual(code, 0, payload)
+                obj = payload["dayz_test_run"]
+                self.assertFalse(obj["ready"])
+                self.assertIn("launcher", obj["missing"])
+                launcher = obj["launcher"]
+                self.assertEqual(launcher["kind"], "python")
+                self.assertFalse(launcher["ok"])
+                self.assertEqual(launcher["projects"], [])
+                self.assertEqual(launcher["error"], "probe_timeout")
+                self.assertIsInstance(launcher["remedy"], str)
+                self.assertTrue(launcher["remedy"].strip())
+                self.assertIn(launcher["remedy"], obj["next_steps"])
+        self.assertEqual(len(self.install_calls), installs)
+
+    @slow_test
+    def test_a_hanging_bridge_state_read_in_the_policy_write_is_bounded(self) -> None:
+        self.install_prerequisites()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        real_state = setup_cmd._bridge_link_state
+        calls = {"count": 0}
+
+        def hanging_state(mods_dir: Path, item_root: Path) -> dict[str, object]:
+            calls["count"] += 1
+            if calls["count"] >= 2:
+                release.wait(10)
+            return real_state(mods_dir, item_root)
+
+        started = time.monotonic()
+        with mock.patch.object(
+            setup_cmd, "_bridge_link_state", side_effect=hanging_state
+        ):
+            code, payload, _text = self.run_setup(
+                self.policy_args(), launcher_probe=True, probe_timeout_s=1.0
+            )
+        elapsed = time.monotonic() - started
+        release.set()
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy.get("error"), "probe_timeout")
+        self.assertEqual(policy.get("path"), str(self.policy_path()))
+        self.assertLess(elapsed, 8.0)
+        self.assertGreaterEqual(calls["count"], 2)
+        self.assertFalse(self.policy_path().exists())
+        self.assertFalse(os.path.lexists(str(self.state / "mods")))
+
+    @slow_test
+    def test_a_hanging_project_policy_check_is_bounded_and_reported(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup([])
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        other = self.base / "elsewhere" / "MyFirstMod"
+        other.mkdir(parents=True)
+        installs = len(self.install_calls)
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hanging(policy_path: str) -> bool:
+            release.wait(10)
+            return True
+
+        started = time.monotonic()
+        with mock.patch.object(
+            setup_cmd, "_installed_policy_valid", side_effect=hanging
+        ):
+            code, payload, _text = self.run_setup(
+                self.policy_args("MyFirstMod", other), probe_timeout_s=1.0
+            )
+        elapsed = time.monotonic() - started
+        release.set()
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "blocked")
+        self.assertEqual(obj["policy"]["missing"], ["project_source"])
+        launcher = obj["launcher"]
+        self.assertEqual(launcher["kind"], "python")
+        self.assertFalse(launcher["ok"])
+        self.assertEqual(launcher["error"], "probe_timeout")
+        self.assertEqual(launcher["projects"], [])
+        self.assertTrue(launcher["remedy"].strip())
+        self.assertIn(launcher["remedy"], obj["next_steps"])
+        self.assertLess(elapsed, 8.0)
+        self.assertEqual(len(self.install_calls), installs)
+        self.assertFalse(obj["ready"])
+
+    @slow_test
+    def test_deleted_link_with_a_good_policy_is_created(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        _mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        before = self.policy_path().read_bytes()
+        before_mtime = self.policy_path().stat().st_mtime_ns
+        code, payload, _text = self.run_setup(["--item", str(self.item)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "existing")
+        self.assertEqual(policy["mod_folder"], str(self.item))
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertEqual(self.policy_path().stat().st_mtime_ns, before_mtime)
+        self.assertFalse(self.previous_policy().exists())
+        self.assert_link_to(bridge, self.item)
+        self.assertTrue(obj["ready"])
+        self.assertTrue(obj["launcher"]["ok"])
+        self.assertEqual(len(self.install_calls), 2)
+
+    @slow_test
+    def test_deleted_link_with_an_old_policy_updates_policy_and_link(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        original = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        _mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assertEqual(self.previous_policy().read_bytes(), original)
+        self.assert_link_to(bridge, item_b)
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(project["mod_roots"][1]["path"], str(item_b))
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_deleted_mods_junction_is_recreated_without_touching_the_store(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        mods_dir, bridge = self.bridge_paths()
+        store = self.user_base / "mods-store"
+        sentinel = store / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        before_store = self.plain_tree(store)
+        before_policy = self.policy_path().read_bytes()
+        before_mtime = self.policy_path().stat().st_mtime_ns
+        os.rmdir(str(mods_dir))
+        self.assertFalse(os.path.lexists(str(mods_dir)))
+        code, payload, _text = self.run_setup(["--item", str(self.item)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "existing")
+        self.assertEqual(policy["mod_folder"], str(self.item))
+        self.assertTrue(setup_cmd._is_junction(mods_dir))
+        self.assert_link_to(bridge, self.item)
+        self.assertEqual(self.policy_path().read_bytes(), before_policy)
+        self.assertEqual(self.policy_path().stat().st_mtime_ns, before_mtime)
+        self.assertEqual(self.plain_tree(store), before_store)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_deleted_mods_junction_with_another_item_updates_policy_and_link(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        mods_dir, bridge = self.bridge_paths()
+        item_b = self.copy_item("ItemB")
+        os.rmdir(str(mods_dir))
+        self.assertFalse(os.path.lexists(str(mods_dir)))
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assertTrue(setup_cmd._is_junction(mods_dir))
+        self.assert_link_to(bridge, item_b)
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(project["mod_roots"][1]["path"], str(item_b))
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_a_cut_link_creation_is_healed_by_the_next_run(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        _mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        calls = {"count": 0}
+        real_create = setup_cmd._create_directory_link
+
+        def fail_first(link: Path, target: Path) -> bool:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return False
+            return real_create(link, target)
+
+        with mock.patch.object(
+            setup_cmd, "_create_directory_link", side_effect=fail_first
+        ):
+            code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertFalse(os.path.lexists(str(bridge)))
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assert_link_to(bridge, item_b)
+        self.assertEqual(
+            self.policy_document()["projects"][0]["mod_roots"][1]["path"],
+            str(item_b),
+        )
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_missing_link_with_removed_old_target_blocks_then_heals(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        moved = self.base / "ItemMoved"
+        shutil.move(str(self.item), str(moved))
+        _mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        before = self.policy_path().read_bytes()
+        with mock.patch.object(
+            setup_cmd,
+            "_replace_policy_with_previous",
+            return_value={
+                "state": "blocked",
+                "path": str(self.policy_path()),
+                "missing": ["policy_write"],
+            },
+        ):
+            code, payload, _text = self.run_setup(["--item", str(moved)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["policy_write"])
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertFalse(os.path.lexists(str(bridge)))
+        code, payload, _text = self.run_setup(["--item", str(moved)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(moved))
+        self.assert_link_to(bridge, moved)
+        self.assertEqual(
+            self.policy_document()["projects"][0]["mod_roots"][1]["path"],
+            str(moved),
+        )
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_a_user_root_before_the_old_one_is_kept_when_link_is_absent(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        user_root = self.base / "UserModRoot"
+        user_root.mkdir()
+        (user_root / "mine.txt").write_text("mine", encoding="utf-8")
+
+        def change(document: dict[str, object]) -> None:
+            project = document["projects"][0]
+            mods_entry = project["mod_roots"][0]
+            project["mod_roots"] = [
+                mods_entry,
+                {"path": str(user_root), "allow_root_junction": False},
+                {"path": str(self.item), "allow_root_junction": False},
+            ]
+            project["default_base_mods"] = [str(user_root), str(self.item)]
+
+        self.edit_policy(change)
+        _mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        before_user = self.plain_tree(user_root)
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(
+            [entry["path"] for entry in project["mod_roots"]],
+            [str(self.user_base / "mods"), str(user_root), str(item_b)],
+        )
+        self.assertEqual(
+            project["default_base_mods"], [str(user_root), str(item_b)]
+        )
+        self.assertEqual(self.plain_tree(user_root), before_user)
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assert_link_to(bridge, item_b)
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_an_unknown_old_root_does_not_turn_the_bridge_into_a_base_mod(self) -> None:
+        # default_base_mods is empty in a policy that setup wrote. The bridge
+        # there would keep @DayZ_MCP out of the default extra_mods, and every
+        # run would answer bridge_mod_missing.
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        gone = [self.base / "GoneRootOne", self.base / "GoneRootTwo"]
+
+        def change(document: dict[str, object]) -> None:
+            project = document["projects"][0]
+            project["mod_roots"] = [
+                project["mod_roots"][0],
+                *({"path": str(path), "allow_root_junction": False} for path in gone),
+            ]
+
+        self.edit_policy(change)
+        _mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "updated")
+        project = self.policy_document()["projects"][0]
+        self.assertIn(str(item_b), [entry["path"] for entry in project["mod_roots"]])
+        self.assertEqual(project["default_base_mods"], [])
+        self.assert_link_to(bridge, item_b)
+
+    @slow_test
+    def test_an_unknown_old_root_adds_the_new_root_and_keeps_the_others(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        first_root = self.base / "FirstUserModRoot"
+        second_root = self.base / "SecondUserModRoot"
+        first_root.mkdir()
+        second_root.mkdir()
+        (first_root / "one.txt").write_text("one", encoding="utf-8")
+        (second_root / "two.txt").write_text("two", encoding="utf-8")
+
+        def change(document: dict[str, object]) -> None:
+            project = document["projects"][0]
+            mods_entry = project["mod_roots"][0]
+            project["mod_roots"] = [
+                mods_entry,
+                {"path": str(first_root), "allow_root_junction": False},
+                {"path": str(second_root), "allow_root_junction": False},
+            ]
+            project["default_base_mods"] = [str(first_root), str(second_root)]
+
+        self.edit_policy(change)
+        _mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        before_first = self.plain_tree(first_root)
+        before_second = self.plain_tree(second_root)
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(
+            [entry["path"] for entry in project["mod_roots"]],
+            [
+                str(self.user_base / "mods"),
+                str(first_root),
+                str(second_root),
+                str(item_b),
+            ],
+        )
+        self.assertEqual(
+            project["default_base_mods"],
+            [str(first_root), str(second_root)],
+        )
+        self.assertEqual(self.plain_tree(first_root), before_first)
+        self.assertEqual(self.plain_tree(second_root), before_second)
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assert_link_to(bridge, item_b)
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_reconcile_policy_under_a_junction_alias_into_the_source_is_blocked(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        original = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        before_b = self.hashed_tree(item_b)
+        alias = self.base / "AliasToSource"
+        self.assertTrue(setup_cmd._create_directory_link(alias, self.source))
+        policy_in_source = self.source / "launcher-policy.json"
+        previous_in_source = self.source / "launcher-policy.json.previous"
+        alias_policy = alias / "launcher-policy.json"
+        cases = (
+            ("item_only", ["--item", str(item_b)]),
+            ("project_flags", self.policy_args() + ["--item", str(item_b)]),
+        )
+        for label, flags in cases:
+            with self.subTest(case=label):
+                policy_in_source.write_bytes(original)
+                if previous_in_source.exists():
+                    previous_in_source.unlink()
+                before_source = self.plain_tree(self.source)
+                with mock.patch.dict(
+                    os.environ, {"DAYZ_MCP_LAUNCHER_POLICY": str(alias_policy)}
+                ):
+                    code, payload, _text = self.run_setup(flags)
+                self.assertEqual(code, 0, payload)
+                policy = payload["dayz_test_run"]["policy"]
+                self.assertEqual(policy["state"], "blocked")
+                self.assertEqual(policy["missing"], ["policy_write"])
+                self.assertEqual(
+                    os.path.normcase(str(policy.get("blocked_path"))),
+                    os.path.normcase(str(alias)),
+                )
+                self.assertEqual(policy_in_source.read_bytes(), original)
+                self.assertFalse(previous_in_source.exists())
+                self.assertEqual(self.plain_tree(self.source), before_source)
+                self.assertEqual(self.hashed_tree(item_b), before_b)
+        policy_in_source.unlink()
+
+    @slow_test
+    def test_reconcile_policy_inside_the_new_item_folder_is_blocked(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        original = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        policy_in_item = item_b / "launcher-policy.json"
+        policy_in_item.write_bytes(original)
+        before_b = self.hashed_tree(item_b)
+        with mock.patch.dict(
+            os.environ, {"DAYZ_MCP_LAUNCHER_POLICY": str(policy_in_item)}
+        ):
+            code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["policy_write"])
+        self.assertEqual(policy_in_item.read_bytes(), original)
+        self.assertFalse((item_b / "launcher-policy.json.previous").exists())
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertEqual(self.policy_path().read_bytes(), original)
+
+    def _foreign_store_layout(self, dangling: bool) -> tuple[Path, Path]:
+        mods_dir, _bridge = self.bridge_paths()
+        store = self.user_base / "mods-store"
+        os.rmdir(str(mods_dir))
+        for entry in list(store.iterdir()):
+            if setup_cmd._is_junction(entry):
+                os.rmdir(str(entry))
+            else:
+                shutil.rmtree(entry)
+        os.rmdir(str(store))
+        item_a = self.copy_item("ItemA")
+        target = self.base / "OtherBridgeTarget"
+        target.mkdir()
+        foreign_bridge = item_a / "@DayZ_MCP"
+        self.assertTrue(setup_cmd._create_directory_link(foreign_bridge, target))
+        if dangling:
+            os.rmdir(str(target))
+        self.assertTrue(setup_cmd._create_directory_link(store, item_a))
+        self.assertTrue(setup_cmd._create_directory_link(mods_dir, store))
+        return foreign_bridge, store
+
+    def _assert_foreign_store_untouched(self, dangling: bool) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        before_policy = self.policy_path().read_bytes()
+        before_b = self.hashed_tree(item_b)
+        foreign_bridge, store = self._foreign_store_layout(dangling)
+        before_link = self.read_link_target(foreign_bridge)
+        before_item_a = self.plain_tree(foreign_bridge.parent)
+        foreign_info = os.lstat(foreign_bridge)
+        foreign_id = (foreign_info.st_dev, foreign_info.st_ino)
+        real_rmdir = os.rmdir
+        removed: list[tuple[int, int]] = []
+
+        def spy_rmdir(path: object) -> None:
+            try:
+                info = os.lstat(str(path))
+            except OSError:
+                info = None
+            if info is not None:
+                removed.append((info.st_dev, info.st_ino))
+            real_rmdir(str(path))
+
+        with mock.patch.object(os, "rmdir", side_effect=spy_rmdir):
+            code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["mods_store"])
+        self.assertEqual(
+            os.path.normcase(str(policy.get("blocked_path"))),
+            os.path.normcase(str(store)),
+        )
+        self.assertNotIn(foreign_id, removed)
+        self.assertTrue(os.path.lexists(str(foreign_bridge)))
+        self.assertEqual(self.read_link_target(foreign_bridge), before_link)
+        self.assertEqual(self.plain_tree(foreign_bridge.parent), before_item_a)
+        self.assertEqual(self.policy_path().read_bytes(), before_policy)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_reconcile_leaves_a_foreign_mods_store_untouched(self) -> None:
+        self._assert_foreign_store_untouched(dangling=False)
+
+    @slow_test
+    def test_reconcile_leaves_a_dangling_foreign_bridge_untouched(self) -> None:
+        self._assert_foreign_store_untouched(dangling=True)
+
+    @slow_test
+    def test_reconcile_with_a_deleted_mods_store_reports_the_mods_root(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before_policy = self.policy_path().read_bytes()
+        before_mtime = self.policy_path().stat().st_mtime_ns
+        store = self.user_base / "mods-store"
+        for entry in list(store.iterdir()):
+            if setup_cmd._is_junction(entry):
+                os.rmdir(str(entry))
+            else:
+                shutil.rmtree(entry)
+        os.rmdir(str(store))
+        mods_dir, bridge = self.bridge_paths()
+        self.assertTrue(os.path.lexists(str(mods_dir)))
+        self.assertFalse(os.path.lexists(str(bridge)))
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["mods_root_junction"])
+        self.assertNotIn("remedy", policy)
+        self.assertEqual(self.policy_path().read_bytes(), before_policy)
+        self.assertEqual(self.policy_path().stat().st_mtime_ns, before_mtime)
+        self.assertEqual(len(self.install_calls), 1)
+        self.assertFalse(obj["ready"])
+
+    @slow_test
+    def test_reconcile_with_a_real_mods_folder_reports_the_mods_root(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before_policy = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        before_b = self.hashed_tree(item_b)
+        mods_dir, _bridge = self.bridge_paths()
+        os.rmdir(str(mods_dir))
+        mods_dir.mkdir()
+        sentinel = mods_dir / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["mods_root_junction"])
+        self.assertNotIn("remedy", policy)
+        self.assertTrue(mods_dir.is_dir())
+        self.assertFalse(setup_cmd._is_junction(mods_dir))
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(self.policy_path().read_bytes(), before_policy)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertEqual(len(self.install_calls), 1)
+        self.assertFalse(obj["ready"])
+
+    @slow_test
+    def test_reconcile_update_reports_the_project(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assertEqual(
+            policy["project"], {"mod": "ExampleMod", "source": str(self.source)}
+        )
+
+    @slow_test
+    def test_reconcile_update_with_flags_reports_the_named_project(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        code, second, _text = self.run_setup(self.policy_args("SecondMod", self.source_two))
+        self.assertEqual(code, 0, second)
+        item_b = self.copy_item("ItemB")
+        code, payload, _text = self.run_setup(
+            self.policy_args("SecondMod", self.source_two) + ["--item", str(item_b)]
+        )
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(
+            policy["project"], {"mod": "SecondMod", "source": str(self.source_two)}
+        )
 
     @slow_test
     def test_registry_present_answers_and_writes_as_before(self) -> None:

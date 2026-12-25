@@ -429,7 +429,7 @@ Nota: el heartbeat de 45 s es cadencia de refresco, NO un TTL. 120 s es el TTL. 
 
 ## Managed lifecycle and administration
 
-For `dayz_test_run`, `build=false` never builds or repackages the PBO, including when `clean=true`. `clean` only passes `-clear` to AddonBuilder during an explicitly requested build; without a build it is accepted and ignored. `pack_only=true` still requires `build=true`, and `clean=true` also applies to that packaging build. A binarized build packs scripts, interface files (layouts, imagesets, styles, fonts), textures and materials, sounds, animation files, `.xml`, `.csv`, `.json`, `.txt` and `.html`, and leaves out the sources (`.png`, `.tga`, `.psd`, `.hpp`); `-packonly` packs everything. An explicit `source` requires `build=true`. `clean` alone does not conflict with a valid stop request or `project_mod_override`; an actual build still does.
+For `dayz_test_run`, `build=false` never builds or repackages the PBO, including when `clean=true`. `clean` only passes `-clear` to AddonBuilder during an explicitly requested build; without a build it is accepted and ignored. AddonBuilder keeps its working copy between builds; with `build=true` and `clean=false` the tool empties it by itself when it holds a script or a configuration the build would not write, and any other deleted or renamed file (a texture, a model, a sound) still needs `clean=true`. `pack_only=true` still requires `build=true`, and `clean=true` also applies to that packaging build. A binarized build on Windows packs the files of AddonBuilder's include list: scripts, interface files (layouts, imagesets, styles, fonts), textures and materials, sounds, animation files, particles (`.ptc`), `.bisurf`, `.ragdoll`, `.xob`, `.seq`, `.nm`, `.map`, `.xml`, `.csv`, `.json`, `.txt` and `.html`, and leaves out the sources (`.png`, `.tga`, `.psd`, `.hpp`); on Linux `dayzmake` packs with its own rules, and `-packonly` packs everything. A compiled launcher keeps the list it was built with until it is rebuilt. An explicit `source` requires `build=true`. `clean` alone does not conflict with a valid stop request or `project_mod_override`; an actual build still does. When the build fails, the answer stays `build_failed` and carries `build_errors` (the packer's error lines, `null` when no build report block came: the compiled launcher, or a call that did not build) and a `remediation` for the cause it saw in the log.
 
 `connect_host` and `mod_dir` are optional `dayz_test_run` arguments and request-v3 fields. `connect_host` sets the client `-connect=` address (IPv4, IPv6 including `[::1]`, or a short DNS name). When omitted, the worker uses `127.0.0.1`. A non-loopback host is allowed only with `mode=client`, which may then omit `run_id`; `mode=server` or `mode=all` with a remote host is `connect_host_requires_client`. In such a run the client's own machine drives only the client: `/status` publishes `remote_server: true` while that run is the only live one, `ready` then judges only the local client and never answers `server_poll_stale` or `no_run`, a command for the `server` peer is refused at once with `server_remote` (whose hint names the dayz-mcp of the other machine), and a server read answers `game_not_ready:reason=server_remote`. `dayz_test_run` also reports `mod_fingerprints`: one `{"mod", "pbos", "fingerprint"}` item per `-mod` folder in load order, the 16 hex digits of a SHA-256 over the name, size and last 21 bytes of each packed `.pbo`, null when a folder cannot be read, so both machines can compare them before a launch; both machines need copies of the same packed files, because packing the same source twice does not give the same bytes. `mod_dir` is an absolute isolated `@mod` folder loaded on `-mod=` instead of the implicit project folder. It requires `build=false` and is rejected when it is the Workshop, the project's `default_source`, or the original project folder under a sealed `mod_roots` entry (`mod_dir_is_original_project`, at parse). The MCP tool and the request parser in this tree accept both keys, but a `dayz-test-v1` launcher built before they were added rejects them with `unknown_key`. Using them end-to-end requires rebuilding that launcher from this tree (`tools/packaged-modules.lock.json` must already pin the parser and worker) and renewing the registry with `launcher_registry_update`. This repository does not install or replace a live launcher as part of this change.
 
@@ -569,11 +569,27 @@ and the same two policy documents, installed under
   project flags and no policy creates the starter mod `MyFirstMod` in
   `%USERPROFILE%\DayZ_MCP\projects\MyFirstMod`; with an existing valid policy
   adds an unknown project and keeps the previous file as
-  `launcher-policy.json.previous`), and calls `windows_launcher.install(policy)`
-  on every run whose policy is `written`, `updated` or `existing`, which also
+  `launcher-policy.json.previous`; when the mod folder it was given or found
+  differs from the one the link `mods\@DayZ_MCP` or `mod_roots` names, moves
+  both to the new folder, replacing the policy with the previous kept and
+  repointing a junction link), and calls `windows_launcher.install(policy)` on
+  every run whose policy is `written`, `updated` or `existing`, which also
   repairs a bundle an update of the package left stale. Its `dayz_test_run`
   report answers `ready`, `build_ready` and `launcher` (`kind`, `ok`,
-  `projects`, and `error` and `remedy` when it is not ok).
+  `projects`, and `error` and `remedy` when it is not ok; `detail` carries the
+  first line, at most 300 characters, of the installer error when `error` is
+  `python_launcher_install_failed`, and when that line is
+  `identity_open_failed:<path>` the remedy names the folder or file this
+  Windows user cannot open); on those folder moves `policy` carries `mod_folder` with
+  the new folder. Before calling the installer it checks the folders the
+  policy names (`default_source`, `dev_root`, `mod_roots`, `mission_roots`):
+  the first one not on disk answers
+  `python_launcher_folder_missing`, with a remedy naming the project, the
+  folder and the policy file. A policy that names a missing `DayZDiag_x64.exe`
+  answers `python_launcher_game_missing`, as before. An installed bundle with a
+  file open in another program answers `python_launcher_bundle_in_use`, with a
+  remedy to close the games (`dayz_test_stop`) and the MCP clients that use it,
+  then run `dayz-mcp setup --json` again.
 - **What it checks:** the bundle is verified again on every open, the same
   verification `_launcher_bundle_ready` uses; an existing policy is checked
   with the builder's own `validate_launcher_policy_source` and refused
@@ -586,9 +602,10 @@ and the same two policy documents, installed under
   when that verification fails, and says nothing when it passes.
 - **What it does not do:** it does not approve each program that a child
   loads; the compiled launcher's debugger gate does that and this one does not.
-  No real game has been started with it yet: the whole run of the installed
-  wheel has been tried with a small program in the place of DayZ, with and
-  without a build.
+  It has been started with the real game: DayZ 1.30.164484, server and client
+  on one Windows 11 PC, with the policy and the sample mod that `setup` writes,
+  once without a build and once with `build=true`. The rest has been tried with
+  a small program in the place of DayZ.
 
 ### Automatic renewal after a Steam update
 

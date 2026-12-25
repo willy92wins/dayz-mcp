@@ -12,6 +12,7 @@ import threading
 import time
 import types
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 from tests._tiers import slow_test
@@ -718,6 +719,128 @@ class SuperviseWorkerCancelMidReadTest(unittest.TestCase):
         finally:
             os.close(read)
             os.close(write)
+
+
+class _ScriptedWorker:
+    """A worker whose frames are already written and that accepts any reply."""
+
+    def __init__(self, output: bytes) -> None:
+        self.to_worker_read, self.to_worker_write = os.pipe()
+        self.from_worker_read, self.from_worker_write = os.pipe()
+        os.write(self.from_worker_write, output)
+        self.stdin = _FakeStream(self.to_worker_write)
+        self.stdout = _FakeStream(self.from_worker_read)
+        self.stderr = _FakeStream(-1)
+
+    def poll(self) -> int | None:
+        return 0
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+    def kill(self) -> None:
+        pass
+
+    def release(self) -> None:
+        for stream in (self.stdin, self.stdout):
+            stream.close()
+        for descriptor in (self.to_worker_read, self.from_worker_write):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
+class SuperviseWorkerCancelWithMessageTest(unittest.TestCase):
+    """A cancel that arrives with the message does not start its lifecycle child."""
+
+    RUN = "11111111-1111-4111-8111-111111111111"
+
+    def setUp(self) -> None:
+        if POSIX:
+            self.launcher = linux_launcher
+        else:
+            from dayz_mcp import linux_launcher as launcher
+
+            self.launcher = launcher
+
+    def test_a_cancel_that_arrives_with_the_start_command_does_not_start(self) -> None:
+        from dayz_mcp.native_broker_protocol import BrokerKind, encode_request
+
+        request = b"request"
+        start = encode_request(
+            BrokerKind.LIFECYCLE_CLI,
+            {
+                "command": "start",
+                "launch_operation_id": None,
+                "run_id": self.RUN,
+            },
+            stdin=b'{"action":"start"}',
+        )
+        terminal = b'{"ok":true,"cancelled":true}'
+        frames = (
+            struct.pack("<I", len(start)) + start
+            + struct.pack("<I", 4 + len(terminal)) + self.launcher._TERMINAL_MAGIC + terminal
+        )
+        worker = _ScriptedWorker(frames)
+        self.addCleanup(worker.release)
+        cancel = threading.Event()
+        started: list[str] = []
+        real_read_exact = self.launcher._read_exact
+        reads: list[int] = []
+
+        def read_exact(
+            descriptor: int,
+            size: int,
+            *,
+            deadline: Callable[[], float | None],
+            stop: Callable[[], bool],
+        ) -> bytes:
+            data = real_read_exact(descriptor, size, deadline=deadline, stop=stop)
+            reads.append(size)
+            if len(reads) == 2:
+                cancel.set()
+            return data
+
+        def run_lifecycle(*args: object) -> bytes:
+            started.append("start")
+            return b'{"ok":true}'
+
+        bundle = self.launcher.VerifiedLinuxBundle(
+            sealed_policies=(),
+            manifest_sha256="0" * 64,
+            app_sha256="0" * 64,
+            root=Path("/bundle"),
+        )
+        with (
+            patch.object(self.launcher.subprocess, "Popen", return_value=worker),
+            patch.object(self.launcher, "_read_exact", side_effect=read_exact),
+            patch.object(self.launcher, "_run_lifecycle_child", side_effect=run_lifecycle),
+            patch.object(
+                self.launcher.select,
+                "select",
+                side_effect=lambda readable, *args: (list(readable), [], []),
+            ),
+        ):
+            code = self.launcher._supervise_worker(
+                bundle,
+                canonical_request=request,
+                secrets_env={},
+                cancel_signal=cancel,
+                output_sink=None,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(started, [])
+        reply = bytearray()
+        while True:
+            chunk = os.read(worker.to_worker_read, 65536)
+            if not chunk:
+                break
+            reply.extend(chunk)
+        self.assertTrue(reply.startswith(request), bytes(reply))
+        body = bytes(reply[len(request) :])
+        size = struct.unpack("<I", body[:4])[0]
+        self.assertEqual(body[4 : 4 + size], self.launcher._BROKER_FAILURE)
 
 
 @slow_test

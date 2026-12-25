@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,6 +29,8 @@ from dayz_mcp.server_cli import (
     bind_instance_context,
     reset_instance_context_for_tests,
 )
+from tests import authority_owner_helpers
+from tests._tiers import slow_test
 from tests.dayz_test_tool_helpers import (
     RUN_ID,
     _Bundle,
@@ -500,17 +503,28 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(server_root.is_file())
         self.launch.assert_not_awaited()
 
-    def test_a_folder_that_is_ok_at_the_second_read_gives_no_remediation(self) -> None:
-        folder = self.root / "_server" / "profiles"
-        folder.mkdir(parents=True)
-        with patch.object(
-            dayz_test_tool, "_instance_folder_missing", return_value=str(folder)
-        ):
-            self.assertIsNone(
-                dayz_test_tool._instance_config_missing_remediation(
-                    self.policy, "server"
-                )
-            )
+    def test_a_bad_first_folder_still_advises_when_it_becomes_ok_later(self) -> None:
+        # Two bad folders: the old second read of the first folder could see
+        # it ok and answer None, dropping the advice for the folder after it.
+        policy = _policy(self.root)
+        self._role_roots()
+        server_leaf = self.root / "_server" / "profiles"
+        real_state = dayz_test_tool._profile_folder_state
+        reads: list[str] = []
+
+        def state(folder: str) -> tuple[str, str]:
+            reads.append(folder)
+            if folder == str(server_leaf) and reads.count(folder) > 1:
+                return "ok", ""
+            return real_state(folder)
+
+        with patch.object(dayz_test_tool, "_profile_folder_state", state):
+            text = dayz_test_tool._instance_config_missing_remediation(policy, "all")
+
+        self.assertIsNotNone(text)
+        self.assertIn(str(server_leaf), str(text))
+        self.assertIn("is missing", str(text))
+        self.assertEqual(reads.count(str(server_leaf)), 1)
 
     async def test_preflight_accepts_a_link_to_an_existing_folder(self) -> None:
         self._role_roots()
@@ -523,6 +537,105 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "succeeded")
         self.assertIsNone(result["remediation"])
         self.launch.assert_not_awaited()
+
+
+class ProfileFolderStateTest(unittest.TestCase):
+    """A folder that exists but cannot be looked at is unreadable, not missing."""
+
+    def setUp(self) -> None:
+        reset_instance_context_for_tests()
+        self.addCleanup(reset_instance_context_for_tests)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def test_a_stat_that_denies_access_is_unreadable(self) -> None:
+        folder = self.root / "_server" / "profiles"
+        folder.mkdir(parents=True)
+        real_stat = os.stat
+
+        def deny(path: object, *args: object, **kwargs: object) -> object:
+            if Path(str(path)) == folder:
+                raise PermissionError(13, "Access is denied", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        with patch.object(dayz_test_tool.os, "stat", deny):
+            state, detail = dayz_test_tool._profile_folder_state(str(folder))
+
+        self.assertEqual(state, "unreadable")
+        self.assertIn("Access is denied", detail)
+
+    def test_the_remediation_of_a_stat_that_denies_access_is_unreadable(self) -> None:
+        policy = _policy(self.root)
+        folder = self.root / "_server" / "profiles"
+        folder.mkdir(parents=True)
+        real_stat = os.stat
+
+        def deny(path: object, *args: object, **kwargs: object) -> object:
+            if Path(str(path)) == folder:
+                raise PermissionError(13, "Access is denied", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        with patch.object(dayz_test_tool.os, "stat", deny):
+            text = dayz_test_tool._instance_config_missing_remediation(
+                policy, "server"
+            )
+
+        self.assertIsNotNone(text)
+        self.assertIn("cannot be read", str(text))
+        self.assertIn(str(folder), str(text))
+        self.assertIn("Access is denied", str(text))
+
+    def test_a_folder_under_a_parent_that_cannot_be_listed_is_unreadable(
+        self,
+    ) -> None:
+        server_root = self.root / "_server"
+        server_root.mkdir()
+        folder = server_root / "profiles"
+        real_scandir = os.scandir
+
+        def deny(path: object) -> object:
+            if Path(str(path)) == server_root:
+                raise PermissionError(13, "Access is denied", str(path))
+            return real_scandir(path)  # type: ignore[arg-type]
+
+        with patch.object(dayz_test_tool.os, "scandir", deny):
+            state, detail = dayz_test_tool._profile_folder_state(str(folder))
+
+        self.assertEqual(state, "unreadable")
+        self.assertIn(str(server_root), detail)
+
+    @unittest.skipUnless(os.name == "nt", "real Windows permission list")
+    @slow_test
+    def test_a_real_denied_parent_folder_is_unreadable(self) -> None:
+        server_root = self.root / "_server"
+        authority_owner_helpers.create_directory_with_sddl(
+            server_root, "D:P(A;;FA;;;SY)"
+        )
+        self.addCleanup(
+            subprocess.run,
+            ["icacls", str(server_root), "/reset"],
+            capture_output=True,
+        )
+        try:
+            with os.scandir(server_root):
+                pass
+        except PermissionError:
+            pass
+        else:
+            self.skipTest("this account can still list the restricted folder")
+        folder = server_root / "profiles"
+        policy = _policy(self.root)
+
+        state, detail = dayz_test_tool._profile_folder_state(str(folder))
+        text = dayz_test_tool._instance_config_missing_remediation(policy, "server")
+
+        self.assertEqual(state, "unreadable")
+        self.assertIn(str(server_root), detail)
+        self.assertIsNotNone(text)
+        self.assertIn("cannot be read", str(text))
+        self.assertIn(str(server_root), str(text))
+        self.assertIn(str(folder), str(text))
 
 
 if __name__ == "__main__":
