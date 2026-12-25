@@ -796,15 +796,10 @@ class SourceFolderNameTest(unittest.TestCase):
 
     FOLDER = "C:\\Users\\me\\Mis mods\\mi-mod de prueba"
     MOD = "OtroMod"
-    SUBFOLDER = "C:\\Users\\me\\DayZ_MCP\\projects\\OtroMod\\scripts"
 
     def test_the_cause_is_in_the_closed_list(self) -> None:
         self.assertIn("source_folder_name", build_report.CAUSES)
         self.assertEqual(build_report.CAUSE_SOURCE_FOLDER_NAME, "source_folder_name")
-        self.assertIn("source_subfolder_name", build_report.CAUSES)
-        self.assertEqual(
-            build_report.CAUSE_SOURCE_SUBFOLDER_NAME, "source_subfolder_name"
-        )
 
     def test_the_report_names_the_folder_and_the_mod(self) -> None:
         report = build_report.source_folder_name_report(self.FOLDER, self.MOD)
@@ -825,61 +820,29 @@ class SourceFolderNameTest(unittest.TestCase):
         self.assertEqual(decoded.errors, report.errors)
         self.assertEqual(build_report.remediation(decoded), text)
 
-    def test_a_source_subfolder_gets_the_rename_and_source_remedy(self) -> None:
-        report = build_report.source_folder_name_report(
-            self.SUBFOLDER, self.MOD, subfolder=True
-        )
-        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_SUBFOLDER_NAME)
-        self.assertEqual(list(report.errors), [self.SUBFOLDER, self.MOD])
-        text = build_report.remediation(report)
-        new_folder = "C:\\Users\\me\\DayZ_MCP\\projects\\OtroMod\\OtroMod"
-        self.assertIn(self.SUBFOLDER, text)
-        self.assertIn(f'Rename the subfolder to "{self.MOD}"', text)
-        self.assertIn(f'source "{new_folder}"', text)
-        self.assertIn("repeat the call", text)
-        self.assertNotIn("dayz-mcp setup", text)
-        self.assertNotIn("--project-source", text)
-        decoded = _decode(build_report.encode(report))
-        self.assertEqual(decoded.cause, build_report.CAUSE_SOURCE_SUBFOLDER_NAME)
-        self.assertEqual(decoded.errors, report.errors)
-        self.assertEqual(build_report.remediation(decoded), text)
-
     def test_the_block_round_trips_and_fits_with_long_names(self) -> None:
         folder = "C:\\" + "\U0001f680" * 146 + "\\" + "x" * 146
         mod = "\U0001f680" * 300
-        for subfolder in (False, True):
-            with self.subTest(subfolder=subfolder):
-                report = build_report.source_folder_name_report(
-                    folder, mod, subfolder=subfolder
-                )
-                block = build_report.encode(report)
-                self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
-                decoded = _decode(block)
-                self.assertEqual(
-                    decoded.cause,
-                    build_report.CAUSE_SOURCE_SUBFOLDER_NAME
-                    if subfolder
-                    else build_report.CAUSE_SOURCE_FOLDER_NAME,
-                )
-                self.assertEqual(decoded.errors, (folder, mod))
+        report = build_report.source_folder_name_report(folder, mod)
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        decoded = _decode(block)
+        self.assertEqual(decoded.cause, build_report.CAUSE_SOURCE_FOLDER_NAME)
+        self.assertEqual(decoded.errors, (folder, mod))
 
     def test_a_cause_without_both_names_is_refused(self) -> None:
-        for cause in (
-            build_report.CAUSE_SOURCE_FOLDER_NAME,
-            build_report.CAUSE_SOURCE_SUBFOLDER_NAME,
-        ):
-            for errors in ([], [self.FOLDER], [self.FOLDER, self.MOD, "extra"]):
-                with self.subTest(cause=cause, errors=errors):
-                    value = {
-                        "cause": cause,
-                        "deadline_s": None,
-                        "errors": errors,
-                        "pbo": None,
-                    }
-                    block = build_report.MARK + build_report.canonical_json(value) + b"\n"
-                    rest, report = build_report.decode(block)
-                    self.assertEqual(rest, block)
-                    self.assertIsNone(report)
+        for errors in ([], [self.FOLDER], [self.FOLDER, self.MOD, "extra"]):
+            with self.subTest(errors=errors):
+                value = {
+                    "cause": "source_folder_name",
+                    "deadline_s": None,
+                    "errors": errors,
+                    "pbo": None,
+                }
+                block = build_report.MARK + build_report.canonical_json(value) + b"\n"
+                rest, report = build_report.decode(block)
+                self.assertEqual(rest, block)
+                self.assertIsNone(report)
 
 
 class FileLineCostTest(unittest.TestCase):
