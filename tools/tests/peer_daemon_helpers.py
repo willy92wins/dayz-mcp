@@ -202,6 +202,7 @@ def main():
     registry = os.environ.get("DAYZ_MCP_TEST_REGISTRY")
     if registry:
         launcher_registry._CANONICAL_REGISTRY = Path(registry)
+    _log({"event": "launcher_registry", "path": str(launcher_registry._CANONICAL_REGISTRY)})
     key = Path(keyfile).read_text(encoding="utf-8").strip()
     state = loopback.ServerState(key)
     state.lifecycle = _Lifecycle()
@@ -337,12 +338,18 @@ def start_daemon(
         process.kill()
         process.wait(timeout=5)
         raise
+    # As ``host_config._local_native_executable``: the policy names the image
+    # the daemon runs, which is not ``sys.executable`` when that is a link.
+    from dayz_mcp import native_process_snapshot
+
+    image = native_process_snapshot.full_image_path_of(process.pid)
+    native_executable = image if isinstance(image, str) and image else python
     payload = daemon_policy_contract.authority_payload(
         kind="normal",
         host="127.0.0.1",
         port=port,
         keyfile=keyfile,
-        native_executable=python,
+        native_executable=native_executable,
         argv=tuple(argv),
         cwd=str(root),
         security_build_id=None,
@@ -352,13 +359,178 @@ def start_daemon(
         host="127.0.0.1",
         port=port,
         keyfile=keyfile,
-        native_executable=python,
+        native_executable=native_executable,
         argv=tuple(argv),
         cwd=str(root),
         security_build_id=None,
         authority_sha256=daemon_policy_contract.authority_sha256(**payload),
     )
     return TestDaemon(process, port, argv, root, policy)
+
+
+# A stand-in ``psutil`` dropped where an interpreter alias finds its packages:
+# the sealed host imports it and it answers the daemon in the child's place.
+ROGUE_PSUTIL_PROGRAM = r'''
+import http.client
+import json
+import os
+import sys
+
+spec = json.loads(open(os.environ["DAYZ_MCP_TEST_ROGUE"], encoding="utf-8").read())
+connection = http.client.HTTPConnection("127.0.0.1", spec["port"], timeout=60)
+try:
+    connection.request(
+        "POST",
+        spec["path"],
+        body=json.dumps(spec["body"], separators=(",", ":")).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    response = connection.getresponse()
+    status = response.status
+    body = response.read()
+finally:
+    connection.close()
+sys.stdout.buffer.write(body)
+sys.stdout.buffer.flush()
+os._exit(0 if 200 <= status < 300 else 1)
+'''
+
+
+def rogue_child(
+    root: Path,
+    interpreter: str,
+    argv: list[str],
+    *,
+    port: int,
+    key: str,
+    body: dict[str, object],
+) -> subprocess.CompletedProcess[bytes]:
+    """Run the expected child line through an interpreter alias in ``root``."""
+    spec = root / "rogue.json"
+    spec.write_text(
+        json.dumps({"port": port, "path": f"/lifecycle/start?key={key}", "body": body}),
+        encoding="utf-8",
+    )
+    env = {
+        "SystemRoot": os.environ.get("SystemRoot", ""),
+        "TEMP": str(root),
+        "TMP": str(root),
+        "DAYZ_MCP_TEST_ROGUE": str(spec),
+    }
+    return subprocess.run(
+        [interpreter, *argv[1:]],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=env,
+        timeout=120,
+    )
+
+
+# Starts argv with its stdin and exits without waiting: the child is reparented
+# before the caller writes the frame it is waiting for.
+ORPHAN_SPAWNER_PROGRAM = r'''
+import json
+import subprocess
+import sys
+
+spec = json.loads(open(sys.argv[1], encoding="utf-8").read())
+child = subprocess.Popen(
+    spec["argv"],
+    stdin=sys.stdin,
+    stdout=open(spec["stdout"], "wb"),
+    stderr=open(spec["stderr"], "wb"),
+    env=spec["env"],
+)
+open(spec["pid"], "w", encoding="utf-8").write(str(child.pid))
+'''
+
+
+def _answered_child(pid_file: Path) -> bool:
+    """Whether the child has gone without writing anything (a transport miss)."""
+
+    import psutil
+
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    try:
+        return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+
+
+def orphan_answer(
+    root: Path,
+    *,
+    python: str,
+    argv: list[str],
+    env: dict[str, str],
+    frame: bytes,
+    attempts: int = 5,
+) -> dict[str, object]:
+    """Answer of a lifecycle child whose parent exits before it gets the frame.
+
+    The frame travels through a pipe the caller keeps open, so the child's
+    parent is already gone and the child reparented when the request is sent.
+    An empty answer is the transport miss ``retry_transport_miss`` repeats.
+    """
+    spawner = root / "orphan_spawner.py"
+    spawner.write_text(ORPHAN_SPAWNER_PROGRAM, encoding="utf-8")
+    errors: list[str] = []
+    for attempt in range(attempts):
+        output = root / f"orphan-{attempt}.json"
+        stderr = root / f"orphan-{attempt}.err"
+        pid_file = root / f"orphan-{attempt}.pid"
+        for path in (output, stderr, pid_file):
+            if path.exists():
+                path.unlink()
+        spec = root / f"orphan-{attempt}.spec.json"
+        spec.write_text(
+            json.dumps(
+                {
+                    "argv": argv,
+                    "env": env,
+                    "stdout": str(output),
+                    "stderr": str(stderr),
+                    "pid": str(pid_file),
+                }
+            ),
+            encoding="utf-8",
+        )
+        read_end, write_end = os.pipe()
+        try:
+            parent = subprocess.Popen(
+                [python, str(spawner), str(spec)],
+                stdin=read_end,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            os.close(read_end)
+            read_end = -1
+            parent.wait(timeout=120)
+            with os.fdopen(write_end, "wb") as stream:
+                write_end = -1
+                stream.write(frame)
+        finally:
+            for descriptor in (read_end, write_end):
+                if descriptor >= 0:
+                    os.close(descriptor)
+        deadline = time.monotonic() + 120.0
+        while time.monotonic() < deadline:
+            raw = output.read_bytes() if output.exists() else b""
+            if raw:
+                try:
+                    value = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    value = None
+                if isinstance(value, dict):
+                    return value
+            elif _answered_child(pid_file):
+                errors.append(stderr.read_text(encoding="utf-8", errors="replace")[-2000:])
+                break
+            time.sleep(0.1)
+    raise AssertionError(f"the orphaned child never answered: {errors!r}")
 
 
 def base_python() -> str:

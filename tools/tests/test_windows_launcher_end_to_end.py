@@ -239,6 +239,7 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
                 "DAYZ_MCP_TEST_LOG": str(self.daemon_log),
             },
             tools=TOOLS,
+            registry=str(self.launcher_registry),
         )
         self.addCleanup(self.daemon.stop)
         return self.daemon.policy
@@ -253,6 +254,17 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
         ]
 
     # ---------------------------------------------------------------- the run
+
+    def test_the_test_daemon_ignores_the_clone_launcher_registry(self) -> None:
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "dayz_mcp.key").write_text("test-key-123", encoding="utf-8")
+        self._start_daemon()
+        registries = [
+            entry["path"]
+            for entry in self._daemon_entries()
+            if entry.get("event") == "launcher_registry"
+        ]
+        self.assertEqual(registries, [str(self.launcher_registry)])
 
     def test_setup_then_a_real_dayz_test_run_builds_and_starts_the_server(self) -> None:
         report = self._run_setup()

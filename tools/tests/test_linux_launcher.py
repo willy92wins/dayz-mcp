@@ -744,7 +744,7 @@ class LinuxLauncherPeerTest(unittest.TestCase):
         cls.key = "peer-test-key"
         cls.daemon = peer_daemon_helpers.start_daemon(
             cls.root / "daemon",
-            python=peer_daemon_helpers.base_python(),
+            python=sys.executable,
             keyfile=str(cls.keyfile),
             env={
                 "PATH": os.environ.get("PATH", ""),
@@ -918,6 +918,54 @@ class LinuxLauncherPeerTest(unittest.TestCase):
             "reserve", peer_daemon_helpers.spawn_request(self.root, exe=retail)
         )
         self._assert_refused(done)
+
+    def test_a_symlinked_interpreter_alias_in_another_folder_is_refused(self) -> None:
+        argv = self._argv()
+        alias = self.root / "alias"
+        (alias / "bin").mkdir(parents=True, exist_ok=True)
+        link = alias / "bin" / "python"
+        if not link.is_symlink():
+            link.symlink_to(argv[0])
+        home = alias / "home"
+        home.mkdir(exist_ok=True)
+        (alias / "pyvenv.cfg").write_text(f"home = {home}\n", encoding="utf-8")
+        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site = alias / "lib" / version / "site-packages"
+        site.mkdir(parents=True, exist_ok=True)
+        (site / "psutil.py").write_text(
+            peer_daemon_helpers.ROGUE_PSUTIL_PROGRAM, encoding="utf-8"
+        )
+        done = peer_daemon_helpers.rogue_child(
+            alias,
+            str(link),
+            argv,
+            port=self.daemon.port,
+            key=self.key,
+            body={
+                "identity": self.identity.to_payload(),
+                "lease_token": "lease-token-for-test",
+                "request": peer_daemon_helpers.start_envelope(
+                    "reserve", peer_daemon_helpers.spawn_request(self.root)
+                ),
+            },
+        )
+        self._assert_refused(done)
+
+    def test_an_orphaned_lifecycle_child_is_refused(self) -> None:
+        answer = peer_daemon_helpers.orphan_answer(
+            self.root,
+            python=peer_daemon_helpers.base_python(),
+            argv=self._argv(),
+            env=self._child_env(),
+            frame=peer_daemon_helpers.start_frame(
+                peer_daemon_helpers.PEER_RUN,
+                peer_daemon_helpers.PEER_OPERATION,
+                peer_daemon_helpers.start_envelope(
+                    "reserve", peer_daemon_helpers.spawn_request(self.root)
+                ),
+            ),
+        )
+        self.assertEqual(answer, {"error": "sealed_launcher_required"})
 
     def test_only_the_compiled_caller_publishes_a_sealed_peer(self) -> None:
         from dayz_mcp import box_reserve

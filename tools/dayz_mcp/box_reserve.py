@@ -327,6 +327,14 @@ def _same_file(first: object, second: object) -> bool:
         return False
 
 
+def _same_path(first: object, second: object) -> bool:
+    """Two names for the same path; unlike ``samefile``, links are not followed."""
+
+    return os.path.normcase(os.path.normpath(str(first))) == os.path.normcase(
+        os.path.normpath(str(second))
+    )
+
+
 def _python_launcher_lifecycle() -> tuple[list[str], str] | None:
     """The installed Python launcher's lifecycle command line and app sha256.
 
@@ -347,8 +355,8 @@ def _python_launcher_lifecycle() -> tuple[list[str], str] | None:
             bundle.close()
     from dayz_mcp import linux_launcher
 
-    opened = linux_launcher.open_launcher()
-    bundle = linux_launcher.load_verified_bundle(opened)
+    with linux_launcher.open_launcher() as opened:
+        bundle = linux_launcher.load_verified_bundle(opened)
     try:
         return linux_launcher._host_argv(bundle, lifecycle=True), bundle.app_sha256
     finally:
@@ -392,12 +400,20 @@ def _python_launcher_peer_checked(connection: object) -> SealedCaller | bool:
     argv = child.cmdline()
     if len(argv) != len(expected) or argv[1:] != expected[1:]:
         return False
+    # samefile follows junctions and symlinks: an alias of the interpreter in
+    # another folder would read its own pyvenv.cfg before this host runs.
+    if not _same_path(argv[0], expected[0]):
+        return False
     image = child.exe()
-    if not _same_file(argv[0], expected[0]) or not _same_file(image, expected[0]):
+    if not _same_file(image, expected[0]):
         return False
     created = child.create_time()
     parent_created = parent.create_time()
     if parent_created > created:
+        return False
+    # The launcher runs in the interpreter that spawned this child. An orphan
+    # is reparented to init or a subreaper, one shared parent for them all.
+    if os.name != "nt" and not _same_file(parent.exe(), expected[0]):
         return False
     again = psutil.Process(pid)
     again_parent = again.parent()

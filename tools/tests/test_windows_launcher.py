@@ -1139,21 +1139,72 @@ class PythonLauncherPeerTest(unittest.TestCase):
         done = self._start("reserve", _peer_spawn(self.root, exe=retail))
         self._assert_refused(done)
 
+    def test_an_interpreter_alias_in_another_folder_is_refused(self) -> None:
+        argv = self._argv()
+        alias = self.root / "alias"
+        scripts = alias / "Scripts"
+        if not scripts.exists():
+            alias.mkdir()
+            subprocess.run(
+                [
+                    "cmd",
+                    "/c",
+                    "mklink",
+                    "/J",
+                    str(scripts),
+                    str(Path(argv[0]).resolve().parent),
+                ],
+                check=True,
+                capture_output=True,
+            )
+        home = alias / "home"
+        home.mkdir(exist_ok=True)
+        (home / "psutil.py").write_text(
+            peer_daemon_helpers.ROGUE_PSUTIL_PROGRAM, encoding="utf-8"
+        )
+        (alias / "pyvenv.cfg").write_text(f"home = {home}\n", encoding="utf-8")
+        done = peer_daemon_helpers.rogue_child(
+            alias,
+            str(scripts / "python.exe"),
+            argv,
+            port=self.daemon.port,
+            key=self.key,
+            body={
+                "identity": self.identity.to_payload(),
+                "lease_token": "lease-token-for-test",
+                "request": _peer_envelope("reserve", _peer_spawn(self.root)),
+            },
+        )
+        self._assert_refused(done)
+
     def test_a_present_launcher_registry_refuses_the_python_child(self) -> None:
-        states = {"broken_json": b"{broken", "directory": None}
-        for label, content in states.items():
+        states = {
+            "broken_json": lambda: self.registry.write_bytes(b"{broken"),
+            "directory": self.registry.mkdir,
+            # A junction to a folder that is not there: lexists still sees it.
+            "broken_link": lambda: subprocess.run(
+                [
+                    "cmd",
+                    "/c",
+                    "mklink",
+                    "/J",
+                    str(self.registry),
+                    str(self.root / "gone"),
+                ],
+                check=True,
+                capture_output=True,
+            ),
+        }
+        for label, create in states.items():
             with self.subTest(registry=label):
-                if content is None:
-                    self.registry.mkdir()
-                else:
-                    self.registry.write_bytes(content)
+                create()
                 try:
                     self._assert_refused(self._start("reserve"))
                 finally:
-                    if content is None:
-                        self.registry.rmdir()
-                    else:
+                    if label == "broken_json":
                         self.registry.unlink()
+                    else:
+                        os.rmdir(self.registry)
 
     def test_only_the_compiled_caller_publishes_a_sealed_peer(self) -> None:
         from dayz_mcp import box_reserve
