@@ -938,6 +938,22 @@ class LinuxLauncherPeerTest(unittest.TestCase):
                 finally:
                     box_reserve.reset_sealed_peer(token)
 
+    def test_a_connection_psutil_cannot_follow_is_refused(self) -> None:
+        from dayz_mcp import box_reserve
+
+        class Connection:
+            def getpeername(self) -> tuple[str, int]:
+                return ("127.0.0.1", 1)
+
+            def getsockname(self) -> tuple[str, int]:
+                return ("127.0.0.1", 2)
+
+        self.assertIs(box_reserve.production_peer_accreditor(Connection()), False)
+        self.assertIs(box_reserve.production_peer_accreditor(object()), False)
+        with patch.object(box_reserve, "_client_pid", return_value=0x7FFFFFFF):
+            self.assertIs(box_reserve.production_peer_accreditor(Connection()), False)
+            self.assertIs(box_reserve._python_launcher_peer(Connection()), False)
+
 
 if __name__ == "__main__":
     unittest.main()
