@@ -362,6 +362,16 @@ _RUNS_BACKUP_GATE_RUNNING_REMEDY = (
     "the daemon ends (it ends by itself some time after the last client and "
     "the last game), then run dayz-mcp setup --json again"
 )
+# Gate refusals that mean setup could not read some process on this machine.
+_RUNS_BACKUP_GATE_PROCESS_SCAN_REASONS = frozenset(
+    {"process_scan_incomplete", "process_scan_failed"}
+)
+_RUNS_BACKUP_GATE_PROCESS_SCAN_REMEDY = (
+    "setup could not read one of the Python or DayZ processes on this "
+    "machine, so it cannot tell whether dayz-mcp is open. Close the Python "
+    "programs and the DayZ servers that run as administrator or as a "
+    "service, or restart the computer, then run dayz-mcp setup --json again"
+)
 
 _PHASE_TWO_REMEDIES: dict[str, str] = {
     "registration_transaction_failed": (
@@ -866,12 +876,11 @@ _INSTANCE_REMEDIES: dict[str, str] = {
 
 
 def _phase_two_remedy(code: str, gate: object = None) -> str:
-    if (
-        code == "runs_backup_gate_failed"
-        and isinstance(gate, str)
-        and gate in _RUNS_BACKUP_GATE_RUNNING_REASONS
-    ):
-        return _RUNS_BACKUP_GATE_RUNNING_REMEDY
+    if code == "runs_backup_gate_failed" and isinstance(gate, str):
+        if gate in _RUNS_BACKUP_GATE_RUNNING_REASONS:
+            return _RUNS_BACKUP_GATE_RUNNING_REMEDY
+        if gate in _RUNS_BACKUP_GATE_PROCESS_SCAN_REASONS:
+            return _RUNS_BACKUP_GATE_PROCESS_SCAN_REMEDY
     remedy = _PHASE_TWO_REMEDIES.get(code)
     if remedy:
         return remedy
@@ -1139,6 +1148,30 @@ _PYTHON_LAUNCHER_INSTALL_REMEDY = (
     "run dayz-mcp setup --json again from a normal Windows terminal "
     "(cmd.exe or PowerShell)"
 )
+# A launcher failure whose folder this Windows user cannot open carries the
+# folder after this prefix (build_native_launcher._file_details).
+_LAUNCHER_IDENTITY_OPEN_FAILED = "identity_open_failed:"
+_PYTHON_LAUNCHER_DETAIL_MAX = 300
+
+
+def _python_launcher_install_detail(error: BaseException) -> str:
+    """The first line of an installer failure, short enough for the report."""
+    lines = str(error).splitlines()
+    return lines[0][:_PYTHON_LAUNCHER_DETAIL_MAX] if lines else ""
+
+
+def _python_launcher_install_remedy(detail: str) -> str:
+    if detail.startswith(_LAUNCHER_IDENTITY_OPEN_FAILED):
+        folder = detail[len(_LAUNCHER_IDENTITY_OPEN_FAILED):].strip()
+        if folder:
+            return (
+                f"this Windows user cannot open the folder {folder}: give that "
+                "user permission on it or remove it, then run dayz-mcp setup "
+                "--json again"
+            )
+    return _PYTHON_LAUNCHER_INSTALL_REMEDY
+
+
 _PYTHON_LAUNCHER_BUNDLE_IN_USE_REMEDY = (
     "a program has a file of the installed launcher bundle open; close the "
     "running games (dayz_test_stop) and the MCP clients that use it, then "
@@ -3529,12 +3562,14 @@ def _prepare_starter_project(
     # partial MyFirstMod folder that a later run would take as the user's.
     try:
         source_path.parent.mkdir(parents=True, exist_ok=True)
-        staging = Path(
-            tempfile.mkdtemp(
-                prefix="." + source_path.name + ".",
-                dir=str(source_path.parent),
-            )
+        # mkdtemp on Windows gives the folder a protected DACL of its own
+        # (SYSTEM, Administrators and the owner), and the rename keeps it:
+        # a starter mod made from an elevated terminal could not be opened by
+        # the user afterwards. os.mkdir without a mode lets it inherit.
+        staging = source_path.parent / (
+            "." + source_path.name + "." + secrets.token_hex(8)
         )
+        os.mkdir(staging)
     except OSError:
         return False
     try:
@@ -4356,6 +4391,7 @@ def _python_launcher_dayz_test_run_report(
                 policy_missing_folder = (str(folder[0]), str(folder[1]))
     install_result: object = None
     install_error: str | None = None
+    install_detail: str | None = None
     if (
         launcher_served
         and policy_missing_error is None
@@ -4371,6 +4407,7 @@ def _python_launcher_dayz_test_run_report(
                 install_error = _PYTHON_LAUNCHER_BUNDLE_IN_USE
             else:
                 install_error = _PYTHON_LAUNCHER_INSTALL_ERROR
+                install_detail = _python_launcher_install_detail(error)
     # The policy report and the install ran since the first deadline: the
     # launcher probe gets a fresh probe_timeout_s budget of its own.
     launcher_value: object = None
@@ -4405,6 +4442,8 @@ def _python_launcher_dayz_test_run_report(
         "ok": launcher_ok,
         "projects": projects,
     }
+    if install_error == _PYTHON_LAUNCHER_INSTALL_ERROR and install_detail is not None:
+        launcher_entry["detail"] = install_detail
     if not launcher_ok:
         if policy_missing_game is not None:
             launcher_entry["error"] = _PYTHON_LAUNCHER_GAME_MISSING
@@ -4428,7 +4467,7 @@ def _python_launcher_dayz_test_run_report(
             launcher_entry["remedy"] = (
                 _PYTHON_LAUNCHER_BUNDLE_IN_USE_REMEDY
                 if install_error == _PYTHON_LAUNCHER_BUNDLE_IN_USE
-                else _PYTHON_LAUNCHER_INSTALL_REMEDY
+                else _python_launcher_install_remedy(install_detail or "")
             )
         elif launcher_error is not None:
             launcher_entry["error"] = launcher_error

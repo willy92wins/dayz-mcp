@@ -576,10 +576,14 @@ and the same two policy documents, installed under
   every run whose policy is `written`, `updated` or `existing`, which also
   repairs a bundle an update of the package left stale. Its `dayz_test_run`
   report answers `ready`, `build_ready` and `launcher` (`kind`, `ok`,
-  `projects`, and `error` and `remedy` when it is not ok); on those folder
-  moves `policy` carries `mod_folder` with the new folder. Before calling the
-  installer it checks the folders the policy names (`default_source`,
-  `dev_root`, `mod_roots`, `mission_roots`): the first one not on disk answers
+  `projects`, and `error` and `remedy` when it is not ok; `detail` carries the
+  first line, at most 300 characters, of the installer error when `error` is
+  `python_launcher_install_failed`, and when that line is
+  `identity_open_failed:<folder>` the remedy names the folder this Windows
+  user cannot open); on those folder moves `policy` carries `mod_folder` with
+  the new folder. Before calling the installer it checks the folders the
+  policy names (`default_source`, `dev_root`, `mod_roots`, `mission_roots`):
+  the first one not on disk answers
   `python_launcher_folder_missing`, with a remedy naming the project, the
   folder and the policy file. A policy that names a missing `DayZDiag_x64.exe`
   answers `python_launcher_game_missing`, as before. An installed bundle with a

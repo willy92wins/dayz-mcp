@@ -5209,6 +5209,68 @@ class StopSettleWaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["remediation"], dayz_test_tool._STOP_SETTLE_REMEDIATION)
 
 
+def _grant_owner_full_control(path: str, sid: str) -> None:
+    """Give ``sid`` full control of ``path`` again, undoing a test's deny DACL."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.ULONG),
+    )
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = (
+        wintypes.BOOL
+    )
+    advapi32.GetSecurityDescriptorDacl.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.BOOL),
+    )
+    advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = (
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel32.LocalFree.argtypes = (wintypes.HLOCAL,)
+    descriptor = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        f"D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)",
+        1,
+        ctypes.byref(descriptor),
+        None,
+    ):
+        raise OSError(ctypes.get_last_error(), f"cannot build a DACL for {path}")
+    try:
+        present = wintypes.BOOL()
+        defaulted = wintypes.BOOL()
+        dacl = ctypes.c_void_p()
+        if not advapi32.GetSecurityDescriptorDacl(
+            descriptor,
+            ctypes.byref(present),
+            ctypes.byref(dacl),
+            ctypes.byref(defaulted),
+        ):
+            raise OSError(ctypes.get_last_error(), f"cannot read the DACL for {path}")
+        result = advapi32.SetNamedSecurityInfoW(
+            str(path), 1, 0x00000004, None, None, dacl, None
+        )
+        if result != 0:
+            raise OSError(result, f"cannot restore the DACL of {path}")
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
 class BadModAuthorityRemedyTest(unittest.IsolatedAsyncioTestCase):
     """Point 4: the Python launcher names the project folder that changed."""
 
@@ -5295,6 +5357,32 @@ class BadModAuthorityRemedyTest(unittest.IsolatedAsyncioTestCase):
             self._expected(
                 self.sealed.default_source.path,
                 "is not the one setup saw (it was moved, or made again)",
+            ),
+        )
+
+    def test_a_source_that_exists_and_cannot_be_opened_says_so(self) -> None:
+        if os.name != "nt":
+            self.skipTest("a folder this user cannot open needs Windows permissions")
+        from pathlib import Path
+
+        from dayz_mcp import host_config
+        from tests.authority_owner_helpers import create_directory_with_sddl
+
+        sid = host_config._windows_current_user_sid()
+        if not sid:
+            self.skipTest("this account has no readable user SID")
+        shutil.rmtree(self.source)
+        create_directory_with_sddl(
+            Path(self.source), f"O:{sid}D:P(A;OICI;FA;;;SY)"
+        )
+        self.addCleanup(_grant_owner_full_control, self.source, sid)
+        with self.assertRaises(PermissionError):
+            os.listdir(self.source)
+        self.assertEqual(
+            self._remedy(),
+            self._expected(
+                self.sealed.default_source.path,
+                "cannot be opened by this Windows user",
             ),
         )
 
