@@ -364,6 +364,14 @@ def _python_launcher_peer(connection: object) -> SealedCaller | bool:
     still only started by the compiled launcher.
     """
 
+    try:
+        return _python_launcher_peer_checked(connection)
+    except Exception:
+        # psutil may fail to read a process that exited meanwhile: refusal.
+        return False
+
+
+def _python_launcher_peer_checked(connection: object) -> SealedCaller | bool:
     import psutil
 
     if not callable(getattr(connection, "getpeername", None)):
