@@ -3529,12 +3529,14 @@ def _prepare_starter_project(
     # partial MyFirstMod folder that a later run would take as the user's.
     try:
         source_path.parent.mkdir(parents=True, exist_ok=True)
-        staging = Path(
-            tempfile.mkdtemp(
-                prefix="." + source_path.name + ".",
-                dir=str(source_path.parent),
-            )
+        # mkdtemp on Windows gives the folder a protected DACL of its own
+        # (SYSTEM, Administrators and the owner), and the rename keeps it:
+        # a starter mod made from an elevated terminal could not be opened by
+        # the user afterwards. os.mkdir without a mode lets it inherit.
+        staging = source_path.parent / (
+            "." + source_path.name + "." + secrets.token_hex(8)
         )
+        os.mkdir(staging)
     except OSError:
         return False
     try:

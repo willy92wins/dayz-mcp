@@ -170,6 +170,64 @@ class FakeRunner:
         raise AssertionError(f"unexpected runner command: {command!r}")
 
 
+def _dacl_sddl(path: Path) -> str:
+    """The DACL of ``path`` in SDDL, as Windows formats it."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.GetNamedSecurityInfoW.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    )
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = (
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.ULONG),
+    )
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = (
+        wintypes.BOOL
+    )
+    kernel32.LocalFree.argtypes = (wintypes.HLOCAL,)
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+    dacl_security_information = 0x00000004
+    descriptor = ctypes.c_void_p()
+    result = advapi32.GetNamedSecurityInfoW(
+        str(path),
+        1,  # SE_FILE_OBJECT
+        dacl_security_information,
+        None,
+        None,
+        None,
+        None,
+        ctypes.byref(descriptor),
+    )
+    if result != 0 or not descriptor.value:
+        raise OSError(result, f"cannot read the DACL of {path}")
+    try:
+        text = ctypes.c_void_p()
+        if not advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor, 1, dacl_security_information, ctypes.byref(text), None
+        ) or not text.value:
+            raise OSError(ctypes.get_last_error(), f"cannot format the DACL of {path}")
+        try:
+            return ctypes.wstring_at(text.value)
+        finally:
+            kernel32.LocalFree(text)
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
 @unittest.skipUnless(sys.platform == "win32", "requires Windows")
 class SetupDayzTestRunTest(unittest.TestCase):
     @classmethod
@@ -2599,6 +2657,29 @@ class PythonLauncherSetupTest(unittest.TestCase):
         # keeps `};`, which is what a new modder copies from here.
         self.assertTrue(script.endswith("\t}\n};\n"), script)
         self.assertEqual(script.count("};"), 1)
+
+    def test_starter_folder_and_files_inherit_the_permissions_of_a_plain_one(
+        self,
+    ) -> None:
+        from dayz_mcp import starter_project
+
+        projects = self.base / "inherited-projects"
+        projects.mkdir()
+        starter = projects / "MyFirstMod"
+        self.assertTrue(
+            setup_cmd._prepare_starter_project(
+                starter, starter_project.files("MyFirstMod")
+            )
+        )
+        plain_folder = projects / "plain-folder"
+        os.mkdir(plain_folder)
+        plain_file = projects / "plain-file.txt"
+        with open(plain_file, "wb") as handle:
+            handle.write(b"plain")
+        self.assertEqual(_dacl_sddl(starter), _dacl_sddl(plain_folder))
+        self.assertEqual(
+            _dacl_sddl(starter / "config.cpp"), _dacl_sddl(plain_file)
+        )
 
     # -- flagged project and policy updates -----------------------------------
 
