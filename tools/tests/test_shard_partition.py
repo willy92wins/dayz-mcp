@@ -1,4 +1,4 @@
-"""The four CI shards are a stable partition of the discovered suite.
+"""The CI shards are a stable partition of the discovered suite.
 
 Discovery here is the same call the runner uses, so load_tests is included.
 The test that walks the suite is @slow_test: the fast tier does not need to
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,21 @@ from tests import _shard
 from tests._tiers import slow_test
 
 _SHARD_FILE = Path(__file__).resolve().parent / "_shard.py"
+_WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "tests.yml"
+
+
+def _ci_shards() -> tuple[list[int], int]:
+    """The shard numbers in the matrix of tests.yml, and the total in its command."""
+    text = _WORKFLOW.read_text(encoding="utf-8")
+    matrix = re.findall(r"^ +shard: \[([\d, ]+)\]$", text, re.MULTILINE)
+    totals = re.findall(r'-m tests\._shard "\$\{\{ matrix\.shard \}\}/(\d+)"', text)
+    if len(matrix) != 1 or len(totals) != 1:
+        raise AssertionError(
+            f"tests.yml: expected one shard matrix and one shard command, found {matrix} and {totals}"
+        )
+    return [int(number) for number in matrix[0].split(",")], int(totals[0])
+
+
 _DRIVER = """\
 import importlib.util
 import sys
@@ -195,14 +211,23 @@ class ShardSpecTest(unittest.TestCase):
         self.assertIn("no tests", captured.getvalue())
 
 
+class CiShardsTest(unittest.TestCase):
+    def test_the_workflow_runs_every_shard(self) -> None:
+        shards, total = _ci_shards()
+        self.assertEqual(
+            shards, list(range(1, total + 1)), "a shard left out of the matrix never runs"
+        )
+
+
 class ShardPartitionTest(unittest.TestCase):
     @slow_test
-    def test_four_shards_partition_the_suite_and_stay_stable(self) -> None:
+    def test_the_ci_shards_partition_the_suite_and_stay_stable(self) -> None:
+        _, total = _ci_shards()
         suite = _shard.discover_suite()
         groups = _shard.groups_from_suite(suite)
-        first = _shard.assign_groups(groups, 4)
+        first = _shard.assign_groups(groups, total)
         second = _shard.assign_groups(
-            _shard.groups_from_suite(_shard.discover_suite()), 4
+            _shard.groups_from_suite(_shard.discover_suite()), total
         )
         first_names = [_shard.module_names(shard) for shard in first]
         second_names = [_shard.module_names(shard) for shard in second]
