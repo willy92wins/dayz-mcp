@@ -12,6 +12,8 @@ failure; its missing role root is.
 """
 from __future__ import annotations
 
+import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,7 +36,7 @@ from tests.dayz_test_tool_helpers import (
     no_server_boot_wait,
 )
 
-SETUP = "dayz-mcp setup --json"
+MKDIR = re.compile(r'mkdir\s+"([^"]+)"')
 
 
 def _policy(root: Path) -> dayz_test_request.RequestProjectPolicy:
@@ -164,7 +166,8 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["phase"], "validating")
         remediation = str(result["remediation"])
         self.assertIn(str(missing), remediation)
-        self.assertIn(SETUP, remediation)
+        self.assertIn(f'mkdir "{missing}"', remediation)
+        self.assertNotIn("dayz-mcp setup", remediation)
         self.assertNotIn("--instance", remediation)
         self.assertFalse(missing.exists(), "preflight created the folder")
         self.launch.assert_not_awaited()
@@ -177,7 +180,8 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "instance_config_missing")
         remediation = str(result["remediation"])
         self.assertIn(str(missing), remediation)
-        self.assertIn(SETUP, remediation)
+        self.assertIn(f'mkdir "{missing}"', remediation)
+        self.assertNotIn("dayz-mcp setup", remediation)
         self.assertFalse(missing.exists())
         self.launch.assert_not_awaited()
 
@@ -191,7 +195,8 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "instance_config_missing")
         remediation = str(result["remediation"])
         self.assertIn(str(missing), remediation)
-        self.assertIn(SETUP, remediation)
+        self.assertIn(f'mkdir "{missing}"', remediation)
+        self.assertNotIn("dayz-mcp setup", remediation)
         self.assertFalse(missing.exists())
         self.launch.assert_not_awaited()
 
@@ -237,7 +242,9 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "instance_config_missing")
         remediation = str(result["remediation"])
         self.assertIn(str(self.root / "_server"), remediation)
-        self.assertIn(f"{SETUP} --instance 130", remediation)
+        self.assertIn(f'mkdir "{self.root / "_server"}"', remediation)
+        self.assertNotIn("dayz-mcp setup", remediation)
+        self.assertNotIn("--instance", remediation)
         self.launch.assert_not_awaited()
 
     async def test_a_launch_failure_names_the_folder_and_the_same_text(self) -> None:
@@ -254,10 +261,11 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         )
         remediation = str(launched["remediation"])
         self.assertIn(str(missing), remediation)
-        self.assertIn(SETUP, remediation)
+        self.assertIn(f'mkdir "{missing}"', remediation)
+        self.assertNotIn("dayz-mcp setup", remediation)
         self.assertEqual(remediation, preflight["remediation"])
 
-    async def test_a_named_launch_failure_names_the_selector(self) -> None:
+    async def test_a_named_launch_failure_names_the_missing_folder(self) -> None:
         bind_instance_context("130", replace=True)
 
         result = await self.launch_failing("instance_config_missing")
@@ -265,7 +273,25 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "instance_config_missing")
         remediation = str(result["remediation"])
         self.assertIn(str(self.root / "_server"), remediation)
-        self.assertIn(f"{SETUP} --instance 130", remediation)
+        self.assertIn(f'mkdir "{self.root / "_server"}"', remediation)
+        self.assertNotIn("dayz-mcp setup", remediation)
+        self.assertNotIn("--instance", remediation)
+
+    async def test_the_remediation_command_creates_the_missing_folder(self) -> None:
+        # The command the agent is told to run has to work as printed:
+        # dayz-mcp setup exits early without writing once the policy exists.
+        (self.root / "_server").mkdir()
+        missing = self.root / "_server" / "profiles"
+
+        result = await self.run_tool("server", preflight=True)
+
+        remediation = str(result["remediation"])
+        match = MKDIR.search(remediation)
+        if match is None:
+            self.fail(f"no mkdir command in {remediation!r}")
+        self.assertFalse(missing.exists())
+        subprocess.run(match.group(0), shell=True, check=True)
+        self.assertTrue(missing.is_dir(), f"command did not create {missing}")
 
     async def test_another_cause_stays_without_a_remediation(self) -> None:
         self._role_roots()

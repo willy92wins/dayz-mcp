@@ -1418,16 +1418,9 @@ def _instance_config_missing_remediation(
     folder = _instance_folder_missing(policy, mode)
     if folder is None:
         return None
-    from dayz_mcp.instance_context import command_instance_selector
-    from dayz_mcp.server_cli import bound_instance_token
-
-    try:
-        selector = command_instance_selector(bound_instance_token())
-    except Exception:
-        selector = ""
     return (
-        f"The profile folder {folder} is missing: run "
-        f"dayz-mcp setup --json{selector} to create it, then run the test again."
+        f"The profile folder {folder} is missing: create it with "
+        f'mkdir "{folder}" and run the test again.'
     )
 
 
