@@ -852,7 +852,9 @@ class DesktopDoorLifecycleTest(_DoorCase):
         peer.send_bytes(bytes((desktop_door.CHANNEL_INPUT,)) + b"x" * (16 * 1024))
         time.sleep(1.0)
         self.assertEqual(self._stop_serve(serve), 0)
-        self.assertFalse(_pid_alive(pid), "serve left the child running")
+        _wait_until(
+            lambda: not _pid_alive(pid), timeout=5.0, message="serve left the child running"
+        )
 
     def test_child_that_leaves_a_process_holding_its_output_does_not_hold_connect(self) -> None:
         grandchild_pid = self.base / "grandchild.pid"
@@ -1077,7 +1079,7 @@ class DesktopDoorSessionCloseTest(_DoorCase):
             conn.send_calls, 1, "a frame was sent again after the first failed send"
         )
         self.assertTrue(marker.exists(), "the child did not end by itself")
-        self.assertFalse(_pid_alive(pid))
+        _wait_until(lambda: not _pid_alive(pid), timeout=5.0, message="the child is still running")
         self.assertLess(elapsed, CHILD_RETIRE_WAIT_S)
         self.assertTrue(conn.closed)
 

@@ -59,6 +59,23 @@ def _base_python() -> str:
     return getattr(sys, "_base_executable", "") or sys.executable
 
 
+def _running(pid: int) -> bool:
+    """Whether the process is still there after five seconds.
+
+    A killed process ends a moment after the call that kills it. On a busy
+    machine that is longer than the short waits these tests patch in.
+    """
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            running = psutil.Process(pid).is_running()
+        except psutil.NoSuchProcess:
+            running = False
+        if not running or time.monotonic() >= deadline:
+            return running
+        time.sleep(0.02)
+
+
 def _b16(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
 
@@ -117,7 +134,10 @@ def _command_line():
 
 
 def _write_json(path, value):
-    path.write_bytes(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    # A test polls for these files: it must never see one half written.
+    partial = path.with_suffix(".partial")
+    partial.write_bytes(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    os.replace(partial, path)
 
 
 def _observe(bundle, role, extra=None):
@@ -254,6 +274,14 @@ def _canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def _note(folder, name, value):
+    # A test polls for these files: it must never see one half written.
+    path = folder / ("%s-%d.json" % (name, os.getpid()))
+    partial = path.with_suffix(".partial")
+    partial.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
+    os.replace(partial, path)
+
+
 def main():
     here = Path(__file__).resolve().parent
     behavior = json.loads((here / "addon.json").read_text(encoding="utf-8"))
@@ -301,12 +329,8 @@ def main():
                 "path": include,
             }
     if temp is not None:
-        (temp / ("addon-observed-%d.json" % os.getpid())).write_text(
-            json.dumps(observed, sort_keys=True), encoding="utf-8"
-        )
-        (temp / ("addon-started-%d.json" % os.getpid())).write_text(
-            json.dumps({"pid": os.getpid(), "parent": os.getppid()}), encoding="utf-8"
-        )
+        _note(temp, "addon-observed", observed)
+        _note(temp, "addon-started", {"pid": os.getpid(), "parent": os.getppid()})
     if behavior.get("grandchild"):
         child = subprocess.Popen(
             [sys.executable, "-I", "-S", "-c", "import time; time.sleep(120)"],
@@ -315,9 +339,7 @@ def main():
             stderr=subprocess.DEVNULL,
         )
         if temp is not None:
-            (temp / ("grandchild-%d.json" % os.getpid())).write_text(
-                json.dumps({"pid": child.pid, "parent": os.getpid()}), encoding="utf-8"
-            )
+            _note(temp, "grandchild", {"pid": child.pid, "parent": os.getpid()})
     sleep = float(behavior.get("sleep", 0))
     if sleep:
         time.sleep(sleep)
@@ -1022,7 +1044,7 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.4)
         self.assertLess(elapsed, 10.0)
         [worker] = self._observations("worker")
-        self.assertFalse(psutil.pid_exists(worker["pid"]) and psutil.Process(worker["pid"]).is_running())
+        self.assertFalse(_running(worker["pid"]))
         self.assert_no_leftovers()
 
     def test_a_cancelled_coroutine_waits_for_the_cleanup(self) -> None:
@@ -1052,7 +1074,7 @@ class WindowsRelayTest(unittest.TestCase):
 
             asyncio.run(asyncio.wait_for(scenario(), 30.0))
         [worker] = self._observations("worker")
-        self.assertFalse(psutil.pid_exists(worker["pid"]) and psutil.Process(worker["pid"]).is_running())
+        self.assertFalse(_running(worker["pid"]))
         self.assert_no_leftovers()
 
     # ------------------------------------------------------------ worker failures
@@ -1220,7 +1242,7 @@ class WindowsRelayTest(unittest.TestCase):
         responses = self._responses()
         self.assertEqual(json.loads(responses[0]), {"error": "broker_child_failed", "ok": False})
         [child] = self._observations("lifecycle")
-        self.assertFalse(psutil.pid_exists(child["pid"]) and psutil.Process(child["pid"]).is_running())
+        self.assertFalse(_running(child["pid"]))
         self.assert_no_leftovers()
 
     # ------------------------------------------------------------ AddonBuilder
@@ -1610,9 +1632,7 @@ class WindowsRelayTest(unittest.TestCase):
             next(iter(self.build_temp.glob("grandchild-*.json"))).read_text(encoding="utf-8")
         )
         for pid in (started["pid"], grandchild["pid"]):
-            self.assertFalse(
-                psutil.pid_exists(pid) and psutil.Process(pid).is_running(), pid
-            )
+            self.assertFalse(_running(pid), pid)
         self.assert_no_leftovers()
 
     def test_build_lock_byte1_is_held_during_the_build_and_free_afterwards(self) -> None:
@@ -1770,11 +1790,7 @@ class WindowsRelayTest(unittest.TestCase):
             deadline = time.monotonic() + 10.0
             alive: list[int] = []
             while time.monotonic() < deadline:
-                alive = [
-                    pid
-                    for pid in pids.values()
-                    if psutil.pid_exists(pid) and psutil.Process(pid).is_running()
-                ]
+                alive = [pid for pid in pids.values() if _running(pid)]
                 if not alive:
                     break
                 time.sleep(0.05)
