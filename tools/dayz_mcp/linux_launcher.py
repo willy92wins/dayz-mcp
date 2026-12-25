@@ -50,6 +50,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from dayz_mcp import build_report
+
 LAUNCHER_ID = "dayz-test-v1"
 MANIFEST_NAME = "bundle-manifest.json"
 BUNDLE_FILES = ("app.pyz", "request-policy.json", "worker-runtime.json")
@@ -645,14 +647,56 @@ def _run_lifecycle_child(
     return raw
 
 
+def _build_failure_block(
+    response: bytes,
+    text: bytes,
+    text_seen: bool,
+    was_cancelled: bool,
+    payload: dict[str, object],
+    secrets: object,
+) -> bytes | None:
+    """The one build report block for a failed response, if it failed here."""
+    from dayz_mcp import linux_build
+
+    try:
+        value = json.loads(bytes(response).decode("utf-8"))
+    except (TypeError, ValueError, UnicodeDecodeError):
+        return None
+    if type(value) is not dict or value.get("ok") is not False:
+        return None
+    if was_cancelled:
+        return None  # a cancelled call stays as today: no text
+    if not text_seen:
+        return build_report.encode(build_report.timeout_report(linux_build.BUILD_DEADLINE_S))
+    if text.startswith(b"dayzmake"):
+        refusal = build_report.decode_text(text)
+        return build_report.encode(build_report.refused_report(refusal, secrets=secrets))
+    target = payload.get("target")
+    prefix = payload.get("prefix")
+    pbo = (
+        os.path.join(target, prefix + ".pbo")
+        if isinstance(target, str) and isinstance(prefix, str)
+        else None
+    )
+    report = build_report.dayzmake_report(text, pbo=pbo, secrets=secrets)
+    return build_report.encode(report)
+
+
 def run_addon_builder_holding_byte1(
     payload: dict[str, object],
     *,
     cancelled: Callable[[], bool],
     output_sink: Callable[[str, bytes], None] | None,
     runner: Callable[..., bytes] | None = None,
+    secrets: object = (),
 ) -> bytes:
-    """Hold build-lock byte 1 while AddonBuilder runs. Busy means no builder."""
+    """Hold build-lock byte 1 while AddonBuilder runs. Busy means no builder.
+
+    The sealed ``linux_build`` keeps sending the builder's text on the stderr
+    channel (its module set is pinned by the Linux lock and cannot import
+    ``build_report``); here that text becomes the one build report block the
+    tool understands.
+    """
 
     from pathlib import Path
 
@@ -670,7 +714,24 @@ def run_addon_builder_holding_byte1(
             return b'{"ok":false,"error":"build_lock_byte1_busy"}'
     try:
         build = runner or linux_build.run_addon_builder
-        return build(payload, cancelled=cancelled, output_sink=output_sink)
+        if output_sink is None:
+            return build(payload, cancelled=cancelled, output_sink=None)
+        collected = bytearray()
+        seen = [False]
+
+        def collect(channel: str, chunk: bytes) -> None:
+            if channel != "stderr" or type(chunk) is not bytes:
+                return
+            seen[0] = True
+            collected.extend(chunk)
+
+        response = build(payload, cancelled=cancelled, output_sink=collect)
+        block = _build_failure_block(
+            response, bytes(collected), seen[0], cancelled(), payload, secrets
+        )
+        if block is not None:
+            output_sink("stderr", block)
+        return response
     finally:
         if held:
             release_supervisor_byte(held)
@@ -712,6 +773,11 @@ def _supervise_worker(
 
         stderr_thread = threading.Thread(target=drain_stderr, name="dayz-linux-worker-stderr", daemon=True)
         stderr_thread.start()
+        build_secrets = tuple(
+            value
+            for key, value in secrets_env.items()
+            if key in ("DAYZ_MCP_LEASE_TOKEN", "DAYZ_MCP_CLIENT_ID_JSON") and value
+        )
 
         to_worker = worker.stdin.fileno()
         from_worker = worker.stdout.fileno()
@@ -765,6 +831,7 @@ def _supervise_worker(
                             addon_payload,
                             cancelled=cancel_signal.is_set,
                             output_sink=output_sink,
+                            secrets=build_secrets,
                         )
             except Exception:
                 response = _BROKER_FAILURE

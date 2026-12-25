@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Protocol, cast
 
 from dayz_mcp import (
+    build_report,
     dayz_test_attestation,
     dayz_test_modes,
     dayz_test_request,
@@ -2792,6 +2793,7 @@ def _compact_result(
     project_mod_replaced: bool = False,
     client_exit: dict[str, object] | None = None,
     mod_fingerprints: list[dict[str, object]] | None = None,
+    build_errors: list[str] | None = None,
 ) -> dict[str, object]:
     projection = readiness or _NULL_READINESS
     startup = _steam_prep_token(steam_startup)
@@ -2887,6 +2889,9 @@ def _compact_result(
         # #578: a report of the packed files each -mod folder loads. null
         # when the folders cannot be resolved, in a refusal and in a failure.
         "mod_fingerprints": mod_fingerprints,
+        # The packer's errors when the Python launcher's relay sent a build
+        # report block and the terminal said build_failed; null otherwise.
+        "build_errors": list(build_errors) if build_errors is not None else None,
     }
     if terminal.attestation is not None:
         result["attestation"] = terminal.attestation
@@ -3197,7 +3202,14 @@ async def _execute_request(
     finally:
         runtime.pending_start_ticket = None
     await report("finalizing", None)
-    terminal = parse_worker_terminal(bytes(stdout), bytes(stderr), exit_code)
+    # The relay's build report travels on stderr; it is taken out here so the
+    # terminal rule judges the worker's own stderr exactly as before. Any other
+    # byte, and a cut, repeated or malformed block, leaves stderr untouched.
+    stderr_rest, failure = build_report.decode(bytes(stderr))
+    terminal = parse_worker_terminal(bytes(stdout), stderr_rest, exit_code)
+    if failure is not None and (terminal.ok or terminal.error_code != "build_failed"):
+        _fail("terminal_invalid")
+    build_errors = list(failure.errors) if failure is not None else None
     _validate_terminal_context(
         terminal, preflight=preflight, expected_run_id=expected_run_id
     )
@@ -3499,8 +3511,11 @@ async def _execute_request(
             if terminal.error_code == SERVER_START_HUNG
             else _NAMESPACE_SOURCE_MISMATCH_REMEDIATION
             if terminal.error_code == _NAMESPACE_SOURCE_MISMATCH
+            else build_report.remediation(failure)
+            if failure is not None and not terminal.ok
             else None
         ),
+        build_errors=build_errors,
         client_terminated=client_terminated,
         client_relaunched=client_relaunched,
         client_replace_reason=None if replacement is None else replacement.reason,

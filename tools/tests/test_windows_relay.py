@@ -1300,6 +1300,13 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertEqual(len(lines), 1, stderr)
         self.assertIn("DayZ Tools", lines[0])
         self.assertIn("DAYZ_TOOLS_PATH", lines[0])
+        from dayz_mcp import build_report
+
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_ADDON_BUILDER_MISSING)
+        self.assertIn("DAYZ_TOOLS_PATH", build_report.remediation(report))
         self.assertEqual(self._addon_observations(), [])
         self.assert_no_leftovers()
 
@@ -1335,7 +1342,15 @@ class WindowsRelayTest(unittest.TestCase):
             json.loads(self._responses()[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
         )
         stderr = b"".join(chunk for channel, chunk in outputs if channel == "stderr")
-        self.assertIn(b"ADDON_OUTPUT_MARKER", stderr)
+        from dayz_mcp import build_report
+
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(report.errors, ())
+        self.assertEqual(build_report.remediation(report), build_report.PACKER_FAILED_REMEDIATION)
+        self.assertNotIn(b"ADDON_OUTPUT_MARKER", stderr)
         self.assert_no_leftovers()
         for path in self.build_temp.glob("addon-*.json"):
             path.unlink()
@@ -1387,8 +1402,160 @@ class WindowsRelayTest(unittest.TestCase):
             json.loads(self._responses()[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
         )
         stderr = b"".join(chunk for channel, chunk in outputs if channel == "stderr")
-        self.assertEqual(len(stderr), 8192)
-        self.assertTrue(stderr.endswith(b"TAIL_MARKER"))
+        from dayz_mcp import build_report
+
+        self.assertLessEqual(len(stderr), build_report.MAX_BLOCK_BYTES)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertNotIn(b"AAAA", stderr)
+        self.assertNotIn(b"TAIL_MARKER", stderr)
+
+    def _launch_addon_with_output(
+        self, *, terminal_body: dict[str, object] | None = None
+    ) -> tuple[int, list[tuple[str, bytes]], list[str]]:
+        outputs: list[tuple[str, bytes]] = []
+        frame = self.addon_frame()
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(frame)},
+                    {"op": "terminal", "body": terminal_body or {"ok": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        self.install_fake_dayz_tools()
+        code = self.launch(
+            request=self.bootstrap({"build": True}),
+            build=(str(self.target), str(self.build_temp)),
+            output_sink=lambda channel, chunk: outputs.append((channel, chunk)),
+        )
+        return code, outputs, self._responses()
+
+    @staticmethod
+    def _stderr_of(outputs: list[tuple[str, bytes]]) -> bytes:
+        return b"".join(chunk for channel, chunk in outputs if channel == "stderr")
+
+    def test_addon_builder_broken_config_becomes_a_build_report_block(self) -> None:
+        from dayz_mcp import build_report
+
+        log = (
+            "[2026-12-25 08:46:24,770] [INFO ]:  - Converting cfg \"C:\\dev\\MyMod\\config.cpp\"\n"
+            "[2026-12-25 08:46:24,798] [ERROR]: CfgConvert returned error. Canceling... [result]=1\n"
+            "[2026-12-25 08:46:24,798] [ERROR]: Process ended with non-zero code. Exit code: 1\n"
+            "log4net:WARN Exception while rendering format [!> File C:\\dev\\MyMod\\config.cpp, line 32]\n"
+            "[2026-12-25 08:46:24,799] [ERROR]: <log4net.Error>Exception during StringFormat: "
+            "Error in the application. <format>!> File C:\\dev\\MyMod\\config.cpp, line 32: "
+            "'/Rota.': '{' encountered instead of '='</format><args>{}</args></log4net.Error>\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> Config : some input after EndOfFile.\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> Error reading config file 'C:\\dev\\MyMod\\config.cpp'\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> \n"
+            "[2026-12-25 08:46:24,805] [ERROR]: Build failed\n"
+        )
+        # The stand-in exits 0 and writes no .pbo, as AddonBuilder does on failure.
+        self.prepare_addon_build(behavior={"pbo": "unchanged", "output": log})
+        code, outputs, responses = self._launch_addon_with_output(terminal_body={"ok": False})
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        stderr = self._stderr_of(outputs)
+        self.assertLessEqual(len(stderr), build_report.MAX_BLOCK_BYTES)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_ERROR)
+        self.assertEqual(
+            list(report.errors),
+            [
+                "File C:\\dev\\MyMod\\config.cpp, line 32: '/Rota.': '{' encountered instead of '='",
+                "Config : some input after EndOfFile.",
+                "Error reading config file 'C:\\dev\\MyMod\\config.cpp'",
+            ],
+        )
+        self.assertIn("config.cpp", build_report.remediation(report))
+        self.assertIn("line 32", build_report.remediation(report))
+        self.assert_no_leftovers()
+
+    def test_addon_builder_leaving_the_old_pbo_names_the_pbo_to_stop(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "unchanged"})
+        pbo = self.target / "Test.pbo"
+        pbo.write_bytes(b"EXISTING-PBO")
+        log = (
+            "[2026-12-25 08:46:23,939] [INFO ]: Packing \"C:\\dev\\MyMod\\temp\\mymod\"...\n"
+            "[2026-12-25 08:46:23,983] [INFO ]: Done.\n"
+            "[2026-12-25 08:46:23,983] [INFO ]: Copying PBO. "
+            f"[source]=C:\\dev\\MyMod\\temp\\Test.pbo, [dest]={pbo}\n"
+            "[2026-12-25 08:46:23,987] [ERROR]: Build failed\n"
+        )
+        settings = json.dumps(
+            {"pbo": "unchanged", "pbo_name": "Test", "output": log}
+        )
+        (self.source / "addon.json").write_text(settings, encoding="utf-8")
+        code, outputs, responses = self._launch_addon_with_output(terminal_body={"ok": False})
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        self.assertEqual(pbo.read_bytes(), b"EXISTING-PBO")
+        stderr = self._stderr_of(outputs)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertEqual(report.pbo, str(pbo))
+        self.assertIn("dayz_test_stop", build_report.remediation(report))
+        self.assertIn(str(pbo), build_report.remediation(report))
+        pbo.unlink()
+        self.assert_no_leftovers()
+
+    def test_addon_builder_deadline_becomes_a_timeout_block(self) -> None:
+        from dayz_mcp import build_report, linux_build
+
+        self.prepare_addon_build(behavior={"pbo": "create", "sleep": 30})
+        with patch.object(linux_build, "BUILD_DEADLINE_S", 0.6):
+            code, outputs, responses = self._launch_addon_with_output(
+                terminal_body={"ok": False}
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        stderr = self._stderr_of(outputs)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_BUILD_TIMEOUT)
+        self.assertEqual(report.deadline_s, 0.6)
+        self.assertEqual(report.errors, ())
+        self.assertIn("0.6", build_report.remediation(report))
+        self.assert_no_leftovers()
+
+    def test_the_build_report_never_carries_the_lease_token_or_the_identity(self) -> None:
+        from dayz_mcp import build_report
+
+        log = (
+            f"[2026-12-25 00:00:00,000] [ERROR]: !> bad build for {LEASE} and {IDENTITY}\n"
+            f"[2026-12-25 00:00:00,001] [ERROR]: !> again {IDENTITY}\n"
+        )
+        self.prepare_addon_build(behavior={"pbo": "unchanged", "output": log})
+        code, outputs, responses = self._launch_addon_with_output(terminal_body={"ok": False})
+        self.assertEqual(code, 0)
+        stderr = self._stderr_of(outputs)
+        self.assertNotIn(LEASE.encode("utf-8"), stderr)
+        self.assertNotIn(IDENTITY.encode("utf-8"), stderr)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        for field in (*report.errors, build_report.remediation(report), report.pbo or ""):
+            self.assertNotIn(LEASE, field)
+            self.assertNotIn(IDENTITY, field)
+        self.assertIn("[REDACTED]", report.errors[0])
+        self.assert_no_leftovers()
 
     def test_addon_builder_cancel_in_the_middle_kills_the_builder(self) -> None:
         self.prepare_addon_build(behavior={"pbo": "create", "sleep": 30, "grandchild": True})

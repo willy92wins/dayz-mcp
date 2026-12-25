@@ -1,0 +1,472 @@
+"""One block on stderr that carries a failed build's errors, not its log.
+
+AddonBuilder writes a long log and exits with code 0 even when it fails; the
+relay knows the build failed because the ``.pbo`` did not change, and the
+worker's terminal then says ``build_failed``.  The packer's text cannot travel
+on stderr as it is, because any stderr byte makes the worker's terminal
+invalid, so this module turns the log into one block: a fixed mark, canonical
+JSON and an end of line, at most ``MAX_BLOCK_BYTES`` bytes, which always fits
+in the 4,096 the tool keeps.  ``decode`` is its other half: it takes the block
+out of stderr and leaves every other byte for the terminal rule.
+
+The block carries the errors only: the ``[ERROR]`` lines of AddonBuilder, or
+the last non-empty lines of dayzmake.  ``cause`` names what the log itself
+shows, and ``remediation`` is the sentence the tool publishes for it.
+"""
+
+from __future__ import annotations
+
+import json
+import locale
+import math
+import ntpath
+import re
+import unicodedata
+from dataclasses import dataclass
+
+# A fixed mark no packer line can start with; the tool looks for it first.
+MARK = b"DAYZ_MCP_BUILD_REPORT_V1 "
+MAX_BLOCK_BYTES = 3000
+MAX_ERRORS = 12
+MAX_LINE_CHARS = 300
+MAX_DEADLINE_S = 1e9
+
+CAUSE_SOURCE_ERROR = "source_error"
+CAUSE_PBO_COPY_CODEPAGE = "pbo_copy_codepage"
+CAUSE_PBO_COPY_LOCKED = "pbo_copy_locked"
+CAUSE_ADDON_BUILDER_MISSING = "addon_builder_missing"
+CAUSE_DAYZMAKE_REFUSED = "dayzmake_refused"
+CAUSE_BUILD_TIMEOUT = "build_timeout"
+CAUSE_PACKER_FAILED = "packer_failed"
+CAUSES = frozenset(
+    {
+        CAUSE_SOURCE_ERROR,
+        CAUSE_PBO_COPY_CODEPAGE,
+        CAUSE_PBO_COPY_LOCKED,
+        CAUSE_ADDON_BUILDER_MISSING,
+        CAUSE_DAYZMAKE_REFUSED,
+        CAUSE_BUILD_TIMEOUT,
+        CAUSE_PACKER_FAILED,
+    }
+)
+
+PACKER_FAILED_REMEDIATION = (
+    "AddonBuilder (dayzmake) could not pack this mod; its errors are in build_errors"
+)
+REDACTED = "[REDACTED]"
+_BLOCK_KEYS = frozenset({"cause", "deadline_s", "errors", "pbo"})
+
+_ERROR_LINE = re.compile(r"^(?:\[[^\]\r\n]*\]\s*)?\[ERROR\]\s*:\s?(.*)$")
+_LOG4NET_FORMAT = re.compile(r"<format>(.*?)</format>", re.S)
+_MARK_PREFIX = re.compile(r"^\s*!>\s?")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_BUILD_FAILED = re.compile(r"\[ERROR\]\s*:\s*(?:!>\s*)?Build failed\s*$")
+_PBO_DEST = re.compile(r"\[dest\]=(.+)$")
+_FILE_LINE = re.compile(r"(?P<path>[^\r\n]+?)\s*,?\s+line\s+(?P<line>\d+)\b", re.I)
+_PATH_TOKEN = re.compile(r"[^\s\"'<>|,]+?\.[A-Za-z0-9]{1,8}\b")
+_LINE_NUMBER = re.compile(r"\bline\s+(?P<line>\d+)\b", re.I)
+_LEADING_PATH_WORDS = re.compile(r"^(?:file|in|at)\s+", re.I)
+
+
+@dataclass(frozen=True, slots=True)
+class BuildReport:
+    cause: str
+    errors: tuple[str, ...] = ()
+    pbo: str | None = None
+    deadline_s: float | None = None
+
+
+def canonical_json(value: object) -> bytes:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+# ---------------------------------------------------------------- decoding text
+
+
+def decode_text(raw: bytes) -> str:
+    """UTF-8, else the code page of this PC; never a raised UnicodeError."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        code_page = locale.getpreferredencoding(False) or "utf-8"
+        try:
+            text = raw.decode(code_page, "replace")
+        except LookupError:
+            text = raw.decode("utf-8", "replace")
+    return text[1:] if text.startswith("\ufeff") else text
+
+
+def _lines(text: str) -> list[str]:
+    return [line.rstrip("\r") for line in text.split("\n")]
+
+
+def _clean(text: str) -> str:
+    return _CONTROL.sub(" ", text).strip()
+
+
+def _redact(text: str, secrets: tuple[str, ...]) -> str:
+    for secret in sorted(secrets, key=len, reverse=True):
+        if secret:
+            text = text.replace(secret, REDACTED)
+    return text
+
+
+def _secret_list(secrets: object) -> tuple[str, ...]:
+    if not isinstance(secrets, (tuple, list)):
+        return ()
+    return tuple(item for item in secrets if isinstance(item, str) and item)
+
+
+def _low_priority(message: str) -> bool:
+    return (
+        message.startswith("CfgConvert returned error")
+        or message.startswith("Process ended with non-zero code")
+        or message == "Build failed"
+    )
+
+
+def _looks_like_file(path: str) -> bool:
+    return re.search(r"\.[A-Za-z0-9]{1,8}$", path) is not None
+
+
+_WRAPPER_PREFIX = re.compile(r"^.*(?:<format>|!>\s*)")
+_INLINE_FILE = re.compile(r"^.*\bfile\s+", re.I)
+
+
+def file_line(text: str) -> tuple[str, int] | None:
+    """The file and line number a packer line names, if it names one."""
+    for match in _FILE_LINE.finditer(text):
+        path = match.group("path").strip()
+        path = _WRAPPER_PREFIX.sub("", path)
+        path = _INLINE_FILE.sub("", path)
+        path = _LEADING_PATH_WORDS.sub("", path).strip(" ,:'\"")
+        if _looks_like_file(path):
+            return path, int(match.group("line"))
+    number = _LINE_NUMBER.search(text)
+    token = _PATH_TOKEN.search(text)
+    if number is not None and token is not None:
+        return token.group(0), int(number.group("line"))
+    return None
+
+
+# ---------------------------------------------------------------- the errors
+
+
+def _addonbuilder_errors(text: str, secrets: tuple[str, ...]) -> list[str]:
+    better: list[str] = []
+    fallback: list[str] = []
+    seen: set[str] = set()
+    for raw_line in _lines(text):
+        match = _ERROR_LINE.match(raw_line)
+        if match is None:
+            continue
+        message = match.group(1)
+        if "<log4net.Error>" in message:
+            # The rest of that line is the fault of AddonBuilder's logger, in
+            # the language of Windows; only its format carries the error.
+            formatted = _LOG4NET_FORMAT.search(message)
+            if formatted is None:
+                continue
+            message = formatted.group(1)
+        message = _MARK_PREFIX.sub("", message)
+        message = _clean(_redact(message, secrets))[:MAX_LINE_CHARS].strip()
+        if not message or message in seen:
+            continue
+        seen.add(message)
+        (fallback if _low_priority(message) else better).append(message)
+    chosen = better if better else fallback
+    return chosen[:MAX_ERRORS]
+
+
+def _dayzmake_errors(text: str, secrets: tuple[str, ...]) -> list[str]:
+    lines: list[str] = []
+    for raw_line in _lines(text):
+        line = _clean(_redact(raw_line, secrets))[:MAX_LINE_CHARS].strip()
+        if line:
+            lines.append(line)
+    return lines[-MAX_ERRORS:]
+
+
+def _pbo_copy_dest(text: str) -> str | None:
+    """The ``[dest]`` of a ``Build failed`` that right follows ``Copying PBO.``."""
+    lines = _lines(text)
+    for index, line in enumerate(lines):
+        if _BUILD_FAILED.search(line) is None:
+            continue
+        previous = index - 1
+        while previous >= 0 and not lines[previous].strip():
+            previous -= 1
+        if previous < 0 or "Copying PBO." not in lines[previous]:
+            continue
+        dest = _PBO_DEST.search(lines[previous])
+        if dest is not None:
+            return dest.group(1).strip()
+    return None
+
+
+def _classified(
+    errors: list[str], copied_dest: str | None, pbo: str | None
+) -> tuple[str, str | None]:
+    for line in errors:
+        if file_line(line) is not None:
+            return CAUSE_SOURCE_ERROR, None
+    if copied_dest is not None:
+        if "?" in copied_dest and (
+            pbo is None or ntpath.normcase(copied_dest) != ntpath.normcase(pbo)
+        ):
+            return CAUSE_PBO_COPY_CODEPAGE, (pbo or copied_dest)
+        return CAUSE_PBO_COPY_LOCKED, (pbo or copied_dest)
+    return CAUSE_PACKER_FAILED, None
+
+
+def _pbo_field(pbo: str | None, secrets: tuple[str, ...]) -> str | None:
+    if not pbo:
+        return None
+    value = _clean(_redact(pbo, secrets))[:MAX_LINE_CHARS].strip()
+    return value or None
+
+
+# ---------------------------------------------------------------- reports
+
+
+def addon_builder_report(
+    raw: bytes, *, pbo: str | None = None, secrets: object = ()
+) -> BuildReport:
+    """The report of one AddonBuilder log (Windows relay)."""
+    hidden = _secret_list(secrets)
+    text = decode_text(raw)
+    errors = _addonbuilder_errors(text, hidden)
+    cause, named = _classified(errors, _pbo_copy_dest(text), pbo)
+    return BuildReport(
+        cause=cause,
+        errors=tuple(errors),
+        pbo=_pbo_field(named, hidden),
+    )
+
+
+def dayzmake_report(
+    raw: bytes, *, pbo: str | None = None, secrets: object = ()
+) -> BuildReport:
+    """The report of one dayzmake log (Linux relay)."""
+    hidden = _secret_list(secrets)
+    text = decode_text(raw)
+    errors = _dayzmake_errors(text, hidden)
+    cause, named = _classified(errors, _pbo_copy_dest(text), pbo)
+    return BuildReport(
+        cause=cause,
+        errors=tuple(errors),
+        pbo=_pbo_field(named, hidden),
+    )
+
+
+def refused_report(text: str, *, secrets: object = ()) -> BuildReport:
+    """A dayzmake refusal whose own text already says what to do."""
+    hidden = _secret_list(secrets)
+    errors: list[str] = []
+    for raw_line in _lines(text):
+        line = _clean(_redact(raw_line, hidden))[:MAX_LINE_CHARS].strip()
+        if line and line not in errors:
+            errors.append(line)
+    return BuildReport(cause=CAUSE_DAYZMAKE_REFUSED, errors=tuple(errors[:MAX_ERRORS]))
+
+
+def missing_report(text: str) -> BuildReport:
+    """No AddonBuilder at all: the relay's own message, kept as it was."""
+    line = _clean(text)[:MAX_LINE_CHARS].strip()
+    return BuildReport(
+        cause=CAUSE_ADDON_BUILDER_MISSING, errors=(line,) if line else ()
+    )
+
+
+def timeout_report(deadline_s: float) -> BuildReport:
+    """The build reached its deadline and was stopped without any text."""
+    return BuildReport(cause=CAUSE_BUILD_TIMEOUT, deadline_s=float(deadline_s))
+
+
+# ---------------------------------------------------------------- the answer
+
+
+def remediation(report: BuildReport) -> str:
+    """The sentence the tool publishes as ``remediation`` for this cause."""
+    if report.cause == CAUSE_SOURCE_ERROR:
+        for line in report.errors:
+            found = file_line(line)
+            if found is not None:
+                path, number = found
+                return (
+                    f'AddonBuilder stopped on an error in "{path}" at line {number}: '
+                    "correct that file and repeat the call"
+                )
+    elif report.cause == CAUSE_PBO_COPY_CODEPAGE:
+        return (
+            f'AddonBuilder could not write "{report.pbo}" in its place: it cannot use '
+            "a folder whose name has letters outside the code page of this Windows. "
+            'Set "Language for non-Unicode programs" to a language with those letters, '
+            "or move the project to a path with plain ASCII letters, and repeat the call"
+        )
+    elif report.cause == CAUSE_PBO_COPY_LOCKED:
+        return (
+            f'the packed file "{report.pbo}" could not be written in its place: another '
+            "program has it open, usually a DayZ that still runs with this mod. Stop "
+            "that run (dayz_test_stop) and repeat the call"
+        )
+    elif report.cause == CAUSE_ADDON_BUILDER_MISSING:
+        if report.errors:
+            return report.errors[0]
+    elif report.cause == CAUSE_DAYZMAKE_REFUSED:
+        if report.errors:
+            return " ".join(report.errors)
+    elif report.cause == CAUSE_BUILD_TIMEOUT:
+        seconds = report.deadline_s if report.deadline_s is not None else 0.0
+        return (
+            f"the build was stopped after {seconds:g} s, the time limit of a build "
+            "(BUILD_DEADLINE_S), and this mod was not packed. Repeat the call when "
+            "the build can finish within that time"
+        )
+    return PACKER_FAILED_REMEDIATION
+
+
+# ---------------------------------------------------------------- the block
+
+
+def encode(report: BuildReport) -> bytes:
+    """Mark + canonical JSON + newline, at most MAX_BLOCK_BYTES bytes."""
+    errors = [
+        _clean(str(line))[:MAX_LINE_CHARS].strip()
+        for line in report.errors[:MAX_ERRORS]
+        if str(line)
+    ]
+    errors = [line for line in errors if line]
+    pbo = report.pbo
+    if isinstance(pbo, str):
+        pbo = _clean(pbo)[:MAX_LINE_CHARS].strip() or None
+    else:
+        pbo = None
+    deadline = report.deadline_s
+    value: dict[str, object] = {
+        "cause": report.cause,
+        "deadline_s": deadline,
+        "errors": errors,
+        "pbo": pbo,
+    }
+    while True:
+        block = MARK + canonical_json(value) + b"\n"
+        if len(block) <= MAX_BLOCK_BYTES:
+            return block
+        # The first lines win: drop from the end until the block fits.
+        if errors:
+            errors.pop()
+            value["errors"] = errors
+            continue
+        if pbo is not None:
+            pbo = None
+            value["pbo"] = None
+            continue
+        raise ValueError("build_report_too_large")
+
+
+class _InvalidJson(ValueError):
+    pass
+
+
+def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _InvalidJson("duplicate_key")
+        result[key] = value
+    return result
+
+
+def _constant(_value: str) -> object:
+    raise _InvalidJson("constant")
+
+
+def _valid_text(value: object, *, maximum: int) -> bool:
+    if type(value) is not str or not value or len(value) > maximum:
+        return False
+    return not any(unicodedata.category(char) == "Cc" for char in value)
+
+
+def _validate(value: dict[str, object]) -> BuildReport | None:
+    if set(value) != _BLOCK_KEYS:
+        return None
+    cause = value.get("cause")
+    if type(cause) is not str or cause not in CAUSES:
+        return None
+    raw_errors = value.get("errors")
+    if type(raw_errors) is not list or len(raw_errors) > MAX_ERRORS:
+        return None
+    if not all(_valid_text(item, maximum=MAX_LINE_CHARS) for item in raw_errors):
+        return None
+    errors = tuple(str(item) for item in raw_errors)
+    raw_pbo = value.get("pbo")
+    if raw_pbo is not None and not _valid_text(raw_pbo, maximum=MAX_LINE_CHARS):
+        return None
+    pbo = raw_pbo if isinstance(raw_pbo, str) else None
+    deadline = value.get("deadline_s")
+    if deadline is not None:
+        if (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(float(deadline))
+            or not 0.0 < float(deadline) <= MAX_DEADLINE_S
+        ):
+            return None
+        deadline = float(deadline)
+    # Each cause only with the evidence its own log line gives.
+    if cause == CAUSE_BUILD_TIMEOUT:
+        if deadline is None or errors:
+            return None
+    elif deadline is not None:
+        return None
+    if cause == CAUSE_SOURCE_ERROR and not any(file_line(line) for line in errors):
+        return None
+    if cause in (CAUSE_ADDON_BUILDER_MISSING, CAUSE_DAYZMAKE_REFUSED) and not errors:
+        return None
+    if cause in (CAUSE_PBO_COPY_CODEPAGE, CAUSE_PBO_COPY_LOCKED) and pbo is None:
+        return None
+    return BuildReport(cause=cause, errors=errors, pbo=pbo, deadline_s=deadline)
+
+
+def decode(stderr: bytes) -> tuple[bytes, BuildReport | None]:
+    """Split stderr into the bytes left for the terminal rule and the block.
+
+    Only one complete block that is the whole of stderr is accepted.  Anything
+    else is returned untouched, so the terminal rule still refuses any other
+    byte (a cut, repeated or malformed block included).
+    """
+    if (
+        type(stderr) is not bytes
+        or not stderr.startswith(MARK)
+        or not stderr.endswith(b"\n")
+        or len(stderr) > MAX_BLOCK_BYTES
+    ):
+        return stderr, None
+    body = stderr[len(MARK) : -1]
+    try:
+        value = json.loads(
+            body.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_constant
+        )
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return stderr, None
+    if type(value) is not dict:
+        return stderr, None
+    try:
+        canonical = canonical_json(value)
+    except (ValueError, TypeError):
+        return stderr, None
+    if canonical != body:
+        return stderr, None
+    if len(body) + len(MARK) + 1 > MAX_BLOCK_BYTES:
+        return stderr, None
+    report = _validate(value)
+    if report is None:
+        return stderr, None
+    return b"", report

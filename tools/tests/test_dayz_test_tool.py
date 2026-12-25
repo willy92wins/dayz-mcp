@@ -1103,6 +1103,199 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
         )
         return result, parsed
 
+    async def _launch_with_output(
+        self,
+        *,
+        stdout_chunks: tuple[bytes, ...] = (),
+        stderr_chunks: tuple[bytes, ...] = (),
+        exit_code: int = 0,
+    ) -> dict[str, object]:
+        policy = _policy()
+
+        async def launch(raw_request: bytes, **launch_kwargs: object) -> int:
+            await launch_kwargs["execution_started_cb"]()
+            for chunk in stdout_chunks:
+                launch_kwargs["output_sink"]("stdout", chunk)
+            for chunk in stderr_chunks:
+                launch_kwargs["output_sink"]("stderr", chunk)
+            return exit_code
+
+        with patch.object(
+            dayz_test_tool, "open_approved_launcher", return_value=_Opened()
+        ), patch.object(
+            dayz_test_tool.secure_launcher,
+            "load_verified_bundle",
+            return_value=_Bundle(_sealed(policy)),
+        ), patch.object(
+            dayz_test_tool.secure_launcher,
+            "execute_secure_launcher_request",
+            side_effect=launch,
+        ):
+            return await dayz_test_tool.execute_dayz_test_run(
+                _Runtime(), project=policy.mod, mode="all", build=True
+            )
+
+    @staticmethod
+    def _build_failed_terminal() -> bytes:
+        return _terminal(
+            {
+                "cleanup_degraded": False,
+                "error_code": "build_failed",
+                "exit_code": 1,
+                "ok": False,
+                "run_id": None,
+            }
+        )
+
+    def _report_block(self, report: object) -> bytes:
+        from dayz_mcp import build_report
+
+        return build_report.encode(report)  # type: ignore[arg-type]
+
+    async def test_build_failed_with_a_block_answers_build_errors_and_remediation(self) -> None:
+        from dayz_mcp import build_report
+
+        log = (
+            "[2026-12-25 00:00:00,000] [ERROR]: !> File C:\\dev\\MyMod\\config.cpp, "
+            "line 32: '/Rota.': '{' encountered instead of '='\n"
+            "[2026-12-25 00:00:00,001] [ERROR]: !> Config : some input after EndOfFile.\n"
+            "[2026-12-25 00:00:00,002] [ERROR]: Build failed\n"
+        ).encode("utf-8")
+        report = build_report.addon_builder_report(log, pbo=r"C:\dev\MyMod\out\Addons\MyMod.pbo")
+        result = await self._launch_with_output(
+            stdout_chunks=(self._build_failed_terminal(),),
+            stderr_chunks=(self._report_block(report),),
+            exit_code=1,
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error_code"], "build_failed")
+        self.assertEqual(
+            result["build_errors"],
+            [
+                "File C:\\dev\\MyMod\\config.cpp, line 32: '/Rota.': '{' encountered instead of '='",
+                "Config : some input after EndOfFile.",
+            ],
+        )
+        self.assertIn("C:\\dev\\MyMod\\config.cpp", result["remediation"])
+        self.assertIn("line 32", result["remediation"])
+        self.assertIn("repeat the call", result["remediation"])
+
+    async def test_build_failed_without_a_block_has_no_build_errors(self) -> None:
+        result = await self._launch_with_output(
+            stdout_chunks=(self._build_failed_terminal(),), exit_code=1
+        )
+        self.assertEqual(result["error_code"], "build_failed")
+        self.assertIsNone(result["build_errors"])
+        self.assertIsNone(result["remediation"])
+
+    async def test_a_build_report_block_never_hides_other_stderr(self) -> None:
+        from dayz_mcp import build_report
+
+        block = self._report_block(build_report.timeout_report(7200.0))
+        for label, stderr_chunks in {
+            "before": (b"worker noise\n", block),
+            "after": (block, b"worker noise\n"),
+            "with_block": (b"noise\n" + block,),
+        }.items():
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(
+                    dayz_test_tool.DayzTestToolError, "terminal_invalid"
+                ):
+                    await self._launch_with_output(
+                        stdout_chunks=(self._build_failed_terminal(),),
+                        stderr_chunks=stderr_chunks,
+                        exit_code=1,
+                    )
+
+    async def test_a_cut_or_repeated_block_is_terminal_invalid(self) -> None:
+        from dayz_mcp import build_report
+
+        block = self._report_block(build_report.timeout_report(7200.0))
+        for label, stderr in {
+            "cut": block[:-6],
+            "repeated": block + block,
+            "spaced": block.replace(b":", b": "),
+        }.items():
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(
+                    dayz_test_tool.DayzTestToolError, "terminal_invalid"
+                ):
+                    await self._launch_with_output(
+                        stdout_chunks=(self._build_failed_terminal(),),
+                        stderr_chunks=(stderr,),
+                        exit_code=1,
+                    )
+
+    async def test_a_good_terminal_with_a_block_is_terminal_invalid(self) -> None:
+        from dayz_mcp import build_report
+
+        ok_terminal = _terminal(
+            {
+                "cleanup_degraded": False,
+                "error_code": None,
+                "exit_code": 0,
+                "ok": True,
+                "run_id": RUN_ID,
+            }
+        )
+        with self.assertRaisesRegex(
+            dayz_test_tool.DayzTestToolError, "terminal_invalid"
+        ):
+            await self._launch_with_output(
+                stdout_chunks=(ok_terminal,),
+                stderr_chunks=(self._report_block(build_report.timeout_report(7200.0)),),
+                exit_code=0,
+            )
+
+    async def test_the_build_report_causes_reach_the_answer_through_the_terminal(self) -> None:
+        from dayz_mcp import build_report
+
+        pbo = r"C:\dev\cogido\salida\Addons\MyFirstMod.pbo"
+        copied = (
+            "[2026-12-25 00:00:00,000] [INFO ]: Copying PBO. "
+            f"[source]=C:\\dev\\cogido\\temp\\MyFirstMod.pbo, [dest]={pbo}\n"
+            "[2026-12-25 00:00:00,001] [ERROR]: Build failed\n"
+        ).encode("utf-8")
+        cases = {
+            "pbo_open": (
+                build_report.addon_builder_report(copied, pbo=pbo),
+                ("dayz_test_stop", pbo, "open"),
+            ),
+            "timeout": (
+                build_report.timeout_report(7200.0),
+                ("7200", "time limit"),
+            ),
+            "missing": (
+                build_report.missing_report(
+                    "AddonBuilder not found: DayZ Tools is missing or incomplete; set "
+                    "DAYZ_TOOLS_PATH to the DayZ Tools folder"
+                ),
+                ("AddonBuilder not found", "DAYZ_TOOLS_PATH"),
+            ),
+            "refused": (
+                build_report.refused_report(
+                    "dayzmake_pin_mismatch: /usr/bin/dayzmake is sha256 aa; "
+                    "set DAYZ_MCP_DAYZMAKE_SHA256 to pin a development build"
+                ),
+                ("DAYZ_MCP_DAYZMAKE_SHA256", "pin"),
+            ),
+            "generic": (
+                build_report.dayzmake_report(b"boom\n", pbo=pbo),
+                ("AddonBuilder (dayzmake) could not pack this mod; its errors are in build_errors",),
+            ),
+        }
+        for label, (report, expected) in cases.items():
+            with self.subTest(label=label):
+                result = await self._launch_with_output(
+                    stdout_chunks=(self._build_failed_terminal(),),
+                    stderr_chunks=(self._report_block(report),),
+                    exit_code=1,
+                )
+                self.assertEqual(result["error_code"], "build_failed")
+                self.assertEqual(result["build_errors"], list(report.errors))
+                for piece in expected:
+                    self.assertIn(piece, result["remediation"])
+
     async def test_run_defaults_bridge_mod_and_reports_it(self) -> None:
         """A non-bridge project launches with @DayZ_MCP appended and named."""
         policy = _policy()
@@ -1265,6 +1458,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "client_exit",
                 "build_completed",
                 "mod_fingerprints",
+                "build_errors",
                 "focus",
             },
         )
@@ -1429,6 +1623,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "client_exit",
                 "build_completed",
                 "mod_fingerprints",
+                "build_errors",
                 "focus",
             },
         )
@@ -1524,6 +1719,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "client_exit",
                 "build_completed",
                 "mod_fingerprints",
+                "build_errors",
             },
         )
 
@@ -1609,6 +1805,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "client_exit",
                 "build_completed",
                 "mod_fingerprints",
+                "build_errors",
             },
         )
 

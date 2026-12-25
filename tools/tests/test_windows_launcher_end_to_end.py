@@ -27,10 +27,13 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
 from unittest import mock
+
+import psutil
 
 from tests._tiers import slow_test
 from tests import peer_daemon_helpers
@@ -85,9 +88,13 @@ def main():
     sleep = float(behavior.get("sleep", 0))
     if sleep:
         time.sleep(sleep)
+    output = behavior.get("output")
+    if output:
+        sys.stdout.write(output)
+        sys.stdout.flush()
     pbo_name = behavior.get("pbo_name", prefix)
     pbo = None if target is None or pbo_name is None else target / (pbo_name + ".pbo")
-    if pbo is not None:
+    if pbo is not None and behavior.get("pbo", "create") == "create":
         target.mkdir(parents=True, exist_ok=True)
         pbo.write_bytes(b"PBO" * int(behavior.get("size", 4)))
     return int(behavior.get("exit", 0))
@@ -396,6 +403,181 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
         shared = self.local_appdata / "DayZ_MCP_shared" / "build-locks"
         self.assertTrue(shared.is_dir(), shared)
         self.assertTrue(list(shared.glob("*.lock")), "the build locks are kept in the temporary profile")
+
+    def _execute_build_run(self, runtime: object) -> dict[str, object]:
+        with (
+            mock.patch.object(
+                dayz_test_tool,
+                "evaluate_steam_session",
+                return_value=steam_preflight.SteamSessionResult(
+                    error_code=None,
+                    steam_registered_pid=1,
+                    steam_live_pids=(1,),
+                    remediation=steam_preflight.REMEDIATION,
+                ),
+            ),
+            mock.patch.object(
+                dayz_test_tool,
+                "evaluate_prerun_desktop",
+                return_value=mcp_capture.PrerunDesktopResult(
+                    error_code=None,
+                    desktop="unlocked",
+                    mean_brightness=80.0,
+                    nonblack_ratio=0.9,
+                    waited_s=0.01,
+                    remediation="",
+                ),
+            ),
+            mock.patch.object(
+                dayz_test_tool,
+                "preflight_vpp_request",
+                return_value=native_launcher_transaction.VppPreflightResult(
+                    error_code=None,
+                    missing=(),
+                    warnings=(),
+                    hint=native_launcher_transaction.VPP_PREFLIGHT_HINT,
+                ),
+            ),
+            mock.patch.object(dayz_test_tool, "_SERVER_BOOT_MAX_WAIT_S", 0.0),
+        ):
+            return asyncio.run(
+                dayz_test_tool.execute_dayz_test_run(
+                    runtime,  # type: ignore[arg-type]
+                    project="MyFirstMod",
+                    mode="server",
+                    build=True,
+                )
+            )
+
+    def _prepared_build(
+        self,
+        settings: dict[str, object],
+        *,
+        pbo_bytes: bytes | None = None,
+    ) -> object:
+        """Setup, the starter project with the stand-in packer, and a test daemon."""
+        report = self._run_setup()
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(report["dayz_test_run"]["ready"], report["dayz_test_run"])
+        source = self.home / "DayZ_MCP" / "projects" / "MyFirstMod"
+        (source / "__main__.py").write_text(_ADDON_PROGRAM, encoding="utf-8")
+        (source / "addon.json").write_text(json.dumps(settings), encoding="utf-8")
+        if pbo_bytes is not None:
+            pbo = self._project_pbo()
+            pbo.parent.mkdir(parents=True, exist_ok=True)
+            pbo.write_bytes(pbo_bytes)
+        policy = self._start_daemon()
+        identity = control_client.ControlIdentity(
+            platform="claude",
+            pid=os.getpid(),
+            ppid=os.getppid(),
+            started_at_utc="2026-12-24T00:00:00.000000Z",
+            session_id=str(uuid.uuid4()),
+            task_label="launcher-end-to-end",
+        )
+        runtime = control_client.ControlClient(policy=policy, identity=identity)
+        setattr(runtime, "daemon_policy", policy)
+        setattr(runtime, "_control", runtime)
+        return runtime
+
+    def _project_pbo(self) -> Path:
+        return (
+            self.home
+            / "DayZ_MCP"
+            / "mods"
+            / "@MyFirstMod"
+            / "Addons"
+            / "MyFirstMod.pbo"
+        )
+
+    def _assert_no_build_leftovers(self) -> None:
+        """The lease was released, no child of this process remains, no temp."""
+        paths = [entry.get("path") for entry in self._daemon_entries()]
+        self.assertIn("/session/release", paths)
+        daemon_pid = None if self.daemon is None else self.daemon.process.pid
+        deadline = time.monotonic() + 5.0
+        leftovers: list[object] = []
+        while time.monotonic() < deadline:
+            leftovers = [
+                (child.pid, child.name())
+                for child in psutil.Process(os.getpid()).children(recursive=True)
+                if child.pid != daemon_pid and child.is_running()
+            ]
+            if not leftovers:
+                break
+            time.sleep(0.05)
+        self.assertEqual(leftovers, [], "a build child outlived the call")
+        self.assertEqual(
+            [path.name for path in self.temp.glob("dayz-mcp-native-*")], []
+        )
+
+    def test_a_broken_config_build_answers_build_failed_with_the_packer_errors(self) -> None:
+        log = (
+            "[2026-12-25 08:46:24,770] [INFO ]:  - Converting cfg \"config.cpp\"\n"
+            "[2026-12-25 08:46:24,798] [ERROR]: CfgConvert returned error. Canceling... [result]=1\n"
+            "[2026-12-25 08:46:24,799] [ERROR]: <log4net.Error>Exception during StringFormat: "
+            "bad <format>!> File C:\\dev\\MyMod\\config.cpp, line 32: '/Rota.': '{' "
+            "encountered instead of '='</format><args>{}</args></log4net.Error>\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> Config : some input after EndOfFile.\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> Error reading config file 'C:\\dev\\MyMod\\config.cpp'\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: Build failed\n"
+        )
+        runtime = self._prepared_build({"pbo": "unchanged", "output": log})
+        result = self._execute_build_run(runtime)
+        self.assertEqual(result["status"], "failed", result)
+        self.assertEqual(result["error_code"], "build_failed", result)
+        self.assertEqual(
+            result["build_errors"],
+            [
+                "File C:\\dev\\MyMod\\config.cpp, line 32: '/Rota.': '{' encountered instead of '='",
+                "Config : some input after EndOfFile.",
+                "Error reading config file 'C:\\dev\\MyMod\\config.cpp'",
+            ],
+        )
+        remediation = result["remediation"]
+        assert isinstance(remediation, str)
+        self.assertIn("config.cpp", remediation)
+        self.assertIn("line 32", remediation)
+        self.assertIn("repeat the call", remediation)
+        self.assertFalse(self._project_pbo().exists())
+        self._assert_no_build_leftovers()
+
+    def test_a_build_that_leaves_the_old_pbo_names_it_and_keeps_it(self) -> None:
+        pbo = self._project_pbo()
+        log = (
+            "[2026-12-25 08:46:23,983] [INFO ]: Copying PBO. "
+            f"[source]=C:\\dev\\MyMod\\temp\\MyFirstMod.pbo, [dest]={pbo}\n"
+            "[2026-12-25 08:46:23,987] [ERROR]: Build failed\n"
+        )
+        runtime = self._prepared_build(
+            {"pbo": "unchanged", "output": log}, pbo_bytes=b"OLD-PBO"
+        )
+        result = self._execute_build_run(runtime)
+        self.assertEqual(result["status"], "failed", result)
+        self.assertEqual(result["error_code"], "build_failed", result)
+        self.assertEqual(result["build_errors"], ["Build failed"])
+        remediation = result["remediation"]
+        assert isinstance(remediation, str)
+        self.assertIn("dayz_test_stop", remediation)
+        self.assertIn("MyFirstMod.pbo", remediation)
+        self.assertEqual(pbo.read_bytes(), b"OLD-PBO")
+        self._assert_no_build_leftovers()
+
+    def test_a_build_that_overruns_the_deadline_answers_its_seconds(self) -> None:
+        from dayz_mcp import linux_build
+
+        runtime = self._prepared_build({"pbo": "create", "sleep": 30})
+        with mock.patch.object(linux_build, "BUILD_DEADLINE_S", 0.8):
+            result = self._execute_build_run(runtime)
+        self.assertEqual(result["status"], "failed", result)
+        self.assertEqual(result["error_code"], "build_failed", result)
+        self.assertEqual(result["build_errors"], [])
+        remediation = result["remediation"]
+        assert isinstance(remediation, str)
+        self.assertIn("0.8", remediation)
+        self.assertIn("time limit", remediation)
+        self.assertFalse(self._project_pbo().exists())
+        self._assert_no_build_leftovers()
 
     # ---------------------------------------------------------------- helpers
 
