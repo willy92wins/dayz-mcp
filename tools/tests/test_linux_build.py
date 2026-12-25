@@ -16,6 +16,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests._tiers import slow_test
+
 POSIX = os.name != "nt"
 if POSIX:
     from dayz_mcp import linux_compat
@@ -537,6 +539,7 @@ class RelayBuildReportTest(unittest.TestCase):
         self.assertIn("dayz_test_stop", build_report.remediation(report))
         self.assertEqual(list(self.target.glob("*.building")), [])
 
+    @slow_test
     def test_the_build_deadline_becomes_a_timeout_block_and_leaves_nothing(self) -> None:
         from dayz_mcp import build_report, server_cli
 
