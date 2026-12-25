@@ -4910,6 +4910,18 @@ class BadModAuthorityRemedyTest(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
+    def test_a_file_in_place_of_the_source_is_not_the_one_setup_saw(self) -> None:
+        shutil.rmtree(self.source)
+        with open(self.source, "w", encoding="utf-8") as stream:
+            stream.write("not a folder\n")
+        self.assertEqual(
+            self._remedy(),
+            self._expected(
+                self.sealed.default_source.path,
+                "is not the one setup saw (it was moved, or made again)",
+            ),
+        )
+
     def test_another_mod_root_made_again_is_named(self) -> None:
         shutil.rmtree(self.mods)
         os.makedirs(self.mods)

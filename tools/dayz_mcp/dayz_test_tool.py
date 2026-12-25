@@ -198,7 +198,7 @@ def _sealed_root_state(root: "request_path_authority.SealedPathRoot") -> str | N
     try:
         opened = request_path_authority._open_sealed_root(root)
     except (ValueError, OSError):
-        return "missing" if not os.path.isdir(path) else "changed"
+        return "missing" if not os.path.lexists(path) else "changed"
     for item in opened:
         item.close()
     return None
