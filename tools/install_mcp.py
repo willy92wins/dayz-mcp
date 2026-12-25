@@ -191,6 +191,9 @@ class InstallerOptions:
     # --register refuses to drop a flag the current registration has unless
     # this is set (fb-20260927-210146-0f68).
     allow_option_removal: bool = False
+    # Option names the caller computes itself (setup writes --game-path): a
+    # registration that drops one of them is not a lost option.
+    managed_options: frozenset[str] = frozenset()
     instance_token: str | None = None
     game_path: str | None = None
     # Which clients to register, lowercase and in ("claude", "codex") order.
@@ -3424,6 +3427,7 @@ def register_transaction(
     *,
     host_configs: tuple[Path, ...] | None = None,
     allow_option_removal: bool = False,
+    managed_options: frozenset[str] = frozenset(),
     server_name: str = "dayz-mcp",
     journal_root: Path | None = None,
     host_journal_root: Path | None = None,
@@ -3458,6 +3462,7 @@ def register_transaction(
             desired,
             host_configs=host_configs,
             allow_option_removal=allow_option_removal,
+            managed_options=managed_options,
             server_name=selected_name,
             journal_root=root,
             host_journal_root=host_journal_root,
@@ -3473,6 +3478,7 @@ def _register_transaction_locked(
     *,
     host_configs: tuple[Path, ...] | None,
     allow_option_removal: bool,
+    managed_options: frozenset[str],
     server_name: str,
     journal_root: Path,
     host_journal_root: Path | None,
@@ -3559,7 +3565,9 @@ def _register_transaction_locked(
     # the live registrations carried --supervised that no installer emitted
     # (fb-20260927-210146-0f68). Nothing has been touched yet.
     dropped = {
-        role: sorted(_option_names(previous[role]) - _option_names(desired[role]))
+        role: sorted(
+            _option_names(previous[role]) - _option_names(desired[role]) - managed_options
+        )
         for role in roles
         if previous[role] is not None
     }
@@ -4354,6 +4362,7 @@ def register_clients(
             desired,
             host_configs=tuple(host_configs),
             allow_option_removal=options.allow_option_removal,
+            managed_options=options.managed_options,
             server_name=selected_name,
         )
     else:
@@ -4362,6 +4371,7 @@ def register_clients(
             desired,
             host_configs=tuple(host_configs),
             allow_option_removal=options.allow_option_removal,
+            managed_options=options.managed_options,
         )
     return {"clients": selected, "skipped": skipped, "warnings": warnings}
 

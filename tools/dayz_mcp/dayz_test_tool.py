@@ -35,6 +35,7 @@ from dayz_mcp import (
     secure_launcher,
     server_boot,
     windows_session,
+    working_copy,
 )
 from dayz_mcp.launcher_registry import open_approved_launcher_async
 
@@ -162,13 +163,31 @@ async def _open_verified() -> tuple[AsyncExitStack, object, object] | None:
         token = str(error)
         if token == _EXTERNAL_DRIFT:
             return None
-        if token in _PYTHON_LAUNCHER_ERRORS:
-            raise DayzTestToolError(f"{token}: {_PYTHON_LAUNCHER_REMEDY}") from None
+        answer = _python_launcher_error_answer(token)
+        if answer is not None:
+            raise DayzTestToolError(answer) from None
         raise
     except BaseException:
         await stack.aclose()
         raise
     return stack, opened, bundle
+
+
+def _python_launcher_error_answer(token: str) -> str | None:
+    """The tool's answer for a launcher ValueError token, or None to keep it.
+
+    With no approved-launchers.json at all and no Python bundle installed,
+    the compiled registry reader names invalid_launcher_registry; on Windows
+    that state is a missing Python launcher, not a broken registry.
+    """
+    if token in _PYTHON_LAUNCHER_ERRORS:
+        return f"{token}: {_PYTHON_LAUNCHER_REMEDY}"
+    if (
+        token == "invalid_launcher_registry"
+        and launcher_registry.python_launcher_selected()
+    ):
+        return f"windows_launcher_not_installed: {_PYTHON_LAUNCHER_REMEDY}"
+    return None
 
 
 @contextmanager
@@ -177,9 +196,9 @@ def _python_launcher_remedy() -> Iterator[None]:
     try:
         yield
     except ValueError as error:
-        token = str(error)
-        if token in _PYTHON_LAUNCHER_ERRORS:
-            raise DayzTestToolError(f"{token}: {_PYTHON_LAUNCHER_REMEDY}") from None
+        answer = _python_launcher_error_answer(str(error))
+        if answer is not None:
+            raise DayzTestToolError(answer) from None
         raise
 
 
@@ -2033,6 +2052,13 @@ async def _collect_server_boot(
         return None
 
 
+def _fail_launcher_policy_missing() -> None:
+    """launcher_policy_missing, with the Python launcher remedy when it applies."""
+    if launcher_registry.python_launcher_selected():
+        _fail(f"launcher_policy_missing: {_PYTHON_LAUNCHER_REMEDY}")
+    _fail("launcher_policy_missing")
+
+
 def list_project_names() -> dict[str, object]:
     """Approved `dayz_test_run` project names. No host paths or file ids.
 
@@ -2059,7 +2085,7 @@ def list_project_names() -> dict[str, object]:
                     }
         except ValueError as error:
             if str(error) == "windows_launcher_not_installed":
-                _fail("launcher_policy_missing")
+                _fail_launcher_policy_missing()
             _fail("launcher_policy_invalid")
     path = (
         Path(__file__).resolve().parents[1]
@@ -2072,7 +2098,7 @@ def list_project_names() -> dict[str, object]:
     except FileNotFoundError:
         # FileNotFoundError is an OSError; it must be caught first so a
         # clone that has not built the launcher is not reported as invalid.
-        _fail("launcher_policy_missing")
+        _fail_launcher_policy_missing()
     except (OSError, UnicodeError, json.JSONDecodeError):
         _fail("launcher_policy_invalid")
     projects: list[dict[str, str]] = []
@@ -4410,6 +4436,32 @@ async def _execute_preflight(
         return finish(succeeded, bridge_default)
 
 
+async def _clean_for_stale_working_copy(
+    bundle: object,
+    policy: dayz_test_request.RequestProjectPolicy,
+    *,
+    pack_only: bool,
+) -> bool:
+    """Whether the build must pass clean=true: the working copy holds stale scripts or configs.
+
+    Best effort: a bundle that cannot give its runtime, or an unreadable folder,
+    keeps the clean the caller asked for.
+    """
+    try:
+        runtime_policy = bundle.validated_worker_runtime(  # type: ignore[attr-defined]
+            policy.mod, policy.dev_root
+        )
+        return await asyncio.to_thread(
+            working_copy.has_stale_input,
+            runtime_policy.build_temp_root,
+            runtime_policy.mod,
+            policy.default_source,
+            pack_only=pack_only,
+        )
+    except Exception:
+        return False
+
+
 async def _execute_dayz_test_run(
     runtime: _Runtime,
     *,
@@ -4529,6 +4581,11 @@ async def _execute_dayz_test_run(
             "no_bridge": no_bridge,
             "server_executable": server_executable,
         }
+        if build and not clean:
+            selected = _selected_policy(bundle.sealed_policies, project)
+            request_arguments["clean"] = await _clean_for_stale_working_copy(
+                bundle, selected, pack_only=pack_only
+            )
         raw_request, policy = build_run_request(
             bundle.sealed_policies, **request_arguments
         )
