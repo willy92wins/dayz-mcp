@@ -2244,7 +2244,26 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 payload, exit_code = _diagnostic_failure("daemon_policy", error), 2
         else:
-            payload, exit_code = _diagnostic_failure("daemon_policy", error), 2
+            code = (
+                host_config_code(str(error))
+                if isinstance(error, host_config.HostConfigError)
+                else None
+            )
+            if code is None:
+                payload, exit_code = _diagnostic_failure("daemon_policy", error), 2
+            else:
+                payload, exit_code = (
+                    _summarize(
+                        [
+                            _finding(
+                                "CLIENT_START_REFUSED",
+                                reason=code,
+                                remedy="dayz-mcp setup --json",
+                            )
+                        ]
+                    ),
+                    2,
+                )
     else:
         # execute() turns every exception into its own diagnostic_failure.
         # The item and the policy document are forwarded only when given, so

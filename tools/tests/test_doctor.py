@@ -2438,3 +2438,42 @@ class ClientStartRefusedDoctorTest(unittest.TestCase):
             with self.assertRaises(host_config.HostConfigError) as caught:
                 sources.client_provenance()  # type: ignore[misc]
         self.assertEqual(str(caught.exception), "daemon_provenance_conflict")
+
+    def test_main_without_an_authority_record_and_a_broken_entry_is_client_start_refused(
+        self,
+    ) -> None:
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from dayz_mcp.instance_context import reset_instance_context_for_tests
+
+        self.addCleanup(reset_instance_context_for_tests)
+        self._write_claude(self._entry("claude", env={"X": "1"}))
+        self._write_codex(self._entry("codex"))
+        local_appdata = self.root / "localappdata"
+        local_appdata.mkdir()
+        env = {
+            "USERPROFILE": str(self.home),
+            "HOME": str(self.home),
+            "LOCALAPPDATA": str(local_appdata),
+        }
+        output = StringIO()
+        assert doctor is not None
+        with patch.dict(os.environ, env, clear=True), redirect_stdout(output):
+            exit_code = doctor.main(["--daemon-policy", "normal", "--json"])
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {
+                "ok": False,
+                "findings": [
+                    {
+                        "code": "CLIENT_START_REFUSED",
+                        "severity": "FAIL",
+                        "reason": "daemon_provenance_conflict",
+                        "remedy": "dayz-mcp setup --json",
+                    }
+                ],
+                "summary": {"fail": 1, "warn": 0},
+            },
+        )

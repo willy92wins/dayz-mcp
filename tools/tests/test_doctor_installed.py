@@ -1308,6 +1308,23 @@ class DoctorInstalledMainTest(unittest.TestCase):
             payload["exception_code"] = exception_code
         return payload
 
+    @staticmethod
+    def client_start_refused(
+        reason: str, remedy: str = SETUP_REMEDY
+    ) -> dict[str, object]:
+        return {
+            "ok": False,
+            "findings": [
+                {
+                    "code": "CLIENT_START_REFUSED",
+                    "severity": "FAIL",
+                    "reason": reason,
+                    "remedy": remedy,
+                }
+            ],
+            "summary": {"fail": 1, "warn": 0},
+        }
+
     def run_doctor(
         self,
         extra: list[str] | None = None,
@@ -1447,22 +1464,22 @@ class DoctorInstalledMainTest(unittest.TestCase):
             },
         )
 
-    def test_registrations_pointing_here_keep_the_diagnostic_failure(self) -> None:
+    def test_registrations_pointing_here_are_client_start_refused(self) -> None:
         self.write_client_files(
             {"dayz-mcp": sys.executable}, {"dayz-mcp": sys.executable}
         )
         self.assert_exact(
             self.run_doctor(),
             2,
-            self.diagnostic_failure("HostConfigError", "daemon_provenance_conflict"),
+            self.client_start_refused("daemon_provenance_conflict"),
         )
 
-    def test_missing_registrations_keep_the_diagnostic_failure(self) -> None:
+    def test_missing_registrations_are_client_start_refused(self) -> None:
         self.write_client_files({}, {})
         self.assert_exact(
             self.run_doctor(),
             2,
-            self.diagnostic_failure("HostConfigError", "daemon_provenance_conflict"),
+            self.client_start_refused("daemon_provenance_conflict"),
         )
 
     def test_another_policy_error_keeps_the_diagnostic_failure(self) -> None:
@@ -1474,13 +1491,13 @@ class DoctorInstalledMainTest(unittest.TestCase):
             self.diagnostic_failure("ValueError"),
         )
 
-    def test_from_a_clone_the_same_files_keep_the_diagnostic_failure(self) -> None:
+    def test_from_a_clone_the_same_files_are_client_start_refused(self) -> None:
         command = str(self.other_python)
         self.write_client_files({"dayz-mcp": command}, {"dayz-mcp": command})
         self.assert_exact(
             self.run_doctor(installed=False),
             2,
-            self.diagnostic_failure("HostConfigError", "daemon_provenance_conflict"),
+            self.client_start_refused("daemon_provenance_conflict"),
         )
 
     def test_main_forwards_item_to_execute(self) -> None:
