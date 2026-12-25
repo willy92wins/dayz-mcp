@@ -1470,9 +1470,10 @@ class WindowsRelayTest(unittest.TestCase):
         *,
         terminal_body: dict[str, object] | None = None,
         request: bytes | None = None,
+        frame_overrides: dict[str, object] | None = None,
     ) -> tuple[int, list[tuple[str, bytes]], list[str]]:
         outputs: list[tuple[str, bytes]] = []
-        frame = self.addon_frame()
+        frame = self.addon_frame(**(frame_overrides or {}))
         self.configure(
             worker={
                 "steps": [
@@ -1579,6 +1580,90 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertIn("line 5", build_report.remediation(report))
         self.assertNotIn("dayz-mcp-build-17gvki_c", " ".join(report.errors))
         self.assertNotIn("dayz-mcp-build-17gvki_c", build_report.remediation(report))
+        self.assert_no_leftovers()
+
+    def test_a_source_folder_named_differently_from_the_mod_blocks_the_build(self) -> None:
+        from dayz_mcp import build_report
+
+        mod = "OtroMod"
+        folder = "mi-mod de prueba"
+        self.prepare_addon_build(
+            prefix=mod,
+            leaf=folder,
+            behavior={"pbo": "create", "pbo_name": folder},
+        )
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False},
+            frame_overrides={"pack_only": True, "prefix": mod},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        self.assertEqual(list(self.target.glob("*.pbo")), [])
+        stderr = self._stderr_of(outputs)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_FOLDER_NAME)
+        self.assertEqual(list(report.errors), [str(self.source), mod])
+        text = build_report.remediation(report)
+        self.assertIn(str(self.source), text)
+        self.assertIn(f"--project-mod {mod}", text)
+        new_folder = self.source.parent / mod
+        self.assertIn(f'--project-source "{new_folder}"', text)
+        self.assertIn("repeat the call", text)
+        self.assert_no_leftovers()
+
+    def test_a_source_folder_with_another_case_still_builds(self) -> None:
+        self.prepare_addon_build(prefix="Test", leaf="test")
+        code, responses = self._run_addon()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 0, "ok": True, "pbo_size": 12}
+        )
+        [observed] = self._addon_observations()
+        self.assertEqual(observed["prefix"], "Test")
+        command_line = str(observed["command_line"])
+        self.assertIn(str(self.source), command_line)
+        self.assertEqual(Path(command_line.split('"')[3]).name, "test")
+        self.assert_no_leftovers()
+
+    def test_a_staged_source_folder_mismatch_names_the_projects_folder(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(prefix="Test", leaf="mi-mod", marker=b"mi-mod\n")
+        staged = self.root / "stage" / "dayz-mcp-build-17gvki_c" / "mi-mod"
+        staged.mkdir(parents=True)
+        for name in ("__main__.py", "addon.json", "$PBOPREFIX$"):
+            shutil.copyfile(self.source / name, staged / name)
+        (staged / "addon.json").write_text(
+            json.dumps({"pbo": "create", "pbo_name": "mi-mod"}),
+            encoding="utf-8",
+        )
+        self.source = staged
+        project = self.root / "projects" / "mi-mod"
+        request = self.bootstrap({"build": True, "source": str(project)})
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False}, request=request
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        self.assertEqual(list(self.target.glob("*.pbo")), [])
+        stderr = self._stderr_of(outputs)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_FOLDER_NAME)
+        self.assertEqual(list(report.errors), [str(project), "Test"])
+        text = build_report.remediation(report)
+        self.assertIn(str(project), text)
+        self.assertNotIn("dayz-mcp-build-17gvki_c", text)
+        self.assertIn("--project-mod Test", text)
         self.assert_no_leftovers()
 
     def _hold_pbo_open(self, path: Path, share_mode: int) -> None:

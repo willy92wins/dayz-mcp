@@ -23,6 +23,7 @@ import asyncio
 import ctypes
 import hashlib
 import json
+import ntpath
 import os
 import queue
 import stat
@@ -823,6 +824,22 @@ def _run_addon_builder(
                 )
             return _addon_response(False)
         if cancel_signal.is_set():
+            return _addon_response(False)
+        # AddonBuilder names the .pbo after its source folder, which may be the
+        # staged copy (same last name); a mismatch would leave a stray .pbo.
+        folder = ntpath.basename(request.source.rstrip("\\/"))
+        if folder.casefold() != request.prefix.casefold():
+            if output_sink is not None:
+                output_sink(
+                    "stderr",
+                    build_report.encode(
+                        build_report.source_folder_name_report(
+                            project_source or request.source,
+                            request.prefix,
+                            secrets=secrets,
+                        )
+                    ),
+                )
             return _addon_response(False)
         pbo = Path(request.target) / f"{request.prefix}.pbo"
         before = _pbo_snapshot(pbo, allow_missing=True)

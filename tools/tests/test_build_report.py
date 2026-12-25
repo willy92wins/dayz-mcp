@@ -551,6 +551,56 @@ class StagedSourceTest(unittest.TestCase):
         self.assertNotIn("dayz-mcp-build-", build_report.remediation(report))
 
 
+class SourceFolderNameTest(unittest.TestCase):
+    """AddonBuilder names the .pbo after the source folder, not the mod."""
+
+    FOLDER = "C:\\Users\\me\\Mis mods\\mi-mod de prueba"
+    MOD = "OtroMod"
+
+    def test_the_cause_is_in_the_closed_list(self) -> None:
+        self.assertIn("source_folder_name", build_report.CAUSES)
+        self.assertEqual(build_report.CAUSE_SOURCE_FOLDER_NAME, "source_folder_name")
+
+    def test_the_report_names_the_folder_and_the_mod(self) -> None:
+        report = build_report.source_folder_name_report(self.FOLDER, self.MOD)
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_FOLDER_NAME)
+        self.assertEqual(list(report.errors), [self.FOLDER, self.MOD])
+        text = build_report.remediation(report)
+        self.assertIn(self.FOLDER, text)
+        self.assertIn(self.MOD, text)
+        self.assertIn("AddonBuilder", text)
+        self.assertIn("name of the source folder", text)
+        self.assertIn("--project-mod OtroMod", text)
+        self.assertIn(
+            '--project-source "C:\\Users\\me\\Mis mods\\OtroMod"', text
+        )
+        self.assertIn("repeat the call", text)
+
+    def test_the_block_round_trips_and_fits_with_long_names(self) -> None:
+        folder = "C:\\" + "\U0001f680" * 146 + "\\" + "x" * 146
+        mod = "\U0001f680" * 300
+        report = build_report.source_folder_name_report(folder, mod)
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        decoded = _decode(block)
+        self.assertEqual(decoded.cause, build_report.CAUSE_SOURCE_FOLDER_NAME)
+        self.assertEqual(decoded.errors, (folder, mod))
+
+    def test_a_cause_without_both_names_is_refused(self) -> None:
+        for errors in ([], [self.FOLDER], [self.FOLDER, self.MOD, "extra"]):
+            with self.subTest(errors=errors):
+                value = {
+                    "cause": "source_folder_name",
+                    "deadline_s": None,
+                    "errors": errors,
+                    "pbo": None,
+                }
+                block = build_report.MARK + build_report.canonical_json(value) + b"\n"
+                rest, report = build_report.decode(block)
+                self.assertEqual(rest, block)
+                self.assertIsNone(report)
+
+
 class FileLineCostTest(unittest.TestCase):
     """``file_line`` stays linear on the text a packer can print."""
 
