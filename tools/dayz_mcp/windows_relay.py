@@ -441,8 +441,9 @@ def _run_lifecycle_child(
         job = _start_child(child, active_process_limit=1)
         if child.stdin is None or child.stdout is None:
             raise NativeLauncherBackendError("windows_launcher_create_failed")
-        reader = _OutputReader(child.stdout.fileno(), _MAX_MESSAGE)
-        reader.start()
+        output_reader = _OutputReader(child.stdout.fileno(), _MAX_MESSAGE)
+        output_reader.start()
+        reader = output_reader
         if not _bounded_write(child.stdin.fileno(), frame, job):
             raise NativeLauncherBackendError("lifecycle_child_write_failed")
         try:

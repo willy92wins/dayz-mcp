@@ -9,10 +9,11 @@ in [docs/INSTALL.md](docs/INSTALL.md).
 
 Everything else in this repo is optional until this works.
 
-**You need** Windows, DayZ from Steam, Python **3.11 or newer**,
-and a DayZ server you may load mods on. DayZ Tools from Steam is only needed
-to build mods. The daemon binds `127.0.0.1` and drives a game on the same machine;
-there is no remote mode.
+**You need** Windows, DayZ, DayZ Tools and DayZ Server from Steam (the last two are
+free tools of the Steam library; a run loads the vanilla missions of DayZ Server),
+Python **3.11 or newer**, and a DayZ server you may load mods on. DayZ Tools is
+needed to build mods. The daemon binds `127.0.0.1` and drives a game on the same
+machine; there is no remote mode.
 
 You also need **Claude Code** installed as a native Windows executable
 (`claude.exe`). `dayz-mcp setup` requires Claude Code today: a Codex-only host
@@ -111,8 +112,9 @@ from `addon/` with DayZ Tools; it is the development route. The reference is
 [docs/INSTALL.md](docs/INSTALL.md). Five steps, from a fresh clone to an agent
 reading live state out of your server.
 
-**You need** Windows, DayZ **and** DayZ Tools from Steam, Python **3.11 or newer**,
-and a DayZ server you may load mods on.
+**You need** Windows, DayZ, DayZ Tools **and** DayZ Server from Steam (the last two
+are free tools of the Steam library; a run loads the vanilla missions of DayZ
+Server), Python **3.11 or newer**, and a DayZ server you may load mods on.
 
 You also need **Claude Code or Codex** installed as a native Windows
 executable. `.\install-mcp.ps1 -Register` registers every client it finds;

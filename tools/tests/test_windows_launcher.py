@@ -37,6 +37,104 @@ TOOLS = Path(__file__).resolve().parent.parent
 REPO = TOOLS.parent
 
 
+_WHEEL_DRIVER = r'''
+import io
+import json
+import os
+import sys
+from contextlib import redirect_stdout
+from pathlib import Path
+
+PROFILE, STEAM, CLAUDE, CODEX, CLONE_TOOLS, MODE = sys.argv[1:7]
+ITEM = Path(sys.argv[7]) if len(sys.argv) > 7 else None
+
+import dayz_mcp
+import dayz_mcp.setup_cmd as setup_cmd
+import install_mcp
+
+HOME = Path(PROFILE) / "home"
+assert os.path.normcase(dayz_mcp.__file__).startswith(os.path.normcase(sys.prefix)), dayz_mcp.__file__
+assert os.path.normcase(CLONE_TOOLS) not in [
+    os.path.normcase(os.path.abspath(entry)) for entry in sys.path if entry
+], sys.path
+# SHGetKnownFolderPath(FOLDERID_Profile) cannot be pointed at a temporary
+# profile; the rest of the profile check runs against the temporary folder.
+setup_cmd._windows_known_profile = lambda: HOME
+
+
+class _Completed:
+    def __init__(self, code, out, err):
+        self.returncode, self.stdout, self.stderr = code, out, err
+
+
+def runner(argv, **_kwargs):
+    command = [str(entry) for entry in argv]
+    if any(entry.endswith("p0s_gate.py") for entry in command):
+        return _Completed(0, '{"source_absent":true,"status":"verified"}\n', "")
+    name = Path(command[0]).name.casefold()
+    if name == "claude.exe":
+        return _Completed(
+            1,
+            "",
+            'No MCP server named "p0s-absent-fixture-do-not-create". Run `claude mcp add` to add one.\n',
+        )
+    if name == "codex.exe":
+        return _Completed(
+            1, "", "Error: No MCP server named 'p0s-absent-fixture-do-not-create' found.\n"
+        )
+    raise AssertionError(command)
+
+
+registered = []
+
+
+def record_transaction(provider, desired, **kwargs):
+    # The real transaction runs the claude.exe and codex.exe CLIs; the wheel
+    # test pins stub PEs that must never be executed.
+    registered.append(
+        {role: [str(spec.command), list(spec.arguments)] for role, spec in desired.items()}
+    )
+
+
+install_mcp.register_transaction = record_transaction
+
+if MODE == "setup":
+    buffer = io.StringIO()
+    with redirect_stdout(buffer):
+        code = setup_cmd.main(
+            [
+                "--json",
+                "--steam", STEAM,
+                "--claude-exe", CLAUDE,
+                "--codex-exe", CODEX,
+            ],
+            runner=runner,
+        )
+    print(json.dumps({
+        "code": code,
+        "payload": json.loads(buffer.getvalue()),
+        "registered": registered,
+        "module": dayz_mcp.__file__,
+    }))
+elif MODE == "doctor":
+    from dayz_mcp import doctor
+
+    buffer = io.StringIO()
+    with redirect_stdout(buffer):
+        code = doctor.main(["--daemon-policy", "normal", "--json", "--item", str(ITEM)])
+    print(json.dumps({"code": code, "payload": json.loads(buffer.getvalue())}))
+elif MODE == "projects":
+    from dayz_mcp import dayz_test_tool
+
+    print(json.dumps({
+        "module": dayz_test_tool.__file__,
+        "projects": dayz_test_tool.list_project_names(),
+    }))
+else:
+    raise SystemExit(2)
+'''
+
+
 def _write_policy(root: Path, mod: str = "DayZ_MCP") -> Path:
     """A launcher policy whose roots are real directories under ``root``."""
     missions = root / "dev" / "_server" / "mpmissions"
@@ -98,6 +196,7 @@ def _minimal_env(**extra: str) -> dict[str, str]:
     return env
 
 
+@slow_test
 @unittest.skipUnless(WINDOWS, "the Windows launcher bundle")
 class WindowsBundleTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -636,28 +735,57 @@ class WindowsBundleTest(unittest.TestCase):
 
     def test_stop_publishes_the_python_launcher_remedy(self) -> None:
         class _Opened:
+            def __init__(self, error: str | None = None) -> None:
+                self.error = error
+
             def validate_native_pe(self) -> None:
-                pass
+                if self.error is not None:
+                    raise ValueError(self.error)
 
         @asynccontextmanager
-        async def fake_open():
-            yield _Opened()
+        async def open_with(error: str | None = None):
+            yield _Opened(error)
 
-        async def scenario() -> str:
-            with patch.object(dayz_test_tool, "_open_launcher", fake_open), patch.object(
-                dayz_test_tool.secure_launcher,
-                "load_verified_bundle",
-                side_effect=ValueError("invalid_windows_launcher_bundle__stale"),
-            ):
-                try:
-                    await dayz_test_tool.execute_dayz_test_stop(types.SimpleNamespace(), "run-id")  # type: ignore[arg-type]
-                except dayz_test_tool.DayzTestToolError as error:
-                    return error.code
-            return "no error"
+        @asynccontextmanager
+        async def open_raises():
+            raise ValueError("windows_launcher_not_installed")
+            yield  # pragma: no cover
 
-        code = asyncio.run(scenario())
-        self.assertTrue(code.startswith("invalid_windows_launcher_bundle__stale: "), code)
-        self.assertIn("dayz-mcp setup --json again", code)
+        scenarios = {
+            "load_verified_bundle": (open_with(), "invalid_windows_launcher_bundle__stale"),
+            "validate_native_pe": (open_with("invalid_windows_launcher_bundle"), None),
+            "open_launcher": (open_raises(), None),
+        }
+        for site, (context, bundle_error) in scenarios.items():
+            with self.subTest(site=site):
+
+                async def scenario() -> str:
+                    with patch.object(
+                        dayz_test_tool, "_open_launcher", return_value=context
+                    ), patch.object(
+                        dayz_test_tool.secure_launcher,
+                        "load_verified_bundle",
+                        side_effect=(
+                            ValueError(bundle_error) if bundle_error is not None else _Opened()
+                        ),
+                    ):
+                        try:
+                            await dayz_test_tool.execute_dayz_test_stop(
+                                types.SimpleNamespace(), "run-id"
+                            )  # type: ignore[arg-type]
+                        except dayz_test_tool.DayzTestToolError as error:
+                            return error.code
+                    return "no error"
+
+                code = asyncio.run(scenario())
+                token = bundle_error or (
+                    "windows_launcher_not_installed"
+                    if site == "open_launcher"
+                    else "invalid_windows_launcher_bundle"
+                )
+                self.assertTrue(code.startswith(token + ": "), code)
+                self.assertIn("dayz-mcp setup --json again", code)
+                self.assertIn("python -m dayz_mcp.windows_launcher install", code)
 
     def test_the_python_bundle_satisfies_the_doctor_closure_and_source_pin_probe(self) -> None:
         from dayz_mcp import doctor
@@ -907,6 +1035,21 @@ class LauncherChoiceTest(unittest.TestCase):
         for name, error in errors:
             self.assertEqual(error, "ValueError:invalid_launcher_registry", name)
 
+    @slow_test
+    def test_launcher_choice_is_one_question_for_setup_doctor_and_the_tool(self) -> None:
+        # Setup asks before installing: the registry question alone.
+        self.assertTrue(launcher_registry.python_launcher_selected())
+        # The tool's bundle accessor also needs the installed bundle.
+        self.assertFalse(launcher_registry.python_launcher_applies())
+        self.install_bundle()
+        self.assertTrue(launcher_registry.python_launcher_selected())
+        self.assertTrue(launcher_registry.python_launcher_applies())
+        # Anything at the registry path, a directory included, is compiled.
+        self.registry.mkdir()
+        self.assertFalse(launcher_registry.python_launcher_selected())
+        self.assertFalse(launcher_registry.python_launcher_applies())
+
+    @slow_test
     def test_no_registry_and_a_bundle_opens_the_python_launcher_from_all_four(self) -> None:
         self.install_bundle()
         self.assertTrue(launcher_registry.python_launcher_applies())
@@ -962,6 +1105,7 @@ class LauncherChoiceTest(unittest.TestCase):
 
 @unittest.skipUnless(WINDOWS, "the Windows wheel")
 class WindowsWheelTest(unittest.TestCase):
+    @slow_test
     def test_stage_copies_the_launcher_sources_from_their_only_place(self) -> None:
         import build_wheel
 
@@ -1077,6 +1221,214 @@ class WindowsWheelTest(unittest.TestCase):
                 os.path.normcase(str(unpacked / "build_native_launcher.py")),
             )
             self.assertEqual(list(clean.iterdir()), [])
+
+    @slow_test
+    def test_the_installed_wheel_answers_setup_doctor_and_list_projects(self) -> None:
+        """setup --json, a second setup, doctor and list_projects from a fresh venv.
+
+        The wheel is built from this tree and installed offline into a new
+        virtual environment; the dependencies (mcp, psutil) come from the
+        interpreter running the tests through a .pth file. Everything else
+        lives under the temporary directory: the profile (LOCALAPPDATA,
+        USERPROFILE, TEMP) and the made-up Steam folder. The two host seams a
+        temporary profile cannot redirect are stubbed in the driver: the
+        Windows known-folder profile, and the installer transaction that would
+        run the real claude.exe and codex.exe CLIs.
+        """
+        import install_mcp
+        import build_wheel
+        from dayz_mcp import setup_cmd
+        from tests import windows_launcher_helpers as helpers
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(os.path.realpath(temporary))
+            pbo = b"fake-pbo-bytes"
+            version = helpers.version_document(pbo)
+            stage = build_wheel.stage_wheel_tree(
+                TOOLS, REPO / "playbooks", base / "stage", version
+            )
+            wheel = build_wheel.build_wheel(stage, base / "out")
+
+            venv = base / "venv"
+            created = subprocess.run(
+                [sys.executable, "-m", "venv", str(venv)],
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+            self.assertEqual(created.returncode, 0, created.stderr[-3000:])
+            venv_python = venv / "Scripts" / "python.exe"
+            install_env = {
+                "SystemRoot": os.environ.get("SystemRoot", ""),
+                "TEMP": str(base),
+                "TMP": str(base),
+                "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+            }
+            installed = subprocess.run(
+                [
+                    str(venv_python),
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-index",
+                    "--no-deps",
+                    "--disable-pip-version-check",
+                    str(wheel),
+                ],
+                capture_output=True,
+                text=True,
+                env=install_env,
+                timeout=600,
+            )
+            self.assertEqual(installed.returncode, 0, installed.stderr[-3000:])
+            # The interpreter that runs the tests carries mcp and psutil.
+            import mcp
+            import psutil
+
+            dependencies = []
+            for module in (mcp, psutil):
+                site = Path(module.__file__).resolve().parent.parent
+                if str(site) not in dependencies:
+                    dependencies.append(str(site))
+            (venv / "Lib" / "site-packages" / "_dayz_mcp_test_deps.pth").write_text(
+                "\n".join(dependencies) + "\n", encoding="utf-8"
+            )
+
+            profile = base / "profile"
+            for folder in (profile / "LocalAppData", profile / "home", profile / "temp"):
+                folder.mkdir(parents=True)
+            steam = helpers.make_fake_steam(
+                base, pbo=pbo, item_id=setup_cmd.WORKSHOP_ITEM_ID, version=version
+            )
+            claude = helpers.write_cli_stub(base / "claude.exe")
+            codex = helpers.write_cli_stub(base / "codex.exe")
+
+            driver = base / "driver.py"
+            driver.write_text(_WHEEL_DRIVER, encoding="utf-8")
+            run_env = {
+                "SystemRoot": os.environ.get("SystemRoot", ""),
+                "LOCALAPPDATA": str(profile / "LocalAppData"),
+                "USERPROFILE": str(profile / "home"),
+                "HOME": str(profile / "home"),
+                "TEMP": str(profile / "temp"),
+                "TMP": str(profile / "temp"),
+                "PYTHONNOUSERSITE": "1",
+                "PATH": os.environ.get("PATH", ""),
+                "SystemDrive": os.environ.get("SystemDrive", ""),
+                "COMSPEC": os.environ.get("COMSPEC", ""),
+                "PATHEXT": os.environ.get("PATHEXT", ""),
+            }
+
+            def drive(mode: str, *extra: str):
+                done = subprocess.run(
+                    [
+                        str(venv_python),
+                        "-B",
+                        str(driver),
+                        str(profile),
+                        str(steam.steam),
+                        str(claude),
+                        str(codex),
+                        str(TOOLS),
+                        mode,
+                        *extra,
+                    ],
+                    cwd=str(profile),
+                    capture_output=True,
+                    text=True,
+                    env=run_env,
+                    timeout=600,
+                )
+                self.assertEqual(done.returncode, 0, done.stdout[-3000:] + done.stderr[-4000:])
+                return json.loads(done.stdout)
+
+            first = drive("setup")
+            self.assertEqual(first["code"], 0)
+            self.assertTrue(
+                os.path.normcase(str(first["module"])).startswith(
+                    os.path.normcase(str(venv))
+                ),
+                first["module"],
+            )
+            payload = first["payload"]
+            self.assertTrue(payload["ok"], payload)
+            report = payload["dayz_test_run"]
+            self.assertTrue(report["ready"], report)
+            self.assertTrue(report["build_ready"], report)
+            self.assertEqual(
+                report["launcher"],
+                {"kind": "python", "ok": True, "projects": ["MyFirstMod"]},
+            )
+            self.assertEqual(report["policy"]["state"], "written")
+            self.assertEqual(report["missing"], [])
+            self.assertEqual(report["next_steps"], [])
+            self.assertEqual(sorted(first["registered"][0]), ["CLAUDE", "CODEX"])
+            self.assertIn("--client-platform", first["registered"][0]["CLAUDE"][1])
+            self.assertIn("claude", first["registered"][0]["CLAUDE"][1])
+            self.assertIn("codex", first["registered"][0]["CODEX"][1])
+
+            home = profile / "home"
+            policy_path = profile / "LocalAppData" / "DayZ_MCP" / "launcher-policy.json"
+            self.assertEqual(report["policy"]["path"], str(policy_path))
+            document = json.loads(policy_path.read_text(encoding="utf-8"))
+            project = document["projects"][0]
+            self.assertEqual(project["mod"], "MyFirstMod")
+            self.assertEqual(project["default_base_mods"], [])
+            self.assertEqual(project["default_source"]["path"], str(home / "DayZ_MCP" / "projects" / "MyFirstMod"))
+            self.assertEqual(
+                project["mod_roots"],
+                [
+                    {
+                        "path": str(home / "DayZ_MCP" / "mods"),
+                        "allow_root_junction": True,
+                    },
+                    {"path": str(steam.item), "allow_root_junction": False},
+                ],
+            )
+            script = (home / "DayZ_MCP" / "projects" / "MyFirstMod" / "scripts" / "5_Mission" / "MyFirstMod.c")
+            self.assertTrue(script.is_file())
+            self.assertIn("[MyFirstMod] loaded", script.read_text(encoding="utf-8"))
+            self.assertTrue((home / "DayZ_MCP" / "mods" / "@DayZ_MCP").exists())
+
+            before_policy = policy_path.read_bytes()
+            before_policy_mtime = policy_path.stat().st_mtime_ns
+            before_home = helpers.tree_state(home)
+            second = drive("setup")
+            self.assertEqual(second["code"], 0)
+            self.assertTrue(second["payload"]["ok"], second["payload"])
+            second_report = second["payload"]["dayz_test_run"]
+            self.assertEqual(second_report["policy"], {"state": "existing", "path": str(policy_path)})
+            self.assertTrue(second_report["ready"])
+            self.assertEqual(
+                second_report["launcher"],
+                {"kind": "python", "ok": True, "projects": ["MyFirstMod"]},
+            )
+            self.assertEqual(policy_path.read_bytes(), before_policy)
+            self.assertEqual(policy_path.stat().st_mtime_ns, before_policy_mtime)
+            self.assertEqual(helpers.tree_state(home), before_home)
+
+            doctor = drive("doctor", str(steam.item))
+            codes = [finding.get("code") for finding in doctor["payload"]["findings"]]
+            self.assertNotIn("PYTHON_LAUNCHER_NOT_READY", codes)
+            self.assertIn("findings", doctor["payload"])
+
+            projects = drive("projects")
+            self.assertTrue(
+                os.path.normcase(str(projects["module"])).startswith(
+                    os.path.normcase(str(venv))
+                ),
+                projects["module"],
+            )
+            self.assertEqual(projects["projects"], {"projects": [{"name": "MyFirstMod"}]})
+
+            # Doctor's silence means the bundle was there and verified: without
+            # it, the same doctor warns about the Python launcher.
+            shutil.rmtree(profile / "LocalAppData" / "DayZ_MCP" / "windows-launchers")
+            missing = drive("doctor", str(steam.item))
+            self.assertIn(
+                "PYTHON_LAUNCHER_NOT_READY",
+                [finding.get("code") for finding in missing["payload"]["findings"]],
+            )
 
 
 if __name__ == "__main__":

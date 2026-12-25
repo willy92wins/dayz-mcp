@@ -25,6 +25,7 @@ from dayz_mcp import (
     app_virtualization,
     dayz_tools_paths,
     host_config,
+    launcher_registry,
     starter_project,
     windows_launcher,
 )
@@ -1050,6 +1051,12 @@ _POLICY_NEEDS_PROJECT_REMEDY = (
     "--project-dev-root <dir>) to write the launcher policy once; setup "
     "never overwrites an existing policy file"
 )
+_LAUNCHER_BUILDER_MISSING = "launcher_builder_missing"
+_LAUNCHER_BUILDER_MISSING_REMEDY = (
+    "this installation is incomplete: the launcher policy validator "
+    "(build_native_launcher) cannot be imported; reinstall dayz-mcp, then run "
+    "dayz-mcp setup --json again"
+)
 # Review R2: --project-mod must never name the @DayZ_MCP bridge; its build
 # output would be Addons of the sealed Workshop item.
 _BRIDGE_PROJECT_MOD_NAMES = frozenset({"dayz_mcp", "@dayz_mcp"})
@@ -1063,12 +1070,29 @@ _DAYZ_TEST_RUN_PROBE_TIMEOUT_S = 10.0
 _PROBE_TIMEOUT_ERROR = "probe_timeout"
 _PROBE_FAILED_ERROR = "probe_failed"
 # dev_root resources required before a run (docs/INSTALL.md:228-231,
-# tools/README-mcp.md:225, tools/README-mcp.md:257). The config text is the
-# minimal one tools/tests/test_vpp_preflight.py:128 uses as healthy.
+# tools/README-mcp.md:225, tools/README-mcp.md:257). DayZ closes a server that
+# lacks hostName ("hostName parameter is missing", "Server name must not be
+# empty") or a valid instanceId ("instanceId parameter is mandatory and must be
+# valid 32-bit integer"); instanceId = 1 matches dayz_test_storage.STORAGE_NAME.
 _SERVER_CONFIG_NAME = "serverDZ.cfg"
 _SERVER_CONFIG_BYTES = (
+    'hostname = "DayZ-MCP test server";\n'
+    'password = "";\n'
+    'passwordAdmin = "";\n'
+    "maxPlayers = 10;\n"
+    "verifySignatures = 0;\n"
+    "forceSameBuild = 0;\n"
+    "disableVoN = 1;\n"
     "allowFilePatching = 1;\n"
+    "instanceId = 1;\n"
     "vppDisablePassword = 1;\n"
+    "class Missions\n"
+    "{\n"
+    "    class DayZ\n"
+    "    {\n"
+    '        template = "dayzOffline.chernarusplus";\n'
+    "    };\n"
+    "};\n"
 ).encode("ascii")
 # Directory layout of the repo-owned mods area (review R1 P1-3): request_path_authority
 # only accredits a leaf mount point under a root that is itself a mount point with
@@ -1099,6 +1123,7 @@ _LAUNCHER_NOT_VERIFIED = "launcher_not_verified"
 _PYTHON_LAUNCHER_NOT_VERIFIED = "python_launcher_not_verified"
 _PYTHON_LAUNCHER_NOT_INSTALLED = "python_launcher_not_installed"
 _PYTHON_LAUNCHER_INSTALL_ERROR = "python_launcher_install_failed"
+_PYTHON_LAUNCHER_GAME_MISSING = "python_launcher_game_missing"
 _PYTHON_LAUNCHER_REMEDY = (
     "run dayz-mcp setup --json from a normal Windows terminal (cmd.exe or "
     "PowerShell) to install or repair the Python launcher"
@@ -1128,20 +1153,6 @@ _USERPROFILE_REMEDY = (
     "setup could not determine your user profile folder from USERPROFILE; run "
     "dayz-mcp setup from a normal Windows session (cmd.exe or PowerShell)"
 )
-
-
-def _python_launcher_selected() -> bool:
-    """Whether setup answers for the Python launcher instead of the compiled one.
-
-    The compiled launcher always wins: if ``approved-launchers.json`` exists
-    beside the package, in whatever state, setup answers and writes exactly as
-    it did before the Python launcher. The Python bundle is Windows-only.
-    """
-    if os.name != "nt":
-        return False
-    from dayz_mcp import launcher_registry
-
-    return not os.path.lexists(str(launcher_registry._CANONICAL_REGISTRY))
 
 
 def _user_dayz_base(environ: Mapping[str, str]) -> Path | None:
@@ -1525,8 +1536,9 @@ def _bounded_read(
 def _resolve_launcher_policy_path(environ: Mapping[str, str] | None = None) -> Path:
     """Same chain as build_native_launcher.resolve_launcher_policy_path.
 
-    build_native_launcher.py is not shipped in the wheel, so setup repeats the
-    selection (env, then %LOCALAPPDATA%\\DayZ_MCP) instead of importing it.
+    DAYZ_MCP_LAUNCHER_POLICY when set, else %LOCALAPPDATA%\\DayZ_MCP. The
+    builder has its own resolver with the same answers; setting up a policy
+    reads this one so a missing policy path can be reported, not raised.
     """
     env = os.environ if environ is None else environ
     if _LAUNCHER_POLICY_ENV in env:
@@ -1543,8 +1555,8 @@ def _resolve_launcher_policy_path(environ: Mapping[str, str] | None = None) -> P
 def _valid_policy_path(value: object) -> bool:
     """Local absolute path accepted by validate_launcher_policy_source.
 
-    Mirrors dayz_test_request._valid_local_absolute_path (the builder's
-    validator lives in an unpackaged module setup cannot import).
+    Mirrors dayz_test_request._valid_local_absolute_path for the paths setup
+    checks before it asks the builder to validate the whole document.
     """
     if not isinstance(value, str) or not 3 <= len(value) <= 520:
         return False
@@ -1582,172 +1594,100 @@ def _load_policy_document(raw: bytes) -> object | None:
         return None
 
 
-_POLICY_PROJECT_KEYS = frozenset(
-    {
-        "build_source_basename",
-        "build_temp_root",
-        "default_base_mods",
-        "default_source",
-        "dev_root",
-        "diag_executable",
-        "game_directory",
-        "mission_aliases",
-        "mission_roots",
-        "mod",
-        "mod_roots",
-        "mods_root",
-    }
-)
-_POLICY_PROJECT_OPTIONAL_KEYS = frozenset(
-    {
-        "allow_retail_server",
-        "attestation",
-        "client_extra_args",
-        "retail_server_executable",
-        "server_extra_args",
-    }
-)
-_POLICY_MISSION_ALIASES = frozenset({"chernarus", "livonia", "sakhal"})
+def _policy_document_valid(document: object) -> bool | None:
+    """True when the builder's own validation accepts this policy document.
 
-
-def _policy_path_within(value: str, roots: Sequence[str]) -> bool:
-    for root in roots:
-        try:
-            common = ntpath.commonpath(
-                (ntpath.normcase(value), ntpath.normcase(root))
-            )
-        except ValueError:
-            continue
-        if common == ntpath.normcase(root):
-            return True
-    return False
-
-
-def _policy_root_intent_valid(value: object) -> bool:
-    return (
-        type(value) is dict
-        and set(value) == {"path", "allow_root_junction"}
-        and type(value["allow_root_junction"]) is bool
-        and _valid_policy_path(value["path"])
-    )
-
-
-def _policy_document_shape_valid(document: object) -> bool:
-    """Structural check of the builder's policy schema for an installed copy.
-
-    ``build_native_launcher`` is not in the wheel; this mirrors the schema it
-    validates when it is importable (``_policy_document_valid``).
+    None when build_native_launcher cannot be imported: the installation is
+    incomplete and the caller leaves the policy untouched.
     """
-    if (
-        type(document) is not dict
-        or set(document) != {"format_version", "projects"}
-        or type(document["format_version"]) is not int
-        or document["format_version"] != 1
-    ):
-        return False
-    projects = document["projects"]
-    if type(projects) is not list or not 1 <= len(projects) <= 128:
-        return False
-    try:
-        from dayz_mcp.dayz_test_attestation import parse_attestation
-        from dayz_mcp.dayz_test_request import _valid_mod_entry, _valid_string_list
-        from dayz_mcp.dayz_test_worker import (
-            _valid_build_source_basename,
-            valid_extra_args,
-            valid_retail_server_executable,
-        )
-    except ImportError:
-        return False
-    seen: set[tuple[str, str]] = set()
-    for project in projects:
-        if (
-            type(project) is not dict
-            or not _POLICY_PROJECT_KEYS <= set(project)
-            or not set(project) <= _POLICY_PROJECT_KEYS | _POLICY_PROJECT_OPTIONAL_KEYS
-        ):
-            return False
-        allow_retail_server = project.get("allow_retail_server")
-        if "allow_retail_server" in project and type(allow_retail_server) is not bool:
-            return False
-        if "retail_server_executable" in project:
-            if allow_retail_server is not True or not valid_retail_server_executable(
-                project["retail_server_executable"]
-            ):
-                return False
-        elif allow_retail_server is True:
-            return False
-        if "attestation" in project:
-            try:
-                parse_attestation(project["attestation"])
-            except ValueError:
-                return False
-        for key in ("client_extra_args", "server_extra_args"):
-            if key in project and (
-                type(project[key]) is not list or not valid_extra_args(project[key])
-            ):
-                return False
-        mod = project["mod"]
-        if type(mod) is not str or _PROJECT_MOD_RE.fullmatch(mod) is None:
-            return False
-        if not _policy_root_intent_valid(project["default_source"]):
-            return False
-        if not _policy_root_intent_valid(project["dev_root"]):
-            return False
-        roots: dict[str, list[str]] = {}
-        for key in ("mission_roots", "mod_roots"):
-            entries = project[key]
-            if type(entries) is not list or not 1 <= len(entries) <= 64:
-                return False
-            if not all(_policy_root_intent_valid(item) for item in entries):
-                return False
-            paths = [str(item["path"]) for item in entries]
-            if len({ntpath.normcase(path) for path in paths}) != len(paths):
-                return False
-            roots[key] = paths
-        base_mods = project["default_base_mods"]
-        if not _valid_string_list(base_mods) or not all(
-            _valid_mod_entry(item, tuple(roots["mod_roots"])) for item in base_mods
-        ):
-            return False
-        for key in ("build_temp_root", "diag_executable", "game_directory", "mods_root"):
-            if not _valid_policy_path(project[key]):
-                return False
-        if not _valid_build_source_basename(project["build_source_basename"]):
-            return False
-        aliases = project["mission_aliases"]
-        if (
-            type(aliases) is not dict
-            or not _POLICY_MISSION_ALIASES <= set(aliases)
-            or not all(type(key) is str and key for key in aliases)
-            or not all(_valid_policy_path(item) for item in aliases.values())
-            or not all(
-                _policy_path_within(item, roots["mission_roots"])
-                for item in aliases.values()
-            )
-        ):
-            return False
-        if ntpath.normcase(project["mods_root"]) not in {
-            ntpath.normcase(path) for path in roots["mod_roots"]
-        }:
-            return False
-        identity = (mod.casefold(), str(project["dev_root"]["path"]).casefold())
-        if identity in seen:
-            return False
-        seen.add(identity)
-    return True
-
-
-def _policy_document_valid(document: object) -> bool:
-    """True when the builder's own validation accepts this policy document."""
     try:
         import build_native_launcher as builder
     except ImportError:
-        return _policy_document_shape_valid(document)
+        return None
     try:
         builder.validate_launcher_policy_source(document)
     except ValueError:
         return False
     return True
+
+
+def _policy_missing_diag(policy: Mapping[str, object]) -> str | None:
+    """The policy's DayZDiag_x64.exe that is not on disk, or None."""
+    path_value = policy.get("path")
+    if not isinstance(path_value, str) or not path_value:
+        return None
+    try:
+        raw = Path(path_value).read_bytes()
+    except OSError:
+        return None
+    document = _load_policy_document(raw)
+    if not isinstance(document, dict):
+        return None
+    projects = document.get("projects")
+    if not isinstance(projects, list):
+        return None
+    for project in projects:
+        if not isinstance(project, dict):
+            continue
+        diag = project.get("diag_executable")
+        if isinstance(diag, str) and diag and not _is_file(Path(diag)):
+            return diag
+    return None
+
+
+def _policy_game_missing_remedy(policy_path: str) -> str:
+    quoted = subprocess.list2cmdline([policy_path])
+    return (
+        f"the launcher policy names a DayZDiag_x64.exe that is not there; "
+        f"rename {quoted} to a free name that does not exist yet, then run "
+        f"dayz-mcp setup --json"
+    )
+
+
+def _daemon_game_path(
+    *,
+    environ: Mapping[str, str],
+    registry_reader: Callable[[str, str, str], str | None] | None,
+    steam_root: Path | None,
+    dayz_root: Path | None,
+) -> str | None:
+    """Game folder for the client entry's --game-path, or None for the daemon default.
+
+    It is the folder of the DayZDiag_x64.exe the policy names (or would name),
+    so the daemon accepts the same executable the policy launches.
+    """
+    folder: str | None = None
+    try:
+        policy_path = _resolve_launcher_policy_path(environ)
+    except ValueError:
+        policy_path = None
+    if policy_path is not None:
+        try:
+            raw = policy_path.read_bytes()
+        except OSError:
+            raw = b""
+        document = _load_policy_document(raw) if raw else None
+        if isinstance(document, dict):
+            projects = document.get("projects")
+            if isinstance(projects, list):
+                for project in projects:
+                    if not isinstance(project, dict):
+                        continue
+                    diag = project.get("diag_executable")
+                    if isinstance(diag, str) and diag:
+                        folder = ntpath.dirname(ntpath.normpath(diag))
+                        break
+    if folder is None:
+        tools = _dayz_tools_root(environ, registry_reader, steam_root, dayz_root)
+        steam = _steam_client_root(steam_root, tools, dayz_root)
+        diag_executable = _dayz_diag_executable(dayz_root, tools, steam)
+        if diag_executable is not None:
+            folder = ntpath.normpath(str(diag_executable.parent))
+    if folder is None:
+        return None
+    if _same_path(folder, dayz_tools_paths.default_game_path()):
+        return None
+    return folder
 
 
 def _project_intent(
@@ -1763,10 +1703,10 @@ def _project_intent(
 ) -> dict[str, object]:
     return {
         "mod": project_mod,
-        # The bridge Workshop item lives outside the profile; the schema
-        # requires every absolute default_base_mods entry inside one of
-        # mod_roots.
-        "default_base_mods": [item_text],
+        # The junction mods\@DayZ_MCP that setup creates is the bridge folder
+        # the default extra_mods names; a base mod does not count as the
+        # bridge (dayz_test_tool._extra_mods_with_bridge_default).
+        "default_base_mods": [],
         "default_source": {"path": source_text, "allow_root_junction": False},
         "dev_root": {"path": dev_text, "allow_root_junction": False},
         "mission_roots": [
@@ -2600,6 +2540,15 @@ def _plan_python_launcher_policy(
     original: bytes | None = None
     existing_document: dict[str, object] | None = None
     existing_projects: list[object] = []
+
+    def builder_missing() -> dict[str, object]:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": [_LAUNCHER_BUILDER_MISSING],
+            "remedy": _LAUNCHER_BUILDER_MISSING_REMEDY,
+        }
+
     # The policy is read and checked first: an existing, conflicting or
     # invalid file answers before any write destination is judged.
     if policy_exists:
@@ -2612,7 +2561,10 @@ def _plan_python_launcher_policy(
                 "missing": ["policy_write"],
             }
         loaded = _load_policy_document(original)
-        if loaded is None or not _policy_document_valid(loaded):
+        accepted = None if loaded is None else _policy_document_valid(loaded)
+        if loaded is not None and accepted is None:
+            return builder_missing()
+        if not accepted:
             return {
                 "state": "blocked",
                 "path": str(policy_path),
@@ -2694,7 +2646,10 @@ def _plan_python_launcher_policy(
         assert original is not None
         updated = dict(existing_document)
         updated["projects"] = [*existing_projects, project]
-        if not _policy_document_valid(updated):
+        accepted = _policy_document_valid(updated)
+        if accepted is None:
+            return builder_missing()
+        if not accepted:
             return {
                 "state": "blocked",
                 "path": str(policy_path),
@@ -2722,7 +2677,10 @@ def _plan_python_launcher_policy(
             "python": True,
         }
     document = {"format_version": 1, "projects": [project]}
-    if not _policy_document_valid(document):
+    accepted = _policy_document_valid(document)
+    if accepted is None:
+        return builder_missing()
+    if not accepted:
         return {
             "state": "blocked",
             "path": str(policy_path),
@@ -3477,9 +3435,12 @@ def _python_launcher_dayz_test_run_report(
     policy_installed = policy.get("state") in {"written", "updated", "existing"} and isinstance(
         policy.get("path"), str
     )
+    policy_missing_game: str | None = None
+    if policy_installed:
+        policy_missing_game = _policy_missing_diag(policy)
     install_result: object = None
     install_error: str | None = None
-    if policy_installed:
+    if policy_installed and policy_missing_game is None:
         try:
             install_result = windows_launcher.install(Path(str(policy["path"])))
         except Exception:  # noqa: BLE001 - a launcher failure never changes ok
@@ -3488,14 +3449,19 @@ def _python_launcher_dayz_test_run_report(
     # launcher probe gets a fresh probe_timeout_s budget of its own.
     launcher_value: object = None
     launcher_error: str | None = None
-    if policy_installed and install_error is None:
+    if policy_installed and install_error is None and policy_missing_game is None:
         launcher_value, launcher_error = _probe_with_deadline(
             launcher_probe, time.monotonic() + max(0.0, probe_timeout_s)
         )
     verified = bool(launcher_value) if launcher_error is None else False
-    launcher_ok = verified and install_error is None and policy_installed
+    launcher_ok = (
+        verified
+        and install_error is None
+        and policy_installed
+        and policy_missing_game is None
+    )
     projects: list[str] = []
-    if install_error is None and isinstance(install_result, dict):
+    if launcher_ok and isinstance(install_result, dict):
         reported = install_result.get("projects")
         if isinstance(reported, list) and all(isinstance(item, str) for item in reported):
             projects = list(reported)
@@ -3505,7 +3471,12 @@ def _python_launcher_dayz_test_run_report(
         "projects": projects,
     }
     if not launcher_ok:
-        if not policy_installed:
+        if policy_missing_game is not None:
+            launcher_entry["error"] = _PYTHON_LAUNCHER_GAME_MISSING
+            launcher_entry["remedy"] = _policy_game_missing_remedy(
+                str(policy["path"])
+            )
+        elif not policy_installed:
             launcher_entry["error"] = _PYTHON_LAUNCHER_NOT_INSTALLED
             launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY
         elif install_error is not None:
@@ -3700,7 +3671,7 @@ def _run_setup(
     steam_root: Path | None = None
     library_root: Path | None = None
     needs_steam = args.dayz is None or args.item is None
-    if needs_steam:
+    if args.steam is not None or needs_steam:
         if args.steam is not None:
             steam_root = Path(args.steam)
         else:
@@ -4093,6 +4064,9 @@ def _run_setup(
             runner=runner,
         )
         key = install_mcp._load_or_create_key(keyfile, key_factory)
+        # When --dayz and --item were both explicit, phase 1 never read the
+        # registry; the informative probe must keep that promise too.
+        probe_registry = registry_reader if needs_steam else (lambda *_args: None)
         options = install_mcp.InstallerOptions(
             port=port,
             keyfile=keyfile,
@@ -4111,6 +4085,12 @@ def _run_setup(
             instance_token=token,
             clients=selected_clients,
             daemon_authority=True,
+            game_path=_daemon_game_path(
+                environ=os.environ,
+                registry_reader=probe_registry,
+                steam_root=steam_root,
+                dayz_root=dayz_root,
+            ),
         )
         report = install_mcp.register_clients(options, venv_python, runner=runner)
         reported = report.get("clients") if isinstance(report, dict) else None
@@ -4179,9 +4159,6 @@ def _run_setup(
     probe_toolchain: Callable[[], tuple[object, object]] = (
         _probe_toolchains if toolchain_probe is None else toolchain_probe
     )
-    # When --dayz and --item were both explicit, phase 1 never read the
-    # registry; the informative probe must keep that promise too.
-    probe_registry = registry_reader if needs_steam else (lambda *_args: None)
     dayz_test_run = _dayz_test_run_report(
         environ=os.environ,
         registry_reader=probe_registry,
@@ -4195,7 +4172,7 @@ def _run_setup(
         project_source=args.project_source,
         project_dev_root=args.project_dev_root,
         probe_timeout_s=probe_timeout_s,
-        python_launcher=_python_launcher_selected(),
+        python_launcher=launcher_registry.python_launcher_selected(),
     )
 
     return _emit(

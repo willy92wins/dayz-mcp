@@ -422,7 +422,7 @@ from dayz_mcp.box_occupancy import (
 from dayz_mcp import coordination_auto_repair  # noqa: F401
 if os.name == "nt":
     from dayz_mcp import native_bundle, native_launcher_backend  # noqa: F401
-    from dayz_mcp import windows_launcher, windows_worker_host  # noqa: F401
+    from dayz_mcp import windows_launcher, windows_relay, windows_worker_host  # noqa: F401
 else:
     # The Linux closure: the bundle loader, the relay, the stand-in that
     # secure_launcher imports as native_launcher_backend, the Steam gate and

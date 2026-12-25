@@ -1042,6 +1042,40 @@ class WindowsRelayTest(unittest.TestCase):
                 self.assertEqual(json.loads(responses[0]), {"error": "broker_child_failed", "ok": False})
                 self.assert_no_leftovers()
 
+    def test_a_lifecycle_reader_that_never_starts_still_closes_the_child_streams(self) -> None:
+        status = self.lifecycle_frame("status", run_id=None)
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(status)},
+                    {"op": "terminal", "body": {"ok": False}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        spawned: list[subprocess.Popen[bytes]] = []
+        real_spawn = windows_relay._spawn_lifecycle_child
+
+        def capture_spawn(bundle, *, temp, secrets_env):
+            child = real_spawn(bundle, temp=temp, secrets_env=secrets_env)
+            spawned.append(child)
+            return child
+
+        def refuse_start(_reader) -> None:
+            raise RuntimeError("can't start new thread")
+
+        with patch.object(
+            windows_relay, "_spawn_lifecycle_child", side_effect=capture_spawn
+        ), patch.object(windows_relay._OutputReader, "start", refuse_start):
+            code = self.launch()
+        self.assertEqual(code, 0)
+        responses = self._responses()
+        self.assertEqual(json.loads(responses[0]), {"error": "broker_child_failed", "ok": False})
+        self.assertEqual(len(spawned), 1)
+        self.assertTrue(spawned[0].stdin.closed, "lifecycle stdin left open")
+        self.assertTrue(spawned[0].stdout.closed, "lifecycle stdout left open")
+        self.assert_no_leftovers()
+
     def test_a_lifecycle_child_that_overruns_its_deadline_is_killed(self) -> None:
         status = self.lifecycle_frame("status", run_id=None)
         self.configure(
