@@ -373,13 +373,18 @@ def _python_launcher_lifecycle() -> tuple[list[str], str] | None:
 
 
 def _python_launcher_argv_matches(argv: list[str], expected: list[str]) -> bool:
-    """The launcher's line: only the two option paths fold case on Windows.
+    """The launcher's line: only its paths fold case on Windows.
 
     Flags and the ``-c`` source are text: folding them admits ``-i -s`` for
     ``-I -S``.
     """
 
-    if not argv or len(argv) != len(expected) or not _same_path(argv[0], expected[0]):
+    if not argv or len(argv) != len(expected):
+        return False
+    # samefile, which the caller asks of the image, follows junctions and
+    # symlinks: an alias of the interpreter in another folder would read its
+    # own pyvenv.cfg before this host runs.
+    if not _same_path(argv[0], expected[0]):
         return False
     folded = {
         expected.index(name) + 1
@@ -434,8 +439,6 @@ def _python_launcher_peer_checked(connection: object) -> SealedCaller | bool:
     argv = child.cmdline()
     if not _python_launcher_argv_matches(argv, expected):
         return False
-    # samefile follows junctions and symlinks: an alias of the interpreter in
-    # another folder would read its own pyvenv.cfg before this host runs.
     image = child.exe()
     if not _same_file(image, expected[0]):
         return False
