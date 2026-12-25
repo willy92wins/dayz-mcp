@@ -60,6 +60,8 @@ _ERROR_LINE = re.compile(r"^(?:\[[^\]\r\n]*\]\s*)?\[ERROR\]\s*:\s?(.*)$")
 _LOG4NET_FORMAT = re.compile(r"<format>(.*?)</format>", re.S)
 _MARK_PREFIX = re.compile(r"^\s*!>\s?")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+# A Windows path can carry a lone surrogate; UTF-8 cannot write it.
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 _BUILD_FAILED = re.compile(r"\[ERROR\]\s*:\s*(?:!>\s*)?Build failed\s*$")
 _PBO_DEST = re.compile(r"\[dest\]=(.+)$")
 _FILE_LINE = re.compile(r"(?P<path>[^\r\n]+?)\s*,?\s+line\s+(?P<line>\d+)\b", re.I)
@@ -74,6 +76,9 @@ class BuildReport:
     errors: tuple[str, ...] = ()
     pbo: str | None = None
     deadline_s: float | None = None
+    # dayzmake prints what went wrong last: when the block must lose lines,
+    # its oldest ones go first.
+    trim_oldest_first: bool = False
 
 
 def canonical_json(value: object) -> bytes:
@@ -107,7 +112,7 @@ def _lines(text: str) -> list[str]:
 
 
 def _clean(text: str) -> str:
-    return _CONTROL.sub(" ", text).strip()
+    return _SURROGATE.sub("\ufffd", _CONTROL.sub(" ", text)).strip()
 
 
 def _redact(text: str, secrets: tuple[str, ...]) -> str:
@@ -155,6 +160,13 @@ def file_line(text: str) -> tuple[str, int] | None:
     return None
 
 
+def _named_first(lines: list[str]) -> list[str]:
+    """Lines that name a file and a line number go first: they are the evidence
+    of a source error, and the ones a block that must shrink cannot lose."""
+    named = [line for line in lines if file_line(line) is not None]
+    return named + [line for line in lines if file_line(line) is None]
+
+
 # ---------------------------------------------------------------- the errors
 
 
@@ -181,7 +193,7 @@ def _addonbuilder_errors(text: str, secrets: tuple[str, ...]) -> list[str]:
         seen.add(message)
         (fallback if _low_priority(message) else better).append(message)
     chosen = better if better else fallback
-    return chosen[:MAX_ERRORS]
+    return _named_first(chosen)[:MAX_ERRORS]
 
 
 def _dayzmake_errors(text: str, secrets: tuple[str, ...]) -> list[str]:
@@ -262,6 +274,7 @@ def dayzmake_report(
         cause=cause,
         errors=tuple(errors),
         pbo=_pbo_field(named, hidden),
+        trim_oldest_first=True,
     )
 
 
@@ -273,15 +286,19 @@ def refused_report(text: str, *, secrets: object = ()) -> BuildReport:
         line = _clean(_redact(raw_line, hidden))[:MAX_LINE_CHARS].strip()
         if line and line not in errors:
             errors.append(line)
+    if not errors:
+        # decode refuses a refusal with no text; with none, the generic answer
+        # is the same sentence remediation() already gives it.
+        return BuildReport(cause=CAUSE_PACKER_FAILED)
     return BuildReport(cause=CAUSE_DAYZMAKE_REFUSED, errors=tuple(errors[:MAX_ERRORS]))
 
 
 def missing_report(text: str) -> BuildReport:
     """No AddonBuilder at all: the relay's own message, kept as it was."""
     line = _clean(text)[:MAX_LINE_CHARS].strip()
-    return BuildReport(
-        cause=CAUSE_ADDON_BUILDER_MISSING, errors=(line,) if line else ()
-    )
+    if not line:
+        return BuildReport(cause=CAUSE_PACKER_FAILED)
+    return BuildReport(cause=CAUSE_ADDON_BUILDER_MISSING, errors=(line,))
 
 
 def timeout_report(deadline_s: float) -> BuildReport:
@@ -335,37 +352,83 @@ def remediation(report: BuildReport) -> str:
 # ---------------------------------------------------------------- the block
 
 
+def _clean_line(value: object) -> str:
+    return _clean(str(value))[:MAX_LINE_CHARS].strip()
+
+
+def _encoded_deadline(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or not 0.0 < number <= MAX_DEADLINE_S:
+        return None
+    return number
+
+
+def _encodable_cause(
+    cause: str, errors: list[str], pbo: str | None, deadline: float | None
+) -> str:
+    """The cause the block can carry: each one only with its own evidence."""
+    if cause == CAUSE_BUILD_TIMEOUT and deadline is not None and not errors:
+        return cause
+    if cause == CAUSE_SOURCE_ERROR and any(file_line(line) for line in errors):
+        return cause
+    if cause in (CAUSE_ADDON_BUILDER_MISSING, CAUSE_DAYZMAKE_REFUSED) and errors:
+        return cause
+    if cause in (CAUSE_PBO_COPY_CODEPAGE, CAUSE_PBO_COPY_LOCKED) and pbo is not None:
+        return cause
+    return CAUSE_PACKER_FAILED
+
+
+def _drop_one(errors: list[str], *, oldest_first: bool, keep_evidence: bool) -> bool:
+    """Drop one line; a line naming a file and a line number goes last."""
+    named = [index for index, line in enumerate(errors) if file_line(line) is not None]
+    plain = [index for index, line in enumerate(errors) if file_line(line) is None]
+    candidates = plain
+    if not candidates:
+        if keep_evidence and len(named) <= 1:
+            return False
+        candidates = named
+    del errors[candidates[0] if oldest_first else candidates[-1]]
+    return True
+
+
 def encode(report: BuildReport) -> bytes:
-    """Mark + canonical JSON + newline, at most MAX_BLOCK_BYTES bytes."""
-    errors = [
-        _clean(str(line))[:MAX_LINE_CHARS].strip()
-        for line in report.errors[:MAX_ERRORS]
-        if str(line)
-    ]
-    errors = [line for line in errors if line]
-    pbo = report.pbo
-    if isinstance(pbo, str):
-        pbo = _clean(pbo)[:MAX_LINE_CHARS].strip() or None
-    else:
-        pbo = None
-    deadline = report.deadline_s
+    """Mark + canonical JSON + newline, at most MAX_BLOCK_BYTES bytes.
+
+    Whatever report comes in, the block written is one ``decode`` accepts: a
+    cause without its evidence in the block is not written, and the lines that
+    name a file and a line number are the last ones to go.
+    """
+    errors = _named_first(
+        [line for line in map(_clean_line, report.errors[:MAX_ERRORS]) if line]
+    )
+    raw_pbo = report.pbo if isinstance(report.pbo, str) else ""
+    pbo: str | None = _clean_line(raw_pbo) if raw_pbo else None
+    deadline = _encoded_deadline(report.deadline_s)
+    cause = _encodable_cause(report.cause, errors, pbo, deadline)
+    if cause != CAUSE_BUILD_TIMEOUT:
+        deadline = None
     value: dict[str, object] = {
-        "cause": report.cause,
+        "cause": cause,
         "deadline_s": deadline,
         "errors": errors,
-        "pbo": pbo,
+        "pbo": pbo if pbo else None,
     }
     while True:
         block = MARK + canonical_json(value) + b"\n"
         if len(block) <= MAX_BLOCK_BYTES:
             return block
-        # The first lines win: drop from the end until the block fits.
-        if errors:
-            errors.pop()
-            value["errors"] = errors
+        if _drop_one(
+            errors,
+            oldest_first=report.trim_oldest_first,
+            keep_evidence=cause == CAUSE_SOURCE_ERROR,
+        ):
             continue
-        if pbo is not None:
-            pbo = None
+        if value["pbo"] is not None and cause not in (
+            CAUSE_PBO_COPY_CODEPAGE,
+            CAUSE_PBO_COPY_LOCKED,
+        ):
             value["pbo"] = None
             continue
         raise ValueError("build_report_too_large")

@@ -379,5 +379,205 @@ class ProducerBlocksTest(unittest.TestCase):
         self.assertIn("[REDACTED]", decoded.errors[0])
 
 
+class EncoderDecoderAgreementTest(unittest.TestCase):
+    """``encode`` only writes blocks ``decode`` accepts, whatever the report."""
+
+    def test_eleven_long_plain_errors_leave_the_useful_line_inside_the_block(self) -> None:
+        filler = "[2026-12-25 00:00:00,000] [ERROR]: " + "x" * 270
+        useful = "[2026-12-25 00:00:00,000] [ERROR]: !> File P:\\MiMod\\config.cpp, line 12: bad"
+        log = ("\n".join([filler] * 11 + [useful]) + "\n").encode("utf-8")
+        report = build_report.addon_builder_report(log, pbo=PBO)
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_ERROR)
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        decoded = _decode(block)
+        self.assertEqual(decoded.cause, build_report.CAUSE_SOURCE_ERROR)
+        self.assertEqual(
+            decoded.errors[0], "File P:\\MiMod\\config.cpp, line 12: bad"
+        )
+        self.assertIn("config.cpp", build_report.remediation(decoded))
+
+    def test_more_than_twelve_errors_still_keep_the_useful_line(self) -> None:
+        lines = [
+            f"[2026-12-25 00:00:00,000] [ERROR]: plain error {index}"
+            for index in range(15)
+        ]
+        lines.insert(
+            13,
+            "[2026-12-25 00:00:00,000] [ERROR]: !> File P:\\MiMod\\config.cpp, line 7: bad",
+        )
+        log = ("\n".join(lines) + "\n").encode("utf-8")
+        report = build_report.addon_builder_report(log, pbo=PBO)
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_ERROR)
+        self.assertEqual(report.errors[0], "File P:\\MiMod\\config.cpp, line 7: bad")
+        decoded = _decode(build_report.encode(report))
+        self.assertEqual(decoded.cause, build_report.CAUSE_SOURCE_ERROR)
+        self.assertEqual(decoded.errors[0], "File P:\\MiMod\\config.cpp, line 7: bad")
+
+    def test_a_dayzmake_block_that_must_shrink_drops_its_oldest_lines(self) -> None:
+        lines = [f"row {index} " + "y" * 290 for index in range(12)]
+        report = build_report.dayzmake_report(("\n".join(lines) + "\n").encode(), pbo=PBO)
+        block = build_report.encode(report)
+        decoded = _decode(block)
+        self.assertLess(len(decoded.errors), 12)
+        self.assertIn(lines[-1], decoded.errors)
+        self.assertNotIn(lines[0], decoded.errors)
+
+    def test_a_lone_surrogate_in_a_path_is_replaced_and_never_raises(self) -> None:
+        report = build_report.BuildReport(
+            cause=build_report.CAUSE_PBO_COPY_LOCKED,
+            errors=("Build failed",),
+            pbo="C:\\dev\\M\udcff\\Addons\\MyMod.pbo",
+        )
+        block = build_report.encode(report)
+        decoded = _decode(block)
+        assert decoded.pbo is not None
+        self.assertIn("\ufffd", decoded.pbo)
+        self.assertFalse(any(0xD800 <= ord(char) <= 0xDFFF for char in decoded.pbo))
+        refused = build_report.refused_report("dayzmake refused: \ud800 bad path")
+        decoded_refused = _decode(build_report.encode(refused))
+        self.assertFalse(
+            any(
+                0xD800 <= ord(char) <= 0xDFFF
+                for line in decoded_refused.errors
+                for char in line
+            )
+        )
+
+    def test_what_encode_writes_decode_accepts_for_hundreds_of_random_logs(self) -> None:
+        import random
+
+        rng = random.Random(20261225)
+        alphabet = (
+            "abcdefghij ABCDEFG 0123456789:;,.'\"\\/()[]{}<>=+-_*#!?"
+            "áéíóúñÁÉÍÓÚÑüç"
+            "привет"
+            "🚀✅"
+            "\x00\x07\x1b\x0c\t\r\x7f\x9f"
+        )
+        names = (
+            "C:\\dev\\MyMod\\config.cpp",
+            "C:\\dev\\кирилица\\config.cpp",
+            "C:\\dev\\ñandú\\scripts\\5_Mission\\MyMod.c",
+            'C:\\dev\\My"Mod\\config.cpp',
+            "D:\\a\\b\\c.rvmat",
+        )
+
+        def junk(length: int) -> str:
+            return "".join(rng.choice(alphabet) for _ in range(length))
+
+        def useful_line() -> str:
+            return (
+                f"File {rng.choice(names)}, line {rng.randint(1, 4000)}: "
+                + junk(rng.randint(0, 30))
+            )
+
+        def random_line() -> str:
+            roll = rng.random()
+            if roll < 0.08:
+                return ""
+            if roll < 0.2:
+                return useful_line()
+            if roll < 0.45:
+                return junk(rng.randint(1, 40))
+            if roll < 0.75:
+                return junk(rng.randint(41, 200))
+            return junk(rng.randint(201, 620))
+
+        def addonbuilder_log() -> bytes:
+            lines: list[str] = []
+            for _ in range(rng.randint(0, 40)):
+                roll = rng.random()
+                body = random_line()
+                if roll < 0.15:
+                    lines.append(f"[2026-12-25 00:00:00,000] [INFO ]: {body}")
+                elif roll < 0.25:
+                    lines.append(
+                        "<log4net.Error>Exception during StringFormat: bad "
+                        f"<format>!> {body}</format><args>{{}}</args></log4net.Error>"
+                    )
+                elif roll < 0.35:
+                    lines.append(
+                        f"Copying PBO. [source]=C:\\dev\\x\\temp\\MyMod.pbo, [dest]={body}"
+                    )
+                elif roll < 0.45:
+                    lines.append("[2026-12-25 00:00:00,000] [ERROR]: Build failed")
+                else:
+                    lines.append(
+                        f"[2026-12-25 00:00:00,{rng.randint(0, 999):03d}] [ERROR]: "
+                        f"{rng.choice(['', '!> '])}{body}"
+                    )
+            text = "\n".join(lines) + ("\n" if rng.random() < 0.8 else "")
+            raw = text.encode("utf-8")
+            if rng.random() < 0.25:
+                # Not UTF-8: the code page of the PC decides, and it never raises.
+                raw = raw.replace("á".encode("utf-8"), b"\xe1")
+                raw = raw.replace("привет".encode("utf-8"), b"\xf0\xf2\xe8\xe2\xe5\xf2")
+            return raw
+
+        def dayzmake_log() -> bytes:
+            lines = [random_line() for _ in range(rng.randint(0, 40))]
+            text = "\n".join(lines) + ("\n" if rng.random() < 0.8 else "")
+            raw = text.encode("utf-8")
+            if rng.random() < 0.25:
+                raw = raw.replace("á".encode("utf-8"), b"\xe1")
+            return raw
+
+        def maybe_surrogate(value: str) -> str:
+            if rng.random() < 0.3 and value:
+                at = rng.randint(0, len(value))
+                return value[:at] + rng.choice(["\ud800", "\udcff", "\ud83d"]) + value[at:]
+            return value
+
+        def maybe_pbo() -> str | None:
+            if rng.random() < 0.1:
+                return None
+            return maybe_surrogate(
+                f"C:\\dev\\{junk(rng.randint(1, 12))}\\out\\Addons\\{junk(rng.randint(1, 12))}.pbo"
+            )
+
+        def maybe_secrets() -> tuple[str, ...]:
+            if rng.random() < 0.3:
+                return (junk(rng.randint(3, 20)), junk(rng.randint(3, 20)))
+            return ()
+
+        causes = {
+            "addonbuilder": lambda: build_report.addon_builder_report(
+                addonbuilder_log(), pbo=maybe_pbo(), secrets=maybe_secrets()
+            ),
+            "dayzmake": lambda: build_report.dayzmake_report(
+                dayzmake_log(), pbo=maybe_pbo(), secrets=maybe_secrets()
+            ),
+            "refused": lambda: build_report.refused_report(
+                "\n".join(random_line() for _ in range(rng.randint(0, 6))),
+                secrets=maybe_secrets(),
+            ),
+            "missing": lambda: build_report.missing_report(
+                "\n".join(random_line() for _ in range(rng.randint(0, 6)))
+            ),
+            "timeout": lambda: build_report.timeout_report(
+                rng.choice([0.5, 0.8, 6.0, 60.0, 7200.0, 1e9])
+            ),
+        }
+        kinds = tuple(causes)
+        for _ in range(400):
+            kind = rng.choice(kinds)
+            with self.subTest(kind=kind, iteration=_):
+                report = causes[kind]()
+                block = build_report.encode(report)
+                self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+                self.assertTrue(block.startswith(build_report.MARK))
+                self.assertTrue(block.endswith(b"\n"))
+                rest, decoded = build_report.decode(block)
+                self.assertEqual(rest, b"")
+                self.assertIsNotNone(decoded)
+                assert decoded is not None
+                self.assertEqual(decoded.cause, report.cause)
+                if decoded.cause == build_report.CAUSE_SOURCE_ERROR:
+                    self.assertTrue(
+                        any(build_report.file_line(line) for line in decoded.errors)
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
