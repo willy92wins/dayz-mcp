@@ -21,6 +21,7 @@ from contextlib import (
 )
 from dataclasses import dataclass, replace
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Protocol, cast
 
 from dayz_mcp import (
@@ -1532,11 +1533,60 @@ def _server_profile_root(
     return None
 
 
+def _profile_folder_state(folder: str) -> tuple[str, str]:
+    """What is at a needed profile folder: 'ok', 'missing', 'file' or
+    'unreadable'. The second item is the path in the way for 'file' (the
+    folder itself, or the first parent that exists and is not a folder) and
+    the OS error text when unreadable."""
+    state = _profile_folder_entry(folder)
+    if state is not None:
+        return state
+    for parent in Path(folder).parents:
+        state = _profile_folder_entry(str(parent))
+        if state is None:
+            continue
+        if state[0] == "ok":
+            # The first folder that is there can be listed: the leaf is absent.
+            return "missing", ""
+        if state[0] == "unreadable":
+            # The OS error text escapes the path; name the folder plainly.
+            return "unreadable", f"{parent}: {state[1]}"
+        return state
+    return "missing", ""
+
+
+def _profile_folder_entry(folder: str) -> tuple[str, str] | None:
+    """The state of ``folder`` itself ('ok', 'file' or 'unreadable', with the
+    detail) or None when nothing has that name and no parent blocks the look."""
+    try:
+        info = os.stat(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        try:
+            os.lstat(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as error:
+            return "unreadable", str(error)
+        # A file, or a link (a broken one too) with the folder's name.
+        return "file", folder
+    except OSError as error:
+        return "unreadable", str(error)
+    if not S_ISDIR(info.st_mode):
+        return "file", folder
+    try:
+        with os.scandir(folder):
+            pass
+    except OSError as error:
+        return "unreadable", str(error)
+    return "ok", ""
+
+
 def _instance_folder_missing(
     policy: dayz_test_request.RequestProjectPolicy, mode: str
-) -> str | None:
+) -> tuple[str, str, str] | None:
     """The first profile folder a launch of ``mode`` needs that is not a
-    directory, or None when every one of them is there.
+    readable directory, as ``(folder, state, detail)`` from that one read,
+    or None when every one of them is there.
 
     Every started role needs its root (dev_root\\_server, dev_root\\_client).
     The default instance also needs its ``profiles`` leaf: docs/INSTALL.md
@@ -1558,11 +1608,9 @@ def _instance_folder_missing(
         else:
             needed.append(root)
     for folder in needed:
-        try:
-            if not Path(folder).is_dir():
-                return folder
-        except OSError:
-            return folder
+        state, detail = _profile_folder_state(folder)
+        if state != "ok":
+            return folder, state, detail
     return None
 
 
@@ -1571,13 +1619,36 @@ def _instance_config_missing_remediation(
 ) -> str | None:
     """The next step when an instance_config_missing failure is a profile
     folder that is not there, or None for any other cause of that code."""
-    folder = _instance_folder_missing(policy, mode)
-    if folder is None:
+    problem = _instance_folder_missing(policy, mode)
+    if problem is None:
         return None
-    text = (
-        f"The profile folder {folder} is missing. Create it (an empty folder "
-        "is enough), then run the test again."
-    )
+    folder, state, detail = problem
+    if state == "file":
+        if detail == folder:
+            text = (
+                f"The profile folder {folder} is a file or a broken link, not "
+                "a folder."
+            )
+        else:
+            text = (
+                f"The profile folder cannot be created: {detail} is a file or "
+                "a broken link, not a folder."
+            )
+        text += (
+            " Move it away (a broken link can be removed alone, without "
+            "deleting what it points to), create the folder (an empty folder "
+            "is enough), then run the test again."
+        )
+    elif state == "unreadable":
+        text = (
+            f"The profile folder {folder} cannot be read ({detail}). Fix its "
+            "permissions, then run the test again."
+        )
+    else:
+        text = (
+            f"The profile folder {folder} is missing. Create it (an empty folder "
+            "is enough), then run the test again."
+        )
     record = _mode_record(mode)
     server_root = ntpath.join(policy.dev_root, "_server")
     if record is not None and any(
@@ -5609,6 +5680,13 @@ async def execute_dayz_test_stop(
     if progress_cb is not None:
         await progress_cb("validating", None)
     await _require_idle_session(runtime, tool="dayz_test_stop")
+    owned_stop = False
+    stop_failed_reconcile = False
+    not_adoptable_reconcile = False
+    reconciled = False
+    stopped_row: dict[str, object] | None = None
+    blocked: tuple[str, list[int]] | None = None
+    timed_out = False
     async with _open_validated_launcher() as opened:
         with _python_launcher_remedy(), secure_launcher.load_verified_bundle(opened) as bundle:
             with _h14_stale_policy(runtime):
@@ -5647,11 +5725,8 @@ async def execute_dayz_test_stop(
                 run_id=run_id,
                 kill=True,
             )
-            rest = (
-                _h14_owned_stop_kill(runtime)
-                if _h14_owned_stop(runtime, status_snapshot, run_id)
-                else nullcontext()
-            )
+            owned_stop = _h14_owned_stop(runtime, status_snapshot, run_id)
+            rest = _h14_owned_stop_kill(runtime) if owned_stop else nullcontext()
             with rest:
                 result = await _execute_request(
                     runtime,
@@ -5689,71 +5764,71 @@ async def execute_dayz_test_stop(
                     reconciled, stopped_row, blocked = await _stop_row_settled(
                         runtime, run_id, stop_failed_reconcile
                     )
-                    # The order to end was already sent. While the row still
-                    # names processes, read it again every poll until it
-                    # settles by the same rules, bounded. A first read that
-                    # failed leaves no row: wait too, it may still name them.
-                    timed_out = False
-                    if (
-                        stop_failed_reconcile
-                        and not reconciled
-                        and blocked is None
-                        and (stopped_row is None or _row_names_processes(stopped_row))
-                    ):
-                        started_s = _stop_settle_clock()
-                        deadline = started_s + _STOP_SETTLE_MAX_S
-                        while True:
-                            remaining = deadline - _stop_settle_clock()
-                            if remaining <= 0.0:
-                                timed_out = True
-                                break
-                            await _stop_settle_sleep(
-                                min(_STOP_SETTLE_POLL_S, remaining)
-                            )
-                            if progress_cb is not None:
-                                waited = _stop_settle_clock() - started_s
-                                await progress_cb(
-                                    "stopping",
-                                    f"waiting for the run to end itself "
-                                    f"({waited:.0f} s of {_STOP_SETTLE_MAX_S:.0f} s)",
-                                )
-                            reconciled, stopped_row, blocked = await _stop_row_settled(
-                                runtime, run_id, stop_failed_reconcile
-                            )
-                            if reconciled:
-                                break
-                            if blocked is not None or (
-                                stopped_row is not None
-                                and not _row_names_processes(stopped_row)
-                            ):
-                                break
-                    if reconciled:
-                        result.update(
-                            status="succeeded",
-                            phase="completed",
-                            error_code=None,
-                            cleanup_degraded=False,
-                            run_id=run_id,
-                        )
-                    elif stop_failed_reconcile and (
-                        stopped_row is not None or timed_out
-                    ):
-                        # fb-20261223-191218-3477: the record of an already-dead
-                        # run stays while a DayZ nothing accounts for is open.
-                        if blocked is not None:
-                            reason, pids = blocked
-                            result["reason"] = reason
-                            result["remediation"] = _retire_blocked_remediation(pids)
-                        elif timed_out:
-                            result["remediation"] = _STOP_SETTLE_REMEDIATION
-                result["elapsed_s"] = round(time.monotonic() - started_at, 3)
-            # 2edd-2: dayz_test_stop always drives the kill path today. Surface
-            # that on the MCP envelope so "succeeded" is not read as "exit
-            # metrics were collected" (Leaked lines, Destroying game, etc.).
-            if result.get("status") == "succeeded":
-                result.setdefault("stop_method", "forced_kill")
-                result["exit_metrics_valid"] = False
-            return result
+    # The settle wait only reads lifecycle_status: it needs neither the
+    # launcher registry lock nor the verified bundle.
+    if (
+        stop_failed_reconcile
+        and not reconciled
+        and blocked is None
+        and (stopped_row is None or _row_names_processes(stopped_row))
+    ):
+        # The order to end was already sent. While the row still names
+        # processes, read it again every poll until it settles by the same
+        # rules, bounded. A first read that failed leaves no row: wait too,
+        # it may still name them.
+        settle_rest = _h14_owned_stop_kill(runtime) if owned_stop else nullcontext()
+        with settle_rest:
+            started_s = _stop_settle_clock()
+            deadline = started_s + _STOP_SETTLE_MAX_S
+            while True:
+                remaining = deadline - _stop_settle_clock()
+                if remaining <= 0.0:
+                    timed_out = True
+                    break
+                await _stop_settle_sleep(min(_STOP_SETTLE_POLL_S, remaining))
+                if progress_cb is not None:
+                    waited = _stop_settle_clock() - started_s
+                    await progress_cb(
+                        "stopping",
+                        f"waiting for the run to end itself "
+                        f"({waited:.0f} s of {_STOP_SETTLE_MAX_S:.0f} s)",
+                    )
+                reconciled, stopped_row, blocked = await _stop_row_settled(
+                    runtime, run_id, stop_failed_reconcile
+                )
+                if reconciled:
+                    break
+                if blocked is not None or (
+                    stopped_row is not None
+                    and not _row_names_processes(stopped_row)
+                ):
+                    break
+    if stop_failed_reconcile or not_adoptable_reconcile:
+        if reconciled:
+            result.update(
+                status="succeeded",
+                phase="completed",
+                error_code=None,
+                cleanup_degraded=False,
+                run_id=run_id,
+            )
+        elif stop_failed_reconcile and (stopped_row is not None or timed_out):
+            # fb-20261223-191218-3477: the record of an already-dead
+            # run stays while a DayZ nothing accounts for is open.
+            if blocked is not None:
+                reason, pids = blocked
+                result["reason"] = reason
+                result["remediation"] = _retire_blocked_remediation(pids)
+            elif timed_out:
+                result["remediation"] = _STOP_SETTLE_REMEDIATION
+    result["elapsed_s"] = round(time.monotonic() - started_at, 3)
+    # 2edd-2: dayz_test_stop always drives the kill path today. Surface
+    # that on the MCP envelope so "succeeded" is not read as "exit
+    # metrics were collected" (Leaked lines, Destroying game, etc.).
+    if result.get("status") == "succeeded":
+        result.setdefault("stop_method", "forced_kill")
+        result["exit_metrics_valid"] = False
+    return result
 
 
 _TERMINATION_LINE = "--- Termination successfully completed ---"

@@ -5898,5 +5898,169 @@ class WorkingCopyCleanTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("clean", output)
 
 
+class _RecordingBundle(_Bundle):
+    """A stand-in verified bundle that records when its with-block closes."""
+
+    def __init__(self, sealed_policies: tuple[object, ...]) -> None:
+        super().__init__(sealed_policies)
+        self.closed = False
+
+    def __exit__(self, *_args: object) -> None:
+        self.closed = True
+        return None
+
+
+class _LauncherRecorder:
+    """A stand-in `_open_launcher` that records when it is entered and closed."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    def __call__(self) -> "_LauncherRecorder":
+        return self
+
+    async def __aenter__(self) -> _Opened:
+        self.events.append("opened")
+        return _Opened()
+
+    async def __aexit__(self, *_args: object) -> None:
+        self.events.append("closed")
+
+
+class StopSettleLauncherLockTest(unittest.IsolatedAsyncioTestCase):
+    """The settle wait runs after the launcher registry lock is released."""
+
+    _PENDING: list[dict[str, object]] = [{"pid": 76216, "role": "client"}]
+
+    def setUp(self) -> None:
+        no_server_boot_wait(self)
+        self.clock = _StopSettleClock()
+        patcher = patch.object(dayz_test_tool, "_stop_settle_clock", self.clock.now)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.launcher = _LauncherRecorder()
+        self.policy = _policy(
+            mod="StorageMod",
+            dev_root=r"C:\Tools\LFV_D2_Executor",
+            default_source=r"C:\Tools\LFV_D2_Executor\staged-source\StorageMod",
+            default_base_mods=("@CF",),
+        )
+        self.bundle = _RecordingBundle(_sealed(self.policy))
+        self.sleep_launcher_closed: list[bool] = []
+        self.sleep_bundle_closed: list[bool] = []
+
+    async def _sleep(self, seconds: float) -> None:
+        self.sleep_launcher_closed.append("closed" in self.launcher.events)
+        self.sleep_bundle_closed.append(self.bundle.closed)
+        await self.clock.sleep(seconds)
+
+    def _row(
+        self,
+        state: str,
+        processes: list[dict[str, object]] | None = None,
+    ) -> dict[str, object]:
+        return {
+            "run_id": RUN_ID,
+            "state": state,
+            "mod": "@StorageMod",
+            "profiles": r"C:\Tools\LFV_D2_Executor\_server\profiles",
+            "processes": list(processes or []),
+        }
+
+    def _runtime(self, readings: list[object]) -> _Runtime:
+        runtime = _Runtime()
+        answers = list(readings)
+
+        async def lifecycle_status() -> dict[str, object]:
+            runtime.lifecycle_calls += 1
+            if not answers:
+                raise AssertionError("the stop read the status one time too many")
+            answer = answers.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer  # type: ignore[return-value]
+
+        runtime.lifecycle_status = lifecycle_status  # type: ignore[method-assign]
+        return runtime
+
+    async def _stop(self, runtime: _Runtime) -> dict[str, object]:
+        async def launch(_raw_request: bytes, **kwargs: object) -> int:
+            kwargs["output_sink"](
+                "stdout",
+                _terminal(
+                    {
+                        "cleanup_degraded": True,
+                        "error_code": "run_stop_failed",
+                        "exit_code": 2,
+                        "ok": False,
+                        "run_id": RUN_ID,
+                    }
+                ),
+            )
+            return 2
+
+        with patch.object(
+            dayz_test_tool, "_open_launcher", self.launcher
+        ), patch.object(
+            dayz_test_tool.secure_launcher,
+            "load_verified_bundle",
+            return_value=self.bundle,
+        ), patch.object(
+            dayz_test_tool.secure_launcher,
+            "execute_secure_launcher_request",
+            side_effect=launch,
+        ):
+            result = await dayz_test_tool.execute_dayz_test_stop(runtime, RUN_ID)
+        assert result is not None
+        return result
+
+    async def test_the_first_sleep_of_the_wait_happens_after_the_launcher_is_closed(
+        self,
+    ) -> None:
+        pending = self._row("RUNNING_IDLE", self._PENDING)
+        runtime = self._runtime(
+            [
+                {"runs": [pending]},
+                {"runs": [pending]},
+                {"runs": [self._row("EXITED")]},
+            ]
+        )
+        with patch.object(dayz_test_tool, "_stop_settle_sleep", self._sleep):
+            result = await self._stop(runtime)
+
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(self.clock.sleeps, [2.0])
+        self.assertEqual(self.sleep_launcher_closed, [True])
+        self.assertEqual(self.sleep_bundle_closed, [True])
+        self.assertEqual(self.launcher.events, ["opened", "closed"])
+
+    async def test_the_wait_cancelled_at_its_first_sleep_has_the_launcher_closed(
+        self,
+    ) -> None:
+        pending = self._row("RUNNING_IDLE", self._PENDING)
+        runtime = self._runtime(
+            [{"runs": [pending]}, {"runs": [pending]}]
+        )
+        started = asyncio.Event()
+
+        async def sleep(seconds: float) -> None:
+            self.sleep_launcher_closed.append("closed" in self.launcher.events)
+            self.sleep_bundle_closed.append(self.bundle.closed)
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(dayz_test_tool, "_stop_settle_sleep", sleep):
+            task = asyncio.create_task(self._stop(runtime))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            self.assertEqual(self.launcher.events, ["opened", "closed"])
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(self.sleep_launcher_closed, [True])
+        self.assertEqual(self.sleep_bundle_closed, [True])
+        self.assertEqual(self.launcher.events, ["opened", "closed"])
+
+
 if __name__ == "__main__":
     unittest.main()

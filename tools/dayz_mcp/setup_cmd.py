@@ -5118,9 +5118,11 @@ def _run_setup(
                 steam_root=steam_root,
                 dayz_root=dayz_root,
             ),
-            # Written by setup from _daemon_game_path; it may drop it when the
-            # game returns to the default folder.
-            managed_options=frozenset({"--game-path"}),
+            # Setup writes --game-path itself, from _daemon_game_path, and drops it when
+            # the game returns to the default folder; the doctor's CONFIG_EMBEDDED
+            # finding sends people here, and setup replaces both modes with --client.
+            # Any other lost option refuses.
+            managed_options=frozenset({"--game-path", "--embedded", "--daemon"}),
         )
         report = install_mcp.register_clients(options, venv_python, runner=runner)
         reported = report.get("clients") if isinstance(report, dict) else None

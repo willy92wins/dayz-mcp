@@ -633,6 +633,19 @@ class DoctorTest(unittest.TestCase):
                 self.assertEqual(exit_code, 1)
                 self.assertIn("CONFIG_EMBEDDED", self.codes(payload))
 
+    def test_config_embedded_finding_carries_the_setup_remedy(self) -> None:
+        value = CLAUDE_GOOD.replace("--client ", "--embedded ")
+        payload, exit_code = self.execute(
+            claude_config=lambda: (0, value)
+        )
+        self.assertEqual(exit_code, 1)
+        finding = next(
+            item for item in payload["findings"] if item["code"] == "CONFIG_EMBEDDED"
+        )
+        remedy = str(finding.get("remedy"))
+        self.assertIn("dayz-mcp setup --json", remedy)
+        self.assertIn("claude", remedy)
+
     def test_platform_and_endpoint_divergence_is_config_mismatch(self) -> None:
         bad_codex = codex_config(
             "-m",
