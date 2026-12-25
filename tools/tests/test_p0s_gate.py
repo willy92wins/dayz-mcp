@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import io
 import os
+import socket
 import struct
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from p0s_gate import (
     main,
 )
 from dayz_mcp.runtime_state import RuntimePaths
+from tests._tiers import slow_test
 
 
 def write_fake_x64_pe(path: Path) -> None:
@@ -267,6 +269,61 @@ class RunsBackupCliGateTest(unittest.TestCase):
         self.assertEqual(
             json.loads(output.getvalue()),
             {"source_absent": False, "status": "verified"},
+        )
+
+    @slow_test
+    def test_a_bound_port_reaches_the_installer_and_the_setup_remedy(self) -> None:
+        import install_mcp
+        from dayz_mcp import setup_cmd
+
+        with TemporaryDirectory() as temporary:
+            local = Path(temporary).resolve() / "LocalAppData"
+            local.mkdir()
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if exclusive is not None:
+                listener.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith("DAYZ_MCP_")
+            }
+            env["LOCALAPPDATA"] = str(local)
+            with patch.dict(os.environ, env, clear=True):
+                direct = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        str(TOOLS_DIR / "p0s_gate.py"),
+                        "backup-runs-v1",
+                        "--port",
+                        str(port),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                with self.assertRaises(install_mcp.InstallerExecutionError) as raised:
+                    install_mcp.run_runs_backup_gate(
+                        Path(sys.executable), TOOLS_DIR, port
+                    )
+        self.assertEqual(direct.returncode, 2)
+        self.assertEqual(
+            direct.stdout, '{"status": "rejected", "error": "listener_present"}\n'
+        )
+        self.assertEqual(direct.stderr, "")
+        error = raised.exception
+        self.assertEqual(str(error), "runs_backup_gate_failed")
+        gate = getattr(error, "gate", None)
+        self.assertEqual(gate, "listener_present")
+        self.assertEqual(
+            setup_cmd._phase_two_remedy("runs_backup_gate_failed", gate),
+            setup_cmd._RUNS_BACKUP_GATE_RUNNING_REMEDY,
         )
 
 

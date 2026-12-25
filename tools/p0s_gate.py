@@ -325,7 +325,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"status": "created", "path": str(created)}))
         return 0
     if args.command == "backup-runs-v1":
-        from dayz_mcp.identity_migration import ensure_runs_v1_backup
+        from dayz_mcp.identity_migration import (
+            RunsBackupGateError,
+            ensure_runs_v1_backup,
+        )
         from dayz_mcp.runtime_state import RuntimePaths
         from dayz_mcp.server_cli import (
             InstanceSelectionError,
@@ -348,14 +351,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         except InstanceSelectionError as error:
             print(json.dumps({"status": "rejected", "error": error.code}))
             return 2
-        if token is None:
-            receipt = ensure_runs_v1_backup(RuntimePaths.from_env(), args.port)
-        else:
-            receipt = ensure_runs_v1_backup(
-                RuntimePaths.for_token(token),
-                args.port,
-                state_token=token,
-            )
+        try:
+            if token is None:
+                receipt = ensure_runs_v1_backup(RuntimePaths.from_env(), args.port)
+            else:
+                receipt = ensure_runs_v1_backup(
+                    RuntimePaths.for_token(token),
+                    args.port,
+                    state_token=token,
+                )
+        except RunsBackupGateError as error:
+            print(json.dumps({"status": "rejected", "error": str(error)}))
+            return 2
         print(
             json.dumps(
                 {

@@ -2007,6 +2007,409 @@ class InstallerOrchestrationTest(unittest.TestCase):
         register.assert_not_called()
 
 
+class RunsBackupGateRefusalTest(unittest.TestCase):
+    """A refused gate keeps its code and carries the gate's own reason."""
+
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.venv_python = self.root / ".venv-mcp" / "Scripts" / "python.exe"
+        self.venv_python.parent.mkdir(parents=True)
+        write_fake_x64_pe(self.venv_python)
+        (self.root / "p0s_gate.py").write_text("# fixture\n", encoding="utf-8")
+
+    def _refused(self, returncode: int, stdout: str, stderr: str = "") -> BaseException:
+        completed = type(
+            "Completed",
+            (),
+            {"returncode": returncode, "stdout": stdout, "stderr": stderr},
+        )()
+        with self.assertRaises(InstallerExecutionError) as raised:
+            installer.run_runs_backup_gate(
+                self.venv_python,
+                self.root,
+                8765,
+                runner=lambda *_args, **_kwargs: completed,
+            )
+        return raised.exception
+
+    def test_a_rejected_gate_keeps_the_code_and_carries_its_reason(self) -> None:
+        for reason in ("listener_present", "dayz_mcp_process_present", "runs_backup_drift"):
+            with self.subTest(reason=reason):
+                error = self._refused(
+                    2, json.dumps({"status": "rejected", "error": reason}) + "\n"
+                )
+                self.assertEqual(str(error), "runs_backup_gate_failed")
+                self.assertEqual(getattr(error, "gate", None), reason)
+
+    def test_an_output_that_is_not_json_carries_no_reason(self) -> None:
+        error = self._refused(1, "", "gate failed\n")
+        self.assertEqual(str(error), "runs_backup_gate_failed")
+        self.assertIsNone(getattr(error, "gate", None))
+        error = self._refused(2, "Traceback (most recent call last):\n")
+        self.assertIsNone(getattr(error, "gate", None))
+
+    def test_a_reason_that_is_not_a_code_carries_no_reason(self) -> None:
+        for reason in ("Listener Present", "listener-present", "a" * 65, ""):
+            with self.subTest(reason=reason):
+                error = self._refused(
+                    2, json.dumps({"status": "rejected", "error": reason}) + "\n"
+                )
+                self.assertIsNone(getattr(error, "gate", None))
+
+    def test_a_verified_payload_with_a_failure_code_carries_no_reason(self) -> None:
+        error = self._refused(2, '{"source_absent": false, "status": "verified"}\n')
+        self.assertEqual(str(error), "runs_backup_gate_failed")
+        self.assertIsNone(getattr(error, "gate", None))
+
+    def test_register_main_error_output_keeps_its_shape(self) -> None:
+        failure = InstallerExecutionError("runs_backup_gate_failed")
+        setattr(failure, "gate", "listener_present")
+        stderr = io.StringIO()
+        parse = installer.parse_args
+        with (
+            patch.object(
+                installer,
+                "parse_args",
+                side_effect=lambda argv=None: parse(argv, tools_root=self.root),
+            ),
+            patch.object(installer.Path, "home", return_value=self.root / "home"),
+            patch.object(
+                installer,
+                "install_runtime",
+                return_value={"venv_python": str(self.venv_python)},
+            ),
+            patch.object(
+                installer,
+                "load_installer_cli_manifest",
+                return_value=argparse.Namespace(
+                    entries={"CLAUDE": object(), "CODEX": object()}
+                ),
+            ),
+            patch.object(installer, "load_installer_not_found_fixtures", return_value=object()),
+            patch.object(installer, "CliRegistrationProvider", return_value=object()),
+            patch.object(installer, "run_runs_backup_gate", side_effect=failure),
+            redirect_stderr(stderr),
+        ):
+            code = installer.main(["--register", "--skip-knowledge-pack"])
+        self.assertEqual(code, 2)
+        self.assertEqual(
+            json.loads(stderr.getvalue()),
+            {"error": "runs_backup_gate_failed", "status": "error"},
+        )
+
+
+class RegisterClientsNothingToChangeTest(unittest.TestCase):
+    """Equal entries and no pending journal: no gate, no transaction, no CLI."""
+
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.local = self.root / "LocalAppData"
+        (self.local / "DayZ_MCP").mkdir(parents=True)
+        self.claude_config = self.home / ".claude.json"
+        self.codex_config = self.home / ".codex" / "config.toml"
+        self.venv_python = self.root / ".venv-mcp" / "Scripts" / "python.exe"
+        self.venv_python.parent.mkdir(parents=True)
+        self.venv_python.write_bytes(b"python")
+        (self.root / ".dayz_mcp.key").write_bytes(b"k" * 32)
+        env = patch.dict(os.environ, {"LOCALAPPDATA": str(self.local)})
+        env.start()
+        self.addCleanup(env.stop)
+        home = patch.object(installer.Path, "home", return_value=self.home)
+        home.start()
+        self.addCleanup(home.stop)
+        manifest = argparse.Namespace(entries={"CLAUDE": object(), "CODEX": object()})
+        for patcher in (
+            patch.object(installer, "load_installer_cli_manifest", return_value=manifest),
+            patch.object(installer, "load_installer_not_found_fixtures", return_value=object()),
+            patch.object(installer, "CliRegistrationProvider", return_value=object()),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _options(self, clients: tuple[str, ...]) -> installer.InstallerOptions:
+        return parse_args(
+            ["--register", "--clients", ",".join(clients)], tools_root=self.root
+        )
+
+    def _desired(self, options: installer.InstallerOptions, client: str) -> RegistrationSpec:
+        return RegistrationSpec(self.venv_python, tuple(build_client_args(options, client)))
+
+    BOTH: dict[str, object] = {
+        "clients": ["claude", "codex"],
+        "skipped": [],
+        "warnings": [],
+    }
+
+    def _claude_entry(
+        self, spec: RegistrationSpec, arguments: list[str] | None = None
+    ) -> dict[str, object]:
+        return {
+            "type": "stdio",
+            "command": str(spec.command),
+            "args": list(spec.arguments if arguments is None else arguments),
+            "env": {},
+            "timeout": 604_800_000,
+        }
+
+    def _write_claude(
+        self,
+        spec: RegistrationSpec,
+        arguments: list[str] | None = None,
+        /,
+        **overrides: object,
+    ) -> None:
+        entry = self._claude_entry(spec, arguments)
+        entry.update(overrides)
+        self.claude_config.write_text(
+            json.dumps({"mcpServers": {"dayz-mcp": entry}}),
+            encoding="utf-8",
+        )
+
+    def _write_codex(
+        self,
+        spec: RegistrationSpec,
+        arguments: list[str] | None = None,
+        *,
+        timeout: int = 604_800,
+        extra: str = "",
+    ) -> None:
+        self.codex_config.parent.mkdir(parents=True, exist_ok=True)
+        quoted = ", ".join(
+            json.dumps(argument) for argument in (spec.arguments if arguments is None else arguments)
+        )
+        self.codex_config.write_text(
+            "[mcp_servers.dayz-mcp]\n"
+            f"command = {json.dumps(str(spec.command))}\n"
+            f"args = [{quoted}]\n"
+            f"tool_timeout_sec = {timeout}\n"
+            f"{extra}",
+            encoding="utf-8",
+        )
+
+    def _write_both(self, options: installer.InstallerOptions) -> None:
+        self._write_claude(self._desired(options, "claude"))
+        self._write_codex(self._desired(options, "codex"))
+
+    def _register(self, clients: tuple[str, ...]):
+        def no_cli(argv: object, **_kwargs: object) -> object:
+            raise AssertionError(f"unexpected CLI call: {argv!r}")
+
+        options = self._options(clients)
+        with (
+            patch.object(
+                installer,
+                "run_runs_backup_gate",
+                return_value={"status": "verified", "source_absent": False},
+            ) as gate,
+            patch.object(installer, "register_transaction") as transaction,
+        ):
+            report = installer.register_clients(
+                options, self.venv_python, runner=no_cli
+            )
+        return report, gate, transaction
+
+    def assert_skipped(self, clients: tuple[str, ...], expected: dict[str, object]) -> None:
+        report, gate, transaction = self._register(clients)
+        self.assertEqual(report, expected)
+        gate.assert_not_called()
+        transaction.assert_not_called()
+
+    def assert_runs_as_before(
+        self, clients: tuple[str, ...], expected: dict[str, object]
+    ) -> None:
+        report, gate, transaction = self._register(clients)
+        self.assertEqual(report, expected)
+        gate.assert_called_once()
+        transaction.assert_called_once()
+
+    def test_equal_entry_for_one_client_skips_gate_and_transaction(self) -> None:
+        options = self._options(("claude",))
+        self._write_claude(self._desired(options, "claude"))
+        self.assert_skipped(
+            ("claude",),
+            {
+                "clients": ["claude"],
+                "skipped": [{"client": "codex", "reason": "not_requested"}],
+                "warnings": [],
+            },
+        )
+
+    def test_equal_entries_for_both_clients_skip_gate_and_transaction(self) -> None:
+        options = self._options(("claude", "codex"))
+        self._write_both(options)
+        self.assert_skipped(("claude", "codex"), self.BOTH)
+
+    # -- the entry must also be one the client accepts at startup -----------
+    def _mutated_claude(self, **overrides: object) -> None:
+        options = self._options(("claude", "codex"))
+        self._write_codex(self._desired(options, "codex"))
+        self._write_claude(self._desired(options, "claude"), **overrides)
+
+    def test_a_claude_entry_with_an_env_variable_runs_the_gate(self) -> None:
+        self._mutated_claude(env={"X": "1"})
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_claude_entry_with_another_timeout_runs_the_gate(self) -> None:
+        self._mutated_claude(timeout=60_000)
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_claude_entry_with_another_type_runs_the_gate(self) -> None:
+        self._mutated_claude(type="sse")
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_claude_entry_with_an_unknown_key_runs_the_gate(self) -> None:
+        self._mutated_claude(description="other")
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_claude_file_with_duplicate_json_keys_runs_the_gate(self) -> None:
+        options = self._options(("claude", "codex"))
+        spec = self._desired(options, "claude")
+        self._write_codex(self._desired(options, "codex"))
+        entry = json.dumps(self._claude_entry(spec))
+        duplicated_entry = entry.replace(
+            '"timeout": 604800000',
+            '"timeout": 604800000, "timeout": 604800000',
+            1,
+        )
+        texts = (
+            '{"mcpServers": {"dayz-mcp": ' + duplicated_entry + "}}",
+            '{"mcpServers": {}, "mcpServers": {"dayz-mcp": ' + entry + "}}",
+        )
+        for text in texts:
+            with self.subTest(text=text[:60]):
+                self.claude_config.write_text(text, encoding="utf-8")
+                self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def _mutated_codex(self, *, timeout: int = 604_800, extra: str = "") -> None:
+        options = self._options(("claude", "codex"))
+        self._write_claude(self._desired(options, "claude"))
+        self._write_codex(self._desired(options, "codex"), timeout=timeout, extra=extra)
+
+    def test_a_codex_entry_with_another_tool_timeout_runs_the_gate(self) -> None:
+        self._mutated_codex(timeout=600)
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_disabled_codex_entry_runs_the_gate(self) -> None:
+        self._mutated_codex(extra="enabled = false\n")
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_codex_entry_with_an_unknown_key_runs_the_gate(self) -> None:
+        self._mutated_codex(extra='unknown_key = "x"\n')
+        self.assert_runs_as_before(("claude", "codex"), self.BOTH)
+
+    def test_a_codex_entry_with_enabled_true_skips_gate_and_transaction(self) -> None:
+        self._mutated_codex(extra="enabled = true\n")
+        self.assert_skipped(("claude", "codex"), self.BOTH)
+
+    def test_a_codex_entry_with_a_tool_approval_mode_skips_the_gate(self) -> None:
+        self._mutated_codex(
+            extra=(
+                "\n[mcp_servers.dayz-mcp.tools.world_spawn]\n"
+                'approval_mode = "always"\n'
+            )
+        )
+        self.assert_skipped(("claude", "codex"), self.BOTH)
+
+    def test_missing_entry_runs_the_gate_before_the_transaction(self) -> None:
+        self.assert_runs_as_before(
+            ("claude",),
+            {
+                "clients": ["claude"],
+                "skipped": [{"client": "codex", "reason": "not_requested"}],
+                "warnings": [],
+            },
+        )
+
+    def test_another_port_runs_the_gate_before_the_transaction(self) -> None:
+        options = self._options(("claude",))
+        spec = self._desired(options, "claude")
+        arguments = list(spec.arguments)
+        arguments[arguments.index("--port") + 1] = "8799"
+        self._write_claude(spec, arguments)
+        self.assert_runs_as_before(
+            ("claude",),
+            {
+                "clients": ["claude"],
+                "skipped": [{"client": "codex", "reason": "not_requested"}],
+                "warnings": [],
+            },
+        )
+
+    def test_another_order_of_the_arguments_runs_the_gate(self) -> None:
+        options = self._options(("claude",))
+        spec = self._desired(options, "claude")
+        arguments = list(spec.arguments)
+        arguments.remove("--supervised")
+        arguments.append("--supervised")
+        self._write_claude(spec, arguments)
+        self.assert_runs_as_before(
+            ("claude",),
+            {
+                "clients": ["claude"],
+                "skipped": [{"client": "codex", "reason": "not_requested"}],
+                "warnings": [],
+            },
+        )
+
+    def test_an_unreadable_config_file_runs_the_gate(self) -> None:
+        self.claude_config.mkdir()
+        self.assert_runs_as_before(
+            ("claude",),
+            {
+                "clients": ["claude"],
+                "skipped": [{"client": "codex", "reason": "not_requested"}],
+                "warnings": [],
+            },
+        )
+
+    def test_one_client_of_two_registered_runs_the_gate(self) -> None:
+        options = self._options(("claude", "codex"))
+        self._write_claude(self._desired(options, "claude"))
+        self.assert_runs_as_before(
+            ("claude", "codex"),
+            {"clients": ["claude", "codex"], "skipped": [], "warnings": []},
+        )
+
+    def test_a_pending_registration_journal_runs_the_gate(self) -> None:
+        options = self._options(("claude", "codex"))
+        self._write_claude(self._desired(options, "claude"))
+        self._write_codex(self._desired(options, "codex"))
+        journal = self.local / "DayZ_MCP" / "registration-transaction" / "dayz-mcp"
+        journal.mkdir(parents=True)
+        (journal / "manifest.json").write_text("{}\n", encoding="utf-8")
+        self.assert_runs_as_before(
+            ("claude", "codex"),
+            {"clients": ["claude", "codex"], "skipped": [], "warnings": []},
+        )
+
+    def test_a_pending_host_config_journal_runs_the_gate(self) -> None:
+        options = self._options(("claude", "codex"))
+        self._write_claude(self._desired(options, "claude"))
+        self._write_codex(self._desired(options, "codex"))
+        (self.local / "DayZ_MCP" / "host-config-transaction").mkdir(parents=True)
+        self.assert_runs_as_before(
+            ("claude", "codex"),
+            {"clients": ["claude", "codex"], "skipped": [], "warnings": []},
+        )
+
+    def test_an_unreadable_journal_path_is_treated_as_pending(self) -> None:
+        real_lstat = Path.lstat
+
+        def refuse_journal(path: Path) -> os.stat_result:
+            if "registration-transaction" in path.parts:
+                raise PermissionError("journal path cannot be read")
+            return real_lstat(path)
+
+        with patch.object(Path, "lstat", refuse_journal):
+            self.assertTrue(installer._pending_registration_recovery("dayz-mcp"))
+
+
 class InstallerCliPinLocalTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = TemporaryDirectory()
