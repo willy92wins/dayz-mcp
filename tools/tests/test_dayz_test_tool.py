@@ -4938,6 +4938,48 @@ class StopSettleWaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.clock.sleeps, [])
         self.assertEqual(runtime.lifecycle_calls, 2)
 
+    async def test_a_first_read_that_fails_still_waits_for_the_row_to_end(
+        self,
+    ) -> None:
+        # A read that failed leaves no row; the row may still name processes,
+        # so the wait is entered and the row ends on a later read.
+        runtime = self._runtime(
+            [
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                RuntimeError("status unavailable"),
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                {"runs": [self._row("EXITED")]},
+            ]
+        )
+
+        result = await self._stop(runtime)
+
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["phase"], "completed")
+        self.assertIsNone(result["error_code"])
+        self.assertIs(result["cleanup_degraded"], False)
+        self.assertEqual(self.clock.sleeps, [2.0, 2.0])
+        self.assertEqual(runtime.lifecycle_calls, 4)
+
+    async def test_reads_that_all_fail_keep_the_failed_stop_with_the_remediation(
+        self,
+    ) -> None:
+        runtime = self._runtime(
+            [{"runs": [self._row("RUNNING_IDLE", self._PENDING)]}]
+            + [RuntimeError("status unavailable")] * 50
+        )
+
+        result = await self._stop(runtime)
+
+        self.assertEqual(
+            (result["status"], result["error_code"]),
+            ("failed", "run_stop_failed"),
+        )
+        self.assertIs(result["cleanup_degraded"], True)
+        self.assertEqual(self.clock.sleeps, [2.0] * 45)
+        self.assertEqual(self.clock.now(), 90.0)
+        self.assertEqual(result["remediation"], dayz_test_tool._STOP_SETTLE_REMEDIATION)
+
 
 if __name__ == "__main__":
     unittest.main()

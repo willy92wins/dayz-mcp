@@ -5437,13 +5437,14 @@ async def execute_dayz_test_stop(
                     )
                     # The order to end was already sent. While the row still
                     # names processes, read it again every poll until it
-                    # settles by the same rules, bounded.
+                    # settles by the same rules, bounded. A first read that
+                    # failed leaves no row: wait too, it may still name them.
                     timed_out = False
                     if (
                         stop_failed_reconcile
                         and not reconciled
                         and blocked is None
-                        and _row_names_processes(stopped_row)
+                        and (stopped_row is None or _row_names_processes(stopped_row))
                     ):
                         started_s = _stop_settle_clock()
                         deadline = started_s + _STOP_SETTLE_MAX_S
