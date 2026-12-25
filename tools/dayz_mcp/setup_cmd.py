@@ -1761,11 +1761,22 @@ def _policy_missing_folder(policy: Mapping[str, object]) -> tuple[str, str] | No
                     if isinstance(entry, dict):
                         candidates.append(entry.get("path"))
         for candidate in candidates:
-            if (
-                isinstance(candidate, str)
-                and candidate
-                and not os.path.exists(candidate)
-            ):
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            try:
+                present = os.path.exists(candidate)
+            except PermissionError:
+                continue
+            except (OSError, ValueError):
+                present = False
+            if present:
+                continue
+            # os.path.exists hides a PermissionError as absent: ask stat.
+            try:
+                os.stat(candidate)
+            except PermissionError:
+                continue
+            except (OSError, ValueError):
                 return project_name, candidate
     return None
 

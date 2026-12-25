@@ -220,8 +220,20 @@ def _sealed_root_state(root: "request_path_authority.SealedPathRoot") -> str | N
     try:
         opened = request_path_authority._open_sealed_root(root)
     except (ValueError, OSError):
-        if not os.path.lexists(path):
-            return "missing"
+        try:
+            present = os.path.lexists(path)
+        except PermissionError:
+            return "unreadable"
+        except (OSError, ValueError):
+            present = False
+        # os.path.lexists reports a PermissionError as absent: ask lstat.
+        try:
+            os.lstat(path)
+        except PermissionError:
+            return "unreadable"
+        except (OSError, ValueError):
+            if not present:
+                return "missing"
         if not _folder_can_be_opened(path):
             return "unreadable"
         return "changed"

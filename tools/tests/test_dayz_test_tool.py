@@ -5446,6 +5446,30 @@ class BadModAuthorityRemedyTest(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
+    def test_a_source_whose_parent_cannot_be_opened_says_cannot_be_opened(self) -> None:
+        for label, patched in {
+            "lstat": patch.object(
+                dayz_test_tool.os, "lstat", side_effect=PermissionError(13, "denied")
+            ),
+            "lexists": patch.object(
+                dayz_test_tool.os.path,
+                "lexists",
+                side_effect=PermissionError(13, "denied"),
+            ),
+        }.items():
+            with self.subTest(patched=label), patch.object(
+                dayz_test_tool.request_path_authority,
+                "_open_sealed_root",
+                side_effect=PermissionError(13, "denied"),
+            ), patched:
+                self.assertEqual(
+                    self._remedy(),
+                    self._expected(
+                        self.sealed.default_source.path,
+                        "cannot be opened by this Windows user",
+                    ),
+                )
+
     def test_another_mod_root_made_again_is_named(self) -> None:
         shutil.rmtree(self.mods)
         os.makedirs(self.mods)
