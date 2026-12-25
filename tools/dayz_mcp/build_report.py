@@ -11,11 +11,13 @@ out of stderr and leaves every other byte for the terminal rule.
 
 The block carries the errors only: the ``[ERROR]`` lines of AddonBuilder, or
 the last non-empty lines of dayzmake.  When the packer names no error at all
-(``packer_failed``), AddonBuilder's last three log lines travel instead and
-the remedy says the packer named no error.  ``cause`` names what the log itself
-shows, and ``remediation`` is the sentence the tool publishes for it.  One
-cause has no log: ``source_folder_name`` is decided by the relay before the
-packer starts, and its ``errors`` are the source folder and the mod's name.
+(``packer_failed``), AddonBuilder's last three log lines travel instead, and
+the remedy says the packer named no error: that its log is empty when it is,
+or, when the last line is the packer's ``Build Successful``, that it said it
+had finished but the ``.pbo`` did not change.  ``cause`` names what the log
+itself shows, and ``remediation`` is the sentence the tool publishes for it.
+One cause has no log: ``source_folder_name`` is decided by the relay before
+the packer starts, and its ``errors`` are the source folder and the mod's name.
 """
 
 from __future__ import annotations
@@ -63,6 +65,10 @@ PACKER_FAILED_REMEDIATION = (
 )
 PACKER_FAILED_EMPTY_REMEDIATION = (
     "AddonBuilder (dayzmake) could not pack this mod and named no error: its log is empty"
+)
+PACKER_FAILED_BUILD_SUCCESSFUL_REMEDIATION = (
+    "AddonBuilder said it had finished, but the .pbo did not change: the last "
+    "lines of its log are in build_errors. Repeat the call with clean=true"
 )
 REDACTED = "[REDACTED]"
 _BLOCK_KEYS = frozenset({"cause", "deadline_s", "errors", "pbo"})
@@ -288,14 +294,6 @@ def _dayzmake_errors(text: str, secrets: tuple[str, ...]) -> list[str]:
     return _text_tail(text, secrets, MAX_ERRORS)
 
 
-def _build_succeeded(text: str) -> bool:
-    for raw_line in reversed(_lines(text)):
-        line = raw_line.strip()
-        if line:
-            return line.endswith("Build Successful")
-    return False
-
-
 def _pbo_copy_line(text: str) -> str | None:
     """The ``Copying PBO.`` line that a ``Build failed`` right follows."""
     lines = _lines(text)
@@ -405,7 +403,9 @@ def addon_builder_report(
     errors = _addonbuilder_errors(text, hidden)
     cause, named = _classified(errors, _pbo_copy_line(text), pbo)
     cause, pbo_field = _named_pbo_cause(cause, named, hidden)
-    if cause == CAUSE_PACKER_FAILED and not errors and not _build_succeeded(text):
+    if cause == CAUSE_PACKER_FAILED and not errors:
+        # Also when the log ends in Build Successful: the .pbo did not change,
+        # so its last lines are the evidence and the remedy says so.
         errors = _text_tail(text, hidden, MAX_TAIL_LINES)
     return BuildReport(
         cause=cause,
@@ -515,6 +515,13 @@ def remediation(report: BuildReport) -> str:
         )
     elif report.cause == CAUSE_PACKER_FAILED and not report.errors:
         return PACKER_FAILED_EMPTY_REMEDIATION
+    elif (
+        report.cause == CAUSE_PACKER_FAILED
+        and report.errors[-1].endswith("Build Successful")
+    ):
+        # Deduced from the block alone: the last line of its errors is the
+        # packer saying it had finished, yet the .pbo did not change.
+        return PACKER_FAILED_BUILD_SUCCESSFUL_REMEDIATION
     return PACKER_FAILED_REMEDIATION
 
 

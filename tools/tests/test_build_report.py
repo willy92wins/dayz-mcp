@@ -77,8 +77,25 @@ def _decode(block: bytes) -> "build_report.BuildReport":
 class AddonBuilderLogTest(unittest.TestCase):
     def test_a_good_log_has_no_errors(self) -> None:
         report = build_report.addon_builder_report(OK_LOG, pbo=PBO)
-        self.assertEqual(report.errors, ())
+        # No error lines, but the log is not empty: its last lines travel,
+        # and the last one is the packer saying it had finished.
+        self.assertEqual(
+            list(report.errors),
+            [
+                "[2026-12-25 08:46:23,137] [INFO ]: Copying PBO. "
+                "[source]=C:\\dev\\MyMod\\temp\\MyMod.pbo, "
+                "[dest]=C:\\dev\\MyMod\\out\\Addons\\MyMod.pbo",
+                "[2026-12-25 08:46:23,138] [INFO ]: Done.",
+                "[2026-12-25 08:46:23,138] [INFO ]: Build Successful",
+            ],
+        )
         self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        text = build_report.remediation(report)
+        self.assertIn("had finished", text)
+        self.assertIn("did not change", text)
+        self.assertIn("build_errors", text)
+        self.assertIn("clean=true", text)
+        self.assertNotIn("log is empty", text)
 
     def test_the_broken_config_keeps_only_the_errors_the_person_needs(self) -> None:
         report = build_report.addon_builder_report(BROKEN_LOG, pbo=PBO)
@@ -146,7 +163,13 @@ class AddonBuilderLogTest(unittest.TestCase):
             "[2026-12-25 08:46:24,423] [INFO ]: Build Successful\n"
         ).encode("utf-8")
         report = build_report.addon_builder_report(log, pbo=PBO)
-        self.assertEqual(report.errors, ())
+        self.assertEqual(
+            list(report.errors),
+            [
+                '[2026-12-25 08:46:24,421] [INFO ]: Packing "C:\\dev\\rota1\\temp\\myfirstmod"...',
+                "[2026-12-25 08:46:24,423] [INFO ]: Build Successful",
+            ],
+        )
         self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
 
     def test_repeated_error_lines_are_kept_once_and_the_rest_in_order(self) -> None:
@@ -475,6 +498,21 @@ class PackerFailedLogTailTest(unittest.TestCase):
         self.assertIn("named no error", text)
         self.assertIn("last lines", text)
         self.assertIn("build_errors", text)
+
+    def test_a_log_that_ends_in_build_successful_round_trips_and_says_the_pbo_did_not_change(self) -> None:
+        report = build_report.addon_builder_report(OK_LOG, pbo=PBO)
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        decoded = _decode(block)
+        self.assertEqual(decoded.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(decoded.errors, report.errors)
+        self.assertTrue(decoded.errors[-1].endswith("Build Successful"))
+        text = build_report.remediation(decoded)
+        self.assertEqual(text, build_report.remediation(report))
+        for piece in ("had finished", "did not change", "build_errors", "clean=true"):
+            self.assertIn(piece, text)
+        self.assertNotIn("log is empty", text)
+        self.assertNotIn("named no error", text)
 
     def test_many_lines_keep_the_last_three_with_text_in_order(self) -> None:
         log = b"one\n\n two \nthree\nfour\nfive\n\n"
