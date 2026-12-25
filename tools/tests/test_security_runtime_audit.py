@@ -1809,6 +1809,7 @@ def _create_registered_launcher(opened_launcher):
     def test_windows_relay_boundary_accepts_one_reviewed_popen_per_spawn_function(self) -> None:
         self.assertEqual(self._windows_relay_findings(self._windows_relay_source()), ())
 
+    @slow_test
     def test_windows_relay_boundary_rejects_every_call_site_weakening(self) -> None:
         worker = self._WINDOWS_WORKER_CALL
         lifecycle = self._WINDOWS_LIFECYCLE_CALL
@@ -1963,6 +1964,7 @@ def _create_registered_launcher(opened_launcher):
                 self.assertNotEqual(source, canonical, label)
                 self.assertNotEqual(self._windows_relay_findings(source), (), label)
 
+    @slow_test
     def test_windows_relay_boundary_pins_builders_and_constants(self) -> None:
         base = self._windows_relay_builders()
 

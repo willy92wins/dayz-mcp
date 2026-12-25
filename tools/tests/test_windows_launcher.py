@@ -1380,6 +1380,7 @@ class LauncherChoiceTest(unittest.TestCase):
             self.assertIsInstance(item, launcher_registry._OpenedLauncher)
             item.close()
 
+    @slow_test
     def test_a_broken_registry_fails_closed_and_the_python_bundle_is_not_opened(self) -> None:
         self.install_bundle()
         self.write_registry(b"{broken")
