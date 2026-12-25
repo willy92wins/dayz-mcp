@@ -326,6 +326,66 @@ class RunsBackupCliGateTest(unittest.TestCase):
             setup_cmd._RUNS_BACKUP_GATE_RUNNING_REMEDY,
         )
 
+    @slow_test
+    def test_an_unreadable_python_warning_in_the_log_does_not_fail_the_gate(self) -> None:
+        import install_mcp
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            local = root / "LocalAppData"
+            local.mkdir()
+            wrapper = root / "run_gate.py"
+            wrapper.write_text(
+                "\n".join(
+                    [
+                        "import contextlib, sys, types",
+                        f"sys.path.insert(0, {str(TOOLS_DIR)!r})",
+                        "class _Denied(Exception):",
+                        "    pass",
+                        "class _Process:",
+                        "    info = {'pid': 3608, 'name': 'python.exe'}",
+                        "    def oneshot(self):",
+                        "        return contextlib.nullcontext()",
+                        "    def exe(self):",
+                        f"        return {sys.executable!r}",
+                        "    def cmdline(self):",
+                        "        raise _Denied('access denied')",
+                        "psutil = types.ModuleType('psutil')",
+                        "psutil.AccessDenied = _Denied",
+                        "psutil.NoSuchProcess = type('NoSuchProcess', (Exception,), {})",
+                        "psutil.process_iter = lambda *args, **kwargs: iter([_Process()])",
+                        "sys.modules['psutil'] = psutil",
+                        "import p0s_gate",
+                        "raise SystemExit(p0s_gate.main(sys.argv[1:]))",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith("DAYZ_MCP_")
+            }
+            env["LOCALAPPDATA"] = str(local)
+
+            def runner(argv: list[str], **kwargs: object) -> object:
+                return subprocess.run(
+                    [argv[0], *argv[1:3], str(wrapper), *argv[4:]],
+                    **kwargs,
+                )
+
+            with patch.dict(os.environ, env, clear=True):
+                result = install_mcp.run_runs_backup_gate(
+                    Path(sys.executable), TOOLS_DIR, port, runner=runner
+                )
+
+        self.assertEqual(result, {"status": "verified", "source_absent": True})
+
 
 if __name__ == "__main__":
     unittest.main()
