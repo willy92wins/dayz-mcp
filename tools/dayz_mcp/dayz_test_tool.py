@@ -1426,7 +1426,9 @@ def _server_profile_root(
 
 def _profile_folder_state(folder: str) -> tuple[str, str]:
     """What is at a needed profile folder: 'ok', 'missing', 'file' or
-    'unreadable'; the second item is the OS error text when unreadable."""
+    'unreadable'. The second item is the path in the way for 'file' (the
+    folder itself, or the first parent that exists and is not a folder) and
+    the OS error text when unreadable."""
     path = Path(folder)
     try:
         if path.is_dir():
@@ -1436,8 +1438,14 @@ def _profile_folder_state(folder: str) -> tuple[str, str]:
             except OSError as error:
                 return "unreadable", str(error)
             return "ok", ""
-        if path.exists():
-            return "file", ""
+        if os.path.lexists(folder):
+            # A file, or a link (a broken one too) with the folder's name.
+            return "file", folder
+        for parent in path.parents:
+            if os.path.lexists(parent):
+                if parent.is_dir():
+                    break
+                return "file", str(parent)
         return "missing", ""
     except OSError as error:
         return "unreadable", str(error)
@@ -1483,10 +1491,24 @@ def _instance_config_missing_remediation(
     if folder is None:
         return None
     state, detail = _profile_folder_state(folder)
+    if state == "ok":
+        # The folder became readable between the two reads.
+        return None
     if state == "file":
-        text = (
-            f"The profile folder {folder} is a file. Move it away and create "
-            "the folder (an empty folder is enough), then run the test again."
+        if detail == folder:
+            text = (
+                f"The profile folder {folder} is a file or a broken link, not "
+                "a folder."
+            )
+        else:
+            text = (
+                f"The profile folder cannot be created: {detail} is a file or "
+                "a broken link, not a folder."
+            )
+        text += (
+            " Move it away (a broken link can be removed alone, without "
+            "deleting what it points to), create the folder (an empty folder "
+            "is enough), then run the test again."
         )
     elif state == "unreadable":
         text = (

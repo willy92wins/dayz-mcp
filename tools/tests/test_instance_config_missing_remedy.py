@@ -119,6 +119,31 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         (self.root / "_server").mkdir(exist_ok=True)
         (self.root / "_client").mkdir(exist_ok=True)
 
+    def _folder_link(self, link: Path, target: Path) -> None:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            os.symlink(str(target), str(link), target_is_directory=True)
+        self.addCleanup(self._remove_link, link)
+
+    def _remove_link(self, link: Path) -> None:
+        try:
+            if os.name == "nt":
+                os.rmdir(link)
+            else:
+                os.unlink(link)
+        except OSError:
+            pass
+
+    def _broken_folder_link(self, link: Path) -> None:
+        """A junction (Windows) or symlink (POSIX) at ``link`` whose target is gone."""
+        target = self.root / "_gone_target"
+        target.mkdir()
+        self._folder_link(link, target)
+        target.rmdir()
+
     async def run_tool(
         self,
         mode: str = "server",
@@ -432,6 +457,71 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("WinError 5", remediation)
         self.assertIn("Access is denied", remediation)
         self.assertNotIn("is missing", remediation)
+        self.launch.assert_not_awaited()
+
+    async def test_preflight_refuses_a_broken_link_at_the_profile_folder(self) -> None:
+        (self.root / "_server").mkdir()
+        folder = self.root / "_server" / "profiles"
+        self._broken_folder_link(folder)
+        self.assertFalse(folder.exists())
+
+        result = await self.run_tool("server", preflight=True)
+
+        self.assertEqual(
+            (result["status"], result["error_code"]),
+            ("failed", "instance_config_missing"),
+        )
+        remediation = str(result["remediation"])
+        self.assertIn(str(folder), remediation)
+        self.assertIn("file", remediation)
+        self.assertIn("broken link", remediation)
+        self.assertIn("Move it away", remediation)
+        self.assertIn("create the folder", remediation)
+        self.assertNotIn("is missing", remediation)
+        self.launch.assert_not_awaited()
+
+    async def test_preflight_refuses_a_profile_folder_under_a_file(self) -> None:
+        server_root = self.root / "_server"
+        server_root.write_text("not a folder", encoding="utf-8")
+
+        result = await self.run_tool("server", preflight=True)
+
+        self.assertEqual(
+            (result["status"], result["error_code"]),
+            ("failed", "instance_config_missing"),
+        )
+        remediation = str(result["remediation"])
+        self.assertIn(str(server_root), remediation)
+        self.assertNotIn(str(server_root / "profiles"), remediation)
+        self.assertIn("file", remediation)
+        self.assertIn("Move it away", remediation)
+        self.assertIn("create the folder", remediation)
+        self.assertNotIn("is missing", remediation)
+        self.assertTrue(server_root.is_file())
+        self.launch.assert_not_awaited()
+
+    def test_a_folder_that_is_ok_at_the_second_read_gives_no_remediation(self) -> None:
+        folder = self.root / "_server" / "profiles"
+        folder.mkdir(parents=True)
+        with patch.object(
+            dayz_test_tool, "_instance_folder_missing", return_value=str(folder)
+        ):
+            self.assertIsNone(
+                dayz_test_tool._instance_config_missing_remediation(
+                    self.policy, "server"
+                )
+            )
+
+    async def test_preflight_accepts_a_link_to_an_existing_folder(self) -> None:
+        self._role_roots()
+        target = self.root / "_linked_profiles"
+        target.mkdir()
+        self._folder_link(self.root / "_server" / "profiles", target)
+
+        result = await self.run_tool("server", preflight=True)
+
+        self.assertEqual(result["status"], "succeeded")
+        self.assertIsNone(result["remediation"])
         self.launch.assert_not_awaited()
 
 
