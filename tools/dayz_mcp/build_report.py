@@ -421,7 +421,8 @@ def addon_builder_report(
     errors = _addonbuilder_errors(text, hidden)
     cause, named = _classified(errors, _pbo_copy_line(text), pbo)
     cause, pbo_field = _named_pbo_cause(cause, named, hidden)
-    if cause == CAUSE_PACKER_FAILED and not errors:
+    tail = cause == CAUSE_PACKER_FAILED and not errors
+    if tail:
         # Also when the log ends in Build Successful: the .pbo did not change,
         # so its last lines are the evidence and the remedy says so.
         errors = _text_tail(text, hidden, MAX_TAIL_LINES)
@@ -429,7 +430,7 @@ def addon_builder_report(
         cause=cause,
         errors=tuple(errors),
         pbo=pbo_field,
-        trim_oldest_first=True,
+        trim_oldest_first=tail,
     )
 
 

@@ -284,6 +284,20 @@ class SizeAndEncodingTest(unittest.TestCase):
         self.assertEqual(report.errors[0], "error number 0")
         self.assertEqual(report.errors[-1], "error number 11")
 
+    def test_when_the_block_must_shrink_the_first_errors_stay(self) -> None:
+        header = "[2026-12-25 00:00:00,000] [ERROR]: "
+        messages = [f"error number {index} " + "x" * 275 for index in range(12)]
+        log = ("\n".join(header + message for message in messages) + "\n").encode(
+            "utf-8"
+        )
+        report = build_report.addon_builder_report(log, pbo=PBO)
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        decoded = _decode(block)
+        self.assertLess(len(decoded.errors), 12)
+        self.assertEqual(decoded.errors[0], messages[0])
+        self.assertNotIn(messages[-1], decoded.errors)
+
     def test_the_block_never_passes_three_thousand_bytes_whatever_the_text(self) -> None:
         lines = [
             f"[2026-12-25 00:00:00,000] [ERROR]: " + "ж" * 400 + str(index)
@@ -607,15 +621,17 @@ class PackerFailedLogTailTest(unittest.TestCase):
         )
 
     def test_three_long_lines_still_fit_the_block(self) -> None:
-        log = ("\n".join("\U0001f680" * 300 for _ in range(6)) + "\n").encode("utf-8")
+        lines = ["\U0001f680" * 300 for _ in range(6)]
+        log = ("\n".join(lines) + "\n").encode("utf-8")
         report = build_report.addon_builder_report(log, pbo=PBO)
         block = build_report.encode(report)
         self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
         decoded = _decode(block)
         self.assertEqual(decoded.cause, build_report.CAUSE_PACKER_FAILED)
         self.assertTrue(1 <= len(decoded.errors) <= 3)
+        self.assertIn(lines[-1], decoded.errors)
 
-    def test_when_three_lines_of_three_byte_letters_do_not_fit_the_oldest_one_goes(self) -> None:
+    def test_when_three_lines_of_three_byte_letters_do_not_fit_the_last_one_goes(self) -> None:
         header = "[2026-12-25 00:00:00,000] [ERROR]: "
         lines: list[str] = []
         for index in range(3):
@@ -641,8 +657,8 @@ class PackerFailedLogTailTest(unittest.TestCase):
         self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
         decoded = _decode(block)
         self.assertEqual(decoded.cause, build_report.CAUSE_PBO_COPY_LOCKED)
-        self.assertIn(messages[-1], decoded.errors)
-        self.assertNotIn(messages[0], decoded.errors)
+        self.assertIn(messages[0], decoded.errors)
+        self.assertNotIn(messages[-1], decoded.errors)
 
     def test_the_lease_token_and_the_identity_never_reach_the_errors_or_the_pbo(self) -> None:
         lease = "lease-token-for-build-report-tests"
