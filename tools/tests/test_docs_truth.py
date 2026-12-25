@@ -836,6 +836,36 @@ class NamespaceSourceMismatchDocsTest(unittest.TestCase):
         self.assertIn(_NAMESPACE_SOURCE_MISMATCH_REMEDIATION, readme)
 
 
+class BinarizedBuildContentDocsTest(unittest.TestCase):
+    """The build content text names the Windows list, its extra types and rebuild."""
+
+    def test_description_and_readme_name_the_same_kinds(self) -> None:
+        server = _doc("tools/dayz_mcp/server.py")
+        end = server.index("async def dayz_test_run")
+        description = server[server.rindex("@app.tool(", 0, end) : end]
+        readme = _doc("tools/README-mcp.md")
+        start = readme.index("A binarized build")
+        paragraph = readme[start : readme.index("\n", start)]
+        for label, text in (
+            ("dayz_test_run description", description),
+            ("README-mcp.md", paragraph),
+        ):
+            for token in (
+                "AddonBuilder",
+                "dayzmake",
+                ".ptc",
+                ".bisurf",
+                ".ragdoll",
+                ".xob",
+                ".seq",
+                ".nm",
+                ".map",
+                "rebuilt",
+            ):
+                with self.subTest(doc=label, token=token):
+                    self.assertIn(token, text)
+
+
 _SERVERMOD_DOC = "docs/SERVERMOD.md"
 _SERVERMOD_HEADING = "## Qué tools dejan de funcionar"
 # The one list form the reader accepts: "- Label: `tool_a`, `tool_b`", with a

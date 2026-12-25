@@ -1124,6 +1124,7 @@ _LAUNCHER_NOT_VERIFIED = "launcher_not_verified"
 _PYTHON_LAUNCHER_NOT_VERIFIED = "python_launcher_not_verified"
 _PYTHON_LAUNCHER_NOT_INSTALLED = "python_launcher_not_installed"
 _PYTHON_LAUNCHER_INSTALL_ERROR = "python_launcher_install_failed"
+_PYTHON_LAUNCHER_BUNDLE_IN_USE = "python_launcher_bundle_in_use"
 _PYTHON_LAUNCHER_GAME_MISSING = "python_launcher_game_missing"
 _PYTHON_LAUNCHER_FOLDER_MISSING = "python_launcher_folder_missing"
 _MODS_BRIDGE_FOLDER_REMEDY = (
@@ -1137,6 +1138,11 @@ _PYTHON_LAUNCHER_REMEDY = (
 _PYTHON_LAUNCHER_INSTALL_REMEDY = (
     "run dayz-mcp setup --json again from a normal Windows terminal "
     "(cmd.exe or PowerShell)"
+)
+_PYTHON_LAUNCHER_BUNDLE_IN_USE_REMEDY = (
+    "a program has a file of the installed launcher bundle open; close the "
+    "running games (dayz_test_stop) and the MCP clients that use it, then "
+    "run dayz-mcp setup --json again"
 )
 _DAYZ_TOOLS_BUILD_STEP = (
     _DAYZ_TEST_RUN_REMEDIES["dayz_tools"]
@@ -2878,11 +2884,6 @@ def _plan_python_existing_policy_only(
     project_mod: str | None = None,
 ) -> dict[str, object]:
     """Existing policy without project flags: keep it or follow the item."""
-    if item_root is None:
-        return {"state": "existing", "path": str(policy_path)}
-    user_base = _user_dayz_base(environ)
-    if user_base is None:
-        return {"state": "existing", "path": str(policy_path)}
     try:
         original = policy_path.read_bytes()
     except OSError:
@@ -2898,6 +2899,9 @@ def _plan_python_existing_policy_only(
     if not accepted:
         return _python_policy_invalid(policy_path)
     assert isinstance(loaded, dict)
+    user_base = _user_dayz_base(environ)
+    if item_root is None or user_base is None:
+        return {"state": "existing", "path": str(policy_path)}
     document = copy.deepcopy(loaded)
     reconcile = _reconcile_python_mod_folder(
         policy_path=policy_path,
@@ -4329,21 +4333,41 @@ def _python_launcher_dayz_test_run_report(
     launcher_served = policy_installed or _policy_blocked_on_project_input(policy)
     policy_missing_game: str | None = None
     policy_missing_folder: tuple[str, str] | None = None
+    policy_missing_error: str | None = None
     if launcher_served:
-        policy_missing_game = _policy_missing_diag(policy)
-        if policy_missing_game is None:
-            policy_missing_folder = _policy_missing_folder(policy)
+        policy_deadline = time.monotonic() + max(0.0, probe_timeout_s)
+        game, policy_missing_error = _probe_with_deadline(
+            lambda: _policy_missing_diag(policy), policy_deadline
+        )
+        if policy_missing_error is None and isinstance(game, str):
+            policy_missing_game = game
+        if policy_missing_error is None and policy_missing_game is None:
+            folder, policy_missing_error = _probe_with_deadline(
+                lambda: _policy_missing_folder(policy), policy_deadline
+            )
+            if (
+                policy_missing_error is None
+                and isinstance(folder, tuple)
+                and len(folder) == 2
+            ):
+                policy_missing_folder = (str(folder[0]), str(folder[1]))
     install_result: object = None
     install_error: str | None = None
     if (
         launcher_served
+        and policy_missing_error is None
         and policy_missing_game is None
         and policy_missing_folder is None
     ):
         try:
             install_result = windows_launcher.install(Path(str(policy["path"])))
-        except Exception:  # noqa: BLE001 - a launcher failure never changes ok
-            install_error = _PYTHON_LAUNCHER_INSTALL_ERROR
+        except Exception as error:  # noqa: BLE001 - a launcher failure never changes ok
+            if isinstance(
+                error, windows_launcher.WindowsLauncherError
+            ) and str(error).startswith(windows_launcher._BUNDLE_IN_USE):
+                install_error = _PYTHON_LAUNCHER_BUNDLE_IN_USE
+            else:
+                install_error = _PYTHON_LAUNCHER_INSTALL_ERROR
     # The policy report and the install ran since the first deadline: the
     # launcher probe gets a fresh probe_timeout_s budget of its own.
     launcher_value: object = None
@@ -4351,6 +4375,7 @@ def _python_launcher_dayz_test_run_report(
     if (
         launcher_served
         and install_error is None
+        and policy_missing_error is None
         and policy_missing_game is None
         and policy_missing_folder is None
     ):
@@ -4362,6 +4387,7 @@ def _python_launcher_dayz_test_run_report(
         verified
         and install_error is None
         and launcher_served
+        and policy_missing_error is None
         and policy_missing_game is None
         and policy_missing_folder is None
     )
@@ -4387,12 +4413,19 @@ def _python_launcher_dayz_test_run_report(
             launcher_entry["remedy"] = _policy_folder_missing_remedy(
                 str(policy["path"]), project_name, folder
             )
+        elif policy_missing_error is not None:
+            launcher_entry["error"] = policy_missing_error
+            launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY
         elif not launcher_served:
             launcher_entry["error"] = _PYTHON_LAUNCHER_NOT_INSTALLED
             launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY
         elif install_error is not None:
             launcher_entry["error"] = install_error
-            launcher_entry["remedy"] = _PYTHON_LAUNCHER_INSTALL_REMEDY
+            launcher_entry["remedy"] = (
+                _PYTHON_LAUNCHER_BUNDLE_IN_USE_REMEDY
+                if install_error == _PYTHON_LAUNCHER_BUNDLE_IN_USE
+                else _PYTHON_LAUNCHER_INSTALL_REMEDY
+            )
         elif launcher_error is not None:
             launcher_entry["error"] = launcher_error
             launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY

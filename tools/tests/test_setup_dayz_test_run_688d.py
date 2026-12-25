@@ -1794,6 +1794,72 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(str(dev_root / "_client")))
 
 
+class PythonPolicyExistingOnlyTest(unittest.TestCase):
+    """A policy without project flags is validated even with no mod folder."""
+
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.policy_path = self.root / "launcher-policy.json"
+        self.environ = {"USERPROFILE": str(self.root / "home")}
+
+    def plan(
+        self,
+        item_root: Path | None = None,
+        environ: dict[str, str] | None = None,
+    ) -> dict[str, object]:
+        return setup_cmd._plan_python_existing_policy_only(
+            environ=self.environ if environ is None else environ,
+            policy_path=self.policy_path,
+            item_root=item_root,
+        )
+
+    def test_a_damaged_policy_is_invalid_without_a_mod_folder_or_user_base(self) -> None:
+        self.policy_path.write_bytes(b"not json\n")
+        for item_root, environ in (
+            (None, self.environ),
+            (self.root / "item", {"USERPROFILE": ""}),
+            (None, {"USERPROFILE": ""}),
+        ):
+            with self.subTest(item_root=item_root, environ=environ):
+                result = self.plan(item_root, environ)
+                self.assertEqual(result["state"], "blocked")
+                self.assertEqual(result["missing"], ["policy_invalid"])
+                self.assertIsInstance(result.get("remedy"), str)
+
+    def test_a_policy_the_builder_refuses_is_invalid_without_a_mod_folder(self) -> None:
+        self.policy_path.write_text(
+            '{"format_version": 1, "projects": []}\n', encoding="utf-8"
+        )
+        result = self.plan()
+        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(result["missing"], ["policy_invalid"])
+
+    def test_a_missing_builder_blocks_without_a_mod_folder(self) -> None:
+        self.policy_path.write_text("{}\n", encoding="utf-8")
+        with mock.patch.object(setup_cmd, "_policy_document_valid", return_value=None):
+            result = self.plan()
+        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(result["missing"], [setup_cmd._LAUNCHER_BUILDER_MISSING])
+
+    def test_a_good_policy_stays_existing_without_a_mod_folder(self) -> None:
+        self.policy_path.write_text("{}\n", encoding="utf-8")
+        before = self.policy_path.read_bytes()
+        with mock.patch.object(setup_cmd, "_policy_document_valid", return_value=True):
+            for item_root, environ in (
+                (None, self.environ),
+                (self.root / "item", {"USERPROFILE": ""}),
+            ):
+                with self.subTest(item_root=item_root, environ=environ):
+                    result = self.plan(item_root, environ)
+                    self.assertEqual(
+                        result,
+                        {"state": "existing", "path": str(self.policy_path)},
+                    )
+        self.assertEqual(self.policy_path.read_bytes(), before)
+
+
 @unittest.skipUnless(sys.platform == "win32", "requires Windows")
 class PythonLauncherSetupTest(unittest.TestCase):
     """The Python launcher: starter project, policy updates, install and report."""
@@ -2886,6 +2952,31 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(len(self.install_calls), 1)
 
     @slow_test
+    def test_a_busy_installed_bundle_names_its_own_error_and_remedy(self) -> None:
+        self.install_prerequisites()
+        self.install_error = windows_launcher.WindowsLauncherError(
+            "windows_launcher_bundle_in_use: a file of the installed bundle is "
+            "open in another process; close it and try again"
+        )
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "written")
+        self.assertFalse(obj["ready"])
+        launcher = obj["launcher"]
+        self.assertEqual(launcher["kind"], "python")
+        self.assertFalse(launcher["ok"])
+        self.assertEqual(launcher["error"], "python_launcher_bundle_in_use")
+        remedy = launcher["remedy"]
+        self.assertIsInstance(remedy, str)
+        self.assertIn("dayz_test_stop", remedy)
+        self.assertIn("MCP clients", remedy)
+        self.assertIn("dayz-mcp setup --json", remedy)
+        self.assertIn(remedy, obj["next_steps"])
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
     def test_not_verified_python_launcher_stops_ready(self) -> None:
         self.install_prerequisites()
         code, payload, _text = self.run_setup([], launcher_probe=False)
@@ -3569,6 +3660,43 @@ class PythonLauncherSetupTest(unittest.TestCase):
                 self.assertTrue(obj["ready"], obj)
                 self.assertTrue(obj["launcher"]["ok"])
                 self.assertNotIn("error", obj["launcher"])
+
+    @slow_test
+    def test_a_hanging_policy_missing_check_is_bounded_and_reported(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup([])
+        self.assertEqual(code, 0, first)
+        installs = len(self.install_calls)
+        real_diag = setup_cmd._policy_missing_diag
+        real_folder = setup_cmd._policy_missing_folder
+
+        def slow(probe: Callable[[dict[str, object]], object]) -> Callable[[dict[str, object]], object]:
+            def waiting(policy: dict[str, object]) -> object:
+                time.sleep(2.0)
+                return probe(policy)
+
+            return waiting
+
+        for name, patched in (
+            ("_policy_missing_diag", slow(real_diag)),
+            ("_policy_missing_folder", slow(real_folder)),
+        ):
+            with self.subTest(probe=name):
+                with mock.patch.object(setup_cmd, name, patched):
+                    code, payload, _text = self.run_setup([], probe_timeout_s=1.0)
+                self.assertEqual(code, 0, payload)
+                obj = payload["dayz_test_run"]
+                self.assertFalse(obj["ready"])
+                self.assertIn("launcher", obj["missing"])
+                launcher = obj["launcher"]
+                self.assertEqual(launcher["kind"], "python")
+                self.assertFalse(launcher["ok"])
+                self.assertEqual(launcher["projects"], [])
+                self.assertEqual(launcher["error"], "probe_timeout")
+                self.assertIsInstance(launcher["remedy"], str)
+                self.assertTrue(launcher["remedy"].strip())
+                self.assertIn(launcher["remedy"], obj["next_steps"])
+        self.assertEqual(len(self.install_calls), installs)
 
     @slow_test
     def test_deleted_link_with_a_good_policy_is_created(self) -> None:

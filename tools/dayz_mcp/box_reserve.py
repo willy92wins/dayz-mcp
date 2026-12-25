@@ -344,6 +344,18 @@ def _same_path(first: object, second: object) -> bool:
     )
 
 
+def _same_launcher_image(image: object, expected: object) -> bool:
+    """The same file and the same resolved path.
+
+    A hard link of the interpreter in another folder is the same file, but
+    it would read that folder's pyvenv.cfg; a junction or symlink resolves
+    to the same path.
+    """
+    return _same_file(image, expected) and _same_path(
+        os.path.realpath(str(image)), os.path.realpath(str(expected))
+    )
+
+
 def _python_launcher_lifecycle() -> tuple[list[str], str] | None:
     """The installed Python launcher's lifecycle command line and app sha256.
 
@@ -440,7 +452,7 @@ def _python_launcher_peer_checked(connection: object) -> SealedCaller | bool:
     if not _python_launcher_argv_matches(argv, expected):
         return False
     image = child.exe()
-    if not _same_file(image, expected[0]):
+    if not _same_launcher_image(image, expected[0]):
         return False
     created = child.create_time()
     parent_created = parent.create_time()
@@ -448,7 +460,7 @@ def _python_launcher_peer_checked(connection: object) -> SealedCaller | bool:
         return False
     # The launcher runs in the interpreter that spawned this child. An orphan
     # is reparented to init or a subreaper, one shared parent for them all.
-    if os.name != "nt" and not _same_file(parent.exe(), expected[0]):
+    if os.name != "nt" and not _same_launcher_image(parent.exe(), expected[0]):
         return False
     again = psutil.Process(pid)
     again_parent = again.parent()
@@ -456,7 +468,7 @@ def _python_launcher_peer_checked(connection: object) -> SealedCaller | bool:
         return False
     if again.create_time() != created or again_parent.create_time() != parent_created:
         return False
-    if again.cmdline() != argv or not _same_file(again.exe(), expected[0]):
+    if again.cmdline() != argv or not _same_launcher_image(again.exe(), expected[0]):
         return False
     if _client_pid(connection) != pid:
         return False
