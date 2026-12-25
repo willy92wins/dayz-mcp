@@ -5081,15 +5081,15 @@ def _run_setup(
             instance_token=token,
             clients=selected_clients,
             daemon_authority=True,
-            # Written by setup from _daemon_game_path; it may drop it when the
-            # game returns to the default folder.
-            managed_options=frozenset({"--game-path"}),
             game_path=_daemon_game_path(
                 environ=os.environ,
                 registry_reader=probe_registry,
                 steam_root=steam_root,
                 dayz_root=dayz_root,
             ),
+            # Written by setup from _daemon_game_path; it may drop it when the
+            # game returns to the default folder.
+            managed_options=frozenset({"--game-path"}),
         )
         report = install_mcp.register_clients(options, venv_python, runner=runner)
         reported = report.get("clients") if isinstance(report, dict) else None
