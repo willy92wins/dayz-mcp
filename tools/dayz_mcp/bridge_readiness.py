@@ -54,7 +54,7 @@ READY_REASONS = frozenset({
     "client_process_gone",
 })
 # ready.reason values that name the peer's own process.  They only take the
-# place of binding_not_ready, server_poll_stale and client_not_polling.
+# place of binding_not_ready, server_poll_stale, client_not_polling and no_run.
 PROCESS_READY_REASONS = frozenset({
     "server_process_stuck",
     "server_process_gone",
@@ -166,6 +166,7 @@ _READY_WITH_PROCESS_FALLBACKS = frozenset({
     "binding_not_ready",
     "server_poll_stale",
     "client_not_polling",
+    "no_run",
 })
 
 
@@ -188,7 +189,7 @@ def _peer_process_reason(status: Any, peer: str) -> str | None:
 
 
 def _reason_with_process(status: Any, peer: str, fallback: str) -> str:
-    """fallback, or the process reason when that is one of the three fallbacks."""
+    """fallback, or the process reason when the fallback may be replaced."""
     if fallback in _READY_WITH_PROCESS_FALLBACKS:
         process_reason = _peer_process_reason(status, peer)
         if process_reason is not None:
@@ -261,10 +262,19 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
     c_bind = client.get("binding_state")
     s_block = _FENCE_BLOCK_READY.get(s_bind)
     c_block = _FENCE_BLOCK_READY.get(c_bind)
-    if s_block:
-        return _not_ready_with_process(status, "server", s_block)
-    if c_block:
-        return _not_ready_with_process(status, "client", c_block)
+    block = s_block or c_block
+    if block:
+        if block == "binding_not_ready":
+            # A starting peer hides nothing: the same rule as the BOUND peer
+            # with no poll below, the server's process first, then the client's.
+            reason = _reason_with_process(status, "server", "binding_not_ready")
+            # A client binding with a block reason of its own names nothing.
+            if reason == "binding_not_ready" and c_block in (None, "binding_not_ready"):
+                reason = _reason_with_process(status, "client", "binding_not_ready")
+            return {"ready": False, "reason": reason}
+        return _not_ready_with_process(
+            status, "server" if s_block else "client", block
+        )
     if s_bind == "LEGACY_UNBOUND" and s_age is not None:
         return {"ready": False, "reason": "legacy_unbound"}
     if c_bind == "LEGACY_UNBOUND" and c_age is not None:
@@ -288,7 +298,12 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
             reason = _reason_with_process(status, "client", "binding_not_ready")
         return {"ready": False, "reason": reason}
     if s_age is None and c_age is None:
-        return {"ready": False, "reason": "no_run"}
+        # A peer nobody has polled since a daemon restart may still name its
+        # stuck or gone process: that run exists.
+        reason = _reason_with_process(status, "server", "no_run")
+        if reason == "no_run":
+            reason = _reason_with_process(status, "client", "no_run")
+        return {"ready": False, "reason": reason}
     if not s_live:
         return _not_ready_with_process(status, "server", "server_poll_stale")
     if not c_live:
@@ -368,7 +383,8 @@ def _server_read_ready(status: dict[str, Any]) -> dict[str, Any]:
     if s_bind == "BOUND" and not _finite_poll_age(server.get("bound_last_poll_age_s")):
         return _not_ready_with_process(status, "server", "binding_not_ready")
     if s_age is None and client.get("last_poll_age_s") is None:
-        return {"ready": False, "reason": "no_run"}
+        # A server read names the server's own process, never the client's.
+        return _not_ready_with_process(status, "server", "no_run")
     if not s_live:
         return _not_ready_with_process(status, "server", "server_poll_stale")
     return {"ready": False, "reason": "version_mismatch"}

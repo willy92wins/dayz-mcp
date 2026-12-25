@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.steam_helpers import FakeSteamGate
+from tests._tiers import slow_test
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
@@ -642,6 +643,285 @@ class ClientProcessTest(ProcessStateFixture):
         self.assertEqual(
             bridge_readiness.compute_bridge_ready(payload),
             {"ready": False, "reason": "client_process_gone"},
+        )
+
+
+class StartingPeerProcessTest(ProcessStateFixture):
+    """A binding in STARTING does not hide the other peer's process reason."""
+
+    def _pair(self) -> None:
+        self.add_run(
+            [self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")]
+        )
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID)
+
+    def test_a_gone_client_is_named_while_the_server_binding_is_starting(self) -> None:
+        self._pair()
+        self.alive_process(CLIENT_PID, alive=False)
+        payload = self.status_payload(
+            server_peer={**NOT_POLLED, "binding_state": "STARTING"},
+            client_peer=NOT_POLLED,
+        )
+        self.assertEqual(payload["client_peer"]["process"]["state"], "gone")
+        self.assertNotIn("process", payload["server_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_gone"},
+        )
+
+    def test_a_stuck_server_is_named_while_the_client_binding_is_starting(self) -> None:
+        self._pair()
+        self.fake.add_dialog(SERVER_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload(
+            server_peer=NOT_POLLED,
+            client_peer={**NOT_POLLED, "binding_state": "STARTING"},
+        )
+        self.assertEqual(payload["server_peer"]["process"]["state"], "stuck")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_stuck"},
+        )
+
+    def test_a_gone_server_goes_before_a_stuck_client_while_the_client_is_starting(
+        self,
+    ) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID, alive=False)
+        self.fake.add_dialog(CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload(
+            server_peer=NOT_POLLED,
+            client_peer={**NOT_POLLED, "binding_state": "STARTING"},
+        )
+        self.assertEqual(payload["server_peer"]["process"]["state"], "gone")
+        self.assertEqual(payload["client_peer"]["process"]["state"], "stuck")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_gone"},
+        )
+
+    def test_another_block_reason_is_not_replaced(self) -> None:
+        self._pair()
+        self.alive_process(CLIENT_PID, alive=False)
+        payload = self.status_payload(
+            server_peer={**NOT_POLLED, "binding_state": "RETIRED"},
+            client_peer=NOT_POLLED,
+        )
+        self.assertEqual(payload["client_peer"]["process"]["state"], "gone")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_retired"},
+        )
+
+    @slow_test
+    def test_a_clients_own_block_reason_is_not_replaced_by_its_process(self) -> None:
+        # The server is STARTING, but the client's binding has a block reason
+        # of its own (one other than binding_not_ready): its gone or stuck
+        # process names nothing, and the answer stays binding_not_ready.
+        for binding_state, block in sorted(bridge_readiness._FENCE_BLOCK_READY.items()):
+            if block == "binding_not_ready":
+                continue
+            for process_state in ("gone", "stuck"):
+                with self.subTest(binding_state=binding_state, process=process_state):
+                    self.setUp()
+                    self._pair()
+                    if process_state == "gone":
+                        self.alive_process(CLIENT_PID, alive=False)
+                    else:
+                        self.fake.add_dialog(
+                            CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT
+                        )
+                    payload = self.status_payload(
+                        server_peer={**NOT_POLLED, "binding_state": "STARTING"},
+                        client_peer={**NOT_POLLED, "binding_state": binding_state},
+                    )
+                    client_peer = payload["client_peer"]
+                    assert isinstance(client_peer, dict)
+                    process = client_peer["process"]
+                    assert isinstance(process, dict)
+                    self.assertEqual(process["state"], process_state)
+                    self.assertEqual(
+                        bridge_readiness.compute_bridge_ready(payload),
+                        {"ready": False, "reason": "binding_not_ready"},
+                    )
+
+    def test_a_client_without_a_block_reason_of_its_own_still_names_its_process(
+        self,
+    ) -> None:
+        # Control: a client binding in STARTING, or BOUND with no poll yet,
+        # has no block reason of its own, so its gone or stuck process is
+        # named as today.
+        server = {
+            "binding_state": "BOUND",
+            "last_poll_age_s": 0.2,
+            "bound_last_poll_age_s": 0.2,
+            "version_state": "ok",
+            "capabilities": {"state": "match"},
+        }
+        cases = (
+            ("STARTING", "gone", "client_process_gone"),
+            ("STARTING", "stuck", "client_process_stuck"),
+            ("BOUND", "gone", "client_process_gone"),
+            ("BOUND", "stuck", "client_process_stuck"),
+        )
+        for binding_state, process_state, expected in cases:
+            with self.subTest(binding_state=binding_state, process=process_state):
+                payload = {
+                    "server_peer": dict(server),
+                    "client_peer": {
+                        "binding_state": binding_state,
+                        "bound_last_poll_age_s": None,
+                        "process": {"state": process_state},
+                    },
+                }
+                self.assertEqual(
+                    bridge_readiness.compute_bridge_ready(payload),
+                    {"ready": False, "reason": expected},
+                )
+
+
+class NoRunProcessTest(ProcessStateFixture):
+    """After a restart nobody has polled: a peer's process is still named."""
+
+    def _pair(self) -> None:
+        self.add_run(
+            [self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")]
+        )
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID)
+
+    def test_a_gone_server_is_named_instead_of_no_run(self) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID, alive=False)
+        payload = self.status_payload()
+        self.assertEqual(payload["server_peer"]["process"]["state"], "gone")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_gone"},
+        )
+
+    def test_a_stuck_client_is_named_instead_of_no_run(self) -> None:
+        self._pair()
+        self.fake.add_dialog(CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload()
+        self.assertEqual(payload["client_peer"]["process"]["state"], "stuck")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_stuck"},
+        )
+
+    def test_without_a_process_block_the_answer_stays_no_run(self) -> None:
+        self._pair()
+        payload = self.status_payload()
+        self.assertNotIn("process", payload["server_peer"])
+        self.assertNotIn("process", payload["client_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "no_run"},
+        )
+
+    def test_the_server_process_goes_first(self) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID, alive=False)
+        self.fake.add_dialog(CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload()
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_gone"},
+        )
+
+    async def test_wait_for_players_at_least_names_a_stuck_server_after_a_restart(
+        self,
+    ) -> None:
+        self._pair()
+        self.fake.add_dialog(SERVER_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = bridge_readiness._with_ready(self.status_payload())
+        runtime = _WaitRuntime(payload)
+        with self.assertRaises(server.ToolError) as caught:
+            await server.execute_wait_for(
+                runtime, "players_at_least", value=1, timeout_s=5.0
+            )
+        message = str(caught.exception)
+        self.assertEqual(runtime.bridge_calls, 1)
+        self.assertTrue(
+            message.startswith("game_not_ready:reason=server_process_stuck"), message
+        )
+        self.assertIn(OOM_TEXT, message)
+        self.assertIn(STOP_HINT, message)
+
+
+class ServerReadNoRunProcessTest(ProcessStateFixture):
+    """A server read with nobody polled names the server's own process."""
+
+    def _pair(self) -> None:
+        self.add_run(
+            [self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")]
+        )
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID)
+
+    def test_a_stuck_server_is_named_by_a_server_read_instead_of_no_run(self) -> None:
+        self._pair()
+        self.fake.add_dialog(SERVER_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload()
+        self.assertEqual(payload["server_peer"]["binding_state"], None)
+        self.assertEqual(payload["client_peer"]["binding_state"], None)
+        self.assertEqual(payload["server_peer"]["last_poll_age_s"], None)
+        self.assertEqual(payload["server_peer"]["process"]["state"], "stuck")
+        self.assertEqual(
+            bridge_readiness._server_read_ready(payload),
+            {"ready": False, "reason": "server_process_stuck"},
+        )
+
+    def test_a_gone_server_is_named_by_a_server_read_instead_of_no_run(self) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID, alive=False)
+        payload = self.status_payload()
+        self.assertEqual(payload["server_peer"]["process"]["state"], "gone")
+        self.assertEqual(
+            bridge_readiness._server_read_ready(payload),
+            {"ready": False, "reason": "server_process_gone"},
+        )
+
+    def test_without_a_process_block_a_server_read_stays_no_run(self) -> None:
+        self._pair()
+        payload = self.status_payload()
+        self.assertNotIn("process", payload["server_peer"])
+        self.assertEqual(
+            bridge_readiness._server_read_ready(payload),
+            {"ready": False, "reason": "no_run"},
+        )
+
+    def test_a_server_read_does_not_name_the_client_process(self) -> None:
+        self._pair()
+        self.fake.add_dialog(CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload()
+        self.assertEqual(payload["client_peer"]["process"]["state"], "stuck")
+        self.assertNotIn("process", payload["server_peer"])
+        self.assertEqual(
+            bridge_readiness._server_read_ready(payload),
+            {"ready": False, "reason": "no_run"},
+        )
+
+    def test_the_world_read_envelope_carries_text_and_hint_instead_of_no_run(
+        self,
+    ) -> None:
+        self._pair()
+        self.fake.add_dialog(SERVER_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload()
+        runtime = SimpleNamespace(_registered_tool_names={"bridge_status"})
+        envelope = bridge_readiness._world_read_not_ready(
+            runtime, "query_all_players", payload, peer="server"
+        )
+        self.assertIsNotNone(envelope)
+        assert envelope is not None
+        self.assertEqual(envelope["reason"], "server_process_stuck")
+        self.assertIn("game_not_ready:reason=server_process_stuck", envelope["error"])
+        self.assertIn(OOM_TEXT, envelope["error"])
+        self.assertIn(STOP_HINT, envelope["error"])
+        self.assertEqual(
+            bridge_readiness._game_not_ready_reason(payload, "server"),
+            "server_process_stuck",
         )
 
 
