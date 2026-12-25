@@ -845,7 +845,7 @@ class LlmsInstallDocsTest(unittest.TestCase):
             with self.subTest(doc=doc_name):
                 self.assertRegex(body, r"DayZ 1\.30")
                 self.assertIn("1.30.164289", body)
-                named = re.findall(r"\bv(\d+\.\d+)\s+is verified\b", body)
+                named = re.findall(r"\bv(\d+(?:\.\d+)+)\s+is verified\b", body)
                 stale = [tag for tag in named if f"v{tag}" != current]
                 self.assertEqual(
                     stale,
