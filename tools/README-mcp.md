@@ -42,7 +42,7 @@ What changes with the token:
 - Loopback port, chosen with `--port` / `-Port` (the default remains `8765`, so a second instance needs its own port).
 - Keyfile, the tools tree's `.dayz_mcp.key` unless `--keyfile` / `-KeyFile` names another absolute file.
 - MCP registration name `dayz-mcp-<token>`.
-- Game folder, an absolute `--game-path` / `-GamePath`. On Windows under the Python launcher, `dayz-mcp setup` fills this alone from the folder of the policy's `DayZDiag_x64.exe` (no `--game-path` when that is the daemon's default).
+- Game folder, an absolute `--game-path` / `-GamePath`. On Windows, `dayz-mcp setup` fills this alone from the folder of the policy's `DayZDiag_x64.exe` (no `--game-path` when that is the daemon's default), under either launcher.
 
 What stays one per host:
 
@@ -577,12 +577,18 @@ and the same two policy documents, installed under
 - **What it checks:** the bundle is verified again on every open, the same
   verification `_launcher_bundle_ready` uses; an existing policy is checked
   with the builder's own `validate_launcher_policy_source` and refused
-  (`blocked`, untouched) when it does not pass. In an installed copy doctor
+  (`blocked`, untouched) when it does not pass. A policy whose
+  `DayZDiag_x64.exe` is not on disk (the game folder was moved or removed)
+  leaves `ready: false` with the launcher error `python_launcher_game_missing`
+  and a remedy naming the policy file to rename aside; the policy is not
+  rewritten and the bundle is not installed. In an installed copy doctor
   warns `PYTHON_LAUNCHER_NOT_READY` with the `dayz-mcp setup --json` remedy
   when that verification fails, and says nothing when it passes.
 - **What it does not do:** it does not approve each program that a child
   loads; the compiled launcher's debugger gate does that and this one does not.
-  No real game has been started with it yet.
+  No real game has been started with it yet: the whole run of the installed
+  wheel has been tried with a small program in the place of DayZ, with and
+  without a build.
 
 ### Automatic renewal after a Steam update
 
