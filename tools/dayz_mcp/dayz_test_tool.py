@@ -5,6 +5,7 @@ import base64
 import contextvars
 import hashlib
 import json
+import logging
 import math
 import ntpath
 import os
@@ -4479,6 +4480,11 @@ async def _clean_for_stale_working_copy(
             pack_only=pack_only,
         )
     except Exception:
+        logging.getLogger(__name__).warning(
+            "could not check the AddonBuilder working copy; "
+            "the build continues without clean",
+            exc_info=True,
+        )
         return False
 
 

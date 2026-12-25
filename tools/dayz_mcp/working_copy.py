@@ -49,7 +49,7 @@ def has_stale_input(
 ) -> bool:
     """True when the working copy holds a script or config this build would not write.
 
-    A missing working copy is never stale. Links and junctions are not followed.
+    A missing working copy is never stale. Links and junctions inside it are not followed.
     """
     root = working_copy_root(build_temp_root, mod, source)
     if not os.path.isdir(root):

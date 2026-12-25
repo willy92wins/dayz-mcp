@@ -5880,6 +5880,23 @@ class WorkingCopyCleanTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "succeeded")
         self.assertIs(parsed.payload["clean"], False)
 
+    async def test_a_stale_check_that_fails_keeps_the_requested_clean_and_warns(
+        self,
+    ) -> None:
+        from dayz_mcp import working_copy
+
+        self._stale_config_cpp_copy()
+        with patch.object(
+            working_copy, "has_stale_input", side_effect=OSError("denied")
+        ):
+            with self.assertLogs("dayz_mcp.dayz_test_tool", level="WARNING") as logs:
+                result, parsed = await self._launch(build=True)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertIs(parsed.payload["clean"], False)
+        output = "\n".join(logs.output)
+        self.assertIn("working copy", output)
+        self.assertIn("clean", output)
+
 
 if __name__ == "__main__":
     unittest.main()
