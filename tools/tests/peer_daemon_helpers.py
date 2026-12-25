@@ -246,13 +246,16 @@ def wait_for_port(port: int, timeout_s: float) -> None:
             probe.settimeout(0.2)
             try:
                 probe.connect(("127.0.0.1", port))
+                # Connected: a busy machine can take longer than that to answer.
+                probe.settimeout(5.0)
+                probe.sendall(
+                    b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                )
+                answer = probe.recv(512)
             except OSError:
                 time.sleep(0.05)
                 continue
-            probe.sendall(
-                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-            )
-            if probe.recv(512).startswith(b"HTTP/"):
+            if answer.startswith(b"HTTP/"):
                 return
         time.sleep(0.05)
     raise AssertionError("the test daemon did not answer")

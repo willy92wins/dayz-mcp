@@ -1106,15 +1106,26 @@ class WindowsRelayTest(unittest.TestCase):
             {"request_sha256": hashlib.sha256(body).hexdigest()},
             stdin=body,
         )
+        started_children: list[subprocess.Popen[bytes]] = []
+        start_child = windows_relay._start_child
+
+        def recorded(process: subprocess.Popen[bytes], **limits: object) -> object:
+            # Taken here: on a busy machine the worker can die before its own note.
+            started_children.append(process)
+            return start_child(process, **limits)
+
         started = time.monotonic()
-        with patch.object(windows_relay, "_WRITE_TIMEOUT_S", 1.5):
+        with (
+            patch.object(windows_relay, "_WRITE_TIMEOUT_S", 1.5),
+            patch.object(windows_relay, "_start_child", recorded),
+        ):
             code = self.launch(request=request)
         elapsed = time.monotonic() - started
         self.assertEqual(code, 1)
         self.assertGreaterEqual(elapsed, 1.5)
         self.assertLess(elapsed, 15.0)
-        [worker] = self._observations("worker")
-        self.assertFalse(psutil.pid_exists(worker["pid"]) and psutil.Process(worker["pid"]).is_running())
+        [worker] = started_children
+        self.assertIsNotNone(worker.poll(), "the worker is still running")
         self.assert_no_leftovers()
 
     def test_a_failure_between_creating_and_resuming_a_child_leaves_no_process(self) -> None:
