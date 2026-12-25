@@ -16,10 +16,10 @@
 #
 # The whole suite is four shards per interpreter (tools/tests/_shard.py).
 # Each shard runs whole modules from the discovery the single job used
-# (unittest discover -s tests -t .). Shards are balanced by test count plus
-# the @slow_test decorators in each module. A shard with no tests fails.
-# fail-fast is off, so one red shard does not cancel the others. The fast
-# tier stays one job per interpreter and does not shard.
+# (unittest discover -s tests -t .). Shards are balanced by the seconds each
+# module is expected to take. A shard with no tests fails. fail-fast is off,
+# so one red shard does not cancel the others. The fast tier stays one job
+# per interpreter and does not shard.
 name: tests
 
 on:
