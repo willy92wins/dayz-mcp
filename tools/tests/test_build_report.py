@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import locale
+import time
 import unittest
 from unittest.mock import patch
 
@@ -396,6 +397,34 @@ class ProducerBlocksTest(unittest.TestCase):
         decoded = _decode(block)
         self.assertTrue(all(lease not in line and identity not in line for line in decoded.errors))
         self.assertIn("[REDACTED]", decoded.errors[0])
+
+
+class FileLineCostTest(unittest.TestCase):
+    """``file_line`` stays linear on the text a packer can print."""
+
+    def test_file_line_does_not_backtrack_on_a_run_of_spaces(self) -> None:
+        text = "x" + " " * (build_report.MAX_LINE_CHARS - 1)
+        started = time.monotonic()
+        self.assertIsNone(build_report.file_line(text))
+        elapsed = time.monotonic() - started
+        # A linear scan of 300 characters takes microseconds; the cubic
+        # backtracking took about two seconds for this very string.
+        self.assertLess(elapsed, 0.5, elapsed)
+
+    def test_encode_of_twelve_spaced_lines_stays_far_below_the_limit(self) -> None:
+        report = build_report.BuildReport(
+            cause=build_report.CAUSE_PACKER_FAILED,
+            errors=tuple(
+                "x" + " " * (build_report.MAX_LINE_CHARS - 12) + str(index)
+                for index in range(build_report.MAX_ERRORS)
+            ),
+        )
+        started = time.monotonic()
+        block = build_report.encode(report)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.0, elapsed)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        self.assertIsNotNone(_decode(block))
 
 
 class EncoderDecoderAgreementTest(unittest.TestCase):

@@ -142,10 +142,16 @@ def _looks_like_file(path: str) -> bool:
 
 _WRAPPER_PREFIX = re.compile(r"^.*(?:<format>|!>\s*)")
 _INLINE_FILE = re.compile(r"^.*\bfile\s+", re.I)
+_WHITESPACE_RUN = re.compile(r"\s+")
 
 
 def file_line(text: str) -> tuple[str, int] | None:
     """The file and line number a packer line names, if it names one."""
+    if "line" not in text.lower():
+        return None
+    # A run of spaces makes _FILE_LINE backtrack for seconds; one space says
+    # the same for every line it recognized.
+    text = _WHITESPACE_RUN.sub(" ", text)
     for match in _FILE_LINE.finditer(text):
         path = match.group("path").strip()
         path = _WRAPPER_PREFIX.sub("", path)
