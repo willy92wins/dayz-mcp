@@ -20,6 +20,7 @@ from dayz_mcp.bridge_readiness import (
     READY_REASONS,
     _game_not_ready_reason,
     _target_peer_down,
+    game_not_ready_error,
 )
 from dayz_mcp.loopback import is_scene_id
 from dayz_mcp.session_coordination import public_audit_stage
@@ -1198,7 +1199,8 @@ def _public_enqueue_error(
             and payload.get("version_state") in {"legacy_blocked", "version_mismatch"}
         ):
             if _target_peer_down(status_snapshot, peer):
-                return f"game_not_ready:reason={_game_not_ready_reason(status_snapshot, peer)}"
+                reason = _game_not_ready_reason(status_snapshot, peer)
+                return game_not_ready_error(status_snapshot, reason)
             expected = payload.get("expected")
             got = payload.get("got")
             return (
@@ -1212,14 +1214,15 @@ def _public_enqueue_error(
         return LEASE_INVALID_RECIPE
     if code == "version_blocked":
         if _target_peer_down(status_snapshot, peer):
-            return f"game_not_ready:reason={_game_not_ready_reason(status_snapshot, peer)}"
+            reason = _game_not_ready_reason(status_snapshot, peer)
+            return game_not_ready_error(status_snapshot, reason)
         expected = payload.get("expected") if isinstance(payload, dict) else None
         got = payload.get("got") if isinstance(payload, dict) else None
         if isinstance(expected, str):
             return f"version_blocked:bridge {got!r} != {expected!r}"
         return "version_blocked"
     if code in _PUBLISHED_NOT_READY_CODES:
-        return f"game_not_ready:reason={code}"
+        return game_not_ready_error(status_snapshot, code)
     hint = _carriable_hint(payload)
     message = code
     if code == "expansion_unavailable":

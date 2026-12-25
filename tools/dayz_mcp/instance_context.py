@@ -69,6 +69,11 @@ def command_instance_selector(token: str | None) -> str:
 # A Windows path of only these characters needs no quoting on a command line.
 _WINDOWS_BARE_PATH = re.compile(r"[A-Za-z0-9\\/:._-]+")
 _HOST_CONFIG_CODE = re.compile(r"[a-z0-9_]{1,64}")
+# PowerShell also ends a single-quoted string at these typographic quotes.
+_WINDOWS_SINGLE_QUOTES = "'\u2018\u2019\u201a\u201b"
+_WINDOWS_SINGLE_QUOTE_ESCAPES = str.maketrans(
+    {quote: quote * 2 for quote in _WINDOWS_SINGLE_QUOTES}
+)
 
 
 def python_command(path: str | None = None) -> str:
@@ -82,7 +87,7 @@ def python_command(path: str | None = None) -> str:
     if sys.platform == "win32":
         if _WINDOWS_BARE_PATH.fullmatch(executable):
             return executable
-        return "& '" + executable.replace("'", "''") + "'"
+        return "& '" + executable.translate(_WINDOWS_SINGLE_QUOTE_ESCAPES) + "'"
     return shlex.quote(executable)
 
 

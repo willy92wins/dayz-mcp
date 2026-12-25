@@ -172,6 +172,7 @@ from dayz_mcp.server_cli import (
 from dayz_mcp.process_lifecycle import (
     ADOPTION_REVERT_PENDING,
     _caller_owns_run,
+    attach_peer_process_fields,
     caller_launched_row,
     caller_may_adopt_ownerless,
     empty_box,
@@ -260,6 +261,7 @@ from dayz_mcp.bridge_readiness import (
     _with_ready,
     _world_read_not_ready,
     compute_bridge_ready,
+    game_not_ready_error,
     server_arg_contract_canonical,
     server_arg_contract_hash,
 )
@@ -1593,6 +1595,7 @@ class Runtime:
         payload["live_admin_enabled"] = (
             admin if isinstance(admin, bool) else False
         )
+        attach_peer_process_fields(payload, getattr(self.state, "lifecycle", None))
         return payload
 
     def _version_state_for(self, version: str | None) -> tuple[str, str]:
@@ -1632,15 +1635,13 @@ class Runtime:
         state = peer_status["version_state"]
         if state == "never_polled_this_generation":
             if snapshot.get("require_version"):
-                raise ToolError(
-                    f"game_not_ready:reason={_game_not_ready_reason(snapshot, peer)}"
-                )
+                reason = _game_not_ready_reason(snapshot, peer)
+                raise ToolError(game_not_ready_error(snapshot, reason))
             return
         if state in {"legacy_blocked", "version_mismatch"}:
             if peer_status.get("last_poll_age_s") is None or not _peer_is_live(peer_status):
-                raise ToolError(
-                    f"game_not_ready:reason={_game_not_ready_reason(snapshot, peer)}"
-                )
+                reason = _game_not_ready_reason(snapshot, peer)
+                raise ToolError(game_not_ready_error(snapshot, reason))
             raise ToolError(f"{peer} peer version_state={state}: {peer_status['version_detail']}")
 
     def liveness_message(self, peer: str) -> str:
@@ -5145,7 +5146,12 @@ def _structured_not_ready_message(result: object) -> str | None:
     reason = result.get("reason")
     if not isinstance(reason, str) or not reason:
         return None
-    return f"game_not_ready:reason={reason}"
+    token = f"game_not_ready:reason={reason}"
+    error = result.get("error")
+    # A process reason travels with the window's text and hint after the token.
+    if isinstance(error, str) and (error == token or error.startswith(token + ":")):
+        return error
+    return token
 
 
 def _engine_readback_error_code(error: BaseException) -> str:
@@ -8509,6 +8515,25 @@ def _bridge_status_description() -> str:
         "daemon_modules.stale = source newer than daemon, not a crash. "
         "server_modules watches this tools process's loaded Python sources; "
         "stale lists changed content, unreadable lists unverifiable sources. "
+        "A peer that is not polling carries one additive field, process "
+        "(server_peer.process or client_peer.process): state is stuck (an "
+        "engine error dialog, reason engine_dialog, or a crash_reporter child: "
+        "the process exists but does not serve), gone (the run registered that "
+        "role with a pid and a creation time, the run is RUNNING or "
+        "RUNNING_IDLE, and that exact process no longer exists; reason "
+        "process_not_found, or process_identity_mismatch when the pid now "
+        "belongs to a process created at another time) or dialog (a window "
+        "without a terminal error marker: published, changes nothing). reason "
+        "names the cause, title and text the window when there is one, "
+        "error_dump the newest ErrorMessage_*.mdmp of that role's profile "
+        "folder not older than the process start (a file name only), and hint "
+        "the next call (call dayz_test_stop(run_id=...)); not_responding is "
+        "not published there. ready.reason then reads server_process_stuck, "
+        "server_process_gone, client_process_stuck or client_process_gone in "
+        "place of binding_not_ready, server_poll_stale or client_not_polling. "
+        "A peer that polls is not looked at, an unreadable state leaves the "
+        "answer without the field, and a run whose server is on another "
+        "machine has only the client's process. "
         "tool_registry_source_stale is always a boolean: true for stale OR "
         "unknown, false only for verified fresh. tool_registry_schema_signal "
         "is fresh | stale_client | unknown (stale_client means reopen the MCP "
@@ -8879,6 +8904,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "and the box wait FIFO). box.foreign_holder names the other MCP "
             "instance, run and session (holder, purpose) behind a "
             "foreign DayZ when that instance's record matches it. "
+            "A box.runs[] row carries dead_roles when one of its roles has "
+            "no registered process any more. "
             "box.available_for distinguishes new_launch "
             "from adopt of an ownerless RUNNING_IDLE this session launched or "
             "whose use_state is abandoned. A protected run names use_state and, "
@@ -16610,6 +16637,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "binding_not_ready is retried until "
             "timeout_s (not_ready_probes, last_error in the response); any "
             "other not-ready reason aborts on the first probe. "
+            "players_at_least, players_at_most and entity_state read the server, "
+            "so only server_process_stuck and server_process_gone end them at the first "
+            "probe, with the window's title and text and the hint (call "
+            "dayz_test_stop(run_id=...)); a stuck or gone client does not end "
+            "them: look for it in bridge_status client_peer.process. "
             "players_* probes are server reads and need no client: while a "
             "client loads they count the players the server has, so a client "
             "that never joins ends the wait at timeout_s with satisfied false. "
@@ -17209,6 +17241,13 @@ def _answer_start_refusal(reason: str, instance_token: str | None = None) -> Non
     older server and falls back to initialize.
     """
     remedy = _start_refusal_remedy(instance_token)
+    isatty = getattr(sys.stdin, "isatty", None)
+    if callable(isatty):
+        try:
+            if isatty():
+                return
+        except Exception:
+            pass
     reader = getattr(sys.stdin, "buffer", sys.stdin)
     if reader is None:
         return
