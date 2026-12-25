@@ -598,9 +598,10 @@ and the same two policy documents, installed under
   when that verification fails, and says nothing when it passes.
 - **What it does not do:** it does not approve each program that a child
   loads; the compiled launcher's debugger gate does that and this one does not.
-  No real game has been started with it yet: the whole run of the installed
-  wheel has been tried with a small program in the place of DayZ, with and
-  without a build.
+  It has been started with the real game: DayZ 1.30.164484, server and client
+  on one Windows 11 PC, with the policy and the sample mod that `setup` writes,
+  once without a build and once with `build=true`. The rest has been tried with
+  a small program in the place of DayZ.
 
 ### Automatic renewal after a Steam update
 
