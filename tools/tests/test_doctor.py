@@ -291,6 +291,49 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(payload["summary"], {"fail": 0, "warn": 0})
         self.assertEqual(self.codes(payload), ["DAEMON_STATUS_OK"])
 
+    def test_named_instance_keeps_the_setup_remedy_flag_in_cli_not_pinned(self) -> None:
+        from dayz_mcp.instance_context import (
+            bind_instance_context,
+            reset_instance_context_for_tests,
+        )
+
+        self.addCleanup(reset_instance_context_for_tests)
+        bind_instance_context("demo", replace=True)
+        payload, exit_code = self.execute(installed=True, claude_config=None)
+        self.assertEqual(exit_code, 1)
+        finding = next(
+            item for item in payload["findings"] if item["code"] == "CLI_NOT_PINNED"
+        )
+        self.assertEqual(
+            finding["remedy"], "dayz-mcp setup --json --instance demo"
+        )
+
+    def test_named_instance_keeps_the_setup_remedy_flag_in_authority_findings(
+        self,
+    ) -> None:
+        from dayz_mcp.instance_context import (
+            bind_instance_context,
+            reset_instance_context_for_tests,
+        )
+
+        self.addCleanup(reset_instance_context_for_tests)
+        bind_instance_context("demo", replace=True)
+        with patch.object(
+            host_config,
+            "read_daemon_authority",
+            side_effect=host_config.HostConfigError("daemon_authority_invalid"),
+        ):
+            payload, exit_code = self.execute()
+        self.assertEqual(exit_code, 1)
+        finding = next(
+            item
+            for item in payload["findings"]
+            if item["code"] == "DAEMON_AUTHORITY_INVALID"
+        )
+        self.assertEqual(
+            finding["remedy"], "dayz-mcp setup --json --instance demo"
+        )
+
     def test_fb_0e4c_coordination_or_credential_finding_omits_status_ok(
         self,
     ) -> None:
@@ -645,6 +688,10 @@ class DoctorTest(unittest.TestCase):
                         "The CLI probe failed; this does not prove the registration "
                         "is invalid. Read the platform config file directly before "
                         "changing anything; do not re-register."
+                    ),
+                    "remedy": (
+                        "Make the client CLI run again: run its mcp get command by hand "
+                        "to see why it failed, repair the CLI, then run the doctor again."
                     ),
                 },
                 {
@@ -1205,6 +1252,142 @@ class DoctorTest(unittest.TestCase):
         payload, exit_code = self.execute(daemon_status=lambda _port, _key: status)
         self.assertEqual(exit_code, 1)
         self.assertIn("DAEMON_STATUS_UNREADABLE", self.codes(payload))
+
+    def test_config_and_daemon_status_fail_findings_have_a_remedy(self) -> None:
+        module = self.require_doctor()
+        missing_generation = clean_status()
+        missing_generation.pop("daemon_generation")
+        not_dict = clean_status()
+        not_dict["coordination"] = "not-a-coordination"  # type: ignore[index]
+        invalid_coordination = clean_status()
+        invalid_coordination["coordination"] = {}  # type: ignore[index]
+        invalid_audit_fault = clean_status()
+        invalid_audit_fault["coordination"]["audit_fault"] = {"bad": 1}
+        audit_fault_claimable = clean_status()
+        audit_fault_claimable["coordination"]["audit_fault"] = public_audit_fault()
+        bad_recovery_shape = clean_status()
+        bad_recovery_shape["credential_recovery"] = "not-a-recovery"
+        bad_recovery_values = clean_status()
+        bad_recovery_values["credential_recovery"] = {
+            "recovered_count": -1,
+            "recent": False,
+            "last_recovered_age_s": None,
+        }
+
+        def status_unavailable(_port: int, _key: str) -> dict[str, object]:
+            raise module._DaemonStatusError("status_unavailable")
+
+        def status_raises(_port: int, _key: str) -> dict[str, object]:
+            raise RuntimeError("boom")
+
+        cases = (
+            (
+                "config_probe_failed",
+                {"claude_config": lambda: (1, "")},
+                "CONFIG_PROBE_FAILED",
+            ),
+            (
+                "config_unreadable",
+                {"claude_config": lambda: (0, "not-a-registration")},
+                "CONFIG_UNREADABLE",
+            ),
+            (
+                "config_mismatch_platform",
+                {
+                    "claude_config": lambda: (
+                        0,
+                        CLAUDE_GOOD.replace(
+                            "--client-platform claude", "--client-platform codex"
+                        ),
+                    )
+                },
+                "CONFIG_MISMATCH",
+            ),
+            (
+                "config_mismatch_shared",
+                {
+                    "codex_config": lambda: (
+                        0,
+                        CODEX_GOOD.replace("shared.key", "other.key"),
+                    )
+                },
+                "CONFIG_MISMATCH",
+            ),
+            (
+                "daemon_status_missing_generation",
+                {"daemon_status": lambda _port, _key: missing_generation},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_not_dict_coordination",
+                {"daemon_status": lambda _port, _key: not_dict},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_invalid_coordination",
+                {"daemon_status": lambda _port, _key: invalid_coordination},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_invalid_audit_fault",
+                {"daemon_status": lambda _port, _key: invalid_audit_fault},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_audit_fault_claimable",
+                {"daemon_status": lambda _port, _key: audit_fault_claimable},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_bad_recovery_shape",
+                {"daemon_status": lambda _port, _key: bad_recovery_shape},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_bad_recovery_values",
+                {"daemon_status": lambda _port, _key: bad_recovery_values},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_listener_missing",
+                {"listener_pid": lambda _port: None},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_unavailable",
+                {"daemon_status": status_unavailable},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_raises",
+                {"daemon_status": status_raises},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_not_a_dict",
+                {"daemon_status": lambda _port, _key: "not-a-status"},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+        )
+        target_codes = {
+            "CONFIG_PROBE_FAILED",
+            "CONFIG_UNREADABLE",
+            "CONFIG_MISMATCH",
+            "DAEMON_STATUS_UNREADABLE",
+        }
+        for name, overrides, expected_code in cases:
+            with self.subTest(name=name):
+                payload, exit_code = self.execute(**overrides)
+                self.assertEqual(exit_code, 1)
+                relevant = [
+                    item
+                    for item in payload["findings"]
+                    if item["code"] in target_codes
+                ]
+                self.assertIn(expected_code, [item["code"] for item in relevant])
+                for item in relevant:
+                    self.assertIsInstance(item.get("remedy"), str)
+                    self.assertTrue(item["remedy"].strip(), item)
 
     def test_well_formed_non_null_coordination_snapshot_is_clean(self) -> None:
         status = clean_status(captured=100.0)
@@ -2438,3 +2621,140 @@ class ClientStartRefusedDoctorTest(unittest.TestCase):
             with self.assertRaises(host_config.HostConfigError) as caught:
                 sources.client_provenance()  # type: ignore[misc]
         self.assertEqual(str(caught.exception), "daemon_provenance_conflict")
+
+    def test_main_without_an_authority_record_and_a_broken_entry_is_client_start_refused(
+        self,
+    ) -> None:
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from dayz_mcp.instance_context import reset_instance_context_for_tests
+
+        self.addCleanup(reset_instance_context_for_tests)
+        self._write_claude(self._entry("claude", env={"X": "1"}))
+        self._write_codex(self._entry("codex"))
+        local_appdata = self.root / "localappdata"
+        local_appdata.mkdir()
+        env = {
+            "USERPROFILE": str(self.home),
+            "HOME": str(self.home),
+            "LOCALAPPDATA": str(local_appdata),
+        }
+        output = StringIO()
+        assert doctor is not None
+        with patch.dict(os.environ, env, clear=True), redirect_stdout(output):
+            exit_code = doctor.main(["--daemon-policy", "normal", "--json"])
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {
+                "ok": False,
+                "findings": [
+                    {
+                        "code": "CLIENT_START_REFUSED",
+                        "severity": "FAIL",
+                        "reason": "daemon_provenance_conflict",
+                        "remedy": "dayz-mcp setup --json",
+                    }
+                ],
+                "summary": {"fail": 1, "warn": 0},
+            },
+        )
+
+    def test_a_named_instance_remedy_carries_its_instance_flag(self) -> None:
+        from dayz_mcp.instance_context import (
+            bind_instance_context,
+            reset_instance_context_for_tests,
+        )
+
+        self.addCleanup(reset_instance_context_for_tests)
+        bind_instance_context("demo", replace=True)
+        self._write_claude(self._entry("claude", env={"X": "1"}))
+        self._write_codex(self._entry("codex"))
+        payload, exit_code = self.execute()
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            self._refused(payload)["remedy"],
+            "dayz-mcp setup --json --instance demo",
+        )
+
+
+class DoctorRenderHumanTest(unittest.TestCase):
+    """render_human prints a finding's reason and remedy under its first line."""
+
+    def render(self, finding: dict[str, object]) -> list[str]:
+        assert doctor is not None
+        payload: dict[str, object] = {
+            "ok": False,
+            "summary": {"fail": 1, "warn": 0},
+            "findings": [finding],
+        }
+        return doctor.render_human(payload).splitlines()
+
+    def test_a_finding_with_reason_and_remedy_adds_one_indented_line_each(self) -> None:
+        lines = self.render(
+            {
+                "code": "CLIENT_START_REFUSED",
+                "severity": "FAIL",
+                "reason": "daemon_provenance_conflict",
+                "remedy": "dayz-mcp setup --json",
+            }
+        )
+        self.assertEqual(
+            lines,
+            [
+                "DayZ-MCP doctor: FINDINGS",
+                "[FAIL] CLIENT_START_REFUSED",
+                "    reason: daemon_provenance_conflict",
+                "    remedy: dayz-mcp setup --json",
+            ],
+        )
+
+    def test_a_text_with_line_breaks_prints_on_a_single_line(self) -> None:
+        lines = self.render(
+            {
+                "code": "CLIENT_START_REFUSED",
+                "severity": "FAIL",
+                "reason": "first\nsecond",
+                "remedy": "run setup\n\nthen retry\r\n",
+            }
+        )
+        self.assertEqual(
+            lines[2:],
+            [
+                "    reason: first second",
+                "    remedy: run setup then retry",
+            ],
+        )
+
+    def test_the_spaces_of_a_path_in_a_remedy_are_kept(self) -> None:
+        # A remedy is a command to paste: two spaces in a path are not one.
+        remedy = "& 'C:\\My  Folder\\a\u00a0b\\python.exe' -m dayz_mcp.knowledge_pack install"
+        lines = self.render(
+            {"code": "KNOWLEDGE_PACK_MISSING", "severity": "WARN", "remedy": remedy}
+        )
+        self.assertEqual(lines[2:], [f"    remedy: {remedy}"])
+
+    def test_empty_text_adds_no_line(self) -> None:
+        lines = self.render(
+            {"code": "X", "severity": "WARN", "reason": "", "remedy": "  "}
+        )
+        self.assertEqual(lines, ["DayZ-MCP doctor: FINDINGS", "[WARN] X"])
+
+    def test_config_probe_failed_keeps_its_message_and_gains_the_remedy(self) -> None:
+        lines = self.render(
+            {
+                "code": "CONFIG_PROBE_FAILED",
+                "severity": "FAIL",
+                "platform": "claude",
+                "message": "The CLI probe failed.",
+                "remedy": "Run it by hand.",
+            }
+        )
+        self.assertEqual(
+            lines[1:],
+            [
+                "[FAIL] CONFIG_PROBE_FAILED (claude): The CLI probe failed.",
+                "    remedy: Run it by hand.",
+            ],
+        )

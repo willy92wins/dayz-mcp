@@ -19,7 +19,11 @@ from dayz_mcp import accredited_daemon_transport as transport
 from dayz_mcp import daemon_policy, host_config, orphan_guard
 from dayz_mcp import pinned_keyfile
 from dayz_mcp.daemon_policy import AccreditedDaemonPolicy
-from dayz_mcp.instance_context import host_config_code
+from dayz_mcp.instance_context import (
+    command_instance_selector,
+    current_instance_token,
+    host_config_code,
+)
 from dayz_mcp.knowledge_pack import (
     default_manifest_path,
     install_command,
@@ -98,6 +102,14 @@ _CONFIG_PROBE_FAILED_MESSAGE = (
     "Read the platform config file directly before changing anything; "
     "do not re-register."
 )
+_CONFIG_PROBE_FAILED_REMEDY = (
+    "Make the client CLI run again: run its mcp get command by hand to see why "
+    "it failed, repair the CLI, then run the doctor again."
+)
+_DAEMON_STATUS_UNREADABLE_REMEDY = (
+    "Start or restart the dayz-mcp daemon (end any old process; the next MCP "
+    "client call starts a new one) and run the doctor again."
+)
 # The step a diagnostic_failure stopped at (fb-20260823-144715-88c2, part 3).
 # A bare diagnostic_failure next to fail=0/warn=0 read as healthy and named
 # nothing to fix. Each name is one real step of main, execute or _diagnose.
@@ -121,6 +133,11 @@ DIAGNOSTIC_CHECKS = frozenset(
         "summary",
     }
 )
+_SETUP_COMMAND = "dayz-mcp setup --json"
+
+
+def _setup_remedy() -> str:
+    return _SETUP_COMMAND + command_instance_selector(current_instance_token())
 
 
 CommandSource = Callable[[], tuple[int, str]]
@@ -961,11 +978,23 @@ def _check_coordination(
 ) -> None:
     generation = status.get("daemon_generation")
     if not isinstance(generation, str) or not generation.strip():
-        findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+        findings.append(
+            _finding(
+                "DAEMON_STATUS_UNREADABLE",
+                port=port,
+                remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+            )
+        )
         return
     coordination = status.get("coordination")
     if not isinstance(coordination, dict):
-        findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+        findings.append(
+            _finding(
+                "DAEMON_STATUS_UNREADABLE",
+                port=port,
+                remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+            )
+        )
         return
 
     def number(value: object) -> bool:
@@ -1094,17 +1123,35 @@ def _check_coordination(
         or not valid_workers
         or not valid_tombstones
     ):
-        findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+        findings.append(
+            _finding(
+                "DAEMON_STATUS_UNREADABLE",
+                port=port,
+                remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+            )
+        )
         return
     audit_fault = coordination.get("audit_fault")
     if audit_fault is not None:
         try:
             validated_fault = CoordinationFaultStore.validate(audit_fault)
         except ValueError:
-            findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+            findings.append(
+                _finding(
+                    "DAEMON_STATUS_UNREADABLE",
+                    port=port,
+                    remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+                )
+            )
             return
         if coordination.get("claimable") is not False:
-            findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+            findings.append(
+                _finding(
+                    "DAEMON_STATUS_UNREADABLE",
+                    port=port,
+                    remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+                )
+            )
             return
         findings.append(
             _finding(
@@ -1130,7 +1177,13 @@ def _check_coordination(
             continue
         expiry = lease.get("expires_at_monotonic") if isinstance(lease, dict) else None
         if not isinstance(expiry, (int, float)) or isinstance(expiry, bool):
-            findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+            findings.append(
+                _finding(
+                    "DAEMON_STATUS_UNREADABLE",
+                    port=port,
+                    remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+                )
+            )
         elif float(expiry) <= float(captured):
             findings.append(
                 _finding("LEASE_STALE", lease_state=field, port=port)
@@ -1155,7 +1208,13 @@ def _check_credential_recovery(
         "last_recovered_age_s",
     }
     if not isinstance(recovery, dict) or set(recovery) != required:
-        findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+        findings.append(
+            _finding(
+                "DAEMON_STATUS_UNREADABLE",
+                port=port,
+                remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+            )
+        )
         return
     recovered_count = recovery.get("recovered_count")
     recent = recovery.get("recent")
@@ -1178,7 +1237,13 @@ def _check_credential_recovery(
         or (recent is True and (recovered_count == 0 or not valid_age))
         or (recent is False and age is not None)
     ):
-        findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+        findings.append(
+            _finding(
+                "DAEMON_STATUS_UNREADABLE",
+                port=port,
+                remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+            )
+        )
         return
     if recent:
         findings.append(
@@ -1482,9 +1547,10 @@ def _check_halves(
 ) -> None:
     from dayz_mcp import setup_cmd
 
-    item_remedy = "subscribe to the DayZ-MCP item in the Steam Workshop, let Steam download it, then run dayz-mcp setup --json again; or pass --item PATH"
-    wheel_remedy = "reinstall the dayz-mcp wheel of this release, then run dayz-mcp setup --json again"
-    item_version_remedy = "let Steam download the DayZ-MCP Workshop item of this release, then run dayz-mcp setup --json again"
+    setup = _setup_remedy()
+    item_remedy = f"subscribe to the DayZ-MCP item in the Steam Workshop, let Steam download it, then run {setup} again; or pass --item PATH"
+    wheel_remedy = f"reinstall the dayz-mcp wheel of this release, then run {setup} again"
+    item_version_remedy = f"let Steam download the DayZ-MCP Workshop item of this release, then run {setup} again"
     pbo_path: Path | None = None
     if item_root is None:
         problem = _finding("WORKSHOP_ITEM_MISSING", remedy=item_remedy)
@@ -1585,7 +1651,7 @@ def _check_halves(
                     _finding(
                         "WORKSHOP_ITEM_UNREADABLE",
                         path=str(pbo_path),
-                        remedy="close whatever holds DayZ_MCP.pbo open (Steam may still be updating the item), then run dayz-mcp setup --json again",
+                        remedy=f"close whatever holds DayZ_MCP.pbo open (Steam may still be updating the item), then run {setup} again",
                     )
                 )
         else:
@@ -1595,13 +1661,13 @@ def _check_halves(
                 direction = setup_cmd._compare_versions(item_text, wheel_text)
                 if direction == "item_ahead":
                     remedy = (
-                        f"close the game, install the dayz-mcp wheel of release {item_text} and run dayz-mcp setup --json, "
+                        f"close the game, install the dayz-mcp wheel of release {item_text} and run {setup}, "
                         "then restart the MCP client and start the game"
                     )
                 elif direction == "item_behind":
                     remedy = "close the game, let Steam update the DayZ-MCP Workshop item, then restart the MCP client and start the game"
                 else:
-                    remedy = "close the game, install the dayz-mcp wheel and the Workshop item of the same release and run dayz-mcp setup --json, then restart the MCP client and start the game"
+                    remedy = f"close the game, install the dayz-mcp wheel and the Workshop item of the same release and run {setup}, then restart the MCP client and start the game"
                 mismatch = _finding(
                     "HALVES_MISMATCH",
                     direction=direction,
@@ -1620,7 +1686,7 @@ def _check_halves(
                     "HALVES_MISMATCH",
                     direction="game_differs",
                     game_reason=game_reason,
-                    remedy="close the game and start it again with the -mod= and -profiles= arguments that dayz-mcp setup --json prints",
+                    remedy=f"close the game and start it again with the -mod= and -profiles= arguments that {setup} prints",
                 )
             )
 
@@ -1680,7 +1746,7 @@ def _registration_elsewhere_payload(
                     "REGISTRATION_POINTS_ELSEWHERE",
                     platform=platform,
                     command=command,
-                    remedy="dayz-mcp setup --json",
+                    remedy=_setup_remedy(),
                 )
             )
     if not findings:
@@ -1701,7 +1767,7 @@ def _check_daemon_authority(
     Absence is the historical (legacy) mode and adds no finding; a record that
     exists but is invalid or not met is a FAIL finding with a remedy.
     """
-    remedy = "dayz-mcp setup --json"
+    remedy = _setup_remedy()
     server_name = host_config.registration_name_for_state_root(
         sources.runtime_paths.root.name
     ) or "dayz-mcp"
@@ -1821,7 +1887,7 @@ def _diagnose(
                 _finding(
                     "CLI_NOT_PINNED",
                     platform=platform,
-                    remedy="dayz-mcp setup --json",
+                    remedy=_setup_remedy(),
                 )
             )
             continue
@@ -1837,17 +1903,37 @@ def _diagnose(
                     "CONFIG_PROBE_FAILED",
                     platform=platform,
                     message=_CONFIG_PROBE_FAILED_MESSAGE,
+                    remedy=_CONFIG_PROBE_FAILED_REMEDY,
                 )
             )
             continue
         except (json.JSONDecodeError, TypeError, ValueError):
-            findings.append(_finding("CONFIG_UNREADABLE", platform=platform))
+            findings.append(
+                _finding(
+                    "CONFIG_UNREADABLE",
+                    platform=platform,
+                    remedy=(
+                        f"The {platform} dayz-mcp registration could not be read. "
+                        f"Run {_setup_remedy()} to rewrite it; fix or restore the "
+                        f"{platform} config file first if setup reports it unreadable."
+                    ),
+                )
+            )
             continue
         registrations[platform] = registration
         if not registration.client or registration.daemon or registration.embedded:
             findings.append(_finding("CONFIG_EMBEDDED", platform=platform))
         if registration.platform != platform:
-            findings.append(_finding("CONFIG_MISMATCH", platform=platform))
+            findings.append(
+                _finding(
+                    "CONFIG_MISMATCH",
+                    platform=platform,
+                    remedy=(
+                        f"The {platform} registration names another client platform. "
+                        f"Run {_setup_remedy()} to rewrite it for {platform}."
+                    ),
+                )
+            )
 
     if len(registrations) == 2:
         claude = registrations["claude"]
@@ -1860,7 +1946,17 @@ def _diagnose(
             or not same_keyfile
             or claude.policy != codex.policy
         ):
-            findings.append(_finding("CONFIG_MISMATCH", platform="shared"))
+            findings.append(
+                _finding(
+                    "CONFIG_MISMATCH",
+                    platform="shared",
+                    remedy=(
+                        "The claude and codex registrations disagree. "
+                        f"Run {_setup_remedy()} to register both from this install "
+                        "with the same port, keyfile and options."
+                    ),
+                )
+            )
 
     step[0] = "daemon_authority"
     authority_report = _check_daemon_authority(sources, registrations, findings)
@@ -1875,7 +1971,7 @@ def _diagnose(
                 _finding(
                     "CLIENT_START_REFUSED",
                     reason=host_config_code(str(error)) or "host_config_error",
-                    remedy="dayz-mcp setup --json",
+                    remedy=_setup_remedy(),
                 )
             )
     step[0] = "listeners"
@@ -1917,6 +2013,7 @@ def _diagnose(
                         "DAEMON_STATUS_UNREADABLE",
                         scope="listener",
                         port=registration.port,
+                        remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
                     )
                 )
         else:
@@ -1971,14 +2068,33 @@ def _diagnose(
                 )
             else:
                 findings.append(
-                    _finding("DAEMON_STATUS_UNREADABLE", port=port, pid=pid)
+                    _finding(
+                        "DAEMON_STATUS_UNREADABLE",
+                        port=port,
+                        pid=pid,
+                        remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+                    )
                 )
             continue
         except Exception:
-            findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port, pid=pid))
+            findings.append(
+                _finding(
+                    "DAEMON_STATUS_UNREADABLE",
+                    port=port,
+                    pid=pid,
+                    remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+                )
+            )
             continue
         if not isinstance(status, dict):
-            findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port, pid=pid))
+            findings.append(
+                _finding(
+                    "DAEMON_STATUS_UNREADABLE",
+                    port=port,
+                    pid=pid,
+                    remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+                )
+            )
             continue
         if bridge_readiness is not None:
             reason = bridge_readiness.compute_bridge_ready(status)["reason"]
@@ -2124,6 +2240,14 @@ def render_human(payload: dict[str, object]) -> str:
                 if isinstance(message, str) and message:
                     line += f": {message}"
             lines.append(line)
+            for key in ("reason", "remedy"):
+                text = finding.get(key)
+                if isinstance(text, str) and text.strip():
+                    # One line per field: a line break in the text must not
+                    # break the layout of the report. The spaces inside a line
+                    # stay: they can belong to a path of a command to paste.
+                    parts = (part.strip() for part in text.splitlines())
+                    lines.append(f"    {key}: {' '.join(filter(None, parts))}")
             policy = finding.get("renewal_policy")
             if isinstance(policy, dict) and policy.get("path"):
                 # Which document, and which bytes of it, the renewal compared:
@@ -2244,7 +2368,26 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 payload, exit_code = _diagnostic_failure("daemon_policy", error), 2
         else:
-            payload, exit_code = _diagnostic_failure("daemon_policy", error), 2
+            code = (
+                host_config_code(str(error))
+                if isinstance(error, host_config.HostConfigError)
+                else None
+            )
+            if code is None:
+                payload, exit_code = _diagnostic_failure("daemon_policy", error), 2
+            else:
+                payload, exit_code = (
+                    _summarize(
+                        [
+                            _finding(
+                                "CLIENT_START_REFUSED",
+                                reason=code,
+                                remedy=_setup_remedy(),
+                            )
+                        ]
+                    ),
+                    2,
+                )
     else:
         # execute() turns every exception into its own diagnostic_failure.
         # The item and the policy document are forwarded only when given, so

@@ -11,6 +11,7 @@ there, and otherwise it closes the run that it started.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -122,6 +123,27 @@ class ComposeTest(unittest.TestCase):
 
 
 # ------------------------------------------------------------- the whole launch
+
+
+@contextlib.contextmanager
+def _instant_stop_settle_wait():
+    """The stop's settle wait on a clock that does not spend real seconds.
+
+    A test that ends a server by a refusing stop is about that answer, not
+    about the wait (test_dayz_test_tool.StopSettleWaitTest drives the wait).
+    """
+    now_s = [0.0]
+
+    def now() -> float:
+        return now_s[0]
+
+    async def sleep(seconds: float) -> None:
+        now_s[0] += seconds
+
+    with patch.object(dayz_test_tool, "_stop_settle_clock", now), patch.object(
+        dayz_test_tool, "_stop_settle_sleep", sleep
+    ):
+        yield
 
 
 class _Launch(unittest.IsolatedAsyncioTestCase):
@@ -400,7 +422,8 @@ class BootGateTest(_Launch):
                 if goes:
                     # The server goes while the stop is being asked.
                     env.on_open = lambda opened, env=env: env.alive.clear() if opened == 2 else None
-                result = await self.launch(env, MODULES, stop_terminal=refused, no_bridge=True)
+                with _instant_stop_settle_wait():
+                    result = await self.launch(env, MODULES, stop_terminal=refused, no_bridge=True)
                 self.assertEqual(
                     (result["status"], result["error_code"], result["run_id"]), ("failed", "server_boot_timeout", RUN_ID)
                 )
@@ -459,10 +482,17 @@ class PreflightTest(unittest.IsolatedAsyncioTestCase):
 
         vpp = native_launcher_transaction.VppPreflightResult(error_code=None, missing=(), warnings=(), hint="fixture")
         launch = AsyncMock()
+        import tempfile
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        policy = dataclasses.replace(
+            _policy(dev_root=temporary.name), allow_retail_server=True
+        )
         with (
             patch.object(dayz_test_tool, "open_approved_launcher", return_value=_Opened()),
             patch.object(
-                dayz_test_tool.secure_launcher, "load_verified_bundle", return_value=_Bundle(_sealed(_retail_policy()))
+                dayz_test_tool.secure_launcher, "load_verified_bundle", return_value=_Bundle(_sealed(policy))
             ),
             patch.object(dayz_test_tool, "build_run_request", side_effect=capture),
             patch.object(dayz_test_tool, "preflight_vpp_request", return_value=vpp),

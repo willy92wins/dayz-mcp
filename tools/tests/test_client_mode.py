@@ -757,8 +757,18 @@ class ClientModeTest(unittest.IsolatedAsyncioTestCase):
         # answering 200 with an odd shape raised INSIDE the timeout handler and
         # substituted the timeout ToolError with an unrelated AttributeError or
         # TypeError. The invariant: the caller always learns it timed out.
+        # The transport is scripted so the 0.3 s budget is spent waiting for
+        # the answer, not reaching the daemon over HTTP: a loaded CPU could
+        # otherwise spend it on the hop and answer daemon_unavailable.
         srv = self._daemon()
         runtime = self._client(srv)
+
+        def scripted(method, path, payload=None, query=None, timeout=5.0):
+            if path == "/enqueue":
+                return 200, {"id": 7}
+            return 200, {"status": "pending"}
+
+        runtime._request_once = scripted
         for malformed in (
             {"server_peer": None},                        # .get on None
             {"server_peer": {"last_poll_age_s": "n/a"}},  # format str as float
@@ -2236,6 +2246,26 @@ class _RefusingPipeIn:
         self.buffer = io.BytesIO(b"".join(lines))
 
 
+class _ConsoleIn:
+    """A stdin that is a console: reading it would block."""
+
+    def __init__(self) -> None:
+        self.buffer = self
+        self.reads = 0
+
+    def isatty(self) -> bool:
+        return True
+
+    def readline(self) -> bytes:
+        self.reads += 1
+        raise AssertionError("read from a console stdin")
+
+
+class _RaisingIsattyPipeIn(_RefusingPipeIn):
+    def isatty(self) -> bool:
+        raise OSError("no console")
+
+
 class _StaysOpenPipeIn:
     """A stdin that never reaches EOF: reading past its lines is a failure."""
 
@@ -2566,6 +2596,42 @@ class ClientStartRefusalAnswerTest(unittest.TestCase):
                 [self._request(7)],
                 mode="--embedded",
             )
+
+    def test_a_console_stdin_returns_at_once_without_reading(self) -> None:
+        console = _ConsoleIn()
+        code, writer, stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"),
+            [],
+            stdin=console,
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(console.reads, 0)
+        self.assertEqual(writer.lines(), [])
+        self.assertIn("HostConfigError:daemon_provenance_conflict", stderr)
+
+    def test_a_stdin_without_isatty_behaves_like_a_pipe(self) -> None:
+        reader = _RefusingPipeIn([self._request(5)])
+        code, writer, _stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"),
+            [],
+            stdin=reader,
+        )
+        self.assertEqual(code, 2)
+        self._assert_refusal(
+            self._answer(writer), ident=5, code="daemon_provenance_conflict"
+        )
+
+    def test_an_isatty_that_raises_behaves_like_a_pipe(self) -> None:
+        reader = _RaisingIsattyPipeIn([self._request(9)])
+        code, writer, _stderr = self._run(
+            host_config.HostConfigError("daemon_provenance_conflict"),
+            [],
+            stdin=reader,
+        )
+        self.assertEqual(code, 2)
+        self._assert_refusal(
+            self._answer(writer), ident=9, code="daemon_provenance_conflict"
+        )
 
 
 if __name__ == "__main__":

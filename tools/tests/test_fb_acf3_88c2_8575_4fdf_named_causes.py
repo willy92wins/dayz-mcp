@@ -660,19 +660,25 @@ class DoctorFailedCheckTest(unittest.TestCase):
             payload,
             {
                 "ok": False,
-                "error": "diagnostic_failure",
-                "failed_check": "daemon_policy",
-                "exception_class": "HostConfigError",
-                "exception_code": "daemon_provenance_incomplete",
-                "findings": [],
-                "summary": {"fail": 0, "warn": 0},
+                "findings": [
+                    {
+                        "code": "CLIENT_START_REFUSED",
+                        "severity": "FAIL",
+                        "reason": "daemon_provenance_incomplete",
+                        "remedy": "dayz-mcp setup --json",
+                    }
+                ],
+                "summary": {"fail": 1, "warn": 0},
             },
         )
         self.assertEqual(
-            human.strip().splitlines()[-1],
-            "[ERROR] diagnostic_failure: failed_check=daemon_policy "
-            "exception_class=HostConfigError "
-            "exception_code=daemon_provenance_incomplete",
+            human.strip().splitlines(),
+            [
+                "DayZ-MCP doctor: FINDINGS",
+                "[FAIL] CLIENT_START_REFUSED",
+                "    reason: daemon_provenance_incomplete",
+                "    remedy: dayz-mcp setup --json",
+            ],
         )
 
     def test_no_other_exception_text_travels(self) -> None:

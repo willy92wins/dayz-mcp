@@ -53,6 +53,8 @@ CLIENT_NOT_READY_REASONS = {
     "version_mismatch",
     "arg_contract_mismatch",
     "capabilities_unknown",
+    "client_process_stuck",
+    "client_process_gone",
 }
 
 
@@ -153,7 +155,14 @@ class RemoteVerbsTest(unittest.IsolatedAsyncioTestCase):
                 answer = await self.call(name, arguments)
                 self.assertIs(answer["ok"], False)
                 self.assertIn(answer["reason"], CLIENT_NOT_READY_REASONS)
-                self.assertEqual(answer["error"], f"game_not_ready:reason={answer['reason']}")
+                token = f"game_not_ready:reason={answer['reason']}"
+                if answer["reason"] == "client_process_gone":
+                    # A process reason names the hint after the token.
+                    self.assertEqual(
+                        answer["error"], f"{token}: call dayz_test_stop(run_id={RUN})"
+                    )
+                else:
+                    self.assertEqual(answer["error"], token)
 
     @slow_test
     async def test_a_server_read_answers_server_remote(self) -> None:

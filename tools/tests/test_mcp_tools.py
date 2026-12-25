@@ -1136,6 +1136,12 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
         from tests.client_helpers import _fixture_client_runtime
         from tests.dayz_test_tool_helpers import _Bundle, _Opened, _policy, _sealed
 
+        import tempfile
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        # The preflight checks the client's profile folder exists.
+        os.makedirs(os.path.join(temporary.name, "_client", "profiles"))
         run_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         config = ServerConfig(
             mode="client",
@@ -1148,7 +1154,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(server_module, "ClientRuntime", return_value=runtime):
             app, _built = build_app(config)
 
-        sealed = _sealed(_policy())
+        sealed = _sealed(_policy(dev_root=temporary.name))
 
         async def launch(_raw: bytes, **kwargs: object) -> int:
             await kwargs["execution_started_cb"]()
