@@ -2470,6 +2470,7 @@ def _reconcile_python_mod_folder(
         "had_managed": had_managed,
         "mods_dir": mods_dir,
         "link_different": bool(link_state["different"]),
+        "link_missing": not bool(link_state["exists"]),
         "link_target": link_state["target"],
     }
 
@@ -2756,7 +2757,11 @@ def _plan_python_existing_policy_only(
         return blocked_result
     if not reconcile["had_managed"]:
         return {"state": "existing", "path": str(policy_path)}
-    if not reconcile["changed"] and not reconcile["link_different"]:
+    if (
+        not reconcile["changed"]
+        and not reconcile["link_different"]
+        and not reconcile["link_missing"]
+    ):
         return {"state": "existing", "path": str(policy_path)}
     item_text = ntpath.normpath(str(item_root))
     plan: dict[str, object] = {
@@ -3077,7 +3082,9 @@ def _plan_python_launcher_policy(
             "python": True,
         }
         if reconcile is not None and (
-            reconcile["changed"] or reconcile["link_different"]
+            reconcile["changed"]
+            or reconcile["link_different"]
+            or reconcile["link_missing"]
         ):
             result_plan["mod_folder"] = item_text
         return result_plan
@@ -3349,13 +3356,27 @@ def _execute_python_reconcile(
         return blocked
     old_target: str | None = None
     replaced = False
+    created_link = False
     state = _bridge_link_state(mods_dir, item_root)
+    link_was_missing = not bool(state["exists"])
+    mods_existed = os.path.lexists(str(mods_dir))
     if state["exists"] and not state["link"]:
         blocked = _blocked_destination(
             policy_path, "mods_bridge_junction", str(bridge), bridge
         )
         blocked["remedy"] = _MODS_BRIDGE_FOLDER_REMEDY
         return blocked
+
+    def restore_bridge() -> None:
+        if not (replaced or created_link):
+            return
+        try:
+            os.rmdir(str(bridge))
+        except OSError:
+            return
+        if old_target is not None:
+            _create_directory_link(bridge, Path(old_target))
+
     if state["link"] and state["different"]:
         old_target = str(state["target"]) if state["target"] is not None else None
         try:
@@ -3375,16 +3396,31 @@ def _execute_python_reconcile(
                 "missing": ["mods_bridge_junction"],
             }
         replaced = True
-
-    def restore_bridge() -> None:
-        if not replaced:
-            return
-        try:
-            os.rmdir(str(bridge))
-        except OSError:
-            return
-        if old_target is not None:
-            _create_directory_link(bridge, Path(old_target))
+    try:
+        prepared = _prepare_mod_root(
+            mods_dir,
+            item_root,
+            protected=protected,
+            allowed_links=allowed,
+            probe_timeout_s=probe_timeout_s,
+        )
+    except _BoundedReadTimeout as error:
+        restore_bridge()
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "error": error.error,
+        }
+    if not prepared:
+        restore_bridge()
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": ["mods_root_junction"],
+        }
+    if link_was_missing and mods_existed:
+        created_link = True
+    link_changed = replaced or link_was_missing
 
     encoded = plan.get("encoded")
     if isinstance(encoded, bytes):
@@ -3404,11 +3440,11 @@ def _execute_python_reconcile(
                 "mod": project_mod,
                 "source": ntpath.normpath(str(source_path)),
             }
-        if replaced or plan.get("mod_folder") is not None:
+        if link_changed or plan.get("mod_folder") is not None:
             result["mod_folder"] = ntpath.normpath(str(item_root))
         return result
     result = {"state": "existing", "path": str(policy_path)}
-    if replaced:
+    if link_changed:
         result["mod_folder"] = ntpath.normpath(str(item_root))
     return result
 
