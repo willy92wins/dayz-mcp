@@ -1275,9 +1275,9 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["phase"], "completed")
         self.assertEqual(result["run_id"], RUN_ID)
         # M19 call discipline: mode=all, not preflight, terminal ok -> the
-        # bridge snapshot is consulted exactly once and the triple is filled
-        # from it, never from the PID.
-        self.assertEqual(runtime.bridge_calls, 1)
+        # bridge snapshot is consulted for readiness and once more by the
+        # no-desktop probe, and the triple is filled from it, never from the PID.
+        self.assertEqual(runtime.bridge_calls, 2)
         self.assertIs(result["bridge_ready"], True)
         self.assertEqual(result["reason"], "ready")
         self.assertEqual(

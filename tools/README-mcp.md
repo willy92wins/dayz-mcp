@@ -455,6 +455,50 @@ The stable progress stages are `validating`, `queued`, `executing` and `finalizi
 
 Do not copy a token from an MCP result into a shell, argv, request file, log, or handoff. The registry entry is installed only after the native bundle, provenance closure, deny-launch suite and adversarial review gates pass.
 
+## A second machine
+
+A second player needs a second Steam account, and a machine runs one DayZ client, so that player needs a second machine with its own dayz-mcp. One session drives both when its MCP host has a second entry that reaches the other machine over SSH. Windows gives an SSH logon session 0, which has no desktop, so that entry cannot start a DayZ client on machine 2 by itself: `dayz_mcp.desktop_door` runs the stdio client in the logged-on session of that machine and carries its stdin, stdout and stderr there.
+
+The order, with the server and its own client on machine 1 and a second client on machine 2:
+
+1. Machine 1: `dayz_test_run(mode="all")` starts the server and its own client.
+2. Machine 2, through its own MCP entry: `dayz_test_run(mode="client", connect_host="<machine 1>")` joins that server; `connect_host` is machine 1 as machine 2 sees it.
+3. Machine 1: `wait_for(condition="players_at_least", value=2)` returns when the second player is in. The presence of a player is read on the server, so this wait runs on machine 1, not on machine 2.
+
+Each machine has its own lease of 120 s, and a read or a wait on one does not renew the other: while a call waits on machine 1, send `session_heartbeat` to both.
+
+Machine 2 needs a display that is on. A laptop with its lid closed and no other screen opens the game and enters the server, but draws nothing: every capture answers `frame_client_all_black`.
+
+The door has two commands, run with the same Python that runs the stdio client:
+
+    python -m dayz_mcp.desktop_door serve -- <the command of the registered stdio entry>
+    python -m dayz_mcp.desktop_door connect
+
+`serve` runs one command, the one after `--`, and nothing else can choose or change it; with no command after `--` it is a usage error. It refuses to start in Windows session 0 (`no_desktop`) and where a new file of `%LOCALAPPDATA%\DayZ_MCP` would land in an app's private copy (`private_state_copy`), because the other side would never find its file; each prints one line saying what to do instead and exits non-zero.
+
+Start `serve` by hand in the logged-on session of that user (a normal terminal on the desktop of machine 2), or at logon with a scheduled task of this user, in its interactive session, with no time limit and allowed on batteries:
+
+    $python = "<full path of the python.exe, or pythonw.exe for no console window, that runs the stdio client>"
+    $tools  = "<folder that holds dayz_mcp, the tools folder of the install or clone>"
+    $client = '"<full path of python.exe>" -m dayz_mcp --client --port <port> --keyfile "<keyfile>" --idle-timeout <seconds> --client-platform <platform>'
+    $action = New-ScheduledTaskAction -Execute $python -Argument "-m dayz_mcp.desktop_door serve -- $client" -WorkingDirectory $tools
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+    Register-ScheduledTask -TaskName "dayz-mcp desktop door" -Action $action -Trigger $trigger -Principal $principal -Settings $settings
+
+Remove it with `Unregister-ScheduledTask -TaskName "dayz-mcp desktop door" -Confirm:$false`.
+
+The MCP entry on machine 1 reaches the door over SSH:
+
+    ssh -T -o ServerAliveInterval=15 <user>@<machine 2> "<python> -m dayz_mcp.desktop_door connect"
+
+Log in once by hand over SSH before adding the entry: the MCP client cannot answer a password prompt or the host-key question, so that connection must use a key and run without prompts.
+
+When the package is installed, `<python> -m dayz_mcp.desktop_door connect` works from any folder. When it runs from a clone, the package folder is `tools/dayz_mcp`, so the remote command has to run with the clone's `tools` folder as its working directory (or on `PYTHONPATH`): `cd /d <clone>\tools && <python> -m dayz_mcp.desktop_door connect` under `cmd.exe` (`cd /d` because the clone can be on another drive), or `cd <clone>/tools && <python> -m dayz_mcp.desktop_door connect` in a POSIX shell. `pythonw.exe` in `$python` runs `serve` without a console window.
+
+What the door opens: a listening port on `127.0.0.1` only, on a port the system chooses, and a key file `%LOCALAPPDATA%\DayZ_MCP\desktop-door.json` that only that user can read (a restricted DACL: SYSTEM and the owner), rewritten with a new 32-byte key at every start of `serve`. Whoever can read that file can connect to that port and start that one command; it cannot choose or change the command. `connect` never prints the key and never starts anything by itself: without a reachable door, or with one that does not know the key, it prints a line starting with `desktop_door_unavailable` (start `serve` in the logged-on session of this user) and exits 69; if the connection is lost before the exit code arrives, it prints `desktop_door_lost` and exits 70.
+
 ## Native launcher host policy
 
 The builder reads a host-only intent file. It never loads the published example.

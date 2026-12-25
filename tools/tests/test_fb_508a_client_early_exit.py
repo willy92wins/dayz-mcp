@@ -1541,7 +1541,8 @@ class DayzTestRun508aTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "client_dead_after_ack")
         self.assertEqual(result["client_exit"]["pid"], 999_999_999)  # type: ignore[index]
         self.assertEqual(result["client_exit"]["classification"], "spontaneous")  # type: ignore[index]
-        self.assertEqual(runtime.bridge_calls, 1)
+        # The no-desktop probe and the post-run read each consult the bridge.
+        self.assertEqual(runtime.bridge_calls, 2)
 
     async def test_dead_after_boot_wait(self) -> None:
         runtime = _SeqRuntime([_status(os.getpid()), _status(999_999_999)])
@@ -1549,7 +1550,7 @@ class DayzTestRun508aTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error_code"], "client_dead_after_ack")
         self.assertIsNotNone(result["client_exit"])
-        self.assertEqual(runtime.bridge_calls, 1)
+        self.assertEqual(runtime.bridge_calls, 2)
         self.assertEqual(runtime.lifecycle_calls, 2)
 
     async def test_alive_at_both(self) -> None:
@@ -1599,7 +1600,7 @@ class DayzTestRun508aTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "succeeded")
         self.assertIs(result["client_alive"], True)
         self.assertEqual(result["process_alive"], result["client_alive"])
-        self.assertEqual(runtime.bridge_calls, 1)
+        self.assertEqual(runtime.bridge_calls, 2)
 
     async def test_none_then_dead_after_boot(self) -> None:
         first = _status(None)
@@ -1608,7 +1609,7 @@ class DayzTestRun508aTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error_code"], "client_dead_after_ack")
         self.assertIsNotNone(result["client_exit"])
-        self.assertEqual(runtime.bridge_calls, 1)
+        self.assertEqual(runtime.bridge_calls, 2)
 
 
 class StopReply508aTest(unittest.IsolatedAsyncioTestCase):

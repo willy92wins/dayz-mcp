@@ -424,8 +424,8 @@ time, and most of the suite's run time. The rest takes two to three minutes
 on a GitHub runner. On Python 3.14 the fast tier's job in CI runs
 `python -B -m tests._fast_tier`, which prints the 30 slowest tests and fails
 when one of them takes 1 s or more. The tier is a subset, not a verdict: CI
-runs the whole suite on every pull request, as four shards per interpreter
-(`python -B -m tests._shard <i>/4` from `tools/`), and that run is the one
+runs the whole suite on every pull request, as six shards per interpreter
+(`python -B -m tests._shard <i>/6` from `tools/`), and that run is the one
 that has to pass.
 
 ```powershell
