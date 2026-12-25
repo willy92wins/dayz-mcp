@@ -569,11 +569,20 @@ and the same two policy documents, installed under
   project flags and no policy creates the starter mod `MyFirstMod` in
   `%USERPROFILE%\DayZ_MCP\projects\MyFirstMod`; with an existing valid policy
   adds an unknown project and keeps the previous file as
-  `launcher-policy.json.previous`), and calls `windows_launcher.install(policy)`
-  on every run whose policy is `written`, `updated` or `existing`, which also
+  `launcher-policy.json.previous`; when the mod folder it was given or found
+  differs from the one the link `mods\@DayZ_MCP` or `mod_roots` names, moves
+  both to the new folder, replacing the policy with the previous kept and
+  repointing a junction link), and calls `windows_launcher.install(policy)` on
+  every run whose policy is `written`, `updated` or `existing`, which also
   repairs a bundle an update of the package left stale. Its `dayz_test_run`
   report answers `ready`, `build_ready` and `launcher` (`kind`, `ok`,
-  `projects`, and `error` and `remedy` when it is not ok).
+  `projects`, and `error` and `remedy` when it is not ok); on those folder
+  moves `policy` carries `mod_folder` with the new folder. Before calling the
+  installer it checks the folders the policy names (`default_source`,
+  `dev_root`, `mod_roots`, `mission_roots`): the first one not on disk answers
+  `python_launcher_folder_missing`, with a remedy naming the project, the
+  folder and the policy file. A policy that names a missing `DayZDiag_x64.exe`
+  answers `python_launcher_game_missing`, as before.
 - **What it checks:** the bundle is verified again on every open, the same
   verification `_launcher_bundle_ready` uses; an existing policy is checked
   with the builder's own `validate_launcher_policy_source` and refused
