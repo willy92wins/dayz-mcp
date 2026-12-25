@@ -47,10 +47,10 @@ leave the answer as before; with `remote_server` only the client is looked at.
 
 `ready.reason` then reads `server_process_stuck`, `server_process_gone`,
 `client_process_stuck` or `client_process_gone` in place of
-`binding_not_ready`, `server_poll_stale` or `client_not_polling`. A `wait_for`
-of `players_at_least`, `players_at_most` or `entity_state` reads the server,
-so only the two server reasons end it, at its first probe and with the
-window's text and the `hint` after the reason; look for a dead client in
+`binding_not_ready`, `server_poll_stale`, `client_not_polling` or `no_run`.
+A `wait_for` of `players_at_least`, `players_at_most` or `entity_state` reads
+the server, so only the two server reasons end it, at its first probe and with
+the window's text and the `hint` after the reason; look for a dead client in
 `bridge_status`. `session_status` names on the row of a run, in
 `box.runs[].dead_roles` (only when it is not empty), the roles whose
 registered process is gone. Nothing is closed by itself: a managed run is

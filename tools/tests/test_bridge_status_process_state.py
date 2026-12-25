@@ -1552,6 +1552,14 @@ class RegistrationTest(unittest.TestCase):
         ):
             self.assertIn(reason, description)
 
+    def test_the_status_description_names_every_reason_they_replace(self) -> None:
+        description = server._bridge_status_description()
+        self.assertIn(
+            "in place of binding_not_ready, server_poll_stale, "
+            "client_not_polling or no_run",
+            description,
+        )
+
     def test_the_new_published_codes_reach_the_enqueue_error_text(self) -> None:
         for code in (
             "server_process_stuck",
