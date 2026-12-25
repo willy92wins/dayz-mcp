@@ -1234,8 +1234,10 @@ class WorkingCopyCleanSentenceDocsTest(unittest.TestCase):
     """Point 5: the `clean` sentence and the new field are documented."""
 
     SENTENCE = (
-        "AddonBuilder keeps its working copy between builds, so a file deleted "
-        "or renamed in the source stays in the PBO until `clean=true`."
+        "AddonBuilder keeps its working copy between builds; with `build=true` "
+        "and `clean=false` the tool empties it by itself when it holds a script "
+        "or a configuration the build would not write, and any other deleted or "
+        "renamed file (a texture, a model, a sound) still needs `clean=true`."
     )
 
     @staticmethod
@@ -1262,7 +1264,10 @@ class WorkingCopyCleanSentenceDocsTest(unittest.TestCase):
         description = self._description("dayz_test_run")
         self.assertIn("AddonBuilder keeps its working copy between builds", description)
         self.assertIn(
-            "a file deleted or renamed in the source stays in the next PBO until clean=true",
+            "with build=true and clean=false the tool empties it by itself when "
+            "it holds a script or a configuration the build would not write, "
+            "and any other deleted or renamed file (a texture, a model, a "
+            "sound) still needs clean=true",
             description,
         )
 

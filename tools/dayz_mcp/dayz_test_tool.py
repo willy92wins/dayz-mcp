@@ -35,6 +35,7 @@ from dayz_mcp import (
     secure_launcher,
     server_boot,
     windows_session,
+    working_copy,
 )
 from dayz_mcp.launcher_registry import open_approved_launcher_async
 
@@ -4341,6 +4342,32 @@ async def _execute_preflight(
         return finish(succeeded, bridge_default)
 
 
+async def _clean_for_stale_working_copy(
+    bundle: object,
+    policy: dayz_test_request.RequestProjectPolicy,
+    *,
+    pack_only: bool,
+) -> bool:
+    """Whether the build must pass clean=true: the working copy holds stale scripts or configs.
+
+    Best effort: a bundle that cannot give its runtime, or an unreadable folder,
+    keeps the clean the caller asked for.
+    """
+    try:
+        runtime_policy = bundle.validated_worker_runtime(  # type: ignore[attr-defined]
+            policy.mod, policy.dev_root
+        )
+        return await asyncio.to_thread(
+            working_copy.has_stale_input,
+            runtime_policy.build_temp_root,
+            runtime_policy.mod,
+            policy.default_source,
+            pack_only=pack_only,
+        )
+    except Exception:
+        return False
+
+
 async def _execute_dayz_test_run(
     runtime: _Runtime,
     *,
@@ -4460,6 +4487,11 @@ async def _execute_dayz_test_run(
             "no_bridge": no_bridge,
             "server_executable": server_executable,
         }
+        if build and not clean:
+            selected = _selected_policy(bundle.sealed_policies, project)
+            request_arguments["clean"] = await _clean_for_stale_working_copy(
+                bundle, selected, pack_only=pack_only
+            )
         raw_request, policy = build_run_request(
             bundle.sealed_policies, **request_arguments
         )
