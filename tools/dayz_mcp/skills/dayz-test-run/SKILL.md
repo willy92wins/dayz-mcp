@@ -14,7 +14,7 @@ Follow this sequence whenever you launch, adopt, stop, or hand off a DayZ test r
 3. Call `dayz_test_run(project, mode, ...)` with `on_busy="queue"` when the box may be busy.
    - `mode="server"` or `mode="all"` must omit `run_id`.
    - `mode="client"` requires `run_id` to reattach only the client without rebooting the server (unless `connect_host` is a non-loopback host).
-   - `build=false` never builds even with `clean=true`; `pack_only=true` requires `build=true`.
+   - `build=false` never builds even with `clean=true`; `pack_only=true` requires `build=true`. Every call without `preflight=true` opens DayZ, also with `build=true` and `pack_only=true`; `pack_only` only skips binarization.
    - `preflight=true` validates the request without taking the box; success is advisory and does not reserve the box.
 4. Adopt the ownerless `RUNNING_IDLE` run with `session_acquire_wait` (this grants your lease and reports `adopted_run`; with several idle runs it reports `multiple_idle_runs` and adopts none).
 5. Verify `bridge_status` reports `ready: true` before mutating tools. If not ready, read `reason` (for example `no_run`, `binding_not_ready`, `server_poll_stale` or `version_mismatch`; treat any other reason as not ready too). For `mode="all"`, wait for a player with `wait_for(condition="players_at_least", value=1)`.
