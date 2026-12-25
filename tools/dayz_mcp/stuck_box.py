@@ -380,6 +380,8 @@ def bind_real_win32() -> StuckWin32Fns:
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     SYNCHRONIZE = 0x00100000
     WAIT_TIMEOUT = 0x00000102
+    ERROR_ACCESS_DENIED = 5
+    ERROR_INVALID_PARAMETER = 87
 
     def enum_windows(callback: Callable[[int], bool]) -> bool:
         @enum_proc
@@ -424,6 +426,8 @@ def bind_real_win32() -> StuckWin32Fns:
         return bool(user32.PostMessageW(hwnd, msg, wparam, lparam))
 
     def open_process(pid: int) -> int | None:
+        # Termination needs PROCESS_TERMINATE; a read-only caller still gets a
+        # handle when the process grants only query and synchronize.
         handle = kernel32.OpenProcess(
             PROCESS_TERMINATE
             | PROCESS_QUERY_LIMITED_INFORMATION
@@ -431,6 +435,12 @@ def bind_real_win32() -> StuckWin32Fns:
             False,
             int(pid),
         )
+        if not handle and ctypes.get_last_error() == ERROR_ACCESS_DENIED:
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                False,
+                int(pid),
+            )
         return int(handle) if handle else None
 
     def process_create_time(handle: int) -> float | None:
@@ -501,7 +511,9 @@ def bind_real_win32() -> StuckWin32Fns:
     def process_alive(pid: int) -> bool:
         handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
         if not handle:
-            return False
+            # Access denied is a live pid this process may not open; only an
+            # invalid pid is gone (same rule as orphan_guard.is_pid_alive).
+            return ctypes.get_last_error() != ERROR_INVALID_PARAMETER
         try:
             return kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
         finally:

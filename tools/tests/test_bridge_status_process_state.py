@@ -34,6 +34,7 @@ from dayz_mcp.process_lifecycle import (
     ProcessRecord,
     RunManifestStore,
     RunRecord,
+    _registered_process_state,
 )
 from dayz_mcp.runtime_state import RuntimePaths
 from dayz_mcp.session_coordination import SessionCoordinator
@@ -267,11 +268,12 @@ class ProcessStateFixture(unittest.IsolatedAsyncioTestCase):
         state: str = "RUNNING_IDLE",
         profiles: Path | None = None,
         run_id: str = RUN_ID,
+        owned: bool = False,
     ) -> RunRecord:
         run = RunRecord(
             run_id=run_id,
-            owner_session_id=None,
-            owner_lease_id=None,
+            owner_session_id="session-A" if owned else None,
+            owner_lease_id="lease-A" if owned else None,
             state=state,
             label="mod",
             mod="@Mod",
@@ -543,6 +545,207 @@ class ClientProcessTest(ProcessStateFixture):
             {"ready": False, "reason": "server_process_stuck"},
         )
 
+    def test_a_stuck_client_is_named_while_the_server_is_still_booting(self) -> None:
+        self.add_run(
+            [self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")]
+        )
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID)
+        self.fake.add_dialog(CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload(server_peer=NOT_POLLED, client_peer=NOT_POLLED)
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_stuck"},
+        )
+
+    def test_a_gone_client_is_named_while_the_server_is_still_booting(self) -> None:
+        self.add_run(
+            [self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")]
+        )
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID, alive=False)
+        payload = self.status_payload(server_peer=NOT_POLLED, client_peer=NOT_POLLED)
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_gone"},
+        )
+
+
+class DuplicateRoleRecordTest(ProcessStateFixture):
+    """A replaced role keeps two records; only the live one is the role."""
+
+    OLD_CLIENT_PID = 5353
+    NEW_CREATE = CREATE_TIME + 900.0
+
+    def _replaced_client_setup(self) -> None:
+        # The old client record is still there after the replacement: its pid
+        # was recycled by a newer process (gone, identity mismatch), and the
+        # new client record is alive and still booting.
+        self.add_run(
+            [
+                self.record(SERVER_PID, "server"),
+                self.record(self.OLD_CLIENT_PID, "client"),
+                self.record(CLIENT_PID, "client", self.NEW_CREATE),
+            ],
+            state="RUNNING",
+            owned=True,
+        )
+        self.alive_process(SERVER_PID)
+        self.alive_process(self.OLD_CLIENT_PID, self.NEW_CREATE + 100.0)
+        self.alive_process(CLIENT_PID, self.NEW_CREATE)
+
+    def _box(self) -> dict[str, object]:
+        state = SimpleNamespace(lifecycle=self.lifecycle, coordination=None)
+        return loopback._box_payload(state, "")
+
+    def test_a_live_booting_client_record_wins_over_an_old_gone_one(self) -> None:
+        self._replaced_client_setup()
+        payload = self.status_payload(server_peer=POLLING, client_peer=NOT_POLLED)
+        self.assertNotIn("process", payload["client_peer"], payload["client_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_not_ready"},
+        )
+
+    def test_a_live_client_record_keeps_the_role_out_of_dead_roles(self) -> None:
+        self._replaced_client_setup()
+        box = self._box()
+        row = next(item for item in box["runs"] if item["run_id"] == RUN_ID)
+        self.assertNotIn("dead_roles", row)
+
+    def test_a_stuck_live_client_record_is_still_named(self) -> None:
+        self._replaced_client_setup()
+        self.fake.add_dialog(CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload(server_peer=POLLING, client_peer=NOT_POLLED)
+        self.assertEqual(payload["client_peer"]["process"]["state"], "stuck")
+        self.assertEqual(payload["client_peer"]["process"]["reason"], "engine_dialog")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_stuck"},
+        )
+
+    def test_a_role_is_gone_only_when_every_record_is_gone(self) -> None:
+        self.add_run(
+            [
+                self.record(SERVER_PID, "server"),
+                self.record(self.OLD_CLIENT_PID, "client"),
+                self.record(CLIENT_PID, "client", self.NEW_CREATE),
+            ],
+            state="RUNNING",
+            owned=True,
+        )
+        self.alive_process(SERVER_PID)
+        # The old pid belongs to a newer process; the new client is gone.
+        self.alive_process(self.OLD_CLIENT_PID, self.NEW_CREATE + 100.0)
+        self.alive_process(CLIENT_PID, alive=False)
+        payload = self.status_payload(server_peer=POLLING, client_peer=NOT_POLLED)
+        self.assertEqual(
+            payload["client_peer"].get("process"),
+            {
+                "state": "gone",
+                "reason": "process_not_found",
+                "hint": STOP_HINT,
+            },
+            payload["client_peer"],
+        )
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_gone"},
+        )
+        row = next(item for item in self._box()["runs"] if item["run_id"] == RUN_ID)
+        self.assertEqual(row.get("dead_roles"), ["client"])
+
+    def test_an_unreadable_record_keeps_the_role_unknown(self) -> None:
+        self.add_run(
+            [
+                self.record(SERVER_PID, "server"),
+                self.record(self.OLD_CLIENT_PID, "client"),
+                self.record(CLIENT_PID, "client", self.NEW_CREATE),
+            ],
+            state="RUNNING",
+            owned=True,
+        )
+        self.alive_process(SERVER_PID)
+        base = self.fake.as_fns()
+        self.lifecycle.stuck_fns = dataclasses.replace(
+            base,
+            open_process=lambda pid: None if pid == CLIENT_PID else base.open_process(pid),
+            process_alive=lambda pid: True if pid == CLIENT_PID else base.process_alive(pid),
+        )
+        payload = self.status_payload(server_peer=POLLING, client_peer=NOT_POLLED)
+        self.assertNotIn("process", payload["client_peer"], payload["client_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_not_ready"},
+        )
+        row = next(item for item in self._box()["runs"] if item["run_id"] == RUN_ID)
+        self.assertNotIn("dead_roles", row)
+
+
+class MultipleRunsTest(ProcessStateFixture):
+    """The peer's own run_id picks the run; another run never names it."""
+
+    RUN_A = "run-a"
+    RUN_B = "run-b"
+    OTHER_SERVER_PID = 5153
+    OTHER_CLIENT_PID = 5254
+
+    def _two_runs(self) -> None:
+        # run-a comes first in sorted order and its server is dead.
+        self.add_run(
+            [
+                self.record(SERVER_PID, "server"),
+                self.record(CLIENT_PID, "client"),
+            ],
+            run_id=self.RUN_A,
+        )
+        self.alive_process(SERVER_PID, alive=False)
+        self.alive_process(CLIENT_PID)
+        # run-b is the run the peers are bound to, and its server is booting.
+        self.add_run(
+            [
+                self.record(self.OTHER_SERVER_PID, "server", CREATE_TIME + 50.0),
+                self.record(self.OTHER_CLIENT_PID, "client", CREATE_TIME + 50.0),
+            ],
+            state="RUNNING",
+            run_id=self.RUN_B,
+            owned=True,
+        )
+        self.alive_process(self.OTHER_SERVER_PID, CREATE_TIME + 50.0)
+        self.alive_process(self.OTHER_CLIENT_PID, CREATE_TIME + 50.0)
+
+    def test_records_of_another_run_do_not_name_this_peer(self) -> None:
+        self._two_runs()
+        payload = self.status_payload(
+            server_peer={**NOT_POLLED, "run_id": self.RUN_B},
+            client_peer={**POLLING, "run_id": self.RUN_B},
+        )
+        self.assertNotIn("process", payload["server_peer"], payload["server_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_not_ready"},
+        )
+
+    def test_the_run_named_by_the_peer_is_the_one_read(self) -> None:
+        self._two_runs()
+        payload = self.status_payload(
+            server_peer={**NOT_POLLED, "run_id": self.RUN_A},
+            client_peer={**POLLING, "run_id": self.RUN_A},
+        )
+        self.assertEqual(
+            payload["server_peer"].get("process"),
+            {
+                "state": "gone",
+                "reason": "process_not_found",
+                "hint": f"call dayz_test_stop(run_id={self.RUN_A})",
+            },
+            payload["server_peer"],
+        )
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_gone"},
+        )
+
 
 class UnchangedBehaviourTest(ProcessStateFixture):
     """What must not change: a normal start, a loading client, a plain dialog."""
@@ -698,6 +901,31 @@ class UnchangedBehaviourTest(ProcessStateFixture):
             {"ready": False, "reason": "binding_not_ready"},
         )
 
+    def test_a_pid_that_turns_foreign_before_the_scan_is_not_this_role(self) -> None:
+        self.add_run([self.record(SERVER_PID, "server")])
+        self.alive_process(SERVER_PID)
+        self.fake.add_dialog(SERVER_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        base = self.fake.as_fns()
+        reads = {"create_time": 0}
+
+        def create_time(handle: int):
+            reads["create_time"] += 1
+            if reads["create_time"] == 1:
+                return CREATE_TIME
+            # The pid now belongs to a process created later, as detect_stuck
+            # sees it; its row is tagged foreign and belongs to no run.
+            return CREATE_TIME + 900.0
+
+        self.lifecycle.stuck_fns = dataclasses.replace(
+            base, process_create_time=create_time
+        )
+        payload = self.status_payload(server_peer=NOT_POLLED, client_peer=POLLING)
+        self.assertNotIn("process", payload["server_peer"], payload["server_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_not_ready"},
+        )
+
     def test_the_lookup_takes_no_operation_lock(self) -> None:
         self.stuck_server_setup(dump=False)
 
@@ -717,6 +945,25 @@ class UnchangedBehaviourTest(ProcessStateFixture):
         self.lifecycle._operation_lock = _RaisingLock()
         payload = self.status_payload(server_peer=NOT_POLLED, client_peer=POLLING)
         self.assertEqual(payload["server_peer"]["process"]["state"], "stuck")
+
+
+@unittest.skipUnless(os.name == "nt", "real Win32 process checks")
+class RealProcessAliveTest(unittest.TestCase):
+    """bind_real_win32().process_alive reads access denied as alive (orphan_guard)."""
+
+    def test_an_inaccessible_live_process_is_not_reported_gone(self) -> None:
+        fns = stuck_box.bind_real_win32()
+        self.assertTrue(fns.process_alive(4))
+        record = process_at(4, stuck_box.iso_utc(CREATE_TIME), "server")
+        self.assertIsNone(_registered_process_state(record, fns))
+
+    def test_a_pid_that_does_not_exist_is_gone(self) -> None:
+        fns = stuck_box.bind_real_win32()
+        self.assertFalse(fns.process_alive(0))
+        record = process_at(0, stuck_box.iso_utc(CREATE_TIME), "server")
+        self.assertEqual(
+            _registered_process_state(record, fns), ("gone", "process_not_found")
+        )
 
 
 class RegistrationTest(unittest.TestCase):

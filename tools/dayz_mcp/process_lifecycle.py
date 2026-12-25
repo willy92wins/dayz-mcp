@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -2751,6 +2751,50 @@ def _registered_process_state(
     return ("gone", "process_identity_mismatch")
 
 
+def _registered_role_state(
+    records: Sequence[ProcessRecord], fns: "stuck_box.StuckWin32Fns"
+) -> tuple[str, list[ProcessRecord], list[tuple[ProcessRecord, str]]]:
+    """'present' | 'gone' | 'unreadable' for every record of one role.
+
+    A role with more than one record (a replaced client whose old record was
+    left in place) is gone only when every record is gone: one live record is
+    the role's process, and an unreadable record keeps the role unreadable.
+    Also returns the live records and each gone record with its reason.
+    """
+    live: list[ProcessRecord] = []
+    gone: list[tuple[ProcessRecord, str]] = []
+    unreadable = False
+    for record in records:
+        try:
+            liveness = _registered_process_state(record, fns)
+        except Exception:
+            liveness = None
+        if liveness is None:
+            unreadable = True
+        elif liveness[0] == "gone":
+            gone.append((record, liveness[1]))
+        else:
+            live.append(record)
+    if live:
+        return "present", live, gone
+    if unreadable or not gone:
+        return "unreadable", live, gone
+    return "gone", live, gone
+
+
+def _newest_gone(
+    gone: list[tuple[ProcessRecord, str]],
+) -> tuple[ProcessRecord, str]:
+    """The most recently started of the gone records."""
+    best = gone[-1]
+    best_epoch = stuck_box.creation_epoch(best[0].creation_time_utc)
+    for item in gone[:-1]:
+        epoch = stuck_box.creation_epoch(item[0].creation_time_utc)
+        if epoch is not None and (best_epoch is None or epoch >= best_epoch):
+            best, best_epoch = item, epoch
+    return best
+
+
 def _role_profiles_folder(run: RunRecord, role: str) -> str | None:
     """The run's profile folder of one role: its own, or the same leaf on the other side."""
     folder, sibling = ProcessLifecycle._run_profiles_folders(run)
@@ -2788,7 +2832,10 @@ def attach_peer_process_fields(
         try:
             if peer_is_live(block):
                 continue
-            field = reader(peer)
+            run_id = block.get("run_id")
+            field = reader(
+                peer, run_id if isinstance(run_id, str) and run_id else None
+            )
         except Exception:
             continue
         if isinstance(field, dict) and field:
@@ -12844,14 +12891,18 @@ class ProcessLifecycle:
             tagged.append(item)
         return tuple(tagged)
 
-    def bridge_peer_process(self, peer: str) -> dict[str, object] | None:
+    def bridge_peer_process(
+        self, peer: str, run_id: str | None = None
+    ) -> dict[str, object] | None:
         """The bridge_status `process` field of one peer role, or None.
 
         Called only when that peer is not polling.  Takes no _operation_lock:
         publishing /status never waits for a launch, a stop or a game poll.
-        None means the field says nothing: no Win32 scan, a role the run
-        never started, a run that is not RUNNING or RUNNING_IDLE, a healthy
-        process, a dialog-less hang, or a state that cannot be read.
+        `run_id` is the run the peer is bound to, when known: another run's
+        records never name this peer.  None means the field says nothing: no
+        Win32 scan, a role the run never started, a run that is not RUNNING
+        or RUNNING_IDLE, a healthy process, a dialog-less hang, or a state
+        that cannot be read.
         """
         if peer not in {"server", "client"}:
             return None
@@ -12863,37 +12914,57 @@ class ProcessLifecycle:
         except Exception:
             return None
         for run in runs:
+            if run_id is not None and getattr(run, "run_id", None) != run_id:
+                continue
             if getattr(run, "state", None) not in _BRIDGE_PROCESS_RUN_STATES:
                 continue
-            for record in getattr(run, "processes", None) or ():
-                if record.role != peer and record.role != "offline":
-                    continue
-                try:
-                    field = self._bridge_role_process(run, record, fns)
-                except Exception:
-                    field = None
-                if field is not None:
-                    return field
+            records = [
+                record
+                for record in getattr(run, "processes", None) or ()
+                if record.role == peer or record.role == "offline"
+            ]
+            if not records:
+                continue
+            try:
+                field = self._bridge_role_process(run, records, fns)
+            except Exception:
+                field = None
+            if field is not None:
+                return field
         return None
 
     def _bridge_role_process(
         self,
         run: RunRecord,
-        record: ProcessRecord,
+        records: Sequence[ProcessRecord],
         fns: "stuck_box.StuckWin32Fns",
     ) -> dict[str, object] | None:
-        """The `process` field for one registered process, or None."""
-        liveness = _registered_process_state(record, fns)
-        if liveness is None:
-            return None
-        kind, detail = liveness
-        if kind == "gone":
+        """The `process` field for one role's records, or None."""
+        state, live, gone = _registered_role_state(records, fns)
+        if state == "gone":
+            record, detail = _newest_gone(gone)
             field: dict[str, object] = {
                 "state": stuck_box.PROCESS_GONE_STATE,
                 "reason": detail,
             }
             self._attach_hint_and_dump(field, run, record, dump=True)
             return field
+        if state != "present":
+            return None
+        field = None
+        for record in live:
+            candidate = self._bridge_process_of_record(run, record, fns)
+            if candidate is not None:
+                field = candidate
+        return field
+
+    def _bridge_process_of_record(
+        self,
+        run: RunRecord,
+        record: ProcessRecord,
+        fns: "stuck_box.StuckWin32Fns",
+    ) -> dict[str, object] | None:
+        """The stuck or dialog field of one live registered process, or None."""
         result = stuck_box.detect_stuck(
             [
                 {
@@ -12913,6 +12984,10 @@ class ProcessLifecycle:
             return None
         for row in rows:
             if not isinstance(row, dict) or row.get("pid") != record.pid:
+                continue
+            # A pid recycled between the liveness read and the scan is tagged
+            # foreign by detect_stuck: it is not this run's process.
+            if row.get("owner") != "managed" or row.get("run_id") != run.run_id:
                 continue
             reason = row.get("reason")
             if reason in stuck_box.PEER_STUCK_REASONS:
@@ -13560,16 +13635,14 @@ class ProcessLifecycle:
                 run = None
             if run is None:
                 continue
-            dead: list[str] = []
+            by_role: dict[str, list[ProcessRecord]] = {}
             for record in getattr(run, "processes", None) or ():
-                try:
-                    liveness = _registered_process_state(record, fns)
-                except Exception:
-                    liveness = None
-                if liveness is None or liveness[0] != "gone":
-                    continue
-                if record.role not in dead:
-                    dead.append(record.role)
+                by_role.setdefault(record.role, []).append(record)
+            dead = [
+                role
+                for role, records in by_role.items()
+                if _registered_role_state(records, fns)[0] == "gone"
+            ]
             if dead:
                 row["dead_roles"] = dead
 

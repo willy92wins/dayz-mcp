@@ -8883,6 +8883,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "and the box wait FIFO). box.foreign_holder names the other MCP "
             "instance, run and session (holder, purpose) behind a "
             "foreign DayZ when that instance's record matches it. "
+            "A box.runs[] row carries dead_roles when one of its roles has "
+            "no registered process any more. "
             "box.available_for distinguishes new_launch "
             "from adopt of an ownerless RUNNING_IDLE this session launched or "
             "whose use_state is abandoned. A protected run names use_state and, "
