@@ -15,6 +15,7 @@ import warnings
 from unittest.mock import patch
 
 from dayz_mcp import server
+from tests._tiers import slow_test
 
 
 def _settings_model():
@@ -59,6 +60,7 @@ class SettingsRebuildOrderTest(unittest.TestCase):
 
 
 class BuildAppWarningsTest(unittest.TestCase):
+    @slow_test
     def test_build_app_writes_no_incomplete_field_definition_warning(self) -> None:
         settings = _settings_model()
         if settings is None:
