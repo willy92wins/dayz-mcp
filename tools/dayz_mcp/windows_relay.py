@@ -743,6 +743,19 @@ def _snapshot_failure_report(
     pbo: Path, secrets: tuple[str, ...]
 ) -> build_report.BuildReport:
     """Why an existing packed file cannot be taken as the snapshot of a build."""
+    failure: OSError | None = None
+    try:
+        info = os.lstat(pbo)
+    except OSError as error:
+        failure = error
+    else:
+        state = _pbo_file_state(info)
+        if state is not None:
+            return build_report.packer_failed_report(
+                f'the packed file "{pbo}" {state}: delete it and repeat the call',
+                secrets=secrets,
+            )
+    # Opening comes after the state: a folder in its place opens as error 5.
     error = _pbo_open_winerror(pbo)
     if error in _SHARING_VIOLATION_CODES:
         return build_report.pbo_copy_locked_report(
@@ -758,17 +771,9 @@ def _snapshot_failure_report(
             f"(Windows error {error})",
             secrets=secrets,
         )
-    try:
-        info = os.lstat(pbo)
-    except OSError as failure:
+    if failure is not None:
         return build_report.packer_failed_report(
             f'the packed file "{pbo}" could not be checked: {failure}',
-            secrets=secrets,
-        )
-    state = _pbo_file_state(info)
-    if state is not None:
-        return build_report.packer_failed_report(
-            f'the packed file "{pbo}" {state}: delete it and repeat the call',
             secrets=secrets,
         )
     return build_report.packer_failed_report(

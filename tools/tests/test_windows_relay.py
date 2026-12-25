@@ -2007,8 +2007,11 @@ class WindowsRelayTest(unittest.TestCase):
 
         self.prepare_addon_build(behavior={"pbo": "create"})
         pbo = self.target / "Test.pbo"
-        pbo.write_bytes(b"")
-        with patch.object(windows_relay, "_pbo_open_winerror", return_value=5, create=True):
+        pbo.write_bytes(b"EXISTING-PBO")
+        with (
+            patch.object(windows_relay, "_pbo_open_winerror", return_value=5, create=True),
+            patch.object(windows_relay, "_pbo_snapshot", return_value=None),
+        ):
             code, outputs, responses = self._launch_addon_with_output(
                 terminal_body={"ok": False}
             )
@@ -2027,6 +2030,45 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertIn("Windows error 5", report.errors[0])
         self.assertNotIn("dayz_test_stop", build_report.remediation(report))
         self.assert_no_leftovers()
+
+    def test_a_folder_named_like_the_pbo_is_not_an_access_denied_file(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "create"})
+        pbo = self.target / "Test.pbo"
+        pbo.mkdir()
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"error": "broker_child_failed", "ok": False}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        rest, report = build_report.decode(self._stderr_of(outputs))
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(len(report.errors), 1)
+        self.assertIn(str(pbo), report.errors[0])
+        self.assertIn("is not a regular file", report.errors[0])
+        self.assertNotIn("access is denied", report.errors[0])
+        self.assert_no_leftovers()
+
+    def test_a_locked_pbo_that_lstat_cannot_read_is_still_a_locked_pbo(self) -> None:
+        from dayz_mcp import build_report
+
+        pbo = self.root / "Test.pbo"
+        with (
+            patch.object(
+                windows_relay.os, "lstat", side_effect=PermissionError(13, "denied")
+            ),
+            patch.object(windows_relay, "_pbo_open_winerror", return_value=32),
+        ):
+            report = windows_relay._snapshot_failure_report(pbo, ())
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertEqual(report.pbo, str(pbo))
+        self.assertIn("Windows error 32", report.errors[0])
 
     def test_no_build_failure_from_an_exception_goes_without_a_report(self) -> None:
         from dayz_mcp import build_report
