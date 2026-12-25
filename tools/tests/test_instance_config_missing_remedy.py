@@ -503,17 +503,28 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(server_root.is_file())
         self.launch.assert_not_awaited()
 
-    def test_a_folder_that_is_ok_at_the_second_read_gives_no_remediation(self) -> None:
-        folder = self.root / "_server" / "profiles"
-        folder.mkdir(parents=True)
-        with patch.object(
-            dayz_test_tool, "_instance_folder_missing", return_value=str(folder)
-        ):
-            self.assertIsNone(
-                dayz_test_tool._instance_config_missing_remediation(
-                    self.policy, "server"
-                )
-            )
+    def test_a_bad_first_folder_still_advises_when_it_becomes_ok_later(self) -> None:
+        # Two bad folders: the old second read of the first folder could see
+        # it ok and answer None, dropping the advice for the folder after it.
+        policy = _policy(self.root)
+        self._role_roots()
+        server_leaf = self.root / "_server" / "profiles"
+        real_state = dayz_test_tool._profile_folder_state
+        reads: list[str] = []
+
+        def state(folder: str) -> tuple[str, str]:
+            reads.append(folder)
+            if folder == str(server_leaf) and reads.count(folder) > 1:
+                return "ok", ""
+            return real_state(folder)
+
+        with patch.object(dayz_test_tool, "_profile_folder_state", state):
+            text = dayz_test_tool._instance_config_missing_remediation(policy, "all")
+
+        self.assertIsNotNone(text)
+        self.assertIn(str(server_leaf), str(text))
+        self.assertIn("is missing", str(text))
+        self.assertEqual(reads.count(str(server_leaf)), 1)
 
     async def test_preflight_accepts_a_link_to_an_existing_folder(self) -> None:
         self._role_roots()

@@ -1475,9 +1475,10 @@ def _profile_folder_entry(folder: str) -> tuple[str, str] | None:
 
 def _instance_folder_missing(
     policy: dayz_test_request.RequestProjectPolicy, mode: str
-) -> str | None:
+) -> tuple[str, str, str] | None:
     """The first profile folder a launch of ``mode`` needs that is not a
-    readable directory, or None when every one of them is there.
+    readable directory, as ``(folder, state, detail)`` from that one read,
+    or None when every one of them is there.
 
     Every started role needs its root (dev_root\\_server, dev_root\\_client).
     The default instance also needs its ``profiles`` leaf: docs/INSTALL.md
@@ -1499,8 +1500,9 @@ def _instance_folder_missing(
         else:
             needed.append(root)
     for folder in needed:
-        if _profile_folder_state(folder)[0] != "ok":
-            return folder
+        state, detail = _profile_folder_state(folder)
+        if state != "ok":
+            return folder, state, detail
     return None
 
 
@@ -1509,13 +1511,10 @@ def _instance_config_missing_remediation(
 ) -> str | None:
     """The next step when an instance_config_missing failure is a profile
     folder that is not there, or None for any other cause of that code."""
-    folder = _instance_folder_missing(policy, mode)
-    if folder is None:
+    problem = _instance_folder_missing(policy, mode)
+    if problem is None:
         return None
-    state, detail = _profile_folder_state(folder)
-    if state == "ok":
-        # The folder became readable between the two reads.
-        return None
+    folder, state, detail = problem
     if state == "file":
         if detail == folder:
             text = (
