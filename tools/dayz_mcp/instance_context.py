@@ -8,6 +8,9 @@ rest of the process.
 from __future__ import annotations
 
 import os
+import re
+import shlex
+import sys
 import threading
 from pathlib import Path
 
@@ -39,6 +42,8 @@ __all__ = [
     "contract_marker_present",
     "current_game_path",
     "current_instance_token",
+    "host_config_code",
+    "python_command",
     "registration_name",
     "reject_conflicting_environment",
     "reset_instance_context_for_tests",
@@ -59,6 +64,38 @@ def command_instance_selector(token: str | None) -> str:
     if validated is None:
         return ""
     return f" --instance {validated}"
+
+
+# A Windows path of only these characters needs no quoting on a command line.
+_WINDOWS_BARE_PATH = re.compile(r"[A-Za-z0-9\\/:._-]+")
+_HOST_CONFIG_CODE = re.compile(r"[a-z0-9_]{1,64}")
+
+
+def python_command(path: str | None = None) -> str:
+    """How to name this Python at the start of a command a person pastes.
+
+    On Windows a bare path that needs no quoting runs in both shells; anything
+    else is the call operator with the path in single quotes (each one
+    doubled). Elsewhere it is shell-quoted for sh.
+    """
+    executable = sys.executable if path is None else path
+    if sys.platform == "win32":
+        if _WINDOWS_BARE_PATH.fullmatch(executable):
+            return executable
+        return "& '" + executable.replace("'", "''") + "'"
+    return shlex.quote(executable)
+
+
+def host_config_code(value: object) -> str | None:
+    """The text when it looks like a host-config code, otherwise None.
+
+    The one shape for the code a start refusal carries: server, supervisor and
+    doctor read it the same way.
+    """
+    if not isinstance(value, str):
+        return None
+    code = value.strip()
+    return code if _HOST_CONFIG_CODE.fullmatch(code) else None
 
 
 def contract_marker_present(package_dir: Path) -> bool:

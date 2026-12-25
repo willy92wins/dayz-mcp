@@ -37,6 +37,7 @@ from tests.client_helpers import _fixture_client_runtime
 from tests.daemon_helpers import DaemonHttpServer, _attach_fixture_transport, _config
 from tests.lifecycle_helpers import stamp_launcher
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 
 _MARKER = "…"
@@ -113,6 +114,7 @@ def _mutating_bridge_tools() -> set[str]:
     }
 
 
+@real_tool_models
 class ClaudeFullCatalogTest(unittest.IsolatedAsyncioTestCase):
     """e7ef: the platform that never re-lists gets the whole catalog up front."""
 
@@ -723,6 +725,7 @@ class SessionStatusReconcileTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(announced, [])
 
 
+@real_tool_models
 class LeaseFreeReadsTest(unittest.IsolatedAsyncioTestCase):
     """b753: the reads that need no lease are listed before one is held."""
 
@@ -757,6 +760,7 @@ class LeaseFreeReadsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(listed & mutating, set())
 
 
+@real_tool_models
 class CompactDescriptionTest(unittest.IsolatedAsyncioTestCase):
     """b753: a compact description never ends inside a word."""
 

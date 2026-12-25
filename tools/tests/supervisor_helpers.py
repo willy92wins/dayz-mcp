@@ -103,6 +103,9 @@ class FakeWorker:
     def answer(self, ident: object, result: object) -> None:
         self.stdout.push((json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}) + "\n").encode("utf-8"))
 
+    def answer_error(self, ident: object, error: object) -> None:
+        self.stdout.push((json.dumps({"jsonrpc": "2.0", "id": ident, "error": error}) + "\n").encode("utf-8"))
+
     def push_raw(self, raw: bytes) -> None:
         self.stdout.push(raw)
 

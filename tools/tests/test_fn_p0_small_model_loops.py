@@ -48,6 +48,7 @@ from dayz_mcp.control_client import ControlClient, ControlClientError
 from dayz_mcp.peer_liveness import PEER_STALE_S
 from dayz_mcp.server import ServerConfig, build_app
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 
 INST_S1 = "33333333-3333-4333-8333-333333333333"
@@ -386,7 +387,7 @@ class KnowledgeDeadEndTest(unittest.IsolatedAsyncioTestCase):
                     await app.call_tool("dayz_knowledge_find", {"query": "Get"})
             message = str(raised.exception)
             self.assertIn("knowledge_pack_missing", message)
-            self.assertIn(knowledge_pack.INSTALLER_REMEDY, message)
+            self.assertIn(knowledge_pack.install_command(), message)
             self.assertIn("next_step=dayz_knowledge_status", message)
             self.assertNotIn("then dayz_knowledge_prepare", message)
 
@@ -406,7 +407,7 @@ class KnowledgeDeadEndTest(unittest.IsolatedAsyncioTestCase):
                 status = knowledge._status(missing_index)
         self.assertFalse(status["can_prepare"])
         self.assertEqual(status["pack_state"], "missing")
-        self.assertEqual(status["install_command"], knowledge_pack.INSTALLER_REMEDY)
+        self.assertEqual(status["install_command"], knowledge_pack.install_command())
         self.assertNotIn("dayz_knowledge_prepare", status["install_command"])
 
     async def test_find_still_routes_to_prepare_when_pack_is_valid(self) -> None:
@@ -469,6 +470,7 @@ class WaitForBindingNotReadyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["not_ready_probes"], 2)
 
 
+@real_tool_models
 class CatalogDoesNotExposeLifecycleStatus(unittest.IsolatedAsyncioTestCase):
     @slow_test
     async def test_public_catalog_has_no_lifecycle_status_tool(self) -> None:

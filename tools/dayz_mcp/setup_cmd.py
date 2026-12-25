@@ -342,6 +342,18 @@ _JOURNAL_PATHS = (
     "%LOCALAPPDATA%\\DayZ_MCP\\host-config-transaction"
 )
 
+# Gate refusals that mean dayz-mcp itself is running on this machine: an MCP
+# client has the daemon open, or the daemon has not ended yet.
+_RUNS_BACKUP_GATE_RUNNING_REASONS = frozenset(
+    {"listener_present", "dayz_mcp_process_present"}
+)
+_RUNS_BACKUP_GATE_RUNNING_REMEDY = (
+    "dayz-mcp is running on this machine: an MCP client has it open, or its "
+    "daemon has not ended yet. Close the MCP clients that use it, wait until "
+    "the daemon ends (it ends by itself some time after the last client and "
+    "the last game), then run dayz-mcp setup --json again"
+)
+
 _PHASE_TWO_REMEDIES: dict[str, str] = {
     "registration_transaction_failed": (
         "the client registration or the host config write failed and was rolled "
@@ -553,9 +565,12 @@ _PHASE_TWO_REMEDIES: dict[str, str] = {
         "or close the installer holding it, then run dayz-mcp setup --json again"
     ),
     "registration_probe_failed": (
-        "the Claude or Codex CLI did not answer `mcp get dayz-mcp`. Run "
-        "`claude mcp get dayz-mcp` and `codex mcp get dayz-mcp --json` by hand, "
-        "reinstall or update the failing CLI, then run dayz-mcp setup --json again"
+        "the Claude or Codex CLI did not answer `mcp get dayz-mcp`, or the entry "
+        "has something that dayz-mcp did not write. Run `claude mcp get dayz-mcp` "
+        "and `codex mcp get dayz-mcp --json` by hand. If the CLI does not answer, "
+        "reinstall or update it; if the entry has something that dayz-mcp did "
+        "not write, remove it by hand (`claude mcp remove -s user dayz-mcp`, "
+        "`codex mcp remove dayz-mcp`) and run dayz-mcp setup --json again"
     ),
     "registration_probe_ambiguous": (
         "the Claude or Codex CLI printed an unexpected answer to `mcp get`. "
@@ -673,8 +688,10 @@ _PHASE_TWO_REMEDIES: dict[str, str] = {
         "dayz-mcp setup --json to pin it again, or reinstall the CLI"
     ),
     "runs_backup_gate_failed": (
-        "the runs backup gate failed. Close DayZ, check the printed gate output "
-        "and that the tools folder is writable, then run dayz-mcp setup --json again"
+        "the runs backup gate could not verify the runs backup. Check that "
+        "%LOCALAPPDATA%\\DayZ_MCP (or, for a named instance, "
+        "%LOCALAPPDATA%\\DayZ_MCP_<instance>) is writable and that no other "
+        "dayz-mcp setup is running, then run dayz-mcp setup --json again"
     ),
     "runs_backup_gate_invalid": (
         "the runs backup gate script is not a normal file. Reinstall the "
@@ -839,7 +856,13 @@ _INSTANCE_REMEDIES: dict[str, str] = {
 }
 
 
-def _phase_two_remedy(code: str) -> str:
+def _phase_two_remedy(code: str, gate: object = None) -> str:
+    if (
+        code == "runs_backup_gate_failed"
+        and isinstance(gate, str)
+        and gate in _RUNS_BACKUP_GATE_RUNNING_REASONS
+    ):
+        return _RUNS_BACKUP_GATE_RUNNING_REMEDY
     remedy = _PHASE_TWO_REMEDIES.get(code)
     if remedy:
         return remedy
@@ -2957,9 +2980,6 @@ def _run_setup(
             runner=runner,
         )
         key = install_mcp._load_or_create_key(keyfile, key_factory)
-        payload_text = install_mcp.config_payload(port, key)
-        install_mcp._write_config(server_profiles / "dayz_mcp.json", payload_text)
-        install_mcp._write_config(client_profiles / "dayz_mcp.json", payload_text)
         options = install_mcp.InstallerOptions(
             port=port,
             keyfile=keyfile,
@@ -2991,6 +3011,11 @@ def _run_setup(
             registered_clients = selected_clients
         if not registered_clients:
             raise install_mcp.InstallerContractError("installer_no_clients")
+        # A refused or failed registration must leave the profile configs as
+        # they were: write them only once the registration has committed.
+        payload_text = install_mcp.config_payload(port, key)
+        install_mcp._write_config(server_profiles / "dayz_mcp.json", payload_text)
+        install_mcp._write_config(client_profiles / "dayz_mcp.json", payload_text)
         # The authority record is the installer's own root of trust for the
         # daemon. It is published only after the client registration committed;
         # a rolled-back registration never reaches this point and leaves the
@@ -3022,12 +3047,14 @@ def _run_setup(
         OSError,
         ValueError,
     ) as error:
-        problem: dict[str, object] = {
-            "code": install_mcp._public_installer_error_code(error)
-        }
+        code = install_mcp._public_installer_error_code(error)
+        problem: dict[str, object] = {"code": code}
+        gate = getattr(error, "gate", None)
+        if isinstance(gate, str) and install_mcp._GATE_REASON_RE.fullmatch(gate):
+            problem["gate"] = gate
         remedy = getattr(error, "remedy", None)
         if not (isinstance(remedy, str) and remedy.strip()):
-            remedy = _phase_two_remedy(str(problem["code"]))
+            remedy = _phase_two_remedy(code, gate)
         problem["remedy"] = remedy
         return _emit({"error": problem, "missing": [], "ok": False})
 

@@ -64,6 +64,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
+from dayz_mcp.instance_context import host_config_code
+
 
 # Reserved ids the supervisor sends on its own behalf. The host never issued them, so
 # their responses are swallowed rather than forwarded: a client that sees a response it
@@ -151,6 +153,24 @@ class _Generation:
     # They keep it from being retired for idleness, also one the worker's SDK gave up
     # waiting on, which it says nothing of (review F8 of #255).
     awaiting_host: set[object] = field(default_factory=set)
+    # Code carried by an error answer to the replayed initialize, when it looked
+    # like one. A start refusal is an answer, not a handshake.
+    replay_error_reason: str | None = None
+    # Same code, only when the refusal met a line after an idle retirement:
+    # its worker_died answer carries it as start_refused.
+    start_refused: str | None = None
+
+
+def _answer_error_reason(message: dict) -> str | None:
+    error = message.get("error")
+    if not isinstance(error, dict):
+        return None
+    data = error.get("data")
+    if not isinstance(data, dict):
+        return None
+    # A start refusal reason travels only when it is shaped like a code; free
+    # text never does. One shape, shared with server and doctor.
+    return host_config_code(data.get("reason"))
 
 
 def terminate_tree(process: WorkerProcess, *, log: Callable[[str], None]) -> None:
@@ -268,27 +288,38 @@ class Supervisor:
             generation.detached.update(ident for ident, _ in pending)
             self._state.notify_all()
         host_pending = [
-            (ident, method) for ident, method in pending if ident not in _RESERVED_IDS
+            (ident, method)
+            for ident, method in pending
+            if ident not in _RESERVED_IDS and not _is_observe_id(ident)
         ]
         self._log(
             f"worker generation={generation.number} transport failed ({reason}); "
             f"detached {len(pending)} pending request(s), answered {len(host_pending)}"
         )
         for ident, method in host_pending:
-            self._answer_worker_died(ident, method, generation.number, reason)
+            self._answer_worker_died(
+                ident, method, generation.number, reason,
+                start_refused=generation.start_refused,
+            )
 
-    def _worker_died_payload(self, generation_number: int, reason: str) -> dict:
+    def _worker_died_payload(
+        self, generation_number: int, reason: str, *, start_refused: str | None = None
+    ) -> dict:
         # completion is deliberately unknown: the call may or may not have reached the
         # daemon, so nothing here may invite an automatic retry.
-        return {
+        payload = {
             "error": "worker_died",
             "generation": generation_number,
             "reason": reason,
             "completion": "unknown",
         }
+        if start_refused is not None:
+            payload["start_refused"] = start_refused
+        return payload
 
     def _answer_worker_died(
-        self, ident: object, method: str | None, generation_number: int, reason: str
+        self, ident: object, method: str | None, generation_number: int, reason: str,
+        *, start_refused: str | None = None,
     ) -> None:
         """Give one host request the terminal answer its dead transport owes it.
 
@@ -296,7 +327,9 @@ class Supervisor:
         any other request method gets a JSON-RPC error, because a tools/call result
         would not be a valid answer to an initialize or a tools/list.
         """
-        payload = self._worker_died_payload(generation_number, reason)
+        payload = self._worker_died_payload(
+            generation_number, reason, start_refused=start_refused
+        )
         if method == "tools/call":
             self._reply(ident, payload, is_error=True)
             return
@@ -472,14 +505,19 @@ class Supervisor:
                 # The replacement's exit code when the reload gave up on it, or
                 # None if it had not exited by then. It does not say whether the
                 # replacement answered initialize first (fb-20261102-134653-e0ce).
-                self._reply(
-                    request_id,
-                    {
-                        "error": "initialize_replay_failed",
-                        "replacement_exit_code": replacement.process.poll(),
-                    },
-                    is_error=True,
-                )
+                exit_code = replacement.process.poll()
+                reason = replacement.replay_error_reason
+                # Retired and parked as after a failed wake: a replacement that
+                # never took the handshake must not be left as the current
+                # worker for the next request to reach.
+                self._park_after_failed_wake(replacement)
+                failure: dict[str, object] = {
+                    "error": "initialize_replay_failed",
+                    "replacement_exit_code": exit_code,
+                }
+                if reason is not None:
+                    failure["reason"] = reason
+                self._reply(request_id, failure, is_error=True)
                 return
         finally:
             with self._state:
@@ -597,6 +635,15 @@ class Supervisor:
                     self._log("initialize replay timed out")
                     return False
                 self._state.wait(timeout=min(remaining, 0.5))
+        with self._state:
+            answer = generation.reserved_bodies.pop(REPLAY_ID, None)
+        if isinstance(answer, dict) and "error" in answer:
+            # A start refusal answers the replayed initialize with an error. That
+            # is not the handshake the host believes its server already has.
+            with self._state:
+                generation.replay_error_reason = _answer_error_reason(answer)
+            self._log("initialize replay was answered with an error")
+            return False
         if self._initialized_line is not None:
             if not self._send_worker(generation, self._initialized_line):
                 return False
@@ -659,6 +706,9 @@ class Supervisor:
             self._log(f"no worker could be started after the idle retirement: {exc}")
             return
         if not self._replay_handshake(replacement):
+            if replacement.replay_error_reason is not None:
+                with self._state:
+                    replacement.start_refused = replacement.replay_error_reason
             self._log("the worker started after the idle retirement did not take the handshake")
             self._park_after_failed_wake(replacement)
             return
@@ -952,6 +1002,7 @@ class Supervisor:
                     self._answer_worker_died(
                         ident, method, generation.number,
                         generation.failure_reason or "worker_died",
+                        start_refused=generation.start_refused,
                     )
                     return
                 generation.inflight[ident] = method

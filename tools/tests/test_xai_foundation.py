@@ -30,6 +30,7 @@ from dayz_mcp.bridge_readiness import (
 )
 from dayz_mcp.core import EXPECTED_BRIDGE_VERSION
 from tests._addon_paths import addon_root
+from tests._tool_models import real_tool_models
 from tests.enforce_subset_helpers import (
     EnforceArray,
     EnforceMap,
@@ -564,6 +565,7 @@ class ExpansionComparatorTest(unittest.TestCase):
         self.assertEqual(registered, runtime._registered_tool_names)
         return registered
 
+    @real_tool_models
     def test_o7_announced_adapter_verb_missing_from_public_registry_is_mismatch(
         self,
     ) -> None:

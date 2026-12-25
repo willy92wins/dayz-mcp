@@ -519,9 +519,12 @@ with the new one.
 ## Clean-room install check
 
 `tools/release/cleanroom.py` reproduces the install a new user gets from the
-published release without touching the operator's Claude/Codex profile. Run it
-before every release, once the assets are staged or published, and when a user
-reports that `dayz-mcp setup` failed. It is standard-library Python (>= 3.11):
+release without touching the operator's Claude/Codex profile. Run it before
+every release and when a user reports that `dayz-mcp setup` failed: with the
+five assets in a folder before publishing, with the release tag after
+publishing. No dayz-mcp process (an MCP client or its daemon) may be running
+on that machine: the backup gate of `setup` refuses with
+`runs_backup_gate_failed`. It is standard-library Python (>= 3.11):
 
 [EXACT]
 
@@ -536,12 +539,24 @@ python tools/release/cleanroom.py `
 
 `--clients` takes `claude,codex`, `claude`, `codex` or `none`; `--claude-exe`
 and `--codex-exe` are passed to `setup` only for the clients requested.
-`--assets` is either a folder holding the five release assets or a tag such as
-`v2.0`, which downloads them from the GitHub release.
+`--assets` is either a folder holding the five release assets (use it before
+publishing) or a tag such as `v2.0` (use it after publishing), which
+downloads them from the GitHub release.
+
+With a folder, the wheel line of `dayz-mcp-requirements.txt` is checked
+first: exactly one line, with the release address that version's wheel will
+have, the name of the wheel and the sha256 of the wheel in the folder;
+anything else fails with `assets_invalid`. The install then uses a copy of
+that file under `--root` in which only the address is replaced by the `file:`
+URI of the wheel; the hash and every other line stay. With a tag the
+published requirements file is installed as it is. The report says which of
+the two was used (`assets.requirements.mode`: `local_wheel` or `published`).
 
 Everything runs inside the empty `--root`: `USERPROFILE`, `HOME`, `APPDATA`,
-`LOCALAPPDATA` and `TEMP`/`TMP` point into it, and `CODEX_HOME` /
-`CLAUDE_CONFIG_DIR` are removed from the child environment. The script builds
+`LOCALAPPDATA` and `TEMP`/`TMP` point into it, `CODEX_HOME` points to
+`<root>\home\.codex` (created before the first child runs), so the Codex CLI
+cannot reach the real config either, and `CLAUDE_CONFIG_DIR` is removed from
+the child environment; the Claude CLI follows `USERPROFILE`. The script builds
 a minimal Steam library (`steamapps\libraryfolders.vdf`,
 `steamapps\common\DayZ\DayZ_x64.exe`, and the Workshop item
 `steamapps\workshop\content\221100\3846741037` extracted from
@@ -553,14 +568,25 @@ fixture paths and checks the isolated `.claude.json` / `config.toml`
 registrations for the requested clients, the keyfile, and `dayz_mcp.json` with
 a `127.0.0.1` host in both profile folders.
 
+If `setup` ends with `client_home_mismatch` as its only complaint, the Windows
+profile guard (#568) is doing its work: the step is recorded as accepted and
+the same `setup` runs again through `setup_isolated.py`, written under
+`--root` and run with the Python of the venv, which replaces only
+`setup_cmd._windows_known_profile` with the isolated home and then calls
+`dayz_mcp.entry.main`. Any other complaint fails the step as before, and a
+failure of the second run is reported on its own (`setup_isolated`).
+
 The report lists every step (command, exit code, duration, redacted JSON
 output; no keys, tokens or Steam IDs) and, on failure, the first failed step
 with the `code` and `remedy` from `setup`. Before any registering step it
 aborts with `cleanroom_isolation_failed` if a config path to be written falls
-outside `--root`. It records the sha256 of the real `~/.claude.json` and
-`~/.codex/config.toml` before and after the run and sets `real_config_touched`
-if they changed. The exit code is 0 only when every requested step passed and
-the real config stayed untouched; otherwise it is 2. The offline tests live in
+outside `--root`. It compares the registrations of the real `~/.claude.json`
+(the `mcpServers` of the user and of each project) and of the real
+`~/.codex/config.toml` (the `mcp_servers` table) as digests, before and after
+the run; a file that cannot be read as JSON or TOML is compared by its bytes.
+It sets `real_config_touched` if a digest changed. The exit code is 0 only
+when every requested step passed and the real config stayed untouched;
+otherwise it is 2. The offline tests live in
 `tools/tests/test_release_cleanroom.py`.
 
 This is a profile-level clean room on the current Windows host. A true clean

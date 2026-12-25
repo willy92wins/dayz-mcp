@@ -16,6 +16,7 @@ _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
+from dayz_mcp import host_config
 from dayz_mcp.daemon_policy import AccreditedDaemonPolicy
 
 try:
@@ -2146,3 +2147,294 @@ class NativeBundleClosureWiringTests(unittest.TestCase):
         self.assertEqual(
             [{"code": "NATIVE_BUNDLE_MANIFEST_UNREADABLE", "severity": "FAIL"}], findings
         )
+
+
+class ClientStartRefusedDoctorTest(unittest.TestCase):
+    """Doctor asks the client's own provenance rule after the registration checks pass."""
+
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory(prefix="doctor-client-start-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.runtime = self.root / "runtime"
+        self.runtime.mkdir()
+        self.scan_root = self.root / "launchers"
+        self.scan_root.mkdir()
+        self.keyfile = self.root / "daemon.key"
+        self.keyfile.write_bytes(b"test-fixture-only")
+        self.keyfile.chmod(0o600)
+        self.launch = str(Path(sys.executable).resolve())
+        self.authority_dir = self.runtime / "daemon-authority"
+        self.env = {"USERPROFILE": str(self.home), "HOME": str(self.home)}
+
+    def _args(self, platform: str) -> list[str]:
+        return [
+            "-m",
+            "dayz_mcp",
+            "--client",
+            "--port",
+            "8765",
+            "--keyfile",
+            str(self.keyfile),
+            "--idle-timeout",
+            "1800.0",
+            "--client-platform",
+            platform,
+        ]
+
+    def _entry(self, platform: str, *, env: object = None) -> dict[str, object]:
+        entry: dict[str, object] = {"command": self.launch, "args": self._args(platform)}
+        if platform == "claude":
+            entry.update(type="stdio", timeout=host_config.CLAUDE_TIMEOUT_MS)
+        else:
+            entry["tool_timeout_sec"] = host_config.CODEX_TIMEOUT_SECONDS
+        if env is not None:
+            entry["env"] = env
+        return entry
+
+    def _write_claude(self, entry: dict[str, object] | None = None) -> None:
+        payload = {"mcpServers": {}}
+        if entry is not None:
+            payload["mcpServers"] = {"dayz-mcp": entry}
+        (self.home / ".claude.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    def _write_codex(self, entry: dict[str, object] | None = None) -> None:
+        path = self.home / ".codex" / "config.toml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = ["[mcp_servers.dayz-mcp]"]
+        if entry is not None:
+            lines.extend(f"{key} = {json.dumps(value)}" for key, value in entry.items())
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _write_authority_record(
+        self, clients: list[str], mutate=None
+    ) -> dict[str, object]:
+        record = host_config.build_daemon_authority_record(
+            server_name="dayz-mcp",
+            clients=tuple(clients),
+            launch_executable=Path(self.launch),
+            client_args={client: tuple(self._args(client)) for client in clients},
+        )
+        if mutate is not None:
+            mutate(record)
+        host_config._mkdir_restricted(self.authority_dir)
+        payload = (
+            json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        host_config._write_private(self.authority_dir / "daemon-authority.json", payload)
+        return record
+
+    def _claude_output(self) -> str:
+        args = " ".join(
+            f'"{value}"' if " " in value else value for value in self._args("claude")
+        )
+        return (
+            f"dayz-mcp:\n  Type: stdio\n  Command: {self.launch}\n  Args: {args}\n"
+        )
+
+    def _codex_output(self) -> str:
+        return json.dumps(
+            {
+                "name": "dayz-mcp",
+                "transport": {
+                    "type": "stdio",
+                    "command": self.launch,
+                    "args": self._args("codex"),
+                },
+            }
+        )
+
+    def _daemon_argv(self) -> list[str]:
+        return [
+            self.launch,
+            "-m",
+            "dayz_mcp",
+            "--daemon",
+            "--port",
+            "8765",
+            "--keyfile",
+            str(self.keyfile),
+            "--idle-timeout",
+            "1800.0",
+        ]
+
+    def sources(self, **overrides: object):
+        values: dict[str, object] = {
+            "claude_config": lambda: (0, self._claude_output()),
+            "codex_config": lambda: (0, self._codex_output()),
+            "listener_pid": lambda port: 700 if port == 8765 else None,
+            "process_argv": lambda pid: (
+                self._daemon_argv() if pid == 700 else None
+            ),
+            "daemon_status": lambda port, keyfile: clean_status(),
+            "process_snapshot": lambda names: {"known": True, "processes": []},
+            "process_identity": lambda pid: {
+                "error": "process_not_found",
+                "exit_code": 4,
+            },
+            "runtime_paths": doctor.RuntimePaths(
+                self.runtime,
+                self.runtime / "audit",
+                self.runtime / "coordination.json",
+                self.runtime / "runs.json",
+            ),
+            "scan_roots": (self.scan_root,),
+            "expected_command": self.launch,
+            "client_provenance": self._client_provenance(),
+        }
+        values.update(overrides)
+        return doctor.DoctorSources(**values)  # type: ignore[arg-type]
+
+    def _client_provenance(self):
+        return lambda: host_config.resolve_daemon_provenance(
+            server_name="dayz-mcp", authority_dir=self.authority_dir
+        )
+
+    def execute(self, **overrides: object):
+        with patch.dict(os.environ, self.env, clear=True):
+            return doctor.execute(self.sources(**overrides))
+
+    @staticmethod
+    def codes(payload: dict[str, object]) -> list[str]:
+        return [item["code"] for item in payload["findings"]]
+
+    def _refused(self, payload: dict[str, object]) -> dict[str, object]:
+        found = [
+            item
+            for item in payload["findings"]
+            if item["code"] == "CLIENT_START_REFUSED"
+        ]
+        self.assertEqual(len(found), 1, payload["findings"])
+        return found[0]
+
+    def test_an_entry_env_with_one_variable_is_client_start_refused(self) -> None:
+        self._write_claude(self._entry("claude", env={"X": "1"}))
+        self._write_codex(self._entry("codex"))
+        payload, exit_code = self.execute()
+        self.assertEqual(exit_code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(
+            self._refused(payload),
+            {
+                "code": "CLIENT_START_REFUSED",
+                "severity": "FAIL",
+                "reason": "daemon_provenance_conflict",
+                "remedy": "dayz-mcp setup --json",
+            },
+        )
+        self.assertNotIn("X", doctor.render_json(payload))
+
+    def test_both_clients_with_one_env_variable_are_client_start_refused(self) -> None:
+        self._write_claude(self._entry("claude"))
+        entry = self._entry("codex")
+        entry["env"] = {"X": "1"}
+        self._write_codex(entry)
+        payload, exit_code = self.execute()
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            self._refused(payload)["reason"], "daemon_provenance_conflict"
+        )
+
+    def test_empty_or_absent_env_gives_no_finding(self) -> None:
+        for name, claude_env in (("absent", None), ("empty", {})):
+            with self.subTest(name=name):
+                claude = self._entry("claude", env=claude_env)
+                if claude_env is None:
+                    claude.pop("env", None)
+                self._write_claude(claude)
+                self._write_codex(self._entry("codex"))
+                payload, exit_code = self.execute()
+                self.assertEqual(exit_code, 0)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(self.codes(payload), ["DAEMON_STATUS_OK"])
+
+    def test_an_entry_with_another_finding_does_not_get_a_second_one(self) -> None:
+        self._write_claude(self._entry("claude", env={"X": "1"}))
+        self._write_codex(self._entry("codex"))
+
+        def refuse_to_run() -> None:
+            raise AssertionError("the client rule must not be asked here")
+
+        payload, exit_code = self.execute(
+            claude_config=lambda: (1, ""), client_provenance=refuse_to_run
+        )
+        self.assertEqual(exit_code, 1)
+        self.assertIn("CONFIG_PROBE_FAILED", self.codes(payload))
+        self.assertNotIn("CLIENT_START_REFUSED", self.codes(payload))
+
+    def test_an_authority_mismatch_keeps_the_client_rule_out(self) -> None:
+        self._write_claude(self._entry("claude", env={"X": "1"}))
+        self._write_codex(self._entry("codex"))
+
+        def mismatched(record: dict[str, object]) -> None:
+            record["daemon"]["port"] = 19999  # type: ignore[index]
+
+        self._write_authority_record(["claude", "codex"], mismatched)
+
+        def refuse_to_run() -> None:
+            raise AssertionError("the client rule must not be asked here")
+
+        payload, exit_code = self.execute(client_provenance=refuse_to_run)
+        self.assertEqual(exit_code, 1)
+        self.assertIn("DAEMON_AUTHORITY_MISMATCH", self.codes(payload))
+        self.assertNotIn("CLIENT_START_REFUSED", self.codes(payload))
+
+    def test_codex_only_without_an_authority_record_is_refused_as_incomplete(self) -> None:
+        self._write_codex(self._entry("codex"))
+        payload, exit_code = self.execute(
+            claude_config=None, claude_expected=False, codex_expected=True
+        )
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            self._refused(payload),
+            {
+                "code": "CLIENT_START_REFUSED",
+                "severity": "FAIL",
+                "reason": "daemon_provenance_incomplete",
+                "remedy": "dayz-mcp setup --json",
+            },
+        )
+
+    def test_codex_only_with_its_authority_record_is_accepted(self) -> None:
+        self._write_codex(self._entry("codex"))
+        self._write_authority_record(["codex"])
+        payload, exit_code = self.execute(
+            claude_config=None, claude_expected=False, codex_expected=True
+        )
+        self.assertEqual(exit_code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(self.codes(payload), ["DAEMON_STATUS_OK"])
+
+    def test_sources_without_the_client_rule_do_not_read_the_configuration(self) -> None:
+        self._write_claude(self._entry("claude", env={"X": "1"}))
+        self._write_codex(self._entry("codex"))
+        payload, exit_code = self.execute(client_provenance=None)
+        self.assertEqual(exit_code, 0)
+        self.assertNotIn("CLIENT_START_REFUSED", self.codes(payload))
+
+    def test_default_sources_wires_the_clients_own_rule(self) -> None:
+        from types import SimpleNamespace
+
+        self._write_claude(self._entry("claude", env={"X": "1"}))
+        local_appdata = self.root / "localappdata"
+        (local_appdata / "DayZ_MCP").mkdir(parents=True)
+        env = {
+            "USERPROFILE": str(self.home),
+            "HOME": str(self.home),
+            "LOCALAPPDATA": str(local_appdata),
+        }
+        guard = SimpleNamespace(snapshot=lambda pid: {})
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(doctor, "resolve_pack_dir", return_value=None),
+            patch.object(doctor, "default_manifest_path", return_value=None),
+            patch.object(doctor, "NativeProcessGuard", return_value=guard),
+            patch.object(doctor.shutil, "which", return_value=None),
+        ):
+            sources = doctor.default_sources(None)
+            self.assertIsNotNone(sources.client_provenance)
+            with self.assertRaises(host_config.HostConfigError) as caught:
+                sources.client_provenance()  # type: ignore[misc]
+        self.assertEqual(str(caught.exception), "daemon_provenance_conflict")

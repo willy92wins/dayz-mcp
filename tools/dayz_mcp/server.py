@@ -160,6 +160,8 @@ from dayz_mcp.instance_context import (
     InstanceSelectionError,
     bind_instance_context,
     command_instance_selector,
+    host_config_code,
+    python_command,
     registration_name,
 )
 from dayz_mcp.server_cli import (
@@ -17147,6 +17149,91 @@ def _run_daemon(config: ServerConfig) -> int:
         daemon.make_status_provider = original  # type: ignore[method-assign]
 
 
+def _start_refusal_reason(exc: host_config.HostConfigError) -> str:
+    return host_config_code(str(exc)) or "host_config_error"
+
+
+def _start_refusal_remedy(instance_token: str | None = None) -> str:
+    command = (
+        f"{python_command()} -m dayz_mcp.doctor --daemon-policy normal --json"
+        f"{command_instance_selector(instance_token)}"
+    )
+    # Only the Windows shell needs the call operator named; elsewhere the
+    # command runs as shlex quoted it.
+    lead = "In PowerShell, run: " if sys.platform == "win32" else "Run: "
+    return (
+        f"{lead}{command}. It says what does not match and how to repair it. "
+        "Then restart the MCP client."
+    )
+
+
+def _answer_start_refusal(reason: str, instance_token: str | None = None) -> None:
+    """Answer every request with why the client did not start until one is
+    initialize, stdin ends or stdout closes, because the host shows nothing of
+    stderr and a client that probes the server first takes the error for an
+    older server and falls back to initialize.
+    """
+    remedy = _start_refusal_remedy(instance_token)
+    reader = getattr(sys.stdin, "buffer", sys.stdin)
+    if reader is None:
+        return
+    while True:
+        try:
+            raw = reader.readline()
+        except (OSError, ValueError):
+            return
+        if not raw:
+            return
+        if isinstance(raw, bytes):
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        else:
+            text = raw
+        try:
+            message = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(message, dict):
+            continue
+        ident = message.get("id")
+        if (
+            not isinstance(message.get("method"), str)
+            or not isinstance(ident, (str, int))
+            or isinstance(ident, bool)
+        ):
+            continue
+        answer = {
+            "jsonrpc": "2.0",
+            "id": ident,
+            "error": {
+                "code": -32603,
+                "message": f"dayz-mcp did not start ({reason}). {remedy}",
+                "data": {
+                    "error": "client_start_refused",
+                    "reason": reason,
+                    "remedy": remedy,
+                },
+            },
+        }
+        line = json.dumps(answer) + "\n"
+        try:
+            out = getattr(sys.stdout, "buffer", None)
+            if out is not None:
+                out.write(line.encode("utf-8"))
+                out.flush()
+            elif sys.stdout is not None:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            else:
+                return
+        except (OSError, ValueError):
+            return
+        if message.get("method") == "initialize":
+            return
+
+
 def run(argv: list[str] | None = None) -> int:
     config = parse_args(argv)
     if config.supervised:
@@ -17164,6 +17251,9 @@ def run(argv: list[str] | None = None) -> int:
         if config.mode == "client":
             code = str(exc).strip() or "host_config_error"
             print(f"HostConfigError:{code}", file=sys.stderr, flush=True)
+            _answer_start_refusal(
+                _start_refusal_reason(exc), config.instance_token
+            )
             return 2
         raise
     if config.mode == "embedded":
