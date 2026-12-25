@@ -430,6 +430,11 @@ each with three shards at the same time
 the one that has to pass. `1/1 4` runs the whole suite on one machine, in four
 processes.
 
+Shards of one machine run at the same time, so a test cannot use a fixed
+folder, port or drive letter. Take a port from `tools/tests/_ports.py`, put the
+process ID in the name of a folder inside the repository, or name both modules
+in `SAME_SHARD` (`tools/tests/_shard.py`).
+
 ```powershell
 $env:DAYZ_MCP_FAST_TESTS = "1"
 .\.venv-mcp\Scripts\python.exe -m unittest discover -s tests -t .
