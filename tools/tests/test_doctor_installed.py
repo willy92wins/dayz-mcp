@@ -779,6 +779,94 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
             ),
         )
 
+    def test_named_instance_halves_remedies_carry_the_instance_flag(self) -> None:
+        from dayz_mcp.instance_context import (
+            bind_instance_context,
+            reset_instance_context_for_tests,
+        )
+
+        self.addCleanup(reset_instance_context_for_tests)
+        bind_instance_context("demo", replace=True)
+        pbo_path = self.item / "Addons" / "DayZ_MCP.pbo"
+        real_read_bytes = Path.read_bytes
+
+        def locked_pbo(path: Path, *args: object, **kwargs: object) -> bytes:
+            if path == pbo_path:
+                raise PermissionError("the PBO is locked")
+            return real_read_bytes(path, *args, **kwargs)
+
+        def workshop_item_missing():
+            return self.execute(item_root=None)
+
+        def wheel_version_missing():
+            return self.execute(wheel_version_path=None)
+
+        def item_version_missing():
+            (self.item / "VERSION.json").unlink()
+            return self.execute()
+
+        def workshop_item_unreadable():
+            with mock.patch.object(Path, "read_bytes", locked_pbo):
+                return self.execute()
+
+        def item_ahead():
+            self.write_item_version(self.item, "1.7", self.pbo_sha)
+            self.write_wheel_version("1.6", "0" * 64)
+            return self.execute()
+
+        def differs():
+            self.write_wheel_version("1.6", "0" * 64)
+            return self.execute()
+
+        def game_differs():
+            status = self._status_for_reason("arg_contract_mismatch")
+            return self.execute(daemon_status=lambda port, keyfile: status)
+
+        cases = (
+            ("workshop_item_missing", workshop_item_missing, "WORKSHOP_ITEM_MISSING", ITEM_REMEDY),
+            ("version_json_missing_wheel", wheel_version_missing, "VERSION_JSON_MISSING", WHEEL_REMEDY),
+            ("version_json_missing_item", item_version_missing, "VERSION_JSON_MISSING", ITEM_VERSION_REMEDY),
+            (
+                "workshop_item_unreadable",
+                workshop_item_unreadable,
+                "WORKSHOP_ITEM_UNREADABLE",
+                "close whatever holds DayZ_MCP.pbo open (Steam may still be updating the item), then run dayz-mcp setup --json again",
+            ),
+            (
+                "halves_item_ahead",
+                item_ahead,
+                "HALVES_MISMATCH",
+                "close the game, install the dayz-mcp wheel of release 1.7 and run dayz-mcp setup --json, then restart the MCP client and start the game",
+            ),
+            (
+                "halves_differs",
+                differs,
+                "HALVES_MISMATCH",
+                "close the game, install the dayz-mcp wheel and the Workshop item of the same release and run dayz-mcp setup --json, then restart the MCP client and start the game",
+            ),
+            (
+                "halves_game_differs",
+                game_differs,
+                "HALVES_MISMATCH",
+                "close the game and start it again with the -mod= and -profiles= arguments that dayz-mcp setup --json prints",
+            ),
+        )
+        for name, run_case, code, plain_remedy in cases:
+            with self.subTest(case=name):
+                self.write_item_version(self.item, "1.6", self.pbo_sha)
+                self.write_wheel_version("1.6", self.pbo_sha)
+                payload, exit_code = run_case()
+                self.assertEqual(exit_code, 1)
+                finding = next(
+                    item for item in payload["findings"] if item["code"] == code
+                )
+                self.assertEqual(
+                    finding["remedy"],
+                    plain_remedy.replace(
+                        SETUP_REMEDY, SETUP_REMEDY + " --instance demo"
+                    ),
+                )
+
     def test_workshop_item_unreadable(self) -> None:
         pbo_path = self.item / "Addons" / "DayZ_MCP.pbo"
         real_read_bytes = Path.read_bytes

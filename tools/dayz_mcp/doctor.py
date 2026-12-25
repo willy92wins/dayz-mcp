@@ -1547,9 +1547,10 @@ def _check_halves(
 ) -> None:
     from dayz_mcp import setup_cmd
 
-    item_remedy = "subscribe to the DayZ-MCP item in the Steam Workshop, let Steam download it, then run dayz-mcp setup --json again; or pass --item PATH"
-    wheel_remedy = "reinstall the dayz-mcp wheel of this release, then run dayz-mcp setup --json again"
-    item_version_remedy = "let Steam download the DayZ-MCP Workshop item of this release, then run dayz-mcp setup --json again"
+    setup = _setup_remedy()
+    item_remedy = f"subscribe to the DayZ-MCP item in the Steam Workshop, let Steam download it, then run {setup} again; or pass --item PATH"
+    wheel_remedy = f"reinstall the dayz-mcp wheel of this release, then run {setup} again"
+    item_version_remedy = f"let Steam download the DayZ-MCP Workshop item of this release, then run {setup} again"
     pbo_path: Path | None = None
     if item_root is None:
         problem = _finding("WORKSHOP_ITEM_MISSING", remedy=item_remedy)
@@ -1650,7 +1651,7 @@ def _check_halves(
                     _finding(
                         "WORKSHOP_ITEM_UNREADABLE",
                         path=str(pbo_path),
-                        remedy="close whatever holds DayZ_MCP.pbo open (Steam may still be updating the item), then run dayz-mcp setup --json again",
+                        remedy=f"close whatever holds DayZ_MCP.pbo open (Steam may still be updating the item), then run {setup} again",
                     )
                 )
         else:
@@ -1660,13 +1661,13 @@ def _check_halves(
                 direction = setup_cmd._compare_versions(item_text, wheel_text)
                 if direction == "item_ahead":
                     remedy = (
-                        f"close the game, install the dayz-mcp wheel of release {item_text} and run dayz-mcp setup --json, "
+                        f"close the game, install the dayz-mcp wheel of release {item_text} and run {setup}, "
                         "then restart the MCP client and start the game"
                     )
                 elif direction == "item_behind":
                     remedy = "close the game, let Steam update the DayZ-MCP Workshop item, then restart the MCP client and start the game"
                 else:
-                    remedy = "close the game, install the dayz-mcp wheel and the Workshop item of the same release and run dayz-mcp setup --json, then restart the MCP client and start the game"
+                    remedy = f"close the game, install the dayz-mcp wheel and the Workshop item of the same release and run {setup}, then restart the MCP client and start the game"
                 mismatch = _finding(
                     "HALVES_MISMATCH",
                     direction=direction,
@@ -1685,7 +1686,7 @@ def _check_halves(
                     "HALVES_MISMATCH",
                     direction="game_differs",
                     game_reason=game_reason,
-                    remedy="close the game and start it again with the -mod= and -profiles= arguments that dayz-mcp setup --json prints",
+                    remedy=f"close the game and start it again with the -mod= and -profiles= arguments that {setup} prints",
                 )
             )
 
