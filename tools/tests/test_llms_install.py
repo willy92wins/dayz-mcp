@@ -92,6 +92,83 @@ def summarize_release_asset_gets(
     return successes, failures, offline
 
 
+def release_tag_from_asset_url(url: str) -> str | None:
+    """Return the release tag of a documented asset URL, or None."""
+    marker = "/releases/download/"
+    if marker not in url:
+        return None
+    rest = url.split(marker, 1)[1]
+    tag, _sep, asset = rest.partition("/")
+    if not tag or not asset:
+        return None
+    return tag
+
+
+def classify_release_tag_page(status: int | None, error: BaseException | None) -> str:
+    """Classify the GET of a release tag page.
+
+    ``missing`` means GitHub has no release for that tag yet (HTTP 404), so
+    its assets cannot exist; ``published`` is HTTP 200. Only a network or
+    timeout error is ``offline``. Anything else is ``unknown`` and leaves the
+    asset check as a failure.
+    """
+    if error is not None:
+        if is_offline_get_error(error):
+            return "offline"
+        if getattr(error, "code", None) == 404:
+            return "missing"
+        return "unknown"
+    if status == 200:
+        return "published"
+    if status == 404:
+        return "missing"
+    return "unknown"
+
+
+def partition_urls_by_tag_status(
+    found: list[tuple[str, str]], tag_statuses: dict[str, str]
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Split documented URLs into those to GET now and unpublished tags.
+
+    A tag whose release page is ``missing`` is not published yet, so its asset
+    URLs are reported apart; every other tag's URLs stay in the check.
+    """
+    unpublished = [tag for tag, verdict in tag_statuses.items() if verdict == "missing"]
+    pending = set(unpublished)
+    to_check = [
+        (rel, url)
+        for rel, url in found
+        if release_tag_from_asset_url(url) not in pending
+    ]
+    return to_check, unpublished
+
+
+def fetch_url_status(
+    url: str, *, timeout: float = 30
+) -> tuple[int | None, Exception | None]:
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": "dayz-mcp-docs-asset-check"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", None) or response.getcode()
+            response.read(64)
+    except urllib.error.HTTPError as error:
+        try:
+            error.close()
+        except Exception:
+            pass
+        return None, error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        return None, error
+    return status, None
+
+
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _H2_RE = re.compile(r"^##[ \t]+")
 _WORKSHOP_LINK_RE = re.compile(
@@ -880,11 +957,13 @@ class LlmsInstallDocsTest(unittest.TestCase):
 
         The no-clone install path advertised a requirements file that returned
         404. The test fails if the guides name no asset to check. HTTP 403/404
-        are failures; only a network or timeout error is treated as offline.
+        are failures once the release tag is published; only a network or
+        timeout error is treated as offline. A release tag whose GitHub release
+        page answers 404 is not published yet (for example while preparing the
+        next release), so its assets are not required to exist and the test
+        skips while naming those tags; the rest of the suite does not depend
+        on publishing first.
         """
-        import urllib.error
-        import urllib.request
-
         doc_texts = {name: _read(name) for name in USER_GUIDE_DOCS}
         found = collect_documented_release_asset_urls(doc_texts)
         self.assertGreater(
@@ -894,24 +973,27 @@ class LlmsInstallDocsTest(unittest.TestCase):
             "must fail when it finds 0 URLs",
         )
 
-        outcomes: list[tuple[str, str, int | None, Exception | None]] = []
-        for rel, url in found:
-            request = urllib.request.Request(
-                url,
-                method="GET",
-                headers={"User-Agent": "dayz-mcp-docs-asset-check"},
+        tags: list[str] = []
+        for _rel, url in found:
+            tag = release_tag_from_asset_url(url)
+            if tag is not None and tag not in tags:
+                tags.append(tag)
+        tag_statuses: dict[str, str] = {}
+        offline_tag_pages: list[str] = []
+        for tag in tags:
+            status, error = fetch_url_status(
+                f"https://github.com/willy92wins/dayz-mcp/releases/tag/{tag}"
             )
-            try:
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    status = getattr(response, "status", None) or response.getcode()
-                    response.read(64)
-            except urllib.error.HTTPError as error:
-                outcomes.append((rel, url, None, error))
-                continue
-            except (urllib.error.URLError, TimeoutError, OSError) as error:
-                outcomes.append((rel, url, None, error))
-                continue
-            outcomes.append((rel, url, status, None))
+            verdict = classify_release_tag_page(status, error)
+            tag_statuses[tag] = verdict
+            if verdict == "offline":
+                offline_tag_pages.append(f"{tag}: {error}")
+        to_check, unpublished = partition_urls_by_tag_status(found, tag_statuses)
+
+        outcomes: list[tuple[str, str, int | None, Exception | None]] = []
+        for rel, url in to_check:
+            status, error = fetch_url_status(url)
+            outcomes.append((rel, url, status, error))
 
         successes, failures, offline = summarize_release_asset_gets(outcomes)
         if failures:
@@ -924,6 +1006,18 @@ class LlmsInstallDocsTest(unittest.TestCase):
             self.skipTest(
                 "offline: cannot GET GitHub to verify release assets: "
                 + "; ".join(offline)
+            )
+        if offline_tag_pages:
+            self.skipTest(
+                "offline: cannot GET GitHub release tag page(s): "
+                + "; ".join(offline_tag_pages)
+            )
+        if unpublished:
+            self.skipTest(
+                "release tag(s) not published yet: "
+                + ", ".join(unpublished)
+                + "; their documented asset URLs are checked once the release "
+                "is published"
             )
 
 
@@ -1012,6 +1106,92 @@ class DocumentedReleaseAssetGetHelpersTest(unittest.TestCase):
         self.assertEqual(successes, 0)
         self.assertEqual(failures, [])
         self.assertEqual(len(offline), 1)
+
+    def test_release_tag_from_asset_url(self) -> None:
+        cases = (
+            (
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v2.0/VERSION.json",
+                "v2.0",
+            ),
+            (
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v1.5/DayZ_MCP-v1.5-addon.zip",
+                "v1.5",
+            ),
+            (
+                "https://github.com/willy92wins/dayz-mcp/releases/tag/v2.0",
+                None,
+            ),
+            (
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v2.0/",
+                None,
+            ),
+        )
+        for url, expected in cases:
+            with self.subTest(url=url):
+                self.assertEqual(release_tag_from_asset_url(url), expected)
+
+    def test_classify_release_tag_page(self) -> None:
+        import urllib.error
+
+        def http_error(code: int) -> urllib.error.HTTPError:
+            return urllib.error.HTTPError(
+                url="https://example.invalid/tag", code=code, msg="x", hdrs=None, fp=None
+            )
+
+        cases = (
+            (200, None, "published"),
+            (404, None, "missing"),
+            (None, http_error(404), "missing"),
+            (None, http_error(403), "unknown"),
+            (None, urllib.error.URLError("name or service not known"), "offline"),
+            (503, None, "unknown"),
+        )
+        for status, error, expected in cases:
+            with self.subTest(status=status, error=error):
+                self.assertEqual(classify_release_tag_page(status, error), expected)
+                if isinstance(error, urllib.error.HTTPError):
+                    error.close()
+
+    def test_unpublished_tag_does_not_hide_a_failure_of_a_published_tag(self) -> None:
+        found = [
+            (
+                "llms-install.md",
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v2.0/VERSION.json",
+            ),
+            (
+                "QUICKSTART.md",
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v1.6/VERSION.json",
+            ),
+        ]
+        to_check, unpublished = partition_urls_by_tag_status(
+            found, {"v2.0": "missing", "v1.6": "published"}
+        )
+        self.assertEqual(unpublished, ["v2.0"])
+        self.assertEqual(to_check, [found[1]])
+        _successes, failures, _offline = summarize_release_asset_gets(
+            [("QUICKSTART.md", found[1][1], 404, None)]
+        )
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(unpublished, ["v2.0"])
+
+    def test_unknown_tag_status_keeps_its_assets_in_the_check(self) -> None:
+        found = [
+            (
+                "llms-install.md",
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v2.0/VERSION.json",
+            )
+        ]
+        to_check, unpublished = partition_urls_by_tag_status(
+            found, {"v2.0": "unknown"}
+        )
+        self.assertEqual(unpublished, [])
+        self.assertEqual(to_check, found)
 
 
 class UpdatingFromEarlierVersionDocsTest(unittest.TestCase):
