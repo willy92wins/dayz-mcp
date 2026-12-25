@@ -43,6 +43,7 @@ from dayz_mcp.child_environment import whitelisted_child_environment
 from dayz_mcp.input_activity import InputAttributor, InputSample
 from dayz_mcp.instance_fence import BindingPrepareError, format_creation_time_utc
 from dayz_mcp.native_process_guard import identity_hashes
+from dayz_mcp.peer_liveness import peer_is_live
 from dayz_mcp.steam_launch_guard import Preparation
 from dayz_mcp.steam_prepare_supervisor import SteamPreparationGate
 from dayz_mcp.runtime_state import RuntimePaths, atomic_write_bytes, atomic_write_json
@@ -68,6 +69,9 @@ _IDLE_GUARD: contextvars.ContextVar[Mapping[str, object] | None] = contextvars.C
 _CLOSE_ROLE_NAMES = frozenset({"client", "server"})
 # inbox 7417: CrashReporter.exe is a child of server/client/offline only.
 _CRASH_REPORTER_PARENT_ROLES = frozenset({"server", "client", "offline"})
+# bridge_status judges a peer's own process only in these run states: a
+# STARTING or STOPPING run is a transition, not a death.
+_BRIDGE_PROCESS_RUN_STATES = frozenset({"RUNNING", "RUNNING_IDLE"})
 
 
 @contextmanager
@@ -2719,6 +2723,76 @@ RetailProbe = Callable[[], dict[str, object]]
 Launcher = Callable[[list[str], str, str], object]
 RecoveryFaultArm = Callable[[RunRecord, str], object]
 _T = TypeVar("_T")
+
+# A peer that is not polling is explained by the run's process of its role
+# (bridge_status `process`).  An offline run's process covers both peers.
+def _registered_process_state(
+    record: ProcessRecord, fns: "stuck_box.StuckWin32Fns"
+) -> tuple[str, str] | None:
+    """('present', '') | ('gone', reason) for one registered pid; None unreadable.
+
+    The identity is pid and creation time: a pid owned now by a process
+    created at another time is a gone process, never this one.  A pid that
+    cannot be opened but is still alive (access denied) is unreadable, not
+    gone.
+    """
+    try:
+        ident = stuck_box.read_process_identity(record.pid, fns)
+    except Exception:
+        return None
+    if ident is None:
+        try:
+            alive = bool(fns.process_alive(record.pid))
+        except Exception:
+            return None
+        return None if alive else ("gone", "process_not_found")
+    if stuck_box.same_creation_time(ident.get("create_time"), record.creation_time_utc):
+        return ("present", "")
+    return ("gone", "process_identity_mismatch")
+
+
+def _role_profiles_folder(run: RunRecord, role: str) -> str | None:
+    """The run's profile folder of one role: its own, or the same leaf on the other side."""
+    folder, sibling = ProcessLifecycle._run_profiles_folders(run)
+    if folder is None or sibling is None:
+        return None
+    wanted = "_client" if role in {"client", "offline"} else "_server"
+    for candidate in (folder, sibling):
+        try:
+            parent = Path(candidate).parent.name.casefold()
+        except (OSError, ValueError):
+            continue
+        if parent == wanted:
+            return candidate
+    return None
+
+
+def attach_peer_process_fields(
+    payload: dict[str, object], lifecycle: object | None
+) -> None:
+    """Add the bridge_status `process` field to every peer that is not polling.
+
+    Additive: a peer that polls is not looked at, and an unknown state or an
+    error leaves the payload exactly as it was.  A run whose server is on
+    another machine has no server process here, so only the client's is read.
+    Never raises: /status carries the daemon's health.
+    """
+    reader = getattr(lifecycle, "bridge_peer_process", None)
+    if lifecycle is None or not callable(reader) or not isinstance(payload, dict):
+        return
+    peers = ("client",) if payload.get("remote_server") is True else ("server", "client")
+    for peer in peers:
+        block = payload.get(f"{peer}_peer")
+        if not isinstance(block, dict):
+            continue
+        try:
+            if peer_is_live(block):
+                continue
+            field = reader(peer)
+        except Exception:
+            continue
+        if isinstance(field, dict) and field:
+            block["process"] = dict(field)
 
 
 class ProcessLifecycle:
@@ -12770,6 +12844,120 @@ class ProcessLifecycle:
             tagged.append(item)
         return tuple(tagged)
 
+    def bridge_peer_process(self, peer: str) -> dict[str, object] | None:
+        """The bridge_status `process` field of one peer role, or None.
+
+        Called only when that peer is not polling.  Takes no _operation_lock:
+        publishing /status never waits for a launch, a stop or a game poll.
+        None means the field says nothing: no Win32 scan, a role the run
+        never started, a run that is not RUNNING or RUNNING_IDLE, a healthy
+        process, a dialog-less hang, or a state that cannot be read.
+        """
+        if peer not in {"server", "client"}:
+            return None
+        fns = self._stuck_fns()
+        if not isinstance(fns, stuck_box.StuckWin32Fns):
+            return None
+        try:
+            runs = list(self.manifest.list_runs())
+        except Exception:
+            return None
+        for run in runs:
+            if getattr(run, "state", None) not in _BRIDGE_PROCESS_RUN_STATES:
+                continue
+            for record in getattr(run, "processes", None) or ():
+                if record.role != peer and record.role != "offline":
+                    continue
+                try:
+                    field = self._bridge_role_process(run, record, fns)
+                except Exception:
+                    field = None
+                if field is not None:
+                    return field
+        return None
+
+    def _bridge_role_process(
+        self,
+        run: RunRecord,
+        record: ProcessRecord,
+        fns: "stuck_box.StuckWin32Fns",
+    ) -> dict[str, object] | None:
+        """The `process` field for one registered process, or None."""
+        liveness = _registered_process_state(record, fns)
+        if liveness is None:
+            return None
+        kind, detail = liveness
+        if kind == "gone":
+            field: dict[str, object] = {
+                "state": stuck_box.PROCESS_GONE_STATE,
+                "reason": detail,
+            }
+            self._attach_hint_and_dump(field, run, record, dump=True)
+            return field
+        result = stuck_box.detect_stuck(
+            [
+                {
+                    "pid": record.pid,
+                    "owner": "managed",
+                    "run_id": run.run_id,
+                    "create_time": record.creation_time_utc,
+                }
+            ],
+            child_rows=self._stuck_child_rows() or (),
+            fns=fns,
+        )
+        if not isinstance(result, dict) or result.get("known") is not True:
+            return None
+        rows = result.get("stuck")
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if not isinstance(row, dict) or row.get("pid") != record.pid:
+                continue
+            reason = row.get("reason")
+            if reason in stuck_box.PEER_STUCK_REASONS:
+                state = stuck_box.PROCESS_STUCK_STATE
+            elif reason == stuck_box.DIALOG_REASON:
+                state = stuck_box.PROCESS_DIALOG_STATE
+            else:
+                # not_responding is not published here: a client that loads
+                # its map does not pump messages for tens of seconds.
+                continue
+            field = {"state": state, "reason": str(reason)}
+            for key in ("title", "text"):
+                value = row.get(key)
+                if isinstance(value, str) and value:
+                    field[key] = value
+            self._attach_hint_and_dump(
+                field, run, record, dump=state == stuck_box.PROCESS_STUCK_STATE
+            )
+            return field
+        return None
+
+    def _attach_hint_and_dump(
+        self,
+        field: dict[str, object],
+        run: RunRecord,
+        record: ProcessRecord,
+        *,
+        dump: bool,
+    ) -> None:
+        hint = stuck_box.managed_run_hint(run.run_id, field.get("reason"))
+        if hint:
+            field["hint"] = hint
+        if not dump:
+            return
+        folder = _role_profiles_folder(run, record.role)
+        since = stuck_box.creation_epoch(record.creation_time_utc)
+        if folder is None or since is None:
+            return
+        try:
+            name = stuck_box.newest_error_dump_name(folder, since)
+        except Exception:
+            name = None
+        if name:
+            field["error_dump"] = name
+
     def _run_is_leased(self, row: Mapping[str, object]) -> bool:
         """Whether a managed row's run holds the active lease right now.
 
@@ -13330,6 +13518,7 @@ class ProcessLifecycle:
         probes = self._probes_for_snapshot(snapshot, use_cache=now is None)
         derived = _derive_box(snapshot, probes)
         derived["stuck"] = self._observe_stuck(derived.get("stuck"), clock)
+        self._annotate_dead_roles(derived)
         with self._stuck_lock:
             derived["stuck_closed"] = [dict(item) for item in self._stuck_closed]
         with self._activity_lock:
@@ -13345,6 +13534,44 @@ class ProcessLifecycle:
                     if isinstance(row, dict) and row.get("run_id") in pending:
                         row["use_reason"] = ADOPTION_REVERT_PENDING
         return derived
+
+    def _annotate_dead_roles(self, box: dict[str, object]) -> None:
+        """Name on each run row the roles whose registered process is gone.
+
+        Additive: only when that list is not empty.  Same rule as the
+        bridge_status process field: only a RUNNING or RUNNING_IDLE run, only
+        a pid with its creation time, and a state that cannot be read names
+        nothing.
+        """
+        rows = box.get("runs")
+        if not isinstance(rows, list) or not rows:
+            return
+        fns = self._stuck_fns()
+        if not isinstance(fns, stuck_box.StuckWin32Fns):
+            return
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if row.get("state") not in _BRIDGE_PROCESS_RUN_STATES:
+                continue
+            try:
+                run = self.manifest.get(row.get("run_id"))
+            except Exception:
+                run = None
+            if run is None:
+                continue
+            dead: list[str] = []
+            for record in getattr(run, "processes", None) or ():
+                try:
+                    liveness = _registered_process_state(record, fns)
+                except Exception:
+                    liveness = None
+                if liveness is None or liveness[0] != "gone":
+                    continue
+                if record.role not in dead:
+                    dead.append(record.role)
+            if dead:
+                row["dead_roles"] = dead
 
     def _take_box_snapshot(self, clock: float) -> _BoxSnapshot:
         # The seal must be a lower bound of the data it certifies.
