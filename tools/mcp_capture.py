@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -1690,6 +1691,15 @@ def _destination_dir(path: str) -> str:
     return os.path.dirname(os.path.abspath(path))
 
 
+def _new_staging_dir(dest_dir: str) -> str:
+    path = os.path.join(dest_dir, f"mcp_capture_frames_{secrets.token_hex(8)}")
+    # os.mkdir without a mode inherits dest_dir's ACL. tempfile.mkdtemp on
+    # Windows sets a private one (SYSTEM, Administrators, owner) that
+    # os.replace carries into the published frame, hiding it from other accounts.
+    os.mkdir(path)
+    return path
+
+
 def _publish_staged_frame(
     source: str, destination: str, staging_by_dir: dict[str, str]
 ) -> None:
@@ -1715,9 +1725,7 @@ def _publish_staged_frame(
             raise
         dest_staging = staging_by_dir.get(dest_dir)
         if dest_staging is None:
-            dest_staging = tempfile.mkdtemp(
-                prefix="mcp_capture_frames_", dir=dest_dir
-            )
+            dest_staging = _new_staging_dir(dest_dir)
             staging_by_dir[dest_dir] = dest_staging
         staged_copy = os.path.join(
             dest_staging, f"publish_{os.path.basename(source_abs)}"
@@ -1820,9 +1828,7 @@ def _run_window_captures(output_paths: list[str], process_name: str, timeout_s: 
                 for destination in output_paths:
                     dest_dir = _destination_dir(destination)
                     if dest_dir not in staging_by_dir:
-                        staging_by_dir[dest_dir] = tempfile.mkdtemp(
-                            prefix="mcp_capture_frames_", dir=dest_dir
-                        )
+                        staging_by_dir[dest_dir] = _new_staging_dir(dest_dir)
             except OSError:
                 for created_dir in staging_by_dir.values():
                     shutil.rmtree(created_dir, ignore_errors=True)
