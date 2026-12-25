@@ -753,6 +753,18 @@ def _supervise_worker(
     cancel_signal: threading.Event,
     output_sink: Callable[[str, bytes], None] | None,
 ) -> int:
+    send = output_sink
+    if output_sink is not None:
+        output_lock = threading.Lock()
+        target_sink = output_sink
+
+        # stderr is emitted by the drain thread while this thread reports
+        # AddonBuilder failures; the sink behind the relay is not reentrant.
+        def _send(channel: str, chunk: bytes) -> None:
+            with output_lock:
+                target_sink(channel, chunk)
+
+        send = _send
     cancel_read, cancel_write = os.pipe()
     worker: subprocess.Popen[bytes] | None = None
     stderr_thread: threading.Thread | None = None
@@ -775,8 +787,8 @@ def _supervise_worker(
         def drain_stderr() -> None:
             kept = 0
             for chunk in iter(lambda: stderr_stream.read1(4096), b""):
-                if output_sink is not None and kept < 65_536:
-                    output_sink("stderr", chunk[: 65_536 - kept])
+                if send is not None and kept < 65_536:
+                    send("stderr", chunk[: 65_536 - kept])
                     kept += len(chunk)
 
         stderr_thread = threading.Thread(target=drain_stderr, name="dayz-linux-worker-stderr", daemon=True)
@@ -838,7 +850,7 @@ def _supervise_worker(
                         response = run_addon_builder_holding_byte1(
                             addon_payload,
                             cancelled=cancel_signal.is_set,
-                            output_sink=output_sink,
+                            output_sink=send,
                             secrets=build_secrets,
                         )
             except Exception:
@@ -860,8 +872,8 @@ def _supervise_worker(
             code = 1
         if terminal is None or not terminal:
             return code if code else 1
-        if output_sink is not None:
-            output_sink("stdout", terminal)
+        if send is not None:
+            send("stdout", terminal)
         return code
     finally:
         if worker is not None and worker.poll() is None:
