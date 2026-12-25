@@ -751,7 +751,7 @@ On those builds the addon also registers `PluginConfigDebugProfile`, which vanil
 These mailbox tools work with no game and no daemon.
 
 1. `pipeline_inbox(limit=20)` — see whether the item is already filed. Optional `kind` filter; `include_resolved=false` by default.
-2. `pipeline_feedback(kind="bug", title="...", body="...", project="")` — `kind` is `bug`, `request`, `finding`, or `tool_contribution`. `title` ≤ 120 characters; `body` ≤ 8000. Body template: `tool / args / error / repro`. Returns `id` `fb-YYYYMMDD-HHMMSS-hex4`. Over-length or an invalid `kind` fails with `bad_args` (the field is not named).
+2. `pipeline_feedback(kind="bug", title="...", body="...", project="")` — `kind` is `bug`, `request`, `finding`, or `tool_contribution`. `title` ≤ 120 characters; `body` ≤ 8000. Body template: `tool / args / error / repro`. Returns `id` `fb-YYYYMMDD-HHMMSS-hex4`. Over-length or an invalid `kind` fails with `bad_args` (the field is not named). The inbox stays on this PC only and is sent to nobody; a dayz-mcp bug worth telling its authors about goes, if the person wants, to https://github.com/willy92wins/dayz-mcp/issues, and the agent does not open it on its own.
 3. `pipeline_resolve(feedback_id, resolution)` to triage (append-only; nothing is deleted).
 
 ## Host vsock failure: official stdio plan B

@@ -129,6 +129,8 @@ coordination:
 `vehicle_prepare_fixture`, `vehicle_telemetry`, `vehicle_trace`,
 `wait_for`, `weapon_aim`, `weapon_fire`, `weapon_load`, `weapon_raise`, `weapon_sights`, `weapon_state`, `world_spawn`, `world_time_get`, `world_time_set`, `world_weather_set`.
 
+`pipeline_feedback` stays on this PC only and is sent to nobody; a dayz-mcp bug worth telling its authors about goes, if the person wants, to https://github.com/willy92wins/dayz-mcp/issues, and the agent does not open it on its own.
+
 Several agent sessions can share one running game through a single daemon that
 owns the port and hands out leases. The full surface, the transport and the
 security model are in [`dayz-mcp-architecture.md`](../dayz-mcp-architecture.md);

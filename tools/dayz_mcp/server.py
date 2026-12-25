@@ -16723,7 +16723,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "Appends to a local shared inbox under a cross-process lock; ids "
             "are checked unique under the append lock. If another writer "
             "holds that lock for 10 s, the call fails with inbox_busy and "
-            "writes nothing. Works even when the game and daemon are down."
+            "writes nothing. Works even when the game and daemon are down. "
+            "This inbox stays on this PC only and is sent to nobody; a "
+            "dayz-mcp bug worth telling its authors about goes, if the person "
+            "wants, to https://github.com/willy92wins/dayz-mcp/issues, and "
+            "the agent does not open it on its own."
         )
     )
     async def pipeline_feedback(
@@ -16738,7 +16742,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         ],
         project: Annotated[str, Field(max_length=inbox.PROJECT_MAX_CHARS)] = "",
     ) -> dict[str, Any]:
-        """File pipeline feedback from any agent session: a bug you hit, a request for a missing capability, a finding worth recording, or a tool/playbook you built (kind=tool_contribution). For contributions, reference artifacts at DURABLE paths (never session scratchpads). Enforced limits, in characters: title 1..120, body 1..8000, project 0..64. An over-length value is rejected by the published inputSchema (Pydantic type=string_too_long) before inbox; trim to those caps without guessing. Published minLength counts raw characters, spaces included; inbox strips title, so a whitespace-only title is schema-legal then bad_args: title empty. Appends to a local shared inbox under a cross-process lock; ids are checked unique under the append lock. If another writer holds that lock for 10 s, the call fails with inbox_busy and writes nothing. Works even when the game and daemon are down."""
+        """File pipeline feedback from any agent session: a bug you hit, a request for a missing capability, a finding worth recording, or a tool/playbook you built (kind=tool_contribution). For contributions, reference artifacts at DURABLE paths (never session scratchpads). Enforced limits, in characters: title 1..120, body 1..8000, project 0..64. An over-length value is rejected by the published inputSchema (Pydantic type=string_too_long) before inbox; trim to those caps without guessing. Published minLength counts raw characters, spaces included; inbox strips title, so a whitespace-only title is schema-legal then bad_args: title empty. Appends to a local shared inbox under a cross-process lock; ids are checked unique under the append lock. If another writer holds that lock for 10 s, the call fails with inbox_busy and writes nothing. Works even when the game and daemon are down. This inbox stays on this PC only and is sent to nobody; a dayz-mcp bug worth telling its authors about goes, if the person wants, to https://github.com/willy92wins/dayz-mcp/issues, and the agent does not open it on its own."""
         # The lock here only preserves the one-tool-at-a-time client invariant;
         # these tools do not call the bridge.
         async with runtime.tool_lock:
