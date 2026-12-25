@@ -1456,6 +1456,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "storage_recovery_reason",
                 "session_idle_s",
                 "display_timeout_s",
+                "lid_closed",
                 "server_boot",
                 "client_exit",
                 "build_completed",
@@ -1621,6 +1622,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "storage_recovery_reason",
                 "session_idle_s",
                 "display_timeout_s",
+                "lid_closed",
                 "server_boot",
                 "client_exit",
                 "build_completed",
@@ -1717,6 +1719,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "storage_recovery_reason",
                 "session_idle_s",
                 "display_timeout_s",
+                "lid_closed",
                 "server_boot",
                 "client_exit",
                 "build_completed",
@@ -1803,6 +1806,7 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 "storage_recovery_reason",
                 "session_idle_s",
                 "display_timeout_s",
+                "lid_closed",
                 "server_boot",
                 "client_exit",
                 "build_completed",
@@ -1908,7 +1912,13 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["status"], "succeeded")
 
     async def test_preflight_client_reattach_preserves_requested_run_id(self) -> None:
-        policy = _policy()
+        import tempfile
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        # The preflight checks the client's profile folder exists.
+        os.makedirs(os.path.join(temporary.name, "_client", "profiles"))
+        policy = _policy(dev_root=temporary.name)
         runtime = _Runtime()
 
         async def launch(raw_request: bytes, **kwargs: object) -> int:
@@ -4831,6 +4841,343 @@ class DayzTestServerBootTest(unittest.IsolatedAsyncioTestCase):
                 "missing_files": None,
             },
         )
+
+
+class _StopSettleClock:
+    """The clock of the stop settle wait, driven by the test: sleep moves it."""
+
+    def __init__(self) -> None:
+        self.now_s = 0.0
+        self.sleeps: list[float] = []
+
+    def now(self) -> float:
+        return self.now_s
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now_s += seconds
+
+
+class _StopTime:
+    """dayz_test_tool's time module, with the stop clock as its monotonic."""
+
+    def __init__(self, now) -> None:
+        self.monotonic = now
+
+    def __getattr__(self, name: str):
+        import time
+
+        return getattr(time, name)
+
+
+class StopSettleWaitTest(unittest.IsolatedAsyncioTestCase):
+    """run_stop_failed over a row that still names processes: the stop reads
+    the row again every 2 s, for at most 90 s, before answering."""
+
+    _PENDING: list[dict[str, object]] = [{"pid": 76216, "role": "client"}]
+    _BLOCKED = {
+        "reason": "manual_cleanup_required",
+        "processes": [{"pid": 160000, "profiles": "_server"}],
+    }
+
+    def setUp(self) -> None:
+        no_server_boot_wait(self)
+        self.clock = _StopSettleClock()
+        for name, value in (
+            ("_stop_settle_clock", self.clock.now),
+            ("_stop_settle_sleep", self.clock.sleep),
+        ):
+            patcher = patch.object(dayz_test_tool, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.policy = _policy(
+            mod="StorageMod",
+            dev_root=r"C:\Tools\LFV_D2_Executor",
+            default_source=r"C:\Tools\LFV_D2_Executor\staged-source\StorageMod",
+            default_base_mods=("@CF",),
+        )
+        self.progress: list[tuple[str, str | None]] = []
+
+    def _row(
+        self,
+        state: str,
+        processes: list[dict[str, object]] | None = None,
+        retire_blocked: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        row: dict[str, object] = {
+            "run_id": RUN_ID,
+            "state": state,
+            "mod": "@StorageMod",
+            "profiles": r"C:\Tools\LFV_D2_Executor\_server\profiles",
+            "processes": list(processes or []),
+        }
+        if retire_blocked is not None:
+            row["retire_blocked"] = retire_blocked
+        return row
+
+    def _runtime(self, readings: list[object]) -> _Runtime:
+        runtime = _Runtime()
+        answers = list(readings)
+
+        async def lifecycle_status() -> dict[str, object]:
+            runtime.lifecycle_calls += 1
+            if not answers:
+                raise AssertionError("the stop read the status one time too many")
+            answer = answers.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer  # type: ignore[return-value]
+
+        runtime.lifecycle_status = lifecycle_status  # type: ignore[method-assign]
+        return runtime
+
+    async def _stop(self, runtime: _Runtime) -> dict[str, object]:
+        async def launch(_raw_request: bytes, **kwargs: object) -> int:
+            kwargs["output_sink"](
+                "stdout",
+                _terminal(
+                    {
+                        "cleanup_degraded": True,
+                        "error_code": "run_stop_failed",
+                        "exit_code": 2,
+                        "ok": False,
+                        "run_id": RUN_ID,
+                    }
+                ),
+            )
+            return 2
+
+        async def report(stage: str, message: str | None) -> None:
+            self.progress.append((stage, message))
+
+        with patch.object(
+            dayz_test_tool, "open_approved_launcher", return_value=_Opened()
+        ), patch.object(
+            dayz_test_tool.secure_launcher,
+            "load_verified_bundle",
+            return_value=_Bundle(_sealed(self.policy)),
+        ), patch.object(
+            dayz_test_tool.secure_launcher,
+            "execute_secure_launcher_request",
+            side_effect=launch,
+        ):
+            result = await dayz_test_tool.execute_dayz_test_stop(
+                runtime, RUN_ID, progress_cb=report
+            )
+        assert result is not None
+        return result
+
+    async def test_the_row_settling_at_the_third_read_is_the_success_of_today(
+        self,
+    ) -> None:
+        runtime = self._runtime(
+            [
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                {"runs": [self._row("UNRECONCILED", self._PENDING)]},
+                {"runs": [self._row("EXITED")]},
+            ]
+        )
+
+        result = await self._stop(runtime)
+
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["phase"], "completed")
+        self.assertIsNone(result["error_code"])
+        self.assertIs(result["cleanup_degraded"], False)
+        self.assertEqual(result["run_id"], RUN_ID)
+        self.assertEqual(result["stop_method"], "forced_kill")
+        self.assertIs(result["exit_metrics_valid"], False)
+        self.assertEqual(self.clock.sleeps, [2.0, 2.0])
+        self.assertEqual(runtime.lifecycle_calls, 4)
+        waits = [item for item in self.progress if item[0] == "stopping"]
+        self.assertEqual(len(waits), 2)
+        self.assertTrue(all(message for _, message in waits))
+
+    async def test_a_run_that_never_settles_keeps_run_stop_failed_with_a_reason(
+        self,
+    ) -> None:
+        pending = self._row("RUNNING_IDLE", self._PENDING)
+        runtime = self._runtime(
+            [{"runs": [pending]}] + [{"runs": [pending]}] * 100
+        )
+
+        result = await self._stop(runtime)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error_code"], "run_stop_failed")
+        self.assertIs(result["cleanup_degraded"], True)
+        self.assertEqual(result["run_id"], RUN_ID)
+        self.assertEqual(self.clock.sleeps, [2.0] * 45)
+        self.assertEqual(self.clock.now(), 90.0)
+        remediation = str(result["remediation"])
+        self.assertIn("order to end", remediation)
+        self.assertIn("session_status", remediation)
+        self.assertIn("retires", remediation)
+        self.assertNotIn("close", remediation.lower())
+        waits = [item for item in self.progress if item[0] == "stopping"]
+        self.assertEqual(len(waits), 45)
+
+    async def test_a_last_read_that_fails_at_the_deadline_keeps_the_remediation(
+        self,
+    ) -> None:
+        pending = self._row("RUNNING_IDLE", self._PENDING)
+        runtime = self._runtime(
+            [{"runs": [pending]}] * 45
+            + [RuntimeError("status unavailable")]
+        )
+
+        result = await self._stop(runtime)
+
+        self.assertEqual(
+            (result["status"], result["error_code"]),
+            ("failed", "run_stop_failed"),
+        )
+        self.assertEqual(self.clock.now(), 90.0)
+        self.assertEqual(result["remediation"], dayz_test_tool._STOP_SETTLE_REMEDIATION)
+        self.assertIn("order to end", str(result["remediation"]))
+
+    async def test_the_answer_counts_the_wait_it_spent(self) -> None:
+        runtime = self._runtime(
+            [
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                {"runs": [self._row("UNRECONCILED", self._PENDING)]},
+                {"runs": [self._row("EXITED")]},
+            ]
+        )
+
+        with patch.object(dayz_test_tool, "time", _StopTime(self.clock.now)):
+            result = await self._stop(runtime)
+
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(self.clock.now(), 4.0)
+        self.assertEqual(result["elapsed_s"], 4.0)
+
+    async def test_a_row_that_disappears_is_the_success_of_today(self) -> None:
+        runtime = self._runtime(
+            [
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                {"runs": []},
+            ]
+        )
+
+        result = await self._stop(runtime)
+
+        self.assertEqual(result["status"], "succeeded")
+        self.assertIsNone(result["error_code"])
+        self.assertIs(result["cleanup_degraded"], False)
+        self.assertEqual(self.clock.sleeps, [2.0])
+
+    async def test_a_read_that_fails_in_the_middle_keeps_waiting(self) -> None:
+        runtime = self._runtime(
+            [
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                RuntimeError("status unavailable"),
+                {"runs": [self._row("UNRECONCILED", [])]},
+            ]
+        )
+
+        result = await self._stop(runtime)
+
+        self.assertEqual(result["status"], "succeeded")
+        self.assertIsNone(result["error_code"])
+        # The read that failed in the middle is not a stop and not the end
+        # of the wait: the next read settles it.
+        self.assertEqual(self.clock.sleeps, [2.0, 2.0])
+        self.assertEqual(runtime.lifecycle_calls, 4)
+
+    async def test_a_dayz_nobody_accounts_for_answers_as_today_without_waiting(
+        self,
+    ) -> None:
+        runtime = self._runtime(
+            [
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                {
+                    "runs": [
+                        self._row(
+                            "UNRECONCILED", self._PENDING, retire_blocked=self._BLOCKED
+                        )
+                    ]
+                },
+            ]
+        )
+
+        result = await self._stop(runtime)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error_code"], "run_stop_failed")
+        self.assertEqual(result["reason"], "manual_cleanup_required")
+        remediation = str(result["remediation"])
+        self.assertIn("PID 160000", remediation)
+        self.assertIn("already dead", remediation)
+        self.assertEqual(self.clock.sleeps, [])
+        self.assertEqual(runtime.lifecycle_calls, 2)
+        self.assertEqual(
+            [item for item in self.progress if item[0] == "stopping"], []
+        )
+
+    async def test_a_row_without_processes_answers_as_today_without_waiting(
+        self,
+    ) -> None:
+        runtime = self._runtime(
+            [
+                {"runs": [self._row("RUNNING_IDLE", [])]},
+                {"runs": [self._row("RUNNING_IDLE", [])]},
+            ]
+        )
+
+        result = await self._stop(runtime)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error_code"], "run_stop_failed")
+        self.assertIsNone(result["remediation"])
+        self.assertEqual(self.clock.sleeps, [])
+        self.assertEqual(runtime.lifecycle_calls, 2)
+
+    async def test_a_first_read_that_fails_still_waits_for_the_row_to_end(
+        self,
+    ) -> None:
+        # A read that failed leaves no row; the row may still name processes,
+        # so the wait is entered and the row ends on a later read.
+        runtime = self._runtime(
+            [
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                RuntimeError("status unavailable"),
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                {"runs": [self._row("EXITED")]},
+            ]
+        )
+
+        result = await self._stop(runtime)
+
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["phase"], "completed")
+        self.assertIsNone(result["error_code"])
+        self.assertIs(result["cleanup_degraded"], False)
+        self.assertEqual(self.clock.sleeps, [2.0, 2.0])
+        self.assertEqual(runtime.lifecycle_calls, 4)
+
+    async def test_reads_that_all_fail_keep_the_failed_stop_with_the_remediation(
+        self,
+    ) -> None:
+        runtime = self._runtime(
+            [{"runs": [self._row("RUNNING_IDLE", self._PENDING)]}]
+            + [RuntimeError("status unavailable")] * 50
+        )
+
+        result = await self._stop(runtime)
+
+        self.assertEqual(
+            (result["status"], result["error_code"]),
+            ("failed", "run_stop_failed"),
+        )
+        self.assertIs(result["cleanup_degraded"], True)
+        self.assertEqual(self.clock.sleeps, [2.0] * 45)
+        self.assertEqual(self.clock.now(), 90.0)
+        self.assertEqual(result["remediation"], dayz_test_tool._STOP_SETTLE_REMEDIATION)
 
 
 class BadModAuthorityRemedyTest(unittest.IsolatedAsyncioTestCase):

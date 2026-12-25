@@ -19,6 +19,43 @@ An agent that can call these can iterate on a mod the way it iterates on code:
 change, build, run, measure, fix — the way this repo itself was developed and
 gated.
 
+## When a run's process is stuck or gone
+
+`bridge_status` explains a peer that is not polling with one additive field on
+that peer, `process` (`server_peer.process`, `client_peer.process`):
+
+- `state: "stuck"`: the run's process of that role sits on a terminal engine
+  error, `reason: "engine_dialog"` (with its `title` and `text`, for example
+  `Out of memory (requested 1039 KB). footprint ...`) or `reason:
+  "crash_reporter"` (a `CrashReporter.exe` child of it). An `Out of memory` box
+  counts as a terminal engine dialog.
+- `state: "gone"`: the run registered that role with a pid and a creation
+  time, the run is `RUNNING` or `RUNNING_IDLE`, and that exact process no
+  longer exists (`reason: "process_not_found"`, or `"process_identity_mismatch"`
+  when the pid now belongs to a process created at another time).
+- `state: "dialog"`: a window without a terminal marker (`reason: "dialog"`),
+  published with its `title` and `text`; it changes nothing else.
+- `hint` is the next call, `call dayz_test_stop(run_id=...)`.
+- `error_dump`: when the state is `stuck` or `gone`, the file name of the
+  newest `ErrorMessage_*.mdmp` of that role's profile folder that is not older
+  than the start of the process; absent when there is none.
+
+`not_responding` is not published there: a client that loads its map does not
+pump messages for tens of seconds. A peer that polls, a role the run never
+started, a run in `STARTING` or `STOPPING`, and a state that cannot be read
+leave the answer as before; with `remote_server` only the client is looked at.
+
+`ready.reason` then reads `server_process_stuck`, `server_process_gone`,
+`client_process_stuck` or `client_process_gone` in place of
+`binding_not_ready`, `server_poll_stale` or `client_not_polling`. A `wait_for`
+of `players_at_least`, `players_at_most` or `entity_state` reads the server,
+so only the two server reasons end it, at its first probe and with the
+window's text and the `hint` after the reason; look for a dead client in
+`bridge_status`. `session_status` names on the row of a run, in
+`box.runs[].dead_roles` (only when it is not empty), the roles whose
+registered process is gone. Nothing is closed by itself: a managed run is
+still stopped with `dayz_test_stop(run_id=...)`.
+
 **Godmode is off by default** (SUPUESTO D1, option a, not confirmed). Players
 take vanilla damage in every run that loads DayZ_MCP, unless the run is a
 harness test run whose MCP bridge config says `profile=test`: there each player
@@ -32,7 +69,9 @@ and `player_heal` heals a player at once without moving it.
 For a custom terrain, `dayz_test_run(project, mode="server", navmesh_data_server=True, …)`
 starts the managed server with `-startNavmeshDataServer` for DayZ Tools
 NavMeshGenerator. The option defaults to false and rejects other modes and
-`pack_only`; `preflight` only validates. Connect the generator and save its
+`pack_only`; `preflight` only validates. Every `dayz_test_run` call without
+`preflight=true` opens DayZ, also with `build=true` and `pack_only=true`, and
+`pack_only` only skips binarization. Connect the generator and save its
 `.nm` separately: launcher readiness does not certify a generator connection or
 a usable navmesh. Stop this run with `dayz_test_stop(run_id)` as usual.
 
@@ -126,6 +165,8 @@ coordination:
 `ui_set_text`, `ui_tree`, `vehicle_control`, `vehicle_door`, `vehicle_enter`,
 `vehicle_prepare_fixture`, `vehicle_telemetry`, `vehicle_trace`,
 `wait_for`, `weapon_aim`, `weapon_fire`, `weapon_load`, `weapon_raise`, `weapon_sights`, `weapon_state`, `world_spawn`, `world_time_get`, `world_time_set`, `world_weather_set`.
+
+`pipeline_feedback` stays on this PC only and is sent to nobody; a dayz-mcp bug worth telling its authors about goes, if the person wants, to https://github.com/willy92wins/dayz-mcp/issues, and the agent does not open it on its own.
 
 Several agent sessions can share one running game through a single daemon that
 owns the port and hands out leases. The full surface, the transport and the

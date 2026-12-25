@@ -43,10 +43,17 @@ class IntegrationDaemon:
         self.config = ServerConfig(
             mode="daemon", key=key, port=port, log_sink=lambda _message: None
         )
+        # The stuck scan reads this host's process table: a hung DayZDiag
+        # elsewhere would put its pid in the status these tests inspect.
+        no_stuck_processes = {"known": True, "processes": []}
         with patch.dict(os.environ, {"LOCALAPPDATA": runtime_root}), patch.object(
             daemon.orphan_guard,
             "snapshot_retail_processes",
             return_value={"known": True, "processes": []},
+        ), patch.object(
+            daemon, "_stuck_candidates_probe", return_value=no_stuck_processes
+        ), patch.object(
+            daemon, "_stuck_children_probe", return_value=no_stuck_processes
         ), patch.object(daemon, "_ensure_identity_migration", return_value=None):
             self.state = daemon.build_server_state(
                 self.config, key, activate_coordination=True
@@ -54,12 +61,13 @@ class IntegrationDaemon:
         bind_both_peers(self.state)
         # P-I10: no owner is written here. Tests that dispatch acquire a
         # real lease and call adopt_run (see SessionE2ETest.adopt_run).
+        self.status_provider = daemon.make_status_provider(self.config, self.state)
         self.httpd = loopback.create_http_server(
             port,
             self.state,
             log_sink=lambda _message: None,
             reclaim_orphans=False,
-            status_provider=daemon.make_status_provider(self.config, self.state),
+            status_provider=self.status_provider,
         )
         self.port = int(self.httpd.server_address[1])
         self.base = f"http://127.0.0.1:{self.port}"
@@ -257,6 +265,12 @@ class SessionE2ETest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         self.fail("condition_not_reached")
 
+    async def wait_peers_ready(self) -> None:
+        # Same verdict the client's world-read gate uses on /status.
+        await self.wait_until(
+            lambda: server.compute_bridge_ready(self.daemon.status_provider())["ready"]
+        )
+
     async def wait_pending_commands(
         self, runtime: server.ClientRuntime, expected: int, timeout: float = 2.0
     ) -> None:
@@ -276,6 +290,7 @@ class SessionE2ETest(unittest.IsolatedAsyncioTestCase):
 
         acquired_a = await runtime_a.session_acquire("A")
         await self.adopt_run(runtime_a, acquired_a["lease_token"])
+        await self.wait_peers_ready()
         read_a, read_b = await asyncio.gather(
             runtime_a.call_bridge("query_player_state", {}, "server", 2.0),
             runtime_b.call_bridge("query_player_state", {}, "server", 2.0),
@@ -485,6 +500,7 @@ class SessionE2ETest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adopted.get("state"), "RUNNING")
         self.assertIs(adopted.get("dispatchable"), True, acquired_a)
 
+        await self.wait_peers_ready()
         read = await runtime_a.call_bridge("camera_get", {}, "client", 2.0)
         self.assertTrue(read["ok"], read)
         mutation = await runtime_a.call_bridge(

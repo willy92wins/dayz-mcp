@@ -61,6 +61,7 @@ from dayz_mcp.idle_warden import (
 from dayz_mcp.process_lifecycle import (
     ProcessLifecycle,
     RunManifestStore,
+    attach_peer_process_fields,
     restart_debt_pairs,
 )
 from dayz_mcp.install_layout import installed_venv_root
@@ -1247,6 +1248,9 @@ def make_status_provider(config: Any, state: ServerState) -> Callable[[], dict]:
             payload["lifecycle"] = core.attach_lifecycle_cpu_signals(
                 state.lifecycle.public_status()
             )
+            # A peer that is not polling may be sitting on an engine error box
+            # or have no process any more: bridge_status says which.
+            attach_peer_process_fields(payload, state.lifecycle)
             dropped = payload["lifecycle"].get("audit_rows_dropped")
             if (
                 isinstance(dropped, int)

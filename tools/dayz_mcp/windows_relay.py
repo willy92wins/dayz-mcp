@@ -544,10 +544,20 @@ def _prepare_addon_request(
     )
 
 
-def _find_addon_builder(environ: dict[str, str] | None = None) -> str | None:
+def _find_addon_builder(
+    environ: dict[str, str] | None = None,
+    game_directories: tuple[str, ...] | list[str] | None = None,
+) -> str | None:
     from dayz_mcp import dayz_tools_paths
 
-    for candidate in dayz_tools_paths.tools_root_candidates(environ):
+    candidates = list(dayz_tools_paths.tools_root_candidates(environ))
+    for game_directory in game_directories or ():
+        if type(game_directory) is not str or not game_directory:
+            continue
+        parent = Path(game_directory).parent
+        if parent.name.casefold() == "common":
+            candidates.append(parent / "DayZ Tools")
+    for candidate in candidates:
         try:
             parts = dayz_tools_paths.resolve_addon_builder_dir(environ, tools_root=candidate)
         except ValueError:
@@ -556,6 +566,23 @@ def _find_addon_builder(environ: dict[str, str] | None = None) -> str | None:
         if exe.is_file():
             return str(exe)
     return None
+
+
+def _bundle_game_directories(bundle: VerifiedWindowsBundle) -> tuple[str, ...]:
+    """The ``game_directory`` of each project in the verified bundle's runtime document."""
+    document = bundle.worker_runtime_document
+    if not isinstance(document, dict):
+        return ()
+    projects = document.get("projects")
+    if not isinstance(projects, list):
+        return ()
+    directories: list[str] = []
+    for project in projects:
+        if isinstance(project, dict):
+            directory = project.get("game_directory")
+            if type(directory) is str and directory:
+                directories.append(directory)
+    return tuple(directories)
 
 
 def _pbo_snapshot(path: Path, *, allow_missing: bool) -> dict[str, object] | None:
@@ -669,9 +696,10 @@ def _run_addon_builder(
     cancel_signal: threading.Event,
     output_sink: Callable[[str, bytes], None] | None,
     secrets: tuple[str, ...] = (),
+    game_directories: tuple[str, ...] = (),
 ) -> bytes:
     try:
-        exe = _find_addon_builder()
+        exe = _find_addon_builder(game_directories=game_directories)
         if exe is None:
             if output_sink is not None:
                 output_sink(
@@ -881,6 +909,7 @@ def _supervise_in_temp(
                                 cancel_signal=cancel_signal,
                                 output_sink=report,
                                 secrets=build_secrets,
+                                game_directories=_bundle_game_directories(bundle),
                             )
                         except Exception:
                             response = _BROKER_FAILURE

@@ -370,7 +370,10 @@ class AddonBuilderLookupTest(unittest.TestCase):
         return expected
 
     def _lookup_with(
-        self, environ: dict[str, str], read: object
+        self,
+        environ: dict[str, str],
+        read: object,
+        game_directories: list[str] | None = None,
     ) -> str | None:
         nowhere = self.root / "not-installed"
         with (
@@ -382,7 +385,9 @@ class AddonBuilderLookupTest(unittest.TestCase):
                 DEFAULT_DAYZ_ROOT=nowhere / "dayz",
             ),
         ):
-            return windows_relay._find_addon_builder(environ)
+            return windows_relay._find_addon_builder(
+                environ, game_directories=game_directories
+            )
 
     def _lookup(self, environ: dict[str, str], registered: Path) -> str | None:
         key = dayz_tools_paths.REGISTRY_TOOLS_KEYS[0]
@@ -460,6 +465,22 @@ class AddonBuilderLookupTest(unittest.TestCase):
             return str(steam) if (hive, subkey, value) == steam_key else None
 
         found = self._lookup_with({dayz_tools_paths.TOOLS_ENV: str(tools)}, read)
+        self.assertIsNotNone(found)
+        self.assertEqual(Path(str(found)), expected)
+
+    def test_a_dayz_in_a_second_library_provides_the_tools_through_its_game_directory(self) -> None:
+        # DayZ and DayZ Tools together in another library, named only by the
+        # bundle's game_directory: no DAYZ_TOOLS_PATH and no registry entry.
+        common = self.root / "library-two" / "steamapps" / "common"
+        dayz = common / "DayZ"
+        dayz.mkdir(parents=True)
+        expected = self._builder(common / "DayZ Tools")
+
+        def read(hive: str, subkey: str, value: str) -> str | None:
+            return None
+
+        self.assertIsNone(self._lookup_with({}, read))
+        found = self._lookup_with({}, read, game_directories=[str(dayz)])
         self.assertIsNotNone(found)
         self.assertEqual(Path(str(found)), expected)
 
@@ -611,6 +632,23 @@ class WindowsRelayTest(unittest.TestCase):
         self.build_temp = self.root / "build" / prefix
         self.build_temp.mkdir(parents=True, exist_ok=True)
 
+    def _install_fake_addon_program(self, tools: Path) -> None:
+        builder = tools / "Bin" / "AddonBuilder"
+        builder.mkdir(parents=True, exist_ok=True)
+        base = Path(sys.base_prefix)
+        dll_name = "python%d%d.dll" % (sys.version_info.major, sys.version_info.minor)
+        shutil.copyfile(
+            base / "python.exe" if (base / "python.exe").is_file() else _base_python(),
+            builder / "AddonBuilder.exe",
+        )
+        shutil.copyfile(base / dll_name, builder / dll_name)
+        for name in ("vcruntime140.dll", "vcruntime140_1.dll"):
+            if (base / name).is_file():
+                shutil.copyfile(base / name, builder / name)
+        (builder / (Path(dll_name).stem + "._pth")).write_text(
+            str(base / "Lib") + "\n" + str(base / "DLLs") + "\n", encoding="utf-8"
+        )
+
     def install_fake_dayz_tools(self, *, with_program: bool = True) -> Path:
         steam = self.root / "steam"
         common = steam / "steamapps" / "common"
@@ -621,18 +659,42 @@ class WindowsRelayTest(unittest.TestCase):
         (common / "DayZ" / "DayZDiag_x64.exe").write_bytes(b"MZ")
         (steam / "steamclient.dll").write_bytes(b"MZ")
         if with_program:
-            base = Path(sys.base_prefix)
-            dll_name = "python%d%d.dll" % (sys.version_info.major, sys.version_info.minor)
-            shutil.copyfile(base / "python.exe" if (base / "python.exe").is_file() else _base_python(), builder / "AddonBuilder.exe")
-            shutil.copyfile(base / dll_name, builder / dll_name)
-            for name in ("vcruntime140.dll", "vcruntime140_1.dll"):
-                if (base / name).is_file():
-                    shutil.copyfile(base / name, builder / name)
-            (builder / (Path(dll_name).stem + "._pth")).write_text(
-                str(base / "Lib") + "\n" + str(base / "DLLs") + "\n", encoding="utf-8"
-            )
+            self._install_fake_addon_program(tools)
         os.environ["DAYZ_TOOLS_PATH"] = str(tools)
         return tools
+
+    def _runtime_document(self, game_directory: Path) -> dict[str, object]:
+        dev_root = self.root / "dev"
+        missions = dev_root / "_server" / "mpmissions"
+        mods_root = self.root / "mods"
+        build_temp_root = self.root / "build"
+        for folder in (
+            missions / "dayzOffline.chernarusplus",
+            missions / "dayzOffline.enoch",
+            missions / "dayzOffline.sakhal",
+            mods_root,
+            build_temp_root,
+        ):
+            folder.mkdir(parents=True, exist_ok=True)
+        return {
+            "format_version": 1,
+            "projects": [
+                {
+                    "build_source_basename": "Test",
+                    "build_temp_root": str(build_temp_root),
+                    "dev_root": str(dev_root),
+                    "diag_executable": str(game_directory / "DayZDiag_x64.exe"),
+                    "game_directory": str(game_directory),
+                    "mission_aliases": {
+                        "chernarus": str(missions / "dayzOffline.chernarusplus"),
+                        "livonia": str(missions / "dayzOffline.enoch"),
+                        "sakhal": str(missions / "dayzOffline.sakhal"),
+                    },
+                    "mod": "TestMod",
+                    "mods_root": str(mods_root),
+                }
+            ],
+        }
 
     # ------------------------------------------------------------ assertions
 
@@ -1323,6 +1385,60 @@ class WindowsRelayTest(unittest.TestCase):
                     path.unlink()
                 for path in self.target.glob("*.pbo"):
                     path.unlink()
+
+    def test_addon_builder_is_found_from_the_bundle_game_directory_without_env_or_registry(self) -> None:
+        common = self.root / "library-two" / "steamapps" / "common"
+        dayz = common / "DayZ"
+        dayz.mkdir(parents=True)
+        tools = common / "DayZ Tools"
+        self._install_fake_addon_program(tools)
+        document = self._runtime_document(dayz)
+        from dayz_mcp import dayz_test_worker
+
+        dayz_test_worker.worker_runtime_from_document(
+            document, "TestMod", str(self.root / "dev")
+        )
+        self.bundle = windows_launcher.VerifiedWindowsBundle(
+            sealed_policies=(),
+            manifest_sha256="0" * 64,
+            app_sha256="AB" * 32,
+            root=self.bundle_root,
+            host_source=_FAKE_HOST.encode("utf-8"),
+            worker_runtime_document=document,
+        )
+        self.prepare_addon_build()
+        os.environ.pop("DAYZ_TOOLS_PATH", None)
+        frame = self.addon_frame()
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(frame)},
+                    {"op": "terminal", "body": {"ok": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        nowhere = self.root / "not-installed"
+        with (
+            patch.object(dayz_tools_paths, "read_registry_string", return_value=None),
+            patch.multiple(
+                dayz_tools_paths,
+                DEFAULT_TOOLS_ROOT=nowhere / "tools",
+                DEFAULT_STEAM_ROOT=nowhere / "steam",
+                DEFAULT_DAYZ_ROOT=nowhere / "dayz",
+            ),
+        ):
+            code = self.launch(
+                request=self.bootstrap({"build": True}),
+                build=(str(self.target), str(self.build_temp)),
+            )
+        self.assertEqual(code, 0)
+        responses = self._responses()
+        self.assertEqual(
+            json.loads(responses[0]),
+            {"exit_code": 0, "ok": True, "pbo_size": len(b"PBO" * 4)},
+        )
+        self.assert_no_leftovers()
 
     def test_addon_builder_missing_program_is_a_failed_build_with_a_stderr_line(self) -> None:
         self.prepare_addon_build()

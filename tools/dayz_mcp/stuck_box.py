@@ -14,6 +14,7 @@ entry points answer ``unsupported`` and act on nothing.
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import re
 import time
@@ -22,7 +23,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Callable, Iterable, Mapping, Sequence
 
-from dayz_mcp import window_close
+from dayz_mcp import client_steam_bootstrap, window_close
 
 WM_CLOSE = window_close.WM_CLOSE
 WM_COMMAND = 0x0111
@@ -61,7 +62,17 @@ TERMINAL_DIALOG_MARKERS: tuple[str, ...] = (
     "script    (e)",
     "fatal",
     "crash",
+    "out of memory",
 )
+
+# bridge_status process states of a peer that is not polling.  ``dialog`` is a
+# window without a terminal marker: published, never a reason by itself.
+PROCESS_STUCK_STATE = "stuck"
+PROCESS_GONE_STATE = "gone"
+PROCESS_DIALOG_STATE = "dialog"
+# Stuck reasons a person has to close.  not_responding is left out: a client
+# that loads its map does not pump messages for tens of seconds.
+PEER_STUCK_REASONS: tuple[str, ...] = (ENGINE_DIALOG_REASON, CRASH_REPORTER_REASON)
 
 # Auto-close grace, from the first time the scan sees the condition.
 ENGINE_DIALOG_GRACE_S = 120.0
@@ -205,6 +216,40 @@ def iso_utc(epoch: float) -> str:
     )
 
 
+def creation_epoch(value: object) -> float | None:
+    """Epoch seconds of an ISO creation stamp, or None when it is not one."""
+    return _iso_to_epoch(value)
+
+
+def newest_error_dump_name(profiles_dir: object, since_epoch: object) -> str | None:
+    """Name of the newest ``ErrorMessage_*.mdmp`` written at or after a time.
+
+    The list comes from ``client_steam_bootstrap._scan_error_mdmps``, which
+    only stats; a dump is never opened.  None when the folder holds no such
+    file, none recent enough, or cannot be read.
+    """
+    if not isinstance(profiles_dir, str) or not profiles_dir:
+        return None
+    if (
+        not isinstance(since_epoch, (int, float))
+        or isinstance(since_epoch, bool)
+        or not math.isfinite(float(since_epoch))
+    ):
+        return None
+    found = client_steam_bootstrap._scan_error_mdmps(profiles_dir)
+    if not found:
+        return None
+    floor_ns = int(float(since_epoch) * 1_000_000_000)
+    newest: tuple[int, str] | None = None
+    for name, _file_id, _size, written_ns in found:
+        if written_ns < floor_ns:
+            continue
+        rank = (written_ns, name)
+        if newest is None or rank > newest:
+            newest = rank
+    return None if newest is None else str(newest[1])
+
+
 def _identity_from_handle(handle: int, fns: "StuckWin32Fns") -> dict[str, object] | None:
     try:
         create_time = fns.process_create_time(handle)
@@ -335,6 +380,8 @@ def bind_real_win32() -> StuckWin32Fns:
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     SYNCHRONIZE = 0x00100000
     WAIT_TIMEOUT = 0x00000102
+    ERROR_ACCESS_DENIED = 5
+    ERROR_INVALID_PARAMETER = 87
 
     def enum_windows(callback: Callable[[int], bool]) -> bool:
         @enum_proc
@@ -379,6 +426,8 @@ def bind_real_win32() -> StuckWin32Fns:
         return bool(user32.PostMessageW(hwnd, msg, wparam, lparam))
 
     def open_process(pid: int) -> int | None:
+        # Termination needs PROCESS_TERMINATE; a read-only caller still gets a
+        # handle when the process grants only query and synchronize.
         handle = kernel32.OpenProcess(
             PROCESS_TERMINATE
             | PROCESS_QUERY_LIMITED_INFORMATION
@@ -386,6 +435,12 @@ def bind_real_win32() -> StuckWin32Fns:
             False,
             int(pid),
         )
+        if not handle and ctypes.get_last_error() == ERROR_ACCESS_DENIED:
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                False,
+                int(pid),
+            )
         return int(handle) if handle else None
 
     def process_create_time(handle: int) -> float | None:
@@ -456,7 +511,9 @@ def bind_real_win32() -> StuckWin32Fns:
     def process_alive(pid: int) -> bool:
         handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
         if not handle:
-            return False
+            # Access denied is a live pid this process may not open; only an
+            # invalid pid is gone (same rule as orphan_guard.is_pid_alive).
+            return ctypes.get_last_error() != ERROR_INVALID_PARAMETER
         try:
             return kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
         finally:

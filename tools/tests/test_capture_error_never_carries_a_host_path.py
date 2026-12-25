@@ -117,7 +117,7 @@ class CaptureErrorTest(unittest.TestCase):
             source,
             "capture_screenshot is forwarding the backend message verbatim again",
         )
-        self.assertIn('_wire_safe_error(\n                    runtime, "capture_screenshot"', source)
+        self.assertIn('_wire_safe_error(\n                runtime, "capture_screenshot"', source)
 
 
 if __name__ == "__main__":
