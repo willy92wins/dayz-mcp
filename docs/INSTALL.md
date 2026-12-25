@@ -421,12 +421,19 @@ For the edit-run loop there is a fast tier. With `DAYZ_MCP_FAST_TESTS=1` the
 tests marked `@slow_test` in `tools/tests/_tiers.py` skip with their reason:
 about 1,800 that take 0.2 s or more, start real processes or wait on real
 time, and most of the suite's run time. The rest takes two to three minutes
-on a GitHub runner. On Python 3.14 the fast tier's job in CI runs
+on a GitHub runner. On a pull request CI runs the tier on Python 3.14 as
 `python -B -m tests._fast_tier`, which prints the 30 slowest tests and fails
 when one of them takes 1 s or more. The tier is a subset, not a verdict: CI
-runs the whole suite on every pull request, as six shards per interpreter
-(`python -B -m tests._shard <i>/6` from `tools/`), and that run is the one
-that has to pass.
+runs the whole suite on every pull request, as four jobs per interpreter,
+each with three shards at the same time
+(`python -B tests/_shards_at_once.py <i>/4 3` from `tools/`), and that run is
+the one that has to pass. `1/1 4` runs the whole suite on one machine, in four
+processes.
+
+Shards of one machine run at the same time, so a test cannot use a fixed
+folder, port or drive letter. Take a port from `tools/tests/_ports.py`, put the
+process ID in the name of a folder inside the repository, or name both modules
+in `SAME_SHARD` (`tools/tests/_shard.py`).
 
 ```powershell
 $env:DAYZ_MCP_FAST_TESTS = "1"

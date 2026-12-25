@@ -22,9 +22,11 @@ def _git_status() -> str | None:
     git = shutil.which("git")
     if git is None:
         return None
+    # test_fb_222d_build_content works in _scratch, and it can run at the same
+    # time on this machine (tests/_shards_at_once.py).
     try:
         result = subprocess.run(
-            [git, "status", "--porcelain"],
+            [git, "status", "--porcelain", "--", ".", ":(exclude)_scratch"],
             cwd=str(_REPO_ROOT),
             capture_output=True,
             text=True,

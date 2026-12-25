@@ -23,7 +23,6 @@ import asyncio
 import hashlib
 import json
 import os
-import socket
 import subprocess
 import tempfile
 import time
@@ -48,6 +47,7 @@ from dayz_mcp import (
 from dayz_mcp.daemon_contract import build_daemon_argv, daemon_runtime_cwd
 from dayz_mcp.dayz_test_request import RequestProjectPolicy
 from dayz_mcp.server import ServerConfig
+from tests._ports import free_port as _unused_port
 from tests._tiers import slow_test
 from tests.daemon_helpers import _http
 from tests.dayz_test_tool_helpers import RUN_ID, _Bundle, _Opened, _terminal
@@ -97,15 +97,6 @@ def _complete_start_request(
     ).encode("utf-8")
     completed["launch_request_sha256"] = hashlib.sha256(canonical).hexdigest()
     return completed
-
-
-def _unused_port() -> int:
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
-    finally:
-        probe.close()
 
 
 def _raw_status(port: int, key: str) -> dict[str, object] | None:

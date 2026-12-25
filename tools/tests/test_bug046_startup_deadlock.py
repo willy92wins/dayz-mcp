@@ -5,7 +5,6 @@ import json
 import os
 import re
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -28,6 +27,7 @@ from dayz_mcp.identity_migration import (
 from dayz_mcp.daemon import DAEMON_STARTUP_BUDGET_S, build_daemon_argv
 from dayz_mcp.host_config import CLAUDE_TIMEOUT_MS, CODEX_TIMEOUT_SECONDS
 from dayz_mcp.runtime_state import RuntimePaths
+from tests._ports import free_port as unused_port
 from tests._tree_identity import (
     TreeIdentityError,
     assert_same_checkout,
@@ -87,15 +87,6 @@ def runtime_paths(root: Path) -> RuntimePaths:
         runtime / "coordination.json",
         runtime / "runs.json",
     )
-
-
-def unused_port() -> int:
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
-    finally:
-        probe.close()
 
 
 def communicate_owned_fixture(
@@ -791,6 +782,22 @@ class BackupTransactionAdversarialTest(HangGuardedTestCase):
                     pass
 
 
+def complete_scan() -> tuple[int, ...] | None:
+    """The real scan of this machine, or None when it refused another process.
+
+    It reads every Python on the machine, and one with an empty argument makes
+    it refuse the whole scan. pip is one for about a second while it builds a
+    wheel: it runs itself with `--target ""`. In CI another shard of the suite
+    does that on the same machine (test_build_wheel).
+    """
+    try:
+        return scan_dayz_mcp_processes()
+    except RunsBackupGateError as error:
+        if str(error) != "process_scan_incomplete":
+            raise
+        return None
+
+
 class DaemonStartupElectionProcessTest(HangGuardedTestCase):
     def _assert_real_client_is_not_a_blocker(self, arguments: list[str]) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -817,12 +824,17 @@ class DaemonStartupElectionProcessTest(HangGuardedTestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            complete = 0
             try:
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline and child.poll() is None:
-                    self.assertNotIn(child.pid, scan_dayz_mcp_processes())
+                    found = complete_scan()
+                    if found is not None:
+                        complete += 1
+                        self.assertNotIn(child.pid, found)
                     time.sleep(0.02)
                 self.assertIsNone(child.poll())
+                self.assertGreater(complete, 0, "every scan refused a process")
             finally:
                 if child.stdin is not None:
                     child.stdin.close()
@@ -899,7 +911,7 @@ class DaemonStartupElectionProcessTest(HangGuardedTestCase):
             try:
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline and child.poll() is None:
-                    observed = scan_dayz_mcp_processes()
+                    observed = complete_scan() or ()
                     if child.pid in observed:
                         break
                     time.sleep(0.02)

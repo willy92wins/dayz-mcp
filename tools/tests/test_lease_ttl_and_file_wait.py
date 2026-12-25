@@ -813,7 +813,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         original = server._profiles_dir_for_role
         loop = asyncio.get_running_loop()
 
-        async def wait_on_a_stuck_read() -> tuple[dict, float, bool]:
+        async def wait_on_a_stuck_read(timeout_s: float) -> tuple[dict, float, bool]:
             """One call whose read ends after it: answer, seconds, loop turned."""
             reading = asyncio.Event()
             returned = threading.Event()
@@ -831,18 +831,19 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
                 with patch.object(server, "_profiles_dir_for_role", side_effect=slow):
                     result = await _wait_for_result(
                         self.runtime, "file_matches", pattern="READY",
-                        profile_file="mission.log", timeout_s=0.05, poll_interval_s=0.5,
+                        profile_file="mission.log", timeout_s=timeout_s, poll_interval_s=0.5,
                     )
                 return result, time.monotonic() - started, other.done()
             finally:
                 returned.set()
                 other.cancel()
 
-        # A stall can spend the 0.05 s before the read starts, and then nothing
-        # wakes the other task in time. That is luck, so the call is repeated;
-        # a loop held by the read does not turn in any of them.
-        for _ in range(20):
-            result, elapsed, turned = await wait_on_a_stuck_read()
+        # A stall can spend the budget before the read starts, and then nothing
+        # wakes the other task in time. That is luck, so the call is repeated
+        # with a little more each time; a loop held by the read does not turn
+        # in any of them.
+        for attempt in range(1, 21):
+            result, elapsed, turned = await wait_on_a_stuck_read(0.05 * attempt)
             self.assertFalse(result["satisfied"])
             self.assertLess(elapsed, 15.0)
             if turned:

@@ -133,11 +133,16 @@ def _install_fixture() -> None:
                 ancestor = capture_launch_ancestor_identity(
                     identity, Path(sys.executable), guard=guard
                 )
-                blockers = tuple(
-                    pid
-                    for pid in scan_dayz_mcp_processes(identity, ancestor)
-                    if pid in fixture_pids
-                )
+                try:
+                    found = scan_dayz_mcp_processes(identity, ancestor)
+                except RunsBackupGateError as error:
+                    if str(error) != "process_scan_incomplete":
+                        raise
+                    # Another Python on this machine has an empty argument: pip
+                    # has one for a second while it builds a wheel. With this
+                    # reason the daemon scans again until its drain deadline.
+                    raise RunsBackupGateError("dayz_mcp_process_present") from error
+                blockers = tuple(pid for pid in found if pid in fixture_pids)
                 if blockers:
                     raise RunsBackupGateError("dayz_mcp_process_present")
 

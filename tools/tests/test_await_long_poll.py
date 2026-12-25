@@ -489,6 +489,11 @@ class AwaitQuotaTest(unittest.TestCase):
         # session waits are still blocked when POST /result answers; the
         # HANG_GUARD_S timeouts below only guard against a hang.
         wait_timeout_s = 30.0
+        # The /await calls may hold as long: with the product's 2 s, a slow
+        # machine let one go, and free its place, before the last one arrived.
+        self.enterContext(
+            mock.patch.object(loopback, "AWAIT_LONG_POLL_MAX_S", wait_timeout_s)
+        )
         await_bodies: list[tuple[int, dict]] = []
         await_lock = threading.Lock()
 
@@ -496,7 +501,7 @@ class AwaitQuotaTest(unittest.TestCase):
             try:
                 status_code, raw = daemon.open(
                     "GET",
-                    {"id": "999999", "wait_ms": "2000"},
+                    {"id": "999999", "wait_ms": str(int(wait_timeout_s * 1000))},
                     timeout=HANG_GUARD_S,
                 )
                 parsed = json.loads(raw.decode("utf-8"))

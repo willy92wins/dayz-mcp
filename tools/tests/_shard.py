@@ -22,12 +22,13 @@ BaseTestSuite or a repeatable adapter. A one-pass iterable (iter(x) is x, a
 generator, or two walks that differ) or any other construct is refused on
 every shard, by name and module, and nothing is run. If two children share a
 test module, they stay on the same shard too: splitting either one would split
-a module. A child with no leaves is not a module and does not move the
-balance. It runs on the shard of the nearest preceding child that has leaves,
-or on shard 1 when none precedes it (the tests package is usually that
-child). A shard whose run executed no tests exits 1. The check is
-result.testsRun == 0 with nothing skipped, which is what the unittest CLI has
-done since 3.12, and it is applied here on 3.11 as well.
+a module. The modules of one SAME_SHARD entry stay together as well. A child
+with no leaves is not a module and does not move the balance. It runs on the
+shard of the nearest preceding child that has leaves, or on shard 1 when none
+precedes it (the tests package is usually that child). A shard whose run
+executed no tests exits 1. The check is result.testsRun == 0 with nothing
+skipped, which is what the unittest CLI has done since 3.12, and it is applied
+here on 3.11 as well.
 
 Warnings follow unittest's CLI (TestProgram): 'default' when the process has
 no -W and no PYTHONWARNINGS; those filters stay in place when it does.
@@ -62,11 +63,11 @@ from typing import NamedTuple
 # MODULE_SECONDS lists the modules of 30 s or more, with their class and module
 # fixtures. Any other module is estimated: TEST_SECONDS per test and
 # SLOW_TEST_SECONDS per @slow_test decorator, about what the tests of those
-# modules took. Without the list the heaviest of the six shards is about 60 %
-# above the mean, on average as tests come and go; with it, 13 %. Listing the 37
-# modules of 10 s or more would save some 10 s of a pass. If one shard keeps
-# taking much longer than the rest, a module has probably passed 30 s: measure
-# it on CI and list it here.
+# modules took. Without the list the heaviest of the twelve shards is about 90 %
+# above the mean; with it, 30 %: the two longest modules take as long as a whole
+# shard. Listing the 49 modules of 10 s or more would save some 10 s of a pass.
+# If one shard keeps taking much longer than the rest, a module has probably
+# passed 30 s: measure it on CI and list it here.
 MODULE_SECONDS = {
     "tests.test_storage_rotation_model": 153,
     "tests.test_bug046_startup_deadlock": 140,
@@ -75,6 +76,12 @@ MODULE_SECONDS = {
     "tests.test_await_long_poll": 32,
     "tests.test_mutation_sweep": 30,
 }
+# Modules that use one thing of the whole machine, so they must not run at the
+# same time: both of these mount the drive P:. CI runs several shards on one
+# machine (tests/_shards_at_once.py), and one shard runs its modules in turn.
+SAME_SHARD = (
+    ("tests.test_pack_addon_temp", "tests.test_pack_addon_tools_directory"),
+)
 TEST_SECONDS = 0.015
 SLOW_TEST_SECONDS = 0.5
 
@@ -262,10 +269,10 @@ def groups_from_suite(suite: unittest.TestSuite) -> list[Group]:
 
     Every direct child is kept. Children that name the same module are one
     group, so a module cannot land on two shards. A child that names several
-    modules ties those modules together. A child with no leaves joins the
-    group of the nearest preceding child that has leaves, so it runs on that
-    child's shard. With no such predecessor it is its own group and
-    assign_groups pins that group to shard 1.
+    modules ties those modules together, and so does an entry of SAME_SHARD.
+    A child with no leaves joins the group of the nearest preceding child that
+    has leaves, so it runs on that child's shard. With no such predecessor it
+    is its own group and assign_groups pins that group to shard 1.
 
     Raises UnsupportedSuite when the tree is outside the admitted model.
     Nothing is grouped in that case, so no shard can run a partial tree.
@@ -314,6 +321,11 @@ def groups_from_suite(suite: unittest.TestSuite) -> list[Group]:
                 module_owner[name] = index
             else:
                 union(index, owner)
+
+    for together in SAME_SHARD:
+        owners = [module_owner[name] for name in together if name in module_owner]
+        for owner in owners[1:]:
+            union(owners[0], owner)
 
     members: dict[int, list[int]] = {}
     order: list[int] = []

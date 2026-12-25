@@ -45,7 +45,9 @@ BINARIZABLE_OR_SOURCE = (
 )
 MANIFEST = b'{"format_version":1}\n'
 ADDON = r"C:\DayZ Tools\Bin\AddonBuilder\AddonBuilder.exe"
-SCRATCH = ROOT / "_scratch" / "fb222d"
+# One folder per process. Every shard imports this module, and the first one to
+# end would delete the folder of the shard that is still using it.
+SCRATCH = ROOT / "_scratch" / f"fb222d-{os.getpid()}"
 atexit.register(lambda: shutil.rmtree(SCRATCH, ignore_errors=True))
 
 

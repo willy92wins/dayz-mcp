@@ -422,9 +422,11 @@ class BrokerBindingAbandonTest(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_split(self) -> None:
         fixture = self._open()
         fixture.bind(INST_SERVER, "server", PID_SERVER)
+        # The same seconds pay for the enqueue before the wait: one was not
+        # enough on a busy machine, and the error was then another one.
         with self.assertRaises(ToolError) as timed:
             await fixture.runtime.call_bridge(
-                "player_heal", {"full": True, "uid": "76561198000000001"}, "server", 1.0
+                "player_heal", {"full": True, "uid": "76561198000000001"}, "server", 5.0
             )
         self.assertIn("timeout waiting", str(timed.exception))
         self.assertEqual(fixture.state._bound_queues[INST_SERVER], [])

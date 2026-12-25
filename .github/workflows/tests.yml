@@ -6,20 +6,24 @@
 # Issue #93 was a 3.11/3.12-only identity failure (the venv redirector's
 # argv[0], fixed in #112) that a 3.14-only CI could not see.
 #
-# Two tiers (tools/tests/_tiers.py). On a pull request the fast tier gives the
-# first answer and the whole suite runs beside it, also when the pull request
-# changes only Markdown: slow-tier tests read the docs (test_docs_truth). On
-# main the whole suite runs on every push, and the concurrency group folds
-# merges that land close together into one run. On 3.14 the fast tier fails
-# when an unmarked test or setUpClass takes 1 s or more
-# (tools/tests/_fast_tier.py).
+# The whole suite runs on every pull request, also when it changes only
+# Markdown: slow-tier tests read the docs (test_docs_truth). On main it runs on
+# every push, and the concurrency group folds merges that land close together
+# into one run.
 #
-# The whole suite is six shards per interpreter (tools/tests/_shard.py).
-# Each shard runs whole modules from the discovery the single job used
-# (unittest discover -s tests -t .). Shards are balanced by the seconds each
-# module is expected to take. A shard with no tests fails. fail-fast is off,
-# so one red shard does not cancel the others. The fast tier stays one job
-# per interpreter and does not shard.
+# The whole suite is twelve shards per interpreter (tools/tests/_shard.py), on
+# four machines, three at the same time on each
+# (tools/tests/_shards_at_once.py). Each shard runs whole modules from the
+# discovery the single job used (unittest discover -s tests -t .). Shards are
+# balanced by the seconds each module is expected to take. A shard with no
+# tests fails. fail-fast is off, so one red shard does not cancel the others.
+#
+# On a pull request one more job runs the fast tier (tools/tests/_tiers.py), the
+# part of the suite meant for the edit-run loop. The whole suite takes about as
+# long and has all of its tests, so this job is only there to fail when an
+# unmarked test or setUpClass takes 1 s or more (tools/tests/_fast_tier.py). It
+# runs alone on its machine, so that the time is the test's own, and only on
+# 3.14: unittest collects durations since 3.12.
 name: tests
 
 on:
@@ -37,7 +41,7 @@ concurrency:
 
 jobs:
   full:
-    name: unittest, whole suite shard ${{ matrix.shard }}/6 (windows, Python ${{ matrix.python }})
+    name: unittest, whole suite shard ${{ matrix.shard }}/4 (windows, Python ${{ matrix.python }})
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
@@ -46,7 +50,7 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.11", "3.14"]
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4]
     defaults:
       run:
         shell: pwsh
@@ -74,8 +78,10 @@ jobs:
           .\.venv-mcp\Scripts\python.exe -m pip install -r requirements-mcp.txt
           .\.venv-mcp\Scripts\python.exe -m pip install -e .
 
+      # Three of the twelve shards at the same time. The machine has four CPUs:
+      # with four shards, a slow runner ran out of them and took 1.5 min more.
       # Quoted: pwsh would evaluate a bare 1/4 as division.
-      - name: Run suite shard ${{ matrix.shard }}/6
+      - name: Run suite shard ${{ matrix.shard }}/4
         env:
           # The runner's TEMP is an 8.3 short path (C:\Users\RUNNER~1\...).
           # Windows reports the long form for an open handle, so every
@@ -86,7 +92,7 @@ jobs:
           # tools/dependency-lock.json pins the owner's MSVC and Windows SDK
           # bytes; the runner has other builds under the same paths.
           DAYZ_MCP_FOREIGN_TOOLCHAIN: "1"
-        run: .\.venv-mcp\Scripts\python.exe -B -m tests._shard "${{ matrix.shard }}/6"
+        run: .\.venv-mcp\Scripts\python.exe -B tests/_shards_at_once.py "${{ matrix.shard }}/4" 3
 
   # The Linux port (README-mcp.md, "Linux"): the modules written for it, whose tests
   # the Windows jobs skip, and the process-creation audit of the launcher closure.
@@ -148,19 +154,10 @@ jobs:
           tests.test_audit_append
 
   fast:
-    name: unittest, fast tier (windows, Python ${{ matrix.python }})
+    name: unittest, fast tier (windows, Python 3.14)
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      # Only 3.14 has the limit: unittest collects durations since 3.12.
-      matrix:
-        include:
-          - python: "3.11"
-            command: unittest discover -s tests -t .
-          - python: "3.14"
-            command: tests._fast_tier
     defaults:
       run:
         shell: pwsh
@@ -174,7 +171,7 @@ jobs:
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.14"
           cache: pip
           cache-dependency-path: tools/requirements-mcp.txt
 
@@ -191,4 +188,4 @@ jobs:
           TMP: ${{ runner.temp }}
           DAYZ_MCP_FOREIGN_TOOLCHAIN: "1"
           DAYZ_MCP_FAST_TESTS: "1"
-        run: .\.venv-mcp\Scripts\python.exe -B -m ${{ matrix.command }}
+        run: .\.venv-mcp\Scripts\python.exe -B -m tests._fast_tier
