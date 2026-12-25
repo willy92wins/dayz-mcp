@@ -3012,6 +3012,12 @@ _RETAIL_QUARANTINE_REMEDIATION = (
     "could not see; the MCP never closes it; close it, or wait for it with "
     'on_busy="queue"'
 )
+_EXECUTABLE_NOT_ALLOWED_REMEDIATION = (
+    "the daemon refused the game executable: the DayZDiag_x64.exe of this "
+    "launch is not under the game folder the daemon accepts. Run dayz-mcp "
+    "setup --json in a normal Windows terminal so the client entries carry "
+    "the game's folder, then reopen the MCP client and retry."
+)
 
 
 def _retail_processes(value: object) -> list[dict[str, object]]:
@@ -3170,34 +3176,43 @@ async def _execute_request(
     def capture(channel: str, chunk: bytes) -> None:
         if channel not in {"stdout", "stderr"} or type(chunk) is not bytes:
             _fail("terminal_invalid")
-        target = stdout if channel == "stdout" else stderr
+        if channel == "stderr":
+            # Launcher diagnostics (AddonBuilder's failure output): never part
+            # of the terminal. Keep the tail, bounded like it.
+            stderr.extend(chunk)
+            if len(stderr) > 4096:
+                del stderr[: len(stderr) - 4096]
+            return
         # parse_worker_terminal accepts 1..4096 bytes. One extra byte is
         # the overflow sentinel that trips that length check. Truncating
         # at 4096 would hide overflow from it. Valid terminals are far
         # smaller than the cap, so 4097 is never acceptance.
-        if len(target) <= 4096:
-            target.extend(chunk[: 4097 - len(target)])
+        if len(stdout) <= 4096:
+            stdout.extend(chunk[: 4097 - len(stdout)])
 
     if isinstance(box_ticket, str) and box_ticket:
         runtime.pending_start_ticket = box_ticket
     else:
         runtime.pending_start_ticket = None
     try:
-        exit_code = await secure_launcher.execute_secure_launcher_request(
-            raw_request,
-            opened_launcher=opened_launcher,
-            verified_bundle=verified_bundle,
-            control_client=runtime,
-            daemon_policy=runtime.daemon_policy,
-            output_sink=capture,
-            max_wait_s=None,
-            queue_progress_cb=report_queued,
-            execution_started_cb=execution_started,
-        )
+        with _python_launcher_remedy():
+            exit_code = await secure_launcher.execute_secure_launcher_request(
+                raw_request,
+                opened_launcher=opened_launcher,
+                verified_bundle=verified_bundle,
+                control_client=runtime,
+                daemon_policy=runtime.daemon_policy,
+                output_sink=capture,
+                max_wait_s=None,
+                queue_progress_cb=report_queued,
+                execution_started_cb=execution_started,
+            )
     finally:
         runtime.pending_start_ticket = None
     await report("finalizing", None)
-    terminal = parse_worker_terminal(bytes(stdout), bytes(stderr), exit_code)
+    terminal = parse_worker_terminal(bytes(stdout), b"", exit_code)
+    if terminal.ok and stderr:
+        _fail("terminal_invalid")
     _validate_terminal_context(
         terminal, preflight=preflight, expected_run_id=expected_run_id
     )
@@ -3499,6 +3514,8 @@ async def _execute_request(
             if terminal.error_code == SERVER_START_HUNG
             else _NAMESPACE_SOURCE_MISMATCH_REMEDIATION
             if terminal.error_code == _NAMESPACE_SOURCE_MISMATCH
+            else _EXECUTABLE_NOT_ALLOWED_REMEDIATION
+            if terminal.error_code == "executable_not_allowed"
             else None
         ),
         client_terminated=client_terminated,
@@ -3568,6 +3585,12 @@ async def _execute_request(
         result["extra_mods_defaulted"] = []
     if server_executable == "retail":
         result["server_executable"] = "retail"
+    if not terminal.ok and stderr and result.get("remediation") is None:
+        # What the launcher wrote while the run failed (AddonBuilder's log
+        # tail, a missing-DayZ-Tools line) is the caller's next step.
+        text = bytes(stderr).decode("utf-8", errors="replace").strip()
+        if text:
+            result["remediation"] = text
     return result
 
 

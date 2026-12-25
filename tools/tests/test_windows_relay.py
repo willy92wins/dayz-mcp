@@ -363,12 +363,15 @@ class AddonBuilderLookupTest(unittest.TestCase):
         (dayz / dayz_tools_paths.DIAG_NAME).write_bytes(b"")
         return tools
 
-    def _lookup(self, environ: dict[str, str], registered: Path) -> str | None:
-        key = dayz_tools_paths.REGISTRY_TOOLS_KEYS[0]
+    def _builder(self, tools: Path, *, parts: tuple[str, ...] = ("Bin", "AddonBuilder")) -> Path:
+        expected = tools.joinpath(*parts, dayz_tools_paths.ADDON_BUILDER_EXE_NAME)
+        expected.parent.mkdir(parents=True, exist_ok=True)
+        expected.write_bytes(b"builder")
+        return expected
 
-        def read(hive: str, subkey: str, value: str) -> str | None:
-            return str(registered) if (hive, subkey, value) == key else None
-
+    def _lookup_with(
+        self, environ: dict[str, str], read: object
+    ) -> str | None:
         nowhere = self.root / "not-installed"
         with (
             patch.object(dayz_tools_paths, "read_registry_string", side_effect=read),
@@ -380,6 +383,14 @@ class AddonBuilderLookupTest(unittest.TestCase):
             ),
         ):
             return windows_relay._find_addon_builder(environ)
+
+    def _lookup(self, environ: dict[str, str], registered: Path) -> str | None:
+        key = dayz_tools_paths.REGISTRY_TOOLS_KEYS[0]
+
+        def read(hive: str, subkey: str, value: str) -> str | None:
+            return str(registered) if (hive, subkey, value) == key else None
+
+        return self._lookup_with(environ, read)
 
     def test_the_candidate_that_passed_the_reparse_check_provides_the_program(self) -> None:
         rejected = self._complete("first")
@@ -409,24 +420,66 @@ class AddonBuilderLookupTest(unittest.TestCase):
         assert found is not None
         self.assertEqual(Path(found), expected)
 
-    def test_a_candidate_without_steam_or_diag_falls_through_to_the_next(self) -> None:
+    def test_a_dayz_in_a_second_library_does_not_hide_the_addon_builder(self) -> None:
+        # Case (a): Steam and DayZ Tools under the default Steam folder, DayZ in
+        # another library whose libraryfolders.vdf the relay never reads.
+        steam = self.root / "first"
+        (steam / "steamapps" / "common").mkdir(parents=True)
+        (steam / dayz_tools_paths.STEAM_CLIENT_DLL).write_bytes(b"steamclient")
+        tools = self._tools("first")
+        expected = self._builder(tools)
+        library = self.root / "library-two" / "steamapps" / "common" / "DayZ"
+        library.mkdir(parents=True)
+        (library / dayz_tools_paths.DIAG_NAME).write_bytes(b"diag")
+        key = dayz_tools_paths.REGISTRY_TOOLS_KEYS[0]
+
+        def read(hive: str, subkey: str, value: str) -> str | None:
+            return str(tools) if (hive, subkey, value) == key else None
+
+        found = self._lookup_with({}, read)
+        self.assertIsNotNone(found)
+        self.assertEqual(Path(str(found)), expected)
+
+    def test_a_steam_on_another_drive_does_not_hide_the_addon_builder(self) -> None:
+        # Case (b): Steam on its own drive, DayZ and DayZ Tools together in
+        # another library named by DAYZ_TOOLS_PATH; no library has the client DLL
+        # beside the Tools.
+        library = self.root / "library-two"
+        (library / "steamapps" / "common" / "DayZ").mkdir(parents=True)
+        (library / "steamapps" / "common" / "DayZ" / dayz_tools_paths.DIAG_NAME).write_bytes(
+            b"diag"
+        )
+        tools = library / "steamapps" / "common" / "DayZ Tools"
+        expected = self._builder(tools)
+        steam = self.root / "steam-e"
+        (steam / "steamapps").mkdir(parents=True)
+        (steam / dayz_tools_paths.STEAM_CLIENT_DLL).write_bytes(b"steamclient")
+        steam_key = dayz_tools_paths.REGISTRY_STEAM_KEYS[0]
+
+        def read(hive: str, subkey: str, value: str) -> str | None:
+            return str(steam) if (hive, subkey, value) == steam_key else None
+
+        found = self._lookup_with({dayz_tools_paths.TOOLS_ENV: str(tools)}, read)
+        self.assertIsNotNone(found)
+        self.assertEqual(Path(str(found)), expected)
+
+    def test_a_candidate_with_its_builder_is_used_without_steam_or_diag(self) -> None:
+        # Building needs AddonBuilder alone; the Steam client and DayZDiag are
+        # prerequisites of a run, not of finding the builder.
+        tools = self._tools("first")
+        expected = self._builder(tools)
+        found = self._lookup({dayz_tools_paths.TOOLS_ENV: str(tools)}, tools)
+        self.assertIsNotNone(found)
+        self.assertEqual(Path(str(found)), expected)
+
+    def test_a_candidate_without_its_builder_falls_through_to_the_next(self) -> None:
         incomplete = self._tools("first")
         (incomplete / "Bin" / "AddonBuilder").mkdir(parents=True)
-        (
-            incomplete
-            / "Bin"
-            / "AddonBuilder"
-            / dayz_tools_paths.ADDON_BUILDER_EXE_NAME
-        ).write_bytes(b"incomplete")
         accepted = self._complete("second")
-        expected = (
-            accepted / "Bin" / "AddonBuilder" / dayz_tools_paths.ADDON_BUILDER_EXE_NAME
-        )
-        expected.parent.mkdir(parents=True)
-        expected.write_bytes(b"accepted")
+        expected = self._builder(accepted)
         found = self._lookup({dayz_tools_paths.TOOLS_ENV: str(incomplete)}, accepted)
-        assert found is not None
-        self.assertEqual(Path(found), expected)
+        self.assertIsNotNone(found)
+        self.assertEqual(Path(str(found)), expected)
 
 
 @slow_test

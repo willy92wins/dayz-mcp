@@ -100,6 +100,11 @@ class _Lifecycle:
             process_lifecycle._START_CALLER.reset(token_caller)
         if mismatch is not None:
             return mismatch
+        _log({"event": "lease_token", "command": "start", "phase": phase, "token": token})
+        refused = os.environ.get("DAYZ_MCP_TEST_REFUSE_START")
+        if refused:
+            _log({"event": "start_refused", "phase": phase, "error": refused})
+            return self._error(refused, 403)
         if loopback._start_request_names_retail_server(
             request
         ) and not box_reserve.sealed_peer_verified():
@@ -149,6 +154,7 @@ class _Lifecycle:
             }
 
     def ack_run(self, client, token, run_id, launch_operation_id):
+        _log({"event": "lease_token", "command": "ack", "run_id": run_id, "token": token})
         with self._lock:
             row = self.runs.get(run_id)
             if row is not None:

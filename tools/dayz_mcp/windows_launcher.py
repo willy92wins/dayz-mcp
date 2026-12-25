@@ -63,7 +63,9 @@ def launchers_root() -> Path:
     local = os.environ.get("LOCALAPPDATA", "").strip()
     if not local:
         raise ValueError("local_cache_unavailable")
-    return Path(local) / "DayZ_MCP" / "windows-launchers"
+    # Both the daemon and the client compare this folder with the child's
+    # --bundle; resolve it so one casing of LOCALAPPDATA cannot split them.
+    return Path(local).resolve() / "DayZ_MCP" / "windows-launchers"
 
 
 def _source_paths() -> tuple[Path, Path]:
