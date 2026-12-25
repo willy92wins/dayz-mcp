@@ -17,7 +17,7 @@ _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
-from dayz_mcp import bridge_readiness, doctor, setup_cmd
+from dayz_mcp import bridge_readiness, doctor, launcher_registry, setup_cmd
 from dayz_mcp.daemon_policy import AccreditedDaemonPolicy
 from dayz_mcp.host_config import HostConfigError
 from dayz_mcp.server_cli import reset_instance_context_for_tests
@@ -231,6 +231,26 @@ class DoctorDefaultSourcesInstalledTest(unittest.TestCase):
         self.assertTrue(sources.installed)
         self.assertEqual(sources.wheel_version_path, setup_cmd._wheel_version_path())
         self.assertEqual(sources.item_root, sentinel_item)
+
+    def test_installed_sources_probe_the_python_launcher_without_a_registry(self) -> None:
+        self._write_manifest(str(self.claude_exe), str(self.codex_exe))
+        with mock.patch.object(
+            launcher_registry,
+            "_CANONICAL_REGISTRY",
+            self.base / "absent" / "approved-launchers.json",
+        ):
+            sources = self._sources()
+        self.assertIsNotNone(sources.python_launcher_ready)
+
+    def test_installed_sources_keep_the_compiled_launcher_question(self) -> None:
+        self._write_manifest(str(self.claude_exe), str(self.codex_exe))
+        registry = self.base / "approved-launchers.json"
+        registry.write_text("{}", encoding="utf-8")
+        with mock.patch.object(
+            launcher_registry, "_CANONICAL_REGISTRY", registry
+        ):
+            sources = self._sources()
+        self.assertIsNone(sources.python_launcher_ready)
 
     def test_item_argument_wins_over_the_workshop_lookup(self) -> None:
         self._write_manifest(str(self.claude_exe), str(self.codex_exe))
@@ -569,6 +589,55 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                 "summary": {"fail": 0, "warn": 0},
                 "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
             },
+        )
+
+    def test_python_launcher_not_ready_is_one_warning_with_the_remedy(self) -> None:
+        payload, exit_code = self.execute(python_launcher_ready=lambda: False)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(
+            payload,
+            {
+                "ok": True,
+                "findings": [
+                    self.daemon_ok(),
+                    {
+                        "code": "PYTHON_LAUNCHER_NOT_READY",
+                        "severity": "WARN",
+                        "remedy": SETUP_REMEDY,
+                    },
+                ],
+                "summary": {"fail": 0, "warn": 1},
+                "daemon_authority": {"present": False, "ok": True, "clients": [], "remedy": None},
+            },
+        )
+
+    def test_python_launcher_ready_adds_nothing(self) -> None:
+        payload, exit_code = self.execute(python_launcher_ready=lambda: True)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(
+            [item["code"] for item in payload["findings"]], ["DAEMON_STATUS_OK"]
+        )
+        self.assertEqual(payload["summary"], {"fail": 0, "warn": 0})
+
+    def test_python_launcher_probe_failure_is_one_warning(self) -> None:
+        def broken() -> bool:
+            raise RuntimeError("boom")
+
+        payload, exit_code = self.execute(python_launcher_ready=broken)
+        self.assertEqual(exit_code, 0)
+        warnings = [
+            item for item in payload["findings"]
+            if item["code"] == "PYTHON_LAUNCHER_NOT_READY"
+        ]
+        self.assertEqual(
+            warnings,
+            [
+                {
+                    "code": "PYTHON_LAUNCHER_NOT_READY",
+                    "severity": "WARN",
+                    "remedy": SETUP_REMEDY,
+                }
+            ],
         )
 
     def test_claude_only_without_codex_expected_is_clean(self) -> None:

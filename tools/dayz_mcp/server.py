@@ -423,7 +423,11 @@ from dayz_mcp.box_occupancy import (
 # These imports bind definitions only; they do not launch or acquire anything.
 from dayz_mcp import coordination_auto_repair  # noqa: F401
 if os.name == "nt":
-    from dayz_mcp import native_bundle, native_launcher_backend
+    # The relay's AddonBuilder include list imports this lazily on a build;
+    # loading it here keeps it inside the server source snapshot below.
+    import build_native_launcher  # noqa: F401
+    from dayz_mcp import native_bundle, native_launcher_backend  # noqa: F401
+    from dayz_mcp import windows_launcher, windows_relay, windows_worker_host  # noqa: F401
 else:
     # The Linux closure: the bundle loader, the relay, the stand-in that
     # secure_launcher imports as native_launcher_backend, the Steam gate and
@@ -16737,8 +16741,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         description=(
             "List approved dayz_test_run project names from the sealed "
             "request policy (the `mod` field). No host paths. The policy is "
-            "produced by build_native_launcher.py; a clone that has not "
-            "built it fails with launcher_policy_missing."
+            "produced by build_native_launcher.py, or by dayz-mcp setup for "
+            "the Python launcher bundle when no launcher registry exists; a "
+            "clone that has not built it fails with launcher_policy_missing."
         )
     )
     async def list_projects() -> dict[str, Any]:

@@ -53,6 +53,14 @@ DEFAULT_DAYZ_ROOT = DEFAULT_STEAM_ROOT / "steamapps" / "common" / "DayZ"
 DIAG_NAME = "DayZDiag_x64.exe"
 STEAM_CLIENT_DLL = "steamclient.dll"
 
+
+def default_game_path() -> Path:
+    """Game folder the daemon uses when --game-path and DAYZ_GAME_PATH are absent."""
+    if os.name == "nt":
+        return DEFAULT_DAYZ_ROOT
+    return Path.home() / ".steam" / "steam" / "steamapps" / "common" / "DayZ"
+
+
 # The AddonBuilder directory, relative to the DayZ Tools root. Sealing may
 # choose another one through DAYZ_ADDON_BUILDER_DIR (fb-20261207-185020-d3ce):
 # on this host Bin\AddonBuilder\AddonBuilder.exe is a shim whose python.exe
