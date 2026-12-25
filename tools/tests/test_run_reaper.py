@@ -1114,9 +1114,8 @@ class StopAnswerRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
             default_base_mods=("@CF",),
         )
         runtime = _Runtime()
-        runtime.lifecycle_status = AsyncMock(
-            side_effect=({"runs": [row]}, {"runs": [row]})
-        )
+        # The row answers every read: the settle wait reads it again.
+        runtime.lifecycle_status = AsyncMock(return_value={"runs": [row]})
 
         async def launch(_raw_request: bytes, **kwargs: object) -> int:
             kwargs["output_sink"](
@@ -1190,7 +1189,9 @@ class StopAnswerRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("PID 160000, PID 160001", remediation)
         self.assertIn("those processes end", remediation)
 
-    async def test_without_a_blocker_the_answer_stays_as_it_was(self) -> None:
+    async def test_without_a_blocker_the_answer_keeps_the_settle_remediation(
+        self,
+    ) -> None:
         row = self._status_row()
         self.assertNotIn("retire_blocked", row)
 
@@ -1199,7 +1200,11 @@ class StopAnswerRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error_code"], "run_stop_failed")
         self.assertIsNone(result["reason"])
-        self.assertIsNone(result["remediation"])
+        # The row still names processes and never settles: the timeout
+        # answer carries the settle remediation, not a blocked one.
+        self.assertEqual(
+            result["remediation"], dayz_test_tool._STOP_SETTLE_REMEDIATION
+        )
 
     async def test_an_unreconciled_row_without_processes_and_a_blocker_keeps_failing(
         self,
@@ -1482,9 +1487,8 @@ class StaleRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
             default_base_mods=("@CF",),
         )
         runtime = _Runtime()
-        runtime.lifecycle_status = AsyncMock(
-            side_effect=({"runs": [row]}, {"runs": [row]})
-        )
+        # The row answers every read: the settle wait reads it again.
+        runtime.lifecycle_status = AsyncMock(return_value={"runs": [row]})
 
         async def launch(_raw_request: bytes, **kwargs: object) -> int:
             kwargs["output_sink"](
@@ -1519,7 +1523,9 @@ class StaleRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error_code"], "run_stop_failed")
         self.assertIsNone(result["reason"])
-        self.assertIsNone(result["remediation"])
+        self.assertEqual(
+            result["remediation"], dayz_test_tool._STOP_SETTLE_REMEDIATION
+        )
 
 
 if __name__ == "__main__":

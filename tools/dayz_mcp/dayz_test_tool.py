@@ -5471,7 +5471,9 @@ async def execute_dayz_test_stop(
                             cleanup_degraded=False,
                             run_id=run_id,
                         )
-                    elif stop_failed_reconcile and stopped_row is not None:
+                    elif stop_failed_reconcile and (
+                        stopped_row is not None or timed_out
+                    ):
                         # fb-20261223-191218-3477: the record of an already-dead
                         # run stays while a DayZ nothing accounts for is open.
                         if blocked is not None:
@@ -5480,6 +5482,7 @@ async def execute_dayz_test_stop(
                             result["remediation"] = _retire_blocked_remediation(pids)
                         elif timed_out:
                             result["remediation"] = _STOP_SETTLE_REMEDIATION
+                result["elapsed_s"] = round(time.monotonic() - started_at, 3)
             # 2edd-2: dayz_test_stop always drives the kill path today. Surface
             # that on the MCP envelope so "succeeded" is not read as "exit
             # metrics were collected" (Leaked lines, Destroying game, etc.).

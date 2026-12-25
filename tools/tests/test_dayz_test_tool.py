@@ -4659,11 +4659,23 @@ class _StopSettleClock:
         self.now_s += seconds
 
 
+class _StopTime:
+    """dayz_test_tool's time module, with the stop clock as its monotonic."""
+
+    def __init__(self, now) -> None:
+        self.monotonic = now
+
+    def __getattr__(self, name: str):
+        import time
+
+        return getattr(time, name)
+
+
 class StopSettleWaitTest(unittest.IsolatedAsyncioTestCase):
     """run_stop_failed over a row that still names processes: the stop reads
     the row again every 2 s, for at most 90 s, before answering."""
 
-    _PENDING = [{"pid": 76216, "role": "client"}]
+    _PENDING: list[dict[str, object]] = [{"pid": 76216, "role": "client"}]
     _BLOCKED = {
         "reason": "manual_cleanup_required",
         "processes": [{"pid": 160000, "profiles": "_server"}],
@@ -4806,6 +4818,42 @@ class StopSettleWaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("close", remediation.lower())
         waits = [item for item in self.progress if item[0] == "stopping"]
         self.assertEqual(len(waits), 45)
+
+    async def test_a_last_read_that_fails_at_the_deadline_keeps_the_remediation(
+        self,
+    ) -> None:
+        pending = self._row("RUNNING_IDLE", self._PENDING)
+        runtime = self._runtime(
+            [{"runs": [pending]}] * 45
+            + [RuntimeError("status unavailable")]
+        )
+
+        result = await self._stop(runtime)
+
+        self.assertEqual(
+            (result["status"], result["error_code"]),
+            ("failed", "run_stop_failed"),
+        )
+        self.assertEqual(self.clock.now(), 90.0)
+        self.assertEqual(result["remediation"], dayz_test_tool._STOP_SETTLE_REMEDIATION)
+        self.assertIn("order to end", str(result["remediation"]))
+
+    async def test_the_answer_counts_the_wait_it_spent(self) -> None:
+        runtime = self._runtime(
+            [
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                {"runs": [self._row("RUNNING_IDLE", self._PENDING)]},
+                {"runs": [self._row("UNRECONCILED", self._PENDING)]},
+                {"runs": [self._row("EXITED")]},
+            ]
+        )
+
+        with patch.object(dayz_test_tool, "time", _StopTime(self.clock.now)):
+            result = await self._stop(runtime)
+
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(self.clock.now(), 4.0)
+        self.assertEqual(result["elapsed_s"], 4.0)
 
     async def test_a_row_that_disappears_is_the_success_of_today(self) -> None:
         runtime = self._runtime(
