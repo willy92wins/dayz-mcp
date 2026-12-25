@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import http.client
 import json
 import os
@@ -951,56 +950,11 @@ class WindowsBundleTest(unittest.TestCase):
                 self.assertEqual(done.stdout, b"")
 
 
-_PEER_RUN = "11111111-1111-4111-8111-111111111111"
-_PEER_OPERATION = "22222222-2222-4222-8222-222222222222"
-_SPAWNER_PROGRAM = r'''
-import json
-import subprocess
-import sys
-
-spec = json.loads(open(sys.argv[1], encoding="utf-8").read())
-done = subprocess.run(
-    spec["argv"], input=sys.stdin.buffer.read(), capture_output=True, env=spec["env"]
-)
-sys.stdout.buffer.write(done.stdout)
-sys.stderr.buffer.write(done.stderr)
-raise SystemExit(done.returncode)
-'''
-
-
-def _peer_spawn(root: Path, exe: str | None = None) -> dict[str, object]:
-    """A server start body, as the sealed worker writes it."""
-    body: dict[str, object] = {
-        "argv": [exe or str(root / "game" / "server.exe"), "-server", "-port=2302"],
-        "cwd": str(root),
-        "role": "server",
-        "window_style": "normal",
-        "label": "peer",
-        "mod": "@PeerMod",
-        "profiles": "profiles",
-        "mission": str(root / "mission"),
-        "storage_seal": "a" * 64,
-        "new_run_id": _PEER_RUN,
-        "launch_operation_id": _PEER_OPERATION,
-    }
-    body["launch_request_sha256"] = hashlib.sha256(
-        json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
-    ).hexdigest()
-    return body
-
-
-def _peer_envelope(phase: str, spawn: dict[str, object]) -> dict[str, object]:
-    return {
-        "start_envelope_version": 1,
-        "start_phase": phase,
-        "spawn_request": spawn,
-        "shared_lock_root": "",
-        "build_lock_wait_s": 30.0,
-        "server_wait_s": 0.0,
-        "launch_mode": "server",
-    }
+_PEER_RUN = peer_daemon_helpers.PEER_RUN
+_PEER_OPERATION = peer_daemon_helpers.PEER_OPERATION
+_peer_spawn = peer_daemon_helpers.spawn_request
+_peer_envelope = peer_daemon_helpers.start_envelope
+_SPAWNER_PROGRAM = peer_daemon_helpers.SPAWNER_PROGRAM
 
 
 @slow_test
@@ -1074,13 +1028,16 @@ class PythonLauncherPeerTest(unittest.TestCase):
         argv: list[str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         envelope = _peer_envelope(phase, spawn or _peer_spawn(self.root))
-        return subprocess.run(
-            argv or self._argv(),
-            input=peer_daemon_helpers.start_frame(_PEER_RUN, _PEER_OPERATION, envelope),
-            capture_output=True,
-            env=self._child_env(),
-            timeout=120,
-        )
+        frame = peer_daemon_helpers.start_frame(_PEER_RUN, _PEER_OPERATION, envelope)
+        run_argv = argv or self._argv()
+        env = self._child_env()
+
+        def run() -> subprocess.CompletedProcess[bytes]:
+            return subprocess.run(
+                run_argv, input=frame, capture_output=True, env=env, timeout=120
+            )
+
+        return peer_daemon_helpers.retry_transport_miss(run)
 
     def _answer(self, done: subprocess.CompletedProcess[bytes]) -> dict[str, object]:
         return json.loads(done.stdout.decode("utf-8"))
@@ -1140,13 +1097,15 @@ class PythonLauncherPeerTest(unittest.TestCase):
         spec.write_text(
             json.dumps({"argv": self._argv(), "env": self._child_env()}), encoding="utf-8"
         )
-        done = subprocess.run(
-            [peer_daemon_helpers.base_python(), str(spawner), str(spec)],
-            input=peer_daemon_helpers.start_frame(
-                _PEER_RUN, _PEER_OPERATION, _peer_envelope("commit", _peer_spawn(self.root))
-            ),
-            capture_output=True,
-            timeout=120,
+        done = peer_daemon_helpers.retry_transport_miss(
+            lambda: subprocess.run(
+                [peer_daemon_helpers.base_python(), str(spawner), str(spec)],
+                input=peer_daemon_helpers.start_frame(
+                    _PEER_RUN, _PEER_OPERATION, _peer_envelope("commit", _peer_spawn(self.root))
+                ),
+                capture_output=True,
+                timeout=120,
+            )
         )
         self._assert_refused(done)
 

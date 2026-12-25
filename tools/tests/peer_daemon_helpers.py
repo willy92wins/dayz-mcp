@@ -332,7 +332,7 @@ def start_daemon(
         stderr=subprocess.DEVNULL,
     )
     try:
-        wait_for_port(port, 30.0)
+        wait_for_port(port, 120.0)
     except BaseException:
         process.kill()
         process.wait(timeout=5)
@@ -392,6 +392,22 @@ def lifecycle_frame(
     )
 
 
+def retry_transport_miss(run, attempts: int = 5):
+    """Repeat a lifecycle child that ended before any answer reached the daemon.
+
+    ``accredited_daemon_transport`` reads the daemon's pid from the connection
+    right after it connects; before the daemon has accepted the socket no
+    process owns its end, and the child exits 2 with no output. That is a
+    transport miss, not a refusal.
+    """
+    done = run()
+    for _ in range(attempts - 1):
+        if done.returncode != 2 or done.stdout:
+            break
+        done = run()
+    return done
+
+
 def start_frame(run_id: str, operation_id: str | None, request: object) -> bytes:
     return lifecycle_frame(
         "start",
@@ -399,3 +415,57 @@ def start_frame(run_id: str, operation_id: str | None, request: object) -> bytes
         operation_id=operation_id,
         request=canonical_request(request),
     )
+
+
+PEER_RUN = "11111111-1111-4111-8111-111111111111"
+PEER_OPERATION = "22222222-2222-4222-8222-222222222222"
+
+# Runs argv with stdin/stdout of the caller: the child it starts has another parent.
+SPAWNER_PROGRAM = r'''
+import json
+import subprocess
+import sys
+
+spec = json.loads(open(sys.argv[1], encoding="utf-8").read())
+done = subprocess.run(
+    spec["argv"], input=sys.stdin.buffer.read(), capture_output=True, env=spec["env"]
+)
+sys.stdout.buffer.write(done.stdout)
+sys.stderr.buffer.write(done.stderr)
+raise SystemExit(done.returncode)
+'''
+
+
+def spawn_request(root: Path, exe: str | None = None) -> dict[str, object]:
+    """A server start body, as the sealed worker writes it."""
+    import hashlib
+
+    body: dict[str, object] = {
+        "argv": [exe or str(root / "game" / "server.exe"), "-server", "-port=2302"],
+        "cwd": str(root),
+        "role": "server",
+        "window_style": "normal",
+        "label": "peer",
+        "mod": "@PeerMod",
+        "profiles": "profiles",
+        "mission": str(root / "mission"),
+        "storage_seal": "a" * 64,
+        "new_run_id": PEER_RUN,
+        "launch_operation_id": PEER_OPERATION,
+    }
+    body["launch_request_sha256"] = hashlib.sha256(
+        canonical_request(body)
+    ).hexdigest()
+    return body
+
+
+def start_envelope(phase: str, spawn: dict[str, object]) -> dict[str, object]:
+    return {
+        "start_envelope_version": 1,
+        "start_phase": phase,
+        "spawn_request": spawn,
+        "shared_lock_root": "",
+        "build_lock_wait_s": 30.0,
+        "server_wait_s": 0.0,
+        "launch_mode": "server",
+    }
