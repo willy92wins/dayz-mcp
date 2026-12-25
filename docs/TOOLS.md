@@ -69,7 +69,9 @@ and `player_heal` heals a player at once without moving it.
 For a custom terrain, `dayz_test_run(project, mode="server", navmesh_data_server=True, …)`
 starts the managed server with `-startNavmeshDataServer` for DayZ Tools
 NavMeshGenerator. The option defaults to false and rejects other modes and
-`pack_only`; `preflight` only validates. Connect the generator and save its
+`pack_only`; `preflight` only validates. Every `dayz_test_run` call without
+`preflight=true` opens DayZ, also with `build=true` and `pack_only=true`, and
+`pack_only` only skips binarization. Connect the generator and save its
 `.nm` separately: launcher readiness does not certify a generator connection or
 a usable navmesh. Stop this run with `dayz_test_stop(run_id)` as usual.
 
@@ -163,6 +165,8 @@ coordination:
 `ui_set_text`, `ui_tree`, `vehicle_control`, `vehicle_door`, `vehicle_enter`,
 `vehicle_prepare_fixture`, `vehicle_telemetry`, `vehicle_trace`,
 `wait_for`, `weapon_aim`, `weapon_fire`, `weapon_load`, `weapon_raise`, `weapon_sights`, `weapon_state`, `world_spawn`, `world_time_get`, `world_time_set`, `world_weather_set`.
+
+`pipeline_feedback` stays on this PC only and is sent to nobody; a dayz-mcp bug worth telling its authors about goes, if the person wants, to https://github.com/willy92wins/dayz-mcp/issues, and the agent does not open it on its own.
 
 Several agent sessions can share one running game through a single daemon that
 owns the port and hands out leases. The full surface, the transport and the

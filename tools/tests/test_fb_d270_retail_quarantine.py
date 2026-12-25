@@ -758,8 +758,12 @@ class NamedRefusalTest(unittest.IsolatedAsyncioTestCase):
         result.pop("elapsed_s")
         self.assertEqual(result, _GOLDEN_OTHER_CAUSE)
 
+        # instance_config_missing for another cause: the fixture policy's dev_root
+        # is not on disk, and the folder-missing remediation has its own tests
+        # (test_instance_config_missing_remedy).
         self.daemon.fixture.lifecycle._last_start_error = "instance_config_missing"
-        result = await self.call.run(self.call.other_cause)
+        with patch.object(dayz_test_tool, "_instance_folder_missing", return_value=None):
+            result = await self.call.run(self.call.other_cause)
         result.pop("elapsed_s")
         self.assertEqual(
             result, {**_GOLDEN_OTHER_CAUSE, "error_code": "instance_config_missing"}
@@ -1369,6 +1373,7 @@ _GOLDEN_OTHER_CAUSE: dict[str, object] = {'artifacts_paths': ['P:\\ExampleMod_Su
  'display_timeout_s': None,
  'error_code': 'worker_failed',
  'focus': {'mode': 'keep', 'set': False},
+ 'lid_closed': None,
  'mode': 'server',
  'mod_fingerprints': None,
  'phase': 'executing',

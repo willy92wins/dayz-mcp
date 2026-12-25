@@ -8556,6 +8556,24 @@ def _bridge_status_description() -> str:
     )
 
 
+def _rebuild_fastmcp_settings() -> None:
+    """Complete FastMCP's Settings model before FastMCP is built.
+
+    mcp 1.27.2 quotes FastMCP in Settings.lifespan before FastMCP is defined
+    in its module, and pydantic-settings 2.16 warns about that incomplete
+    definition on every build. Another mcp without that Settings, or a failed
+    rebuild, leaves the start as it was.
+    """
+    try:
+        from mcp.server.fastmcp.server import Settings
+    except Exception:
+        return
+    try:
+        Settings.model_rebuild()
+    except Exception:
+        pass
+
+
 def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     # Numeric tool annotations are strict at FastMCP ingress: handler guards
     # cannot reject bool after Pydantic has already converted it to 0/1.
@@ -8611,6 +8629,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     )
     pointer = skills_catalog.instructions_pointer(catalog)
     instructions = f"{base_instructions}\n{pointer}" if pointer else base_instructions
+    # Settings.lifespan quotes FastMCP before its definition; pydantic-settings
+    # 2.16 warns on every build until the model is rebuilt.
+    _rebuild_fastmcp_settings()
     app = FastMCP(
         name="dayz-mcp",
         instructions=instructions,
@@ -9180,7 +9201,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "wait_for_box_s and repeat the call. "
             "build=false never builds, even with clean=true. clean=true only "
             "passes -clear to AddonBuilder when build=true; pack_only=true "
-            "also requires build=true. "
+            "also requires build=true. Every call without preflight=true opens "
+            "DayZ, also with build=true and pack_only=true; pack_only only "
+            "skips binarization. "
             "build=true binarizes only when pack_only is false and the source "
             "has binarizable assets. Binarize requires the source folder name "
             "to match the PBO namespace, ignoring ASCII case, and otherwise "
@@ -15019,11 +15042,19 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     _camera_attempt, status, presence
                 )
         if result.get("isError"):
-            raise ToolError(
-                _wire_safe_error(
-                    runtime, "capture_screenshot", result.get("error") or result
-                )
+            error = _wire_safe_error(
+                runtime, "capture_screenshot", result.get("error") or result
             )
+            remediation = result.get("remediation")
+            if (
+                error == "frame_client_all_black"
+                # Only the known constant passes: any other text could carry
+                # a host path into the MCP client's error.
+                and remediation == mcp_capture.LID_CLOSED_CAPTURE_TEXT
+            ):
+                # ba3e0f4d: a closed lid draws nothing; say it beside the code.
+                error = f"{error}; {remediation}"
+            raise ToolError(error)
         inline = result.get("inline") or {}
         data = inline.get("data")
         if not isinstance(data, str):
@@ -16725,7 +16756,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "Appends to a local shared inbox under a cross-process lock; ids "
             "are checked unique under the append lock. If another writer "
             "holds that lock for 10 s, the call fails with inbox_busy and "
-            "writes nothing. Works even when the game and daemon are down."
+            "writes nothing. Works even when the game and daemon are down. "
+            "This inbox stays on this PC only and is sent to nobody; a "
+            "dayz-mcp bug worth telling its authors about goes, if the person "
+            "wants, to https://github.com/willy92wins/dayz-mcp/issues, and "
+            "the agent does not open it on its own."
         )
     )
     async def pipeline_feedback(
@@ -16740,7 +16775,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         ],
         project: Annotated[str, Field(max_length=inbox.PROJECT_MAX_CHARS)] = "",
     ) -> dict[str, Any]:
-        """File pipeline feedback from any agent session: a bug you hit, a request for a missing capability, a finding worth recording, or a tool/playbook you built (kind=tool_contribution). For contributions, reference artifacts at DURABLE paths (never session scratchpads). Enforced limits, in characters: title 1..120, body 1..8000, project 0..64. An over-length value is rejected by the published inputSchema (Pydantic type=string_too_long) before inbox; trim to those caps without guessing. Published minLength counts raw characters, spaces included; inbox strips title, so a whitespace-only title is schema-legal then bad_args: title empty. Appends to a local shared inbox under a cross-process lock; ids are checked unique under the append lock. If another writer holds that lock for 10 s, the call fails with inbox_busy and writes nothing. Works even when the game and daemon are down."""
+        """File pipeline feedback from any agent session: a bug you hit, a request for a missing capability, a finding worth recording, or a tool/playbook you built (kind=tool_contribution). For contributions, reference artifacts at DURABLE paths (never session scratchpads). Enforced limits, in characters: title 1..120, body 1..8000, project 0..64. An over-length value is rejected by the published inputSchema (Pydantic type=string_too_long) before inbox; trim to those caps without guessing. Published minLength counts raw characters, spaces included; inbox strips title, so a whitespace-only title is schema-legal then bad_args: title empty. Appends to a local shared inbox under a cross-process lock; ids are checked unique under the append lock. If another writer holds that lock for 10 s, the call fails with inbox_busy and writes nothing. Works even when the game and daemon are down. This inbox stays on this PC only and is sent to nobody; a dayz-mcp bug worth telling its authors about goes, if the person wants, to https://github.com/willy92wins/dayz-mcp/issues, and the agent does not open it on its own."""
         # The lock here only preserves the one-tool-at-a-time client invariant;
         # these tools do not call the bridge.
         async with runtime.tool_lock:

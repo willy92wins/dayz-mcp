@@ -6,11 +6,13 @@ import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from tests._tiers import slow_test
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
+
+from tests._tiers import slow_test  # noqa: E402
+
 
 class ControlClientUnstickTest(unittest.IsolatedAsyncioTestCase):
     async def test_posts_the_unstick_route_with_an_optional_pid(self) -> None:

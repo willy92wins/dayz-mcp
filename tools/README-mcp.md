@@ -467,7 +467,7 @@ The order, with the server and its own client on machine 1 and a second client o
 
 Each machine has its own lease of 120 s, and a read or a wait on one does not renew the other: while a call waits on machine 1, send `session_heartbeat` to both.
 
-Machine 2 needs a display that is on. A laptop with its lid closed and no other screen opens the game and enters the server, but draws nothing: every capture answers `frame_client_all_black`.
+Machine 2 needs a display that is on. A laptop with its lid closed and no other screen opens the game and enters the server, but draws nothing: every capture answers `frame_client_all_black`, and a capture on a closed lid names the lid in its error. With another display on that machine the lid can stay closed. `lid_closed` on that machine's `dayz_test_run` answer says what its lid switch reports (`true` closed, `false` open, `null` no lid or no reading).
 
 The door has two commands, run with the same Python that runs the stdio client:
 
@@ -653,7 +653,7 @@ Before `dayz_test_run(mode=all)` plus `capture_screenshot`, the host desktop mus
 - `desktop_probe_timeout` — the brightness probe did not finish inside the 30 s budget (hung/asleep grab).
 - `desktop_probe_failed` — Windows grab raised; launch is refused. Non-Windows `desktop_probe_unsupported` does not block.
 
-A display in power-save can pass this check: in one report (inbox d490) every capture read `frame_client_all_black` on a run started 6 min after the last input, under a 5 min display timeout. When a client-starting `dayz_test_run` succeeds, preflight included, its answer gives `session_idle_s`, the seconds since the session's last input, and `display_timeout_s`, the display-off timeout of the active power scheme for the current power source (`0` never), read after the check. Either is `null` when Windows did not give it, the timeout also when Windows reports neither AC nor battery power; any other answer has them `null` or leaves them out. When `session_idle_s` is past a non-zero `display_timeout_s`, the display may already be off (an application can hold it on). An unattended capture plan needs the display kept on before the user leaves: the MCP does not keep it awake.
+A display in power-save can pass this check: in one report (inbox d490) every capture read `frame_client_all_black` on a run started 6 min after the last input, under a 5 min display timeout. When a client-starting `dayz_test_run` succeeds, preflight included, its answer gives `session_idle_s`, the seconds since the session's last input, and `display_timeout_s`, the display-off timeout of the active power scheme for the current power source (`0` never), read after the check. Either is `null` when Windows did not give it, the timeout also when Windows reports neither AC nor battery power; any other answer has them `null` or leaves them out. When `session_idle_s` is past a non-zero `display_timeout_s`, the display may already be off (an application can hold it on). The same answer gives `lid_closed`: `true` when the PC has a lid and the lid switch reports it closed (0), `false` when it reports it open (1), and `null` when the PC has no lid or the read failed, with the same rules for when it is given. A `frame_client_all_black` capture on a closed lid names it in its error and says to open the lid or connect another display; with the lid open or no lid the error is the code alone. An unattended capture plan needs the display kept on before the user leaves: the MCP does not keep it awake.
 
 Do not start a capture tandem after `frame_client_all_black`; that error is the in-run symptom of the same host state. Unlock or wake the host and retry `dayz_test_run`.
 
@@ -751,7 +751,7 @@ On those builds the addon also registers `PluginConfigDebugProfile`, which vanil
 These mailbox tools work with no game and no daemon.
 
 1. `pipeline_inbox(limit=20)` — see whether the item is already filed. Optional `kind` filter; `include_resolved=false` by default.
-2. `pipeline_feedback(kind="bug", title="...", body="...", project="")` — `kind` is `bug`, `request`, `finding`, or `tool_contribution`. `title` ≤ 120 characters; `body` ≤ 8000. Body template: `tool / args / error / repro`. Returns `id` `fb-YYYYMMDD-HHMMSS-hex4`. Over-length or an invalid `kind` fails with `bad_args` (the field is not named).
+2. `pipeline_feedback(kind="bug", title="...", body="...", project="")` — `kind` is `bug`, `request`, `finding`, or `tool_contribution`. `title` ≤ 120 characters; `body` ≤ 8000. Body template: `tool / args / error / repro`. Returns `id` `fb-YYYYMMDD-HHMMSS-hex4`. Over-length or an invalid `kind` fails with `bad_args` (the field is not named). The inbox stays on this PC only and is sent to nobody; a dayz-mcp bug worth telling its authors about goes, if the person wants, to https://github.com/willy92wins/dayz-mcp/issues, and the agent does not open it on its own.
 3. `pipeline_resolve(feedback_id, resolution)` to triage (append-only; nothing is deleted).
 
 ## Host vsock failure: official stdio plan B
