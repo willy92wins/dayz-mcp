@@ -869,7 +869,7 @@ class LinuxLauncherPeerTest(unittest.TestCase):
         )
         done = peer_daemon_helpers.retry_transport_miss(
             lambda: subprocess.run(
-                [peer_daemon_helpers.base_python(), str(spawner), str(spec)],
+                [sys.executable, str(spawner), str(spec)],
                 input=peer_daemon_helpers.start_frame(
                     peer_daemon_helpers.PEER_RUN,
                     peer_daemon_helpers.PEER_OPERATION,
@@ -925,9 +925,10 @@ class LinuxLauncherPeerTest(unittest.TestCase):
         (alias / "bin").mkdir(parents=True, exist_ok=True)
         link = alias / "bin" / "python"
         if not link.is_symlink():
-            link.symlink_to(argv[0])
-        home = alias / "home"
-        home.mkdir(exist_ok=True)
+            # The base interpreter: a link to a copied venv interpreter cannot
+            # start (CPython resolves it inside the venv, where there is no stdlib).
+            link.symlink_to(peer_daemon_helpers.base_python())
+        home = Path(peer_daemon_helpers.base_python()).parent
         (alias / "pyvenv.cfg").write_text(f"home = {home}\n", encoding="utf-8")
         version = f"python{sys.version_info.major}.{sys.version_info.minor}"
         site = alias / "lib" / version / "site-packages"
@@ -950,6 +951,10 @@ class LinuxLauncherPeerTest(unittest.TestCase):
             },
         )
         self._assert_refused(done)
+        # Not normalized, and collapses in writing to the expected interpreter.
+        collapse = f"{alias}{'/..' * len(alias.parts)}{argv[0]}"
+        self.assertEqual(os.path.normpath(collapse), argv[0])
+        self._assert_refused(self._start("reserve", argv=[collapse, *argv[1:]]))
 
     def test_an_orphaned_lifecycle_child_is_refused(self) -> None:
         answer = peer_daemon_helpers.orphan_answer(
