@@ -985,6 +985,29 @@ class MultipleRunsTest(ProcessStateFixture):
             {"ready": False, "reason": "binding_not_ready"},
         )
 
+    def test_without_a_run_id_the_only_run_is_still_named(self) -> None:
+        # Bindings are not persisted: after a restart the daemon has the run
+        # in its manifest and no run id for the peer.
+        self.add_run(
+            [self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")],
+            run_id=self.RUN_A,
+        )
+        self.alive_process(SERVER_PID, alive=False)
+        self.alive_process(CLIENT_PID)
+        payload = self.status_payload(
+            server_peer={**NOT_POLLED, "run_id": None},
+            client_peer={**POLLING, "run_id": None},
+        )
+        self.assertEqual(
+            payload["server_peer"].get("process"),
+            {
+                "state": "gone",
+                "reason": "process_not_found",
+                "hint": f"call dayz_test_stop(run_id={self.RUN_A})",
+            },
+            payload["server_peer"],
+        )
+
     def test_the_run_named_by_the_peer_is_the_one_read(self) -> None:
         self._two_runs()
         payload = self.status_payload(
