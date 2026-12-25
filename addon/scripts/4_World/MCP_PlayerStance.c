@@ -159,12 +159,12 @@ modded class PlayerBase
 		}
 		// #542 r3: the owner can send its start IUD only with this body's
 		// connection generation. MissionServer.InvokeOnConnect
-		// (MissionServer.c:52-62) is the usual setter and announces it once;
-		// a body whose hook did not run keeps 0 and the owner could never
-		// answer (MCPStanceSendOwnerIud, below). Fill the documented first
-		// connection generation and re-announce the current one before the
-		// start RPC (MCP_PlayerMove.c:1207-1233), so a respawned body's owner
-		// always knows the generation it must write back.
+		// (MissionServer.c:52-62) is the usual setter and announces it once,
+		// but for a new character it runs before the client has that body,
+		// so that announcement is lost. Re-announce the current generation
+		// before the start RPC (MCP_PlayerMove.c:1207-1233), so the owner
+		// always knows the generation it must write back; a body that still
+		// has none takes the documented first connection generation.
 		if (MCPConnGenValue() == 0)
 		{
 			MCPSetConnGen(1);

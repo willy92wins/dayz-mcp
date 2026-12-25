@@ -35,7 +35,13 @@ from dayz_mcp.server import (
 from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_lease
 from tests._addon_paths import addon_root
 from tests.bridge_client_capabilities_helpers import announced_caps, dispatch_census
-from tests.enforce_subset_helpers import translate
+from tests.enforce_subset_helpers import (
+    EnforceString,
+    _bounded,
+    method_body as _enforce_method_body,
+    python_source,
+    translate,
+)
 from tests.fence_helpers import bind_both_peers
 from tests.player_move_helpers import (
     INSTANCE_TYPES,
@@ -2233,6 +2239,411 @@ class DisconnectPremiseCheckTest(unittest.TestCase):
         ):
             with self.subTest(body=body):
                 self.assertFalse(_sets_the_flag_on_every_disconnect(self._player(body)))
+
+
+# ---------------------------------------------------------------------------
+# §2.5 conn gen: the number of a connection travels in the body itself, as a
+# synchronized variable, and not only in a message sent once to a body the
+# client may not have yet (a new character and a respawn are created on the
+# server in the same moment it names their connection, missionserver.c:346-356).
+# ---------------------------------------------------------------------------
+MISSION_PATH = SCRIPTS / "5_Mission" / "MissionServer.c"
+CONN_GEN_INIT = "override void Init()"
+CONN_GEN_SET = "void MCPSetConnGen(int connGen)"
+CONN_GEN_SEND = "void MCPSendConnGen(PlayerIdentity identity)"
+CONN_GEN_GET = "int MCPConnGenValue()"
+CONN_GEN_RPC = "override void OnRPC(PlayerIdentity sender, int rpc_type, ParamsReadContext ctx)"
+_SYNC_CLASS_TYPES = ("ScriptInputUserData", "ScriptRPC", "PlayerIdentity", "ParamsReadContext", "PlayerBase")
+
+
+def _translate_conn_gen(
+    source: str, signature: str, ns: dict[str, object], members: tuple[str, ...] = ()
+) -> None:
+    """One method of the scripts as Python, with ParamsReadContext.Read as the
+    out parameter it is (as test_player_set_stance translates the stance RPCs)."""
+    body = _enforce_method_body(source, signature)
+    name, py_code = python_source(
+        signature + "\n{" + body + "}\n",
+        signature,
+        class_types=_SYNC_CLASS_TYPES,
+        members=members,
+    )
+    py_code = re.sub(r"ctx\.Read\((\w+)\)", r"(_r := ctx._read(), \1 := _r[1])[0][0]", py_code)
+    ns.setdefault("_S", _LogString)
+    ns.setdefault("_bounded", _bounded)
+    ns.setdefault(
+        "_string_copy",
+        lambda value: _LogString(value.data) if isinstance(value, _LogString) else value,
+    )
+    exec(compile(py_code, f"<enforce:{name}>", "exec"), ns)
+
+
+class _ConnGenReadCtx:
+    """ParamsReadContext of the conn-gen message: what the server wrote."""
+
+    def __init__(self, values: list[object]) -> None:
+        self._values = list(values)
+        self._index = 0
+
+    def _read(self) -> tuple[bool, object]:
+        if self._index >= len(self._values):
+            return False, 0
+        value = self._values[self._index]
+        self._index += 1
+        return True, value
+
+
+class _ConnGenBody:
+    """One side's copy of a PlayerBase body: the member the conn-gen code keeps
+    and the engine calls it makes. SetSynchDirty takes effect on a server only
+    (entityai.c:3063-3064)."""
+
+    def __init__(self, world: "_ConnGenWorld", role: str) -> None:
+        self.world = world
+        self.role = role
+        self.server: "_ConnGenBody | None" = None
+        self.registered: list[str] = []
+        self.sync_marks: list[int] = []
+        self.log: list[str] = []
+        self.ns: dict[str, object] = {
+            "this": self,
+            "m_MCPConnGen": 0,
+            "super": SimpleNamespace(Init=lambda: self.log.append("super.Init"), OnRPC=lambda *_a: None),
+            "RegisterNetSyncVariableInt": self._register,
+            "SetSynchDirty": self._set_synch_dirty,
+            "GetGame": lambda: world.games["server" if role == "server" else "client"],
+            "ScriptRPC": world.rpc_class,
+            "MCP_RPC_CONN_GEN": world.rpc_conn_gen,
+        }
+
+    def _register(self, name: object) -> None:
+        text = name.text if isinstance(name, EnforceString) else str(name)
+        self.registered.append(text)
+        self.log.append("RegisterNetSyncVariableInt:" + text)
+
+    def _set_synch_dirty(self) -> None:
+        self.sync_marks.append(self.conn_gen)
+        if self.role == "server":
+            self.world.sync_queue.append(self)
+
+    @property
+    def conn_gen(self) -> int:
+        return int(self.ns["m_MCPConnGen"])
+
+
+class _ConnGenWorld:
+    """A server and its client for one player, with the two deliveries of the
+    connection generation: the MCP_RPC_CONN_GEN message (queued until the test
+    delivers it; a message for a body the client does not have is dropped) and
+    the synchronized variable the engine copies with the body (entityai.c:2842-2850)."""
+
+    def __init__(self, move_source: str, weapon_source: str, mission_source: str) -> None:
+        self.move_source = move_source
+        self.identity = object()
+        self.owner: "_ConnGenBody | None" = None
+        self.servers: list[_ConnGenBody] = []
+        self.rpc_queue: list[tuple[_ConnGenBody, int, list[object]]] = []
+        self.dropped: list[list[object]] = []
+        self.sync_queue: list[_ConnGenBody] = []
+        self.move_iuds: list[list[object]] = []
+        self.weapon_iuds: list[list[object]] = []
+        self.rpc_conn_gen = int(re.search(r"const int MCP_RPC_CONN_GEN = (\d+);", move_source).group(1))
+        self.rpc_class = self._rpc_class()
+        self.games = {
+            "client": SimpleNamespace(
+                IsMultiplayer=lambda: True, IsClient=lambda: True, IsServer=lambda: False,
+                IsDedicatedServer=lambda: False, GetPlayer=lambda: self.owner,
+            ),
+            "server": SimpleNamespace(
+                IsMultiplayer=lambda: True, IsClient=lambda: False, IsServer=lambda: True,
+                IsDedicatedServer=lambda: True, GetPlayer=lambda: None,
+            ),
+        }
+        self.move_ns = self._move_control()
+        self.weapon_ns = self._weapon_control(weapon_source)
+        self.mission_ns = self._mission(mission_source)
+
+    def _rpc_class(self) -> type:
+        world = self
+
+        class FakeScriptRPC:
+            def __init__(self) -> None:
+                self.values: list[object] = []
+
+            def Write(self, value: object) -> bool:
+                self.values.append(value)
+                return True
+
+            def Send(self, target: object, rpc_type: int, _reliable: bool, _identity: object) -> None:
+                world.rpc_queue.append((target, rpc_type, list(self.values)))
+
+        return FakeScriptRPC
+
+    def _iud_class(self, sink: list[list[object]]) -> type:
+        class FakeScriptInputUserData:
+            def __init__(self) -> None:
+                self.values: list[object] = []
+
+            @staticmethod
+            def CanStoreInputUserData() -> bool:
+                return True
+
+            def Write(self, value: object) -> bool:
+                self.values.append(value)
+                return True
+
+            def Send(self) -> None:
+                sink.append(list(self.values))
+
+        return FakeScriptInputUserData
+
+    def _control_ns(self, source: str, udt_name: str, sink: list[list[object]]) -> dict[str, object]:
+        return {
+            "_S": _LogString,
+            "GetGame": lambda: self.games["client"],
+            "PlayerBase": SimpleNamespace(Cast=lambda player: player),
+            "ScriptInputUserData": self._iud_class(sink),
+            udt_name: int(re.search(rf"const int {udt_name} = (\d+);", source).group(1)),
+        }
+
+    def _move_control(self) -> dict[str, object]:
+        ns = self._control_ns(self.move_source, "MCP_INPUT_UDT_PLAYER_MOVE", self.move_iuds)
+        ns.update({"s_ServerReleasePending": False, "s_ServerReleaseId": 0})
+        translate(self.move_source, "static int KnownConnGen()", ns, class_types={"PlayerBase"})
+        translate(
+            self.move_source, "static void FlushServerRelease()", ns,
+            class_types={"ScriptInputUserData"}, members=("s_ServerReleasePending", "s_ServerReleaseId"),
+        )
+        translate(
+            self.move_source, "static string SendStart(MCPPlayerMoveRequest request)", ns,
+            class_types={"ScriptInputUserData"}, members=("s_ServerReleasePending",),
+        )
+        return ns
+
+    def _weapon_control(self, weapon_source: str) -> dict[str, object]:
+        ns = self._control_ns(weapon_source, "MCP_INPUT_UDT_WEAPON_RAISE", self.weapon_iuds)
+        ns["s_CloseRequestId"] = 0
+        translate(weapon_source, "static int KnownConnGen()", ns, class_types={"PlayerBase"})
+        translate(
+            weapon_source, "static string SendRaiseRequest(bool raised, float ttlS)", ns,
+            class_types={"ScriptInputUserData"}, members=("s_CloseRequestId",),
+        )
+        return ns
+
+    def _mission(self, mission_source: str) -> dict[str, object]:
+        ns: dict[str, object] = {
+            "super": SimpleNamespace(InvokeOnConnect=lambda *_a: None, OnClientReconnectEvent=lambda *_a: None),
+            "MCPGodmode": SimpleNamespace(OnBodyReady=lambda *_a: None),
+        }
+        translate(mission_source, "override void InvokeOnConnect(PlayerBase player, PlayerIdentity identity)", ns)
+        translate(
+            mission_source, "override void OnClientReconnectEvent(PlayerIdentity identity, PlayerBase player)", ns
+        )
+        return ns
+
+    def _body_methods(self, body: _ConnGenBody) -> None:
+        # A body of an older tree has no Init override: nothing registers the
+        # variable, which is the state this model has to show.
+        if CONN_GEN_INIT in self.move_source:
+            translate(self.move_source, CONN_GEN_INIT, body.ns)
+            body.Init = body.ns["Init"]  # type: ignore[attr-defined]
+        else:
+            body.Init = lambda: None  # type: ignore[attr-defined]
+        translate(self.move_source, CONN_GEN_GET, body.ns, members=("m_MCPConnGen",))
+        body.MCPConnGenValue = body.ns["MCPConnGenValue"]  # type: ignore[attr-defined]
+        _translate_conn_gen(self.move_source, CONN_GEN_RPC, body.ns, ("m_MCPConnGen",))
+        body.OnRPC = body.ns["OnRPC"]  # type: ignore[attr-defined]
+
+    def new_server_body(self) -> _ConnGenBody:
+        """A new PlayerBase on the server: the game runs its Init."""
+        body = _ConnGenBody(self, "server")
+        self._body_methods(body)
+        translate(self.move_source, CONN_GEN_SET, body.ns, members=("m_MCPConnGen",))
+        translate(self.move_source, CONN_GEN_SEND, body.ns, class_types={"ScriptRPC"}, members=("m_MCPConnGen",))
+        body.MCPSetConnGen = body.ns["MCPSetConnGen"]  # type: ignore[attr-defined]
+        body.MCPSendConnGen = body.ns["MCPSendConnGen"]  # type: ignore[attr-defined]
+        body.Init()  # type: ignore[attr-defined]
+        self.servers.append(body)
+        return body
+
+    def attach_owner(self, server: _ConnGenBody) -> None:
+        """The client creates its copy of `server`'s body with the synchronized
+        variables the server has at that moment."""
+        owner = _ConnGenBody(self, "owner")
+        owner.server = server
+        self._body_methods(owner)
+        owner.Init()  # type: ignore[attr-defined]
+        owner.ns["m_MCPConnGen"] = server.conn_gen if "m_MCPConnGen" in server.registered else 0
+        self.owner = owner
+
+    def drop_owner(self) -> None:
+        """The client's body is gone (death): the next one is created anew."""
+        self.owner = None
+
+    def invoke_on_connect(self, server: _ConnGenBody) -> None:
+        """MissionServer.InvokeOnConnect names the connection of a new or loaded body."""
+        self.mission_ns["InvokeOnConnect"](server, self.identity)
+
+    def reconnect(self, server: _ConnGenBody) -> None:
+        """MissionServer.OnClientReconnectEvent: the same body, the next generation."""
+        self.mission_ns["OnClientReconnectEvent"](self.identity, server)
+
+    def deliver_rpcs(self) -> None:
+        while self.rpc_queue:
+            target, rpc_type, payload = self.rpc_queue.pop(0)
+            if self.owner is not None and self.owner.server is target:
+                self.owner.OnRPC(None, rpc_type, _ConnGenReadCtx(payload))  # type: ignore[attr-defined]
+            else:
+                self.dropped.append(payload)
+
+    def deliver_sync(self) -> None:
+        while self.sync_queue:
+            body = self.sync_queue.pop(0)
+            if self.owner is not None and self.owner.server is body and "m_MCPConnGen" in body.registered:
+                self.owner.ns["m_MCPConnGen"] = body.conn_gen
+
+    def send_move(self, move_id: int = 1) -> str:
+        request = SimpleNamespace(
+            move_id=move_id, phase=_LogString.of("hold"), speed=1.0, direction=_LogString.of("angle"),
+            angle_deg=30.0, heading_deg=0.0, target=(0.0, 0.0, 0.0), radius=0.5, seconds=5.0,
+        )
+        return self.move_ns["SendStart"](request).text  # type: ignore[operator]
+
+    def send_raise(self) -> str:
+        return self.weapon_ns["SendRaiseRequest"](True, 3.0).text  # type: ignore[operator]
+
+
+class ConnGenSyncVariableContractTest(unittest.TestCase):
+    """The number is part of the state of the body: registered as a synchronized
+    variable after super.Init(), and marked dirty after every change."""
+
+    def setUp(self) -> None:
+        self.source = _source(MOVE_PATH)
+        self.code = _without_comments(self.source)
+        self.look = _source(SCRIPTS / "4_World" / "MCP_LookAt.c")
+
+    def test_init_registers_the_conn_gen_as_a_synchronized_variable_after_super(self) -> None:
+        self.assertTrue(CONN_GEN_INIT in self.code, "MCP_PlayerMove.c has no override void Init()")
+        init = _method_body(self.source, CONN_GEN_INIT)
+        self.assertEqual(_flat(init), 'super.Init(); RegisterNetSyncVariableInt("m_MCPConnGen");')
+        self.assertEqual(self.code.count("RegisterNetSyncVariableInt("), 1)
+        # No range: the number grows with each reconnection (entityai.c:2842-2850).
+        self.assertIn('RegisterNetSyncVariableInt("m_MCPConnGen");', self.code)
+        # The member is declared in MCP_LookAt.c, which compiles before this
+        # file; a modded class only sees the members of earlier files.
+        self.assertIn("\tprotected int m_MCPConnGen;\n", self.look)
+        world = sorted(path.name.lower() for path in (SCRIPTS / "4_World").glob("*.c"))
+        self.assertLess(world.index("mcp_lookat.c"), world.index("mcp_playermove.c"))
+
+    def test_mcp_set_conn_gen_marks_the_body_after_the_change(self) -> None:
+        body = _method_body(self.source, CONN_GEN_SET)
+        self.assertEqual(_flat(body), "m_MCPConnGen = connGen; SetSynchDirty();")
+        self.assertEqual(self.code.count("SetSynchDirty("), 1)
+        # The server writes the number only here; the owner's OnRPC keeps its write.
+        writes = re.findall(r"m_MCPConnGen = ([^;]+);", self.code)
+        self.assertEqual(writes, ["connGen", "receivedGen"])
+
+
+class ConnGenDeliveryModelTest(unittest.TestCase):
+    """The two deliveries of the connection generation, translated from the
+    scripts: the server names a new body's connection before the client has that
+    body (missionserver.c:346-356), so the message is dropped and only the
+    synchronized variable can bring the number."""
+
+    def setUp(self) -> None:
+        self.move = _source(MOVE_PATH)
+        self.weapon = _source(WEAPON_PATH)
+        self.mission = _source(MISSION_PATH)
+
+    def _world(self) -> _ConnGenWorld:
+        return _ConnGenWorld(self.move, self.weapon, self.mission)
+
+    def test_a_new_character_move_start_carries_the_number_its_body_brought(self) -> None:
+        world = self._world()
+        server = world.new_server_body()
+        world.invoke_on_connect(server)
+        world.deliver_rpcs()
+        self.assertEqual(len(world.dropped), 1)
+        world.attach_owner(server)
+        # On the base the owner's body has no number and the start is refused.
+        self.assertEqual(world.send_move(1), "sent")
+        self.assertEqual(world.move_iuds[-1][3], server.conn_gen)
+        self.assertEqual(world.owner.conn_gen, server.conn_gen)
+        self.assertEqual(server.conn_gen, 1)
+
+    def test_a_new_character_weapon_raise_carries_the_number_its_body_brought(self) -> None:
+        world = self._world()
+        server = world.new_server_body()
+        world.invoke_on_connect(server)
+        world.deliver_rpcs()
+        self.assertEqual(len(world.dropped), 1)
+        world.attach_owner(server)
+        self.assertEqual(world.send_raise(), "")
+        self.assertEqual(world.weapon_iuds[-1][2], server.conn_gen)
+        self.assertEqual(world.owner.conn_gen, server.conn_gen)
+        self.assertEqual(server.conn_gen, 1)
+
+    def test_a_respawned_body_brings_the_number_as_a_new_character_does(self) -> None:
+        world = self._world()
+        first = world.new_server_body()
+        world.invoke_on_connect(first)
+        world.deliver_rpcs()
+        world.attach_owner(first)
+        world.drop_owner()
+        second = world.new_server_body()
+        world.invoke_on_connect(second)
+        world.deliver_rpcs()
+        self.assertEqual(len(world.dropped), 2)
+        world.attach_owner(second)
+        self.assertEqual(world.send_move(1), "sent")
+        self.assertEqual(world.move_iuds[-1][3], second.conn_gen)
+        self.assertEqual(world.owner.conn_gen, second.conn_gen)
+        self.assertEqual(world.send_raise(), "")
+        self.assertEqual(world.weapon_iuds[-1][2], second.conn_gen)
+
+    def test_a_reconnection_into_the_same_body_ends_with_the_new_number(self) -> None:
+        for last in ("message", "variable"):
+            with self.subTest(last=last):
+                world = self._world()
+                server = world.new_server_body()
+                # A saved character: the client already has its body, so both
+                # deliveries of the first generation arrive.
+                world.attach_owner(server)
+                world.invoke_on_connect(server)
+                world.deliver_rpcs()
+                world.deliver_sync()
+                self.assertEqual(world.owner.conn_gen, 1)
+                world.reconnect(server)
+                self.assertEqual(server.conn_gen, 2)
+                if last == "message":
+                    world.deliver_sync()
+                    world.deliver_rpcs()
+                else:
+                    world.deliver_rpcs()
+                    world.deliver_sync()
+                self.assertEqual(world.owner.conn_gen, 2)
+                self.assertEqual(world.send_move(1), "sent")
+                self.assertEqual(world.move_iuds[-1][3], 2)
+
+    def test_init_registers_the_variable_after_super_once_on_each_side(self) -> None:
+        world = self._world()
+        server = world.new_server_body()
+        world.attach_owner(server)
+        self.assertEqual(server.log, ["super.Init", "RegisterNetSyncVariableInt:m_MCPConnGen"])
+        self.assertEqual(world.owner.log, ["super.Init", "RegisterNetSyncVariableInt:m_MCPConnGen"])
+        self.assertEqual(server.registered, ["m_MCPConnGen"])
+        self.assertEqual(world.owner.registered, ["m_MCPConnGen"])
+
+    def test_mcp_set_conn_gen_marks_the_body_after_the_change(self) -> None:
+        world = self._world()
+        server = world.new_server_body()
+        world.invoke_on_connect(server)
+        self.assertEqual(server.sync_marks, [1])
+        world.attach_owner(server)
+        world.deliver_rpcs()
+        world.reconnect(server)
+        self.assertEqual(server.sync_marks, [1, 2])
+        self.assertEqual(server.conn_gen, 2)
 
 
 if __name__ == "__main__":

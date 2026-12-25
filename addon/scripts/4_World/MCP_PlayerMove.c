@@ -730,8 +730,10 @@ class MCPPlayerMoveControl
 	// The release of the previous move goes out first: the server keeps a move
 	// running when a later start is refused, so no start may stand in for a
 	// release. While that release cannot be sent the start is input_busy too.
-	// The connection generation this client last received on MCP_RPC_CONN_GEN
-	// for its own body; 0 while none has arrived (§2.5).
+	// The connection generation of this client's own body (§2.5), as the body
+	// carries it: the synchronized variable the engine copies with the body,
+	// and the MCP_RPC_CONN_GEN message the server sends to the owner; 0 while
+	// neither has named one.
 	static int KnownConnGen()
 	{
 		if (!GetGame())
@@ -924,8 +926,20 @@ modded class PlayerBase
 	// m_MCPConnGen (this body's connection generation, plan §2.5) is
 	// declared in MCP_LookAt.c, which compiles before this file: a modded
 	// class only sees members declared by earlier files of the chain.
-	// 0 until the conn-gen RPC names one; a close naming another
-	// generation must not touch the copy.
+	// It is also a synchronized variable (Init below), so the owner's body
+	// brings the number when the client creates it: a new character and a
+	// respawn had no body yet when the conn-gen RPC was sent, and lost it.
+	// A close naming another generation must not touch the copy.
+
+	// The engine copies the synchronized variables to the owner with the
+	// body itself (entityai.c:2842-2850). After super.Init(), where the game
+	// registers its own (playerbase.c:558-589). No range: the number grows
+	// with each reconnection.
+	override void Init()
+	{
+		super.Init();
+		RegisterNetSyncVariableInt("m_MCPConnGen");
+	}
 
 	// playerbase.c:6250. Ours stops here, as the weapon requests do
 	// (MCP_Weapon.c OnInputUserDataProcess).
@@ -1212,6 +1226,7 @@ modded class PlayerBase
 	void MCPSetConnGen(int connGen)
 	{
 		m_MCPConnGen = connGen;
+		SetSynchDirty();
 	}
 
 	// §2.5: the server names this connection on the body and tells the owner.
