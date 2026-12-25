@@ -12898,10 +12898,11 @@ class ProcessLifecycle:
 
         Called only when that peer is not polling.  Takes no _operation_lock:
         publishing /status never waits for a launch, a stop or a game poll.
-        `run_id` is the run the peer is bound to, when known: another run's
-        records never name this peer.  None means the field says nothing: no
-        Win32 scan, a role the run never started, a run that is not RUNNING
-        or RUNNING_IDLE, a healthy process, a dialog-less hang, or a state
+        Candidates are the RUNNING or RUNNING_IDLE runs that registered that
+        role; with `run_id`, only that run.  Without it the field is given
+        only when there is exactly one candidate: with more than one, the
+        field says nothing.  None also means no Win32 scan, a role the run
+        never started, a healthy process, a dialog-less hang, or a state
         that cannot be read.
         """
         if peer not in {"server", "client"}:
@@ -12913,6 +12914,7 @@ class ProcessLifecycle:
             runs = list(self.manifest.list_runs())
         except Exception:
             return None
+        candidates: list[tuple[RunRecord, list[ProcessRecord]]] = []
         for run in runs:
             if run_id is not None and getattr(run, "run_id", None) != run_id:
                 continue
@@ -12923,15 +12925,15 @@ class ProcessLifecycle:
                 for record in getattr(run, "processes", None) or ()
                 if record.role == peer or record.role == "offline"
             ]
-            if not records:
-                continue
-            try:
-                field = self._bridge_role_process(run, records, fns)
-            except Exception:
-                field = None
-            if field is not None:
-                return field
-        return None
+            if records:
+                candidates.append((run, records))
+        if len(candidates) != 1:
+            return None
+        run, records = candidates[0]
+        try:
+            return self._bridge_role_process(run, records, fns)
+        except Exception:
+            return None
 
     def _bridge_role_process(
         self,

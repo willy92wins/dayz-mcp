@@ -35,6 +35,7 @@ from dayz_mcp.process_lifecycle import (
     RunManifestStore,
     RunRecord,
     _registered_process_state,
+    attach_peer_process_fields,
 )
 from dayz_mcp.runtime_state import RuntimePaths
 from dayz_mcp.session_coordination import SessionCoordinator
@@ -770,6 +771,38 @@ class MultipleRunsTest(ProcessStateFixture):
             server_peer={**NOT_POLLED, "run_id": self.RUN_B},
             client_peer={**POLLING, "run_id": self.RUN_B},
         )
+        self.assertNotIn("process", payload["server_peer"], payload["server_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_not_ready"},
+        )
+
+    def test_two_bound_server_bindings_through_the_real_snapshot_name_nobody(self) -> None:
+        self._two_runs()
+        state = loopback.ServerState("test-key", time_fn=self.clock.monotonic)
+        state.lifecycle = self.lifecycle
+        state.retail_probe = lambda: {"known": True, "processes": []}
+        state.install_bound_peer(
+            instance="11111111-1111-4111-8111-111111111111",
+            role="server",
+            pid=SERVER_PID,
+            run_id=self.RUN_A,
+        )
+        state.install_bound_peer(
+            instance="22222222-2222-4222-8222-222222222222",
+            role="server",
+            pid=self.OTHER_SERVER_PID,
+            run_id=self.RUN_B,
+        )
+        snapshot = state.status_snapshot()
+        server_row = snapshot["peers"]["server"]
+        self.assertEqual(server_row["binding_state"], "BOUND")
+        self.assertIsNone(server_row["run_id"])
+        payload = {
+            "server_peer": dict(server_row),
+            "client_peer": dict(snapshot["peers"]["client"]),
+        }
+        attach_peer_process_fields(payload, self.lifecycle)
         self.assertNotIn("process", payload["server_peer"], payload["server_peer"])
         self.assertEqual(
             bridge_readiness.compute_bridge_ready(payload),
