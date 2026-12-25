@@ -4097,7 +4097,7 @@ def _dayz_test_run_report(
     library_root: Path | None,
     dayz_root: Path | None,
     item_root: Path | None,
-    launcher_probe: Callable[[], bool],
+    launcher_probe: Callable[..., bool],
     toolchain_probe: Callable[[], tuple[object, object]],
     project_mod: str | None,
     project_source: str | None,
@@ -4253,7 +4253,7 @@ def _python_launcher_dayz_test_run_report(
     library_root: Path | None,
     dayz_root: Path | None,
     item_root: Path | None,
-    launcher_probe: Callable[[], bool],
+    launcher_probe: Callable[..., bool],
     project_mod: str | None,
     project_source: str | None,
     project_dev_root: str | None,
@@ -4330,7 +4330,10 @@ def _python_launcher_dayz_test_run_report(
     )
     # A new project's bad input leaves the installed policy in force: the
     # launcher that serves the other projects is the one to report.
-    launcher_served = policy_installed or _policy_blocked_on_project_input(policy)
+    blocked_on_project = _policy_blocked_on_project_input(policy)
+    launcher_served = policy_installed or blocked_on_project
+    # Only the new project's input is missing: check the bundle without it.
+    launcher_check_mod = None if blocked_on_project else project_mod
     policy_missing_game: str | None = None
     policy_missing_folder: tuple[str, str] | None = None
     policy_missing_error: str | None = None
@@ -4380,7 +4383,8 @@ def _python_launcher_dayz_test_run_report(
         and policy_missing_folder is None
     ):
         launcher_value, launcher_error = _probe_with_deadline(
-            launcher_probe, time.monotonic() + max(0.0, probe_timeout_s)
+            lambda: launcher_probe(launcher_check_mod),
+            time.monotonic() + max(0.0, probe_timeout_s),
         )
     verified = bool(launcher_value) if launcher_error is None else False
     launcher_ok = (
@@ -4441,6 +4445,13 @@ def _python_launcher_dayz_test_run_report(
         next_steps.append(str(launcher_entry["remedy"]))
     if not prerequisites["dayz_tools"]["ok"]:
         next_steps.append(_DAYZ_TOOLS_BUILD_STEP)
+    policy_remedy = policy.get("remedy")
+    if (
+        policy.get("state") == "blocked"
+        and isinstance(policy_remedy, str)
+        and policy_remedy.strip()
+    ):
+        next_steps.insert(0, policy_remedy)
     ready = not missing
     return {
         "build_ready": ready and bool(prerequisites["dayz_tools"]["ok"]),
@@ -5098,11 +5109,12 @@ def _run_setup(
         problem["remedy"] = remedy
         return _emit({"error": problem, "missing": [], "ok": False})
 
-    probe_launcher: Callable[[], bool] = (
-        (lambda: _launcher_bundle_ready(project_mod=args.project_mod))
-        if launcher_probe is None
-        else launcher_probe
-    )
+    if launcher_probe is None:
+        def probe_launcher(project_mod: str | None = args.project_mod) -> bool:
+            return _launcher_bundle_ready(project_mod=project_mod)
+    else:
+        def probe_launcher(project_mod: str | None = None) -> bool:
+            return bool(launcher_probe())
     probe_toolchain: Callable[[], tuple[object, object]] = (
         _probe_toolchains if toolchain_probe is None else toolchain_probe
     )

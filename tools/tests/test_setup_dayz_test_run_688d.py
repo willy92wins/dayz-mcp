@@ -1265,6 +1265,28 @@ class SetupDayzTestRunTest(unittest.TestCase):
                 self.assertFalse(self.policy_path().exists())
                 self.assertFalse(os.path.lexists(str(self.state / "mods")))
 
+    def test_blocked_policy_remedy_does_not_lead_next_steps_with_a_compiled_launcher(
+        self,
+    ) -> None:
+        self.install_prerequisites()
+        for probe in (True, False):
+            with self.subTest(launcher_probe=probe):
+                code, payload, _text = self.run_setup(
+                    ["--project-mod", "DayZ_MCP", "--project-source", str(self.source)],
+                    launcher_probe=probe,
+                )
+                self.assertEqual(code, 0, payload)
+                obj = payload["dayz_test_run"]
+                policy = obj["policy"]
+                self.assertEqual(policy["state"], "blocked")
+                self.assertIsInstance(policy.get("remedy"), str)
+                self.assertTrue(policy["remedy"].strip())
+                self.assertNotIn(policy["remedy"], obj["next_steps"])
+                self.assertEqual(
+                    obj["next_steps"],
+                    [] if probe else [LAUNCHER_BUILD_STEP],
+                )
+
     # -- R2 P1: dev_root/junctions never reach inside the source ---------------
 
     def test_dev_root_server_component_junction_inside_source_is_blocked(self) -> None:
@@ -2065,7 +2087,13 @@ class PythonLauncherSetupTest(unittest.TestCase):
     ) -> tuple[int, dict[str, object], str]:
         if args is None:
             args = []
-        probe = launcher_probe if callable(launcher_probe) else (lambda: bool(launcher_probe))
+        probe: Callable[[], bool] | None
+        if launcher_probe is None:
+            probe = None
+        elif callable(launcher_probe):
+            probe = launcher_probe  # type: ignore[assignment]
+        else:
+            probe = lambda: bool(launcher_probe)
         buffer = io.StringIO()
         with redirect_stdout(buffer):
             code = setup_cmd.main(
@@ -3240,6 +3268,101 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(launcher["error"], "python_launcher_folder_missing")
         self.assertIn(str(self.source), launcher["remedy"])
         self.assertIn("ExampleMod", launcher["remedy"])
+
+    @slow_test
+    def test_bad_new_project_checks_the_installed_bundle_without_that_project(
+        self,
+    ) -> None:
+        self.install_prerequisites()
+        calls: list[str | None] = []
+
+        def bundle_ready(
+            opener: object = None, *, project_mod: str | None = None
+        ) -> bool:
+            calls.append(project_mod)
+            return project_mod is None or project_mod == "ExampleMod"
+
+        with mock.patch.object(
+            setup_cmd, "_launcher_bundle_ready", side_effect=bundle_ready
+        ):
+            code, first, _text = self.run_setup(
+                self.policy_args("ExampleMod", self.source), launcher_probe=None
+            )
+            self.assertEqual(code, 0, first)
+            self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+            self.assertEqual(calls, ["ExampleMod"])
+            bad = self.base / "mal nombre"
+            bad.mkdir()
+            code, payload, _text = self.run_setup(
+                self.policy_args("OtroMod", bad), launcher_probe=None
+            )
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["project_source"])
+        self.assertIsInstance(policy.get("remedy"), str)
+        self.assertTrue(policy["remedy"].strip())
+        self.assertEqual(
+            obj["launcher"], {"kind": "python", "ok": True, "projects": ["ExampleMod"]}
+        )
+        self.assertTrue(obj["ready"])
+        self.assertEqual(obj["missing"], [])
+        self.assertEqual(obj["next_steps"], [policy["remedy"]])
+        self.assertEqual(calls, ["ExampleMod", None])
+
+    @slow_test
+    def test_bad_first_project_puts_the_policy_remedy_first(self) -> None:
+        self.install_prerequisites()
+        bad = self.base / "mal nombre"
+        bad.mkdir()
+
+        def bundle_ready(
+            opener: object = None, *, project_mod: str | None = None
+        ) -> bool:
+            return project_mod is None
+
+        with mock.patch.object(
+            setup_cmd, "_launcher_bundle_ready", side_effect=bundle_ready
+        ):
+            code, payload, _text = self.run_setup(
+                self.policy_args("OtroMod", bad), launcher_probe=None
+            )
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["project_source"])
+        self.assertIsInstance(policy.get("remedy"), str)
+        launcher = obj["launcher"]
+        self.assertEqual(launcher["error"], "python_launcher_not_installed")
+        self.assertEqual(obj["next_steps"], [policy["remedy"], launcher["remedy"]])
+
+    @slow_test
+    def test_accepted_projects_check_the_requested_project(self) -> None:
+        self.install_prerequisites()
+        calls: list[str | None] = []
+
+        def bundle_ready(
+            opener: object = None, *, project_mod: str | None = None
+        ) -> bool:
+            calls.append(project_mod)
+            return project_mod is None or project_mod in {"ExampleMod", "SecondMod"}
+
+        with mock.patch.object(
+            setup_cmd, "_launcher_bundle_ready", side_effect=bundle_ready
+        ):
+            code, first, _text = self.run_setup(
+                self.policy_args("ExampleMod", self.source), launcher_probe=None
+            )
+            self.assertEqual(code, 0, first)
+            self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+            code, second, _text = self.run_setup(
+                self.policy_args("SecondMod", self.source_two), launcher_probe=None
+            )
+        self.assertEqual(code, 0, second)
+        self.assertEqual(second["dayz_test_run"]["policy"]["state"], "updated")
+        self.assertEqual(calls, ["ExampleMod", "SecondMod"])
 
     @slow_test
     def test_bad_first_project_reports_python_launcher_not_installed(self) -> None:
