@@ -1386,8 +1386,8 @@ def _instance_folder_missing(
 
     Every started role needs its root (dev_root\\_server, dev_root\\_client).
     The default instance also needs its ``profiles`` leaf: docs/INSTALL.md
-    requires it and setup creates it. A named instance creates its own
-    ``profiles-<token>`` leaf during the launch, so only its root is needed.
+    requires it. A named instance creates its own ``profiles-<token>`` leaf
+    during the launch, so only its root is needed.
     """
     record = _mode_record(mode)
     if record is None:
@@ -1398,9 +1398,11 @@ def _instance_folder_missing(
         if step.kind != "start" or not step.root:
             continue
         root = ntpath.join(policy.dev_root, step.root)
-        needed.append(root)
         if leaf == "profiles":
+            # Creating the leaf creates a missing root too: one step is enough.
             needed.append(ntpath.join(root, leaf))
+        else:
+            needed.append(root)
     for folder in needed:
         try:
             if not Path(folder).is_dir():
@@ -1418,17 +1420,24 @@ def _instance_config_missing_remediation(
     folder = _instance_folder_missing(policy, mode)
     if folder is None:
         return None
-    from dayz_mcp.instance_context import command_instance_selector
-    from dayz_mcp.server_cli import bound_instance_token
-
-    try:
-        selector = command_instance_selector(bound_instance_token())
-    except Exception:
-        selector = ""
-    return (
-        f"The profile folder {folder} is missing: run "
-        f"dayz-mcp setup --json{selector} to create it, then run the test again."
+    text = (
+        f"The profile folder {folder} is missing. Create it (an empty folder "
+        "is enough), then run the test again."
     )
+    record = _mode_record(mode)
+    server_root = ntpath.join(policy.dev_root, "_server")
+    if record is not None and any(
+        step.kind == "start" and step.role == "server" for step in record.steps
+    ):
+        # Without the server root there is no serverDZ.cfg either
+        # (docs/INSTALL.md), and the server exits without it.
+        try:
+            server_root_missing = not Path(server_root).is_dir()
+        except OSError:
+            server_root_missing = False
+        if server_root_missing:
+            text += f" The server also needs its serverDZ.cfg in {server_root}."
+    return text
 
 
 def _probe_server_boot_rpt(
