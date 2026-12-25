@@ -783,17 +783,19 @@ class SetupDayzTestRunTest(unittest.TestCase):
     def test_compiled_launcher_projects_read_runs_inside_the_probe_budget(self) -> None:
         self.install_prerequisites()
         calls: list[bool] = []
+        release = threading.Event()
+        self.addCleanup(release.set)
 
         def slow_projects() -> list[str]:
             calls.append(threading.current_thread() is threading.main_thread())
-            time.sleep(0.5)
+            release.wait(30.0)
             return []
 
         with mock.patch.object(
             setup_cmd, "_compiled_launcher_projects", side_effect=slow_projects
         ):
             code, payload, _text = self.run_setup(
-                launcher_probe=True, probe_timeout_s=0.2
+                launcher_probe=True, probe_timeout_s=1.0
             )
         self.assertEqual(code, 0, payload)
         self.assertTrue(payload["ok"])
@@ -3074,13 +3076,18 @@ class PythonLauncherSetupTest(unittest.TestCase):
         def failing() -> bool:
             raise RuntimeError("the probe could not read the bundle")
 
-        def slow() -> bool:
-            time.sleep(1.0)
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def stuck() -> bool:
+            release.wait(30.0)
             return True
 
+        # The same budget bounds every read of the disk before the probe: a
+        # tenth of a second was too short for them on a busy machine.
         for label, probe, budget in (
             ("failed", failing, 5.0),
-            ("timeout", slow, 0.1),
+            ("timeout", stuck, 1.0),
         ):
             with self.subTest(probe=label):
                 if self.policy_path().exists():
@@ -3432,7 +3439,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         def slow_install(
             policy_path: object, launcher_id: str = "dayz-test-v1"
         ) -> dict[str, object]:
-            time.sleep(0.8)
+            time.sleep(1.2)
             return real_install(policy_path, launcher_id)
 
         probe_calls: list[bool] = []
@@ -3443,7 +3450,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
 
         with mock.patch.object(windows_launcher, "install", new=slow_install):
             code, payload, _text = self.run_setup(
-                [], launcher_probe=probe, probe_timeout_s=0.5
+                [], launcher_probe=probe, probe_timeout_s=1.0
             )
         self.assertEqual(code, 0, payload)
         obj = payload["dayz_test_run"]
