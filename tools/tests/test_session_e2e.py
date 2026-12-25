@@ -43,10 +43,17 @@ class IntegrationDaemon:
         self.config = ServerConfig(
             mode="daemon", key=key, port=port, log_sink=lambda _message: None
         )
+        # The stuck scan reads this host's process table: a hung DayZDiag
+        # elsewhere would put its pid in the status these tests inspect.
+        no_stuck_processes = {"known": True, "processes": []}
         with patch.dict(os.environ, {"LOCALAPPDATA": runtime_root}), patch.object(
             daemon.orphan_guard,
             "snapshot_retail_processes",
             return_value={"known": True, "processes": []},
+        ), patch.object(
+            daemon, "_stuck_candidates_probe", return_value=no_stuck_processes
+        ), patch.object(
+            daemon, "_stuck_children_probe", return_value=no_stuck_processes
         ), patch.object(daemon, "_ensure_identity_migration", return_value=None):
             self.state = daemon.build_server_state(
                 self.config, key, activate_coordination=True
