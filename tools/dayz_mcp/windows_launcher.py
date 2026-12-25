@@ -499,28 +499,6 @@ def _load_verified_bundle(
     )
 
 
-def _host_argv(
-    bundle: VerifiedWindowsBundle, site_packages: str, *, lifecycle: bool
-) -> list[str]:
-    """The command line ``windows_relay`` starts the sealed host with."""
-    argv = [
-        sys.executable,
-        "-I",
-        "-S",
-        "-c",
-        bundle.host_source.decode("utf-8"),
-        "--bundle",
-        str(bundle.root),
-        "--app-sha256",
-        bundle.app_sha256,
-        "--site-packages",
-        site_packages,
-    ]
-    if lifecycle:
-        argv.append("--lifecycle-child")
-    return argv
-
-
 # ---------------------------------------------------------------- CLI
 
 
