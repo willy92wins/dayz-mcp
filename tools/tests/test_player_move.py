@@ -2360,6 +2360,7 @@ class _ConnGenWorld:
         self.owner_seen: list[int] = []
         self.move_iuds: list[list[object]] = []
         self.weapon_iuds: list[list[object]] = []
+        self.rpc_write_ok = True
         self.rpc_conn_gen = int(re.search(r"const int MCP_RPC_CONN_GEN = (\d+);", move_source).group(1))
         # main has no question id yet: the model still names the one SPEC gives.
         ask_id = re.search(r"const int MCP_RPC_CONN_GEN_ASK = (\d+);", move_source)
@@ -2388,10 +2389,15 @@ class _ConnGenWorld:
                 self.values: list[object] = []
 
             def Write(self, value: object) -> bool:
+                if not world.rpc_write_ok:
+                    return False
                 self.values.append(value)
                 return True
 
             def Send(self, target: object, rpc_type: int, _reliable: bool, identity: object) -> None:
+                # No ScriptRPC of the game goes out with no data: drop it like the engine may.
+                if not self.values:
+                    return
                 world.rpc_queue.append((target, rpc_type, list(self.values), identity))  # type: ignore[arg-type]
 
         return FakeScriptRPC
@@ -2571,14 +2577,18 @@ class _ConnGenWorld:
         """One MCPClientBridge.OnTick."""
         self.tick_ns["OnTick"](0.0)  # type: ignore[operator]
 
-    def deliver_rpcs(self, rpc_type: int | None = None, newest_first: bool = False) -> None:
+    def deliver_rpcs(self, rpc_type: int | None = None) -> None:
         """Deliver queued messages to the peer that has the body they are sent
         on; the rest stay queued. A message whose receiver has no such body is
         dropped."""
         while True:
-            order = range(len(self.rpc_queue) - 1, -1, -1) if newest_first else range(len(self.rpc_queue))
             chosen = next(
-                (index for index in order if rpc_type is None or self.rpc_queue[index][1] == rpc_type), None
+                (
+                    index
+                    for index in range(len(self.rpc_queue))
+                    if rpc_type is None or self.rpc_queue[index][1] == rpc_type
+                ),
+                None,
             )
             if chosen is None:
                 return
@@ -2722,7 +2732,7 @@ class ConnGenAskModelTest(unittest.TestCase):
         world.tick()
         self.assertEqual(len(world.rpc_queue), 1)
         target, rpc_type, payload, recipient = world.rpc_queue[0]
-        self.assertEqual((target, rpc_type, payload, recipient), (world.owner, world.rpc_conn_gen_ask, [], None))
+        self.assertEqual((target, rpc_type, payload, recipient), (world.owner, world.rpc_conn_gen_ask, [True], None))
         world.deliver_rpcs(world.rpc_conn_gen_ask)
         # The server answers the sender with MCPSendConnGen(sender).
         self.assertEqual(len(world.rpc_queue), 1)
@@ -2797,6 +2807,36 @@ class ConnGenAskModelTest(unittest.TestCase):
                 self.assertEqual(world.owner.conn_gen, 2)
                 self.assertEqual(world.send_move(1), "sent")
                 self.assertEqual(world.move_iuds[-1][3], 2)
+
+    def test_a_failed_write_sends_nothing_and_the_next_tick_asks_again(self) -> None:
+        world = self._world()
+        server = self._new_character(world)
+        owner = world.owner
+        assert owner is not None
+        world.rpc_write_ok = False
+        world.tick()
+        self.assertEqual(world.rpc_queue, [])
+        self.assertFalse(owner.asked)
+        world.rpc_write_ok = True
+        world.tick()
+        self.assertEqual(len(world.rpc_queue), 1)
+        self.assertEqual(world.rpc_queue[0][1], world.rpc_conn_gen_ask)
+        self.assertTrue(owner.asked)
+        world.deliver_rpcs()
+        self.assertEqual(owner.conn_gen, server.conn_gen)
+
+    def test_without_multiplayer_nothing_is_sent(self) -> None:
+        world = self._world()
+        server = world.new_server_body()
+        owner = world.attach_owner(server)
+        world.games["client"] = SimpleNamespace(
+            IsMultiplayer=lambda: False, IsClient=lambda: True, IsServer=lambda: False,
+            IsDedicatedServer=lambda: False, GetPlayer=lambda: owner,
+        )
+        for _ in range(3):
+            world.tick()
+        self.assertEqual(world.rpc_queue, [])
+        self.assertFalse(owner.asked)
 
     def test_one_question_per_body_and_none_when_the_number_is_already_there(self) -> None:
         world = self._world()

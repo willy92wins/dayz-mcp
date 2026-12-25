@@ -1256,12 +1256,17 @@ modded class PlayerBase
 		{
 			return;
 		}
-		if (!GetGame() || !GetGame().IsClient() || GetGame().IsDedicatedServer())
+		if (!GetGame() || !GetGame().IsClient() || GetGame().IsDedicatedServer() || !GetGame().IsMultiplayer())
+		{
+			return;
+		}
+		rpc = new ScriptRPC();
+		// No ScriptRPC of the game goes out empty; the value itself is unused.
+		if (!rpc.Write(true))
 		{
 			return;
 		}
 		m_MCPConnGenAsked = true;
-		rpc = new ScriptRPC();
 		rpc.Send(this, MCP_RPC_CONN_GEN_ASK, true, null);
 	}
 
