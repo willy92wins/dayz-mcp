@@ -143,7 +143,8 @@ class MCPWeaponControl
 		return s_CloseRequestId;
 	}
 
-	// The connection generation this client last received (§2.5); 0 = none.
+	// The connection generation of this client's own body (§2.5), as
+	// MCPPlayerMoveControl.KnownConnGen reads it; 0 = none.
 	static int KnownConnGen()
 	{
 		if (!GetGame())

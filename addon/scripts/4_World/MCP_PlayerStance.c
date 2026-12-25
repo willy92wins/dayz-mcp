@@ -162,7 +162,7 @@ modded class PlayerBase
 		// (MissionServer.c:52-62) is the usual setter and announces it once,
 		// but for a new character it runs before the client has that body,
 		// so that announcement is lost. Re-announce the current generation
-		// before the start RPC (MCP_PlayerMove.c:1207-1233), so the owner
+		// before the start RPC (MCPSendConnGen, MCP_PlayerMove.c), so the owner
 		// always knows the generation it must write back; a body that still
 		// has none takes the documented first connection generation.
 		if (MCPConnGenValue() == 0)

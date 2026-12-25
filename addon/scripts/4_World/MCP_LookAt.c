@@ -863,8 +863,9 @@ modded class PlayerBase
 	protected string m_MCPLookLastNote;
 	// The way the owner latched at the look's start (MCPLookAtControl.LatchDeg).
 	protected int m_MCPLookTurn;
-	// Connection generation of this body (plan §2.5), set by the conn-gen
-	// RPC in MCP_PlayerMove.c (MCPSetConnGen) and read there, in
+	// Connection generation of this body (plan §2.5). The server sets it
+	// (MCPSetConnGen, MCP_PlayerMove.c) and it reaches the owner as a
+	// synchronized variable and by the conn-gen RPC. Read there, in
 	// MCP_Weapon.c (via MCPConnGenValue) and by MCPLookCloseServer below.
 	// Declared here, not in MCP_PlayerMove.c: this file compiles before
 	// MCP_PlayerMove.c, and a modded class only sees members declared by
