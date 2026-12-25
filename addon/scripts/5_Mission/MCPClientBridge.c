@@ -756,6 +756,17 @@ class MCPClientBridge extends MCPJobRunnerOwner
 			return;
 		}
 
+		// §2.5: the server named this body's connection before the client had
+		// the body (a new character, a respawn) and that announcement was lost;
+		// the owner asks its own body once for the number (MCPAskConnGen,
+		// MCP_PlayerMove.c). After the return above: an unconfigured bridge
+		// sends nothing.
+		PlayerBase connGenPlayer = PlayerBase.Cast(GetGame().GetPlayer());
+		if (connGenPlayer)
+		{
+			connGenPlayer.MCPAskConnGen();
+		}
+
 		if (!m_DialogHostTried && IsClientInGame())
 		{
 			m_DialogHostTried = true;

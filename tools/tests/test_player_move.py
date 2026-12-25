@@ -2242,30 +2242,34 @@ class DisconnectPremiseCheckTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# §2.5 conn gen: the number of a connection travels in the body itself, as a
-# synchronized variable, and not only in a message sent once to a body the
-# client may not have yet (a new character and a respawn are created on the
-# server in the same moment it names their connection, missionserver.c:346-356).
+# §2.5 conn gen: the server names the connection of a body and announces it
+# (MCP_RPC_CONN_GEN). A new character's body is created on the server in the
+# same moment InvokeOnConnect names it, and a respawn gets its body the same
+# way (missionserver.c:346-356): the client has no body yet and the
+# announcement is lost. The owner asks its own body once for the number
+# (MCPAskConnGen, MCP_RPC_CONN_GEN_ASK), and the server answers the owner of
+# the body (MCPAnswerConnGenAsk) with the message that already exists.
 # ---------------------------------------------------------------------------
 MISSION_PATH = SCRIPTS / "5_Mission" / "MissionServer.c"
-CONN_GEN_INIT = "override void Init()"
+CLIENT_BRIDGE_PATH = SCRIPTS / "5_Mission" / "MCPClientBridge.c"
 CONN_GEN_SET = "void MCPSetConnGen(int connGen)"
 CONN_GEN_SEND = "void MCPSendConnGen(PlayerIdentity identity)"
 CONN_GEN_GET = "int MCPConnGenValue()"
 CONN_GEN_RPC = "override void OnRPC(PlayerIdentity sender, int rpc_type, ParamsReadContext ctx)"
-_SYNC_CLASS_TYPES = ("ScriptInputUserData", "ScriptRPC", "PlayerIdentity", "ParamsReadContext", "PlayerBase")
+CONN_GEN_ASK = "void MCPAskConnGen()"
+CONN_GEN_ANSWER = "protected void MCPAnswerConnGenAsk(PlayerIdentity sender)"
+CLIENT_TICK = "void OnTick(float timeslice)"
+_CONN_GEN_CLASS_TYPES = ("ScriptInputUserData", "ScriptRPC", "PlayerIdentity", "ParamsReadContext", "PlayerBase")
 
 
-def _translate_conn_gen(
-    source: str, signature: str, ns: dict[str, object], members: tuple[str, ...] = ()
-) -> None:
-    """One method of the scripts as Python, with ParamsReadContext.Read as the
-    out parameter it is (as test_player_set_stance translates the stance RPCs)."""
-    body = _enforce_method_body(source, signature)
+def _exec_conn_gen(signature: str, body: str, ns: dict[str, object], members: tuple[str, ...]) -> None:
+    """Translate one method body of the scripts into `ns`, with
+    ParamsReadContext.Read as the out parameter it is (as test_player_set_stance
+    translates the stance RPCs)."""
     name, py_code = python_source(
         signature + "\n{" + body + "}\n",
         signature,
-        class_types=_SYNC_CLASS_TYPES,
+        class_types=_CONN_GEN_CLASS_TYPES,
         members=members,
     )
     py_code = re.sub(r"ctx\.Read\((\w+)\)", r"(_r := ctx._read(), \1 := _r[1])[0][0]", py_code)
@@ -2278,8 +2282,14 @@ def _translate_conn_gen(
     exec(compile(py_code, f"<enforce:{name}>", "exec"), ns)
 
 
+def _translate_conn_gen(
+    source: str, signature: str, ns: dict[str, object], members: tuple[str, ...] = ()
+) -> None:
+    _exec_conn_gen(signature, _enforce_method_body(source, signature), ns, members)
+
+
 class _ConnGenReadCtx:
-    """ParamsReadContext of the conn-gen message: what the server wrote."""
+    """ParamsReadContext of a conn-gen message: the values the sender wrote."""
 
     def __init__(self, values: list[object]) -> None:
         self._values = list(values)
@@ -2293,61 +2303,67 @@ class _ConnGenReadCtx:
         return True, value
 
 
+class _ConnGenIdentity:
+    """PlayerIdentity: the server compares GetId() (MCPBridge.c:2150-2190)."""
+
+    def __init__(self, player_id: str) -> None:
+        self.player_id = player_id
+
+    def GetId(self) -> str:
+        return self.player_id
+
+
 class _ConnGenBody:
-    """One side's copy of a PlayerBase body: the member the conn-gen code keeps
-    and the engine calls it makes. SetSynchDirty takes effect on a server only
-    (entityai.c:3063-3064)."""
+    """One peer's copy of a PlayerBase body: the members the conn-gen code
+    keeps and the engine calls it makes."""
 
     def __init__(self, world: "_ConnGenWorld", role: str) -> None:
         self.world = world
         self.role = role
+        # The other peer's copy of this same body, when it has one.
         self.server: "_ConnGenBody | None" = None
-        self.registered: list[str] = []
-        self.sync_marks: list[int] = []
-        self.log: list[str] = []
+        self.owner: "_ConnGenBody | None" = None
+        self.identity: object | None = None
         self.ns: dict[str, object] = {
             "this": self,
             "m_MCPConnGen": 0,
-            "super": SimpleNamespace(Init=lambda: self.log.append("super.Init"), OnRPC=lambda *_a: None),
-            "RegisterNetSyncVariableInt": self._register,
-            "SetSynchDirty": self._set_synch_dirty,
+            "m_MCPConnGenAsked": False,
+            "super": SimpleNamespace(OnRPC=lambda *_a: None),
             "GetGame": lambda: world.games["server" if role == "server" else "client"],
             "ScriptRPC": world.rpc_class,
             "MCP_RPC_CONN_GEN": world.rpc_conn_gen,
+            "MCP_RPC_CONN_GEN_ASK": world.rpc_conn_gen_ask,
+            "GetIdentity": lambda: self.identity,
         }
-
-    def _register(self, name: object) -> None:
-        text = name.text if isinstance(name, EnforceString) else str(name)
-        self.registered.append(text)
-        self.log.append("RegisterNetSyncVariableInt:" + text)
-
-    def _set_synch_dirty(self) -> None:
-        self.sync_marks.append(self.conn_gen)
-        if self.role == "server":
-            self.world.sync_queue.append(self)
 
     @property
     def conn_gen(self) -> int:
         return int(self.ns["m_MCPConnGen"])
 
+    @property
+    def asked(self) -> bool:
+        return bool(self.ns["m_MCPConnGenAsked"])
+
 
 class _ConnGenWorld:
-    """A server and its client for one player, with the two deliveries of the
-    connection generation: the MCP_RPC_CONN_GEN message (queued until the test
-    delivers it; a message for a body the client does not have is dropped) and
-    the synchronized variable the engine copies with the body (entityai.c:2842-2850)."""
+    """A server and its client for one player, with the conn-gen messages of
+    §2.5: the announcement MCP_RPC_CONN_GEN, the question MCP_RPC_CONN_GEN_ASK
+    and its answer. Messages are queued until the test delivers them; one sent
+    on a body that the receiver does not have is dropped."""
 
-    def __init__(self, move_source: str, weapon_source: str, mission_source: str) -> None:
+    def __init__(self, move_source: str, weapon_source: str, mission_source: str, bridge_source: str) -> None:
         self.move_source = move_source
-        self.identity = object()
-        self.owner: "_ConnGenBody | None" = None
+        self.identity = _ConnGenIdentity("owner")
+        self.owner: _ConnGenBody | None = None
         self.servers: list[_ConnGenBody] = []
-        self.rpc_queue: list[tuple[_ConnGenBody, int, list[object]]] = []
+        self.rpc_queue: list[tuple[_ConnGenBody, int, list[object], object]] = []
         self.dropped: list[list[object]] = []
-        self.sync_queue: list[_ConnGenBody] = []
         self.move_iuds: list[list[object]] = []
         self.weapon_iuds: list[list[object]] = []
         self.rpc_conn_gen = int(re.search(r"const int MCP_RPC_CONN_GEN = (\d+);", move_source).group(1))
+        # main has no question id yet: the model still names the one SPEC gives.
+        ask_id = re.search(r"const int MCP_RPC_CONN_GEN_ASK = (\d+);", move_source)
+        self.rpc_conn_gen_ask = int(ask_id.group(1)) if ask_id else 78541074
         self.rpc_class = self._rpc_class()
         self.games = {
             "client": SimpleNamespace(
@@ -2362,6 +2378,7 @@ class _ConnGenWorld:
         self.move_ns = self._move_control()
         self.weapon_ns = self._weapon_control(weapon_source)
         self.mission_ns = self._mission(mission_source)
+        self.tick_ns = self._bridge_tick(bridge_source)
 
     def _rpc_class(self) -> type:
         world = self
@@ -2374,8 +2391,8 @@ class _ConnGenWorld:
                 self.values.append(value)
                 return True
 
-            def Send(self, target: object, rpc_type: int, _reliable: bool, _identity: object) -> None:
-                world.rpc_queue.append((target, rpc_type, list(self.values)))
+            def Send(self, target: object, rpc_type: int, _reliable: bool, identity: object) -> None:
+                world.rpc_queue.append((target, rpc_type, list(self.values), identity))  # type: ignore[arg-type]
 
         return FakeScriptRPC
 
@@ -2441,43 +2458,105 @@ class _ConnGenWorld:
         )
         return ns
 
-    def _body_methods(self, body: _ConnGenBody) -> None:
-        # A body of an older tree has no Init override: nothing registers the
-        # variable, which is the state this model has to show.
-        if CONN_GEN_INIT in self.move_source:
-            translate(self.move_source, CONN_GEN_INIT, body.ns)
-            body.Init = body.ns["Init"]  # type: ignore[attr-defined]
-        else:
-            body.Init = lambda: None  # type: ignore[attr-defined]
+    def _bridge_tick(self, bridge_source: str) -> dict[str, object]:
+        """MCPClientBridge.OnTick, translated: it asks for the local player's
+        number after the return of a bridge that is not configured."""
+        body = _enforce_method_body(bridge_source, CLIENT_TICK)
+        # The translator refuses '/', which integer division makes ambiguous;
+        # the tick's only division is 1.0 / m_PollHz.
+        divided = body.replace("1.0 / m_PollHz", "MCPFloatDiv(1.0, m_PollHz)")
+        if divided == body:
+            raise AssertionError("OnTick no longer divides 1.0 / m_PollHz: update this model")
+        defaults: dict[str, object] = {
+            "m_Accum": 0.0, "m_Backoff": 0.0, "m_Configured": True, "m_DialogHostTried": True,
+            "m_InitAccumS": 0.0, "m_InitAttempts": 1, "m_JobRunner": None, "m_Pending": None,
+            "m_PollCallbackRefs": None, "m_PollHz": 1.0, "m_PollInFlight": False,
+            "m_PollInFlightS": 0.0, "m_RepollNow": False, "m_SincePollS": 0.0, "m_Tick": 0,
+        }
+        members = tuple(sorted(set(re.findall(r"\b(m_\w+)\b", divided))))
+        unknown = [name for name in members if name not in defaults]
+        if unknown:
+            raise AssertionError(f"OnTick uses members this model does not set: {unknown}")
+        quiet = SimpleNamespace(Tick=lambda *_a: None, MaintainFromTick=lambda *_a: None)
+        ns: dict[str, object] = {
+            "_S": _LogString,
+            "GetGame": lambda: self.games["client"],
+            "PlayerBase": SimpleNamespace(Cast=lambda player: player),
+            "MCPWeaponControl": quiet,
+            "MCPInputTriggerControl": quiet,
+            "MCPPlayerMoveControl": quiet,
+            "MCPAnimTimeline": quiet,
+            "MCPPlayerTrace": quiet,
+            "TickCameraHandoff": lambda: None,
+            "TickCameraPath": lambda _timeslice: None,
+            "MaintainMCPEmoteStarted": lambda: None,
+            "MaintainMCPPause": lambda: None,
+            "MaintainMCPMapMenu": lambda: None,
+            "TryInit": lambda: None,
+            "IsClientInGame": lambda: True,
+            "EnsureDialogHost": lambda: None,
+            "ContinueStartPauseMenu": lambda: None,
+            "DrainPending": lambda: None,
+            "Log": lambda _line: None,
+            "AbandonInFlightPoll": lambda: None,
+            "OnPollFail": lambda _why: None,
+            "StartPoll": lambda: None,
+            "MCPFloatDiv": lambda left, right: left / right,
+            "INIT_RETRY_S": 1.0,
+            "PENDING_POLL_THRESHOLD": 1,
+            "POLL_WATCHDOG_S": 30.0,
+            **defaults,
+        }
+        _exec_conn_gen(CLIENT_TICK, divided, ns, members)
+        return ns
+
+    def _body(self, role: str) -> _ConnGenBody:
+        body = _ConnGenBody(self, role)
         translate(self.move_source, CONN_GEN_GET, body.ns, members=("m_MCPConnGen",))
         body.MCPConnGenValue = body.ns["MCPConnGenValue"]  # type: ignore[attr-defined]
         _translate_conn_gen(self.move_source, CONN_GEN_RPC, body.ns, ("m_MCPConnGen",))
         body.OnRPC = body.ns["OnRPC"]  # type: ignore[attr-defined]
+        if CONN_GEN_ANSWER in self.move_source:
+            translate(self.move_source, CONN_GEN_ANSWER, body.ns, members=("m_MCPConnGen",))
+        else:
+            body.ns["MCPAnswerConnGenAsk"] = lambda _sender: None
+        return body
 
     def new_server_body(self) -> _ConnGenBody:
-        """A new PlayerBase on the server: the game runs its Init."""
-        body = _ConnGenBody(self, "server")
-        self._body_methods(body)
+        """A new PlayerBase on the server."""
+        body = self._body("server")
+        body.identity = self.identity
         translate(self.move_source, CONN_GEN_SET, body.ns, members=("m_MCPConnGen",))
         translate(self.move_source, CONN_GEN_SEND, body.ns, class_types={"ScriptRPC"}, members=("m_MCPConnGen",))
         body.MCPSetConnGen = body.ns["MCPSetConnGen"]  # type: ignore[attr-defined]
         body.MCPSendConnGen = body.ns["MCPSendConnGen"]  # type: ignore[attr-defined]
-        body.Init()  # type: ignore[attr-defined]
         self.servers.append(body)
         return body
 
-    def attach_owner(self, server: _ConnGenBody) -> None:
-        """The client creates its copy of `server`'s body with the synchronized
-        variables the server has at that moment."""
-        owner = _ConnGenBody(self, "owner")
+    def attach_owner(self, server: _ConnGenBody) -> _ConnGenBody:
+        """The client creates its copy of `server`'s body; a reconnection gives
+        it a new client body for the same server body."""
+        owner = self._body("owner")
+        if CONN_GEN_ASK in self.move_source:
+            translate(
+                self.move_source, CONN_GEN_ASK, owner.ns,
+                class_types={"ScriptRPC"}, members=("m_MCPConnGen", "m_MCPConnGenAsked"),
+            )
+            owner.MCPAskConnGen = owner.ns["MCPAskConnGen"]  # type: ignore[attr-defined]
+        else:
+            owner.MCPAskConnGen = lambda: None  # type: ignore[attr-defined]
         owner.server = server
-        self._body_methods(owner)
-        owner.Init()  # type: ignore[attr-defined]
-        owner.ns["m_MCPConnGen"] = server.conn_gen if "m_MCPConnGen" in server.registered else 0
+        server.owner = owner
         self.owner = owner
+        return owner
 
     def drop_owner(self) -> None:
-        """The client's body is gone (death): the next one is created anew."""
+        """The client's body is gone (death); the next one is created anew."""
+        if self.owner is not None:
+            server = self.owner.server
+            if server is not None:
+                server.owner = None
+            self.owner.server = None
         self.owner = None
 
     def invoke_on_connect(self, server: _ConnGenBody) -> None:
@@ -2488,19 +2567,39 @@ class _ConnGenWorld:
         """MissionServer.OnClientReconnectEvent: the same body, the next generation."""
         self.mission_ns["OnClientReconnectEvent"](self.identity, server)
 
-    def deliver_rpcs(self) -> None:
-        while self.rpc_queue:
-            target, rpc_type, payload = self.rpc_queue.pop(0)
-            if self.owner is not None and self.owner.server is target:
-                self.owner.OnRPC(None, rpc_type, _ConnGenReadCtx(payload))  # type: ignore[attr-defined]
-            else:
-                self.dropped.append(payload)
+    def tick(self) -> None:
+        """One MCPClientBridge.OnTick."""
+        self.tick_ns["OnTick"](0.0)  # type: ignore[operator]
 
-    def deliver_sync(self) -> None:
-        while self.sync_queue:
-            body = self.sync_queue.pop(0)
-            if self.owner is not None and self.owner.server is body and "m_MCPConnGen" in body.registered:
-                self.owner.ns["m_MCPConnGen"] = body.conn_gen
+    def deliver_rpcs(self, rpc_type: int | None = None, newest_first: bool = False) -> None:
+        """Deliver queued messages to the peer that has the body they are sent
+        on; the rest stay queued. A message whose receiver has no such body is
+        dropped."""
+        while True:
+            order = range(len(self.rpc_queue) - 1, -1, -1) if newest_first else range(len(self.rpc_queue))
+            chosen = next(
+                (index for index in order if rpc_type is None or self.rpc_queue[index][1] == rpc_type), None
+            )
+            if chosen is None:
+                return
+            target, kind, payload, identity = self.rpc_queue.pop(chosen)
+            self._route(target, kind, payload, identity)
+
+    def _route(self, target: _ConnGenBody, rpc_type: int, payload: list[object], identity: object) -> None:
+        ctx = _ConnGenReadCtx(payload)
+        if target.role == "owner":
+            # Sent by the client on its own body: the server's copy receives it.
+            server = target.server
+            if server is None:
+                self.dropped.append(payload)
+                return
+            server.OnRPC(self.identity, rpc_type, ctx)  # type: ignore[attr-defined]
+            return
+        # Sent by the server on its body: the client's copy of it receives it.
+        if self.owner is None or self.owner is not target.owner:
+            self.dropped.append(payload)
+            return
+        self.owner.OnRPC(None, rpc_type, ctx)  # type: ignore[attr-defined]
 
     def send_move(self, move_id: int = 1) -> str:
         request = SimpleNamespace(
@@ -2514,136 +2613,225 @@ class _ConnGenWorld:
 
 
 class ConnGenSyncVariableContractTest(unittest.TestCase):
-    """The number is part of the state of the body: registered as a synchronized
-    variable after super.Init(), and marked dirty after every change."""
+    """docs/SERVERMOD.md supports loading the addon on the server only
+    (-serverMod=), with clients that do not have it. Synchronized variables
+    travel by position and both sides must register the same ones in the same
+    order: the addon registers none."""
+
+    def test_no_addon_script_registers_a_synchronized_variable(self) -> None:
+        register = re.compile(r"\bRegisterNetSyncVariable\w*\s*\(")
+        found = [
+            path.relative_to(SCRIPTS).as_posix()
+            for path in sorted(SCRIPTS.rglob("*.c"))
+            if register.search(_without_comments(_source(path)))
+        ]
+        self.assertEqual(
+            found,
+            [],
+            "the addon loads on the server only (-serverMod=) with clients that do not have it, "
+            "and synchronized variables travel by position (docs/SERVERMOD.md): no addon "
+            "script may register one",
+        )
+
+
+class ConnGenAskSourceTest(unittest.TestCase):
+    """The client bridge asks for the local player's number once per tick, after
+    the return of a bridge that is not configured; nothing else asks."""
 
     def setUp(self) -> None:
-        self.source = _source(MOVE_PATH)
-        self.code = _without_comments(self.source)
-        self.look = _source(SCRIPTS / "4_World" / "MCP_LookAt.c")
+        self.bridge = _source(CLIENT_BRIDGE_PATH)
+        self.tick = _method_body(self.bridge, CLIENT_TICK)
 
-    def test_init_registers_the_conn_gen_as_a_synchronized_variable_after_super(self) -> None:
-        self.assertTrue(CONN_GEN_INIT in self.code, "MCP_PlayerMove.c has no override void Init()")
-        init = _method_body(self.source, CONN_GEN_INIT)
-        self.assertEqual(_flat(init), 'super.Init(); RegisterNetSyncVariableInt("m_MCPConnGen");')
-        self.assertEqual(self.code.count("RegisterNetSyncVariableInt("), 1)
-        # No range: the number grows with each reconnection (entityai.c:2842-2850).
-        self.assertIn('RegisterNetSyncVariableInt("m_MCPConnGen");', self.code)
-        # The member is declared in MCP_LookAt.c, which compiles before this
-        # file; a modded class only sees the members of earlier files.
-        self.assertIn("\tprotected int m_MCPConnGen;\n", self.look)
-        world = sorted(path.name.lower() for path in (SCRIPTS / "4_World").glob("*.c"))
-        self.assertLess(world.index("mcp_lookat.c"), world.index("mcp_playermove.c"))
+    def test_the_tick_asks_for_the_local_player_after_the_unconfigured_return(self) -> None:
+        unconfigured = _if_body(self.tick, "!m_Configured")
+        self.assertTrue(unconfigured.rstrip().endswith("return;"))
+        self.assertGreater(
+            self.tick.index("connGenPlayer.MCPAskConnGen();"),
+            self.tick.index("if (!m_Configured)") + len(unconfigured),
+        )
+        _in_order(
+            self,
+            self.tick,
+            "PlayerBase connGenPlayer = PlayerBase.Cast(GetGame().GetPlayer());",
+            "if (connGenPlayer)",
+            "connGenPlayer.MCPAskConnGen();",
+        )
 
-    def test_mcp_set_conn_gen_marks_the_body_after_the_change(self) -> None:
-        body = _method_body(self.source, CONN_GEN_SET)
-        self.assertEqual(_flat(body), "m_MCPConnGen = connGen; SetSynchDirty();")
-        self.assertEqual(self.code.count("SetSynchDirty("), 1)
-        # The server writes the number only here; the owner's OnRPC keeps its write.
-        writes = re.findall(r"m_MCPConnGen = ([^;]+);", self.code)
-        self.assertEqual(writes, ["connGen", "receivedGen"])
+    def test_the_client_bridge_is_the_only_caller(self) -> None:
+        callers = [
+            path.relative_to(SCRIPTS).as_posix()
+            for path in sorted(SCRIPTS.rglob("*.c"))
+            if re.search(r"\.MCPAskConnGen\(\)", _without_comments(_source(path)))
+        ]
+        self.assertEqual(callers, ["5_Mission/MCPClientBridge.c"])
+
+    def test_the_question_id_is_new_and_unique(self) -> None:
+        move = _source(MOVE_PATH)
+        self.assertIn("const int MCP_RPC_CONN_GEN_ASK = 78541074;", move)
+        self.assertIn("const int MCP_RPC_CONN_GEN = 78541073;", move)
+        values = []
+        for path in sorted(SCRIPTS.rglob("*.c")):
+            values += [int(v) for v in re.findall(r"(?m)^\s*const int \w+ = (-?\d+);", _source(path))]
+        self.assertEqual(values.count(78541074), 1)
 
 
-class ConnGenDeliveryModelTest(unittest.TestCase):
-    """The two deliveries of the connection generation, translated from the
-    scripts: the server names a new body's connection before the client has that
-    body (missionserver.c:346-356), so the message is dropped and only the
-    synchronized variable can bring the number."""
+class ConnGenAskModelTest(unittest.TestCase):
+    """The messages between the two bodies, translated from the scripts: the
+    announcement of a new character's connection was sent before the client had
+    the body and was lost; the bridge ticks, the owner asks its own body once,
+    the server answers the owner, and the start of a move and of a raised weapon
+    then carry the server's number."""
 
     def setUp(self) -> None:
         self.move = _source(MOVE_PATH)
         self.weapon = _source(WEAPON_PATH)
         self.mission = _source(MISSION_PATH)
+        self.bridge = _source(CLIENT_BRIDGE_PATH)
 
     def _world(self) -> _ConnGenWorld:
-        return _ConnGenWorld(self.move, self.weapon, self.mission)
+        return _ConnGenWorld(self.move, self.weapon, self.mission, self.bridge)
 
-    def test_a_new_character_move_start_carries_the_number_its_body_brought(self) -> None:
-        world = self._world()
+    def _new_character(self, world: _ConnGenWorld) -> _ConnGenBody:
+        """The server creates the body and names its connection; the client has
+        no body yet, so the announcement is dropped; the body appears later."""
         server = world.new_server_body()
         world.invoke_on_connect(server)
         world.deliver_rpcs()
-        self.assertEqual(len(world.dropped), 1)
         world.attach_owner(server)
-        # On the base the owner's body has no number and the start is refused.
+        return server
+
+    def test_a_new_character_move_start_carries_the_number_the_server_answers(self) -> None:
+        world = self._world()
+        server = self._new_character(world)
+        self.assertEqual(len(world.dropped), 1)
+        world.tick()
+        world.deliver_rpcs()
+        # On main the owner is left without a number and the start is refused.
         self.assertEqual(world.send_move(1), "sent")
         self.assertEqual(world.move_iuds[-1][3], server.conn_gen)
         self.assertEqual(world.owner.conn_gen, server.conn_gen)
         self.assertEqual(server.conn_gen, 1)
 
-    def test_a_new_character_weapon_raise_carries_the_number_its_body_brought(self) -> None:
+    def test_the_question_is_one_message_and_the_answer_is_the_existing_one_to_the_sender(self) -> None:
         world = self._world()
-        server = world.new_server_body()
-        world.invoke_on_connect(server)
+        server = self._new_character(world)
+        world.tick()
+        self.assertEqual(len(world.rpc_queue), 1)
+        target, rpc_type, payload, recipient = world.rpc_queue[0]
+        self.assertEqual((target, rpc_type, payload, recipient), (world.owner, world.rpc_conn_gen_ask, [], None))
+        world.deliver_rpcs(world.rpc_conn_gen_ask)
+        # The server answers the sender with MCPSendConnGen(sender).
+        self.assertEqual(len(world.rpc_queue), 1)
+        target, rpc_type, payload, recipient = world.rpc_queue[0]
+        self.assertEqual((target, rpc_type, payload, recipient), (server, world.rpc_conn_gen, [1], world.identity))
         world.deliver_rpcs()
-        self.assertEqual(len(world.dropped), 1)
-        world.attach_owner(server)
+        self.assertEqual(world.owner.conn_gen, 1)
+
+    def test_a_new_character_weapon_raise_carries_the_number_the_server_answers(self) -> None:
+        world = self._world()
+        server = self._new_character(world)
+        world.tick()
+        world.deliver_rpcs()
         self.assertEqual(world.send_raise(), "")
         self.assertEqual(world.weapon_iuds[-1][2], server.conn_gen)
         self.assertEqual(world.owner.conn_gen, server.conn_gen)
         self.assertEqual(server.conn_gen, 1)
 
-    def test_a_respawned_body_brings_the_number_as_a_new_character_does(self) -> None:
+    def test_a_respawned_body_asks_by_itself(self) -> None:
         world = self._world()
-        first = world.new_server_body()
-        world.invoke_on_connect(first)
-        world.deliver_rpcs()
-        world.attach_owner(first)
+        self._new_character(world)
         world.drop_owner()
-        second = world.new_server_body()
-        world.invoke_on_connect(second)
-        world.deliver_rpcs()
+        second = self._new_character(world)
         self.assertEqual(len(world.dropped), 2)
-        world.attach_owner(second)
+        world.tick()
+        world.deliver_rpcs()
         self.assertEqual(world.send_move(1), "sent")
         self.assertEqual(world.move_iuds[-1][3], second.conn_gen)
         self.assertEqual(world.owner.conn_gen, second.conn_gen)
         self.assertEqual(world.send_raise(), "")
         self.assertEqual(world.weapon_iuds[-1][2], second.conn_gen)
 
-    def test_a_reconnection_into_the_same_body_ends_with_the_new_number(self) -> None:
-        for last in ("message", "variable"):
+    def test_a_reconnection_into_the_same_body_ends_with_the_new_number_in_either_order(self) -> None:
+        for last in ("announcement", "answer"):
             with self.subTest(last=last):
                 world = self._world()
                 server = world.new_server_body()
-                # A saved character: the client already has its body, so both
-                # deliveries of the first generation arrive.
-                world.attach_owner(server)
+                # A saved character: the client already has its body when the
+                # server names the connection, so the announcement arrives.
+                first_owner = world.attach_owner(server)
                 world.invoke_on_connect(server)
                 world.deliver_rpcs()
-                world.deliver_sync()
                 self.assertEqual(world.owner.conn_gen, 1)
                 world.reconnect(server)
                 self.assertEqual(server.conn_gen, 2)
-                if last == "message":
-                    world.deliver_sync()
-                    world.deliver_rpcs()
+                # The reconnection gives the client a new body object for the
+                # same server body; that body asks by itself.
+                new_owner = world.attach_owner(server)
+                self.assertIsNot(new_owner, first_owner)
+                world.tick()
+                if last == "announcement":
+                    # The answer arrives first; the announcement arrives last.
+                    world.deliver_rpcs(world.rpc_conn_gen, newest_first=True)
+                    world.deliver_rpcs(world.rpc_conn_gen_ask)
+                    world.deliver_rpcs(world.rpc_conn_gen, newest_first=True)
                 else:
-                    world.deliver_rpcs()
-                    world.deliver_sync()
+                    # The announcement arrives first; the answer arrives last.
+                    world.deliver_rpcs(world.rpc_conn_gen)
+                    world.deliver_rpcs(world.rpc_conn_gen_ask)
+                    world.deliver_rpcs(world.rpc_conn_gen)
                 self.assertEqual(world.owner.conn_gen, 2)
                 self.assertEqual(world.send_move(1), "sent")
                 self.assertEqual(world.move_iuds[-1][3], 2)
 
-    def test_init_registers_the_variable_after_super_once_on_each_side(self) -> None:
+    def test_one_question_per_body_and_none_when_the_number_is_already_there(self) -> None:
         world = self._world()
-        server = world.new_server_body()
-        world.attach_owner(server)
-        self.assertEqual(server.log, ["super.Init", "RegisterNetSyncVariableInt:m_MCPConnGen"])
-        self.assertEqual(world.owner.log, ["super.Init", "RegisterNetSyncVariableInt:m_MCPConnGen"])
-        self.assertEqual(server.registered, ["m_MCPConnGen"])
-        self.assertEqual(world.owner.registered, ["m_MCPConnGen"])
-
-    def test_mcp_set_conn_gen_marks_the_body_after_the_change(self) -> None:
-        world = self._world()
-        server = world.new_server_body()
-        world.invoke_on_connect(server)
-        self.assertEqual(server.sync_marks, [1])
-        world.attach_owner(server)
+        server = self._new_character(world)
+        for _ in range(5):
+            world.tick()
+        self.assertEqual(len(world.rpc_queue), 1)
+        self.assertEqual(world.rpc_queue[0][1], world.rpc_conn_gen_ask)
+        self.assertTrue(world.owner.asked)
         world.deliver_rpcs()
-        world.reconnect(server)
-        self.assertEqual(server.sync_marks, [1, 2])
-        self.assertEqual(server.conn_gen, 2)
+        self.assertEqual(world.owner.conn_gen, server.conn_gen)
+        for _ in range(5):
+            world.tick()
+        self.assertEqual(world.rpc_queue, [])
+        self.assertEqual(world.send_move(1), "sent")
+
+    def test_an_unconfigured_bridge_sends_nothing(self) -> None:
+        world = self._world()
+        self._new_character(world)
+        world.tick_ns["m_Configured"] = False
+        for _ in range(5):
+            world.tick()
+        self.assertEqual(world.rpc_queue, [])
+        self.assertFalse(world.owner.asked)
+
+    def test_the_server_answers_nobody_but_the_owner(self) -> None:
+        for case in ("another_player", "null_sender", "no_identity", "not_named_yet", "on_the_client"):
+            with self.subTest(case=case):
+                world = self._world()
+                if case == "not_named_yet":
+                    # A body the server has not named yet is not answered.
+                    server = world.new_server_body()
+                    world.attach_owner(server)
+                    self.assertEqual(server.conn_gen, 0)
+                else:
+                    server = self._new_character(world)
+                    world.rpc_queue.clear()
+                    self.assertEqual(server.conn_gen, 1)
+                if case == "another_player":
+                    server.OnRPC(_ConnGenIdentity("someone-else"), world.rpc_conn_gen_ask, _ConnGenReadCtx([]))  # type: ignore[attr-defined]
+                elif case == "null_sender":
+                    server.OnRPC(None, world.rpc_conn_gen_ask, _ConnGenReadCtx([]))  # type: ignore[attr-defined]
+                elif case == "no_identity":
+                    server.identity = None
+                    server.OnRPC(world.identity, world.rpc_conn_gen_ask, _ConnGenReadCtx([]))  # type: ignore[attr-defined]
+                elif case == "not_named_yet":
+                    server.OnRPC(world.identity, world.rpc_conn_gen_ask, _ConnGenReadCtx([]))  # type: ignore[attr-defined]
+                else:
+                    world.owner.OnRPC(None, world.rpc_conn_gen_ask, _ConnGenReadCtx([]))  # type: ignore[attr-defined]
+                self.assertEqual(world.rpc_queue, [])
 
 
 if __name__ == "__main__":
