@@ -917,6 +917,12 @@ class LauncherRenewalFlowTest(unittest.IsolatedAsyncioTestCase):
             dayz_test_tool.secure_launcher,
             "load_verified_bundle",
             side_effect=[_Bundle(_sealed(policy))],
+        ), patch.object(
+            # The fixture policy's dev_root is not on disk: the instance folder
+            # check has its own tests (test_instance_config_missing_remedy).
+            dayz_test_tool,
+            "_instance_folder_missing",
+            return_value=None,
         ):
             result = asyncio.run(
                 dayz_test_tool.execute_dayz_test_run(

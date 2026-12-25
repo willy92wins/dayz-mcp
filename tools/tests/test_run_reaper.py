@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from tests.steam_helpers import FakeSteamGate
 
+import contextlib
 import json
 import os
 import sys
@@ -1113,9 +1114,8 @@ class StopAnswerRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
             default_base_mods=("@CF",),
         )
         runtime = _Runtime()
-        runtime.lifecycle_status = AsyncMock(
-            side_effect=({"runs": [row]}, {"runs": [row]})
-        )
+        # The row answers every read: the settle wait reads it again.
+        runtime.lifecycle_status = AsyncMock(return_value={"runs": [row]})
 
         async def launch(_raw_request: bytes, **kwargs: object) -> int:
             kwargs["output_sink"](
@@ -1142,8 +1142,28 @@ class StopAnswerRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
             dayz_test_tool.secure_launcher,
             "execute_secure_launcher_request",
             side_effect=launch,
-        ):
+        ), self._instant_settle_wait():
             return await dayz_test_tool.execute_dayz_test_stop(runtime, RUN_ID)
+
+    @staticmethod
+    def _instant_settle_wait():
+        """The stop's settle wait on a clock that does not spend real seconds.
+
+        This test is about the retire_blocked naming, not about the wait
+        (test_dayz_test_tool.StopSettleWaitTest drives that one).
+        """
+        now_s = [0.0]
+
+        def now() -> float:
+            return now_s[0]
+
+        async def sleep(seconds: float) -> None:
+            now_s[0] += seconds
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(dayz_test_tool, "_stop_settle_clock", now))
+        stack.enter_context(patch.object(dayz_test_tool, "_stop_settle_sleep", sleep))
+        return stack
 
     async def test_the_failed_stop_names_the_dayz_and_what_happens_next(self) -> None:
         result = await self._stop(self._refused_row())
@@ -1169,7 +1189,9 @@ class StopAnswerRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("PID 160000, PID 160001", remediation)
         self.assertIn("those processes end", remediation)
 
-    async def test_without_a_blocker_the_answer_stays_as_it_was(self) -> None:
+    async def test_without_a_blocker_the_answer_keeps_the_settle_remediation(
+        self,
+    ) -> None:
         row = self._status_row()
         self.assertNotIn("retire_blocked", row)
 
@@ -1178,7 +1200,11 @@ class StopAnswerRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error_code"], "run_stop_failed")
         self.assertIsNone(result["reason"])
-        self.assertIsNone(result["remediation"])
+        # The row still names processes and never settles: the timeout
+        # answer carries the settle remediation, not a blocked one.
+        self.assertEqual(
+            result["remediation"], dayz_test_tool._STOP_SETTLE_REMEDIATION
+        )
 
     async def test_an_unreconciled_row_without_processes_and_a_blocker_keeps_failing(
         self,
@@ -1461,9 +1487,8 @@ class StaleRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
             default_base_mods=("@CF",),
         )
         runtime = _Runtime()
-        runtime.lifecycle_status = AsyncMock(
-            side_effect=({"runs": [row]}, {"runs": [row]})
-        )
+        # The row answers every read: the settle wait reads it again.
+        runtime.lifecycle_status = AsyncMock(return_value={"runs": [row]})
 
         async def launch(_raw_request: bytes, **kwargs: object) -> int:
             kwargs["output_sink"](
@@ -1490,7 +1515,7 @@ class StaleRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
             dayz_test_tool.secure_launcher,
             "execute_secure_launcher_request",
             side_effect=launch,
-        ):
+        ), StopAnswerRetireBlockedTest._instant_settle_wait():
             result = await dayz_test_tool.execute_dayz_test_stop(
                 runtime, RUN_ID
             )
@@ -1498,7 +1523,9 @@ class StaleRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error_code"], "run_stop_failed")
         self.assertIsNone(result["reason"])
-        self.assertIsNone(result["remediation"])
+        self.assertEqual(
+            result["remediation"], dayz_test_tool._STOP_SETTLE_REMEDIATION
+        )
 
 
 if __name__ == "__main__":

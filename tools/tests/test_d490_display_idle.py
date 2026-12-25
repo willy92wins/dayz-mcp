@@ -5,20 +5,30 @@ frame_client_all_black. The user had been idle past the 300 s display
 timeout, the session was not locked, and the desktop gate let the run start.
 The two numbers are a report: they refuse nothing and keep nothing awake.
 
+The same read also says whether a laptop lid is closed (ba3e0f4d): a laptop
+with its lid closed and no other display answered frame_client_all_black on
+every capture of a run whose player was in the server. The capture error
+says so when it is.
+
 No test calls a Win32 function: the Windows read runs on fake bindings, and
 the dayz_test_run wiring patches evaluate_display_idle.
 """
 from __future__ import annotations
 
 import ctypes
+import struct
+import tempfile
+import threading
+import time
 import unittest
 import uuid
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import mcp_capture
-from dayz_mcp import dayz_test_tool, server_cli, steam_preflight
+from dayz_mcp import dayz_test_tool, server, server_cli, steam_preflight
+from tests._frame_state_isolation import isolate_capture_frame_state
 from tests.dayz_test_tool_helpers import (
     RUN_ID,
     _Bundle,
@@ -36,6 +46,9 @@ VIDEO_POWERDOWN_TIMEOUT = "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e"
 SCHEME = uuid.UUID("381b4222-f694-41f0-9685-ff5bb260df2e")
 AC_TIMEOUT_S = 300
 DC_TIMEOUT_S = 120
+# The GUID Microsoft documents for the lid switch (GUID_LIDSWITCH_STATE_CHANGE).
+LIDSWITCH_STATE_CHANGE = "ba3e0f4d-b817-4094-a2d1-d56379e6a0f3"
+DEVICE_NOTIFY_CALLBACK = 2
 
 
 class _Call:
@@ -168,7 +181,8 @@ class ReadDisplayIdleTest(unittest.TestCase):
             "ctypes.WinDLL", create=True
         ) as windll:
             self.assertEqual(
-                mcp_capture.read_display_idle(), mcp_capture.DisplayIdle(None, None)
+                mcp_capture.read_display_idle(),
+                mcp_capture.DisplayIdle(None, None, None),
             )
         windll.assert_not_called()
 
@@ -180,7 +194,7 @@ class ReadDisplayIdleTest(unittest.TestCase):
     def test_on_ac_power_it_reads_the_ac_timeout(self) -> None:
         host = _Host(line_status=1)
         self.assertEqual(
-            self.read(host), mcp_capture.DisplayIdle(1.256, AC_TIMEOUT_S)
+            self.read(host), mcp_capture.DisplayIdle(1.256, AC_TIMEOUT_S, None)
         )
         self.assert_timeout_read_with(host, host.powrprof.PowerReadACValueIndex)
         self.assertEqual(host.powrprof.PowerReadDCValueIndex.args, [])
@@ -190,7 +204,7 @@ class ReadDisplayIdleTest(unittest.TestCase):
     def test_on_battery_it_reads_the_dc_timeout(self) -> None:
         host = _Host(line_status=0)
         self.assertEqual(
-            self.read(host), mcp_capture.DisplayIdle(1.256, DC_TIMEOUT_S)
+            self.read(host), mcp_capture.DisplayIdle(1.256, DC_TIMEOUT_S, None)
         )
         self.assert_timeout_read_with(host, host.powrprof.PowerReadDCValueIndex)
         self.assertEqual(host.powrprof.PowerReadACValueIndex.args, [])
@@ -208,7 +222,7 @@ class ReadDisplayIdleTest(unittest.TestCase):
                 if answer is not None:
                     host.kernel32.GetSystemPowerStatus.answer = answer
                 self.assertEqual(
-                    self.read(host), mcp_capture.DisplayIdle(1.256, None)
+                    self.read(host), mcp_capture.DisplayIdle(1.256, None, None)
                 )
                 self.assertEqual(
                     host.log,
@@ -218,7 +232,7 @@ class ReadDisplayIdleTest(unittest.TestCase):
     def test_a_timeout_of_zero_is_never_not_unread(self) -> None:
         host = _Host()
         host.powrprof.PowerReadACValueIndex.answer = _value(0)
-        self.assertEqual(self.read(host), mcp_capture.DisplayIdle(1.256, 0))
+        self.assertEqual(self.read(host), mcp_capture.DisplayIdle(1.256, 0, None))
 
     def test_a_failed_input_read_leaves_the_timeout_as_read(self) -> None:
         for label, answer in (("returns 0", 0), ("raises", _raises)):
@@ -226,7 +240,8 @@ class ReadDisplayIdleTest(unittest.TestCase):
                 host = _Host()
                 host.user32.GetLastInputInfo.answer = answer
                 self.assertEqual(
-                    self.read(host), mcp_capture.DisplayIdle(None, AC_TIMEOUT_S)
+                    self.read(host),
+                    mcp_capture.DisplayIdle(None, AC_TIMEOUT_S, None),
                 )
                 self.assertEqual(host.kernel32.GetTickCount.args, [])
 
@@ -241,7 +256,7 @@ class ReadDisplayIdleTest(unittest.TestCase):
                 host = _Host()
                 getattr(host.powrprof, name).answer = answer
                 self.assertEqual(
-                    self.read(host), mcp_capture.DisplayIdle(1.256, None)
+                    self.read(host), mcp_capture.DisplayIdle(1.256, None, None)
                 )
                 # A scheme Windows allocated is freed; one it never gave is not.
                 self.assertEqual(len(host.kernel32.LocalFree.args), freed)
@@ -295,7 +310,7 @@ class ReadDisplayIdleTest(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(status_p._type_), 12)
 
     def test_evaluate_display_idle_is_the_capture_read(self) -> None:
-        read = mcp_capture.DisplayIdle(594.0, AC_TIMEOUT_S)
+        read = mcp_capture.DisplayIdle(594.0, AC_TIMEOUT_S, False)
         with patch.object(
             mcp_capture, "read_display_idle", return_value=read
         ) as call:
@@ -303,7 +318,265 @@ class ReadDisplayIdleTest(unittest.TestCase):
         call.assert_called_once_with()
 
 
-_IDLE = mcp_capture.DisplayIdle(594.0, AC_TIMEOUT_S)
+class _LidSubscribeParameters(ctypes.Structure):
+    """DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS as PowerSettingRegisterNotification
+    reads it with DEVICE_NOTIFY_CALLBACK."""
+
+    _fields_ = [("Callback", ctypes.c_void_p), ("Context", ctypes.c_void_p)]
+
+
+_NOTIFY_CALLBACK = ctypes.WINFUNCTYPE(
+    ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p
+)
+PBT_POWERSETTINGCHANGE = 0x8013
+
+
+def _power_broadcast(setting: str, data: int) -> ctypes.Array:
+    """A POWERBROADCAST_SETTING whose Data is the DWORD ``data`` (0 closed,
+    1 open for the lid switch)."""
+    raw = uuid.UUID(setting).bytes_le + struct.pack(
+        "<II", ctypes.sizeof(ctypes.c_uint), data
+    )
+    return ctypes.create_string_buffer(raw, len(raw))
+
+
+class _LidHost(_Host):
+    """_Host plus the powrprof calls the lid read makes. ``on_register`` is
+    called from inside PowerSettingRegisterNotification with the arguments
+    the read gave it."""
+
+    def __init__(self, lid_present: int = 1, *, line_status: int = 1) -> None:
+        super().__init__(line_status)
+        self.lid_present = lid_present
+        self.on_register = None
+        self.register_rc = 0
+        self.register_calls: list[tuple[object, ...]] = []
+        self.unregistered: list[object] = []
+        self.after_unregister: list = []
+
+        def get_capabilities(ref):
+            ref._obj.LidPresent = self.lid_present
+            return 1
+
+        def register(guid, flags, recipient, handle_ref):
+            self.register_calls.append((guid, flags, recipient, handle_ref))
+            if self.on_register is not None:
+                self.on_register(guid, flags, recipient, handle_ref)
+            return self.register_rc
+
+        def unregister(handle):
+            self.unregistered.append(getattr(handle, "value", handle))
+            for action in list(self.after_unregister):
+                action()
+            return 0
+
+        self.powrprof.GetPwrCapabilities = _Call(
+            "GetPwrCapabilities", self.log, get_capabilities
+        )
+        self.powrprof.PowerSettingRegisterNotification = _Call(
+            "PowerSettingRegisterNotification", self.log, register
+        )
+        self.powrprof.PowerSettingUnregisterNotification = _Call(
+            "PowerSettingUnregisterNotification", self.log, unregister
+        )
+
+
+class LidReadTest(unittest.TestCase):
+    """read_display_idle's lid_closed: True closed, False open, None no lid
+    or a failed read."""
+
+    def read(self, host: _Host) -> mcp_capture.DisplayIdle:
+        libraries = {
+            "user32": host.user32,
+            "kernel32": host.kernel32,
+            "powrprof": host.powrprof,
+        }
+        with patch.object(mcp_capture.sys, "platform", "win32"), patch(
+            "ctypes.WinDLL",
+            create=True,
+            side_effect=lambda name, **_kwargs: libraries[name],
+        ):
+            return mcp_capture.read_display_idle()
+
+    def test_the_wait_is_one_second(self) -> None:
+        self.assertEqual(1.0, mcp_capture.LID_STATE_WAIT_S)
+        self.assertEqual(
+            "ba3e0f4d-b817-4094-a2d1-d56379e6a0f3",
+            mcp_capture.GUID_LIDSWITCH_STATE_CHANGE,
+        )
+
+    def test_without_a_lid_nothing_is_registered_and_nothing_waits(self) -> None:
+        host = _LidHost(lid_present=0)
+        started = time.monotonic()
+        result = self.read(host)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(
+            result, mcp_capture.DisplayIdle(1.256, AC_TIMEOUT_S, None)
+        )
+        self.assertEqual(host.register_calls, [])
+        self.assertEqual(host.unregistered, [])
+        self.assertEqual(host.log[-1], "GetPwrCapabilities")
+
+    def test_an_open_lid_is_false_from_the_callback_it_receives_at_once(self) -> None:
+        host = _LidHost(lid_present=1)
+        seen: dict[str, object] = {}
+
+        def on_register(guid, flags, recipient, handle_ref):
+            handle_ref._obj.value = 0x1234
+            parameters = recipient._obj
+            buffer = _power_broadcast(LIDSWITCH_STATE_CHANGE, 1)
+            seen["guid"] = str(uuid.UUID(bytes_le=bytes(guid._obj)))
+            seen["flags"] = flags
+            seen["callback"] = parameters.Callback
+            seen["rc"] = parameters.Callback(
+                None, PBT_POWERSETTINGCHANGE, ctypes.cast(buffer, ctypes.c_void_p)
+            )
+
+        host.on_register = on_register
+        result = self.read(host)
+        self.assertEqual(
+            result, mcp_capture.DisplayIdle(1.256, AC_TIMEOUT_S, False)
+        )
+        self.assertEqual(seen["guid"], LIDSWITCH_STATE_CHANGE)
+        self.assertEqual(seen["flags"], DEVICE_NOTIFY_CALLBACK)
+        self.assertEqual(seen["rc"], 0)
+        self.assertEqual(host.unregistered, [0x1234])
+        self.assertEqual(
+            host.log[-1], "PowerSettingUnregisterNotification"
+        )
+
+    def test_a_closed_lid_is_true_when_another_thread_calls_back(self) -> None:
+        host = _LidHost(lid_present=1)
+        threads: list[threading.Thread] = []
+
+        def on_register(_guid, _flags, recipient, handle_ref):
+            handle_ref._obj.value = 0x99
+            parameters = recipient._obj
+            buffer = _power_broadcast(LIDSWITCH_STATE_CHANGE, 0)
+
+            def send() -> None:
+                parameters.Callback(
+                    None, PBT_POWERSETTINGCHANGE, ctypes.cast(buffer, ctypes.c_void_p)
+                )
+
+            thread = threading.Thread(target=send)
+            thread.start()
+            threads.append(thread)
+
+        host.on_register = on_register
+        result = self.read(host)
+        for thread in threads:
+            thread.join(2.0)
+        self.assertEqual(
+            result, mcp_capture.DisplayIdle(1.256, AC_TIMEOUT_S, True)
+        )
+        self.assertEqual(host.unregistered, [0x99])
+
+    def test_a_callback_that_never_comes_is_none_and_still_unregisters(self) -> None:
+        host = _LidHost(lid_present=1)
+        host.on_register = lambda _guid, _flags, _recipient, handle_ref: setattr(
+            handle_ref._obj, "value", 0x77
+        )
+        with patch.object(mcp_capture, "LID_STATE_WAIT_S", 0.05):
+            started = time.monotonic()
+            result = self.read(host)
+            elapsed = time.monotonic() - started
+        self.assertIsNone(result.lid_closed)
+        self.assertEqual((result.session_idle_s, result.display_timeout_s), (1.256, AC_TIMEOUT_S))
+        self.assertGreaterEqual(elapsed, 0.04)
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(host.unregistered, [0x77])
+
+    def test_a_notification_of_another_setting_does_not_answer(self) -> None:
+        host = _LidHost(lid_present=1)
+
+        def on_register(_guid, _flags, recipient, handle_ref):
+            handle_ref._obj.value = 0x55
+            parameters = recipient._obj
+            buffer = _power_broadcast(
+                "5d3e9a8a-1b2c-4c3d-8e9f-0a1b2c3d4e5f", 0
+            )
+            parameters.Callback(
+                None, PBT_POWERSETTINGCHANGE, ctypes.cast(buffer, ctypes.c_void_p)
+            )
+
+        host.on_register = on_register
+        with patch.object(mcp_capture, "LID_STATE_WAIT_S", 0.05):
+            result = self.read(host)
+        self.assertIsNone(result.lid_closed)
+        self.assertEqual(host.unregistered, [0x55])
+
+    def test_a_notification_of_another_kind_does_not_answer(self) -> None:
+        host = _LidHost(lid_present=1)
+
+        def on_register(_guid, _flags, recipient, handle_ref):
+            handle_ref._obj.value = 0x56
+            parameters = recipient._obj
+            buffer = _power_broadcast(LIDSWITCH_STATE_CHANGE, 0)
+            parameters.Callback(
+                None,
+                PBT_POWERSETTINGCHANGE - 1,
+                ctypes.cast(buffer, ctypes.c_void_p),
+            )
+
+        host.on_register = on_register
+        with patch.object(mcp_capture, "LID_STATE_WAIT_S", 0.05):
+            result = self.read(host)
+        self.assertIsNone(result.lid_closed)
+        self.assertEqual(host.unregistered, [0x56])
+
+    def test_a_failed_lid_read_is_none_and_keeps_the_other_two(self) -> None:
+        for label, setup, unregistered in (
+            ("no capabilities", lambda host: setattr(host.powrprof.GetPwrCapabilities, "answer", 0), 0),
+            ("capabilities raise", lambda host: setattr(host.powrprof.GetPwrCapabilities, "answer", _raises), 0),
+            ("register error", lambda host: setattr(host.powrprof.PowerSettingRegisterNotification, "answer", 5), 0),
+            ("register raises", lambda host: setattr(host.powrprof.PowerSettingRegisterNotification, "answer", _raises), 0),
+        ):
+            with self.subTest(label):
+                host = _LidHost(lid_present=1)
+                setup(host)
+                result = self.read(host)
+                self.assertEqual(
+                    result, mcp_capture.DisplayIdle(1.256, AC_TIMEOUT_S, None)
+                )
+                self.assertEqual(len(host.unregistered), unregistered)
+
+    def test_the_callback_is_alive_until_after_the_unregister(self) -> None:
+        host = _LidHost(lid_present=1)
+        answers: list[object] = []
+
+        def on_register(_guid, _flags, recipient, handle_ref):
+            handle_ref._obj.value = 0x42
+            parameters = recipient._obj
+            first = _power_broadcast(LIDSWITCH_STATE_CHANGE, 0)
+            answers.append(
+                parameters.Callback(
+                    None, PBT_POWERSETTINGCHANGE, ctypes.cast(first, ctypes.c_void_p)
+                )
+            )
+            later = _power_broadcast(LIDSWITCH_STATE_CHANGE, 1)
+
+            def again() -> None:
+                answers.append(
+                    parameters.Callback(
+                        None,
+                        PBT_POWERSETTINGCHANGE,
+                        ctypes.cast(later, ctypes.c_void_p),
+                    )
+                )
+
+            host.after_unregister.append(again)
+
+        host.on_register = on_register
+        result = self.read(host)
+        self.assertEqual(
+            result, mcp_capture.DisplayIdle(1.256, AC_TIMEOUT_S, True)
+        )
+        self.assertEqual(answers, [0, 0])
+        self.assertEqual(host.unregistered, [0x42])
+
+
+_IDLE = mcp_capture.DisplayIdle(594.0, AC_TIMEOUT_S, False)
 
 
 def _desktop(error_code: str | None = None) -> mcp_capture.PrerunDesktopResult:
@@ -330,6 +603,14 @@ def _steam(error_code: str | None = None) -> steam_preflight.SteamSessionResult:
 class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         no_server_boot_wait(self)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        # A dev root whose role roots and default leaves exist, so the
+        # preflight's instance-folder check passes (test_instance_config_
+        # missing_remedy covers the check itself).
+        dev_root = Path(temporary.name)
+        for root in ("_server", "_client"):
+            (dev_root / root / "profiles").mkdir(parents=True)
         self.terminal = {
             "cleanup_degraded": False,
             "error_code": None,
@@ -341,7 +622,7 @@ class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
         self.desktop = Mock(return_value=_desktop())
         self.display = Mock(return_value=_IDLE)
         self.steam = Mock(return_value=_steam())
-        bundle = _Bundle(_sealed(_policy()))
+        bundle = _Bundle(_sealed(_policy(dev_root=str(dev_root))))
         for owner, name, value in (
             (dayz_test_tool, "open_approved_launcher", Mock(return_value=_Opened())),
             (
@@ -385,7 +666,12 @@ class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
 
     def assertIdle(self, result: dict[str, object], expected: tuple) -> None:
         self.assertEqual(
-            (result["session_idle_s"], result["display_timeout_s"]), expected
+            (
+                result["session_idle_s"],
+                result["display_timeout_s"],
+                result["lid_closed"],
+            ),
+            expected,
         )
 
     async def test_a_client_starting_launch_answers_what_was_read(self) -> None:
@@ -393,10 +679,26 @@ class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (result["status"], result["run_id"]), ("succeeded", RUN_ID)
         )
-        self.assertIdle(result, (594.0, AC_TIMEOUT_S))
+        self.assertIdle(result, (594.0, AC_TIMEOUT_S, False))
         self.desktop.assert_called_once_with()
         self.display.assert_called_once_with()
         self.launch.assert_awaited_once()
+
+    async def test_a_closed_lid_is_published_next_to_the_idle_time(self) -> None:
+        for mode, preflight, run_id in (
+            ("all", False, None),
+            ("all", True, None),
+            ("client", True, RUN_ID),
+        ):
+            with self.subTest(mode=mode, preflight=preflight, run_id=run_id):
+                self.display.return_value = mcp_capture.DisplayIdle(
+                    594.0, AC_TIMEOUT_S, True
+                )
+                result = await self.run_tool(
+                    mode, preflight=preflight, run_id=run_id
+                )
+                self.assertEqual(result["status"], "succeeded")
+                self.assertIdle(result, (594.0, AC_TIMEOUT_S, True))
 
     async def test_a_client_mode_preflight_answers_what_was_read(self) -> None:
         for mode, run_id in (("all", None), ("client", RUN_ID)):
@@ -406,7 +708,7 @@ class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     (result["status"], result["preflight"]), ("succeeded", True)
                 )
-                self.assertIdle(result, (594.0, AC_TIMEOUT_S))
+                self.assertIdle(result, (594.0, AC_TIMEOUT_S, False))
                 self.display.assert_called_once_with()
         self.launch.assert_not_awaited()
 
@@ -415,7 +717,7 @@ class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(preflight=preflight):
                 result = await self.run_tool("server", preflight=preflight)
                 self.assertEqual(result["status"], "succeeded")
-                self.assertIdle(result, (None, None))
+                self.assertIdle(result, (None, None, None))
         self.desktop.assert_not_called()
         self.display.assert_not_called()
 
@@ -427,7 +729,7 @@ class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(preflight=preflight):
                 result = await self.run_tool("all", preflight=preflight)
                 self.assertEqual(result["error_code"], mcp_capture.DESKTOP_ALL_BLACK)
-                self.assertIdle(result, (None, None))
+                self.assertIdle(result, (None, None, None))
         self.display.assert_not_called()
         self.launch.assert_not_awaited()
 
@@ -439,7 +741,7 @@ class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     result["error_code"], steam_preflight.STEAM_SESSION_STALE
                 )
-                self.assertIdle(result, (None, None))
+                self.assertIdle(result, (None, None, None))
         self.assertEqual(self.display.call_count, 2)
         self.launch.assert_not_awaited()
 
@@ -456,7 +758,7 @@ class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
             (result["status"], result["error_code"]),
             ("failed", "readiness_timeout"),
         )
-        self.assertIdle(result, (None, None))
+        self.assertIdle(result, (None, None, None))
         self.display.assert_called_once_with()
         self.launch.assert_awaited_once()
 
@@ -477,7 +779,154 @@ class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
                     started_at=0.0,
                     artifacts_paths=[],
                 )
-                self.assertIdle(dayz_test_tool._compact_result(**common), (None, None))
+                self.assertIdle(
+                    dayz_test_tool._compact_result(**common), (None, None, None)
+                )
+
+
+def _black_frame_capture(lid_closed: bool | None) -> object:
+    """grab_stable_frame's payload for an all-black frame with that lid read."""
+
+    def black_frame(output_path: str, **_: object) -> dict[str, object]:
+        from PIL import Image
+
+        Image.new("RGB", (200, 120), (0, 0, 0)).save(output_path, format="PNG")
+        return {
+            "ok": True,
+            "error": "",
+            "method": "printwindow",
+            "window": {
+                "pid": 4242,
+                "class": "DayZ",
+                "title": "DayZ",
+                "left": 0,
+                "top": 0,
+                "width": 200,
+                "height": 120,
+            },
+            "client": {"left": 0, "top": 20, "width": 200, "height": 100},
+            "clientStats": {"meanBrightness": 0.0, "nonBlackRatio": 0.0},
+            "sha256": "0" * 64,
+        }
+
+    read = mcp_capture.DisplayIdle(10.0, 0, lid_closed)
+    with patch.object(
+        mcp_capture, "_run_window_capture", side_effect=black_frame
+    ), patch.object(mcp_capture, "read_display_idle", return_value=read):
+        return mcp_capture.grab_stable_frame(frames=1, cmdline_match=r"P:\profiles")
+
+
+class AllBlackLidClosedCaptureTest(unittest.TestCase):
+    """A frame_client_all_black capture on a closed lid says so."""
+
+    def setUp(self) -> None:
+        isolate_capture_frame_state(self)
+
+    def test_a_closed_lid_keeps_the_code_and_carries_the_sentence(self) -> None:
+        payload = _black_frame_capture(True)
+        self.assertIsInstance(payload, dict)
+        self.assertIs(True, payload.get("isError"))
+        self.assertEqual("frame_client_all_black", payload.get("error"))
+        self.assertEqual(
+            mcp_capture.LID_CLOSED_CAPTURE_TEXT, payload.get("remediation")
+        )
+        self.assertIn("open the lid", mcp_capture.LID_CLOSED_CAPTURE_TEXT)
+        self.assertIn(
+            "connect another display", mcp_capture.LID_CLOSED_CAPTURE_TEXT
+        )
+
+    def test_an_open_or_absent_lid_carries_no_sentence(self) -> None:
+        for lid in (False, None):
+            with self.subTest(lid_closed=lid):
+                payload = _black_frame_capture(lid)
+                self.assertEqual("frame_client_all_black", payload.get("error"))
+                self.assertNotIn("remediation", payload)
+                self.assertNotIn("lid_closed", payload)
+
+    def test_a_non_black_capture_reads_no_lid(self) -> None:
+        from PIL import Image
+
+        def live_frame(output_path: str, **_: object) -> dict[str, object]:
+            Image.new("RGB", (200, 120), (80, 100, 120)).save(
+                output_path, format="PNG"
+            )
+            return {
+                "ok": True,
+                "error": "",
+                "method": "printwindow",
+                "window": {
+                    "pid": 4242,
+                    "class": "DayZ",
+                    "title": "DayZ",
+                    "left": 0,
+                    "top": 0,
+                    "width": 200,
+                    "height": 120,
+                },
+                "client": {"left": 0, "top": 20, "width": 200, "height": 100},
+                "clientStats": {"meanBrightness": 96.0, "nonBlackRatio": 1.0},
+                "sha256": "0" * 64,
+            }
+
+        with patch.object(
+            mcp_capture, "_run_window_capture", side_effect=live_frame
+        ), patch.object(mcp_capture, "read_display_idle") as read:
+            result = mcp_capture.grab_stable_frame(
+                frames=1, cmdline_match=r"P:\profiles"
+            )
+        self.assertIsInstance(result, Image.Image)
+        if isinstance(result, Image.Image):
+            result.close()
+        read.assert_not_called()
+
+
+class CaptureErrorTextTest(unittest.IsolatedAsyncioTestCase):
+    """What the MCP client sees when capture_screenshot fails on a black frame."""
+
+    def setUp(self) -> None:
+        isolate_capture_frame_state(self)
+        self.app, self.runtime = server.build_app(
+            server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
+        )
+        self.runtime.lifecycle_status = AsyncMock(return_value={"runs": []})
+
+    async def error_text(self, payload: object) -> str:
+        with patch.object(
+            server.mcp_capture, "capture_dual", return_value=payload
+        ):
+            with self.assertRaises(Exception) as caught:
+                await self.app.call_tool("capture_screenshot", {"frames": 1})
+        text = str(caught.exception)
+        prefix = "Error executing tool capture_screenshot: "
+        return text[len(prefix) :] if text.startswith(prefix) else text
+
+    async def test_a_closed_lid_error_says_it_and_what_to_do(self) -> None:
+        payload = _black_frame_capture(True)
+        text = await self.error_text(payload)
+        self.assertEqual(
+            f"frame_client_all_black; {mcp_capture.LID_CLOSED_CAPTURE_TEXT}", text
+        )
+        self.assertIn("open the lid", text)
+        self.assertIn("connect another display", text)
+
+    async def test_an_open_or_absent_lid_error_is_the_one_of_today(self) -> None:
+        for lid in (False, None):
+            with self.subTest(lid_closed=lid):
+                payload = _black_frame_capture(lid)
+                text = await self.error_text(payload)
+                self.assertEqual("frame_client_all_black", text)
+
+    async def test_a_remediation_other_than_the_lid_text_does_not_reach_the_client(
+        self,
+    ) -> None:
+        # Only the known constant passes the filter; any other text could
+        # carry a host path, so the error is the bare code.
+        payload = _black_frame_capture(True)
+        assert isinstance(payload, dict)
+        payload["remediation"] = r"See C:\Games\DayZ\profiles\_client\dayz_mcp.json."
+        text = await self.error_text(payload)
+        self.assertEqual("frame_client_all_black", text)
+        self.assertNotIn("dayz_mcp.json", text)
 
 
 if __name__ == "__main__":

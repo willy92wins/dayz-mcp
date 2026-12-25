@@ -33,12 +33,13 @@ Warnings follow unittest's CLI (TestProgram): 'default' when the process has
 no -W and no PYTHONWARNINGS; those filters stay in place when it does.
 
 Shards are a deterministic longest-processing-time balance. A group's weight
-is its test count plus SLOW_TEST_WEIGHT times the @slow_test decorators in
-the source of its modules (tools/tests/_tiers.py). Heavier groups are placed
-first; equal weights break ties by module name; an equal load breaks the tie
-toward the lower shard index. Grouping only chooses the shard. Inside a
-shard the original children run in discovery order, even when one module's
-suites were not contiguous.
+is its expected seconds on a CI runner: MODULE_SECONDS for the modules listed
+there, and for the rest their test count times TEST_SECONDS plus
+SLOW_TEST_SECONDS per @slow_test decorator in their source
+(tools/tests/_tiers.py). Heavier groups are placed first; equal weights break
+ties by module name; an equal load breaks the tie toward the lower shard
+index. Grouping only chooses the shard. Inside a shard the original children
+run in discovery order, even when one module's suites were not contiguous.
 
 Exit 0 when every selected test passes. Exit 1 when a test fails, the shard
 executed no tests, or the tree cannot be partitioned. Exit 2 when the
@@ -56,11 +57,24 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
-# A @slow_test is most of a full run (_tiers.py: the marked tests are the
-# bulk of the time). 30 makes one of them outweigh a batch of fast tests so
-# the heavy modules land on different shards. The count is the decorator in
-# the source, including a class decorator over that class's test methods.
-SLOW_TEST_WEIGHT = 30
+# Seconds on a CI runner, measured on 25 Dec 2026 in four whole passes, two per
+# interpreter (run 51700597680). MODULE_SECONDS lists the modules of 30 s or
+# more, with their class and module fixtures. Any other module is estimated:
+# TEST_SECONDS per test and SLOW_TEST_SECONDS per @slow_test decorator, about
+# what the tests of those modules took. Without the list the heaviest of the
+# six shards is about 60 % above the mean, on average as tests come and go;
+# with it, 13 %. Listing the 37 modules of 10 s or more would save some 10 s of
+# a pass. If one shard keeps taking much longer than the rest, a module has
+# probably passed 30 s: measure it on CI and list it here.
+MODULE_SECONDS = {
+    "tests.test_storage_rotation_model": 153,
+    "tests.test_bug046_startup_deadlock": 140,
+    "tests.test_client_credential_rotation_e2e": 39,
+    "tests.test_await_long_poll": 32,
+    "tests.test_mutation_sweep": 30,
+}
+TEST_SECONDS = 0.015
+SLOW_TEST_SECONDS = 0.5
 
 _SPEC = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
 _USAGE = "usage: python -B -m tests._shard [--list] <i>/<N>"
@@ -450,9 +464,17 @@ def slow_test_count(module_name: str) -> int:
     return count
 
 
-def group_weight(group: Group) -> int:
-    slow = sum(slow_test_count(name) for name in group.modules)
-    return len(group.tests) + SLOW_TEST_WEIGHT * slow
+def group_weight(group: Group) -> float:
+    """Seconds the group is expected to take on a CI runner."""
+    total = 0.0
+    for name in group.modules:
+        seconds = MODULE_SECONDS.get(name)
+        if seconds is not None:
+            total += seconds
+            continue
+        tests = sum(1 for test in group.tests if module_of(test) == name)
+        total += tests * TEST_SECONDS + slow_test_count(name) * SLOW_TEST_SECONDS
+    return total
 
 
 def assign_groups(groups: list[Group], shard_count: int) -> list[list[Group]]:
@@ -468,7 +490,7 @@ def assign_groups(groups: list[Group], shard_count: int) -> list[list[Group]]:
     floating = [group for group in groups if group.tests]
     weighted = [(group_weight(group), group) for group in floating]
     ranked = sorted(weighted, key=lambda item: (-item[0], item[1].modules))
-    loads = [0] * shard_count
+    loads: list[float] = [0.0] * shard_count
     buckets: list[list[Group]] = [[] for _ in range(shard_count)]
     for weight, group in ranked:
         shard = min(range(shard_count), key=lambda item: (loads[item], item))

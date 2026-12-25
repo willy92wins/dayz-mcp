@@ -900,6 +900,30 @@ class PipelineToolDescriptionsDeclareLimitsTest(unittest.IsolatedAsyncioTestCase
         self.assertIn("title empty", text)
         self.assertIn("schema-legal", text)
 
+    async def test_feedback_says_the_inbox_stays_on_this_pc(self) -> None:
+        # A 2.0 user's agent read a bare id as "the authors were told".
+        text = (await self._tool_descriptions())["pipeline_feedback"]
+        repo = Path(__file__).resolve().parents[2]
+        for where, blob in (
+            ("pipeline_feedback description", text),
+            (
+                "tools/README-mcp.md",
+                (repo / "tools" / "README-mcp.md").read_text(encoding="utf-8"),
+            ),
+            (
+                "docs/TOOLS.md",
+                (repo / "docs" / "TOOLS.md").read_text(encoding="utf-8"),
+            ),
+        ):
+            with self.subTest(where=where):
+                self.assertIn("on this PC only", blob)
+                self.assertIn("sent to nobody", blob)
+                self.assertIn(
+                    "https://github.com/willy92wins/dayz-mcp/issues", blob
+                )
+                self.assertIn("if the person wants", blob)
+                self.assertIn("does not open it on its own", blob)
+
     @slow_test
     def test_e2b645b_server_overlay_fails_head_description_pins(self) -> None:
         # R26 overlay: HEAD description pins vs leftover parent server.py.

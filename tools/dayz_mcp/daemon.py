@@ -61,11 +61,13 @@ from dayz_mcp.idle_warden import (
 from dayz_mcp.process_lifecycle import (
     ProcessLifecycle,
     RunManifestStore,
+    attach_peer_process_fields,
     restart_debt_pairs,
 )
 from dayz_mcp.install_layout import installed_venv_root
 from dayz_mcp.native_process_guard import NativeProcessGuard
 from dayz_mcp.session_coordination import CleanupDisposition, SessionCoordinator
+from dayz_mcp import windows_session
 
 # Windows process-creation flags for a windowless, session-surviving child.
 _CREATE_NO_WINDOW = 0x08000000
@@ -1239,6 +1241,10 @@ def make_status_provider(config: Any, state: ServerState) -> Callable[[], dict]:
             "daemon_generation": generation,
             "coordination_revision": coordination.get("revision"),
         }
+        if windows_session.in_service_session():
+            # Session 0 has no desktop: every client this daemon starts would
+            # have no window, which dayz_test_run refuses in advance (#578).
+            payload["no_desktop"] = True
         if state.lifecycle is not None:
             # The CPU sample rides along here rather than in a tool of its own:
             # /status is the one payload every client already reads, and a
@@ -1246,6 +1252,9 @@ def make_status_provider(config: Any, state: ServerState) -> Callable[[], dict]:
             payload["lifecycle"] = core.attach_lifecycle_cpu_signals(
                 state.lifecycle.public_status()
             )
+            # A peer that is not polling may be sitting on an engine error box
+            # or have no process any more: bridge_status says which.
+            attach_peer_process_fields(payload, state.lifecycle)
             dropped = payload["lifecycle"].get("audit_rows_dropped")
             if (
                 isinstance(dropped, int)

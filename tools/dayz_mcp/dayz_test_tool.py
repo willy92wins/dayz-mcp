@@ -32,6 +32,7 @@ from dayz_mcp import (
     request_path_authority,
     secure_launcher,
     server_boot,
+    windows_session,
 )
 from dayz_mcp.launcher_registry import open_approved_launcher_async
 
@@ -203,6 +204,7 @@ async def _verified_bundle(runtime: _Runtime, *, renew: bool = True):
     finally:
         await stack.aclose()
 from dayz_mcp.bridge_readiness import EXPECTED_SERVER_ARG_CONTRACT_HASH
+from dayz_mcp.mcp_supervisor import LEASE_STATUS_TIMEOUT_S
 from dayz_mcp.native_launcher_transaction import (
     preflight_bridge_contract_request,
     preflight_vpp_request,
@@ -223,6 +225,25 @@ from dayz_mcp.steam_preflight import (
 )
 
 
+DESKTOP_SERVICE_SESSION = "desktop_service_session"
+REMEDIATION_DESKTOP_SERVICE_SESSION = (
+    "This process was started in Windows session 0 by a service, a scheduled "
+    "task or SSH, where there is no desktop. Waiting for an unlock cannot help. "
+    "Start the stdio client in the logged-on session of this user and reach it "
+    "from here with python -m dayz_mcp.desktop_door connect (serve, in that "
+    "session: python -m dayz_mcp.desktop_door serve -- <client command>); "
+    "dayz_mcp.desktop_door is the door between the two."
+)
+DAEMON_NO_DESKTOP = "daemon_no_desktop"
+REMEDIATION_DAEMON_NO_DESKTOP = (
+    "The daemon runs in Windows session 0, where there is no desktop: it was "
+    "started by a service, a scheduled task or SSH, so every client it starts "
+    "has no window. This daemon closes by itself when nobody has used it for "
+    "its idle timeout. The next client has to start from the logged-on session "
+    "of this user (for example through python -m dayz_mcp.desktop_door serve)."
+)
+
+
 def evaluate_prerun_desktop(timeout_s: float | None = None):
     """Host desktop unlock + brightness probe before a client-starting run.
 
@@ -232,9 +253,55 @@ def evaluate_prerun_desktop(timeout_s: float | None = None):
     """
     import mcp_capture
 
+    if windows_session.in_service_session():
+        # Session 0 has no desktop for the whole wait; the 30 s unlock wait
+        # would end in session_locked and the wrong advice (#578).
+        return mcp_capture.PrerunDesktopResult(
+            error_code=DESKTOP_SERVICE_SESSION,
+            desktop="no_desktop",
+            mean_brightness=None,
+            nonblack_ratio=None,
+            waited_s=0.0,
+            remediation=REMEDIATION_DESKTOP_SERVICE_SESSION,
+        )
     if timeout_s is None:
         return mcp_capture.run_prerun_desktop_gate()
     return mcp_capture.run_prerun_desktop_gate(timeout_s=timeout_s)
+
+
+async def _daemon_reports_no_desktop(runtime: _Runtime) -> bool:
+    """True only when the daemon's status is readable and says no_desktop.
+
+    The read is bounded before a launch; a status that cannot be read refuses
+    nothing.
+    """
+    try:
+        status = await runtime.bridge_status_payload(timeout_s=LEASE_STATUS_TIMEOUT_S)
+    except Exception:
+        return False
+    return isinstance(status, dict) and status.get("no_desktop") is True
+
+
+def _daemon_no_desktop_result(
+    policy: Any, mode: str, started_at: float, vpp: Any
+) -> dict[str, object]:
+    return _compact_result(
+        terminal=WorkerTerminal(
+            cleanup_degraded=False,
+            error_code=DAEMON_NO_DESKTOP,
+            exit_code=1,
+            ok=False,
+            run_id=None,
+        ),
+        project=policy.mod,
+        mode=mode,
+        started_at=started_at,
+        artifacts_paths=[],
+        phase="validating",
+        remediation=REMEDIATION_DAEMON_NO_DESKTOP,
+        vpp_missing=list(vpp.missing),
+        vpp_warnings=list(vpp.warnings),
+    )
 
 
 def evaluate_display_idle():
@@ -351,7 +418,9 @@ class _Runtime(Protocol):
 
     async def lifecycle_status(self) -> dict[str, object]: ...
     async def reconcile_idle_session(self) -> dict[str, object]: ...
-    async def bridge_status_payload(self) -> dict[str, object]: ...
+    async def bridge_status_payload(
+        self, *, timeout_s: float | None = None
+    ) -> dict[str, object]: ...
     async def lifecycle_close(self, run_id: str) -> dict[str, object]: ...
     async def lifecycle_reap(self, run_id: str) -> dict[str, object]: ...
     async def lifecycle_focus(self, mode: str) -> dict[str, object]: ...
@@ -1307,6 +1376,68 @@ def _server_profile_root(
         if step.kind == "start" and step.role == "server" and step.root:
             return ntpath.join(policy.dev_root, step.root, leaf)
     return None
+
+
+def _instance_folder_missing(
+    policy: dayz_test_request.RequestProjectPolicy, mode: str
+) -> str | None:
+    """The first profile folder a launch of ``mode`` needs that is not a
+    directory, or None when every one of them is there.
+
+    Every started role needs its root (dev_root\\_server, dev_root\\_client).
+    The default instance also needs its ``profiles`` leaf: docs/INSTALL.md
+    requires it. A named instance creates its own ``profiles-<token>`` leaf
+    during the launch, so only its root is needed.
+    """
+    record = _mode_record(mode)
+    if record is None:
+        return None
+    leaf = _planned_profile_leaf()
+    needed: list[str] = []
+    for step in record.steps:
+        if step.kind != "start" or not step.root:
+            continue
+        root = ntpath.join(policy.dev_root, step.root)
+        if leaf == "profiles":
+            # Creating the leaf creates a missing root too: one step is enough.
+            needed.append(ntpath.join(root, leaf))
+        else:
+            needed.append(root)
+    for folder in needed:
+        try:
+            if not Path(folder).is_dir():
+                return folder
+        except OSError:
+            return folder
+    return None
+
+
+def _instance_config_missing_remediation(
+    policy: dayz_test_request.RequestProjectPolicy, mode: str
+) -> str | None:
+    """The next step when an instance_config_missing failure is a profile
+    folder that is not there, or None for any other cause of that code."""
+    folder = _instance_folder_missing(policy, mode)
+    if folder is None:
+        return None
+    text = (
+        f"The profile folder {folder} is missing. Create it (an empty folder "
+        "is enough), then run the test again."
+    )
+    record = _mode_record(mode)
+    server_root = ntpath.join(policy.dev_root, "_server")
+    if record is not None and any(
+        step.kind == "start" and step.role == "server" for step in record.steps
+    ):
+        # Without the server root there is no serverDZ.cfg either
+        # (docs/INSTALL.md), and the server exits without it.
+        try:
+            server_root_missing = not Path(server_root).is_dir()
+        except OSError:
+            server_root_missing = False
+        if server_root_missing:
+            text += f" The server also needs its serverDZ.cfg in {server_root}."
+    return text
 
 
 def _probe_server_boot_rpt(
@@ -2745,8 +2876,11 @@ def _compact_result(
         # that starts no client, an answer before or without the desktop gate,
         # a refusal or failure after it, a host that is not Windows, or a read
         # that failed. A report: they authorize or refuse nothing.
+        # ba3e0f4d: lid_closed is the same reading's lid switch: true closed,
+        # false open, null no lid or no reading.
         "session_idle_s": None,
         "display_timeout_s": None,
+        "lid_closed": None,
         "server_boot": server_boot,
         "client_exit": client_exit,
         "build_completed": terminal.build_completed is True,
@@ -3365,6 +3499,8 @@ async def _execute_request(
             if terminal.error_code == SERVER_START_HUNG
             else _NAMESPACE_SOURCE_MISMATCH_REMEDIATION
             if terminal.error_code == _NAMESPACE_SOURCE_MISMATCH
+            else _instance_config_missing_remediation(policy, public_mode)
+            if terminal.error_code == "instance_config_missing"
             else None
         ),
         client_terminated=client_terminated,
@@ -3855,6 +3991,13 @@ async def _execute_preflight(
                     vpp_warnings=list(vpp.warnings),
                 )
                 return finish(refused, bridge_default)
+            if await _daemon_reports_no_desktop(runtime):
+                # A daemon from session 0 would start this client without a
+                # desktop; refuse before anything is built or started (#578).
+                return finish(
+                    _daemon_no_desktop_result(policy, mode, started_at, vpp),
+                    bridge_default,
+                )
             # d490: read once the gate passed; only the final answer
             # below carries it.
             display = await asyncio.to_thread(evaluate_display_idle)
@@ -4044,6 +4187,32 @@ async def _execute_preflight(
                 vpp_warnings=list(vpp.warnings),
             )
             return finish(failed, bridge_default)
+        # A no_bridge launch prepares no instance and DayZ creates its profiles
+        # folder, so that launch cannot answer instance_config_missing.
+        missing_remediation = (
+            None if no_bridge else _instance_config_missing_remediation(policy, mode)
+        )
+        if missing_remediation is not None:
+            # The launch would fail as instance_config_missing on this folder;
+            # answer the same code and text here, and create nothing.
+            refused = _compact_result(
+                terminal=WorkerTerminal(
+                    cleanup_degraded=False,
+                    error_code="instance_config_missing",
+                    exit_code=1,
+                    ok=False,
+                    run_id=None,
+                ),
+                project=policy.mod,
+                mode=mode,
+                started_at=started_at,
+                artifacts_paths=[],
+                phase="validating",
+                remediation=missing_remediation,
+                vpp_missing=list(vpp.missing),
+                vpp_warnings=list(vpp.warnings),
+            )
+            return finish(refused, bridge_default)
         succeeded = _compact_result(
             terminal=WorkerTerminal(
                 cleanup_degraded=False,
@@ -4065,6 +4234,7 @@ async def _execute_preflight(
         if display is not None:
             succeeded["session_idle_s"] = display.session_idle_s
             succeeded["display_timeout_s"] = display.display_timeout_s
+            succeeded["lid_closed"] = display.lid_closed
         return finish(succeeded, bridge_default)
 
 
@@ -4256,6 +4426,13 @@ async def _execute_dayz_test_run(
                     vpp_missing=list(vpp.missing),
                     vpp_warnings=list(vpp.warnings),
                 )
+                if preflight:
+                    refused["preflight_skipped_checks"] = preflight_skipped_checks
+                return _annotate_bridge_default(refused, bridge_default, project_mod_replaced=project_mod_override)
+            if await _daemon_reports_no_desktop(runtime):
+                # A daemon from session 0 would start this client without a
+                # desktop; refuse before anything is built or started (#578).
+                refused = _daemon_no_desktop_result(policy, mode, started_at, vpp)
                 if preflight:
                     refused["preflight_skipped_checks"] = preflight_skipped_checks
                 return _annotate_bridge_default(refused, bridge_default, project_mod_replaced=project_mod_override)
@@ -4467,6 +4644,7 @@ async def _execute_dayz_test_run(
         if display is not None and result.get("status") == "succeeded":
             result["session_idle_s"] = display.session_idle_s
             result["display_timeout_s"] = display.display_timeout_s
+            result["lid_closed"] = display.lid_closed
         if preflight:
             result["preflight_skipped_checks"] = preflight_skipped_checks
         return _annotate_bridge_default(result, bridge_default, project_mod_replaced=project_mod_override)
@@ -4767,6 +4945,80 @@ def _retire_blocked_remediation(pids: list[int]) -> str:
         "The daemon retires the record by itself after those processes end. "
         "Do not close those DayZ processes unless this session started them."
     )
+
+
+# A PC at 100 % CPU with little free memory let the stopped processes go 30
+# to 90 s after the kill order; the daemon then retires the run by itself.
+# The wait of the kill is in native_process_guard, which does not change.
+_STOP_SETTLE_POLL_S = 2.0
+_STOP_SETTLE_MAX_S = 90.0
+_STOP_SETTLE_REMEDIATION = (
+    "The order to end the run was sent. Windows can take 30 to 90 s to let "
+    "the processes go on a loaded PC; the daemon retires the run by itself "
+    "when they end, and session_status shows it until then."
+)
+
+
+def _stop_settle_clock() -> float:
+    return time.monotonic()
+
+
+async def _stop_settle_sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _row_names_processes(row: dict[str, object] | None) -> bool:
+    """True when the run row still lists at least one process."""
+    if not isinstance(row, dict):
+        return False
+    processes = row.get("processes")
+    return isinstance(processes, list) and bool(processes)
+
+
+async def _stop_row_settled(
+    runtime: _Runtime, run_id: str, stop_failed_reconcile: bool
+) -> tuple[bool, dict[str, object] | None, tuple[str, list[int]] | None]:
+    """One read of the run row after a failed stop or adopt.
+
+    Returns (settled, row, retire_blocked). The rules are the ones the stop
+    already used; nothing here calls a run stopped on its own.
+    """
+    reconciled = False
+    stopped_row: dict[str, object] | None = None
+    blocked: tuple[str, list[int]] | None = None
+    try:
+        snapshot = await runtime.lifecycle_status()
+    except Exception:
+        return reconciled, stopped_row, blocked
+    try:
+        stopped_row = _exact_run(snapshot, run_id)
+    except DayzTestToolError as exc:
+        # fb-20260918-165857-744a / fb-20261116-020242-8bed: a reaped/missing
+        # row after the worker already tried to stop or adopt is success, not
+        # a leftover DayZ process.
+        if exc.code == "run_not_found":
+            reconciled = True
+    except Exception:
+        pass
+    else:
+        processes = stopped_row.get("processes")
+        blocked = _retire_blocked_of(stopped_row)
+        # fb-20261212-123521-3b07: a row that still claims RUNNING/RUNNING_IDLE
+        # is still the row the box lists, so an empty process list is not a
+        # finished stop; only a settled row (EXITED, or the UNRECONCILED 744a
+        # case) reconciles. fb-20261223-191218-3477: nor does one a DayZ
+        # nothing accounts for still holds.
+        processes_gone = (
+            stop_failed_reconcile
+            and blocked is None
+            and isinstance(processes, list)
+            and not processes
+            and stopped_row.get("state") != "RUNNING_IDLE"
+            and stopped_row.get("state") != "RUNNING"
+        )
+        if stopped_row.get("state") == "EXITED" or processes_gone:
+            reconciled = True
+    return reconciled, stopped_row, blocked
 
 
 def _h14_caller_session(runtime: _Runtime) -> str | None:
@@ -5180,45 +5432,47 @@ async def execute_dayz_test_stop(
                     and (result_run_id is None or result_run_id == run_id)
                 )
                 if stop_failed_reconcile or not_adoptable_reconcile:
-                    reconciled = False
-                    stopped_row: dict[str, object] | None = None
-                    blocked: tuple[str, list[int]] | None = None
-                    try:
-                        snapshot = await runtime.lifecycle_status()
-                    except Exception:
-                        pass
-                    else:
-                        try:
-                            stopped_row = _exact_run(snapshot, run_id)
-                        except DayzTestToolError as exc:
-                            # fb-20260918-165857-744a / fb-20261116-020242-8bed:
-                            # a reaped/missing row after the worker already
-                            # tried to stop or adopt is success, not a leftover
-                            # DayZ process.
-                            if exc.code == "run_not_found":
-                                reconciled = True
-                        except Exception:
-                            pass
-                        else:
-                            processes = stopped_row.get("processes")
-                            blocked = _retire_blocked_of(stopped_row)
-                            # fb-20261212-123521-3b07: a row that still claims
-                            # RUNNING/RUNNING_IDLE is still the row the box
-                            # lists, so an empty process list is not a finished
-                            # stop; only a settled row (EXITED, or the
-                            # UNRECONCILED 744a case) reconciles.
-                            # fb-20261223-191218-3477: nor does one a DayZ
-                            # nothing accounts for still holds.
-                            processes_gone = (
-                                stop_failed_reconcile
-                                and blocked is None
-                                and isinstance(processes, list)
-                                and not processes
-                                and stopped_row.get("state") != "RUNNING_IDLE"
-                                and stopped_row.get("state") != "RUNNING"
+                    reconciled, stopped_row, blocked = await _stop_row_settled(
+                        runtime, run_id, stop_failed_reconcile
+                    )
+                    # The order to end was already sent. While the row still
+                    # names processes, read it again every poll until it
+                    # settles by the same rules, bounded. A first read that
+                    # failed leaves no row: wait too, it may still name them.
+                    timed_out = False
+                    if (
+                        stop_failed_reconcile
+                        and not reconciled
+                        and blocked is None
+                        and (stopped_row is None or _row_names_processes(stopped_row))
+                    ):
+                        started_s = _stop_settle_clock()
+                        deadline = started_s + _STOP_SETTLE_MAX_S
+                        while True:
+                            remaining = deadline - _stop_settle_clock()
+                            if remaining <= 0.0:
+                                timed_out = True
+                                break
+                            await _stop_settle_sleep(
+                                min(_STOP_SETTLE_POLL_S, remaining)
                             )
-                            if stopped_row.get("state") == "EXITED" or processes_gone:
-                                reconciled = True
+                            if progress_cb is not None:
+                                waited = _stop_settle_clock() - started_s
+                                await progress_cb(
+                                    "stopping",
+                                    f"waiting for the run to end itself "
+                                    f"({waited:.0f} s of {_STOP_SETTLE_MAX_S:.0f} s)",
+                                )
+                            reconciled, stopped_row, blocked = await _stop_row_settled(
+                                runtime, run_id, stop_failed_reconcile
+                            )
+                            if reconciled:
+                                break
+                            if blocked is not None or (
+                                stopped_row is not None
+                                and not _row_names_processes(stopped_row)
+                            ):
+                                break
                     if reconciled:
                         result.update(
                             status="succeeded",
@@ -5227,13 +5481,18 @@ async def execute_dayz_test_stop(
                             cleanup_degraded=False,
                             run_id=run_id,
                         )
-                    elif stop_failed_reconcile and stopped_row is not None:
+                    elif stop_failed_reconcile and (
+                        stopped_row is not None or timed_out
+                    ):
                         # fb-20261223-191218-3477: the record of an already-dead
                         # run stays while a DayZ nothing accounts for is open.
                         if blocked is not None:
                             reason, pids = blocked
                             result["reason"] = reason
                             result["remediation"] = _retire_blocked_remediation(pids)
+                        elif timed_out:
+                            result["remediation"] = _STOP_SETTLE_REMEDIATION
+                result["elapsed_s"] = round(time.monotonic() - started_at, 3)
             # 2edd-2: dayz_test_stop always drives the kill path today. Surface
             # that on the MCP envelope so "succeeded" is not read as "exit
             # metrics were collected" (Leaked lines, Destroying game, etc.).

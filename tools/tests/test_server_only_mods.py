@@ -36,6 +36,13 @@ class ServerOnlyPublicTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(execute.call_args.kwargs["server_only_mods"], mods)
 
     async def test_preflight_seals_server_only_mods_without_launch(self) -> None:
+        import os
+        import tempfile
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        # The preflight checks the server's profile folder exists.
+        os.makedirs(os.path.join(temporary.name, "_server", "profiles"))
         requests: list[bytes] = []
         real_build = dayz_test_tool.build_run_request
 
@@ -46,7 +53,7 @@ class ServerOnlyPublicTest(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(dayz_test_tool, "open_approved_launcher", return_value=_Opened()), \
              patch.object(dayz_test_tool.secure_launcher, "load_verified_bundle",
-                          return_value=_Bundle(_sealed(_policy()))), \
+                          return_value=_Bundle(_sealed(_policy(dev_root=temporary.name)))), \
              patch.object(dayz_test_tool, "build_run_request", side_effect=capture), \
              patch.object(dayz_test_tool, "preflight_vpp_request", return_value=
                           native_launcher_transaction.VppPreflightResult(

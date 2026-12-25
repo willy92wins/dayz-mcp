@@ -354,7 +354,7 @@ tests; neither can start the game, so the measurements above are not repeated th
 
 Doctor exit codes are `0` for clean or warning-only output, `1` for findings with severity `FAIL`, and `2` when no stable diagnosis can be produced. Externally opened retail DayZ is `RETAIL_MANUAL_CLOSE_REQUIRED`: warning/exit 0 normally and fail/exit 1 with `--require-clean`, including in the installed mode from a wheel's venv. Installed mode still does not report `PROCESS_UNREGISTERED`: `dayz-mcp setup` installs no native launcher, so `dayz_test_run` starts no game there, and the DayZ server and client on the machine are the person's own. Close retail through its UI and rerun doctor; the doctor never stops, adopts, reclaims, or assigns ownership to a process.
 
-An exit `2` payload is `error: diagnostic_failure` with no findings, so its `fail: 0, warn: 0` does not mean healthy. It names `failed_check`, the step that raised (`daemon_policy`, `sources`, `registrations`, `listeners`, `daemon_status`, `processes`, `runs`, `manifest_backup_retention`, `manifest_backup_quarantine`, `launchers`, `native_bundle`, `knowledge_pack` or `summary`), and `exception_class`. No exception message is printed, because it can hold a host path or the key; the one exception is a `HostConfigError`, whose literal code (for example `daemon_provenance_conflict`) travels as `exception_code`.
+An exit `2` payload is `error: diagnostic_failure` with no findings, so its `fail: 0, warn: 0` does not mean healthy. One exit `2` does carry a finding: when there is no authority record and the host configuration itself is refused, the payload is a single `CLIENT_START_REFUSED` (`fail: 1`, no `error`), whose `reason` is the code that the client gives and whose `remedy` is the `setup` command. The others name `failed_check`, the step that raised (`daemon_policy`, `sources`, `registrations`, `listeners`, `daemon_status`, `processes`, `runs`, `manifest_backup_retention`, `manifest_backup_quarantine`, `launchers`, `native_bundle`, `knowledge_pack` or `summary`), and `exception_class`. No exception message is printed, because it can hold a host path or the key; the one exception is a `HostConfigError`, whose literal code (for example `daemon_provenance_conflict`) travels as `exception_code`.
 
 There is no embedded fallback for interactive agent sessions. If client/daemon discovery fails, diagnose it; do not start another bare or `--embedded` server on the shared port. Explicit embedded mode exists only for CI/backcompat harnesses:
 
@@ -454,6 +454,50 @@ The stable progress stages are `validating`, `queued`, `executing` and `finalizi
 `python -m dayz_mcp.secure_launcher dayz-test-v1` remains the lower-level managed CLI route. It accepts only the launcher id in argv and one public request-v1 JSON document on stdin. It waits in the FIFO without a local deadline by default; `--max-wait-s` is an explicit cancellation budget. The launcher acquires the lease itself and injects identity/token only into the sealed lifecycle child environment, so the invoking shell never needs either value. Retail remains manual-only and Server remains gated by its probe.
 
 Do not copy a token from an MCP result into a shell, argv, request file, log, or handoff. The registry entry is installed only after the native bundle, provenance closure, deny-launch suite and adversarial review gates pass.
+
+## A second machine
+
+A second player needs a second Steam account, and a machine runs one DayZ client, so that player needs a second machine with its own dayz-mcp. One session drives both when its MCP host has a second entry that reaches the other machine over SSH. Windows gives an SSH logon session 0, which has no desktop, so that entry cannot start a DayZ client on machine 2 by itself: `dayz_mcp.desktop_door` runs the stdio client in the logged-on session of that machine and carries its stdin, stdout and stderr there.
+
+The order, with the server and its own client on machine 1 and a second client on machine 2:
+
+1. Machine 1: `dayz_test_run(mode="all")` starts the server and its own client.
+2. Machine 2, through its own MCP entry: `dayz_test_run(mode="client", connect_host="<machine 1>")` joins that server; `connect_host` is machine 1 as machine 2 sees it.
+3. Machine 1: `wait_for(condition="players_at_least", value=2)` returns when the second player is in. The presence of a player is read on the server, so this wait runs on machine 1, not on machine 2.
+
+Each machine has its own lease of 120 s, and a read or a wait on one does not renew the other: while a call waits on machine 1, send `session_heartbeat` to both.
+
+Machine 2 needs a display that is on. A laptop with its lid closed and no other screen opens the game and enters the server, but draws nothing: every capture answers `frame_client_all_black`, and a capture on a closed lid names the lid in its error. With another display on that machine the lid can stay closed. `lid_closed` on that machine's `dayz_test_run` answer says what its lid switch reports (`true` closed, `false` open, `null` no lid or no reading).
+
+The door has two commands, run with the same Python that runs the stdio client:
+
+    python -m dayz_mcp.desktop_door serve -- <the command of the registered stdio entry>
+    python -m dayz_mcp.desktop_door connect
+
+`serve` runs one command, the one after `--`, and nothing else can choose or change it; with no command after `--` it is a usage error. It refuses to start in Windows session 0 (`no_desktop`) and where a new file of `%LOCALAPPDATA%\DayZ_MCP` would land in an app's private copy (`private_state_copy`), because the other side would never find its file; each prints one line saying what to do instead and exits non-zero.
+
+Start `serve` by hand in the logged-on session of that user (a normal terminal on the desktop of machine 2), or at logon with a scheduled task of this user, in its interactive session, with no time limit and allowed on batteries:
+
+    $python = "<full path of the python.exe, or pythonw.exe for no console window, that runs the stdio client>"
+    $tools  = "<folder that holds dayz_mcp, the tools folder of the install or clone>"
+    $client = '"<full path of python.exe>" -m dayz_mcp --client --port <port> --keyfile "<keyfile>" --idle-timeout <seconds> --client-platform <platform>'
+    $action = New-ScheduledTaskAction -Execute $python -Argument "-m dayz_mcp.desktop_door serve -- $client" -WorkingDirectory $tools
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+    Register-ScheduledTask -TaskName "dayz-mcp desktop door" -Action $action -Trigger $trigger -Principal $principal -Settings $settings
+
+Remove it with `Unregister-ScheduledTask -TaskName "dayz-mcp desktop door" -Confirm:$false`.
+
+The MCP entry on machine 1 reaches the door over SSH:
+
+    ssh -T -o ServerAliveInterval=15 <user>@<machine 2> "<python> -m dayz_mcp.desktop_door connect"
+
+Log in once by hand over SSH before adding the entry: the MCP client cannot answer a password prompt or the host-key question, so that connection must use a key and run without prompts.
+
+When the package is installed, `<python> -m dayz_mcp.desktop_door connect` works from any folder. When it runs from a clone, the package folder is `tools/dayz_mcp`, so the remote command has to run with the clone's `tools` folder as its working directory (or on `PYTHONPATH`): `cd /d <clone>\tools && <python> -m dayz_mcp.desktop_door connect` under `cmd.exe` (`cd /d` because the clone can be on another drive), or `cd <clone>/tools && <python> -m dayz_mcp.desktop_door connect` in a POSIX shell. `pythonw.exe` in `$python` runs `serve` without a console window.
+
+What the door opens: a listening port on `127.0.0.1` only, on a port the system chooses, and a key file `%LOCALAPPDATA%\DayZ_MCP\desktop-door.json` that only that user can read (a restricted DACL: SYSTEM and the owner), rewritten with a new 32-byte key at every start of `serve`. Whoever can read that file can connect to that port and start that one command; it cannot choose or change the command. `connect` never prints the key and never starts anything by itself: without a reachable door, or with one that does not know the key, it prints a line starting with `desktop_door_unavailable` (start `serve` in the logged-on session of this user) and exits 69; if the connection is lost before the exit code arrives, it prints `desktop_door_lost` and exits 70.
 
 ## Native launcher host policy
 
@@ -609,7 +653,7 @@ Before `dayz_test_run(mode=all)` plus `capture_screenshot`, the host desktop mus
 - `desktop_probe_timeout` — the brightness probe did not finish inside the 30 s budget (hung/asleep grab).
 - `desktop_probe_failed` — Windows grab raised; launch is refused. Non-Windows `desktop_probe_unsupported` does not block.
 
-A display in power-save can pass this check: in one report (inbox d490) every capture read `frame_client_all_black` on a run started 6 min after the last input, under a 5 min display timeout. When a client-starting `dayz_test_run` succeeds, preflight included, its answer gives `session_idle_s`, the seconds since the session's last input, and `display_timeout_s`, the display-off timeout of the active power scheme for the current power source (`0` never), read after the check. Either is `null` when Windows did not give it, the timeout also when Windows reports neither AC nor battery power; any other answer has them `null` or leaves them out. When `session_idle_s` is past a non-zero `display_timeout_s`, the display may already be off (an application can hold it on). An unattended capture plan needs the display kept on before the user leaves: the MCP does not keep it awake.
+A display in power-save can pass this check: in one report (inbox d490) every capture read `frame_client_all_black` on a run started 6 min after the last input, under a 5 min display timeout. When a client-starting `dayz_test_run` succeeds, preflight included, its answer gives `session_idle_s`, the seconds since the session's last input, and `display_timeout_s`, the display-off timeout of the active power scheme for the current power source (`0` never), read after the check. Either is `null` when Windows did not give it, the timeout also when Windows reports neither AC nor battery power; any other answer has them `null` or leaves them out. When `session_idle_s` is past a non-zero `display_timeout_s`, the display may already be off (an application can hold it on). The same answer gives `lid_closed`: `true` when the PC has a lid and the lid switch reports it closed (0), `false` when it reports it open (1), and `null` when the PC has no lid or the read failed, with the same rules for when it is given. A `frame_client_all_black` capture on a closed lid names it in its error and says to open the lid or connect another display; with the lid open or no lid the error is the code alone. An unattended capture plan needs the display kept on before the user leaves: the MCP does not keep it awake.
 
 Do not start a capture tandem after `frame_client_all_black`; that error is the in-run symptom of the same host state. Unlock or wake the host and retry `dayz_test_run`.
 
@@ -707,7 +751,7 @@ On those builds the addon also registers `PluginConfigDebugProfile`, which vanil
 These mailbox tools work with no game and no daemon.
 
 1. `pipeline_inbox(limit=20)` — see whether the item is already filed. Optional `kind` filter; `include_resolved=false` by default.
-2. `pipeline_feedback(kind="bug", title="...", body="...", project="")` — `kind` is `bug`, `request`, `finding`, or `tool_contribution`. `title` ≤ 120 characters; `body` ≤ 8000. Body template: `tool / args / error / repro`. Returns `id` `fb-YYYYMMDD-HHMMSS-hex4`. Over-length or an invalid `kind` fails with `bad_args` (the field is not named).
+2. `pipeline_feedback(kind="bug", title="...", body="...", project="")` — `kind` is `bug`, `request`, `finding`, or `tool_contribution`. `title` ≤ 120 characters; `body` ≤ 8000. Body template: `tool / args / error / repro`. Returns `id` `fb-YYYYMMDD-HHMMSS-hex4`. Over-length or an invalid `kind` fails with `bad_args` (the field is not named). The inbox stays on this PC only and is sent to nobody; a dayz-mcp bug worth telling its authors about goes, if the person wants, to https://github.com/willy92wins/dayz-mcp/issues, and the agent does not open it on its own.
 3. `pipeline_resolve(feedback_id, resolution)` to triage (append-only; nothing is deleted).
 
 ## Host vsock failure: official stdio plan B

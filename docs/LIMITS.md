@@ -39,7 +39,9 @@ only non-native piece in the stack. A headless server returns data, not pixels
 sets Content-Type only (`restapi.c:135-141`; `tools/README-mcp.md:7`). The key
 travels as `?key=` (`addon/scripts/5_Mission/MCPBridge.c:231`). The listener
 binds `127.0.0.1`; there is no `0.0.0.0` mode and no remote mode
-(`product-spec.md:168`).
+(`product-spec.md:168`). A game on another machine needs its own dayz-mcp
+there, which one session can reach over SSH: `tools/README-mcp.md`,
+"A second machine".
 
 **A test run sets aside the saved world of the mission.** The policy that
 `setup` writes points at the missions of the `DayZServer` on this machine
