@@ -58,17 +58,19 @@ from pathlib import Path
 from typing import NamedTuple
 
 # Seconds on a CI runner, measured on 25 Dec 2026 in four whole passes, two per
-# interpreter (run 51700597680). MODULE_SECONDS lists the modules of 30 s or
-# more, with their class and module fixtures. Any other module is estimated:
-# TEST_SECONDS per test and SLOW_TEST_SECONDS per @slow_test decorator, about
-# what the tests of those modules took. Without the list the heaviest of the
-# six shards is about 60 % above the mean, on average as tests come and go;
-# with it, 13 %. Listing the 37 modules of 10 s or more would save some 10 s of
-# a pass. If one shard keeps taking much longer than the rest, a module has
-# probably passed 30 s: measure it on CI and list it here.
+# interpreter (run 51700597680), and test_desktop_door by itself (51780863591).
+# MODULE_SECONDS lists the modules of 30 s or more, with their class and module
+# fixtures. Any other module is estimated: TEST_SECONDS per test and
+# SLOW_TEST_SECONDS per @slow_test decorator, about what the tests of those
+# modules took. Without the list the heaviest of the six shards is about 60 %
+# above the mean, on average as tests come and go; with it, 13 %. Listing the 37
+# modules of 10 s or more would save some 10 s of a pass. If one shard keeps
+# taking much longer than the rest, a module has probably passed 30 s: measure
+# it on CI and list it here.
 MODULE_SECONDS = {
     "tests.test_storage_rotation_model": 153,
     "tests.test_bug046_startup_deadlock": 140,
+    "tests.test_desktop_door": 49,
     "tests.test_client_credential_rotation_e2e": 39,
     "tests.test_await_long_poll": 32,
     "tests.test_mutation_sweep": 30,
