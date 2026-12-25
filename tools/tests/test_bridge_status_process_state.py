@@ -1313,6 +1313,31 @@ class SessionStatusDeadRolesTest(ProcessStateFixture):
         row = next(item for item in box["runs"] if item["run_id"] == RUN_ID)
         self.assertNotIn("dead_roles", row)
 
+    def test_a_run_that_moved_to_stopping_after_the_row_names_nothing(self) -> None:
+        self.add_run(
+            [self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")],
+            state="STOPPING",
+        )
+        self.alive_process(SERVER_PID, alive=False)
+        self.alive_process(CLIENT_PID, alive=False)
+        box: dict[str, object] = {
+            "runs": [{"run_id": RUN_ID, "state": "RUNNING_IDLE"}]
+        }
+        self.lifecycle._annotate_dead_roles(box)
+        self.assertNotIn("dead_roles", box["runs"][0])
+
+    def test_a_run_that_moved_to_exited_after_the_row_names_nothing(self) -> None:
+        self.alive_process(SERVER_PID, alive=False)
+        exited = SimpleNamespace(
+            state="EXITED", processes=[self.record(SERVER_PID, "server")]
+        )
+        box: dict[str, object] = {
+            "runs": [{"run_id": RUN_ID, "state": "RUNNING_IDLE"}]
+        }
+        with patch.object(self.store, "get", return_value=exited):
+            self.lifecycle._annotate_dead_roles(box)
+        self.assertNotIn("dead_roles", box["runs"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

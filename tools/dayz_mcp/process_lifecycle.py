@@ -13653,6 +13653,10 @@ class ProcessLifecycle:
                 run = None
             if run is None:
                 continue
+            # The row is from an earlier snapshot: a run that went to STOPPING
+            # or EXITED since is being stopped on purpose.
+            if getattr(run, "state", None) not in _BRIDGE_PROCESS_RUN_STATES:
+                continue
             by_role: dict[str, list[ProcessRecord]] = {}
             for record in getattr(run, "processes", None) or ():
                 by_role.setdefault(record.role, []).append(record)
