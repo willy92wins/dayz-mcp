@@ -3477,8 +3477,13 @@ async def _execute_request(
     # byte, and a cut, repeated or malformed block, leaves stderr untouched.
     stderr_rest, failure = build_report.decode(bytes(stderr))
     terminal = parse_worker_terminal(bytes(stdout), stderr_rest, exit_code)
-    if failure is not None and (terminal.ok or terminal.error_code != "build_failed"):
+    if failure is not None and (
+        terminal.ok or terminal.error_code not in {"build_failed", "operation_cancelled"}
+    ):
         _fail("terminal_invalid")
+    # A cancel after the relay wrote its report is still a cancel: no report.
+    if failure is not None and terminal.error_code == "operation_cancelled":
+        failure = None
     build_errors = list(failure.errors) if failure is not None else None
     _validate_terminal_context(
         terminal, preflight=preflight, expected_run_id=expected_run_id

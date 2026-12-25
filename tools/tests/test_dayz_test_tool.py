@@ -1249,6 +1249,66 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 exit_code=0,
             )
 
+    async def test_a_cancel_after_the_build_report_keeps_the_cancel_answer(self) -> None:
+        from dayz_mcp import build_report
+
+        log = (
+            "[2026-12-25 00:00:00,000] [ERROR]: !> File C:\\dev\\MyMod\\config.cpp, "
+            "line 32: bad\n"
+            "[2026-12-25 00:00:00,001] [ERROR]: Build failed\n"
+        ).encode("utf-8")
+        report = build_report.addon_builder_report(
+            log, pbo=r"C:\dev\MyMod\out\Addons\MyMod.pbo"
+        )
+
+        def cancelled_terminal() -> bytes:
+            return _terminal(
+                {
+                    "cleanup_degraded": False,
+                    "error_code": "operation_cancelled",
+                    "exit_code": 1,
+                    "ok": False,
+                    "run_id": None,
+                }
+            )
+
+        without_report = await self._launch_with_output(
+            stdout_chunks=(cancelled_terminal(),), exit_code=1
+        )
+        with_report = await self._launch_with_output(
+            stdout_chunks=(cancelled_terminal(),),
+            stderr_chunks=(self._report_block(report),),
+            exit_code=1,
+        )
+        self.assertEqual(with_report["error_code"], "operation_cancelled")
+        self.assertIsNone(with_report["build_errors"])
+        for key in (
+            "status",
+            "error_code",
+            "run_id",
+            "cleanup_degraded",
+            "build_errors",
+            "remediation",
+        ):
+            self.assertEqual(with_report[key], without_report[key])
+        other_terminal = _terminal(
+            {
+                "cleanup_degraded": True,
+                "error_code": "worker_failed",
+                "exit_code": 2,
+                "ok": False,
+                "run_id": None,
+            }
+        )
+        with self.assertRaisesRegex(
+            dayz_test_tool.DayzTestToolError, "terminal_invalid"
+        ):
+            await self._launch_with_output(
+                stdout_chunks=(other_terminal,),
+                stderr_chunks=(self._report_block(report),),
+                exit_code=2,
+            )
+
     async def test_the_build_report_causes_reach_the_answer_through_the_terminal(self) -> None:
         from dayz_mcp import build_report
 
