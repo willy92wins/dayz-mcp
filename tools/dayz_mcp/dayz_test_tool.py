@@ -162,13 +162,31 @@ async def _open_verified() -> tuple[AsyncExitStack, object, object] | None:
         token = str(error)
         if token == _EXTERNAL_DRIFT:
             return None
-        if token in _PYTHON_LAUNCHER_ERRORS:
-            raise DayzTestToolError(f"{token}: {_PYTHON_LAUNCHER_REMEDY}") from None
+        answer = _python_launcher_error_answer(token)
+        if answer is not None:
+            raise DayzTestToolError(answer) from None
         raise
     except BaseException:
         await stack.aclose()
         raise
     return stack, opened, bundle
+
+
+def _python_launcher_error_answer(token: str) -> str | None:
+    """The tool's answer for a launcher ValueError token, or None to keep it.
+
+    With no approved-launchers.json at all and no Python bundle installed,
+    the compiled registry reader names invalid_launcher_registry; on Windows
+    that state is a missing Python launcher, not a broken registry.
+    """
+    if token in _PYTHON_LAUNCHER_ERRORS:
+        return f"{token}: {_PYTHON_LAUNCHER_REMEDY}"
+    if (
+        token == "invalid_launcher_registry"
+        and launcher_registry.python_launcher_selected()
+    ):
+        return f"windows_launcher_not_installed: {_PYTHON_LAUNCHER_REMEDY}"
+    return None
 
 
 @contextmanager
@@ -177,9 +195,9 @@ def _python_launcher_remedy() -> Iterator[None]:
     try:
         yield
     except ValueError as error:
-        token = str(error)
-        if token in _PYTHON_LAUNCHER_ERRORS:
-            raise DayzTestToolError(f"{token}: {_PYTHON_LAUNCHER_REMEDY}") from None
+        answer = _python_launcher_error_answer(str(error))
+        if answer is not None:
+            raise DayzTestToolError(answer) from None
         raise
 
 
@@ -1971,6 +1989,13 @@ async def _collect_server_boot(
         return None
 
 
+def _fail_launcher_policy_missing() -> None:
+    """launcher_policy_missing, with the Python launcher remedy when it applies."""
+    if launcher_registry.python_launcher_selected():
+        _fail(f"launcher_policy_missing: {_PYTHON_LAUNCHER_REMEDY}")
+    _fail("launcher_policy_missing")
+
+
 def list_project_names() -> dict[str, object]:
     """Approved `dayz_test_run` project names. No host paths or file ids.
 
@@ -1997,7 +2022,7 @@ def list_project_names() -> dict[str, object]:
                     }
         except ValueError as error:
             if str(error) == "windows_launcher_not_installed":
-                _fail("launcher_policy_missing")
+                _fail_launcher_policy_missing()
             _fail("launcher_policy_invalid")
     path = (
         Path(__file__).resolve().parents[1]
@@ -2010,7 +2035,7 @@ def list_project_names() -> dict[str, object]:
     except FileNotFoundError:
         # FileNotFoundError is an OSError; it must be caught first so a
         # clone that has not built the launcher is not reported as invalid.
-        _fail("launcher_policy_missing")
+        _fail_launcher_policy_missing()
     except (OSError, UnicodeError, json.JSONDecodeError):
         _fail("launcher_policy_invalid")
     projects: list[dict[str, str]] = []

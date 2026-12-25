@@ -2077,8 +2077,15 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
         FileNotFoundError is an OSError. If the read except swallows OSError
         as launcher_policy_invalid, this assertion goes red.
         """
-        with patch.object(
-            dayz_test_tool, "Path", _list_projects_path(FileNotFoundError())
+        with (
+            patch.object(
+                dayz_test_tool.launcher_registry,
+                "python_launcher_selected",
+                return_value=False,
+            ),
+            patch.object(
+                dayz_test_tool, "Path", _list_projects_path(FileNotFoundError())
+            ),
         ):
             with self.assertRaises(dayz_test_tool.DayzTestToolError) as caught:
                 dayz_test_tool.list_project_names()
@@ -5091,6 +5098,121 @@ class BadModAuthorityRemedyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "invalid_dayz_test_path_authority")
         self.assertEqual(result["remediation"], expected)
         self.assertIsNone(result["build_errors"])
+
+
+class LauncherNotInstalledAnswerTest(unittest.IsolatedAsyncioTestCase):
+    """No registry and no Python bundle: the answers name the remedy."""
+
+    REMEDY = dayz_test_tool._PYTHON_LAUNCHER_REMEDY
+
+    @staticmethod
+    def _selecting(selected: bool):
+        return patch.object(
+            dayz_test_tool.launcher_registry,
+            "python_launcher_selected",
+            return_value=selected,
+        )
+
+    async def _run_answer(self, selected: bool) -> str:
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def raising_open():
+            raise ValueError("invalid_launcher_registry")
+            yield  # pragma: no cover
+
+        with (
+            patch.object(dayz_test_tool, "_open_launcher", raising_open),
+            self._selecting(selected),
+        ):
+            try:
+                async with dayz_test_tool._verified_bundle(_Runtime(), renew=False):
+                    pass
+            except dayz_test_tool.DayzTestToolError as error:
+                return error.code
+            except ValueError as error:
+                # What server._typed_dayz_test_value_errors publishes: the
+                # bare identifier token is the answer.
+                return str(error)
+        return "no error"
+
+    async def _stop_answer(self, selected: bool) -> str:
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def raising_open():
+            raise ValueError("invalid_launcher_registry")
+            yield  # pragma: no cover
+
+        with (
+            patch.object(dayz_test_tool, "_open_launcher", raising_open),
+            self._selecting(selected),
+        ):
+            try:
+                async with dayz_test_tool._open_validated_launcher():
+                    pass
+            except dayz_test_tool.DayzTestToolError as error:
+                return error.code
+            except ValueError as error:
+                return str(error)
+        return "no error"
+
+    async def test_run_with_no_registry_and_no_bundle_names_the_missing_launcher(
+        self,
+    ) -> None:
+        self.assertEqual(
+            await self._run_answer(True),
+            f"windows_launcher_not_installed: {self.REMEDY}",
+        )
+
+    async def test_run_with_a_compiled_launcher_keeps_the_bare_registry_code(
+        self,
+    ) -> None:
+        self.assertEqual(await self._run_answer(False), "invalid_launcher_registry")
+
+    async def test_stop_with_no_registry_and_no_bundle_names_the_missing_launcher(
+        self,
+    ) -> None:
+        self.assertEqual(
+            await self._stop_answer(True),
+            f"windows_launcher_not_installed: {self.REMEDY}",
+        )
+
+    async def test_stop_with_a_compiled_launcher_keeps_the_bare_registry_code(
+        self,
+    ) -> None:
+        self.assertEqual(await self._stop_answer(False), "invalid_launcher_registry")
+
+
+class LauncherMissingListProjectsTest(unittest.TestCase):
+    """list_project_names names the same missing Python launcher."""
+
+    REMEDY = dayz_test_tool._PYTHON_LAUNCHER_REMEDY
+
+    def _answer(self, selected: bool) -> str:
+        with tempfile.TemporaryDirectory() as temporary:
+            with (
+                patch.dict(os.environ, {"LOCALAPPDATA": temporary}),
+                patch.object(
+                    dayz_test_tool.launcher_registry,
+                    "python_launcher_selected",
+                    return_value=selected,
+                ),
+                patch.object(
+                    dayz_test_tool, "Path", _list_projects_path(FileNotFoundError())
+                ),
+            ):
+                with self.assertRaises(dayz_test_tool.DayzTestToolError) as caught:
+                    dayz_test_tool.list_project_names()
+        return caught.exception.code
+
+    def test_no_registry_and_no_bundle_adds_the_remedy(self) -> None:
+        self.assertEqual(
+            self._answer(True), f"launcher_policy_missing: {self.REMEDY}"
+        )
+
+    def test_a_compiled_launcher_keeps_the_bare_code(self) -> None:
+        self.assertEqual(self._answer(False), "launcher_policy_missing")
 
 
 if __name__ == "__main__":
