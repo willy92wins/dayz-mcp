@@ -1124,6 +1124,7 @@ _LAUNCHER_NOT_VERIFIED = "launcher_not_verified"
 _PYTHON_LAUNCHER_NOT_VERIFIED = "python_launcher_not_verified"
 _PYTHON_LAUNCHER_NOT_INSTALLED = "python_launcher_not_installed"
 _PYTHON_LAUNCHER_INSTALL_ERROR = "python_launcher_install_failed"
+_PYTHON_LAUNCHER_BUNDLE_IN_USE = "python_launcher_bundle_in_use"
 _PYTHON_LAUNCHER_GAME_MISSING = "python_launcher_game_missing"
 _PYTHON_LAUNCHER_FOLDER_MISSING = "python_launcher_folder_missing"
 _MODS_BRIDGE_FOLDER_REMEDY = (
@@ -1137,6 +1138,11 @@ _PYTHON_LAUNCHER_REMEDY = (
 _PYTHON_LAUNCHER_INSTALL_REMEDY = (
     "run dayz-mcp setup --json again from a normal Windows terminal "
     "(cmd.exe or PowerShell)"
+)
+_PYTHON_LAUNCHER_BUNDLE_IN_USE_REMEDY = (
+    "a program has a file of the installed launcher bundle open; close the "
+    "running games (dayz_test_stop) and the MCP clients that use it, then "
+    "run dayz-mcp setup --json again"
 )
 _DAYZ_TOOLS_BUILD_STEP = (
     _DAYZ_TEST_RUN_REMEDIES["dayz_tools"]
@@ -4340,8 +4346,13 @@ def _python_launcher_dayz_test_run_report(
     ):
         try:
             install_result = windows_launcher.install(Path(str(policy["path"])))
-        except Exception:  # noqa: BLE001 - a launcher failure never changes ok
-            install_error = _PYTHON_LAUNCHER_INSTALL_ERROR
+        except Exception as error:  # noqa: BLE001 - a launcher failure never changes ok
+            if isinstance(
+                error, windows_launcher.WindowsLauncherError
+            ) and str(error).startswith(windows_launcher._BUNDLE_IN_USE):
+                install_error = _PYTHON_LAUNCHER_BUNDLE_IN_USE
+            else:
+                install_error = _PYTHON_LAUNCHER_INSTALL_ERROR
     # The policy report and the install ran since the first deadline: the
     # launcher probe gets a fresh probe_timeout_s budget of its own.
     launcher_value: object = None
@@ -4390,7 +4401,11 @@ def _python_launcher_dayz_test_run_report(
             launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY
         elif install_error is not None:
             launcher_entry["error"] = install_error
-            launcher_entry["remedy"] = _PYTHON_LAUNCHER_INSTALL_REMEDY
+            launcher_entry["remedy"] = (
+                _PYTHON_LAUNCHER_BUNDLE_IN_USE_REMEDY
+                if install_error == _PYTHON_LAUNCHER_BUNDLE_IN_USE
+                else _PYTHON_LAUNCHER_INSTALL_REMEDY
+            )
         elif launcher_error is not None:
             launcher_entry["error"] = launcher_error
             launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY

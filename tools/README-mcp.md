@@ -582,7 +582,10 @@ and the same two policy documents, installed under
   `dev_root`, `mod_roots`, `mission_roots`): the first one not on disk answers
   `python_launcher_folder_missing`, with a remedy naming the project, the
   folder and the policy file. A policy that names a missing `DayZDiag_x64.exe`
-  answers `python_launcher_game_missing`, as before.
+  answers `python_launcher_game_missing`, as before. An installed bundle with a
+  file open in another program answers `python_launcher_bundle_in_use`, with a
+  remedy to close the games (`dayz_test_stop`) and the MCP clients that use it,
+  then run `dayz-mcp setup --json` again.
 - **What it checks:** the bundle is verified again on every open, the same
   verification `_launcher_bundle_ready` uses; an existing policy is checked
   with the builder's own `validate_launcher_policy_source` and refused

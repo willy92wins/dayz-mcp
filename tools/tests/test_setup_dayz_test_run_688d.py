@@ -2952,6 +2952,31 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(len(self.install_calls), 1)
 
     @slow_test
+    def test_a_busy_installed_bundle_names_its_own_error_and_remedy(self) -> None:
+        self.install_prerequisites()
+        self.install_error = windows_launcher.WindowsLauncherError(
+            "windows_launcher_bundle_in_use: a file of the installed bundle is "
+            "open in another process; close it and try again"
+        )
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "written")
+        self.assertFalse(obj["ready"])
+        launcher = obj["launcher"]
+        self.assertEqual(launcher["kind"], "python")
+        self.assertFalse(launcher["ok"])
+        self.assertEqual(launcher["error"], "python_launcher_bundle_in_use")
+        remedy = launcher["remedy"]
+        self.assertIsInstance(remedy, str)
+        self.assertIn("dayz_test_stop", remedy)
+        self.assertIn("MCP clients", remedy)
+        self.assertIn("dayz-mcp setup --json", remedy)
+        self.assertIn(remedy, obj["next_steps"])
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
     def test_not_verified_python_launcher_stops_ready(self) -> None:
         self.install_prerequisites()
         code, payload, _text = self.run_setup([], launcher_probe=False)
