@@ -22,12 +22,13 @@ BaseTestSuite or a repeatable adapter. A one-pass iterable (iter(x) is x, a
 generator, or two walks that differ) or any other construct is refused on
 every shard, by name and module, and nothing is run. If two children share a
 test module, they stay on the same shard too: splitting either one would split
-a module. A child with no leaves is not a module and does not move the
-balance. It runs on the shard of the nearest preceding child that has leaves,
-or on shard 1 when none precedes it (the tests package is usually that
-child). A shard whose run executed no tests exits 1. The check is
-result.testsRun == 0 with nothing skipped, which is what the unittest CLI has
-done since 3.12, and it is applied here on 3.11 as well.
+a module. The modules of one SAME_SHARD entry stay together as well. A child
+with no leaves is not a module and does not move the balance. It runs on the
+shard of the nearest preceding child that has leaves, or on shard 1 when none
+precedes it (the tests package is usually that child). A shard whose run
+executed no tests exits 1. The check is result.testsRun == 0 with nothing
+skipped, which is what the unittest CLI has done since 3.12, and it is applied
+here on 3.11 as well.
 
 Warnings follow unittest's CLI (TestProgram): 'default' when the process has
 no -W and no PYTHONWARNINGS; those filters stay in place when it does.
@@ -75,6 +76,12 @@ MODULE_SECONDS = {
     "tests.test_await_long_poll": 32,
     "tests.test_mutation_sweep": 30,
 }
+# Modules that use one thing of the whole machine, so they must not run at the
+# same time: both of these mount the drive P:. CI runs several shards on one
+# machine (tests/_shards_at_once.py), and one shard runs its modules in turn.
+SAME_SHARD = (
+    ("tests.test_pack_addon_temp", "tests.test_pack_addon_tools_directory"),
+)
 TEST_SECONDS = 0.015
 SLOW_TEST_SECONDS = 0.5
 
@@ -262,10 +269,10 @@ def groups_from_suite(suite: unittest.TestSuite) -> list[Group]:
 
     Every direct child is kept. Children that name the same module are one
     group, so a module cannot land on two shards. A child that names several
-    modules ties those modules together. A child with no leaves joins the
-    group of the nearest preceding child that has leaves, so it runs on that
-    child's shard. With no such predecessor it is its own group and
-    assign_groups pins that group to shard 1.
+    modules ties those modules together, and so does an entry of SAME_SHARD.
+    A child with no leaves joins the group of the nearest preceding child that
+    has leaves, so it runs on that child's shard. With no such predecessor it
+    is its own group and assign_groups pins that group to shard 1.
 
     Raises UnsupportedSuite when the tree is outside the admitted model.
     Nothing is grouped in that case, so no shard can run a partial tree.
@@ -314,6 +321,11 @@ def groups_from_suite(suite: unittest.TestSuite) -> list[Group]:
                 module_owner[name] = index
             else:
                 union(index, owner)
+
+    for together in SAME_SHARD:
+        owners = [module_owner[name] for name in together if name in module_owner]
+        for owner in owners[1:]:
+            union(owners[0], owner)
 
     members: dict[int, list[int]] = {}
     order: list[int] = []

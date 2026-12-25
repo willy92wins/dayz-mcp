@@ -234,6 +234,36 @@ class CiShardsTest(unittest.TestCase):
         )
 
 
+class SameShardTest(unittest.TestCase):
+    """Modules that use one thing of the whole machine run in turn, in one shard."""
+
+    def test_the_modules_of_an_entry_are_one_group(self) -> None:
+        cases = [
+            type("Probe", (unittest.TestCase,), {"__module__": name, "test_it": lambda self: None})
+            for name in ("tests.test_a", "tests.test_b", "tests.test_c")
+        ]
+        suite = unittest.TestSuite(unittest.TestSuite([case("test_it")]) for case in cases)
+        with mock.patch.object(_shard, "SAME_SHARD", (("tests.test_a", "tests.test_c"),)):
+            groups = _shard.groups_from_suite(suite)
+        self.assertEqual(
+            [group.modules for group in groups],
+            [("tests.test_a", "tests.test_c"), ("tests.test_b",)],
+        )
+
+    def test_every_module_that_mounts_a_drive_is_in_the_same_entry(self) -> None:
+        here = Path(__file__)
+        mounting = {
+            f"tests.{path.stem}"
+            for path in here.parent.glob("test_*.py")
+            if path != here and '["subst"' in path.read_text(encoding="utf-8")
+        }
+        self.assertIn(
+            mounting,
+            [set(entry) for entry in _shard.SAME_SHARD],
+            "a drive letter is the same for the whole machine: list these modules together",
+        )
+
+
 _PRINT_CHILD = "import sys\nprint('child output ' + sys.argv[1])\n"
 _FAIL_CHILD = (
     "import sys\n"
