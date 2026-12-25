@@ -2878,11 +2878,6 @@ def _plan_python_existing_policy_only(
     project_mod: str | None = None,
 ) -> dict[str, object]:
     """Existing policy without project flags: keep it or follow the item."""
-    if item_root is None:
-        return {"state": "existing", "path": str(policy_path)}
-    user_base = _user_dayz_base(environ)
-    if user_base is None:
-        return {"state": "existing", "path": str(policy_path)}
     try:
         original = policy_path.read_bytes()
     except OSError:
@@ -2898,6 +2893,9 @@ def _plan_python_existing_policy_only(
     if not accepted:
         return _python_policy_invalid(policy_path)
     assert isinstance(loaded, dict)
+    user_base = _user_dayz_base(environ)
+    if item_root is None or user_base is None:
+        return {"state": "existing", "path": str(policy_path)}
     document = copy.deepcopy(loaded)
     reconcile = _reconcile_python_mod_folder(
         policy_path=policy_path,

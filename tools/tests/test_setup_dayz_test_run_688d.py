@@ -1794,6 +1794,72 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(str(dev_root / "_client")))
 
 
+class PythonPolicyExistingOnlyTest(unittest.TestCase):
+    """A policy without project flags is validated even with no mod folder."""
+
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.policy_path = self.root / "launcher-policy.json"
+        self.environ = {"USERPROFILE": str(self.root / "home")}
+
+    def plan(
+        self,
+        item_root: Path | None = None,
+        environ: dict[str, str] | None = None,
+    ) -> dict[str, object]:
+        return setup_cmd._plan_python_existing_policy_only(
+            environ=self.environ if environ is None else environ,
+            policy_path=self.policy_path,
+            item_root=item_root,
+        )
+
+    def test_a_damaged_policy_is_invalid_without_a_mod_folder_or_user_base(self) -> None:
+        self.policy_path.write_bytes(b"not json\n")
+        for item_root, environ in (
+            (None, self.environ),
+            (self.root / "item", {"USERPROFILE": ""}),
+            (None, {"USERPROFILE": ""}),
+        ):
+            with self.subTest(item_root=item_root, environ=environ):
+                result = self.plan(item_root, environ)
+                self.assertEqual(result["state"], "blocked")
+                self.assertEqual(result["missing"], ["policy_invalid"])
+                self.assertIsInstance(result.get("remedy"), str)
+
+    def test_a_policy_the_builder_refuses_is_invalid_without_a_mod_folder(self) -> None:
+        self.policy_path.write_text(
+            '{"format_version": 1, "projects": []}\n', encoding="utf-8"
+        )
+        result = self.plan()
+        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(result["missing"], ["policy_invalid"])
+
+    def test_a_missing_builder_blocks_without_a_mod_folder(self) -> None:
+        self.policy_path.write_text("{}\n", encoding="utf-8")
+        with mock.patch.object(setup_cmd, "_policy_document_valid", return_value=None):
+            result = self.plan()
+        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(result["missing"], [setup_cmd._LAUNCHER_BUILDER_MISSING])
+
+    def test_a_good_policy_stays_existing_without_a_mod_folder(self) -> None:
+        self.policy_path.write_text("{}\n", encoding="utf-8")
+        before = self.policy_path.read_bytes()
+        with mock.patch.object(setup_cmd, "_policy_document_valid", return_value=True):
+            for item_root, environ in (
+                (None, self.environ),
+                (self.root / "item", {"USERPROFILE": ""}),
+            ):
+                with self.subTest(item_root=item_root, environ=environ):
+                    result = self.plan(item_root, environ)
+                    self.assertEqual(
+                        result,
+                        {"state": "existing", "path": str(self.policy_path)},
+                    )
+        self.assertEqual(self.policy_path.read_bytes(), before)
+
+
 @unittest.skipUnless(sys.platform == "win32", "requires Windows")
 class PythonLauncherSetupTest(unittest.TestCase):
     """The Python launcher: starter project, policy updates, install and report."""
