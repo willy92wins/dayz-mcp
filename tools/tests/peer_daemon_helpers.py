@@ -23,6 +23,7 @@ from pathlib import Path
 
 from dayz_mcp import daemon_policy_contract, normal_daemon_policy
 from dayz_mcp.native_broker_protocol import BrokerKind, encode_request
+from tests._ports import free_port
 
 _PROGRAM = r'''"""A test daemon: the daemon's real HTTP Handler, a stand-in lifecycle."""
 
@@ -230,12 +231,6 @@ def main():
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
-
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 def wait_for_port(port: int, timeout_s: float) -> None:

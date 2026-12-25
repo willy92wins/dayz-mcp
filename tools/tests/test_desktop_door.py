@@ -51,6 +51,7 @@ from dayz_mcp import (
     windows_session,
 )
 import mcp_capture
+from tests._ports import free_port as _free_port
 from tests.dayz_test_tool_helpers import (
     RUN_ID,
     _Bundle,
@@ -485,12 +486,6 @@ def _connection_closed_within(conn: Connection, timeout: float) -> bool:
             except (EOFError, OSError):
                 return True
     return False
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 class _Reader:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -19,6 +18,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp import loopback, native_process_snapshot, orphan_guard
 from dayz_mcp.native_process_guard import identity_hashes
+from tests._ports import free_port
 from tests._tiers import slow_test
 
 
@@ -552,13 +552,6 @@ class ReclaimIntegrationTest(unittest.TestCase):
     """Real squatter + real netstat/image/cmdline/kill/port-free; only parent
     liveness is injected (False) so the dead-parent branch is deterministic."""
 
-    def _free_port(self) -> int:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()
-        return port
-
     def _make_squatter_package(self, prefix: str) -> tuple[Path, dict[str, str]]:
         package_root = Path(tempfile.gettempdir()) / f"{prefix}_{os.getpid()}"
         package_dir = package_root / "dayz_mcp"
@@ -585,7 +578,7 @@ class ReclaimIntegrationTest(unittest.TestCase):
         proc = None
         try:
             for _ in range(3):  # retry on the rare ephemeral-port race
-                port = self._free_port()
+                port = free_port()
                 sig = Path(tempfile.gettempdir()) / f"dayz_mcp_squatter_{os.getpid()}_{port}.sig"
                 if sig.exists():
                     sig.unlink()
@@ -640,7 +633,7 @@ class ReclaimIntegrationTest(unittest.TestCase):
         package_root, env = self._make_squatter_package("dayz_mcp_live_squatter_pkg")
         proc = None
         try:
-            port = self._free_port()
+            port = free_port()
             sig = Path(tempfile.gettempdir()) / f"dayz_mcp_live_squatter_{os.getpid()}_{port}.sig"
             if sig.exists():
                 sig.unlink()

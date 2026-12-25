@@ -5,7 +5,6 @@ import json
 import os
 import re
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -28,6 +27,7 @@ from dayz_mcp.identity_migration import (
 from dayz_mcp.daemon import DAEMON_STARTUP_BUDGET_S, build_daemon_argv
 from dayz_mcp.host_config import CLAUDE_TIMEOUT_MS, CODEX_TIMEOUT_SECONDS
 from dayz_mcp.runtime_state import RuntimePaths
+from tests._ports import free_port as unused_port
 from tests._tree_identity import (
     TreeIdentityError,
     assert_same_checkout,
@@ -87,15 +87,6 @@ def runtime_paths(root: Path) -> RuntimePaths:
         runtime / "coordination.json",
         runtime / "runs.json",
     )
-
-
-def unused_port() -> int:
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
-    finally:
-        probe.close()
 
 
 def communicate_owned_fixture(

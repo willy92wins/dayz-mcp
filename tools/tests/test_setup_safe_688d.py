@@ -30,6 +30,7 @@ from dayz_mcp import setup_cmd
 from dayz_mcp.host_config import HostConfigError
 from dayz_mcp.identity_migration import listener_present
 from dayz_mcp.server_cli import InstanceSelectionError, reset_instance_context_for_tests
+from tests._ports import free_port as _free_port
 from tests.pe_helpers import write_fake_x64_pe
 from tests.setup_safe_helpers import FakeClientRunner, completed
 from tests._tiers import slow_test
@@ -294,12 +295,6 @@ SETUP_ERROR_CODES = (
     "unsupported_codex_registration",
     "installer_failed",
 )
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 @contextmanager

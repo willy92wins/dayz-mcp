@@ -5,7 +5,6 @@ import hashlib
 import http.client
 import json
 import os
-import socket
 import subprocess
 import tempfile
 import time
@@ -27,17 +26,9 @@ from dayz_mcp import (
 from dayz_mcp.daemon_contract import build_daemon_argv, daemon_runtime_cwd
 from dayz_mcp.daemon_policy import AccreditedDaemonPolicy
 from dayz_mcp.native_process_guard import NativeProcessGuard, identity_hashes
+from tests._ports import free_port as _unused_port
 from tests._tiers import slow_test
 from tests.hang_guard_helpers import HANG_GUARD_S
-
-
-def _unused_port() -> int:
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
-    finally:
-        probe.close()
 
 
 def _policy(
