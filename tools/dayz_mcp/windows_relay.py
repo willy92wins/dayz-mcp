@@ -82,6 +82,12 @@ _ADDON_BUILDER_MISSING = (
     b"another AddonBuilder directory under it)\n"
 )
 _ADDON_LOG_NAME = "addonbuilder.log"
+_GENERIC_READ = 0x80000000
+_FILE_SHARE_ALL = 0x00000007
+_OPEN_EXISTING = 3
+_FILE_ATTRIBUTE_NORMAL = 0x80
+_INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+_SHARING_VIOLATION_CODES = (32, 33)
 
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
@@ -97,6 +103,16 @@ _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
 _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 _kernel32.CloseHandle.restype = wintypes.BOOL
+_kernel32.CreateFileW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.HANDLE,
+]
+_kernel32.CreateFileW.restype = wintypes.HANDLE
 
 
 # ---------------------------------------------------------------- child builders
@@ -627,6 +643,82 @@ def _addon_response(ok: bool, size: int = 0) -> bytes:
     )
 
 
+class _BuildReportedFailure(Exception):
+    """A failed build whose report is already known: there is no log to parse."""
+
+    def __init__(self, report: build_report.BuildReport) -> None:
+        super().__init__(report.cause)
+        self.report = report
+
+
+def _pbo_open_winerror(path: Path) -> int | None:
+    """The Windows error that keeps a file from being opened to read."""
+    handle = _kernel32.CreateFileW(
+        str(path),
+        _GENERIC_READ,
+        _FILE_SHARE_ALL,
+        None,
+        _OPEN_EXISTING,
+        _FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if handle == _INVALID_HANDLE_VALUE:
+        return ctypes.get_last_error() or None
+    _kernel32.CloseHandle(handle)
+    return None
+
+
+def _pbo_file_state(info: os.stat_result) -> str | None:
+    if getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+        return "is a link, not a regular file"
+    if not stat.S_ISREG(info.st_mode):
+        return "is not a regular file"
+    if info.st_nlink != 1:
+        return f"has {info.st_nlink} hard links, not one"
+    if info.st_size <= 0:
+        return "is empty (0 bytes)"
+    return None
+
+
+def _snapshot_failure_report(
+    pbo: Path, secrets: tuple[str, ...]
+) -> build_report.BuildReport:
+    """Why an existing packed file cannot be taken as the snapshot of a build."""
+    error = _pbo_open_winerror(pbo)
+    if error in _SHARING_VIOLATION_CODES:
+        return build_report.pbo_copy_locked_report(
+            str(pbo),
+            f'the packed file "{pbo}" is open in another program '
+            f"(Windows error {error})",
+            secrets=secrets,
+        )
+    if error is not None:
+        reason = "access is denied" if error == 5 else "it cannot be opened"
+        return build_report.packer_failed_report(
+            f'the packed file "{pbo}" could not be read: {reason} '
+            f"(Windows error {error})",
+            secrets=secrets,
+        )
+    try:
+        info = os.lstat(pbo)
+    except OSError as failure:
+        return build_report.packer_failed_report(
+            f'the packed file "{pbo}" could not be checked: {failure}',
+            secrets=secrets,
+        )
+    state = _pbo_file_state(info)
+    if state is not None:
+        return build_report.packer_failed_report(
+            f'the packed file "{pbo}" {state}: delete it and repeat the call',
+            secrets=secrets,
+        )
+    return build_report.packer_failed_report(
+        f'the packed file "{pbo}" changed while the build was reading it: '
+        "repeat the call",
+        secrets=secrets,
+    )
+
+
 def _emit_addon_failure(
     log_path: Path,
     output_sink: Callable[[str, bytes], None] | None,
@@ -663,6 +755,31 @@ def _request_source(canonical_request: bytes) -> str | None:
         return None
     source = body.get("source")
     return source if isinstance(source, str) and source else None
+
+
+def _failure_detail(failure: BaseException) -> str:
+    if isinstance(failure, NativeLauncherBackendError):
+        return failure.code or str(failure)
+    return str(failure).strip() or type(failure).__name__
+
+
+def _broker_build_failure(
+    failure: BaseException,
+    output_sink: Callable[[str, bytes], None] | None,
+    secrets: tuple[str, ...],
+    *,
+    cancelled: bool,
+) -> bytes:
+    """The one answer for a build that raised: its block, then the failure."""
+    report = getattr(failure, "report", None)
+    if not isinstance(report, build_report.BuildReport):
+        report = build_report.packer_failed_report(
+            f"AddonBuilder could not be started: {_failure_detail(failure)}",
+            secrets=secrets,
+        )
+    if not cancelled and output_sink is not None:
+        output_sink("stderr", build_report.encode(report))
+    return _BROKER_FAILURE
 
 
 def _wait_addon_builder(
@@ -710,7 +827,7 @@ def _run_addon_builder(
         pbo = Path(request.target) / f"{request.prefix}.pbo"
         before = _pbo_snapshot(pbo, allow_missing=True)
         if before is None:
-            raise NativeLauncherBackendError("addon_pbo_snapshot_invalid")
+            raise _BuildReportedFailure(_snapshot_failure_report(pbo, secrets))
         include_path: str | None = None
         if not request.pack_only:
             import build_native_launcher
@@ -718,22 +835,46 @@ def _run_addon_builder(
             include_path = str(Path(temp) / build_native_launcher.ADDONBUILDER_INCLUDE_NAME)
             Path(include_path).write_bytes(build_native_launcher.ADDONBUILDER_INCLUDE_BYTES)
         log_path = Path(temp) / _ADDON_LOG_NAME
-        with open(log_path, "wb") as stream:
-            child = _spawn_addon_builder(
-                exe,
-                request.source,
-                request.target,
-                request.namespace,
-                request.temp,
-                include_path,
-                request.clear,
-                request.pack_only,
-                temp,
-                stream,
-            )
+        try:
+            stream = open(log_path, "wb")
+        except OSError as failure:
+            raise _BuildReportedFailure(
+                build_report.packer_failed_report(
+                    f"AddonBuilder could not be started: {failure}", secrets=secrets
+                )
+            ) from failure
+        with stream:
+            try:
+                child = _spawn_addon_builder(
+                    exe,
+                    request.source,
+                    request.target,
+                    request.namespace,
+                    request.temp,
+                    include_path,
+                    request.clear,
+                    request.pack_only,
+                    temp,
+                    stream,
+                )
+            except Exception as failure:
+                raise _BuildReportedFailure(
+                    build_report.packer_failed_report(
+                        f"AddonBuilder could not be started: {failure}", secrets=secrets
+                    )
+                ) from failure
             job: ChildJob | None = None
             try:
-                job = _start_child(child, active_process_limit=None)
+                try:
+                    job = _start_child(child, active_process_limit=None)
+                except NativeLauncherBackendError as failure:
+                    raise _BuildReportedFailure(
+                        build_report.packer_failed_report(
+                            f"AddonBuilder could not be started: "
+                            f"{failure.code or failure}",
+                            secrets=secrets,
+                        )
+                    ) from failure
                 code = _wait_addon_builder(child, job, cancel_signal)
             finally:
                 if job is not None:
@@ -894,12 +1035,12 @@ def _supervise_in_temp(
                 except Exception:
                     addon_payload = None
                 if addon_payload is not None:
+                    prepared: _AddonRequest | None = None
+                    holding_byte = False
                     try:
                         prepared = _prepare_addon_request(addon_payload, build_paths)
-                    except Exception:
-                        prepared = None
-                    if prepared is not None:
-                        try:
+                        if prepared is not None:
+                            holding_byte = True
                             if supervisor_byte is None:
                                 held = native_launcher_backend._supervisor_build_byte(
                                     canonical_request, build_paths=build_paths
@@ -908,10 +1049,7 @@ def _supervise_in_temp(
                                     raise NativeLauncherBackendError("build_lock_byte1_busy")
                                 if held:
                                     supervisor_byte = held
-                        except BaseException:
-                            prepared.pin.close()
-                            raise
-                        try:
+                            holding_byte = False
                             response = _run_addon_builder(
                                 prepared,
                                 temp=temp,
@@ -920,8 +1058,21 @@ def _supervise_in_temp(
                                 secrets=build_secrets,
                                 project_source=project_source,
                             )
-                        except Exception:
-                            response = _BROKER_FAILURE
+                    except Exception as failure:
+                        if prepared is not None:
+                            prepared.pin.close()
+                        if holding_byte:
+                            raise
+                        response = _broker_build_failure(
+                            failure,
+                            report,
+                            build_secrets,
+                            cancelled=cancel_signal.is_set(),
+                        )
+                    except BaseException:
+                        if prepared is not None:
+                            prepared.pin.close()
+                        raise
             note_cancel()
             if not _bounded_write(
                 to_worker, struct.pack("<I", len(response)) + response, job

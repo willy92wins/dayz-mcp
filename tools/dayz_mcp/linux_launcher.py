@@ -733,7 +733,21 @@ def run_addon_builder_holding_byte1(
             seen[0] = True
             collected.extend(chunk)
 
-        response = build(payload, cancelled=cancelled, output_sink=collect)
+        try:
+            response = build(payload, cancelled=cancelled, output_sink=collect)
+        except Exception as failure:
+            if output_sink is not None and not cancelled():
+                detail = str(failure).strip() or type(failure).__name__
+                output_sink(
+                    "stderr",
+                    build_report.encode(
+                        build_report.packer_failed_report(
+                            f"dayzmake could not finish the build: {detail}",
+                            secrets=secrets,
+                        )
+                    ),
+                )
+            return _BROKER_FAILURE
         block = _build_failure_block(
             response, bytes(collected), seen[0], cancelled(), payload, secrets
         )

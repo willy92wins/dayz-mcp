@@ -446,6 +446,84 @@ class DayzmakeFailureBlockTest(unittest.TestCase):
                 self.assertEqual(build_report.remediation(report), text.strip())
 
 
+class AddonBuilderExceptionBlockTest(unittest.TestCase):
+    """A Linux build that raises before answering still leaves its block."""
+
+    def _run(self, runner, *, secrets=()):
+        from dayz_mcp import linux_launcher
+
+        outputs: list[tuple[str, bytes]] = []
+        answer = linux_launcher.run_addon_builder_holding_byte1(
+            {"prefix": "M"},
+            cancelled=lambda: False,
+            output_sink=lambda channel, chunk: outputs.append((channel, chunk)),
+            runner=runner,
+            secrets=secrets,
+        )
+        stderr = b"".join(chunk for channel, chunk in outputs if channel == "stderr")
+        return answer, stderr
+
+    def test_mkdir_replace_and_rmtree_exceptions_become_a_packer_failed_block(self) -> None:
+        from dayz_mcp import build_report, linux_launcher
+
+        def raiser(failure):
+            def runner(_payload, *, cancelled, output_sink):
+                raise failure
+
+            return runner
+
+        cases = {
+            "mkdir": PermissionError(13, "Permission denied", "/work/mods/@M/Addons"),
+            "os.replace": OSError(
+                18, "Invalid cross-device link", "/work/mods/@M/Addons/.M.pbo.building"
+            ),
+            "rmtree": PermissionError(39, "Directory not empty", "/work/temp"),
+        }
+        for label, failure in cases.items():
+            with self.subTest(label=label):
+                answer, stderr = self._run(raiser(failure))
+                self.assertEqual(answer, linux_launcher._BROKER_FAILURE)
+                rest, report = build_report.decode(stderr)
+                self.assertEqual(rest, b"")
+                assert report is not None
+                self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+                self.assertTrue(report.errors)
+                self.assertIn(failure.strerror, report.errors[0])
+                self.assertTrue(build_report.remediation(report))
+
+    def test_the_exception_line_carries_no_secrets(self) -> None:
+        from dayz_mcp import build_report
+
+        secret = "lease-token-for-the-linux-builder"
+
+        def runner(_payload, *, cancelled, output_sink):
+            raise OSError(13, f"Permission denied while holding {secret}")
+
+        answer, stderr = self._run(runner, secrets=(secret,))
+        self.assertNotIn(secret.encode("utf-8"), stderr)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertIn("[REDACTED]", report.errors[0])
+
+    def test_a_cancelled_build_stays_silent(self) -> None:
+        from dayz_mcp import linux_launcher
+
+        outputs: list[tuple[str, bytes]] = []
+
+        def runner(_payload, *, cancelled, output_sink):
+            raise OSError(13, "Permission denied")
+
+        answer = linux_launcher.run_addon_builder_holding_byte1(
+            {"prefix": "M"},
+            cancelled=lambda: True,
+            output_sink=lambda channel, chunk: outputs.append((channel, chunk)),
+            runner=runner,
+        )
+        self.assertEqual(answer, linux_launcher._BROKER_FAILURE)
+        self.assertEqual(outputs, [])
+
+
 @unittest.skipUnless(POSIX, "dayzmake relay and its build report block")
 class RelayBuildReportTest(unittest.TestCase):
     """The Linux relay publishes one build report block, never the raw log."""

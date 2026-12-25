@@ -335,6 +335,26 @@ def _encoded_deadline(value: object) -> float | None:
 # ---------------------------------------------------------------- reports
 
 
+def packer_failed_report(text: str, *, secrets: object = ()) -> BuildReport:
+    """``packer_failed`` with the one line that says what happened."""
+    hidden = _secret_list(secrets)
+    line = _clean(_redact(text, hidden))[:MAX_LINE_CHARS].strip()
+    return BuildReport(cause=CAUSE_PACKER_FAILED, errors=(line,) if line else ())
+
+
+def pbo_copy_locked_report(
+    pbo: str, detail: str, *, secrets: object = ()
+) -> BuildReport:
+    """The packed file in place cannot even be opened: another program holds it."""
+    hidden = _secret_list(secrets)
+    line = _clean(_redact(detail, hidden))[:MAX_LINE_CHARS].strip()
+    return BuildReport(
+        cause=CAUSE_PBO_COPY_LOCKED,
+        errors=(line,) if line else (),
+        pbo=_pbo_field(pbo, hidden),
+    )
+
+
 def addon_builder_report(
     raw: bytes,
     *,
