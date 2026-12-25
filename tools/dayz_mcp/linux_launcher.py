@@ -843,6 +843,7 @@ def _supervise_worker(
                 message = _read_exact(from_worker, size, deadline=current_deadline, stop=note_cancel)
             except LinuxLauncherError:
                 break
+            note_cancel()  # it may have arrived during that wait
             if message.startswith(_TERMINAL_MAGIC):
                 terminal = message[len(_TERMINAL_MAGIC) :]
                 break
