@@ -791,6 +791,22 @@ class BackupTransactionAdversarialTest(HangGuardedTestCase):
                     pass
 
 
+def complete_scan() -> tuple[int, ...] | None:
+    """The real scan of this machine, or None when it refused another process.
+
+    It reads every Python on the machine, and one with an empty argument makes
+    it refuse the whole scan. pip is one for about a second while it builds a
+    wheel: it runs itself with `--target ""`. In CI another shard of the suite
+    does that on the same machine (test_build_wheel).
+    """
+    try:
+        return scan_dayz_mcp_processes()
+    except RunsBackupGateError as error:
+        if str(error) != "process_scan_incomplete":
+            raise
+        return None
+
+
 class DaemonStartupElectionProcessTest(HangGuardedTestCase):
     def _assert_real_client_is_not_a_blocker(self, arguments: list[str]) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -817,12 +833,17 @@ class DaemonStartupElectionProcessTest(HangGuardedTestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            complete = 0
             try:
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline and child.poll() is None:
-                    self.assertNotIn(child.pid, scan_dayz_mcp_processes())
+                    found = complete_scan()
+                    if found is not None:
+                        complete += 1
+                        self.assertNotIn(child.pid, found)
                     time.sleep(0.02)
                 self.assertIsNone(child.poll())
+                self.assertGreater(complete, 0, "every scan refused a process")
             finally:
                 if child.stdin is not None:
                     child.stdin.close()
@@ -899,7 +920,7 @@ class DaemonStartupElectionProcessTest(HangGuardedTestCase):
             try:
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline and child.poll() is None:
-                    observed = scan_dayz_mcp_processes()
+                    observed = complete_scan() or ()
                     if child.pid in observed:
                         break
                     time.sleep(0.02)
