@@ -1378,11 +1378,30 @@ def _server_profile_root(
     return None
 
 
+def _profile_folder_state(folder: str) -> tuple[str, str]:
+    """What is at a needed profile folder: 'ok', 'missing', 'file' or
+    'unreadable'; the second item is the OS error text when unreadable."""
+    path = Path(folder)
+    try:
+        if path.is_dir():
+            try:
+                with os.scandir(folder):
+                    pass
+            except OSError as error:
+                return "unreadable", str(error)
+            return "ok", ""
+        if path.exists():
+            return "file", ""
+        return "missing", ""
+    except OSError as error:
+        return "unreadable", str(error)
+
+
 def _instance_folder_missing(
     policy: dayz_test_request.RequestProjectPolicy, mode: str
 ) -> str | None:
     """The first profile folder a launch of ``mode`` needs that is not a
-    directory, or None when every one of them is there.
+    readable directory, or None when every one of them is there.
 
     Every started role needs its root (dev_root\\_server, dev_root\\_client).
     The default instance also needs its ``profiles`` leaf: docs/INSTALL.md
@@ -1404,10 +1423,7 @@ def _instance_folder_missing(
         else:
             needed.append(root)
     for folder in needed:
-        try:
-            if not Path(folder).is_dir():
-                return folder
-        except OSError:
+        if _profile_folder_state(folder)[0] != "ok":
             return folder
     return None
 
@@ -1420,10 +1436,22 @@ def _instance_config_missing_remediation(
     folder = _instance_folder_missing(policy, mode)
     if folder is None:
         return None
-    text = (
-        f"The profile folder {folder} is missing. Create it (an empty folder "
-        "is enough), then run the test again."
-    )
+    state, detail = _profile_folder_state(folder)
+    if state == "file":
+        text = (
+            f"The profile folder {folder} is a file. Move it away and create "
+            "the folder (an empty folder is enough), then run the test again."
+        )
+    elif state == "unreadable":
+        text = (
+            f"The profile folder {folder} cannot be read ({detail}). Fix its "
+            "permissions, then run the test again."
+        )
+    else:
+        text = (
+            f"The profile folder {folder} is missing. Create it (an empty folder "
+            "is enough), then run the test again."
+        )
     record = _mode_record(mode)
     server_root = ntpath.join(policy.dev_root, "_server")
     if record is not None and any(

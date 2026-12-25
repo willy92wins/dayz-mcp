@@ -14,6 +14,7 @@ its missing leaf is not a failure; its missing role root is.
 """
 from __future__ import annotations
 
+import os
 import re
 import tempfile
 import unittest
@@ -371,6 +372,67 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     made, [str(self.root.joinpath(*parts)) for parts in expected]
                 )
+
+    async def test_preflight_refuses_a_file_at_the_profile_folder(self) -> None:
+        (self.root / "_server").mkdir()
+        folder = self.root / "_server" / "profiles"
+        folder.write_text("not a folder", encoding="utf-8")
+
+        result = await self.run_tool("server", preflight=True)
+
+        self.assertEqual(
+            (result["status"], result["error_code"]),
+            ("failed", "instance_config_missing"),
+        )
+        remediation = str(result["remediation"])
+        self.assertIn(str(folder), remediation)
+        self.assertIn("file", remediation)
+        self.assertIn("Move it away", remediation)
+        self.assertIn("create the folder", remediation)
+        self.assertNotIn("is missing", remediation)
+        self.assertTrue(folder.is_file())
+        self.launch.assert_not_awaited()
+
+    async def test_a_launch_failure_names_the_file_with_the_same_text(self) -> None:
+        (self.root / "_server").mkdir()
+        folder = self.root / "_server" / "profiles"
+        folder.write_text("not a folder", encoding="utf-8")
+
+        preflight = await self.run_tool("server", preflight=True)
+        self.launch.reset_mock()
+        launched = await self.launch_failing("instance_config_missing")
+
+        self.assertEqual(launched["remediation"], preflight["remediation"])
+        self.assertIn(str(folder), str(launched["remediation"]))
+
+    async def test_preflight_refuses_a_profile_folder_that_cannot_be_read(
+        self,
+    ) -> None:
+        folder = self.root / "_server" / "profiles"
+        folder.mkdir(parents=True)
+        real_scandir = os.scandir
+
+        def deny(path: object) -> object:
+            if Path(str(path)) == folder:
+                error = PermissionError(13, "Access is denied")
+                error.winerror = 5
+                raise error
+            return real_scandir(path)  # type: ignore[arg-type]
+
+        with patch.object(dayz_test_tool.os, "scandir", deny):
+            result = await self.run_tool("server", preflight=True)
+
+        self.assertEqual(
+            (result["status"], result["error_code"]),
+            ("failed", "instance_config_missing"),
+        )
+        remediation = str(result["remediation"])
+        self.assertIn(str(folder), remediation)
+        self.assertIn("cannot be read", remediation)
+        self.assertIn("WinError 5", remediation)
+        self.assertIn("Access is denied", remediation)
+        self.assertNotIn("is missing", remediation)
+        self.launch.assert_not_awaited()
 
 
 if __name__ == "__main__":
