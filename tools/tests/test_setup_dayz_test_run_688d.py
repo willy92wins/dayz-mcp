@@ -4167,6 +4167,79 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertTrue(obj["ready"])
 
     @slow_test
+    def test_deleted_mods_junction_with_a_real_folder_at_the_store_bridge_is_blocked(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before_policy = self.policy_path().read_bytes()
+        mods_dir, _bridge = self.bridge_paths()
+        stored_bridge = self.user_base / "mods-store" / "@DayZ_MCP"
+        os.rmdir(str(mods_dir))
+        os.rmdir(str(stored_bridge))
+        stored_bridge.mkdir()
+        sentinel = stored_bridge / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["mods_bridge_junction"])
+        remedy = policy.get("remedy")
+        self.assertIsInstance(remedy, str)
+        self.assertIn(str(stored_bridge), remedy)
+        self.assertIn("move", remedy.casefold())
+        self.assertIn("dayz-mcp setup --json", remedy)
+        self.assertFalse(os.path.lexists(str(mods_dir)))
+        self.assertFalse(setup_cmd._is_junction(stored_bridge))
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(self.policy_path().read_bytes(), before_policy)
+
+    @slow_test
+    def test_a_real_folder_at_the_store_bridge_blocks_a_new_policy_before_writing(self) -> None:
+        self.install_prerequisites()
+        stored_bridge = self.user_base / "mods-store" / "@DayZ_MCP"
+        stored_bridge.mkdir(parents=True)
+        sentinel = stored_bridge / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["mods_bridge_junction"])
+        remedy = policy.get("remedy")
+        self.assertIsInstance(remedy, str)
+        self.assertIn(str(stored_bridge), remedy)
+        self.assertIn("move", remedy.casefold())
+        self.assertIn("dayz-mcp setup --json", remedy)
+        self.assertFalse(os.path.lexists(str(self.user_base / "mods")))
+        self.assertFalse(self.policy_path().exists())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+
+    @slow_test
+    def test_deleted_mods_junction_with_a_bridge_into_the_project_source_is_refused(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before_policy = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        before_source = self.hashed_tree(self.source)
+        mods_dir, _bridge = self.bridge_paths()
+        stored_bridge = self.user_base / "mods-store" / "@DayZ_MCP"
+        os.rmdir(str(mods_dir))
+        os.rmdir(str(stored_bridge))
+        self.assertTrue(setup_cmd._create_directory_link(stored_bridge, self.source))
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["mods_bridge_junction"])
+        self.assertNotIn("remedy", policy)
+        self.assert_link_to(stored_bridge, self.source)
+        self.assertFalse(os.path.lexists(str(mods_dir)))
+        self.assertEqual(self.policy_path().read_bytes(), before_policy)
+        self.assertEqual(self.hashed_tree(self.source), before_source)
+
+    @slow_test
     def test_a_cut_link_creation_is_healed_by_the_next_run(self) -> None:
         self.install_prerequisites()
         code, first, _text = self.run_setup(self.policy_args())

@@ -2335,6 +2335,29 @@ def _probe_entry(
     return entry
 
 
+def _bridge_path(mods_dir: Path) -> Path:
+    """The bridge path setup writes: mods\\@DayZ_MCP, or its store copy when mods is gone."""
+    bridge = mods_dir / _BRIDGE_MOD_DIR
+    if not os.path.lexists(str(mods_dir)):
+        store = mods_dir.parent / _MODS_STORE_DIR
+        if _is_dir(store) and not _is_reparse_point(store):
+            stored = store / _BRIDGE_MOD_DIR
+            if os.path.lexists(str(stored)):
+                return stored
+    return bridge
+
+
+def _mods_bridge_folder_remedy(destination: Path, mods_dir: Path | None) -> str:
+    if mods_dir is None or _fold_path(str(destination.parent)) == _fold_path(
+        str(mods_dir)
+    ):
+        return _MODS_BRIDGE_FOLDER_REMEDY
+    return (
+        f'the folder "{destination}" is in the place of the @DayZ_MCP link setup '
+        "creates; move that folder elsewhere, then run dayz-mcp setup --json again"
+    )
+
+
 def _policy_write_destinations(
     dev_path: Path,
     mods_dir: Path,
@@ -2354,7 +2377,7 @@ def _policy_write_destinations(
         (dev_path / "_server" / _SERVER_CONFIG_NAME, "project_dev_root", False),
         (store, "mods_store", True),
         (mods_dir, "mods_root_junction", True),
-        (mods_dir / _BRIDGE_MOD_DIR, "mods_bridge_junction", True),
+        (_bridge_path(mods_dir), "mods_bridge_junction", True),
         (policy_path.parent, "policy_write", True),
         (policy_path, "policy_write", False),
         # The build writes through the mods -> mods-store junction setup is
@@ -2386,11 +2409,16 @@ def _blocked_destination(
 
 
 def _blocked_bridge_or_destination(
-    policy_path: Path, key: str, problem_path: str, destination: Path
+    policy_path: Path,
+    key: str,
+    problem_path: str,
+    destination: Path,
+    *,
+    mods_dir: Path | None = None,
 ) -> dict[str, object]:
     blocked = _blocked_destination(policy_path, key, problem_path, destination)
     if key == "mods_bridge_junction" and not _is_junction_link(destination):
-        blocked["remedy"] = _MODS_BRIDGE_FOLDER_REMEDY
+        blocked["remedy"] = _mods_bridge_folder_remedy(destination, mods_dir)
     return blocked
 
 
@@ -2413,13 +2441,7 @@ def _path_is_same_text(left: str, right: str) -> bool:
 def _bridge_link_state(mods_dir: Path, item_root: Path) -> dict[str, object]:
     """The bridge link under mods, or the one in mods-store when mods is gone."""
     mods_missing = not os.path.lexists(str(mods_dir))
-    bridge = mods_dir / _BRIDGE_MOD_DIR
-    if mods_missing:
-        store = mods_dir.parent / _MODS_STORE_DIR
-        if _is_dir(store) and not _is_reparse_point(store):
-            stored = store / _BRIDGE_MOD_DIR
-            if _is_junction_link(stored):
-                bridge = stored
+    bridge = _bridge_path(mods_dir)
     state: dict[str, object] = {"path": str(bridge), "mods_missing": mods_missing}
     if not os.path.lexists(str(bridge)):
         state.update(exists=False, link=False, target=None, different=False)
@@ -2583,8 +2605,8 @@ def _reconcile_python_mod_folder(
 ) -> dict[str, object]:
     """Check the bridge link and the policy's item entries against item_root."""
     mods_dir = user_base / "mods"
-    bridge = mods_dir / _BRIDGE_MOD_DIR
     link_state = _bridge_link_state(mods_dir, item_root)
+    bridge = Path(str(link_state["path"]))
     changed, had_managed = _update_policy_mod_folders(
         document,
         managed_mods=mods_dir,
@@ -2596,7 +2618,11 @@ def _reconcile_python_mod_folder(
     blocked = None
     if link_state["exists"] and not link_state["link"] and had_managed:
         blocked = _blocked_bridge_or_destination(
-            policy_path, "mods_bridge_junction", str(bridge), bridge
+            policy_path,
+            "mods_bridge_junction",
+            str(bridge),
+            bridge,
+            mods_dir=mods_dir,
         )
     elif (
         had_managed
@@ -2606,7 +2632,11 @@ def _reconcile_python_mod_folder(
     ):
         # A bridge looping back to the mods root is not an old mod folder.
         blocked = _blocked_bridge_or_destination(
-            policy_path, "mods_bridge_junction", str(bridge), bridge
+            policy_path,
+            "mods_bridge_junction",
+            str(bridge),
+            bridge,
+            mods_dir=mods_dir,
         )
     return {
         "blocked": blocked,
@@ -2879,7 +2909,7 @@ def _reconcile_write_destinations(
     destinations: tuple[tuple[Path, str, bool], ...] = (
         (mods_dir.parent / _MODS_STORE_DIR, "mods_store", True),
         (mods_dir, "mods_root_junction", True),
-        (mods_dir / _BRIDGE_MOD_DIR, "mods_bridge_junction", True),
+        (_bridge_path(mods_dir), "mods_bridge_junction", True),
     )
     if isinstance(plan.get("encoded"), bytes):
         previous_path = plan.get("previous_path")
@@ -2907,7 +2937,7 @@ def _reconcile_destination_problem(
             else ()
         ),
     )
-    bridge = mods_dir / _BRIDGE_MOD_DIR
+    bridge = _bridge_path(mods_dir)
     allowed = {
         mods_dir: mods_dir.parent / _MODS_STORE_DIR,
         bridge: item_root,
@@ -3007,7 +3037,11 @@ def _plan_python_existing_policy_only(
     if problem is not None:
         key, problem_path, destination = problem
         return _blocked_bridge_or_destination(
-            policy_path, key, problem_path, destination
+            policy_path,
+            key,
+            problem_path,
+            destination,
+            mods_dir=Path(str(reconcile["mods_dir"])),
         )
     report = _python_policy_project_report(
         document, Path(str(reconcile["mods_dir"])), project_mod
@@ -3161,13 +3195,16 @@ def _plan_python_launcher_policy(
     mods_dir = user_base / "mods"
     temp_dir = user_base / "build-temp"
     item_text = ntpath.normpath(str(item_root))
-    replaceable_links = (mods_dir / _BRIDGE_MOD_DIR,)
     new_policy_link_changes = False
     if not policy_exists:
         bridge_state = _bridge_link_state(mods_dir, item_root)
+        bridge_for_write = Path(str(bridge_state["path"]))
         new_policy_link_changes = bool(
             bridge_state["link"] and bridge_state["different"]
         )
+    else:
+        bridge_for_write = _bridge_path(mods_dir)
+    replaceable_links = (bridge_for_write,)
     project = _project_intent(
         project_mod=project_mod,
         source_text=source_text,
@@ -3180,7 +3217,7 @@ def _plan_python_launcher_policy(
     )
     allowed = {
         mods_dir: user_base / _MODS_STORE_DIR,
-        mods_dir / _BRIDGE_MOD_DIR: Path(item_text),
+        bridge_for_write: Path(item_text),
     }
     previous_path = policy_path.with_name(policy_path.name + _PREVIOUS_POLICY_SUFFIX)
     original: bytes | None = None
@@ -3333,7 +3370,9 @@ def _plan_python_launcher_policy(
         if problem is not None:
             blocked_result = _blocked_destination(policy_path, key, problem, destination)
             if key == "mods_bridge_junction" and not _is_junction_link(destination):
-                blocked_result["remedy"] = _MODS_BRIDGE_FOLDER_REMEDY
+                blocked_result["remedy"] = _mods_bridge_folder_remedy(
+                    destination, mods_dir
+                )
             return blocked_result
     if existing_document is not None:
         assert original is not None
@@ -3659,7 +3698,11 @@ def _execute_python_reconcile(
     if isinstance(found, tuple) and len(found) == 3:
         key, problem_path, destination = found
         return _blocked_bridge_or_destination(
-            policy_path, key, problem_path, destination
+            policy_path,
+            key,
+            problem_path,
+            destination,
+            mods_dir=mods_dir,
         )
     old_target: str | None = None
     replaced = False
@@ -3679,11 +3722,15 @@ def _execute_python_reconcile(
         }
     assert isinstance(state, dict)
     link_was_missing = not bool(state["exists"]) or bool(state["mods_missing"])
+    bridge = Path(str(state["path"]))
     if state["exists"] and not state["link"]:
         return _blocked_bridge_or_destination(
-            policy_path, "mods_bridge_junction", str(bridge), bridge
+            policy_path,
+            "mods_bridge_junction",
+            str(bridge),
+            bridge,
+            mods_dir=mods_dir,
         )
-    bridge = Path(str(state["path"]))
 
     def restore_bridge() -> None:
         if not (replaced or created_link):
@@ -3819,13 +3866,12 @@ def _execute_launcher_policy_write(
     )
     protected = (source_path, item_root, *protected_sources)
     starter_protected = (item_root,)
+    bridge_write = _bridge_path(mods_dir)
     allowed = {
         mods_dir: mods_dir.parent / _MODS_STORE_DIR,
-        mods_dir / _BRIDGE_MOD_DIR: item_root,
+        bridge_write: item_root,
     }
-    replaceable_links = (
-        (mods_dir / _BRIDGE_MOD_DIR,) if plan.get("python") is True else ()
-    )
+    replaceable_links = (bridge_write,) if plan.get("python") is True else ()
     rules: list[tuple[Path, str, bool, tuple[Path, ...]]] = [
         (destination, key, directory, protected)
         for destination, key, directory in destinations
@@ -3875,7 +3921,9 @@ def _execute_launcher_policy_write(
                 and plan.get("python") is True
                 and not _is_junction_link(destination)
             ):
-                blocked_result["remedy"] = _MODS_BRIDGE_FOLDER_REMEDY
+                blocked_result["remedy"] = _mods_bridge_folder_remedy(
+                    destination, mods_dir
+                )
             return blocked_result
         return None
 
@@ -3888,7 +3936,7 @@ def _execute_launcher_policy_write(
 
     bridge_replaced = False
     old_bridge_target: str | None = None
-    bridge = mods_dir / _BRIDGE_MOD_DIR
+    bridge = bridge_write
 
     def restore_bridge() -> None:
         if not bridge_replaced:
@@ -3903,6 +3951,24 @@ def _execute_launcher_policy_write(
     blocked = blocked_rule()
     if blocked is not None:
         return blocked
+    bridge_state: object = None
+    if plan.get("python") is True:
+        try:
+            bridge_state = _bounded_read(
+                lambda: _bridge_link_state(mods_dir, item_root), probe_timeout_s
+            )
+        except _BoundedReadTimeout as error:
+            return blocked_read(error)
+        assert isinstance(bridge_state, dict)
+        bridge = Path(str(bridge_state["path"]))
+        if bridge_state["exists"] and not bridge_state["link"]:
+            return _blocked_bridge_or_destination(
+                policy_path,
+                "mods_bridge_junction",
+                str(bridge),
+                bridge,
+                mods_dir=mods_dir,
+            )
     try:
         temp_dir.mkdir(parents=True, exist_ok=True)
         dev_path.mkdir(parents=True, exist_ok=True)
@@ -3914,14 +3980,7 @@ def _execute_launcher_policy_write(
             "missing": ["policy_write"],
         }
     if plan.get("python") is True:
-        try:
-            bridge_state = _bounded_read(
-                lambda: _bridge_link_state(mods_dir, item_root), probe_timeout_s
-            )
-        except _BoundedReadTimeout as error:
-            return blocked_read(error)
         assert isinstance(bridge_state, dict)
-        bridge = Path(str(bridge_state["path"]))
         if (
             bridge_state["exists"]
             and bridge_state["link"]
