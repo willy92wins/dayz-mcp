@@ -752,12 +752,24 @@ def _snapshot_failure_report(
     )
 
 
+def _emit_addon_block(
+    output_sink: Callable[[str, bytes], None] | None,
+    cancel_signal: threading.Event,
+    report: build_report.BuildReport,
+) -> None:
+    """Publish the one build report block, and nothing once the cancel arrived."""
+    if output_sink is None or cancel_signal.is_set():
+        return
+    output_sink("stderr", build_report.encode(report))
+
+
 def _emit_addon_failure(
     log_path: Path,
     output_sink: Callable[[str, bytes], None] | None,
     pbo: Path,
     secrets: tuple[str, ...] = (),
     *,
+    cancel_signal: threading.Event,
     staged_source: str | None = None,
     source: str | None = None,
 ) -> None:
@@ -775,7 +787,7 @@ def _emit_addon_failure(
         staged_source=staged_source,
         source=source,
     )
-    output_sink("stderr", build_report.encode(report))
+    _emit_addon_block(output_sink, cancel_signal, report)
 
 
 def _request_source(canonical_request: bytes) -> str | None:
@@ -846,15 +858,13 @@ def _run_addon_builder(
     try:
         exe = _find_addon_builder(game_directories=game_directories)
         if exe is None:
-            if output_sink is not None:
-                output_sink(
-                    "stderr",
-                    build_report.encode(
-                        build_report.missing_report(
-                            _ADDON_BUILDER_MISSING.decode("utf-8").strip()
-                        )
-                    ),
-                )
+            _emit_addon_block(
+                output_sink,
+                cancel_signal,
+                build_report.missing_report(
+                    _ADDON_BUILDER_MISSING.decode("utf-8").strip()
+                ),
+            )
             return _addon_response(False)
         if cancel_signal.is_set():
             return _addon_response(False)
@@ -864,17 +874,15 @@ def _run_addon_builder(
         # folder setup registered, so its remedy goes through setup.
         folder = ntpath.basename(request.source.rstrip("\\/"))
         if folder.casefold() != request.prefix.casefold():
-            if output_sink is not None:
-                output_sink(
-                    "stderr",
-                    build_report.encode(
-                        build_report.source_folder_name_report(
-                            project_source or request.source,
-                            request.prefix,
-                            secrets=secrets,
-                        )
-                    ),
-                )
+            _emit_addon_block(
+                output_sink,
+                cancel_signal,
+                build_report.source_folder_name_report(
+                    project_source or request.source,
+                    request.prefix,
+                    secrets=secrets,
+                ),
+            )
             return _addon_response(False)
         pbo = Path(request.target) / f"{request.prefix}.pbo"
         before = _pbo_snapshot(pbo, allow_missing=True)
@@ -934,13 +942,11 @@ def _run_addon_builder(
                 _reap(child)
         if code is None:
             # Cancel stays as it was and leaves no text; the deadline names itself.
-            if not cancel_signal.is_set() and output_sink is not None:
-                output_sink(
-                    "stderr",
-                    build_report.encode(
-                        build_report.timeout_report(linux_build.BUILD_DEADLINE_S)
-                    ),
-                )
+            _emit_addon_block(
+                output_sink,
+                cancel_signal,
+                build_report.timeout_report(linux_build.BUILD_DEADLINE_S),
+            )
             return _addon_response(False)
         if code != 0:
             _emit_addon_failure(
@@ -948,6 +954,7 @@ def _run_addon_builder(
                 output_sink,
                 pbo,
                 secrets,
+                cancel_signal=cancel_signal,
                 staged_source=request.source,
                 source=project_source,
             )
@@ -959,6 +966,7 @@ def _run_addon_builder(
                 output_sink,
                 pbo,
                 secrets,
+                cancel_signal=cancel_signal,
                 staged_source=request.source,
                 source=project_source,
             )

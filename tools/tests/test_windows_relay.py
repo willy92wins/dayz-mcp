@@ -2204,6 +2204,108 @@ class WindowsRelayTest(unittest.TestCase):
                 self.assertIn("the reason is in build_errors", remedy, label)
                 self.assert_no_leftovers()
 
+    def test_a_cancelled_build_failure_leaves_no_report_on_stderr(self) -> None:
+        from dayz_mcp import build_report
+
+        class _Child:
+            def wait(self, timeout: float | None = None) -> int:
+                return 1
+
+        class _Job:
+            def close(self) -> None:
+                pass
+
+        real_basename = windows_relay.ntpath.basename
+
+        def run(
+            *,
+            cancel: bool,
+            exe_missing: bool = False,
+            folder_mismatch: bool = False,
+            exit_code: int = 1,
+        ) -> tuple[bytes, bytes]:
+            request = self._direct_addon_request()
+            assert self.target is not None and self.build_temp is not None
+            pbo = self.target / "Test.pbo"
+            pbo.write_bytes(b"EXISTING-PBO")
+            signal = threading.Event()
+            outputs: list[tuple[str, bytes]] = []
+            triggered = {"done": False}
+
+            def wait_addon_builder(*args: object) -> int:
+                if cancel:
+                    signal.set()
+                return exit_code
+
+            def basename(path: str) -> str:
+                if (
+                    folder_mismatch
+                    and not triggered["done"]
+                    and path == request.source.rstrip("\\/")
+                ):
+                    triggered["done"] = True
+                    if cancel:
+                        signal.set()
+                    return "Other"
+                return real_basename(path)
+
+            if cancel and exe_missing:
+                signal.set()
+            with (
+                patch.object(
+                    windows_relay,
+                    "_find_addon_builder",
+                    return_value=None
+                    if exe_missing
+                    else str(self.root / "AddonBuilder.exe"),
+                ),
+                patch.object(windows_relay, "_spawn_addon_builder", return_value=_Child()),
+                patch.object(windows_relay, "_start_child", return_value=_Job()),
+                patch.object(
+                    windows_relay, "_wait_addon_builder", side_effect=wait_addon_builder
+                ),
+                patch.object(windows_relay.ntpath, "basename", side_effect=basename),
+            ):
+                response = windows_relay._run_addon_builder(
+                    request,
+                    temp=str(self.build_temp),
+                    cancel_signal=signal,
+                    output_sink=lambda channel, chunk: outputs.append((channel, chunk)),
+                )
+            self.assertEqual(response, windows_relay._addon_response(False))
+            self.assertEqual(pbo.read_bytes(), b"EXISTING-PBO")
+            stderr = b"".join(chunk for channel, chunk in outputs if channel == "stderr")
+            stdout = b"".join(chunk for channel, chunk in outputs if channel == "stdout")
+            return stderr, stdout
+
+        failure_cases = (
+            ("exit_error", 1, False),
+            ("unchanged_pbo", 0, False),
+            ("source_folder_name", 1, True),
+        )
+        for label, exit_code, folder_mismatch in failure_cases:
+            with self.subTest(label=label):
+                stderr, stdout = run(
+                    cancel=True, exit_code=exit_code, folder_mismatch=folder_mismatch
+                )
+                self.assertEqual(stderr, b"")
+                self.assertEqual(stdout, b"")
+                stderr, _ = run(
+                    cancel=False, exit_code=exit_code, folder_mismatch=folder_mismatch
+                )
+                rest, report = build_report.decode(stderr)
+                self.assertEqual(rest, b"")
+                self.assertIsNotNone(report)
+        with self.subTest(label="exe_missing"):
+            stderr, stdout = run(cancel=True, exe_missing=True)
+            self.assertEqual(stderr, b"")
+            self.assertEqual(stdout, b"")
+            stderr, _ = run(cancel=False, exe_missing=True)
+            rest, report = build_report.decode(stderr)
+            self.assertEqual(rest, b"")
+            assert report is not None
+            self.assertEqual(report.cause, build_report.CAUSE_ADDON_BUILDER_MISSING)
+
     def test_addon_builder_leaving_the_old_pbo_names_the_pbo_to_stop(self) -> None:
         from dayz_mcp import build_report
 
