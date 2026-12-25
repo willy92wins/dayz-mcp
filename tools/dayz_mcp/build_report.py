@@ -169,7 +169,7 @@ def _low_priority(message: str) -> bool:
 
 
 def _looks_like_file(path: str) -> bool:
-    return re.search(r"\.[A-Za-z0-9]{1,8}$", path) is not None
+    return _NAMED_EXTENSION.search(path) is not None
 
 
 _WRAPPER_PREFIX = re.compile(r"^.*(?:<format>|!>\s*)")

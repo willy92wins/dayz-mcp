@@ -223,6 +223,18 @@ class FileLineFalsePositiveTest(unittest.TestCase):
             ("/work/src/config.cpp", 7),
         )
 
+    def test_a_version_at_the_end_of_the_line_is_not_a_file(self) -> None:
+        self.assertIsNone(build_report.file_line("version 1.30 line 0"))
+        cases = (
+            ("File C:\\dev\\M\\config.cpp, line 3: bad", ("C:\\dev\\M\\config.cpp", 3)),
+            ("at C:\\dev\\M\\scripts\\x.c, line 9", ("C:\\dev\\M\\scripts\\x.c", 9)),
+            ("C:\\dev\\M\\a.p3d, line 2", ("C:\\dev\\M\\a.p3d", 2)),
+            ("C:\\dev\\M\\y.7z, line 1", ("C:\\dev\\M\\y.7z", 1)),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(build_report.file_line(text), expected)
+
     def test_a_version_line_leaves_the_dayzmake_copy_failure_as_a_copy_failure(self) -> None:
         log = (
             b"dayzmake v1.0.0 failed at line 5\n"
