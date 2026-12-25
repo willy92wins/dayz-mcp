@@ -760,11 +760,14 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		// the body (a new character, a respawn) and that announcement was lost;
 		// the owner asks its own body once for the number (MCPAskConnGen,
 		// MCP_PlayerMove.c). After the return above: an unconfigured bridge
-		// sends nothing.
-		PlayerBase connGenPlayer = PlayerBase.Cast(GetGame().GetPlayer());
-		if (connGenPlayer)
+		// sends nothing. The same guard as IsClientInGame() below.
+		if (GetGame())
 		{
-			connGenPlayer.MCPAskConnGen();
+			PlayerBase connGenPlayer = PlayerBase.Cast(GetGame().GetPlayer());
+			if (connGenPlayer)
+			{
+				connGenPlayer.MCPAskConnGen();
+			}
 		}
 
 		if (!m_DialogHostTried && IsClientInGame())

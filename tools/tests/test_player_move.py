@@ -36,7 +36,6 @@ from dayz_mcp.session_coordination import READ_ONLY_COMMANDS, command_requires_l
 from tests._addon_paths import addon_root
 from tests.bridge_client_capabilities_helpers import announced_caps, dispatch_census
 from tests.enforce_subset_helpers import (
-    EnforceString,
     _bounded,
     method_body as _enforce_method_body,
     python_source,
@@ -2358,6 +2357,7 @@ class _ConnGenWorld:
         self.servers: list[_ConnGenBody] = []
         self.rpc_queue: list[tuple[_ConnGenBody, int, list[object], object]] = []
         self.dropped: list[list[object]] = []
+        self.owner_seen: list[int] = []
         self.move_iuds: list[list[object]] = []
         self.weapon_iuds: list[list[object]] = []
         self.rpc_conn_gen = int(re.search(r"const int MCP_RPC_CONN_GEN = (\d+);", move_source).group(1))
@@ -2600,6 +2600,9 @@ class _ConnGenWorld:
             self.dropped.append(payload)
             return
         self.owner.OnRPC(None, rpc_type, ctx)  # type: ignore[attr-defined]
+        if rpc_type == self.rpc_conn_gen:
+            # The number the owner's body holds after each message it applies.
+            self.owner_seen.append(self.owner.conn_gen)
 
     def send_move(self, move_id: int = 1) -> str:
         request = SimpleNamespace(
@@ -2652,6 +2655,7 @@ class ConnGenAskSourceTest(unittest.TestCase):
         _in_order(
             self,
             self.tick,
+            "if (GetGame())",
             "PlayerBase connGenPlayer = PlayerBase.Cast(GetGame().GetPlayer());",
             "if (connGenPlayer)",
             "connGenPlayer.MCPAskConnGen();",
@@ -2756,29 +2760,40 @@ class ConnGenAskModelTest(unittest.TestCase):
             with self.subTest(last=last):
                 world = self._world()
                 server = world.new_server_body()
-                # A saved character: the client already has its body when the
-                # server names the connection, so the announcement arrives.
-                first_owner = world.attach_owner(server)
-                world.invoke_on_connect(server)
-                world.deliver_rpcs()
-                self.assertEqual(world.owner.conn_gen, 1)
-                world.reconnect(server)
-                self.assertEqual(server.conn_gen, 2)
-                # The reconnection gives the client a new body object for the
-                # same server body; that body asks by itself.
-                new_owner = world.attach_owner(server)
-                self.assertIsNot(new_owner, first_owner)
-                world.tick()
                 if last == "announcement":
-                    # The answer arrives first; the announcement arrives last.
-                    world.deliver_rpcs(world.rpc_conn_gen, newest_first=True)
+                    # The client asks its body and the server answers with the
+                    # old number; the reconnection comes later, raises the
+                    # number and announces it. The old answer and the new
+                    # announcement go on the same reliable channel, so they
+                    # arrive in the order they were sent: answer first.
+                    world.invoke_on_connect(server)
+                    world.deliver_rpcs()
+                    self.assertEqual(len(world.dropped), 1)
+                    first_owner = world.attach_owner(server)
+                    world.tick()
                     world.deliver_rpcs(world.rpc_conn_gen_ask)
-                    world.deliver_rpcs(world.rpc_conn_gen, newest_first=True)
+                    self.assertEqual([entry[2] for entry in world.rpc_queue], [[1]])
+                    world.reconnect(server)
+                    self.assertEqual(server.conn_gen, 2)
+                    new_owner = world.attach_owner(server)
+                    self.assertIsNot(new_owner, first_owner)
+                    world.deliver_rpcs()
+                    self.assertEqual(world.owner_seen, [1, 2])
                 else:
-                    # The announcement arrives first; the answer arrives last.
-                    world.deliver_rpcs(world.rpc_conn_gen)
-                    world.deliver_rpcs(world.rpc_conn_gen_ask)
-                    world.deliver_rpcs(world.rpc_conn_gen)
+                    # A saved character receives the announcement; after the
+                    # reconnection the new number is announced before the
+                    # answer to the new body's question is sent: answer last.
+                    first_owner = world.attach_owner(server)
+                    world.invoke_on_connect(server)
+                    world.deliver_rpcs()
+                    self.assertEqual(world.owner.conn_gen, 1)
+                    world.reconnect(server)
+                    self.assertEqual(server.conn_gen, 2)
+                    new_owner = world.attach_owner(server)
+                    self.assertIsNot(new_owner, first_owner)
+                    world.tick()
+                    world.deliver_rpcs()
+                    self.assertEqual(world.owner_seen, [1, 2, 2])
                 self.assertEqual(world.owner.conn_gen, 2)
                 self.assertEqual(world.send_move(1), "sent")
                 self.assertEqual(world.move_iuds[-1][3], 2)
@@ -2797,6 +2812,19 @@ class ConnGenAskModelTest(unittest.TestCase):
             world.tick()
         self.assertEqual(world.rpc_queue, [])
         self.assertEqual(world.send_move(1), "sent")
+        # A saved character: the number is there before the body's first tick,
+        # so the body asks nothing (the number guards it, not the mark).
+        world = self._world()
+        server = world.new_server_body()
+        world.attach_owner(server)
+        world.invoke_on_connect(server)
+        world.deliver_rpcs()
+        self.assertEqual(world.owner.conn_gen, 1)
+        self.assertFalse(world.owner.asked)
+        for _ in range(5):
+            world.tick()
+        self.assertEqual(world.rpc_queue, [])
+        self.assertFalse(world.owner.asked)
 
     def test_an_unconfigured_bridge_sends_nothing(self) -> None:
         world = self._world()
