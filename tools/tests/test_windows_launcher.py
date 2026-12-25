@@ -956,6 +956,74 @@ _peer_spawn = peer_daemon_helpers.spawn_request
 _peer_envelope = peer_daemon_helpers.start_envelope
 _SPAWNER_PROGRAM = peer_daemon_helpers.SPAWNER_PROGRAM
 
+# The line ``windows_relay._child_argv(bundle, lifecycle=True)`` builds.
+_LAUNCHER_ARGV = [
+    "C:\\Python314\\python.exe",
+    "-I",
+    "-S",
+    "-c",
+    "import host",
+    "--bundle",
+    "C:\\bundle",
+    "--app-sha256",
+    "ab" * 32,
+    "--site-packages",
+    "C:\\site-packages",
+    "--lifecycle-child",
+]
+
+
+class PythonLauncherArgvTest(unittest.TestCase):
+    """The peer check's line: flags and source exact, only the two paths fold case."""
+
+    def setUp(self) -> None:
+        from dayz_mcp import box_reserve
+
+        self.matches = box_reserve._python_launcher_argv_matches
+        self.expected = list(_LAUNCHER_ARGV)
+
+    def _replace(self, position: int, value: str) -> list[str]:
+        argv = list(self.expected)
+        argv[position] = value
+        return argv
+
+    def test_the_launcher_line_as_built_is_admitted(self) -> None:
+        self.assertTrue(self.matches(self.expected, self.expected))
+
+    def test_every_element_that_is_not_a_path_keeps_its_case(self) -> None:
+        changes = {
+            "-I": "-i",
+            "-S": "-s",
+            "-c": "-C",
+            "import host": "import Host",
+            "--bundle": "--BUNDLE",
+            "--app-sha256": "--APP-SHA256",
+            "ab" * 32: "AB" * 32,
+            "--site-packages": "--SITE-PACKAGES",
+            "--lifecycle-child": "--LIFECYCLE-CHILD",
+        }
+        for original, changed in changes.items():
+            with self.subTest(element=original):
+                position = self.expected.index(original)
+                self.assertFalse(
+                    self.matches(self._replace(position, changed), self.expected)
+                )
+
+    def test_the_bundle_and_site_packages_fold_case_and_separator_on_windows(self) -> None:
+        values = {
+            "--bundle": "c:/BUNDLE",
+            "--site-packages": "c:/SITE-PACKAGES",
+        }
+        for option, value in values.items():
+            with self.subTest(option=option):
+                argv = self._replace(self.expected.index(option) + 1, value)
+                self.assertEqual(self.matches(argv, self.expected), WINDOWS)
+
+    def test_one_element_more_or_less_is_refused(self) -> None:
+        for argv in (self.expected + ["--lifecycle-child"], self.expected[:-1]):
+            with self.subTest(elements=len(argv)):
+                self.assertFalse(self.matches(argv, self.expected))
+
 
 @slow_test
 @unittest.skipUnless(WINDOWS, "the Windows Python launcher peer")
@@ -1176,6 +1244,41 @@ class PythonLauncherPeerTest(unittest.TestCase):
             },
         )
         self._assert_refused(done)
+
+    def test_a_child_with_i_and_s_instead_of_I_and_S_is_refused(self) -> None:
+        argv = self._argv()
+        self.assertEqual(argv[1:3], ["-I", "-S"])
+        argv[1:3] = ["-i", "-s"]
+        site = self.root / "rogue-site"
+        site.mkdir(exist_ok=True)
+        (site / "sitecustomize.py").write_text(
+            peer_daemon_helpers.ROGUE_PSUTIL_PROGRAM, encoding="utf-8"
+        )
+        spec = self.root / "rogue.json"
+        spec.write_text(
+            json.dumps(
+                {
+                    "port": self.daemon.port,
+                    "path": f"/lifecycle/start?key={self.key}",
+                    "body": {
+                        "identity": self.identity.to_payload(),
+                        "lease_token": "lease-token-for-test",
+                        "request": _peer_envelope("reserve", _peer_spawn(self.root)),
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = self._child_env()
+        env["PYTHONPATH"] = str(site)
+        env["DAYZ_MCP_TEST_ROGUE"] = str(spec)
+        done = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=120
+        )
+        self.assertEqual(
+            self._answer(done), {"error": "sealed_launcher_required"}, done.stderr[-2000:]
+        )
+        self.assertEqual(done.returncode, 1, done.stderr[-2000:])
 
     def test_a_present_launcher_registry_refuses_the_python_child(self) -> None:
         states = {
