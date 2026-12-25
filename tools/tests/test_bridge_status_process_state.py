@@ -522,6 +522,29 @@ class StaleServerWithUnpolledClientTest(ProcessStateFixture):
             {"ready": False, "reason": "binding_not_ready"},
         )
 
+    def test_a_stuck_server_goes_before_a_gone_client(self) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID, alive=False)
+        self.fake.add_dialog(SERVER_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload(server_peer=STALE, client_peer=NOT_POLLED)
+        self.assertEqual(payload["client_peer"]["process"]["state"], "gone")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_stuck"},
+        )
+
+    def test_a_healthy_server_lets_a_gone_client_be_named(self) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID, alive=False)
+        payload = self.status_payload(server_peer=STALE, client_peer=NOT_POLLED)
+        self.assertNotIn("process", payload["server_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_gone"},
+        )
+
 
 class ClientProcessTest(ProcessStateFixture):
     """The client's own two reasons, and the server on another machine."""
