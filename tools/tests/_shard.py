@@ -62,11 +62,11 @@ from typing import NamedTuple
 # MODULE_SECONDS lists the modules of 30 s or more, with their class and module
 # fixtures. Any other module is estimated: TEST_SECONDS per test and
 # SLOW_TEST_SECONDS per @slow_test decorator, about what the tests of those
-# modules took. Without the list the heaviest of the six shards is about 60 %
-# above the mean, on average as tests come and go; with it, 13 %. Listing the 37
-# modules of 10 s or more would save some 10 s of a pass. If one shard keeps
-# taking much longer than the rest, a module has probably passed 30 s: measure
-# it on CI and list it here.
+# modules took. Without the list the heaviest of the twelve shards is about 90 %
+# above the mean; with it, 30 %: the two longest modules take as long as a whole
+# shard. Listing the 49 modules of 10 s or more would save some 10 s of a pass.
+# If one shard keeps taking much longer than the rest, a module has probably
+# passed 30 s: measure it on CI and list it here.
 MODULE_SECONDS = {
     "tests.test_storage_rotation_model": 153,
     "tests.test_bug046_startup_deadlock": 140,

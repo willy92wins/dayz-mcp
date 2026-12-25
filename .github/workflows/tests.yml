@@ -14,12 +14,13 @@
 # when an unmarked test or setUpClass takes 1 s or more
 # (tools/tests/_fast_tier.py).
 #
-# The whole suite is six shards per interpreter (tools/tests/_shard.py).
-# Each shard runs whole modules from the discovery the single job used
-# (unittest discover -s tests -t .). Shards are balanced by the seconds each
-# module is expected to take. A shard with no tests fails. fail-fast is off,
-# so one red shard does not cancel the others. The fast tier stays one job
-# per interpreter and does not shard.
+# The whole suite is twelve shards per interpreter (tools/tests/_shard.py), on
+# four machines, three at the same time on each
+# (tools/tests/_shards_at_once.py). Each shard runs whole modules from the
+# discovery the single job used (unittest discover -s tests -t .). Shards are
+# balanced by the seconds each module is expected to take. A shard with no
+# tests fails. fail-fast is off, so one red shard does not cancel the others.
+# The fast tier stays one job per interpreter and does not shard.
 name: tests
 
 on:
@@ -37,7 +38,7 @@ concurrency:
 
 jobs:
   full:
-    name: unittest, whole suite shard ${{ matrix.shard }}/6 (windows, Python ${{ matrix.python }})
+    name: unittest, whole suite shard ${{ matrix.shard }}/4 (windows, Python ${{ matrix.python }})
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
@@ -46,7 +47,7 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.11", "3.14"]
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4]
     defaults:
       run:
         shell: pwsh
@@ -74,8 +75,10 @@ jobs:
           .\.venv-mcp\Scripts\python.exe -m pip install -r requirements-mcp.txt
           .\.venv-mcp\Scripts\python.exe -m pip install -e .
 
+      # Three of the twelve shards at the same time. The machine has four CPUs:
+      # with four shards, a slow runner ran out of them and took 1.5 min more.
       # Quoted: pwsh would evaluate a bare 1/4 as division.
-      - name: Run suite shard ${{ matrix.shard }}/6
+      - name: Run suite shard ${{ matrix.shard }}/4
         env:
           # The runner's TEMP is an 8.3 short path (C:\Users\RUNNER~1\...).
           # Windows reports the long form for an open handle, so every
@@ -86,7 +89,7 @@ jobs:
           # tools/dependency-lock.json pins the owner's MSVC and Windows SDK
           # bytes; the runner has other builds under the same paths.
           DAYZ_MCP_FOREIGN_TOOLCHAIN: "1"
-        run: .\.venv-mcp\Scripts\python.exe -B -m tests._shard "${{ matrix.shard }}/6"
+        run: .\.venv-mcp\Scripts\python.exe -B tests/_shards_at_once.py "${{ matrix.shard }}/4" 3
 
   # The Linux port (README-mcp.md, "Linux"): the modules written for it, whose tests
   # the Windows jobs skip, and the process-creation audit of the launcher closure.

@@ -8,19 +8,23 @@ build the whole suite a second time.
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import types
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from tests import _shard
+from tests import _shard, _shards_at_once
 from tests._tiers import slow_test
 
 _SHARD_FILE = Path(__file__).resolve().parent / "_shard.py"
@@ -28,15 +32,24 @@ _WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "tes
 
 
 def _ci_shards() -> tuple[list[int], int]:
-    """The shard numbers in the matrix of tests.yml, and the total in its command."""
+    """Every shard the matrix of tests.yml runs, and how many there are."""
     text = _WORKFLOW.read_text(encoding="utf-8")
     matrix = re.findall(r"^ +shard: \[([\d, ]+)\]$", text, re.MULTILINE)
-    totals = re.findall(r'-m tests\._shard "\$\{\{ matrix\.shard \}\}/(\d+)"', text)
-    if len(matrix) != 1 or len(totals) != 1:
+    commands = re.findall(
+        r'-B tests/_shards_at_once\.py "\$\{\{ matrix\.shard \}\}/(\d+)" (\d+)', text
+    )
+    if len(matrix) != 1 or len(commands) != 1:
         raise AssertionError(
-            f"tests.yml: expected one shard matrix and one shard command, found {matrix} and {totals}"
+            f"tests.yml: expected one shard matrix and one shard command, found {matrix} and {commands}"
         )
-    return [int(number) for number in matrix[0].split(",")], int(totals[0])
+    jobs = [int(number) for number in matrix[0].split(",")]
+    count, processes = int(commands[0][0]), int(commands[0][1])
+    shards = sorted(
+        number
+        for job in jobs
+        for number in _shards_at_once.shard_numbers(job, count, processes)
+    )
+    return shards, count * processes
 
 
 _DRIVER = """\
@@ -215,7 +228,196 @@ class CiShardsTest(unittest.TestCase):
     def test_the_workflow_runs_every_shard(self) -> None:
         shards, total = _ci_shards()
         self.assertEqual(
-            shards, list(range(1, total + 1)), "a shard left out of the matrix never runs"
+            sorted(shards),
+            list(range(1, total + 1)),
+            "a shard left out of the matrix never runs",
+        )
+
+
+_PRINT_CHILD = "import sys\nprint('child output ' + sys.argv[1])\n"
+_FAIL_CHILD = (
+    "import sys\n"
+    "print('child output ' + sys.argv[1])\n"
+    "raise SystemExit(1 if sys.argv[1] == %r else 0)\n"
+)
+_TOGETHER_CHILD = """\
+import os
+import sys
+import time
+
+root, shard = sys.argv[1], sys.argv[2]
+open(os.path.join(root, shard.replace("/", "_")), "w").close()
+deadline = time.monotonic() + 30
+while len(os.listdir(root)) < 3:
+    if time.monotonic() > deadline:
+        raise SystemExit(1)
+    time.sleep(0.05)
+"""
+_ENV_CHILD = """\
+import json
+import os
+import sys
+
+out, shard = sys.argv[1], sys.argv[2]
+values = {name: os.environ.get(name, "") for name in ("TEMP", "TMP", "TMPDIR", "LOCALAPPDATA")}
+values["exists"] = os.path.isdir(values["TEMP"])
+with open(os.path.join(out, shard.replace("/", "_") + ".json"), "w", encoding="utf-8") as handle:
+    json.dump(values, handle)
+"""
+_HOLDER_CHILD = """\
+import subprocess
+import sys
+
+pid_file = sys.argv[1]
+grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+with open(pid_file, "w", encoding="utf-8") as handle:
+    handle.write(str(grandchild.pid))
+print("holder finished")
+"""
+
+
+def _run_at_once_captured(shards: list[str], command: list[str]) -> tuple[int, str]:
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="utf-8", write_through=True)
+    with redirect_stdout(stream):
+        code = _shards_at_once.run_at_once(shards, command)
+    stream.flush()
+    return code, buffer.getvalue().decode("utf-8", "replace")
+
+
+def _kill_grandchild(pid: int, log: Path) -> None:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    for _ in range(20):
+        try:
+            log.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            time.sleep(0.05)
+
+
+class ShardsAtOnceTest(unittest.TestCase):
+    @slow_test
+    def test_all_children_pass(self) -> None:
+        shards = ["1/3", "2/3", "3/3"]
+        command = [sys.executable, "-B", "-c", _PRINT_CHILD]
+        code, output = _run_at_once_captured(shards, command)
+        self.assertEqual(code, 0, output)
+        for shard in shards:
+            self.assertIn(f"===== shard {shard}: exit 0, ", output)
+            self.assertIn(f"child output {shard}", output)
+        self.assertEqual(output.strip().splitlines()[-1], "all shards passed")
+
+    @slow_test
+    def test_one_failing_child_is_named_last(self) -> None:
+        shards = ["1/3", "2/3", "3/3"]
+        command = [sys.executable, "-B", "-c", _FAIL_CHILD % "2/3"]
+        code, output = _run_at_once_captured(shards, command)
+        self.assertEqual(code, 1, output)
+        for shard in ("1/3", "3/3"):
+            self.assertIn(f"child output {shard}", output)
+        self.assertIn("===== shard 2/3: exit 1, ", output)
+        last = output.strip().splitlines()[-1]
+        self.assertIn("2/3", last)
+        self.assertNotIn("1/3", last)
+        self.assertNotIn("3/3", last)
+
+    def test_a_shard_that_cannot_start_is_a_failure(self) -> None:
+        # The tests of that shard did not run: it must never read as a pass.
+        with mock.patch.object(threading, "excepthook"):
+            code, output = _run_at_once_captured(["1/2", "2/2"], ["no-such-program"])
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.strip().splitlines()[-1], "failed shards: 1/2, 2/2")
+
+    @slow_test
+    def test_children_run_at_the_same_time(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="shards-at-once-") as tmp:
+            shards = ["1/3", "2/3", "3/3"]
+            command = [sys.executable, "-B", "-c", _TOGETHER_CHILD, tmp]
+            code, output = _run_at_once_captured(shards, command)
+        self.assertEqual(code, 0, output)
+
+    @slow_test
+    def test_each_child_has_its_own_temp(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="shards-env-") as tmp:
+            shards = ["1/3", "2/3", "3/3"]
+            command = [sys.executable, "-B", "-c", _ENV_CHILD, tmp]
+            code, output = _run_at_once_captured(shards, command)
+            self.assertEqual(code, 0, output)
+            seen = [
+                json.loads(
+                    Path(tmp, shard.replace("/", "_") + ".json").read_text(encoding="utf-8")
+                )
+                for shard in shards
+            ]
+        temps = [item["TEMP"] for item in seen]
+        self.assertEqual(len(set(temps)), 3, temps)
+        for item in seen:
+            self.assertTrue(item["exists"], item)
+            self.assertEqual(item["TMP"], item["TEMP"])
+            self.assertEqual(item["TMPDIR"], item["TEMP"])
+            self.assertEqual(item["LOCALAPPDATA"], os.environ.get("LOCALAPPDATA"))
+            self.assertFalse(Path(item["TEMP"]).exists(), f"{item['TEMP']} was not deleted")
+
+    @slow_test
+    def test_output_held_by_a_grandchild_does_not_block(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="shards-holder-") as tmp:
+            pid_file = Path(tmp) / "grandchild.pid"
+            log = Path(tempfile.gettempdir()) / f"shard-1-1-{os.getpid()}.log"
+            started = time.monotonic()
+            code, output = _run_at_once_captured(
+                ["1/1"], [sys.executable, "-B", "-c", _HOLDER_CHILD, str(pid_file)]
+            )
+            elapsed = time.monotonic() - started
+            pid = int(pid_file.read_text(encoding="utf-8"))
+            self.addCleanup(_kill_grandchild, pid, log)
+        self.assertEqual(code, 0, output)
+        self.assertLess(elapsed, 10, f"run_at_once waited for the grandchild: {elapsed:.1f} s")
+        self.assertIn("holder finished", output)
+
+    def test_main_rejects_wrong_arguments_without_starting_anything(self) -> None:
+        cases = [
+            [],
+            ["1/3"],
+            ["1/3", "4", "extra"],
+            ["0/3", "2"],
+            ["4/3", "2"],
+            ["1/0", "2"],
+            ["1/3", "0"],
+            ["1/3", "-2"],
+            ["1/3", "two"],
+            ["x/y", "4"],
+        ]
+        with mock.patch.object(_shards_at_once, "run_at_once") as run:
+            for argv in cases:
+                with self.subTest(argv=argv):
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        code = _shards_at_once.main(argv)
+                    self.assertEqual(code, 2)
+                    self.assertIn("usage:", err.getvalue())
+            run.assert_not_called()
+
+    def test_shard_numbers_cover_the_whole_suite_once(self) -> None:
+        self.assertEqual(_shards_at_once.shard_numbers(1, 3, 4), [1, 4, 7, 10])
+        self.assertEqual(_shards_at_once.shard_numbers(3, 3, 4), [3, 6, 9, 12])
+        numbers = [
+            number
+            for job in range(1, 4)
+            for number in _shards_at_once.shard_numbers(job, 3, 4)
+        ]
+        self.assertEqual(sorted(numbers), list(range(1, 13)))
+
+    def test_main_runs_the_job_shards_with_the_shard_runner(self) -> None:
+        with mock.patch.object(_shards_at_once, "run_at_once", return_value=0) as run:
+            self.assertEqual(_shards_at_once.main(["2/3", "4"]), 0)
+        run.assert_called_once_with(
+            ["2/12", "5/12", "8/12", "11/12"],
+            [sys.executable, "-B", "-m", "tests._shard"],
         )
 
 
