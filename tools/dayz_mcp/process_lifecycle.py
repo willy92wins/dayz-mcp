@@ -2834,7 +2834,7 @@ def attach_peer_process_fields(
                 continue
             run_id = block.get("run_id")
             field = reader(
-                peer, run_id if isinstance(run_id, str) and run_id else None
+                peer, run_id=run_id if isinstance(run_id, str) and run_id else None
             )
         except Exception:
             continue
