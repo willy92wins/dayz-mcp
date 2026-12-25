@@ -733,6 +733,103 @@ class DuplicateRoleRecordTest(ProcessStateFixture):
         self.assertNotIn("dead_roles", row)
 
 
+class StartingReplacementTest(ProcessStateFixture):
+    """A role being replaced shows STARTING while only its old record is left.
+
+    dayz_test_run(mode="client", run_id=...) retires the client binding and
+    mints a STARTING one before the new client registers its process, so the
+    only record of the role is still the old client's.
+    """
+
+    OLD_CLIENT_PID = 5353
+    SERVER_INSTANCE = "33333333-3333-4333-8333-333333333333"
+    OLD_CLIENT_INSTANCE = "44444444-4444-4444-8444-444444444444"
+
+    def _snapshot_payload(
+        self, role: str, profiles: Path, *, old_alive: bool
+    ) -> dict[str, object]:
+        self.add_run(
+            [self.record(SERVER_PID, "server"), self.record(self.OLD_CLIENT_PID, "client")],
+            state="RUNNING",
+            owned=True,
+        )
+        self.alive_process(SERVER_PID, alive=role != "server")
+        self.alive_process(self.OLD_CLIENT_PID, alive=role != "client" or old_alive)
+        state = loopback.ServerState(
+            "test-key", config_port=12345, time_fn=self.clock.monotonic
+        )
+        state.lifecycle = self.lifecycle
+        state.retail_probe = lambda: {"known": True, "processes": []}
+        state.install_bound_peer(
+            instance=self.SERVER_INSTANCE, role="server", pid=SERVER_PID, run_id=RUN_ID
+        )
+        state.install_bound_peer(
+            instance=self.OLD_CLIENT_INSTANCE,
+            role="client",
+            pid=self.OLD_CLIENT_PID,
+            run_id=RUN_ID,
+        )
+        self.lifecycle.bindings = state
+        minted, error = self.lifecycle._prepare_instance(
+            RUN_ID, role, str(profiles), True
+        )
+        self.assertIsNone(error)
+        self.assertIsInstance(minted, str)
+        snapshot = state.status_snapshot()
+        payload: dict[str, object] = {
+            "server_peer": dict(snapshot["peers"]["server"]),
+            "client_peer": dict(snapshot["peers"]["client"]),
+        }
+        attach_peer_process_fields(payload, self.lifecycle)
+        return payload
+
+    def test_a_client_being_replaced_does_not_publish_gone(self) -> None:
+        payload = self._snapshot_payload(
+            "client", self.profiles_client, old_alive=False
+        )
+        self.assertEqual(payload["client_peer"]["binding_state"], "STARTING")
+        self.assertNotIn("process", payload["client_peer"], payload["client_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_not_ready"},
+        )
+
+    def test_a_stuck_old_client_is_still_published_during_the_replacement(self) -> None:
+        self.fake.add_dialog(self.OLD_CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self._snapshot_payload(
+            "client", self.profiles_client, old_alive=True
+        )
+        self.assertEqual(payload["client_peer"]["process"]["state"], "stuck")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_stuck"},
+        )
+
+    def test_a_dialog_of_the_old_client_is_still_published_during_the_replacement(
+        self,
+    ) -> None:
+        self.fake.add_dialog(self.OLD_CLIENT_PID, 700, title="Warning", text="No file")
+        payload = self._snapshot_payload(
+            "client", self.profiles_client, old_alive=True
+        )
+        self.assertEqual(payload["client_peer"]["process"]["state"], "dialog")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_not_ready"},
+        )
+
+    def test_a_server_being_replaced_does_not_publish_gone(self) -> None:
+        payload = self._snapshot_payload(
+            "server", self.profiles_server, old_alive=False
+        )
+        self.assertEqual(payload["server_peer"]["binding_state"], "STARTING")
+        self.assertNotIn("process", payload["server_peer"], payload["server_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_not_ready"},
+        )
+
+
 class MultipleRunsTest(ProcessStateFixture):
     """The peer's own run_id picks the run; another run never names it."""
 

@@ -41,7 +41,11 @@ from dayz_mcp import (
 from dayz_mcp.box_admission import box_admission
 from dayz_mcp.child_environment import whitelisted_child_environment
 from dayz_mcp.input_activity import InputAttributor, InputSample
-from dayz_mcp.instance_fence import BindingPrepareError, format_creation_time_utc
+from dayz_mcp.instance_fence import (
+    BINDING_STARTING,
+    BindingPrepareError,
+    format_creation_time_utc,
+)
 from dayz_mcp.native_process_guard import identity_hashes
 from dayz_mcp.peer_liveness import peer_is_live
 from dayz_mcp.steam_launch_guard import Preparation
@@ -2838,8 +2842,16 @@ def attach_peer_process_fields(
             )
         except Exception:
             continue
-        if isinstance(field, dict) and field:
-            block["process"] = dict(field)
+        if not isinstance(field, dict) or not field:
+            continue
+        # A STARTING binding is a replacement in progress: the new process is
+        # not registered yet, so a gone old record is not the role's process.
+        if (
+            block.get("binding_state") == BINDING_STARTING
+            and field.get("state") == stuck_box.PROCESS_GONE_STATE
+        ):
+            continue
+        block["process"] = dict(field)
 
 
 class ProcessLifecycle:
