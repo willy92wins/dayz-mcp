@@ -486,8 +486,6 @@ class PreflightTest(unittest.IsolatedAsyncioTestCase):
 
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        # The preflight checks the server's profile folder exists.
-        os.makedirs(os.path.join(temporary.name, "_server", "profiles"))
         policy = dataclasses.replace(
             _policy(dev_root=temporary.name), allow_retail_server=True
         )

@@ -110,13 +110,15 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         *,
         preflight: bool = True,
         runtime: _Runtime | None = None,
+        no_bridge: bool = False,
     ) -> dict[str, object]:
         return await dayz_test_tool.execute_dayz_test_run(
             runtime or _Runtime(),
             project="ExampleMod",
             mode=mode,
-            extra_mods=["@DayZ_MCP"],
+            extra_mods=[] if no_bridge else ["@DayZ_MCP"],
             preflight=preflight,
+            no_bridge=no_bridge,
         )
 
     async def launch_failing(self, error_code: str) -> dict[str, object]:
@@ -191,6 +193,21 @@ class _InstanceConfigMissingTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(str(missing), remediation)
         self.assertIn(SETUP, remediation)
         self.assertFalse(missing.exists())
+        self.launch.assert_not_awaited()
+
+    async def test_preflight_skips_the_folder_check_of_a_no_bridge_run(self) -> None:
+        # no_bridge skips instance preparation, so the launch cannot answer
+        # instance_config_missing: DayZ creates its profiles folder itself.
+        (self.root / "_server").mkdir()
+        (self.root / "_server" / "serverDZ.cfg").write_text("", encoding="utf-8")
+        missing = self.root / "_server" / "profiles"
+
+        result = await self.run_tool("server", preflight=True, no_bridge=True)
+
+        self.assertEqual(result["status"], "succeeded", result.get("remediation"))
+        self.assertIsNone(result["remediation"])
+        self.assertTrue(result.get("no_bridge"))
+        self.assertFalse(missing.exists(), "preflight created the folder")
         self.launch.assert_not_awaited()
 
     async def test_preflight_passes_when_every_folder_is_there(self) -> None:

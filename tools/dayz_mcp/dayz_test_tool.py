@@ -4178,7 +4178,11 @@ async def _execute_preflight(
                 vpp_warnings=list(vpp.warnings),
             )
             return finish(failed, bridge_default)
-        missing_remediation = _instance_config_missing_remediation(policy, mode)
+        # A no_bridge launch prepares no instance and DayZ creates its profiles
+        # folder, so that launch cannot answer instance_config_missing.
+        missing_remediation = (
+            None if no_bridge else _instance_config_missing_remediation(policy, mode)
+        )
         if missing_remediation is not None:
             # The launch would fail as instance_config_missing on this folder;
             # answer the same code and text here, and create nothing.
