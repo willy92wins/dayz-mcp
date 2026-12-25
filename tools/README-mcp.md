@@ -465,6 +465,10 @@ The order, with the server and its own client on machine 1 and a second client o
 2. Machine 2, through its own MCP entry: `dayz_test_run(mode="client", connect_host="<machine 1>")` joins that server; `connect_host` is machine 1 as machine 2 sees it.
 3. Machine 1: `wait_for(condition="players_at_least", value=2)` returns when the second player is in. The presence of a player is read on the server, so this wait runs on machine 1, not on machine 2.
 
+Each machine has its own lease of 120 s, and a read or a wait on one does not renew the other: while a call waits on machine 1, send `session_heartbeat` to both.
+
+Machine 2 needs a display that is on. A laptop with its lid closed and no other screen opens the game and enters the server, but draws nothing: every capture answers `frame_client_all_black`.
+
 The door has two commands, run with the same Python that runs the stdio client:
 
     python -m dayz_mcp.desktop_door serve -- <the command of the registered stdio entry>

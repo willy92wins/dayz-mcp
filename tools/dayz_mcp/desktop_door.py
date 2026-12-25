@@ -205,8 +205,10 @@ def _open_listener() -> Listener:
 def _state_private_copy(root: Path, app_virtualization: Any) -> Path | None:
     """Where a new file of ``root`` really lands, when that is not ``root``.
 
-    A root that does not exist yet answers the same folder; the closest folder
-    of it that exists tells instead, because the door creates the root under it.
+    Its own answer is not enough in two cases: a root that does not exist yet
+    answers the same folder, and so does one that exists only in the private
+    copy, because it already resolves there. So the closest folder above it that
+    exists is asked too.
     """
     location = app_virtualization.private_copy_location(root)
     if location is not None:
