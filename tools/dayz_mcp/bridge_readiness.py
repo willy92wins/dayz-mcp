@@ -275,15 +275,18 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
             return {"ready": False, "reason": caps_reason}
     if s_live and c_live and s_state == "ok" and c_state == "ok":
         return {"ready": True, "reason": "ready"}
-    if s_bind == "BOUND" and not _finite_poll_age(server.get("bound_last_poll_age_s")):
-        # A healthy server that has not polled yet still lets the client's own
-        # stuck or gone process be named.
+    s_bound_age = server.get("bound_last_poll_age_s")
+    c_bound_age = client.get("bound_last_poll_age_s")
+    if (s_bind == "BOUND" and not _finite_poll_age(s_bound_age)) or (
+        c_bind == "BOUND" and not _finite_poll_age(c_bound_age)
+    ):
+        # A server that polled before and then died or got stuck is named
+        # before the client's first poll; a healthy one still lets the
+        # client's own stuck or gone process be named.
         reason = _reason_with_process(status, "server", "binding_not_ready")
         if reason == "binding_not_ready":
             reason = _reason_with_process(status, "client", "binding_not_ready")
         return {"ready": False, "reason": reason}
-    if c_bind == "BOUND" and not _finite_poll_age(client.get("bound_last_poll_age_s")):
-        return _not_ready_with_process(status, "client", "binding_not_ready")
     if s_age is None and c_age is None:
         return {"ready": False, "reason": "no_run"}
     if not s_live:

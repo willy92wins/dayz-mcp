@@ -472,6 +472,56 @@ class GoneServerTest(ProcessStateFixture):
         self.assertNotIn("error_dump", payload["server_peer"]["process"])
 
 
+class StaleServerWithUnpolledClientTest(ProcessStateFixture):
+    """A server that polled, then got stuck or died, before the client's first poll."""
+
+    def _pair(self) -> None:
+        self.add_run([self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")])
+        self.alive_process(CLIENT_PID)
+
+    def test_a_server_stuck_after_its_poll_is_named_before_the_first_client_poll(
+        self,
+    ) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID)
+        self.fake.add_dialog(SERVER_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload(server_peer=STALE, client_peer=NOT_POLLED)
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_stuck"},
+        )
+
+    def test_a_server_gone_after_its_poll_is_named_before_the_first_client_poll(
+        self,
+    ) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID, alive=False)
+        payload = self.status_payload(server_peer=STALE, client_peer=NOT_POLLED)
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_gone"},
+        )
+
+    def test_when_both_processes_are_bad_the_server_reason_wins(self) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID, alive=False)
+        self.alive_process(CLIENT_PID, alive=False)
+        payload = self.status_payload(server_peer=STALE, client_peer=NOT_POLLED)
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_gone"},
+        )
+
+    def test_a_healthy_server_still_lets_the_client_reason_through(self) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID)
+        payload = self.status_payload(server_peer=STALE, client_peer=NOT_POLLED)
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_not_ready"},
+        )
+
+
 class ClientProcessTest(ProcessStateFixture):
     """The client's own two reasons, and the server on another machine."""
 
