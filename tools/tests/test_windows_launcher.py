@@ -8,7 +8,6 @@ import os
 import shutil
 import subprocess
 import sys
-import sysconfig
 import tempfile
 import types
 import unittest
@@ -30,6 +29,7 @@ if WINDOWS:
         registry_lock,
         secure_launcher,
         windows_launcher,
+        windows_relay,
         windows_worker_host,
     )
 
@@ -179,11 +179,11 @@ def _write_policy(root: Path, mod: str = "DayZ_MCP") -> Path:
     return path
 
 
-def _site_packages() -> str:
-    candidate = Path(sys.executable).parent / "Lib" / "site-packages"
-    if candidate.is_dir():
-        return os.path.normpath(str(candidate))
-    return os.path.normpath(sysconfig.get_paths()["purelib"])
+def with_psutil_site(argv: list[str], site: str) -> list[str]:
+    """The host command line with ``--site-packages`` naming ``site``."""
+    replaced = list(argv)
+    replaced[replaced.index("--site-packages") + 1] = site
+    return replaced
 
 
 def _minimal_env(**extra: str) -> dict[str, str]:
@@ -804,10 +804,8 @@ class WindowsBundleTest(unittest.TestCase):
             )
         self.assertEqual(findings, [])
 
-    def _worker_argv(self, bundle, *, lifecycle: bool, site_packages: str | None = None) -> list[str]:
-        return windows_launcher._host_argv(
-            bundle, site_packages or _site_packages(), lifecycle=lifecycle
-        )
+    def _worker_argv(self, bundle, *, lifecycle: bool) -> list[str]:
+        return windows_relay._child_argv(bundle, lifecycle=lifecycle)
 
     def test_the_real_host_refuses_a_wrong_frame_as_worker_and_lifecycle_child(self) -> None:
         bundle = self.install_and_open()
@@ -873,7 +871,10 @@ class WindowsBundleTest(unittest.TestCase):
             {"command": "status", "launch_operation_id": None, "run_id": None},
         )
         done = subprocess.run(
-            self._worker_argv(bundle, lifecycle=False, site_packages=str(site)),
+            with_psutil_site(
+                self._worker_argv(bundle, lifecycle=False),
+                str(site),
+            ),
             input=frame,
             capture_output=True,
             env=_minimal_env(DAYZ_MCP_CANCEL_HANDLE="999999"),
@@ -899,7 +900,9 @@ class WindowsBundleTest(unittest.TestCase):
         )
         for lifecycle in (False, True):
             with self.subTest(lifecycle=lifecycle):
-                argv = windows_launcher._host_argv(stub, long_site, lifecycle=lifecycle)
+                argv = with_psutil_site(
+                    windows_relay._child_argv(stub, lifecycle=lifecycle), long_site
+                )
                 self.assertEqual(argv[1:4], ["-I", "-S", "-c"])
                 self.assertNotIn("-m", argv)
                 self.assertEqual(argv[4], bundle.host_source.decode("utf-8"))
@@ -928,8 +931,9 @@ class WindowsBundleTest(unittest.TestCase):
         bundle = self.install_and_open()
         for bad in ("relative\\site", str(self.root) + "\\", str(self.root / "missing")):
             with self.subTest(bad=bad):
-                argv = windows_launcher._host_argv(bundle, "placeholder", lifecycle=False)
-                argv[argv.index("--site-packages") + 1] = bad
+                argv = with_psutil_site(
+                    windows_relay._child_argv(bundle, lifecycle=False), bad
+                )
                 done = subprocess.run(
                     argv,
                     input=b"",

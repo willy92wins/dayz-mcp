@@ -18,6 +18,8 @@ class SealedCaller:
     launcher_pid: int
     launcher_created_utc: float
     pe_sha256: str
+    # False for the Python launcher's child: it is not the compiled launcher.
+    sealed: bool = True
 
 _SEALED_CALLER: contextvars.ContextVar[SealedCaller | None] = contextvars.ContextVar(
     "dayz_mcp_sealed_caller", default=None
@@ -47,7 +49,8 @@ def publish_sealed_peer(verdict: object) -> contextvars.Token:
     """Publish that this call's peer was verified as the sealed launcher."""
 
     return _SEALED_PEER.set(
-        verdict is True or isinstance(verdict, SealedCaller)
+        verdict is True
+        or (isinstance(verdict, SealedCaller) and verdict.sealed)
     )
 
 
@@ -108,16 +111,21 @@ def require_sealed_peer(
 
 
 def production_peer_accreditor(connection: object) -> bool | SealedCaller:
-    """Windows sealed-launcher peer. Missing proof or any error is refusal.
+    """The peer of a reserve or commit: the compiled or the Python launcher.
 
-    A test double replaces this on the daemon state. Linux has no PE here
-    and stays fail-closed until a verified bundle is installed.
+    The compiled launcher's lifecycle child is asked first, as before. When it
+    does not accredit and the launcher that applies on this machine is a Python
+    one (the installed Windows or Linux bundle), that launcher's own
+    ``--lifecycle-child`` is accredited instead, with ``sealed=False``.
+    Missing proof, a bundle that does not verify or any error is refusal.
     """
 
     try:
-        if os.name != "nt":
-            return False
-        verdict = _windows_sealed_peer(connection)
+        if os.name == "nt":
+            verdict = _windows_sealed_peer(connection)
+            if isinstance(verdict, SealedCaller):
+                return verdict
+        verdict = _python_launcher_peer(connection)
         if isinstance(verdict, SealedCaller):
             return verdict
         return False
@@ -310,6 +318,90 @@ def _windows_sealed_peer(connection: object) -> SealedCaller | bool:
     if child.create_time() != created or parent.create_time() != parent_created:
         return False
     return SealedCaller(parent.pid, float(parent_created), parent_sha)
+
+
+def _same_file(first: object, second: object) -> bool:
+    try:
+        return os.path.samefile(str(first), str(second))
+    except OSError:
+        return False
+
+
+def _python_launcher_lifecycle() -> tuple[list[str], str] | None:
+    """The installed Python launcher's lifecycle command line and app sha256.
+
+    The bundle is opened and verified the way the launcher opens it before a
+    start, on every request. None when no Python launcher applies here.
+    """
+
+    if os.name == "nt":
+        from dayz_mcp import launcher_registry, windows_launcher, windows_relay
+
+        if not launcher_registry.python_launcher_applies():
+            return None
+        with windows_launcher.open_launcher() as opened:
+            bundle = windows_launcher.load_verified_bundle(opened)
+        try:
+            return windows_relay._child_argv(bundle, lifecycle=True), bundle.app_sha256
+        finally:
+            bundle.close()
+    from dayz_mcp import linux_launcher
+
+    opened = linux_launcher.open_launcher()
+    bundle = linux_launcher.load_verified_bundle(opened)
+    try:
+        return linux_launcher._host_argv(bundle, lifecycle=True), bundle.app_sha256
+    finally:
+        bundle.close()
+
+
+def _python_launcher_peer(connection: object) -> SealedCaller | bool:
+    """The lifecycle child the installed Python launcher starts, and no other.
+
+    A local program that holds the daemon's key can already ask for the flat
+    start of ``build=false``. What this check adds is that a reservation belongs
+    to a launcher that will build and commit, and that the retail server is
+    still only started by the compiled launcher.
+    """
+
+    import psutil
+
+    if not callable(getattr(connection, "getpeername", None)):
+        return False
+    if not callable(getattr(connection, "getsockname", None)):
+        return False
+    launcher = _python_launcher_lifecycle()
+    if launcher is None:
+        return False
+    expected, app_sha256 = launcher
+    pid = _client_pid(connection)
+    if pid is None:
+        return False
+    child = psutil.Process(pid)
+    parent = child.parent()
+    if parent is None:
+        return False
+    argv = child.cmdline()
+    if len(argv) != len(expected) or argv[1:] != expected[1:]:
+        return False
+    image = child.exe()
+    if not _same_file(argv[0], expected[0]) or not _same_file(image, expected[0]):
+        return False
+    created = child.create_time()
+    parent_created = parent.create_time()
+    if parent_created > created:
+        return False
+    again = psutil.Process(pid)
+    again_parent = again.parent()
+    if again_parent is None or again_parent.pid != parent.pid:
+        return False
+    if again.create_time() != created or again_parent.create_time() != parent_created:
+        return False
+    if again.cmdline() != argv or not _same_file(again.exe(), expected[0]):
+        return False
+    if _client_pid(connection) != pid:
+        return False
+    return SealedCaller(parent.pid, float(parent_created), app_sha256, sealed=False)
 
 
 def same_directory(left: str, right: str) -> bool:
