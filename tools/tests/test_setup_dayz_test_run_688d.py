@@ -3264,9 +3264,29 @@ class PythonLauncherSetupTest(unittest.TestCase):
         policy = payload["dayz_test_run"]["policy"]
         self.assertEqual(policy["state"], "blocked")
         self.assertIn("mods_bridge_junction", policy["missing"])
+        self.assertNotIn("remedy", policy)
         self.assertEqual(self.policy_path().read_bytes(), before)
         self.assert_link_to(self.bridge_paths()[1], self.source)
         self.assertEqual(self.hashed_tree(self.source), before_source)
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_bridge_looping_to_the_mods_root_is_blocked(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        self.assertTrue(setup_cmd._create_directory_link(bridge, mods_dir))
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["mods_bridge_junction"])
+        self.assertNotIn("remedy", policy)
+        self.assertEqual(self.policy_path().read_bytes(), before)
         self.assertEqual(len(self.install_calls), 1)
 
     @slow_test
@@ -3610,6 +3630,232 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(self.hashed_tree(item_b), before_b)
         self.assert_link_to(bridge, item_b)
         self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_reconcile_policy_under_a_junction_alias_into_the_source_is_blocked(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        original = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        before_b = self.hashed_tree(item_b)
+        alias = self.base / "AliasToSource"
+        self.assertTrue(setup_cmd._create_directory_link(alias, self.source))
+        policy_in_source = self.source / "launcher-policy.json"
+        previous_in_source = self.source / "launcher-policy.json.previous"
+        alias_policy = alias / "launcher-policy.json"
+        cases = (
+            ("item_only", ["--item", str(item_b)]),
+            ("project_flags", self.policy_args() + ["--item", str(item_b)]),
+        )
+        for label, flags in cases:
+            with self.subTest(case=label):
+                policy_in_source.write_bytes(original)
+                if previous_in_source.exists():
+                    previous_in_source.unlink()
+                before_source = self.plain_tree(self.source)
+                with mock.patch.dict(
+                    os.environ, {"DAYZ_MCP_LAUNCHER_POLICY": str(alias_policy)}
+                ):
+                    code, payload, _text = self.run_setup(flags)
+                self.assertEqual(code, 0, payload)
+                policy = payload["dayz_test_run"]["policy"]
+                self.assertEqual(policy["state"], "blocked")
+                self.assertEqual(policy["missing"], ["policy_write"])
+                self.assertEqual(
+                    os.path.normcase(str(policy.get("blocked_path"))),
+                    os.path.normcase(str(alias)),
+                )
+                self.assertEqual(policy_in_source.read_bytes(), original)
+                self.assertFalse(previous_in_source.exists())
+                self.assertEqual(self.plain_tree(self.source), before_source)
+                self.assertEqual(self.hashed_tree(item_b), before_b)
+        policy_in_source.unlink()
+
+    @slow_test
+    def test_reconcile_policy_inside_the_new_item_folder_is_blocked(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        original = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        policy_in_item = item_b / "launcher-policy.json"
+        policy_in_item.write_bytes(original)
+        before_b = self.hashed_tree(item_b)
+        with mock.patch.dict(
+            os.environ, {"DAYZ_MCP_LAUNCHER_POLICY": str(policy_in_item)}
+        ):
+            code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["policy_write"])
+        self.assertEqual(policy_in_item.read_bytes(), original)
+        self.assertFalse((item_b / "launcher-policy.json.previous").exists())
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertEqual(self.policy_path().read_bytes(), original)
+
+    def _foreign_store_layout(self, dangling: bool) -> tuple[Path, Path]:
+        mods_dir, _bridge = self.bridge_paths()
+        store = self.user_base / "mods-store"
+        os.rmdir(str(mods_dir))
+        for entry in list(store.iterdir()):
+            if setup_cmd._is_junction(entry):
+                os.rmdir(str(entry))
+            else:
+                shutil.rmtree(entry)
+        os.rmdir(str(store))
+        item_a = self.copy_item("ItemA")
+        target = self.base / "OtherBridgeTarget"
+        target.mkdir()
+        foreign_bridge = item_a / "@DayZ_MCP"
+        self.assertTrue(setup_cmd._create_directory_link(foreign_bridge, target))
+        if dangling:
+            os.rmdir(str(target))
+        self.assertTrue(setup_cmd._create_directory_link(store, item_a))
+        self.assertTrue(setup_cmd._create_directory_link(mods_dir, store))
+        return foreign_bridge, store
+
+    def _assert_foreign_store_untouched(self, dangling: bool) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        before_policy = self.policy_path().read_bytes()
+        before_b = self.hashed_tree(item_b)
+        foreign_bridge, store = self._foreign_store_layout(dangling)
+        before_link = self.read_link_target(foreign_bridge)
+        before_item_a = self.plain_tree(foreign_bridge.parent)
+        foreign_info = os.lstat(foreign_bridge)
+        foreign_id = (foreign_info.st_dev, foreign_info.st_ino)
+        real_rmdir = os.rmdir
+        removed: list[tuple[int, int]] = []
+
+        def spy_rmdir(path: object) -> None:
+            try:
+                info = os.lstat(str(path))
+            except OSError:
+                info = None
+            if info is not None:
+                removed.append((info.st_dev, info.st_ino))
+            real_rmdir(str(path))
+
+        with mock.patch.object(os, "rmdir", side_effect=spy_rmdir):
+            code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["mods_store"])
+        self.assertEqual(
+            os.path.normcase(str(policy.get("blocked_path"))),
+            os.path.normcase(str(store)),
+        )
+        self.assertNotIn(foreign_id, removed)
+        self.assertTrue(os.path.lexists(str(foreign_bridge)))
+        self.assertEqual(self.read_link_target(foreign_bridge), before_link)
+        self.assertEqual(self.plain_tree(foreign_bridge.parent), before_item_a)
+        self.assertEqual(self.policy_path().read_bytes(), before_policy)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_reconcile_leaves_a_foreign_mods_store_untouched(self) -> None:
+        self._assert_foreign_store_untouched(dangling=False)
+
+    @slow_test
+    def test_reconcile_leaves_a_dangling_foreign_bridge_untouched(self) -> None:
+        self._assert_foreign_store_untouched(dangling=True)
+
+    @slow_test
+    def test_reconcile_with_a_deleted_mods_store_reports_the_mods_root(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before_policy = self.policy_path().read_bytes()
+        before_mtime = self.policy_path().stat().st_mtime_ns
+        store = self.user_base / "mods-store"
+        for entry in list(store.iterdir()):
+            if setup_cmd._is_junction(entry):
+                os.rmdir(str(entry))
+            else:
+                shutil.rmtree(entry)
+        os.rmdir(str(store))
+        mods_dir, bridge = self.bridge_paths()
+        self.assertTrue(os.path.lexists(str(mods_dir)))
+        self.assertFalse(os.path.lexists(str(bridge)))
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["mods_root_junction"])
+        self.assertNotIn("remedy", policy)
+        self.assertEqual(self.policy_path().read_bytes(), before_policy)
+        self.assertEqual(self.policy_path().stat().st_mtime_ns, before_mtime)
+        self.assertEqual(len(self.install_calls), 1)
+        self.assertFalse(obj["ready"])
+
+    @slow_test
+    def test_reconcile_with_a_real_mods_folder_reports_the_mods_root(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before_policy = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        before_b = self.hashed_tree(item_b)
+        mods_dir, _bridge = self.bridge_paths()
+        os.rmdir(str(mods_dir))
+        mods_dir.mkdir()
+        sentinel = mods_dir / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["mods_root_junction"])
+        self.assertNotIn("remedy", policy)
+        self.assertTrue(mods_dir.is_dir())
+        self.assertFalse(setup_cmd._is_junction(mods_dir))
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(self.policy_path().read_bytes(), before_policy)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertEqual(len(self.install_calls), 1)
+        self.assertFalse(obj["ready"])
+
+    @slow_test
+    def test_reconcile_update_reports_the_project(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assertEqual(
+            policy["project"], {"mod": "ExampleMod", "source": str(self.source)}
+        )
+
+    @slow_test
+    def test_reconcile_update_with_flags_reports_the_named_project(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        code, second, _text = self.run_setup(self.policy_args("SecondMod", self.source_two))
+        self.assertEqual(code, 0, second)
+        item_b = self.copy_item("ItemB")
+        code, payload, _text = self.run_setup(
+            self.policy_args("SecondMod", self.source_two) + ["--item", str(item_b)]
+        )
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(
+            policy["project"], {"mod": "SecondMod", "source": str(self.source_two)}
+        )
 
     @slow_test
     def test_registry_present_answers_and_writes_as_before(self) -> None:
