@@ -328,9 +328,18 @@ def _same_file(first: object, second: object) -> bool:
 
 
 def _same_path(first: object, second: object) -> bool:
-    """Two names for the same path; unlike ``samefile``, links are not followed."""
+    """Two names for the same path; unlike ``samefile``, links are not followed.
 
-    return os.path.normcase(os.path.normpath(str(first))) == os.path.normcase(
+    On POSIX the first name must already be normalized: ``/tmp/link/../..``
+    plus the expected name collapses in writing to the expected one. On
+    Windows the comparison stands as it was; the relay's interpreter path may
+    come with another case or separator.
+    """
+
+    first_text = str(first)
+    if os.name != "nt" and first_text != os.path.normpath(first_text):
+        return False
+    return os.path.normcase(os.path.normpath(first_text)) == os.path.normcase(
         os.path.normpath(str(second))
     )
 
