@@ -22,6 +22,10 @@ const int MCP_INPUT_UDT_PLAYER_MOVE = 78541066;
 // Server-to-owner connection generation (§2.5): the server names each
 // connection of a body; move and weapon messages carry it back (§2.8).
 const int MCP_RPC_CONN_GEN = 78541073;
+// Owner-to-server: the announcement of a new character's connection is sent
+// before the client has that body and is lost, so the owner asks its own body
+// once (MCPAskConnGen) and the server answers with MCP_RPC_CONN_GEN.
+const int MCP_RPC_CONN_GEN_ASK = 78541074;
 
 //! One player_move request: what the owner applies and what the server's copy
 //! receives. move_id is the owner's id of the move. speed is the
@@ -730,8 +734,10 @@ class MCPPlayerMoveControl
 	// The release of the previous move goes out first: the server keeps a move
 	// running when a later start is refused, so no start may stand in for a
 	// release. While that release cannot be sent the start is input_busy too.
-	// The connection generation this client last received on MCP_RPC_CONN_GEN
-	// for its own body; 0 while none has arrived (§2.5).
+	// The connection generation of this client's own body (§2.5), as its body
+	// has it: the announcement the server sends on MCP_RPC_CONN_GEN and the
+	// answer to the owner's question (MCPAskConnGen); 0 while none has named
+	// one.
 	static int KnownConnGen()
 	{
 		if (!GetGame())
@@ -924,8 +930,13 @@ modded class PlayerBase
 	// m_MCPConnGen (this body's connection generation, plan §2.5) is
 	// declared in MCP_LookAt.c, which compiles before this file: a modded
 	// class only sees members declared by earlier files of the chain.
-	// 0 until the conn-gen RPC names one; a close naming another
+	// 0 until a message names one: the announcement the server sends when it
+	// names the connection is lost on a new character (the client had no body
+	// yet), so the owner asks once (MCPAskConnGen). A close naming another
 	// generation must not touch the copy.
+	// The owner's question goes out once per body; a field of the body, so a
+	// new body (respawn, reconnection) asks again by itself.
+	protected bool m_MCPConnGenAsked;
 
 	// playerbase.c:6250. Ours stops here, as the weapon requests do
 	// (MCP_Weapon.c OnInputUserDataProcess).
@@ -1232,9 +1243,73 @@ modded class PlayerBase
 		rpc.Send(this, MCP_RPC_CONN_GEN, true, identity);
 	}
 
+	// §2.5: this client has the body and no number: the server named the
+	// connection before the client had the body (a new character, a respawn)
+	// and the announcement was lost. The owner asks once, on this body,
+	// guaranteed, with no recipient, as MCPRefuseInventoryMove sends its
+	// refusal (MCP_InventoryMove.c:107-127). The mark is a field, so a new
+	// body asks again and this one asks nothing more once it has a number.
+	void MCPAskConnGen()
+	{
+		ScriptRPC rpc;
+		if (m_MCPConnGen != 0 || m_MCPConnGenAsked)
+		{
+			return;
+		}
+		if (!GetGame() || !GetGame().IsClient() || GetGame().IsDedicatedServer() || !GetGame().IsMultiplayer())
+		{
+			return;
+		}
+		rpc = new ScriptRPC();
+		// No ScriptRPC of the game goes out empty; the value itself is unused.
+		if (!rpc.Write(true))
+		{
+			return;
+		}
+		m_MCPConnGenAsked = true;
+		rpc.Send(this, MCP_RPC_CONN_GEN_ASK, true, null);
+	}
+
+	// §2.5: the owner of this body asks for its number. Only the server, and
+	// only the owner, is answered: the sender exists, this body has an
+	// identity and the two ids are equal (as MCPOnInventoryMoveRefused checks,
+	// MCPBridge.c:2150-2190). A body not named yet is not answered:
+	// InvokeOnConnect announces it when the server names it.
+	protected void MCPAnswerConnGenAsk(PlayerIdentity sender)
+	{
+		if (!GetGame() || !GetGame().IsServer() || !GetGame().IsMultiplayer())
+		{
+			return;
+		}
+		if (!sender)
+		{
+			return;
+		}
+		if (!GetIdentity())
+		{
+			return;
+		}
+		if (sender.GetId() != GetIdentity().GetId())
+		{
+			return;
+		}
+		if (m_MCPConnGen == 0)
+		{
+			return;
+		}
+		MCPSendConnGen(sender);
+	}
+
+	// §2.5: the owner keeps the number the server announces, and the server
+	// answers the owner's question for it (MCPAskConnGen, MCPAnswerConnGenAsk).
 	override void OnRPC(PlayerIdentity sender, int rpc_type, ParamsReadContext ctx)
 	{
 		super.OnRPC(sender, rpc_type, ctx);
+		if (rpc_type == MCP_RPC_CONN_GEN_ASK)
+		{
+			MCPAnswerConnGenAsk(sender);
+			return;
+		}
 		if (rpc_type != MCP_RPC_CONN_GEN)
 		{
 			return;
