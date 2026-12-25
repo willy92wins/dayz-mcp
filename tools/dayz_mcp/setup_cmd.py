@@ -2331,6 +2331,25 @@ def _bridge_link_state(mods_dir: Path, item_root: Path) -> dict[str, object]:
     }
 
 
+def _select_old_mod_root(entries: Sequence[str]) -> str | None:
+    """Which root entry was the bridge folder when the link does not say.
+
+    The one that holds Addons\\DayZ_MCP.pbo; failing that, the only one that
+    is no longer on disk. None when it cannot be told apart.
+    """
+    with_bridge = [
+        entry
+        for entry in entries
+        if _is_file(Path(entry) / "Addons" / "DayZ_MCP.pbo")
+    ]
+    if len(with_bridge) == 1:
+        return with_bridge[0]
+    missing = [entry for entry in entries if not os.path.exists(entry)]
+    if len(missing) == 1:
+        return missing[0]
+    return None
+
+
 def _update_policy_mod_folders(
     document: dict[str, object],
     *,
@@ -2376,21 +2395,20 @@ def _update_policy_mod_folders(
             and isinstance(entry.get("path"), str)
             and _fold_path(entry["path"]) != managed_fold
         ]
+        item_in_roots = any(
+            _path_is_same_text(entry["path"], item_text) for entry in non_mods
+        )
         old_folder: str | None = link_old
-        if old_folder is None and non_mods:
-            if not any(
-                _path_is_same_text(entry["path"], item_text) for entry in non_mods
-            ):
-                old_folder = non_mods[0]["path"]
+        unknown_old = False
+        if old_folder is None and not item_in_roots:
+            old_folder = _select_old_mod_root(
+                [entry["path"] for entry in non_mods]
+            )
+            unknown_old = old_folder is None
         if old_folder is not None:
             new_mod_roots: list[object] = []
             changed_roots = False
-            new_elsewhere = any(
-                isinstance(entry, dict)
-                and isinstance(entry.get("path"), str)
-                and _path_is_same_text(entry["path"], item_text)
-                for entry in mod_roots
-            )
+            new_elsewhere = item_in_roots
             for entry in mod_roots:
                 if (
                     isinstance(entry, dict)
@@ -2413,29 +2431,43 @@ def _update_policy_mod_folders(
             if changed_roots and new_mod_roots != mod_roots:
                 project["mod_roots"] = new_mod_roots
                 changed = True
+        elif unknown_old:
+            project["mod_roots"] = [
+                *mod_roots,
+                {"path": item_text, "allow_root_junction": False},
+            ]
+            changed = True
         base_mods = project.get("default_base_mods")
-        if old_folder is not None and isinstance(base_mods, list):
-            new_base: list[object] = []
-            changed_base = False
-            new_present = any(
-                isinstance(value, str) and _path_is_same_text(value, item_text)
-                for value in base_mods
-            )
-            for value in base_mods:
-                if (
-                    isinstance(value, str)
-                    and ntpath.isabs(value)
-                    and _path_is_same_text(value, old_folder)
+        if isinstance(base_mods, list):
+            if old_folder is not None:
+                new_base: list[object] = []
+                changed_base = False
+                new_present = any(
+                    isinstance(value, str) and _path_is_same_text(value, item_text)
+                    for value in base_mods
+                )
+                for value in base_mods:
+                    if (
+                        isinstance(value, str)
+                        and ntpath.isabs(value)
+                        and _path_is_same_text(value, old_folder)
+                    ):
+                        changed_base = True
+                        if new_present:
+                            continue
+                        new_base.append(item_text)
+                    else:
+                        new_base.append(value)
+                if changed_base:
+                    project["default_base_mods"] = new_base
+                    changed = True
+            elif unknown_old:
+                if not any(
+                    isinstance(value, str) and _path_is_same_text(value, item_text)
+                    for value in base_mods
                 ):
-                    changed_base = True
-                    if new_present:
-                        continue
-                    new_base.append(item_text)
-                else:
-                    new_base.append(value)
-            if changed_base:
-                project["default_base_mods"] = new_base
-                changed = True
+                    project["default_base_mods"] = [*base_mods, item_text]
+                    changed = True
     return changed, had_managed
 
 

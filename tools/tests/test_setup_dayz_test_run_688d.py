@@ -3480,6 +3480,109 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertTrue(obj["ready"])
 
     @slow_test
+    def test_a_user_root_before_the_old_one_is_kept_when_link_is_absent(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        user_root = self.base / "UserModRoot"
+        user_root.mkdir()
+        (user_root / "mine.txt").write_text("mine", encoding="utf-8")
+
+        def change(document: dict[str, object]) -> None:
+            project = document["projects"][0]
+            mods_entry = project["mod_roots"][0]
+            project["mod_roots"] = [
+                mods_entry,
+                {"path": str(user_root), "allow_root_junction": False},
+                {"path": str(self.item), "allow_root_junction": False},
+            ]
+            project["default_base_mods"] = [str(user_root), str(self.item)]
+
+        self.edit_policy(change)
+        _mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        before_user = self.plain_tree(user_root)
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(
+            [entry["path"] for entry in project["mod_roots"]],
+            [str(self.user_base / "mods"), str(user_root), str(item_b)],
+        )
+        self.assertEqual(
+            project["default_base_mods"], [str(user_root), str(item_b)]
+        )
+        self.assertEqual(self.plain_tree(user_root), before_user)
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assert_link_to(bridge, item_b)
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_an_unknown_old_root_adds_the_new_root_and_keeps_the_others(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        first_root = self.base / "FirstUserModRoot"
+        second_root = self.base / "SecondUserModRoot"
+        first_root.mkdir()
+        second_root.mkdir()
+        (first_root / "one.txt").write_text("one", encoding="utf-8")
+        (second_root / "two.txt").write_text("two", encoding="utf-8")
+
+        def change(document: dict[str, object]) -> None:
+            project = document["projects"][0]
+            mods_entry = project["mod_roots"][0]
+            project["mod_roots"] = [
+                mods_entry,
+                {"path": str(first_root), "allow_root_junction": False},
+                {"path": str(second_root), "allow_root_junction": False},
+            ]
+            project["default_base_mods"] = [str(first_root), str(second_root)]
+
+        self.edit_policy(change)
+        _mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        before_first = self.plain_tree(first_root)
+        before_second = self.plain_tree(second_root)
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(
+            [entry["path"] for entry in project["mod_roots"]],
+            [
+                str(self.user_base / "mods"),
+                str(first_root),
+                str(second_root),
+                str(item_b),
+            ],
+        )
+        self.assertEqual(
+            project["default_base_mods"],
+            [str(first_root), str(second_root), str(item_b)],
+        )
+        self.assertEqual(self.plain_tree(first_root), before_first)
+        self.assertEqual(self.plain_tree(second_root), before_second)
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assert_link_to(bridge, item_b)
+        self.assertTrue(obj["ready"])
+
+    @slow_test
     def test_registry_present_answers_and_writes_as_before(self) -> None:
         self.install_prerequisites()
         self.launcher_registry.parent.mkdir(parents=True, exist_ok=True)
