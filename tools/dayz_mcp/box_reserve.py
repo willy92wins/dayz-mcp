@@ -398,7 +398,10 @@ def _python_launcher_peer_checked(connection: object) -> SealedCaller | bool:
     if parent is None:
         return False
     argv = child.cmdline()
-    if len(argv) != len(expected) or argv[1:] != expected[1:]:
+    if len(argv) != len(expected) or any(
+        os.path.normcase(actual) != os.path.normcase(wanted)
+        for actual, wanted in zip(argv, expected)
+    ):
         return False
     # samefile follows junctions and symlinks: an alias of the interpreter in
     # another folder would read its own pyvenv.cfg before this host runs.
