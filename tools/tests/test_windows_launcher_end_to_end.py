@@ -126,6 +126,8 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
     maxDiff = None
 
     def setUp(self) -> None:
+        # Other modules of the same process may leave threads of their own.
+        self.threads_before = set(threading.enumerate())
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(os.path.realpath(self.temporary.name))
@@ -412,7 +414,7 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
         leftovers = [
             thread.name
             for thread in threading.enumerate()
-            if thread is not threading.current_thread() and thread.name.startswith("dayz-")
+            if thread not in self.threads_before and thread.name.startswith("dayz-")
         ]
         self.assertEqual(leftovers, [], "a launcher thread is still alive")
         self.assertEqual(list(self.temp.glob("dayz-mcp-native-*")), [], "a launcher temp folder is left")
