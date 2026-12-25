@@ -1647,6 +1647,87 @@ def _create_registered_launcher(opened_launcher):
                 self.assertTrue(host_findings(source), label)
 
     @slow_test
+    def test_windows_worker_host_popen_is_a_finding(self) -> None:
+        auditor = self._auditor()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write(
+                root,
+                "dayz_mcp/windows_worker_host.py",
+                "import subprocess\ndef main():\n"
+                "    return subprocess.Popen(['/unapproved/program'])\n",
+            )
+            findings = [
+                finding
+                for finding in auditor.audit_process_creation(root)
+                if finding.relative_path == "dayz_mcp/windows_worker_host.py"
+            ]
+        kinds = {finding.kind for finding in findings}
+        self.assertGreaterEqual(len(findings), 2)
+        self.assertIn("host_exec_path_contract_invalid", kinds)
+        self.assertIn("forbidden_python_process_surface", kinds)
+
+    @slow_test
+    def test_windows_worker_host_exec_path_is_pinned(self) -> None:
+        auditor = self._auditor()
+        real = (TOOLS_DIR / "dayz_mcp/windows_worker_host.py").read_text(encoding="utf-8")
+        marker = 'members["__main__.py"] = b"UNAPPROVED_MARKER=True\\n"\n'
+        exec_line = (
+            '    exec(compile(members["__main__.py"], module.__file__, "exec", '
+            "dont_inherit=True), module.__dict__)\n"
+        )
+        bodies = {
+            "load_app_main_subscript_store": (
+                real.replace(
+                    "    sys.modules[module.__name__] = module\n",
+                    "    sys.modules[module.__name__] = module\n    " + marker,
+                ),
+                "host_exec_path_contract_invalid",
+            ),
+            "main_subscript_store": (
+                real.replace(
+                    "    members = _read_app(bundle, args.app_sha256)\n",
+                    "    members = _read_app(bundle, args.app_sha256)\n    " + marker,
+                ),
+                "host_exec_path_contract_invalid",
+            ),
+            "sources_subscript_store_in_init": (
+                real.replace(
+                    "        self._origin = origin\n",
+                    '        self._sources["dayz_mcp.linux_compat"] = b"UNAPPROVED_MARKER=True\\n"\n'
+                    "        self._origin = origin\n",
+                ),
+                "host_exec_path_contract_invalid",
+            ),
+            "unapproved_exec_in_other_function": (
+                real + "\ndef _unapproved_helper():\n    exec(compile('x', 'y', 'exec'), {})\n",
+                "dynamic_code_execution",
+            ),
+            "load_app_main_without_exec": (
+                real.replace(exec_line, ""),
+                "host_exec_path_contract_invalid",
+            ),
+        }
+
+        def host_findings(source: str) -> list:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self._write(root, "dayz_mcp/windows_worker_host.py", source)
+                return [
+                    finding
+                    for finding in auditor.audit_process_creation(root)
+                    if finding.relative_path == "dayz_mcp/windows_worker_host.py"
+                ]
+
+        self.assertEqual(host_findings(real), [])
+        for label, (source, expected_kind) in bodies.items():
+            with self.subTest(host_path=label):
+                self.assertNotEqual(source, real, label)
+                findings = host_findings(source)
+                self.assertTrue(findings, label)
+                self.assertIn(expected_kind, {finding.kind for finding in findings}, label)
+
+    @slow_test
     def test_linux_build_refuses_any_other_process_start(self) -> None:
         for body in (
             "import subprocess\ndef run_addon_builder(payload):\n    return subprocess.Popen(payload['argv'])\n",

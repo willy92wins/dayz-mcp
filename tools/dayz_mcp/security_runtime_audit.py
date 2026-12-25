@@ -1270,7 +1270,9 @@ _LINUX_CHILD_EXTRA_ENV_KEYS = frozenset(
         "DAYZ_MCP_NORMAL_POLICY_JSON",
     }
 )
-_HOST_PATH = "dayz_mcp/linux_worker_host.py"
+_HOST_PATHS = frozenset(
+    {"dayz_mcp/linux_worker_host.py", "dayz_mcp/windows_worker_host.py"}
+)
 _HOST_EXEC_FUNCTIONS = frozenset({"_SealedModuleFinder.exec_module", "_load_app_main"})
 # Reviewed builder sources (option (a)): each builder and every module-level
 # constant it reads must be AST-equal to the text below, so a changed builder
@@ -1671,6 +1673,72 @@ _REVIEWED_HOST_FUNCTIONS = {
         "    return app_main.main()\n"
     ),
 }
+_REVIEWED_WINDOWS_HOST_FUNCTIONS = {
+    "_read_app": (
+        '''def _read_app(bundle: Path, expected_sha256: str) -> dict[str, bytes]:
+    path = bundle / "app.pyz"
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_APP_BYTES:
+            raise RuntimeError("app_invalid")
+        with os.fdopen(os.dup(descriptor), "rb") as stream:
+            raw = stream.read(_MAX_APP_BYTES + 1)
+    finally:
+        os.close(descriptor)
+    if hashlib.sha256(raw).hexdigest().upper() != expected_sha256.upper():
+        raise RuntimeError("app_hash_mismatch")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        return {item.filename: archive.read(item) for item in archive.infolist()}
+'''
+    ),
+    "_load_app_main": (
+        '''def _load_app_main(members: dict[str, bytes], bundle: Path) -> types.ModuleType:
+    """Execute the sealed ``__main__.py`` as a module; it runs only on ``main()``."""
+    module = types.ModuleType("dayz_test_app_main")
+    module.__file__ = str(bundle / "app.pyz" / "__main__.py")
+    sys.modules[module.__name__] = module
+    exec(compile(members["__main__.py"], module.__file__, "exec", dont_inherit=True), module.__dict__)
+    module._bundle_root = lambda: bundle
+    return module
+'''
+    ),
+    "_normalized_directory": (
+        '''def _normalized_directory(value: str) -> bool:
+    return Path(value).is_absolute() and os.path.normpath(value) == value and os.path.isdir(value)
+'''
+    ),
+    "main": (
+        '''def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="dayz_mcp.windows_worker_host", allow_abbrev=False)
+    parser.add_argument("--bundle", required=True)
+    parser.add_argument("--app-sha256", required=True)
+    parser.add_argument("--site-packages", required=True)
+    parser.add_argument("--lifecycle-child", action="store_true")
+    args = parser.parse_args(argv)
+    bundle = Path(args.bundle)
+    if not bundle.is_absolute() or os.path.normpath(args.bundle) != args.bundle:
+        return 2
+    if not _normalized_directory(args.site_packages):
+        return 2
+
+    members = _read_app(bundle, args.app_sha256)
+    sealed = _SealedModuleFinder(members, str(bundle / "app.pyz"))
+    already = [name for name in sealed._sources if name in sys.modules]
+    if already:
+        raise RuntimeError("sealed_module_preloaded")
+    sys.meta_path.insert(0, sealed)
+
+    import dayz_mcp
+
+    sys.path.append(args.site_packages)
+
+    app_main = _load_app_main(members, bundle)
+    sys.argv = [sys.argv[0], *(["--lifecycle-child"] if args.lifecycle_child else [])]
+    return app_main.main()
+'''
+    ),
+}
 _REVIEWED_HOST_CLASS = (
     "class _SealedModuleFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):\n"
     "    \"\"\"Serve ``dayz_mcp`` and ``dayz_mcp.<name>`` from the verified archive.\"\"\"\n"
@@ -1709,7 +1777,16 @@ _REVIEWED_HOST_CLASS = (
 )
 
 
-def _host_contract_ok(module: ast.Module | None) -> bool:
+_REVIEWED_HOSTS: dict[str, tuple[dict[str, str], str]] = {
+    "dayz_mcp/linux_worker_host.py": (_REVIEWED_HOST_FUNCTIONS, _REVIEWED_HOST_CLASS),
+    "dayz_mcp/windows_worker_host.py": (
+        _REVIEWED_WINDOWS_HOST_FUNCTIONS,
+        _REVIEWED_HOST_CLASS,
+    ),
+}
+
+
+def _host_contract_ok(module: ast.Module | None, relative_path: str) -> bool:
     """Every definition on the host's app.pyz-to-exec path is AST-equal to reviewed text.
 
     Pinning the whole path (not only a no-rebinding rule at the exec site) is
@@ -1717,9 +1794,11 @@ def _host_contract_ok(module: ast.Module | None) -> bool:
     call on ``members`` or ``self._sources`` in any of these definitions a
     finding: the mutated definition no longer matches its reviewed AST.
     """
-    if module is None:
+    reviewed = _REVIEWED_HOSTS.get(relative_path)
+    if module is None or reviewed is None:
         return False
-    for name, source in _REVIEWED_HOST_FUNCTIONS.items():
+    functions, host_class = reviewed
+    for name, source in functions.items():
         node = _top_level_def(module, name)
         bindings = _module_bindings(module, name)
         if (
@@ -1741,7 +1820,7 @@ def _host_contract_ok(module: ast.Module | None) -> bool:
         and len(bindings) == 1
         and bindings[0] is classes[0]
         and not classes[0].decorator_list
-        and ast.dump(classes[0], include_attributes=False) == _reviewed_dump(_REVIEWED_HOST_CLASS)
+        and ast.dump(classes[0], include_attributes=False) == _reviewed_dump(host_class)
     )
 
 
@@ -1787,6 +1866,7 @@ _PROCESS_AUDIT_PATHS = frozenset(
         # Off Windows linux_compat installs it under the backend's name.
         "dayz_mcp/linux_launcher.py",
         "dayz_mcp/linux_worker_host.py",
+        "dayz_mcp/windows_worker_host.py",
         # The Python launcher for Windows when no compiled launcher is approved.
         "dayz_mcp/windows_relay.py",
     }
@@ -2095,9 +2175,9 @@ class _ProcessCreationVisitor(ast.NodeVisitor):
         )
 
     def _is_canonical_host_dynamic(self, node: ast.Call, resolved: str | None) -> bool:
-        if self.relative_path != _HOST_PATH or self.function not in _HOST_EXEC_FUNCTIONS:
+        if self.relative_path not in _HOST_PATHS or self.function not in _HOST_EXEC_FUNCTIONS:
             return False
-        if not _host_contract_ok(self.module):
+        if not _host_contract_ok(self.module, self.relative_path):
             return False
         if resolved == "exec":
             return (
@@ -2748,7 +2828,7 @@ def audit_process_creation(tools_dir: Path) -> tuple[ProcessCreationFinding, ...
                     "sealed_dayzmake_contract_invalid",
                 )
             )
-        if relative == _HOST_PATH and not _host_contract_ok(parsed[module]):
+        if relative in _HOST_PATHS and not _host_contract_ok(parsed[module], relative):
             findings.append(
                 ProcessCreationFinding(
                     relative,
