@@ -107,6 +107,25 @@ class AddonBuilderLogTest(unittest.TestCase):
         self.assertIn("code page", text)
         self.assertIn("Language for non-Unicode programs", text)
 
+    def test_the_code_page_remedy_keeps_the_windows_setting_and_asks_to_restart(self) -> None:
+        report = build_report.addon_builder_report(CIRILIC_LOG, pbo=CIRILIC_REAL)
+        text = build_report.remediation(report)
+        self.assertIn("Language for non-Unicode programs", text)
+        self.assertIn("restart", text)
+        # Both folders of a build live under the user profile: moving the
+        # project would not fix the code page that profile's path needs.
+        self.assertNotIn("move the project", text)
+        self.assertNotIn("ASCII", text)
+
+    def test_the_pbo_copy_remedy_says_what_is_likely_not_what_happened(self) -> None:
+        pbo = "C:\\dev\\cogido\\salida\\Addons\\MyFirstMod.pbo"
+        report = build_report.addon_builder_report(COPIED_LOG, pbo=pbo)
+        text = build_report.remediation(report)
+        self.assertIn("usually because another program has it open", text)
+        self.assertIn("such as a DayZ that is still running with this mod", text)
+        self.assertIn("dayz_test_stop", text)
+        self.assertNotIn("program has it open, usually", text)
+
     def test_a_pack_only_log_of_a_broken_config_is_good(self) -> None:
         log = (
             "[2026-12-25 08:46:24,421] [INFO ]: Packing \"C:\\dev\\rota1\\temp\\myfirstmod\"...\n"

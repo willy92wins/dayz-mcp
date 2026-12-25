@@ -325,13 +325,13 @@ def remediation(report: BuildReport) -> str:
             f'AddonBuilder could not write "{report.pbo}" in its place: it cannot use '
             "a folder whose name has letters outside the code page of this Windows. "
             'Set "Language for non-Unicode programs" to a language with those letters, '
-            "or move the project to a path with plain ASCII letters, and repeat the call"
+            "restart Windows and repeat the call"
         )
     elif report.cause == CAUSE_PBO_COPY_LOCKED:
         return (
-            f'the packed file "{report.pbo}" could not be written in its place: another '
-            "program has it open, usually a DayZ that still runs with this mod. Stop "
-            "that run (dayz_test_stop) and repeat the call"
+            f'the packed file "{report.pbo}" could not be written in its place: usually '
+            "because another program has it open, such as a DayZ that is still running "
+            "with this mod: stop that run (dayz_test_stop) and repeat the call"
         )
     elif report.cause == CAUSE_ADDON_BUILDER_MISSING:
         if report.errors:
