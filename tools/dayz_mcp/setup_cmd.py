@@ -1614,8 +1614,11 @@ def _policy_missing_diag(policy: Mapping[str, object]) -> str | None:
 
 def _policy_game_missing_remedy(policy_path: str) -> str:
     quoted = subprocess.list2cmdline([policy_path])
-    moved = subprocess.list2cmdline([policy_path + _PREVIOUS_POLICY_SUFFIX])
-    return f"move {quoted} {moved} && dayz-mcp setup --json"
+    return (
+        f"the launcher policy names a DayZDiag_x64.exe that is not there; "
+        f"rename {quoted} to a free name that does not exist yet, then run "
+        f"dayz-mcp setup --json"
+    )
 
 
 def _daemon_game_path(

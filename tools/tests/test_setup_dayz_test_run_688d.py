@@ -2137,6 +2137,8 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertIsInstance(remedy, str)
         self.assertIn(str(self.policy_path()), remedy)
         self.assertIn("dayz-mcp setup --json", remedy)
+        self.assertNotIn("&&", remedy)
+        self.assertNotIn(".previous", remedy)
         self.assertIn(remedy, obj["next_steps"])
         self.assertEqual(self.policy_path().read_bytes(), before)
         self.assertEqual(self.install_calls, installs_before)
