@@ -141,28 +141,6 @@ def _setup_remedy() -> str:
     return _SETUP_COMMAND + command_instance_selector(current_instance_token())
 
 
-def _config_embedded_remedy(platform: str, registration: _Registration) -> str:
-    setup = _setup_remedy()
-    if not (registration.embedded or registration.daemon):
-        return (
-            f"The {platform} dayz-mcp registration has no --client "
-            f"entry or embeds the server. Run {setup} to rewrite it for {platform}."
-        )
-    from dayz_mcp.instance_context import registration_name
-
-    server_name = registration_name(current_instance_token())
-    remove = (
-        f"claude mcp remove -s user {server_name}"
-        if platform == "claude"
-        else f"codex mcp remove {server_name}"
-    )
-    return (
-        f"The {platform} dayz-mcp registration embeds the server. Remove it "
-        f"first with {remove}; setup does not drop those options on its own. "
-        f"Then run {setup} to rewrite it for {platform}."
-    )
-
-
 CommandSource = Callable[[], tuple[int, str]]
 ListenerSource = Callable[[int], int | None]
 ProcessArgvSource = Callable[[int], list[str] | None]
@@ -1992,7 +1970,11 @@ def _diagnose(
                 _finding(
                     "CONFIG_EMBEDDED",
                     platform=platform,
-                    remedy=_config_embedded_remedy(platform, registration),
+                    remedy=(
+                        f"The {platform} dayz-mcp registration has no --client "
+                        f"entry or embeds the server. Run {_setup_remedy()} to "
+                        f"rewrite it for {platform}."
+                    ),
                 )
             )
         if registration.platform != platform:
