@@ -200,6 +200,10 @@ def _drive_start(text: str, end: int, floor: int) -> int | None:
     """Where the drive-lettered path that ends at ``end`` begins, if it does."""
     for index in range(end - 2, floor - 1, -1):
         letter = text[index]
+        # A path never crosses a line break or a quote: nothing before it can
+        # be its start, and the walk back stops there instead of the floor.
+        if letter in "\r\n\"'":
+            return None
         if (
             ("A" <= letter <= "Z" or "a" <= letter <= "z")
             and text[index + 1] == ":"
@@ -210,8 +214,7 @@ def _drive_start(text: str, end: int, floor: int) -> int | None:
                 or not (text[index - 1].isalnum() or text[index - 1] == "_")
             )
         ):
-            if not any(char in text[index:end] for char in "\r\n\"'"):
-                return index
+            return index
     return None
 
 

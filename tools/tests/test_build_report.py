@@ -669,6 +669,47 @@ class StagedSourceTest(unittest.TestCase):
         self.assertNotIn("dayz-mcp-build-", build_report.remediation(report))
 
 
+class DriveStartCostTest(unittest.TestCase):
+    """A log that names the staged folder without its drive stays linear."""
+
+    STAGED = (
+        "C:\\Users\\me\\AppData\\Local\\Temp\\dayz-mcp-native-abc"
+        "\\dayz-mcp-build-17gvki_c\\MyMod"
+    )
+    PROJECT = "C:\\dev\\projects\\MyMod"
+
+    @staticmethod
+    def _log(size: int) -> str:
+        filler = 'see "C:\\dev\\M\\f.pdb"\n'
+        hit = "no drive here: dayz-mcp-build-17gvki_c\\MyMod\\config.cpp\n"
+        per = size // 5
+        parts: list[str] = []
+        total = 0
+        for _ in range(5):
+            count = (per - len(hit)) // len(filler)
+            parts.append(filler * count)
+            parts.append(hit)
+            total += len(filler) * count + len(hit)
+        parts.append(filler * ((size - total) // len(filler) + 1))
+        return "".join(parts)
+
+    def test_a_megabyte_log_with_five_occurrences_without_a_drive_letter(self) -> None:
+        text = self._log(1_048_576)
+        self.assertGreaterEqual(len(text), 1_048_576)
+        self.assertEqual(text.count("dayz-mcp-build-17gvki_c\\MyMod"), 5)
+        started = time.monotonic()
+        report = build_report.addon_builder_report(
+            text.encode("utf-8"),
+            pbo=PBO,
+            staged_source=self.STAGED,
+            source=self.PROJECT,
+        )
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 3.0, elapsed)
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(report.errors, ('see "C:\\dev\\M\\f.pdb"',) * build_report.MAX_TAIL_LINES)
+
+
 class SourceFolderNameTest(unittest.TestCase):
     """AddonBuilder names the .pbo after the source folder, not the mod."""
 
