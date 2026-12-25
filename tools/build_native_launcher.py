@@ -55,12 +55,15 @@ SPECIAL_BUNDLE_FILES = frozenset(
         "reproducibility.json",
     }
 )
-# Direct-copy selection for AddonBuilder -include. Binarizable inputs (*.p3d,
-# config.cpp, model.cfg) stay out so Binarize/CfgConvert still see them.
+# Direct-copy selection for AddonBuilder -include: the kinds DayZ reads from a
+# PBO as they are. Out stay what Binarize converts (*.p3d, config.cpp, model.cfg,
+# *.wrp, *.rtm) and what is only a source (*.png, *.tga, *.psd, *.hpp, *.h, *.txa, *.meta).
 # ASCII, no BOM, one trailing LF. The sealed launcher pins these exact bytes.
 ADDONBUILDER_INCLUDE_NAME = "addonbuilder-include.lst"
 ADDONBUILDER_INCLUDE_BYTES = (
-    b"*.c;*.layout;*.imageset;*.xml;*.csv;*.paa;*.rvmat;*.json;*.ogg;*.wav;*.wss;*.edds;*.bisurf;*.ptc;*.emat\n"
+    b"*.c;*.layout;*.imageset;*.xml;*.csv;*.paa;*.rvmat;*.json;*.ogg;*.wav;*.wss;*.edds;*.bisurf;*.ptc;*.emat;"
+    b"*.pac;*.styles;*.fnt;*.html;*.txt;*.anm;*.asi;*.agr;*.agf;*.ast;*.asy;*.aw;*.ae;*.ragdoll;*.xob;*.seq;"
+    b"*.nm;*.map\n"
 )
 _FINGERPRINT_KEYS = frozenset(
     {

@@ -29,7 +29,9 @@ namespace {
 
 constexpr DWORD kMaxFrameBytes = 65536;
 constexpr char kAddonBuilderIncludeList[] =
-    "*.c;*.layout;*.imageset;*.xml;*.csv;*.paa;*.rvmat;*.json;*.ogg;*.wav;*.wss;*.edds;*.bisurf;*.ptc;*.emat\n";
+    "*.c;*.layout;*.imageset;*.xml;*.csv;*.paa;*.rvmat;*.json;*.ogg;*.wav;*.wss;*.edds;*.bisurf;*.ptc;*.emat;"
+    "*.pac;*.styles;*.fnt;*.html;*.txt;*.anm;*.asi;*.agr;*.agf;*.ast;*.asy;*.aw;*.ae;*.ragdoll;*.xob;*.seq;"
+    "*.nm;*.map\n";
 constexpr DWORD kAddonBuilderIncludeBytes = sizeof(kAddonBuilderIncludeList) - 1;
 constexpr DWORD kPboPrefixMaxBytes = 512;
 constexpr BYTE kBrokerVersion = 1;
@@ -395,10 +397,10 @@ bool IncludeListPath(const wchar_t* path) {
 
 bool IncludeListBytes(HANDLE file) {
     LARGE_INTEGER size{};
-    BYTE buffer[160]{};
+    BYTE buffer[256]{};
+    static_assert(kAddonBuilderIncludeBytes < sizeof(buffer), "include list must fit the compare buffer");
     DWORD read = 0;
     if (!GetFileSizeEx(file, &size) || size.QuadPart != kAddonBuilderIncludeBytes ||
-        kAddonBuilderIncludeBytes >= sizeof(buffer) ||
         !ReadFile(file, buffer, kAddonBuilderIncludeBytes, &read, nullptr) ||
         read != kAddonBuilderIncludeBytes) {
         return false;

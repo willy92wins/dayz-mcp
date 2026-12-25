@@ -12,6 +12,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import unittest
@@ -34,6 +35,13 @@ INCLUDE = build_native_launcher.ADDONBUILDER_INCLUDE_BYTES
 PATTERNS = (
     "*.c", "*.layout", "*.imageset", "*.xml", "*.csv", "*.paa", "*.rvmat", "*.json",
     "*.ogg", "*.wav", "*.wss", "*.edds", "*.bisurf", "*.ptc", "*.emat",
+    "*.pac", "*.styles", "*.fnt", "*.html", "*.txt", "*.anm", "*.asi", "*.agr",
+    "*.agf", "*.ast", "*.asy", "*.aw", "*.ae", "*.ragdoll", "*.xob", "*.seq",
+    "*.nm", "*.map",
+)
+BINARIZABLE_OR_SOURCE = (
+    b"*.p3d", b"config.cpp", b"model.cfg",
+    b"*.wrp", b"*.rtm", b"*.png", b"*.tga", b"*.hpp",
 )
 MANIFEST = b'{"format_version":1}\n'
 ADDON = r"C:\DayZ Tools\Bin\AddonBuilder\AddonBuilder.exe"
@@ -181,11 +189,24 @@ class IncludeListBytesTest(unittest.TestCase):
                 self.assertNotIn(pattern.encode("ascii"), mutated.split(b";"))
 
     def test_binarizable_patterns_are_outside_the_direct_copy_list(self) -> None:
-        for extra in (b"*.p3d", b"config.cpp", b"model.cfg"):
+        for extra in BINARIZABLE_OR_SOURCE:
             with self.subTest(extra=extra):
                 mutated = INCLUDE[:-1] + b";" + extra + b"\n"
                 self.assertNotEqual(mutated, INCLUDE)
                 self.assertNotIn(extra, INCLUDE)
+
+    def test_launcher_literal_is_the_same_bytes(self) -> None:
+        source = LAUNCHER.read_text(encoding="utf-8")
+        match = re.search(
+            r'constexpr char kAddonBuilderIncludeList\[\]\s*=\s*((?:"(?:[^"\\]|\\.)*"\s*)+);',
+            source,
+        )
+        self.assertIsNotNone(match)
+        if match is None:
+            self.fail("kAddonBuilderIncludeList literal is missing")
+        parts = re.findall(r'"((?:[^"\\]|\\.)*)"', match.group(1))
+        literal = b"".join(part.encode("ascii") for part in parts).replace(b"\\n", b"\n")
+        self.assertEqual(literal, INCLUDE)
 
     def test_include_is_written_before_the_manifest(self) -> None:
         source = (TOOLS / "build_native_launcher.py").read_text(encoding="utf-8")
