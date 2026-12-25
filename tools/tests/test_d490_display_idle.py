@@ -506,6 +506,25 @@ class LidReadTest(unittest.TestCase):
         self.assertIsNone(result.lid_closed)
         self.assertEqual(host.unregistered, [0x55])
 
+    def test_a_notification_of_another_kind_does_not_answer(self) -> None:
+        host = _LidHost(lid_present=1)
+
+        def on_register(_guid, _flags, recipient, handle_ref):
+            handle_ref._obj.value = 0x56
+            parameters = recipient._obj
+            buffer = _power_broadcast(LIDSWITCH_STATE_CHANGE, 0)
+            parameters.Callback(
+                None,
+                PBT_POWERSETTINGCHANGE - 1,
+                ctypes.cast(buffer, ctypes.c_void_p),
+            )
+
+        host.on_register = on_register
+        with patch.object(mcp_capture, "LID_STATE_WAIT_S", 0.05):
+            result = self.read(host)
+        self.assertIsNone(result.lid_closed)
+        self.assertEqual(host.unregistered, [0x56])
+
     def test_a_failed_lid_read_is_none_and_keeps_the_other_two(self) -> None:
         for label, setup, unregistered in (
             ("no capabilities", lambda host: setattr(host.powrprof.GetPwrCapabilities, "answer", 0), 0),

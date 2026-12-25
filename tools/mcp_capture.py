@@ -1274,12 +1274,12 @@ GUID_VIDEO_POWERDOWN_TIMEOUT = "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e"
 # minutes and every capture read frame_client_all_black.
 GUID_LIDSWITCH_STATE_CHANGE = "ba3e0f4d-b817-4094-a2d1-d56379e6a0f3"
 DEVICE_NOTIFY_CALLBACK = 2
+PBT_POWERSETTINGCHANGE = 0x8013
 # The registration answers at once, from another thread.
 LID_STATE_WAIT_S = 1.0
 LID_CLOSED_CAPTURE_TEXT = (
-    "The lid of this PC is closed and no other display is on, so the client "
-    "window draws nothing; open the lid or connect another display, then "
-    "capture again."
+    "The lid of this PC is closed, so the client window may draw nothing; "
+    "open the lid or connect another display, then capture again."
 )
 
 
@@ -1494,9 +1494,9 @@ def _read_lid_closed() -> bool | None:
         closed: list[bool] = []
         reported = threading.Event()
 
-        def _on_setting(_context, _kind, setting):
+        def _on_setting(_context, kind, setting):
             try:
-                if not setting:
+                if kind != PBT_POWERSETTINGCHANGE or not setting:
                     return 0
                 broadcast = ctypes.cast(
                     setting, ctypes.POINTER(_PowerBroadcastSetting)
