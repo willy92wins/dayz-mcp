@@ -3254,6 +3254,65 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(len(self.install_calls), 1)
 
     @slow_test
+    def test_missing_folder_in_policy_reports_the_project_and_remedy(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        code, second, _text = self.run_setup(self.policy_args("SecondMod", self.source_two))
+        self.assertEqual(code, 0, second)
+        extra_root = self.base / "ExtraRootMissing"
+        extra_root.mkdir()
+        extra_missions = self.base / "ExtraMissionsMissing"
+        extra_missions.mkdir()
+
+        def change(document: dict[str, object]) -> None:
+            second_project = document["projects"][1]
+            second_project["mod_roots"].append(
+                {"path": str(extra_root), "allow_root_junction": False}
+            )
+            second_project["mission_roots"].append(
+                {"path": str(extra_missions), "allow_root_junction": False}
+            )
+
+        self.edit_policy(change)
+        dev_root = self.user_base / "dayz-test-dev" / "SecondMod"
+        cases = (
+            ("default_source", self.source_two, None),
+            ("dev_root", dev_root, None),
+            ("mod_roots", extra_root, None),
+            ("mission_roots", extra_missions, None),
+        )
+        for kind, folder, _unused in cases:
+            with self.subTest(kind=kind):
+                backup = self.base / ("Backup" + kind)
+                shutil.move(str(folder), str(backup))
+                installs = len(self.install_calls)
+                code, payload, _text = self.run_setup([])
+                self.assertEqual(code, 0, payload)
+                obj = payload["dayz_test_run"]
+                self.assertEqual(obj["policy"]["state"], "existing")
+                self.assertFalse(obj["ready"])
+                launcher = obj["launcher"]
+                self.assertFalse(launcher["ok"])
+                self.assertEqual(launcher["error"], "python_launcher_folder_missing")
+                remedy = launcher["remedy"]
+                self.assertIsInstance(remedy, str)
+                self.assertIn("SecondMod", remedy)
+                self.assertIn(str(folder), remedy)
+                self.assertIn(str(self.policy_path()), remedy)
+                self.assertIn("put the folder back", remedy)
+                self.assertIn("take that project out", remedy)
+                self.assertIn("dayz-mcp setup --json", remedy)
+                self.assertEqual(len(self.install_calls), installs)
+                shutil.move(str(backup), str(folder))
+                code, payload, _text = self.run_setup([])
+                self.assertEqual(code, 0, payload)
+                obj = payload["dayz_test_run"]
+                self.assertTrue(obj["ready"], obj)
+                self.assertTrue(obj["launcher"]["ok"])
+                self.assertNotIn("error", obj["launcher"])
+
+    @slow_test
     def test_registry_present_answers_and_writes_as_before(self) -> None:
         self.install_prerequisites()
         self.launcher_registry.parent.mkdir(parents=True, exist_ok=True)

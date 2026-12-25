@@ -1125,6 +1125,7 @@ _PYTHON_LAUNCHER_NOT_VERIFIED = "python_launcher_not_verified"
 _PYTHON_LAUNCHER_NOT_INSTALLED = "python_launcher_not_installed"
 _PYTHON_LAUNCHER_INSTALL_ERROR = "python_launcher_install_failed"
 _PYTHON_LAUNCHER_GAME_MISSING = "python_launcher_game_missing"
+_PYTHON_LAUNCHER_FOLDER_MISSING = "python_launcher_folder_missing"
 _MODS_BRIDGE_FOLDER_REMEDY = (
     "the @DayZ_MCP link in the mods folder is a real folder, not the junction "
     "setup creates; move that folder elsewhere, then run dayz-mcp setup --json again"
@@ -1646,6 +1647,58 @@ def _policy_game_missing_remedy(policy_path: str) -> str:
         f"the launcher policy names a DayZDiag_x64.exe that is not there; "
         f"rename {quoted} to a free name that does not exist yet, then run "
         f"dayz-mcp setup --json"
+    )
+
+
+def _policy_missing_folder(policy: Mapping[str, object]) -> tuple[str, str] | None:
+    """First (project, folder) the policy opens that is not on disk, or None."""
+    path_value = policy.get("path")
+    if not isinstance(path_value, str) or not path_value:
+        return None
+    try:
+        raw = Path(path_value).read_bytes()
+    except OSError:
+        return None
+    document = _load_policy_document(raw)
+    if not isinstance(document, dict):
+        return None
+    projects = document.get("projects")
+    if not isinstance(projects, list):
+        return None
+    for project in projects:
+        if not isinstance(project, dict):
+            continue
+        mod = project.get("mod")
+        project_name = mod if isinstance(mod, str) else ""
+        candidates: list[object] = []
+        for key in ("default_source", "dev_root"):
+            root = project.get(key)
+            if isinstance(root, dict):
+                candidates.append(root.get("path"))
+        for key in ("mod_roots", "mission_roots"):
+            roots = project.get(key)
+            if isinstance(roots, list):
+                for entry in roots:
+                    if isinstance(entry, dict):
+                        candidates.append(entry.get("path"))
+        for candidate in candidates:
+            if (
+                isinstance(candidate, str)
+                and candidate
+                and not os.path.exists(candidate)
+            ):
+                return project_name, candidate
+    return None
+
+
+def _policy_folder_missing_remedy(
+    policy_path: str, project: str, folder: str
+) -> str:
+    quoted = subprocess.list2cmdline([policy_path])
+    return (
+        f"the launcher policy project {project} names a folder that is not "
+        f"there: {folder}; put the folder back, or take that project out of "
+        f"{quoted}, then run dayz-mcp setup --json again"
     )
 
 
@@ -3970,11 +4023,18 @@ def _python_launcher_dayz_test_run_report(
         policy.get("path"), str
     )
     policy_missing_game: str | None = None
+    policy_missing_folder: tuple[str, str] | None = None
     if policy_installed:
         policy_missing_game = _policy_missing_diag(policy)
+        if policy_missing_game is None:
+            policy_missing_folder = _policy_missing_folder(policy)
     install_result: object = None
     install_error: str | None = None
-    if policy_installed and policy_missing_game is None:
+    if (
+        policy_installed
+        and policy_missing_game is None
+        and policy_missing_folder is None
+    ):
         try:
             install_result = windows_launcher.install(Path(str(policy["path"])))
         except Exception:  # noqa: BLE001 - a launcher failure never changes ok
@@ -3983,7 +4043,12 @@ def _python_launcher_dayz_test_run_report(
     # launcher probe gets a fresh probe_timeout_s budget of its own.
     launcher_value: object = None
     launcher_error: str | None = None
-    if policy_installed and install_error is None and policy_missing_game is None:
+    if (
+        policy_installed
+        and install_error is None
+        and policy_missing_game is None
+        and policy_missing_folder is None
+    ):
         launcher_value, launcher_error = _probe_with_deadline(
             launcher_probe, time.monotonic() + max(0.0, probe_timeout_s)
         )
@@ -3993,6 +4058,7 @@ def _python_launcher_dayz_test_run_report(
         and install_error is None
         and policy_installed
         and policy_missing_game is None
+        and policy_missing_folder is None
     )
     projects: list[str] = []
     if launcher_ok and isinstance(install_result, dict):
@@ -4009,6 +4075,12 @@ def _python_launcher_dayz_test_run_report(
             launcher_entry["error"] = _PYTHON_LAUNCHER_GAME_MISSING
             launcher_entry["remedy"] = _policy_game_missing_remedy(
                 str(policy["path"])
+            )
+        elif policy_missing_folder is not None:
+            project_name, folder = policy_missing_folder
+            launcher_entry["error"] = _PYTHON_LAUNCHER_FOLDER_MISSING
+            launcher_entry["remedy"] = _policy_folder_missing_remedy(
+                str(policy["path"]), project_name, folder
             )
         elif not policy_installed:
             launcher_entry["error"] = _PYTHON_LAUNCHER_NOT_INSTALLED
