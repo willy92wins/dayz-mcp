@@ -602,6 +602,37 @@ def _bundle_game_directories(bundle: VerifiedWindowsBundle) -> tuple[str, ...]:
     return tuple(directories)
 
 
+def _bundle_default_sources(bundle: VerifiedWindowsBundle) -> dict[str, str]:
+    """Each project's ``default_source``, by mod, from the bundle's sealed policies."""
+    sources: dict[str, str] = {}
+    for sealed in getattr(bundle, "sealed_policies", ()) or ():
+        policy = getattr(sealed, "policy", None)
+        mod = getattr(policy, "mod", None)
+        default_source = getattr(policy, "default_source", None)
+        if (
+            isinstance(mod, str)
+            and mod
+            and isinstance(default_source, str)
+            and default_source
+        ):
+            sources[mod.casefold()] = default_source
+    return sources
+
+
+def _source_is_subfolder(source: str, default_source: str | None) -> bool:
+    """True when ``source`` is a folder inside the project's own, not the project's."""
+    if not default_source:
+        return False
+    try:
+        inner = ntpath.normcase(ntpath.normpath(source))
+        root = ntpath.normcase(ntpath.normpath(default_source))
+        if inner == root:
+            return False
+        return ntpath.commonpath((inner, root)) == root
+    except (TypeError, ValueError):
+        return False
+
+
 def _pbo_snapshot(path: Path, *, allow_missing: bool) -> dict[str, object] | None:
     """CapturePboSnapshot: identity, times, size and hash of a regular file."""
     try:
@@ -712,6 +743,19 @@ def _snapshot_failure_report(
     pbo: Path, secrets: tuple[str, ...]
 ) -> build_report.BuildReport:
     """Why an existing packed file cannot be taken as the snapshot of a build."""
+    failure: OSError | None = None
+    try:
+        info = os.lstat(pbo)
+    except OSError as error:
+        failure = error
+    else:
+        state = _pbo_file_state(info)
+        if state is not None:
+            return build_report.packer_not_run_report(
+                f'the packed file "{pbo}" {state}: delete it and repeat the call',
+                secrets=secrets,
+            )
+    # Opening comes after the state: a folder in its place opens as error 5.
     error = _pbo_open_winerror(pbo)
     if error in _SHARING_VIOLATION_CODES:
         return build_report.pbo_copy_locked_report(
@@ -722,25 +766,17 @@ def _snapshot_failure_report(
         )
     if error is not None:
         reason = "access is denied" if error == 5 else "it cannot be opened"
-        return build_report.packer_failed_report(
+        return build_report.packer_not_run_report(
             f'the packed file "{pbo}" could not be read: {reason} '
             f"(Windows error {error})",
             secrets=secrets,
         )
-    try:
-        info = os.lstat(pbo)
-    except OSError as failure:
-        return build_report.packer_failed_report(
+    if failure is not None:
+        return build_report.packer_not_run_report(
             f'the packed file "{pbo}" could not be checked: {failure}',
             secrets=secrets,
         )
-    state = _pbo_file_state(info)
-    if state is not None:
-        return build_report.packer_failed_report(
-            f'the packed file "{pbo}" {state}: delete it and repeat the call',
-            secrets=secrets,
-        )
-    return build_report.packer_failed_report(
+    return build_report.packer_not_run_report(
         f'the packed file "{pbo}" changed while the build was reading it: '
         "repeat the call",
         secrets=secrets,
@@ -801,7 +837,7 @@ def _broker_build_failure(
     """The one answer for a build that raised: its block, then the failure."""
     report = getattr(failure, "report", None)
     if not isinstance(report, build_report.BuildReport):
-        report = build_report.packer_failed_report(
+        report = build_report.packer_not_run_report(
             f"AddonBuilder could not be started: {_failure_detail(failure)}",
             secrets=secrets,
         )
@@ -837,6 +873,7 @@ def _run_addon_builder(
     secrets: tuple[str, ...] = (),
     game_directories: tuple[str, ...] = (),
     project_source: str | None = None,
+    project_default_sources: dict[str, str] | None = None,
 ) -> bytes:
     try:
         exe = _find_addon_builder(game_directories=game_directories)
@@ -858,12 +895,17 @@ def _run_addon_builder(
         folder = ntpath.basename(request.source.rstrip("\\/"))
         if folder.casefold() != request.prefix.casefold():
             if output_sink is not None:
+                shown = project_source or request.source
+                default_source = (project_default_sources or {}).get(
+                    request.prefix.casefold()
+                )
                 output_sink(
                     "stderr",
                     build_report.encode(
                         build_report.source_folder_name_report(
-                            project_source or request.source,
+                            shown,
                             request.prefix,
+                            subfolder=_source_is_subfolder(shown, default_source),
                             secrets=secrets,
                         )
                     ),
@@ -884,7 +926,7 @@ def _run_addon_builder(
             stream = open(log_path, "wb")
         except OSError as failure:
             raise _BuildReportedFailure(
-                build_report.packer_failed_report(
+                build_report.packer_not_run_report(
                     f"AddonBuilder could not be started: {failure}", secrets=secrets
                 )
             ) from failure
@@ -904,7 +946,7 @@ def _run_addon_builder(
                 )
             except Exception as failure:
                 raise _BuildReportedFailure(
-                    build_report.packer_failed_report(
+                    build_report.packer_not_run_report(
                         f"AddonBuilder could not be started: {failure}", secrets=secrets
                     )
                 ) from failure
@@ -914,7 +956,7 @@ def _run_addon_builder(
                     job = _start_child(child, active_process_limit=None)
                 except NativeLauncherBackendError as failure:
                     raise _BuildReportedFailure(
-                        build_report.packer_failed_report(
+                        build_report.packer_not_run_report(
                             f"AddonBuilder could not be started: "
                             f"{failure.code or failure}",
                             secrets=secrets,
@@ -992,6 +1034,7 @@ def _supervise_in_temp(
         if key in ("DAYZ_MCP_LEASE_TOKEN", "DAYZ_MCP_CLIENT_ID_JSON") and value
     )
     project_source = _request_source(canonical_request)
+    project_default_sources = _bundle_default_sources(bundle)
     cancel_read, cancel_write = os.pipe()
     worker: subprocess.Popen[bytes] | None = None
     job: ChildJob | None = None
@@ -1104,6 +1147,7 @@ def _supervise_in_temp(
                                 secrets=build_secrets,
                                 game_directories=_bundle_game_directories(bundle),
                                 project_source=project_source,
+                                project_default_sources=project_default_sources,
                             )
                     except Exception as failure:
                         if prepared is not None:

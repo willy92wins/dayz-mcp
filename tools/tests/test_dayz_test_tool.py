@@ -1291,6 +1291,12 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                 ),
                 ("named no error", "last lines", "build_errors"),
             ),
+            "packer_not_run": (
+                build_report.packer_not_run_report(
+                    "AddonBuilder could not be started: boom"
+                ),
+                ("the packer did not run", "reason is in build_errors", "repeat the call"),
+            ),
             "folder_name": (
                 build_report.source_folder_name_report(
                     r"C:\Users\me\Mis mods\mi-mod de prueba", "OtroMod"

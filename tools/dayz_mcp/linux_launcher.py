@@ -741,7 +741,7 @@ def run_addon_builder_holding_byte1(
                 output_sink(
                     "stderr",
                     build_report.encode(
-                        build_report.packer_failed_report(
+                        build_report.packer_not_run_report(
                             f"dayzmake could not finish the build: {detail}",
                             secrets=secrets,
                         )

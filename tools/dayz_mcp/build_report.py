@@ -18,6 +18,11 @@ had finished but the ``.pbo`` did not change.  ``cause`` names what the log
 itself shows, and ``remediation`` is the sentence the tool publishes for it.
 One cause has no log: ``source_folder_name`` is decided by the relay before
 the packer starts, and its ``errors`` are the source folder and the mod's name.
+When the call's source is a folder inside the project's own, not the project's,
+the cause is ``source_subfolder_name``: the subfolder is renamed and the call
+passes its new path as ``source``, with no setup run.  A build whose packer
+never started, or whose .pbo could not be looked at, is ``packer_not_run``:
+its ``errors`` carry the reason and it has no log either.
 """
 
 from __future__ import annotations
@@ -40,22 +45,26 @@ MAX_DEADLINE_S = 1e9
 
 CAUSE_SOURCE_ERROR = "source_error"
 CAUSE_SOURCE_FOLDER_NAME = "source_folder_name"
+CAUSE_SOURCE_SUBFOLDER_NAME = "source_subfolder_name"
 CAUSE_PBO_COPY_CODEPAGE = "pbo_copy_codepage"
 CAUSE_PBO_COPY_LOCKED = "pbo_copy_locked"
 CAUSE_ADDON_BUILDER_MISSING = "addon_builder_missing"
 CAUSE_DAYZMAKE_REFUSED = "dayzmake_refused"
 CAUSE_BUILD_TIMEOUT = "build_timeout"
 CAUSE_PACKER_FAILED = "packer_failed"
+CAUSE_PACKER_NOT_RUN = "packer_not_run"
 CAUSES = frozenset(
     {
         CAUSE_SOURCE_ERROR,
         CAUSE_SOURCE_FOLDER_NAME,
+        CAUSE_SOURCE_SUBFOLDER_NAME,
         CAUSE_PBO_COPY_CODEPAGE,
         CAUSE_PBO_COPY_LOCKED,
         CAUSE_ADDON_BUILDER_MISSING,
         CAUSE_DAYZMAKE_REFUSED,
         CAUSE_BUILD_TIMEOUT,
         CAUSE_PACKER_FAILED,
+        CAUSE_PACKER_NOT_RUN,
     }
 )
 
@@ -69,6 +78,10 @@ PACKER_FAILED_EMPTY_REMEDIATION = (
 PACKER_FAILED_BUILD_SUCCESSFUL_REMEDIATION = (
     "AddonBuilder said it had finished, but the .pbo did not change: the last "
     "lines of its log are in build_errors. Repeat the call with clean=true"
+)
+PACKER_NOT_RUN_REMEDIATION = (
+    "the packer did not run: the reason is in build_errors. Correct it and "
+    "repeat the call"
 )
 REDACTED = "[REDACTED]"
 _BLOCK_KEYS = frozenset({"cause", "deadline_s", "errors", "pbo"})
@@ -156,7 +169,7 @@ def _low_priority(message: str) -> bool:
 
 
 def _looks_like_file(path: str) -> bool:
-    return re.search(r"\.[A-Za-z0-9]{1,8}$", path) is not None
+    return _NAMED_EXTENSION.search(path) is not None
 
 
 _WRAPPER_PREFIX = re.compile(r"^.*(?:<format>|!>\s*)")
@@ -195,6 +208,10 @@ def _drive_start(text: str, end: int, floor: int) -> int | None:
     """Where the drive-lettered path that ends at ``end`` begins, if it does."""
     for index in range(end - 2, floor - 1, -1):
         letter = text[index]
+        # A path never crosses a line break or a quote: nothing before it can
+        # be its start, and the walk back stops there instead of the floor.
+        if letter in "\r\n\"'":
+            return None
         if (
             ("A" <= letter <= "Z" or "a" <= letter <= "z")
             and text[index + 1] == ":"
@@ -205,8 +222,7 @@ def _drive_start(text: str, end: int, floor: int) -> int | None:
                 or not (text[index - 1].isalnum() or text[index - 1] == "_")
             )
         ):
-            if not any(char in text[index:end] for char in "\r\n\"'"):
-                return index
+            return index
     return None
 
 
@@ -356,6 +372,13 @@ def _encoded_deadline(value: object) -> float | None:
 # ---------------------------------------------------------------- reports
 
 
+def packer_not_run_report(text: str, *, secrets: object = ()) -> BuildReport:
+    """The packer never started: its reason is the one line kept in errors."""
+    hidden = _secret_list(secrets)
+    line = _clean(_redact(text, hidden))[:MAX_LINE_CHARS].strip()
+    return BuildReport(cause=CAUSE_PACKER_NOT_RUN, errors=(line,) if line else ())
+
+
 def packer_failed_report(text: str, *, secrets: object = ()) -> BuildReport:
     """``packer_failed`` with the one line that says what happened."""
     hidden = _secret_list(secrets)
@@ -377,16 +400,21 @@ def pbo_copy_locked_report(
 
 
 def source_folder_name_report(
-    folder: str, mod: str, *, secrets: object = ()
+    folder: str, mod: str, *, subfolder: bool = False, secrets: object = ()
 ) -> BuildReport:
-    """AddonBuilder would name the .pbo after the source folder, not the mod."""
+    """AddonBuilder would name the .pbo after the source folder, not the mod.
+
+    ``subfolder`` is the call whose ``source`` is a folder inside the project's
+    own: renaming it and passing the new ``source`` is all it takes.
+    """
     hidden = _secret_list(secrets)
     names = [
         _clean(_redact(value, hidden))[:MAX_LINE_CHARS].strip() for value in (folder, mod)
     ]
     if not all(names):
         return BuildReport(cause=CAUSE_PACKER_FAILED)
-    return BuildReport(cause=CAUSE_SOURCE_FOLDER_NAME, errors=tuple(names))
+    cause = CAUSE_SOURCE_SUBFOLDER_NAME if subfolder else CAUSE_SOURCE_FOLDER_NAME
+    return BuildReport(cause=cause, errors=tuple(names))
 
 
 def addon_builder_report(
@@ -411,6 +439,7 @@ def addon_builder_report(
         cause=cause,
         errors=tuple(errors),
         pbo=pbo_field,
+        trim_oldest_first=True,
     )
 
 
@@ -477,15 +506,27 @@ def remediation(report: BuildReport) -> str:
                     f'the build stopped on an error in "{path}" at line {number}: '
                     "correct that file and repeat the call"
                 )
-    elif report.cause == CAUSE_SOURCE_FOLDER_NAME and len(report.errors) >= 2:
+    elif (
+        report.cause in (CAUSE_SOURCE_FOLDER_NAME, CAUSE_SOURCE_SUBFOLDER_NAME)
+        and len(report.errors) >= 2
+    ):
         folder, mod = report.errors[0], report.errors[1]
         parent = ntpath.dirname(folder.rstrip("\\/"))
         new_folder = ntpath.join(parent, mod) if parent else mod
-        return (
+        lead = (
             f'AddonBuilder gives the .pbo the name of the source folder, and "{folder}" '
-            f'is not the name of the mod "{mod}". Rename the folder to "{mod}", run '
-            f'dayz-mcp setup --json --project-mod {mod} --project-source "{new_folder}" '
-            "and repeat the call"
+            f'is not the name of the mod "{mod}". '
+        )
+        if report.cause == CAUSE_SOURCE_SUBFOLDER_NAME:
+            return (
+                lead
+                + f'Rename the subfolder to "{mod}" and repeat the call with '
+                f'source "{new_folder}"'
+            )
+        return (
+            lead
+            + f'Rename the folder to "{mod}", run dayz-mcp setup --json '
+            f'--project-mod {mod} --project-source "{new_folder}" and repeat the call'
         )
     elif report.cause == CAUSE_PBO_COPY_CODEPAGE:
         return (
@@ -515,6 +556,8 @@ def remediation(report: BuildReport) -> str:
         )
     elif report.cause == CAUSE_PACKER_FAILED and not report.errors:
         return PACKER_FAILED_EMPTY_REMEDIATION
+    elif report.cause == CAUSE_PACKER_NOT_RUN:
+        return PACKER_NOT_RUN_REMEDIATION
     elif (
         report.cause == CAUSE_PACKER_FAILED
         and report.errors[-1].endswith("Build Successful")
@@ -540,9 +583,16 @@ def _encodable_cause(
         return cause
     if cause == CAUSE_SOURCE_ERROR and any(file_line(line) for line in errors):
         return cause
-    if cause == CAUSE_SOURCE_FOLDER_NAME and len(errors) == 2 and pbo is None:
+    if (
+        cause in (CAUSE_SOURCE_FOLDER_NAME, CAUSE_SOURCE_SUBFOLDER_NAME)
+        and len(errors) == 2
+        and pbo is None
+    ):
         return cause
-    if cause in (CAUSE_ADDON_BUILDER_MISSING, CAUSE_DAYZMAKE_REFUSED) and errors:
+    if (
+        cause in (CAUSE_ADDON_BUILDER_MISSING, CAUSE_DAYZMAKE_REFUSED, CAUSE_PACKER_NOT_RUN)
+        and errors
+    ):
         return cause
     if cause in (CAUSE_PBO_COPY_CODEPAGE, CAUSE_PBO_COPY_LOCKED) and pbo is not None:
         return cause
@@ -588,7 +638,7 @@ def encode(report: BuildReport) -> bytes:
         block = MARK + canonical_json(value) + b"\n"
         if len(block) <= MAX_BLOCK_BYTES:
             return block
-        if cause == CAUSE_SOURCE_FOLDER_NAME:
+        if cause in (CAUSE_SOURCE_FOLDER_NAME, CAUSE_SOURCE_SUBFOLDER_NAME):
             # Its two names are its whole evidence and always fit the limit.
             raise ValueError("build_report_too_large")
         if _drop_one(
@@ -663,9 +713,14 @@ def _validate(value: dict[str, object]) -> BuildReport | None:
         return None
     if cause == CAUSE_SOURCE_ERROR and not any(file_line(line) for line in errors):
         return None
-    if cause == CAUSE_SOURCE_FOLDER_NAME and (len(errors) != 2 or pbo is not None):
+    if cause in (CAUSE_SOURCE_FOLDER_NAME, CAUSE_SOURCE_SUBFOLDER_NAME) and (
+        len(errors) != 2 or pbo is not None
+    ):
         return None
-    if cause in (CAUSE_ADDON_BUILDER_MISSING, CAUSE_DAYZMAKE_REFUSED) and not errors:
+    if (
+        cause in (CAUSE_ADDON_BUILDER_MISSING, CAUSE_DAYZMAKE_REFUSED, CAUSE_PACKER_NOT_RUN)
+        and not errors
+    ):
         return None
     if cause in (CAUSE_PBO_COPY_CODEPAGE, CAUSE_PBO_COPY_LOCKED) and pbo is None:
         return None

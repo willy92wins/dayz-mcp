@@ -1839,6 +1839,81 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertIn("--project-mod Test", text)
         self.assert_no_leftovers()
 
+    def _bundle_with_default_source(self, mod: str, default_source: Path) -> None:
+        from types import SimpleNamespace
+
+        policy = SimpleNamespace(mod=mod, default_source=str(default_source))
+        self.bundle = windows_launcher.VerifiedWindowsBundle(
+            sealed_policies=(SimpleNamespace(policy=policy),),
+            manifest_sha256="0" * 64,
+            app_sha256="AB" * 32,
+            root=self.bundle_root,
+            host_source=_FAKE_HOST.encode("utf-8"),
+        )
+
+    def test_a_source_subfolder_of_the_project_names_the_subfolder_to_rename(self) -> None:
+        from dayz_mcp import build_report
+
+        mod = "Test"
+        leaf = "mi-mod"
+        self.prepare_addon_build(
+            prefix=mod,
+            leaf=f"ExampleMod/{leaf}",
+            behavior={"pbo": "create", "pbo_name": leaf},
+        )
+        project = self.root / "src" / "ExampleMod"
+        self._bundle_with_default_source(mod, project)
+        request = self.bootstrap({"build": True, "source": str(self.source)})
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False},
+            request=request,
+            frame_overrides={"pack_only": True, "prefix": mod},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        rest, report = build_report.decode(self._stderr_of(outputs))
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_SUBFOLDER_NAME)
+        self.assertEqual(list(report.errors), [str(self.source), mod])
+        text = build_report.remediation(report)
+        self.assertIn(str(self.source), text)
+        self.assertIn(f'Rename the subfolder to "{mod}"', text)
+        self.assertIn(f'source "{project / mod}"', text)
+        self.assertNotIn("dayz-mcp setup", text)
+        self.assert_no_leftovers()
+
+    def test_a_source_that_is_the_projects_own_folder_keeps_the_setup_remedy(self) -> None:
+        from dayz_mcp import build_report
+
+        mod = "Test"
+        self.prepare_addon_build(prefix=mod, leaf="mi-mod")
+        assert self.source is not None
+        self._bundle_with_default_source(mod, self.source)
+        request = self.bootstrap({"build": True, "source": str(self.source)})
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False},
+            request=request,
+            frame_overrides={"pack_only": True, "prefix": mod},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        rest, report = build_report.decode(self._stderr_of(outputs))
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_FOLDER_NAME)
+        self.assertEqual(list(report.errors), [str(self.source), mod])
+        text = build_report.remediation(report)
+        self.assertIn("dayz-mcp setup --json", text)
+        self.assertIn("--project-mod Test", text)
+        self.assert_no_leftovers()
+
     def _hold_pbo_open(self, path: Path, share_mode: int) -> None:
         import ctypes
         from ctypes import wintypes
@@ -1938,13 +2013,15 @@ class WindowsRelayTest(unittest.TestCase):
         rest, report = build_report.decode(self._stderr_of(outputs))
         self.assertEqual(rest, b"")
         assert report is not None
-        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
         self.assertEqual(len(report.errors), 1)
         self.assertIn(str(pbo), report.errors[0])
         self.assertIn("0 bytes", report.errors[0])
         self.assertIn("delete", report.errors[0])
         self.assertIn("repeat", report.errors[0])
-        self.assertTrue(build_report.remediation(report))
+        remedy = build_report.remediation(report)
+        self.assertIn("the packer did not run", remedy)
+        self.assertIn("the reason is in build_errors", remedy)
         self.assert_no_leftovers()
 
     def test_a_pbo_with_another_hard_link_is_named_and_told_to_delete(self) -> None:
@@ -1965,12 +2042,14 @@ class WindowsRelayTest(unittest.TestCase):
         rest, report = build_report.decode(self._stderr_of(outputs))
         self.assertEqual(rest, b"")
         assert report is not None
-        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
         self.assertIn(str(pbo), report.errors[0])
         self.assertIn("2 hard links", report.errors[0])
         self.assertIn("delete", report.errors[0])
         self.assertIn("repeat", report.errors[0])
-        self.assertTrue(build_report.remediation(report))
+        remedy = build_report.remediation(report)
+        self.assertIn("the packer did not run", remedy)
+        self.assertIn("repeat the call", remedy)
         self.assert_no_leftovers()
 
     def test_a_pbo_that_cannot_be_read_says_the_windows_error(self) -> None:
@@ -1978,8 +2057,11 @@ class WindowsRelayTest(unittest.TestCase):
 
         self.prepare_addon_build(behavior={"pbo": "create"})
         pbo = self.target / "Test.pbo"
-        pbo.write_bytes(b"")
-        with patch.object(windows_relay, "_pbo_open_winerror", return_value=5, create=True):
+        pbo.write_bytes(b"EXISTING-PBO")
+        with (
+            patch.object(windows_relay, "_pbo_open_winerror", return_value=5, create=True),
+            patch.object(windows_relay, "_pbo_snapshot", return_value=None),
+        ):
             code, outputs, responses = self._launch_addon_with_output(
                 terminal_body={"ok": False}
             )
@@ -1991,13 +2073,141 @@ class WindowsRelayTest(unittest.TestCase):
         rest, report = build_report.decode(self._stderr_of(outputs))
         self.assertEqual(rest, b"")
         assert report is not None
-        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
         self.assertIn(str(pbo), report.errors[0])
         self.assertIn("could not be read", report.errors[0])
         self.assertIn("access is denied", report.errors[0])
         self.assertIn("Windows error 5", report.errors[0])
-        self.assertNotIn("dayz_test_stop", build_report.remediation(report))
+        remedy = build_report.remediation(report)
+        self.assertIn("the packer did not run", remedy)
+        self.assertIn("the reason is in build_errors", remedy)
+        self.assertNotIn("dayz_test_stop", remedy)
         self.assert_no_leftovers()
+
+    def test_a_folder_named_like_the_pbo_is_not_an_access_denied_file(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "create"})
+        pbo = self.target / "Test.pbo"
+        pbo.mkdir()
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"error": "broker_child_failed", "ok": False}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        rest, report = build_report.decode(self._stderr_of(outputs))
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertEqual(len(report.errors), 1)
+        self.assertIn(str(pbo), report.errors[0])
+        self.assertIn("is not a regular file", report.errors[0])
+        self.assertNotIn("access is denied", report.errors[0])
+        self.assertIn("the packer did not run", build_report.remediation(report))
+        self.assert_no_leftovers()
+
+    def test_a_locked_pbo_that_lstat_cannot_read_is_still_a_locked_pbo(self) -> None:
+        from dayz_mcp import build_report
+
+        pbo = self.root / "Test.pbo"
+        with (
+            patch.object(
+                windows_relay.os, "lstat", side_effect=PermissionError(13, "denied")
+            ),
+            patch.object(windows_relay, "_pbo_open_winerror", return_value=32),
+        ):
+            report = windows_relay._snapshot_failure_report(pbo, ())
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertEqual(report.pbo, str(pbo))
+        self.assertIn("Windows error 32", report.errors[0])
+
+    def test_the_snapshot_failures_that_never_ran_the_packer_carry_its_reason(self) -> None:
+        from dayz_mcp import build_report
+
+        pbo = self.root / "Test.pbo"
+        pbo.write_bytes(b"EXISTING-PBO")
+        report = windows_relay._snapshot_failure_report(pbo, ())
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertIn("changed while the build was reading it", report.errors[0])
+        self.assertEqual(
+            build_report.remediation(report), build_report.PACKER_NOT_RUN_REMEDIATION
+        )
+        with patch.object(
+            windows_relay.os, "lstat", side_effect=PermissionError(13, "denied")
+        ):
+            report = windows_relay._snapshot_failure_report(pbo, ())
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertIn("could not be checked", report.errors[0])
+        self.assertIn("denied", report.errors[0])
+        self.assertIn("the packer did not run", build_report.remediation(report))
+
+    def _direct_addon_request(self) -> windows_relay._AddonRequest:
+        class _Pin:
+            def close(self) -> None:
+                pass
+
+        self.prepare_addon_build(prefix="Test")
+        assert (
+            self.source is not None
+            and self.target is not None
+            and self.build_temp is not None
+        )
+        return windows_relay._AddonRequest(
+            clear=False,
+            pack_only=True,
+            prefix="Test",
+            source=str(self.source),
+            target=str(self.target),
+            temp=str(self.build_temp),
+            namespace="Test",
+            pin=_Pin(),
+        )
+
+    def _assert_packer_not_run_failure(self, request: windows_relay._AddonRequest) -> None:
+        from dayz_mcp import build_report
+
+        with patch.object(
+            windows_relay,
+            "_find_addon_builder",
+            return_value=str(self.root / "AddonBuilder.exe"),
+        ):
+            with self.assertRaises(windows_relay._BuildReportedFailure) as caught:
+                windows_relay._run_addon_builder(
+                    request,
+                    temp=str(self.build_temp),
+                    cancel_signal=threading.Event(),
+                    output_sink=None,
+                )
+        report = caught.exception.report
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertIn("AddonBuilder could not be started", report.errors[0])
+        self.assertIn("the packer did not run", build_report.remediation(report))
+
+    def test_a_build_whose_log_cannot_be_opened_reports_that_the_packer_never_ran(self) -> None:
+        request = self._direct_addon_request()
+        assert self.build_temp is not None
+        (self.build_temp / "addonbuilder.log").mkdir()
+        self._assert_packer_not_run_failure(request)
+
+    def test_a_build_whose_child_cannot_be_started_reports_that_the_packer_never_ran(self) -> None:
+        class _Child:
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        request = self._direct_addon_request()
+        with patch.object(
+            windows_relay, "_spawn_addon_builder", return_value=_Child()
+        ), patch.object(
+            windows_relay,
+            "_start_child",
+            side_effect=native_launcher_backend.NativeLauncherBackendError(
+                "backend_broken"
+            ),
+        ):
+            self._assert_packer_not_run_failure(request)
 
     def test_no_build_failure_from_an_exception_goes_without_a_report(self) -> None:
         from dayz_mcp import build_report
@@ -2058,10 +2268,12 @@ class WindowsRelayTest(unittest.TestCase):
                 self.assertEqual(rest, b"", label)
                 self.assertIsNotNone(report, label)
                 assert report is not None
-                self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED, label)
+                self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN, label)
                 self.assertTrue(report.errors, label)
                 self.assertIn(expected, report.errors[0], label)
-                self.assertTrue(build_report.remediation(report), label)
+                remedy = build_report.remediation(report)
+                self.assertIn("the packer did not run", remedy, label)
+                self.assertIn("the reason is in build_errors", remedy, label)
                 self.assert_no_leftovers()
 
     def test_addon_builder_leaving_the_old_pbo_names_the_pbo_to_stop(self) -> None:

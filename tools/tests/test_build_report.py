@@ -223,6 +223,18 @@ class FileLineFalsePositiveTest(unittest.TestCase):
             ("/work/src/config.cpp", 7),
         )
 
+    def test_a_version_at_the_end_of_the_line_is_not_a_file(self) -> None:
+        self.assertIsNone(build_report.file_line("version 1.30 line 0"))
+        cases = (
+            ("File C:\\dev\\M\\config.cpp, line 3: bad", ("C:\\dev\\M\\config.cpp", 3)),
+            ("at C:\\dev\\M\\scripts\\x.c, line 9", ("C:\\dev\\M\\scripts\\x.c", 9)),
+            ("C:\\dev\\M\\a.p3d, line 2", ("C:\\dev\\M\\a.p3d", 2)),
+            ("C:\\dev\\M\\y.7z, line 1", ("C:\\dev\\M\\y.7z", 1)),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(build_report.file_line(text), expected)
+
     def test_a_version_line_leaves_the_dayzmake_copy_failure_as_a_copy_failure(self) -> None:
         log = (
             b"dayzmake v1.0.0 failed at line 5\n"
@@ -469,6 +481,46 @@ class ProducerBlocksTest(unittest.TestCase):
         self.assertIn("build_errors", text)
 
 
+class PackerNotRunTest(unittest.TestCase):
+    """A failure before the packer starts has no log and says so."""
+
+    def test_the_cause_is_in_the_closed_list(self) -> None:
+        self.assertIn("packer_not_run", build_report.CAUSES)
+        self.assertEqual(build_report.CAUSE_PACKER_NOT_RUN, "packer_not_run")
+
+    def test_the_remedy_says_the_packer_did_not_run_and_build_errors_has_the_reason(self) -> None:
+        text = "AddonBuilder could not be started: boom"
+        report = build_report.packer_not_run_report(text)
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertEqual(list(report.errors), [text])
+        decoded = _decode(build_report.encode(report))
+        self.assertEqual(decoded.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertEqual(decoded.errors, report.errors)
+        remedy = build_report.remediation(decoded)
+        self.assertEqual(remedy, build_report.remediation(report))
+        self.assertIn("the packer did not run", remedy)
+        self.assertIn("the reason is in build_errors", remedy)
+        self.assertIn("repeat the call", remedy)
+        self.assertNotIn("named no error", remedy)
+        self.assertNotIn("last lines", remedy)
+
+    def test_a_packer_not_run_cause_without_its_reason_is_refused(self) -> None:
+        value = {
+            "cause": "packer_not_run",
+            "deadline_s": None,
+            "errors": [],
+            "pbo": None,
+        }
+        block = build_report.MARK + build_report.canonical_json(value) + b"\n"
+        rest, report = build_report.decode(block)
+        self.assertEqual(rest, block)
+        self.assertIsNone(report)
+        empty = build_report.BuildReport(cause=build_report.CAUSE_PACKER_NOT_RUN)
+        decoded = _decode(build_report.encode(empty))
+        self.assertEqual(decoded.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(decoded.errors, ())
+
+
 class PackerFailedLogTailTest(unittest.TestCase):
     """The general cause without errors carries the log's last lines."""
 
@@ -562,6 +614,35 @@ class PackerFailedLogTailTest(unittest.TestCase):
         decoded = _decode(block)
         self.assertEqual(decoded.cause, build_report.CAUSE_PACKER_FAILED)
         self.assertTrue(1 <= len(decoded.errors) <= 3)
+
+    def test_when_three_lines_of_three_byte_letters_do_not_fit_the_oldest_one_goes(self) -> None:
+        header = "[2026-12-25 00:00:00,000] [ERROR]: "
+        lines: list[str] = []
+        for index in range(3):
+            marker = f"_{index}_ "
+            lines.append(
+                header
+                + marker
+                + "中" * (build_report.MAX_LINE_CHARS - len(header) - len(marker))
+            )
+        messages = [line[len(header) :] for line in lines]
+        pbo = "C:\\dev\\" + "中" * 289 + ".pbo"
+        log = (
+            "\n".join(lines)
+            + "\nCopying PBO. [source]=C:\\dev\\M\\temp\\M.pbo, "
+            "[dest]=C:\\dev\\@M\\Addons\\M.pbo\n"
+            "[ERROR]: Build failed\n"
+        ).encode("utf-8")
+        report = build_report.addon_builder_report(log, pbo=pbo)
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertEqual(report.pbo, pbo)
+        self.assertEqual(list(report.errors), messages)
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        decoded = _decode(block)
+        self.assertEqual(decoded.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertIn(messages[-1], decoded.errors)
+        self.assertNotIn(messages[0], decoded.errors)
 
     def test_the_lease_token_and_the_identity_never_reach_the_errors_or_the_pbo(self) -> None:
         lease = "lease-token-for-build-report-tests"
@@ -669,15 +750,61 @@ class StagedSourceTest(unittest.TestCase):
         self.assertNotIn("dayz-mcp-build-", build_report.remediation(report))
 
 
+class DriveStartCostTest(unittest.TestCase):
+    """A log that names the staged folder without its drive stays linear."""
+
+    STAGED = (
+        "C:\\Users\\me\\AppData\\Local\\Temp\\dayz-mcp-native-abc"
+        "\\dayz-mcp-build-17gvki_c\\MyMod"
+    )
+    PROJECT = "C:\\dev\\projects\\MyMod"
+
+    @staticmethod
+    def _log(size: int) -> str:
+        filler = 'see "C:\\dev\\M\\f.pdb"\n'
+        hit = "no drive here: dayz-mcp-build-17gvki_c\\MyMod\\config.cpp\n"
+        per = size // 5
+        parts: list[str] = []
+        total = 0
+        for _ in range(5):
+            count = (per - len(hit)) // len(filler)
+            parts.append(filler * count)
+            parts.append(hit)
+            total += len(filler) * count + len(hit)
+        parts.append(filler * ((size - total) // len(filler) + 1))
+        return "".join(parts)
+
+    def test_a_megabyte_log_with_five_occurrences_without_a_drive_letter(self) -> None:
+        text = self._log(1_048_576)
+        self.assertGreaterEqual(len(text), 1_048_576)
+        self.assertEqual(text.count("dayz-mcp-build-17gvki_c\\MyMod"), 5)
+        started = time.monotonic()
+        report = build_report.addon_builder_report(
+            text.encode("utf-8"),
+            pbo=PBO,
+            staged_source=self.STAGED,
+            source=self.PROJECT,
+        )
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 3.0, elapsed)
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(report.errors, ('see "C:\\dev\\M\\f.pdb"',) * build_report.MAX_TAIL_LINES)
+
+
 class SourceFolderNameTest(unittest.TestCase):
     """AddonBuilder names the .pbo after the source folder, not the mod."""
 
     FOLDER = "C:\\Users\\me\\Mis mods\\mi-mod de prueba"
     MOD = "OtroMod"
+    SUBFOLDER = "C:\\Users\\me\\DayZ_MCP\\projects\\OtroMod\\scripts"
 
     def test_the_cause_is_in_the_closed_list(self) -> None:
         self.assertIn("source_folder_name", build_report.CAUSES)
         self.assertEqual(build_report.CAUSE_SOURCE_FOLDER_NAME, "source_folder_name")
+        self.assertIn("source_subfolder_name", build_report.CAUSES)
+        self.assertEqual(
+            build_report.CAUSE_SOURCE_SUBFOLDER_NAME, "source_subfolder_name"
+        )
 
     def test_the_report_names_the_folder_and_the_mod(self) -> None:
         report = build_report.source_folder_name_report(self.FOLDER, self.MOD)
@@ -693,30 +820,66 @@ class SourceFolderNameTest(unittest.TestCase):
             '--project-source "C:\\Users\\me\\Mis mods\\OtroMod"', text
         )
         self.assertIn("repeat the call", text)
+        decoded = _decode(build_report.encode(report))
+        self.assertEqual(decoded.cause, build_report.CAUSE_SOURCE_FOLDER_NAME)
+        self.assertEqual(decoded.errors, report.errors)
+        self.assertEqual(build_report.remediation(decoded), text)
+
+    def test_a_source_subfolder_gets_the_rename_and_source_remedy(self) -> None:
+        report = build_report.source_folder_name_report(
+            self.SUBFOLDER, self.MOD, subfolder=True
+        )
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_SUBFOLDER_NAME)
+        self.assertEqual(list(report.errors), [self.SUBFOLDER, self.MOD])
+        text = build_report.remediation(report)
+        new_folder = "C:\\Users\\me\\DayZ_MCP\\projects\\OtroMod\\OtroMod"
+        self.assertIn(self.SUBFOLDER, text)
+        self.assertIn(f'Rename the subfolder to "{self.MOD}"', text)
+        self.assertIn(f'source "{new_folder}"', text)
+        self.assertIn("repeat the call", text)
+        self.assertNotIn("dayz-mcp setup", text)
+        self.assertNotIn("--project-source", text)
+        decoded = _decode(build_report.encode(report))
+        self.assertEqual(decoded.cause, build_report.CAUSE_SOURCE_SUBFOLDER_NAME)
+        self.assertEqual(decoded.errors, report.errors)
+        self.assertEqual(build_report.remediation(decoded), text)
 
     def test_the_block_round_trips_and_fits_with_long_names(self) -> None:
         folder = "C:\\" + "\U0001f680" * 146 + "\\" + "x" * 146
         mod = "\U0001f680" * 300
-        report = build_report.source_folder_name_report(folder, mod)
-        block = build_report.encode(report)
-        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
-        decoded = _decode(block)
-        self.assertEqual(decoded.cause, build_report.CAUSE_SOURCE_FOLDER_NAME)
-        self.assertEqual(decoded.errors, (folder, mod))
+        for subfolder in (False, True):
+            with self.subTest(subfolder=subfolder):
+                report = build_report.source_folder_name_report(
+                    folder, mod, subfolder=subfolder
+                )
+                block = build_report.encode(report)
+                self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+                decoded = _decode(block)
+                self.assertEqual(
+                    decoded.cause,
+                    build_report.CAUSE_SOURCE_SUBFOLDER_NAME
+                    if subfolder
+                    else build_report.CAUSE_SOURCE_FOLDER_NAME,
+                )
+                self.assertEqual(decoded.errors, (folder, mod))
 
     def test_a_cause_without_both_names_is_refused(self) -> None:
-        for errors in ([], [self.FOLDER], [self.FOLDER, self.MOD, "extra"]):
-            with self.subTest(errors=errors):
-                value = {
-                    "cause": "source_folder_name",
-                    "deadline_s": None,
-                    "errors": errors,
-                    "pbo": None,
-                }
-                block = build_report.MARK + build_report.canonical_json(value) + b"\n"
-                rest, report = build_report.decode(block)
-                self.assertEqual(rest, block)
-                self.assertIsNone(report)
+        for cause in (
+            build_report.CAUSE_SOURCE_FOLDER_NAME,
+            build_report.CAUSE_SOURCE_SUBFOLDER_NAME,
+        ):
+            for errors in ([], [self.FOLDER], [self.FOLDER, self.MOD, "extra"]):
+                with self.subTest(cause=cause, errors=errors):
+                    value = {
+                        "cause": cause,
+                        "deadline_s": None,
+                        "errors": errors,
+                        "pbo": None,
+                    }
+                    block = build_report.MARK + build_report.canonical_json(value) + b"\n"
+                    rest, report = build_report.decode(block)
+                    self.assertEqual(rest, block)
+                    self.assertIsNone(report)
 
 
 class FileLineCostTest(unittest.TestCase):
