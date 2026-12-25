@@ -10,8 +10,14 @@ in the 4,096 the tool keeps.  ``decode`` is its other half: it takes the block
 out of stderr and leaves every other byte for the terminal rule.
 
 The block carries the errors only: the ``[ERROR]`` lines of AddonBuilder, or
-the last non-empty lines of dayzmake.  ``cause`` names what the log itself
-shows, and ``remediation`` is the sentence the tool publishes for it.
+the last non-empty lines of dayzmake.  When the packer names no error at all
+(``packer_failed``), AddonBuilder's last three log lines travel instead, and
+the remedy says the packer named no error: that its log is empty when it is,
+or, when the last line is the packer's ``Build Successful``, that it said it
+had finished but the ``.pbo`` did not change.  ``cause`` names what the log
+itself shows, and ``remediation`` is the sentence the tool publishes for it.
+One cause has no log: ``source_folder_name`` is decided by the relay before
+the packer starts, and its ``errors`` are the source folder and the mod's name.
 """
 
 from __future__ import annotations
@@ -28,10 +34,12 @@ from dataclasses import dataclass
 MARK = b"DAYZ_MCP_BUILD_REPORT_V1 "
 MAX_BLOCK_BYTES = 3000
 MAX_ERRORS = 12
+MAX_TAIL_LINES = 3
 MAX_LINE_CHARS = 300
 MAX_DEADLINE_S = 1e9
 
 CAUSE_SOURCE_ERROR = "source_error"
+CAUSE_SOURCE_FOLDER_NAME = "source_folder_name"
 CAUSE_PBO_COPY_CODEPAGE = "pbo_copy_codepage"
 CAUSE_PBO_COPY_LOCKED = "pbo_copy_locked"
 CAUSE_ADDON_BUILDER_MISSING = "addon_builder_missing"
@@ -41,6 +49,7 @@ CAUSE_PACKER_FAILED = "packer_failed"
 CAUSES = frozenset(
     {
         CAUSE_SOURCE_ERROR,
+        CAUSE_SOURCE_FOLDER_NAME,
         CAUSE_PBO_COPY_CODEPAGE,
         CAUSE_PBO_COPY_LOCKED,
         CAUSE_ADDON_BUILDER_MISSING,
@@ -51,7 +60,15 @@ CAUSES = frozenset(
 )
 
 PACKER_FAILED_REMEDIATION = (
-    "AddonBuilder (dayzmake) could not pack this mod; its errors are in build_errors"
+    "AddonBuilder (dayzmake) could not pack this mod and named no error: "
+    "the last lines of its log are in build_errors"
+)
+PACKER_FAILED_EMPTY_REMEDIATION = (
+    "AddonBuilder (dayzmake) could not pack this mod and named no error: its log is empty"
+)
+PACKER_FAILED_BUILD_SUCCESSFUL_REMEDIATION = (
+    "AddonBuilder said it had finished, but the .pbo did not change: the last "
+    "lines of its log are in build_errors. Repeat the call with clean=true"
 )
 REDACTED = "[REDACTED]"
 _BLOCK_KEYS = frozenset({"cause", "deadline_s", "errors", "pbo"})
@@ -68,6 +85,8 @@ _FILE_LINE = re.compile(r"(?P<path>[^\r\n]+?)\s*,?\s+line\s+(?P<line>\d+)\b", re
 _PATH_TOKEN = re.compile(r"[^\s\"'<>|,]+?\.[A-Za-z0-9]{1,8}\b")
 _LINE_NUMBER = re.compile(r"\bline\s+(?P<line>\d+)\b", re.I)
 _LEADING_PATH_WORDS = re.compile(r"^(?:file|in|at)\s+", re.I)
+_PATH_SEPARATOR = re.compile(r"[/\\]")
+_NAMED_EXTENSION = re.compile(r"\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,8}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +164,11 @@ _INLINE_FILE = re.compile(r"^.*\bfile\s+", re.I)
 _WHITESPACE_RUN = re.compile(r"\s+")
 
 
+def _is_file_token(token: str) -> bool:
+    """A path in a folder with a named extension; "version 1.30" is neither."""
+    return bool(_PATH_SEPARATOR.search(token)) and _NAMED_EXTENSION.search(token) is not None
+
+
 def file_line(text: str) -> tuple[str, int] | None:
     """The file and line number a packer line names, if it names one."""
     if "line" not in text.lower():
@@ -160,10 +184,65 @@ def file_line(text: str) -> tuple[str, int] | None:
         if _looks_like_file(path):
             return path, int(match.group("line"))
     number = _LINE_NUMBER.search(text)
-    token = _PATH_TOKEN.search(text)
-    if number is not None and token is not None:
-        return token.group(0), int(number.group("line"))
+    if number is not None:
+        for match in _PATH_TOKEN.finditer(text):
+            if _is_file_token(match.group(0)):
+                return match.group(0), int(number.group("line"))
     return None
+
+
+def _drive_start(text: str, end: int, floor: int) -> int | None:
+    """Where the drive-lettered path that ends at ``end`` begins, if it does."""
+    for index in range(end - 2, floor - 1, -1):
+        letter = text[index]
+        if (
+            ("A" <= letter <= "Z" or "a" <= letter <= "z")
+            and text[index + 1] == ":"
+            and index + 2 < end
+            and text[index + 2] in "\\/"
+            and (
+                index == floor
+                or not (text[index - 1].isalnum() or text[index - 1] == "_")
+            )
+        ):
+            if not any(char in text[index:end] for char in "\r\n\"'"):
+                return index
+    return None
+
+
+def _rewrite_staged(text: str, staged: str | None, source: str | None) -> str:
+    """Name the project's folder where the log names the build's stage copy.
+
+    The stage is a fresh folder in the launcher's TEMP, so the log can carry
+    its long or short form and another case: only its last two names are
+    known to be there, and the path is replaced from its drive letter.
+    """
+    if not staged or not source:
+        return text
+    if ntpath.normcase(ntpath.normpath(staged)) == ntpath.normcase(
+        ntpath.normpath(source)
+    ):
+        return text
+    parts = [part for part in re.split(r"[\\/]+", staged) if part]
+    if len(parts) < 2:
+        return text
+    tail = re.compile(
+        re.escape(parts[-2]) + r"[\\/]" + re.escape(parts[-1]) + r"(?=$|[\\/\s,;'\"\)\]])",
+        re.I,
+    )
+    pieces: list[str] = []
+    copied = 0
+    for match in tail.finditer(text):
+        start = _drive_start(text, match.start(), copied)
+        if start is None:
+            continue
+        pieces.append(text[copied:start])
+        pieces.append(source)
+        copied = match.end()
+    if not pieces:
+        return text
+    pieces.append(text[copied:])
+    return "".join(pieces)
 
 
 def _named_first(lines: list[str]) -> list[str]:
@@ -202,17 +281,21 @@ def _addonbuilder_errors(text: str, secrets: tuple[str, ...]) -> list[str]:
     return _named_first(chosen)[:MAX_ERRORS]
 
 
-def _dayzmake_errors(text: str, secrets: tuple[str, ...]) -> list[str]:
+def _text_tail(text: str, secrets: tuple[str, ...], maximum: int) -> list[str]:
     lines: list[str] = []
     for raw_line in _lines(text):
         line = _clean(_redact(raw_line, secrets))[:MAX_LINE_CHARS].strip()
         if line:
             lines.append(line)
-    return lines[-MAX_ERRORS:]
+    return lines[-maximum:]
 
 
-def _pbo_copy_dest(text: str) -> str | None:
-    """The ``[dest]`` of a ``Build failed`` that right follows ``Copying PBO.``."""
+def _dayzmake_errors(text: str, secrets: tuple[str, ...]) -> list[str]:
+    return _text_tail(text, secrets, MAX_ERRORS)
+
+
+def _pbo_copy_line(text: str) -> str | None:
+    """The ``Copying PBO.`` line that a ``Build failed`` right follows."""
     lines = _lines(text)
     for index, line in enumerate(lines):
         if _BUILD_FAILED.search(line) is None:
@@ -222,24 +305,25 @@ def _pbo_copy_dest(text: str) -> str | None:
             previous -= 1
         if previous < 0 or "Copying PBO." not in lines[previous]:
             continue
-        dest = _PBO_DEST.search(lines[previous])
-        if dest is not None:
-            return dest.group(1).strip()
+        if _PBO_DEST.search(lines[previous]) is not None:
+            return lines[previous]
     return None
 
 
 def _classified(
-    errors: list[str], copied_dest: str | None, pbo: str | None
+    errors: list[str], copied_line: str | None, pbo: str | None
 ) -> tuple[str, str | None]:
     for line in errors:
         if file_line(line) is not None:
             return CAUSE_SOURCE_ERROR, None
-    if copied_dest is not None:
-        if "?" in copied_dest and (
-            pbo is None or ntpath.normcase(copied_dest) != ntpath.normcase(pbo)
-        ):
-            return CAUSE_PBO_COPY_CODEPAGE, (pbo or copied_dest)
-        return CAUSE_PBO_COPY_LOCKED, (pbo or copied_dest)
+    if copied_line is not None:
+        dest = _PBO_DEST.search(copied_line)
+        named = dest.group(1).strip() if dest is not None else copied_line.strip()
+        # A '?' in either path of the copy is where our own path has another
+        # character; the working copy under the temp root counts too.
+        if "?" in copied_line and (pbo is None or "?" not in pbo):
+            return CAUSE_PBO_COPY_CODEPAGE, (pbo or named)
+        return CAUSE_PBO_COPY_LOCKED, (pbo or named)
     return CAUSE_PACKER_FAILED, None
 
 
@@ -272,15 +356,57 @@ def _encoded_deadline(value: object) -> float | None:
 # ---------------------------------------------------------------- reports
 
 
+def packer_failed_report(text: str, *, secrets: object = ()) -> BuildReport:
+    """``packer_failed`` with the one line that says what happened."""
+    hidden = _secret_list(secrets)
+    line = _clean(_redact(text, hidden))[:MAX_LINE_CHARS].strip()
+    return BuildReport(cause=CAUSE_PACKER_FAILED, errors=(line,) if line else ())
+
+
+def pbo_copy_locked_report(
+    pbo: str, detail: str, *, secrets: object = ()
+) -> BuildReport:
+    """The packed file in place cannot even be opened: another program holds it."""
+    hidden = _secret_list(secrets)
+    line = _clean(_redact(detail, hidden))[:MAX_LINE_CHARS].strip()
+    return BuildReport(
+        cause=CAUSE_PBO_COPY_LOCKED,
+        errors=(line,) if line else (),
+        pbo=_pbo_field(pbo, hidden),
+    )
+
+
+def source_folder_name_report(
+    folder: str, mod: str, *, secrets: object = ()
+) -> BuildReport:
+    """AddonBuilder would name the .pbo after the source folder, not the mod."""
+    hidden = _secret_list(secrets)
+    names = [
+        _clean(_redact(value, hidden))[:MAX_LINE_CHARS].strip() for value in (folder, mod)
+    ]
+    if not all(names):
+        return BuildReport(cause=CAUSE_PACKER_FAILED)
+    return BuildReport(cause=CAUSE_SOURCE_FOLDER_NAME, errors=tuple(names))
+
+
 def addon_builder_report(
-    raw: bytes, *, pbo: str | None = None, secrets: object = ()
+    raw: bytes,
+    *,
+    pbo: str | None = None,
+    secrets: object = (),
+    staged_source: str | None = None,
+    source: str | None = None,
 ) -> BuildReport:
     """The report of one AddonBuilder log (Windows relay)."""
     hidden = _secret_list(secrets)
-    text = decode_text(raw)
+    text = _rewrite_staged(decode_text(raw), staged_source, source)
     errors = _addonbuilder_errors(text, hidden)
-    cause, named = _classified(errors, _pbo_copy_dest(text), pbo)
+    cause, named = _classified(errors, _pbo_copy_line(text), pbo)
     cause, pbo_field = _named_pbo_cause(cause, named, hidden)
+    if cause == CAUSE_PACKER_FAILED and not errors:
+        # Also when the log ends in Build Successful: the .pbo did not change,
+        # so its last lines are the evidence and the remedy says so.
+        errors = _text_tail(text, hidden, MAX_TAIL_LINES)
     return BuildReport(
         cause=cause,
         errors=tuple(errors),
@@ -295,7 +421,7 @@ def dayzmake_report(
     hidden = _secret_list(secrets)
     text = decode_text(raw)
     errors = _dayzmake_errors(text, hidden)
-    cause, named = _classified(errors, _pbo_copy_dest(text), pbo)
+    cause, named = _classified(errors, _pbo_copy_line(text), pbo)
     cause, pbo_field = _named_pbo_cause(cause, named, hidden)
     return BuildReport(
         cause=cause,
@@ -348,9 +474,19 @@ def remediation(report: BuildReport) -> str:
             if found is not None:
                 path, number = found
                 return (
-                    f'AddonBuilder stopped on an error in "{path}" at line {number}: '
+                    f'the build stopped on an error in "{path}" at line {number}: '
                     "correct that file and repeat the call"
                 )
+    elif report.cause == CAUSE_SOURCE_FOLDER_NAME and len(report.errors) >= 2:
+        folder, mod = report.errors[0], report.errors[1]
+        parent = ntpath.dirname(folder.rstrip("\\/"))
+        new_folder = ntpath.join(parent, mod) if parent else mod
+        return (
+            f'AddonBuilder gives the .pbo the name of the source folder, and "{folder}" '
+            f'is not the name of the mod "{mod}". Rename the folder to "{mod}", run '
+            f'dayz-mcp setup --json --project-mod {mod} --project-source "{new_folder}" '
+            "and repeat the call"
+        )
     elif report.cause == CAUSE_PBO_COPY_CODEPAGE:
         return (
             f'AddonBuilder could not write "{report.pbo}" in its place: it cannot use '
@@ -377,6 +513,15 @@ def remediation(report: BuildReport) -> str:
             "(BUILD_DEADLINE_S), and this mod was not packed. Repeat the call when "
             "the build can finish within that time"
         )
+    elif report.cause == CAUSE_PACKER_FAILED and not report.errors:
+        return PACKER_FAILED_EMPTY_REMEDIATION
+    elif (
+        report.cause == CAUSE_PACKER_FAILED
+        and report.errors[-1].endswith("Build Successful")
+    ):
+        # Deduced from the block alone: the last line of its errors is the
+        # packer saying it had finished, yet the .pbo did not change.
+        return PACKER_FAILED_BUILD_SUCCESSFUL_REMEDIATION
     return PACKER_FAILED_REMEDIATION
 
 
@@ -394,6 +539,8 @@ def _encodable_cause(
     if cause == CAUSE_BUILD_TIMEOUT and deadline is not None and not errors:
         return cause
     if cause == CAUSE_SOURCE_ERROR and any(file_line(line) for line in errors):
+        return cause
+    if cause == CAUSE_SOURCE_FOLDER_NAME and len(errors) == 2 and pbo is None:
         return cause
     if cause in (CAUSE_ADDON_BUILDER_MISSING, CAUSE_DAYZMAKE_REFUSED) and errors:
         return cause
@@ -441,6 +588,9 @@ def encode(report: BuildReport) -> bytes:
         block = MARK + canonical_json(value) + b"\n"
         if len(block) <= MAX_BLOCK_BYTES:
             return block
+        if cause == CAUSE_SOURCE_FOLDER_NAME:
+            # Its two names are its whole evidence and always fit the limit.
+            raise ValueError("build_report_too_large")
         if _drop_one(
             errors,
             oldest_first=report.trim_oldest_first,
@@ -512,6 +662,8 @@ def _validate(value: dict[str, object]) -> BuildReport | None:
     elif deadline is not None:
         return None
     if cause == CAUSE_SOURCE_ERROR and not any(file_line(line) for line in errors):
+        return None
+    if cause == CAUSE_SOURCE_FOLDER_NAME and (len(errors) != 2 or pbo is not None):
         return None
     if cause in (CAUSE_ADDON_BUILDER_MISSING, CAUSE_DAYZMAKE_REFUSED) and not errors:
         return None

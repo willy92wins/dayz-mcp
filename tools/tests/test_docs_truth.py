@@ -1302,7 +1302,11 @@ class WorkingCopyCleanSentenceDocsTest(unittest.TestCase):
         )
 
     def test_guides_state_the_working_copy_sentence(self) -> None:
-        for rel in ("docs/TOOLS.md", "tools/README-mcp.md"):
+        for rel in (
+            "docs/TOOLS.md",
+            "tools/README-mcp.md",
+            "tools/dayz_mcp/skills/dayz-test-run/SKILL.md",
+        ):
             with self.subTest(rel=rel):
                 self.assertIn(self.SENTENCE, _doc(rel))
 

@@ -16,6 +16,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests._tiers import slow_test
+
 POSIX = os.name != "nt"
 if POSIX:
     from dayz_mcp import linux_compat
@@ -375,6 +377,153 @@ sleep 300
 """
 
 
+class DayzmakeFailureBlockTest(unittest.TestCase):
+    """_build_failure_block tells a dayzmake refusal from its own build log.
+
+    It runs on every host: the relay's classifier is plain Python.
+    """
+
+    RESPONSE = b'{"exit_code":1,"ok":false,"pbo_size":0}'
+    PAYLOAD: dict[str, object] = {"target": "/work/@M/Addons", "prefix": "M"}
+
+    def _report(self, text: bytes):
+        from dayz_mcp import build_report, linux_launcher
+
+        block = linux_launcher._build_failure_block(
+            self.RESPONSE, text, True, False, self.PAYLOAD, ()
+        )
+        self.assertIsNotNone(block)
+        assert block is not None
+        rest, report = build_report.decode(block)
+        self.assertEqual(rest, b"")
+        self.assertIsNotNone(report)
+        assert report is not None
+        return report
+
+    def test_a_dayzmake_error_log_is_not_a_refusal(self) -> None:
+        from dayz_mcp import build_report
+
+        text = b"dayzmake: error: File /work/src/config.cpp, line 32: syntax error\n"
+        report = self._report(text)
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_ERROR)
+        self.assertEqual(
+            list(report.errors),
+            ["dayzmake: error: File /work/src/config.cpp, line 32: syntax error"],
+        )
+        remedy = build_report.remediation(report)
+        self.assertIn("/work/src/config.cpp", remedy)
+        self.assertIn("line 32", remedy)
+
+    def test_a_log_that_starts_with_the_dayzmake_banner_keeps_its_last_lines(self) -> None:
+        from dayz_mcp import build_report
+
+        log = (
+            b"dayzmake v1.0.0 starting build\n"
+            + b"".join(f"step {index}\n".encode() for index in range(20))
+            + b"FATAL: actual error at end\n"
+        )
+        report = self._report(log)
+        self.assertNotEqual(report.cause, build_report.CAUSE_DAYZMAKE_REFUSED)
+        self.assertEqual(len(report.errors), build_report.MAX_ERRORS)
+        self.assertEqual(report.errors[-1], "FATAL: actual error at end")
+
+    def test_the_four_refusals_the_sealed_build_emits_keep_their_text(self) -> None:
+        from dayz_mcp import build_report
+
+        cases = {
+            "not found": "dayzmake not found on PATH (install the v1.0.0 release)\n",
+            "not a file": "dayzmake at /usr/bin/dayzmake is not a regular file\n",
+            "pin": (
+                "dayzmake_pin_mismatch: /usr/bin/dayzmake is sha256 aa, expected bb "
+                "(v1.0.0); set DAYZ_MCP_DAYZMAKE_SHA256 to pin a development build\n"
+            ),
+            "sealed": "dayzmake_sealed_image_unavailable: memfd_create is unavailable\n",
+        }
+        for label, text in cases.items():
+            with self.subTest(label=label):
+                report = self._report(text.encode("utf-8"))
+                self.assertEqual(report.cause, build_report.CAUSE_DAYZMAKE_REFUSED)
+                self.assertEqual(build_report.remediation(report), text.strip())
+
+
+class AddonBuilderExceptionBlockTest(unittest.TestCase):
+    """A Linux build that raises before answering still leaves its block."""
+
+    def _run(self, runner, *, secrets=()):
+        from dayz_mcp import linux_launcher
+
+        outputs: list[tuple[str, bytes]] = []
+        answer = linux_launcher.run_addon_builder_holding_byte1(
+            {"prefix": "M"},
+            cancelled=lambda: False,
+            output_sink=lambda channel, chunk: outputs.append((channel, chunk)),
+            runner=runner,
+            secrets=secrets,
+        )
+        stderr = b"".join(chunk for channel, chunk in outputs if channel == "stderr")
+        return answer, stderr
+
+    def test_mkdir_replace_and_rmtree_exceptions_become_a_packer_failed_block(self) -> None:
+        from dayz_mcp import build_report, linux_launcher
+
+        def raiser(failure):
+            def runner(_payload, *, cancelled, output_sink):
+                raise failure
+
+            return runner
+
+        cases = {
+            "mkdir": PermissionError(13, "Permission denied", "/work/mods/@M/Addons"),
+            "os.replace": OSError(
+                18, "Invalid cross-device link", "/work/mods/@M/Addons/.M.pbo.building"
+            ),
+            "rmtree": PermissionError(39, "Directory not empty", "/work/temp"),
+        }
+        for label, failure in cases.items():
+            with self.subTest(label=label):
+                answer, stderr = self._run(raiser(failure))
+                self.assertEqual(answer, linux_launcher._BROKER_FAILURE)
+                rest, report = build_report.decode(stderr)
+                self.assertEqual(rest, b"")
+                assert report is not None
+                self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+                self.assertTrue(report.errors)
+                self.assertIn(failure.strerror, report.errors[0])
+                self.assertTrue(build_report.remediation(report))
+
+    def test_the_exception_line_carries_no_secrets(self) -> None:
+        from dayz_mcp import build_report
+
+        secret = "lease-token-for-the-linux-builder"
+
+        def runner(_payload, *, cancelled, output_sink):
+            raise OSError(13, f"Permission denied while holding {secret}")
+
+        answer, stderr = self._run(runner, secrets=(secret,))
+        self.assertNotIn(secret.encode("utf-8"), stderr)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertIn("[REDACTED]", report.errors[0])
+
+    def test_a_cancelled_build_stays_silent(self) -> None:
+        from dayz_mcp import linux_launcher
+
+        outputs: list[tuple[str, bytes]] = []
+
+        def runner(_payload, *, cancelled, output_sink):
+            raise OSError(13, "Permission denied")
+
+        answer = linux_launcher.run_addon_builder_holding_byte1(
+            {"prefix": "M"},
+            cancelled=lambda: True,
+            output_sink=lambda channel, chunk: outputs.append((channel, chunk)),
+            runner=runner,
+        )
+        self.assertEqual(answer, linux_launcher._BROKER_FAILURE)
+        self.assertEqual(outputs, [])
+
+
 @unittest.skipUnless(POSIX, "dayzmake relay and its build report block")
 class RelayBuildReportTest(unittest.TestCase):
     """The Linux relay publishes one build report block, never the raw log."""
@@ -468,6 +617,7 @@ class RelayBuildReportTest(unittest.TestCase):
         self.assertIn("dayz_test_stop", build_report.remediation(report))
         self.assertEqual(list(self.target.glob("*.building")), [])
 
+    @slow_test
     def test_the_build_deadline_becomes_a_timeout_block_and_leaves_nothing(self) -> None:
         from dayz_mcp import build_report, server_cli
 

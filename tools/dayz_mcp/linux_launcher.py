@@ -77,6 +77,14 @@ _EXIT_WAIT_S = 5.0
 _LIFECYCLE_DEADLINE_S = {"start": 240.0}
 _LIFECYCLE_DEFAULT_DEADLINE_S = 30.0
 _CHILD_ENV_KEYS = ("HOME", "PATH", "LANG", "LC_ALL", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "LOCALAPPDATA")
+# The only refusals linux_build emits: each is one line opening with one of
+# these. A dayzmake build log that starts with its own name is not a refusal.
+_DAYZMAKE_REFUSALS = (
+    b"dayzmake not found on PATH ",
+    b"dayzmake at ",
+    b"dayzmake_pin_mismatch: ",
+    b"dayzmake_sealed_image_unavailable: ",
+)
 
 
 class LinuxLauncherError(RuntimeError):
@@ -668,7 +676,7 @@ def _build_failure_block(
         return None  # a cancelled call stays as today: no text
     if not text_seen:
         return build_report.encode(build_report.timeout_report(linux_build.BUILD_DEADLINE_S))
-    if text.startswith(b"dayzmake"):
+    if text.startswith(_DAYZMAKE_REFUSALS):
         refusal = build_report.decode_text(text)
         return build_report.encode(build_report.refused_report(refusal, secrets=secrets))
     target = payload.get("target")
@@ -725,7 +733,21 @@ def run_addon_builder_holding_byte1(
             seen[0] = True
             collected.extend(chunk)
 
-        response = build(payload, cancelled=cancelled, output_sink=collect)
+        try:
+            response = build(payload, cancelled=cancelled, output_sink=collect)
+        except Exception as failure:
+            if output_sink is not None and not cancelled():
+                detail = str(failure).strip() or type(failure).__name__
+                output_sink(
+                    "stderr",
+                    build_report.encode(
+                        build_report.packer_failed_report(
+                            f"dayzmake could not finish the build: {detail}",
+                            secrets=secrets,
+                        )
+                    ),
+                )
+            return _BROKER_FAILURE
         block = _build_failure_block(
             response, bytes(collected), seen[0], cancelled(), payload, secrets
         )
@@ -745,6 +767,18 @@ def _supervise_worker(
     cancel_signal: threading.Event,
     output_sink: Callable[[str, bytes], None] | None,
 ) -> int:
+    send = output_sink
+    if output_sink is not None:
+        output_lock = threading.Lock()
+        target_sink = output_sink
+
+        # stderr is emitted by the drain thread while this thread reports
+        # AddonBuilder failures; the sink behind the relay is not reentrant.
+        def _send(channel: str, chunk: bytes) -> None:
+            with output_lock:
+                target_sink(channel, chunk)
+
+        send = _send
     cancel_read, cancel_write = os.pipe()
     worker: subprocess.Popen[bytes] | None = None
     stderr_thread: threading.Thread | None = None
@@ -767,8 +801,8 @@ def _supervise_worker(
         def drain_stderr() -> None:
             kept = 0
             for chunk in iter(lambda: stderr_stream.read1(4096), b""):
-                if output_sink is not None and kept < 65_536:
-                    output_sink("stderr", chunk[: 65_536 - kept])
+                if send is not None and kept < 65_536:
+                    send("stderr", chunk[: 65_536 - kept])
                     kept += len(chunk)
 
         stderr_thread = threading.Thread(target=drain_stderr, name="dayz-linux-worker-stderr", daemon=True)
@@ -830,7 +864,7 @@ def _supervise_worker(
                         response = run_addon_builder_holding_byte1(
                             addon_payload,
                             cancelled=cancel_signal.is_set,
-                            output_sink=output_sink,
+                            output_sink=send,
                             secrets=build_secrets,
                         )
             except Exception:
@@ -852,8 +886,8 @@ def _supervise_worker(
             code = 1
         if terminal is None or not terminal:
             return code if code else 1
-        if output_sink is not None:
-            output_sink("stdout", terminal)
+        if send is not None:
+            send("stdout", terminal)
         return code
     finally:
         if worker is not None and worker.poll() is None:

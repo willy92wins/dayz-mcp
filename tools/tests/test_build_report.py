@@ -77,8 +77,25 @@ def _decode(block: bytes) -> "build_report.BuildReport":
 class AddonBuilderLogTest(unittest.TestCase):
     def test_a_good_log_has_no_errors(self) -> None:
         report = build_report.addon_builder_report(OK_LOG, pbo=PBO)
-        self.assertEqual(report.errors, ())
+        # No error lines, but the log is not empty: its last lines travel,
+        # and the last one is the packer saying it had finished.
+        self.assertEqual(
+            list(report.errors),
+            [
+                "[2026-12-25 08:46:23,137] [INFO ]: Copying PBO. "
+                "[source]=C:\\dev\\MyMod\\temp\\MyMod.pbo, "
+                "[dest]=C:\\dev\\MyMod\\out\\Addons\\MyMod.pbo",
+                "[2026-12-25 08:46:23,138] [INFO ]: Done.",
+                "[2026-12-25 08:46:23,138] [INFO ]: Build Successful",
+            ],
+        )
         self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        text = build_report.remediation(report)
+        self.assertIn("had finished", text)
+        self.assertIn("did not change", text)
+        self.assertIn("build_errors", text)
+        self.assertIn("clean=true", text)
+        self.assertNotIn("log is empty", text)
 
     def test_the_broken_config_keeps_only_the_errors_the_person_needs(self) -> None:
         report = build_report.addon_builder_report(BROKEN_LOG, pbo=PBO)
@@ -108,6 +125,19 @@ class AddonBuilderLogTest(unittest.TestCase):
         self.assertIn("code page", text)
         self.assertIn("Language for non-Unicode programs", text)
 
+    def test_question_marks_only_in_the_temp_source_are_the_code_page_too(self) -> None:
+        log = (
+            "[2026-12-25 08:46:23,554] [INFO ]: Copying PBO. "
+            "[source]=C:\\dev\\????\\temp\\MyFirstMod.pbo, "
+            "[dest]=C:\\dev\\plain\\salida\\Addons\\MyFirstMod.pbo\n"
+            "[2026-12-25 08:46:23,561] [ERROR]: Build failed\n"
+        ).encode("utf-8")
+        pbo = "C:\\dev\\plain\\salida\\Addons\\MyFirstMod.pbo"
+        report = build_report.addon_builder_report(log, pbo=pbo)
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_CODEPAGE)
+        self.assertEqual(report.pbo, pbo)
+        self.assertIn("code page", build_report.remediation(report))
+
     def test_the_code_page_remedy_keeps_the_windows_setting_and_asks_to_restart(self) -> None:
         report = build_report.addon_builder_report(CIRILIC_LOG, pbo=CIRILIC_REAL)
         text = build_report.remediation(report)
@@ -133,7 +163,13 @@ class AddonBuilderLogTest(unittest.TestCase):
             "[2026-12-25 08:46:24,423] [INFO ]: Build Successful\n"
         ).encode("utf-8")
         report = build_report.addon_builder_report(log, pbo=PBO)
-        self.assertEqual(report.errors, ())
+        self.assertEqual(
+            list(report.errors),
+            [
+                '[2026-12-25 08:46:24,421] [INFO ]: Packing "C:\\dev\\rota1\\temp\\myfirstmod"...',
+                "[2026-12-25 08:46:24,423] [INFO ]: Build Successful",
+            ],
+        )
         self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
 
     def test_repeated_error_lines_are_kept_once_and_the_rest_in_order(self) -> None:
@@ -162,6 +198,48 @@ class AddonBuilderLogTest(unittest.TestCase):
         report = build_report.addon_builder_report(log, pbo=PBO)
         self.assertEqual(list(report.errors), ["bad [31m value"])
         self.assertFalse(any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in report.errors[0]))
+
+
+class FileLineFalsePositiveTest(unittest.TestCase):
+    """A dotted word that is not a path never becomes a source error."""
+
+    def test_a_dotted_word_beside_a_line_number_is_not_a_file(self) -> None:
+        for text in (
+            "Error in command line 0: version 1.30",
+            "System.IO.IOException at line 42",
+            "dayzmake v1.0.0 failed at line 5",
+            "dayzmake v1.0 failed at line 5",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(build_report.file_line(text))
+
+    def test_a_path_after_the_line_number_is_still_read(self) -> None:
+        self.assertEqual(
+            build_report.file_line("Invalid value at line 7 of C:\\dev\\M\\scripts\\x.c"),
+            ("C:\\dev\\M\\scripts\\x.c", 7),
+        )
+        self.assertEqual(
+            build_report.file_line("bad value at line 7 of /work/src/config.cpp"),
+            ("/work/src/config.cpp", 7),
+        )
+
+    def test_a_version_line_leaves_the_dayzmake_copy_failure_as_a_copy_failure(self) -> None:
+        log = (
+            b"dayzmake v1.0.0 failed at line 5\n"
+            b"Copying PBO. [source]=/work/temp/M.pbo, [dest]=/work/@M/Addons/M.pbo\n"
+            b"[ERROR]: Build failed\n"
+        )
+        report = build_report.dayzmake_report(log, pbo="/work/@M/Addons/M.pbo")
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertEqual(report.pbo, "/work/@M/Addons/M.pbo")
+
+    def test_an_addonbuilder_error_that_mentions_a_version_is_not_a_source_error(self) -> None:
+        log = (
+            "[2026-12-25 00:00:00,000] [ERROR]: !> Error in command line 0: version 1.30\n"
+            "[2026-12-25 00:00:00,001] [ERROR]: Build failed\n"
+        ).encode("utf-8")
+        report = build_report.addon_builder_report(log, pbo=PBO)
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
 
 
 class SizeAndEncodingTest(unittest.TestCase):
@@ -373,13 +451,117 @@ class ProducerBlocksTest(unittest.TestCase):
         self.assertEqual(tail.errors[0], "line 8")
         self.assertEqual(tail.errors[-1], "line 19")
 
-    def test_the_packer_failed_remedy_is_the_generic_sentence(self) -> None:
+    def test_a_dayzmake_source_error_does_not_name_addonbuilder(self) -> None:
+        log = b"error: File /work/src/config.cpp, line 32: '{' encountered instead of '='\n"
+        report = build_report.dayzmake_report(log, pbo="/work/@M/Addons/M.pbo")
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_ERROR)
+        text = build_report.remediation(report)
+        self.assertNotIn("AddonBuilder", text)
+        self.assertIn("/work/src/config.cpp", text)
+        self.assertIn("line 32", text)
+
+    def test_the_packer_failed_remedy_says_the_packer_named_no_error(self) -> None:
         report = build_report.dayzmake_report(b"boom\n", pbo=PBO)
         self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
-        self.assertEqual(
-            build_report.remediation(report),
-            "AddonBuilder (dayzmake) could not pack this mod; its errors are in build_errors",
+        text = build_report.remediation(report)
+        self.assertIn("named no error", text)
+        self.assertIn("last lines", text)
+        self.assertIn("build_errors", text)
+
+
+class PackerFailedLogTailTest(unittest.TestCase):
+    """The general cause without errors carries the log's last lines."""
+
+    def test_an_empty_log_says_its_log_is_empty(self) -> None:
+        for label, report in {
+            "addonbuilder": build_report.addon_builder_report(b"", pbo=PBO),
+            "dayzmake": build_report.dayzmake_report(b"", pbo=PBO),
+        }.items():
+            with self.subTest(label=label):
+                self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+                self.assertEqual(report.errors, ())
+                decoded = _decode(build_report.encode(report))
+                self.assertEqual(decoded.errors, ())
+                text = build_report.remediation(decoded)
+                self.assertIn("named no error", text)
+                self.assertIn("log is empty", text)
+
+    def test_one_line_of_the_log_is_what_build_errors_carries(self) -> None:
+        report = build_report.addon_builder_report(
+            b"the packer printed only this line\n", pbo=PBO
         )
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(list(report.errors), ["the packer printed only this line"])
+        decoded = _decode(build_report.encode(report))
+        self.assertEqual(decoded.errors, report.errors)
+        text = build_report.remediation(decoded)
+        self.assertIn("named no error", text)
+        self.assertIn("last lines", text)
+        self.assertIn("build_errors", text)
+
+    def test_a_log_that_ends_in_build_successful_round_trips_and_says_the_pbo_did_not_change(self) -> None:
+        report = build_report.addon_builder_report(OK_LOG, pbo=PBO)
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        decoded = _decode(block)
+        self.assertEqual(decoded.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(decoded.errors, report.errors)
+        self.assertTrue(decoded.errors[-1].endswith("Build Successful"))
+        text = build_report.remediation(decoded)
+        self.assertEqual(text, build_report.remediation(report))
+        for piece in ("had finished", "did not change", "build_errors", "clean=true"):
+            self.assertIn(piece, text)
+        self.assertNotIn("log is empty", text)
+        self.assertNotIn("named no error", text)
+
+    def test_many_lines_keep_the_last_three_with_text_in_order(self) -> None:
+        log = b"one\n\n two \nthree\nfour\nfive\n\n"
+        report = build_report.addon_builder_report(log, pbo=PBO)
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(list(report.errors), ["three", "four", "five"])
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        self.assertEqual(_decode(block).errors, report.errors)
+
+    def test_the_lines_are_cleaned_cut_and_redacted_like_the_others(self) -> None:
+        lease = "lease-token-for-build-report-tests"
+        long_line = b"\x07" + b"x" * 10_000 + b"\x00\n"
+        report = build_report.addon_builder_report(long_line, pbo=PBO)
+        self.assertEqual(len(report.errors), 1)
+        self.assertEqual(len(report.errors[0]), build_report.MAX_LINE_CHARS)
+        self.assertFalse(
+            any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in report.errors[0])
+        )
+        report = build_report.addon_builder_report(
+            f"the last line names {lease}\n".encode("utf-8"), pbo=PBO, secrets=(lease,)
+        )
+        self.assertIn("[REDACTED]", report.errors[0])
+        self.assertNotIn(lease.encode(), build_report.encode(report))
+
+    def test_the_staged_folder_in_a_tail_line_becomes_the_projects_folder(self) -> None:
+        staged = (
+            "C:\\Users\\me\\AppData\\Local\\Temp\\dayz-mcp-native-abc"
+            "\\dayz-mcp-build-17gvki_c\\MyMod"
+        )
+        project = "C:\\dev\\projects\\MyMod"
+        log = f"the packer stopped while reading {staged}\\config.cpp\n".encode("utf-8")
+        report = build_report.addon_builder_report(
+            log, pbo=PBO, staged_source=staged, source=project
+        )
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(
+            list(report.errors),
+            ["the packer stopped while reading C:\\dev\\projects\\MyMod\\config.cpp"],
+        )
+
+    def test_three_long_lines_still_fit_the_block(self) -> None:
+        log = ("\n".join("\U0001f680" * 300 for _ in range(6)) + "\n").encode("utf-8")
+        report = build_report.addon_builder_report(log, pbo=PBO)
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        decoded = _decode(block)
+        self.assertEqual(decoded.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertTrue(1 <= len(decoded.errors) <= 3)
 
     def test_the_lease_token_and_the_identity_never_reach_the_errors_or_the_pbo(self) -> None:
         lease = "lease-token-for-build-report-tests"
@@ -397,6 +579,144 @@ class ProducerBlocksTest(unittest.TestCase):
         decoded = _decode(block)
         self.assertTrue(all(lease not in line and identity not in line for line in decoded.errors))
         self.assertIn("[REDACTED]", decoded.errors[0])
+
+
+class StagedSourceTest(unittest.TestCase):
+    """An error in the build's staged copy names the project's own file."""
+
+    PROJECT = "C:\\dev\\projects\\MyFirstMod"
+    STAGED = (
+        "C:\\dev\\tools-temp\\dayz-mcp-native-wcl2ifmo"
+        "\\dayz-mcp-build-17gvki_c\\MyFirstMod"
+    )
+
+    def _log(self, path: str) -> bytes:
+        return (
+            f"[2026-12-25 08:46:24,799] [ERROR]: <log4net.Error>Exception during StringFormat: "
+            f"bad <format>!> File {path}\\config.cpp, line 5: /CfgPatches/MyFirstMod.units: "
+            "'w' encountered instead of ';'</format><args>{}</args></log4net.Error>\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> Config : some input after EndOfFile.\n"
+            f"[2026-12-25 08:46:24,805] [ERROR]: !> Error reading config file '{path}\\config.cpp'\n"
+        ).encode("utf-8")
+
+    def test_the_staged_folder_becomes_the_projects_folder(self) -> None:
+        report = build_report.addon_builder_report(
+            self._log(self.STAGED),
+            pbo="C:\\dev\\mods\\@MyFirstMod\\Addons\\MyFirstMod.pbo",
+            staged_source=self.STAGED,
+            source=self.PROJECT,
+        )
+        self.assertEqual(
+            list(report.errors),
+            [
+                "File C:\\dev\\projects\\MyFirstMod\\config.cpp, line 5: "
+                "/CfgPatches/MyFirstMod.units: 'w' encountered instead of ';'",
+                "Config : some input after EndOfFile.",
+                "Error reading config file 'C:\\dev\\projects\\MyFirstMod\\config.cpp'",
+            ],
+        )
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_ERROR)
+        text = build_report.remediation(report)
+        self.assertIn("C:\\dev\\projects\\MyFirstMod\\config.cpp", text)
+        self.assertIn("line 5", text)
+        self.assertNotIn("dayz-mcp-build-", text)
+        self.assertNotIn("dayz-mcp-build-", " ".join(report.errors))
+
+    def test_the_short_and_differently_cased_form_is_rewritten_too(self) -> None:
+        staged = (
+            "c:\\users\\WILLY-~1\\appdata\\local\\temp\\dayz-mcp-native-abc"
+            "\\DAYZ-MCP-BUILD-17GVKI_C\\MyFirstMod"
+        )
+        logged = (
+            "C:\\USERS\\WILLY-~1\\AppData\\Local\\Temp\\Dayz-Mcp-Native-Abc"
+            "\\dayz-mcp-build-17gvki_c\\MyFirstMod"
+        )
+        report = build_report.addon_builder_report(
+            self._log(logged), pbo=PBO, staged_source=staged, source=self.PROJECT
+        )
+        self.assertEqual(
+            list(report.errors),
+            [
+                "File C:\\dev\\projects\\MyFirstMod\\config.cpp, line 5: "
+                "/CfgPatches/MyFirstMod.units: 'w' encountered instead of ';'",
+                "Config : some input after EndOfFile.",
+                "Error reading config file 'C:\\dev\\projects\\MyFirstMod\\config.cpp'",
+            ],
+        )
+
+    def test_a_path_that_is_already_the_projects_is_left_alone(self) -> None:
+        report = build_report.addon_builder_report(
+            self._log(self.PROJECT),
+            pbo=PBO,
+            staged_source=self.PROJECT,
+            source=self.PROJECT,
+        )
+        self.assertEqual(
+            report.errors[0],
+            "File C:\\dev\\projects\\MyFirstMod\\config.cpp, line 5: "
+            "/CfgPatches/MyFirstMod.units: 'w' encountered instead of ';'",
+        )
+
+    def test_the_rewrite_happens_before_the_line_is_cut(self) -> None:
+        long_staged = "C:\\" + "segment\\" * 45 + "dayz-mcp-build-x\\MyFirstMod"
+        report = build_report.addon_builder_report(
+            self._log(long_staged), pbo=PBO, staged_source=long_staged, source=self.PROJECT
+        )
+        self.assertEqual(len(report.errors[0]), len(report.errors[0].strip()))
+        self.assertIn("C:\\dev\\projects\\MyFirstMod\\config.cpp", report.errors[0])
+        self.assertTrue(report.errors[0].endswith("'w' encountered instead of ';'"))
+        self.assertNotIn("dayz-mcp-build-", " ".join(report.errors))
+        self.assertNotIn("dayz-mcp-build-", build_report.remediation(report))
+
+
+class SourceFolderNameTest(unittest.TestCase):
+    """AddonBuilder names the .pbo after the source folder, not the mod."""
+
+    FOLDER = "C:\\Users\\me\\Mis mods\\mi-mod de prueba"
+    MOD = "OtroMod"
+
+    def test_the_cause_is_in_the_closed_list(self) -> None:
+        self.assertIn("source_folder_name", build_report.CAUSES)
+        self.assertEqual(build_report.CAUSE_SOURCE_FOLDER_NAME, "source_folder_name")
+
+    def test_the_report_names_the_folder_and_the_mod(self) -> None:
+        report = build_report.source_folder_name_report(self.FOLDER, self.MOD)
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_FOLDER_NAME)
+        self.assertEqual(list(report.errors), [self.FOLDER, self.MOD])
+        text = build_report.remediation(report)
+        self.assertIn(self.FOLDER, text)
+        self.assertIn(self.MOD, text)
+        self.assertIn("AddonBuilder", text)
+        self.assertIn("name of the source folder", text)
+        self.assertIn("--project-mod OtroMod", text)
+        self.assertIn(
+            '--project-source "C:\\Users\\me\\Mis mods\\OtroMod"', text
+        )
+        self.assertIn("repeat the call", text)
+
+    def test_the_block_round_trips_and_fits_with_long_names(self) -> None:
+        folder = "C:\\" + "\U0001f680" * 146 + "\\" + "x" * 146
+        mod = "\U0001f680" * 300
+        report = build_report.source_folder_name_report(folder, mod)
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        decoded = _decode(block)
+        self.assertEqual(decoded.cause, build_report.CAUSE_SOURCE_FOLDER_NAME)
+        self.assertEqual(decoded.errors, (folder, mod))
+
+    def test_a_cause_without_both_names_is_refused(self) -> None:
+        for errors in ([], [self.FOLDER], [self.FOLDER, self.MOD, "extra"]):
+            with self.subTest(errors=errors):
+                value = {
+                    "cause": "source_folder_name",
+                    "deadline_s": None,
+                    "errors": errors,
+                    "pbo": None,
+                }
+                block = build_report.MARK + build_report.canonical_json(value) + b"\n"
+                rest, report = build_report.decode(block)
+                self.assertEqual(rest, block)
+                self.assertIsNone(report)
 
 
 class FileLineCostTest(unittest.TestCase):
