@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import ntpath
@@ -3547,6 +3548,61 @@ def _stdio_entry(
     }
 
 
+# The two flags the CONFIG_EMBEDDED finding asks setup to rewrite away: a
+# registration that embeds the server has no --client entry. setup's desired
+# argv never carries either one, so the registration transaction refuses the
+# rewrite as registration_would_drop_options unless only these are dropped.
+_EMBEDDED_REWRITE_FLAGS = frozenset({"--embedded", "--daemon"})
+
+
+def _only_embedded_flags_dropped(error: install_mcp.InstallerContractError) -> bool:
+    """True when a drop refusal names only --embedded or --daemon.
+
+    The transaction raises registration_would_drop_options before touching a
+    registration, listing each role as ``ROLE:flag,flag`` in the detail of
+    its message. Anything else listed (a flag someone added on purpose) keeps
+    the refusal.
+    """
+    if getattr(error, "code", None) != "registration_would_drop_options":
+        return False
+    message = str(error)
+    prefix = "registration_would_drop_options: "
+    if not message.startswith(prefix):
+        return False
+    detail = message[len(prefix):].split(" (re-run with ", 1)[0]
+    flags: set[str] = set()
+    for entry in detail.split(";"):
+        role, separator, names = entry.partition(":")
+        if not separator or not role or not names:
+            return False
+        flags.update(name for name in names.split(",") if name)
+    return bool(flags) and flags <= _EMBEDDED_REWRITE_FLAGS
+
+
+def _register_clients_for_setup(
+    options: install_mcp.InstallerOptions,
+    venv_python: Path,
+    *,
+    runner: Callable[..., object],
+) -> dict[str, object]:
+    """register_clients, rewriting an --embedded/--daemon entry to --client.
+
+    setup is the CONFIG_EMBEDDED remedy, so it must be able to replace an
+    entry that carries --embedded or --daemon. Those flags are not in the
+    desired argv, so the transaction refuses to drop them. When its refusal
+    names only those two flags, retry once with allow_option_removal=True; a
+    refusal that also names any other option (--supervised, an unknown flag)
+    is raised as it is.
+    """
+    try:
+        return install_mcp.register_clients(options, venv_python, runner=runner)
+    except install_mcp.InstallerContractError as error:
+        if not _only_embedded_flags_dropped(error):
+            raise
+        retry = dataclasses.replace(options, allow_option_removal=True)
+        return install_mcp.register_clients(retry, venv_python, runner=runner)
+
+
 def _run_setup(
     argv: Sequence[str] | None = None,
     *,
@@ -4100,7 +4156,7 @@ def _run_setup(
                 dayz_root=dayz_root,
             ),
         )
-        report = install_mcp.register_clients(options, venv_python, runner=runner)
+        report = _register_clients_for_setup(options, venv_python, runner=runner)
         reported = report.get("clients") if isinstance(report, dict) else None
         if isinstance(reported, list) and all(
             isinstance(client, str) for client in reported

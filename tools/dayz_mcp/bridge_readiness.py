@@ -382,7 +382,8 @@ def _server_read_ready(status: dict[str, Any]) -> dict[str, Any]:
     if s_bind == "BOUND" and not _finite_poll_age(server.get("bound_last_poll_age_s")):
         return _not_ready_with_process(status, "server", "binding_not_ready")
     if s_age is None and client.get("last_poll_age_s") is None:
-        return {"ready": False, "reason": "no_run"}
+        # A server read names the server's own process, never the client's.
+        return _not_ready_with_process(status, "server", "no_run")
     if not s_live:
         return _not_ready_with_process(status, "server", "server_poll_stale")
     return {"ready": False, "reason": "version_mismatch"}
