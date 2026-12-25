@@ -18,7 +18,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import install_mcp
-from dayz_mcp import entry, host_config, setup_cmd
+from dayz_mcp import entry, host_config, launcher_registry, setup_cmd
 from dayz_mcp.server_cli import InstanceSelectionError, reset_instance_context_for_tests
 from tests.pe_helpers import write_fake_x64_pe
 
@@ -157,6 +157,11 @@ class SetupCmdTest(unittest.TestCase):
         self.write_item_version("1.6", self.pbo_sha)
         self.wheel_version_file = self.base / "wheel_VERSION.json"
         self.write_wheel_version("1.6", self.pbo_sha)
+        # A compiled launcher registry beside the package: these tests pin the
+        # compiled path, which always wins over the Python launcher.
+        self.launcher_registry = self.base / "compiled-registry" / "approved-launchers.json"
+        self.launcher_registry.parent.mkdir()
+        self.launcher_registry.write_text("{}", encoding="utf-8")
         self.runner = FakeRunner()
         self.registry_calls: list[tuple[str, str, str]] = []
         self.register_calls: list[dict[str, object]] = []
@@ -184,6 +189,9 @@ class SetupCmdTest(unittest.TestCase):
             ),
             mock.patch.object(
                 setup_cmd, "_in_packaged_process", return_value=False
+            ),
+            mock.patch.object(
+                launcher_registry, "_CANONICAL_REGISTRY", self.launcher_registry
             ),
         ]
         for patcher in self._patches:
@@ -295,6 +303,14 @@ class SetupCmdTest(unittest.TestCase):
         return {
             "client_profiles_arg": f"-profiles={client}",
             "dayz_test_run": {
+                "build_ready": False,
+                "launcher": {
+                    "error": "launcher_not_verified",
+                    "kind": "compiled",
+                    "ok": False,
+                    "projects": [],
+                    "remedy": setup_cmd._LAUNCHER_BUILD_STEP,
+                },
                 "missing": missing,
                 "next_steps": [remedies[name] for name in missing]
                 + [setup_cmd._LAUNCHER_BUILD_STEP],

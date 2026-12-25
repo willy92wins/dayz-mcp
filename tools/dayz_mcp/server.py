@@ -423,7 +423,11 @@ from dayz_mcp.box_occupancy import (
 # These imports bind definitions only; they do not launch or acquire anything.
 from dayz_mcp import coordination_auto_repair  # noqa: F401
 if os.name == "nt":
-    from dayz_mcp import native_bundle, native_launcher_backend
+    # The relay's AddonBuilder include list imports this lazily on a build;
+    # loading it here keeps it inside the server source snapshot below.
+    import build_native_launcher  # noqa: F401
+    from dayz_mcp import native_bundle, native_launcher_backend  # noqa: F401
+    from dayz_mcp import windows_launcher, windows_relay, windows_worker_host  # noqa: F401
 else:
     # The Linux closure: the bundle loader, the relay, the stand-in that
     # secure_launcher imports as native_launcher_backend, the Steam gate and
@@ -9205,7 +9209,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "DayZ, also with build=true and pack_only=true; pack_only only "
             "skips binarization. "
             "build=true binarizes only when pack_only is false and the source "
-            "has binarizable assets. Binarize requires the source folder name "
+            "has binarizable assets. A binarized build packs scripts, interface "
+            "files (layouts, imagesets, styles, fonts), textures and materials, "
+            "sounds, animation files, .xml, .csv, .json, .txt and .html, and "
+            "leaves out the sources (.png, .tga, .psd, .hpp); -packonly packs "
+            "everything. Binarize requires the source folder name "
             "to match the PBO namespace, ignoring ASCII case, and otherwise "
             "fails before AddonBuilder with build_namespace_source_mismatch "
             "and does not start DayZ. pack_only=true, and a build with no "
@@ -16733,8 +16741,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         description=(
             "List approved dayz_test_run project names from the sealed "
             "request policy (the `mod` field). No host paths. The policy is "
-            "produced by build_native_launcher.py; a clone that has not "
-            "built it fails with launcher_policy_missing."
+            "produced by build_native_launcher.py, or by dayz-mcp setup for "
+            "the Python launcher bundle when no launcher registry exists; a "
+            "clone that has not built it fails with launcher_policy_missing."
         )
     )
     async def list_projects() -> dict[str, Any]:

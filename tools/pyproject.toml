@@ -20,10 +20,10 @@ dayz-mcp = "dayz_mcp.entry:main"
 
 [tool.setuptools]
 packages = ["dayz_mcp"]
-py-modules = ["mcp_capture", "install_mcp", "p0s_gate"]
+py-modules = ["mcp_capture", "install_mcp", "p0s_gate", "build_native_launcher"]
 
 [tool.setuptools.package-data]
-dayz_mcp = ["playbooks/*.toml", "playbooks/*.py", "playbooks/*.md", "playbooks/fixtures/*/*.json", "skills/*/*.md", "skills/*/references/*.md", "adapters/*.json", "VERSION.json"]
+dayz_mcp = ["playbooks/*.toml", "playbooks/*.py", "playbooks/*.md", "playbooks/fixtures/*/*.json", "skills/*/*.md", "skills/*/references/*.md", "adapters/*.json", "VERSION.json", "launcher_src/*"]
 
 [tool.setuptools.data-files]
 "Lib/site-packages" = ["mcp-grab.ps1"]

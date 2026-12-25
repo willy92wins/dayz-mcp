@@ -1,0 +1,1789 @@
+"""The Windows Python launcher relay: real children and a small fake host.
+
+Every test starts real processes through ``windows_relay`` with a fake host
+source taken as ``verified_bundle.host_source``: a few kilobytes of Python
+that speaks the broker protocol (four-byte length frames, ``DZW1`` terminal)
+and records the arguments, environment and working folder each child
+received. AddonBuilder is a copy of the base interpreter renamed
+``AddonBuilder.exe`` that runs the ``__main__.py`` of the build source folder.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import psutil
+
+from tests._tiers import slow_test
+
+WINDOWS = os.name == "nt"
+
+if WINDOWS:
+    import _winapi
+
+    from dayz_mcp import (
+        native_launcher_backend,
+        server_cli,
+        windows_launcher,
+        windows_relay,
+    )
+    from dayz_mcp import dayz_tools_paths
+    from dayz_mcp.native_broker_protocol import BrokerKind, encode_request
+    import build_native_launcher
+
+TOOLS = Path(__file__).resolve().parent.parent
+
+IDENTITY = '{"client":"relay-test-client"}'
+LEASE = "lease-token-for-relay-tests"
+POLICY = '{"normal":true}'
+RUN_ID = "11111111-1111-4111-8111-111111111111"
+RUN_ID_2 = "22222222-2222-4222-8222-222222222222"
+BROKER_FAILURE = b'{"error":"broker_child_failed","ok":false}'
+
+
+def _base_python() -> str:
+    return getattr(sys, "_base_executable", "") or sys.executable
+
+
+def _b16(raw: bytes) -> str:
+    return base64.b64encode(raw).decode("ascii")
+
+
+_FAKE_HOST = r'''
+import base64
+import json
+import os
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+
+_HEADER = struct.Struct("<4sBBHII32s")
+
+
+def _canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _read_exact(stream, size):
+    data = b""
+    while len(data) < size:
+        chunk = stream.read(size - len(data))
+        if not chunk:
+            raise SystemExit(3)
+        data += chunk
+    return data
+
+
+def _read_frame(stream):
+    header = _read_exact(stream, _HEADER.size)
+    _magic, _version, _kind, _flags, payload_size, stdin_size, _sha = _HEADER.unpack(header)
+    return header + _read_exact(stream, payload_size + stdin_size)
+
+
+def _options(argv):
+    parsed = {"lifecycle": "--lifecycle-child" in argv}
+    index = 0
+    while index < len(argv):
+        if argv[index] == "--lifecycle-child":
+            index += 1
+            continue
+        parsed[argv[index]] = argv[index + 1]
+        index += 2
+    return parsed
+
+
+def _command_line():
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetCommandLineW.restype = ctypes.c_wchar_p
+    return kernel32.GetCommandLineW()
+
+
+def _write_json(path, value):
+    path.write_bytes(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+
+
+def _observe(bundle, role, extra=None):
+    out = {
+        "argv": list(sys.argv),
+        "command_line": _command_line(),
+        "cwd": os.getcwd(),
+        "env": dict(os.environ),
+        "pid": os.getpid(),
+        "role": role,
+    }
+    if extra:
+        out.update(extra)
+    folder = bundle / "obs"
+    folder.mkdir(parents=True, exist_ok=True)
+    _write_json(folder / ("%s-%d.json" % (role, os.getpid())), out)
+    return out
+
+
+def _watch_cancel(bundle, handle_text, flag):
+    import msvcrt
+
+    try:
+        descriptor = msvcrt.open_osfhandle(int(handle_text), os.O_RDONLY)
+    except OSError:
+        flag.set()
+        return
+    try:
+        os.read(descriptor, 1)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+    folder = bundle / "obs"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / ("cancel-%d.txt" % os.getpid())).write_text(repr(time.time()), encoding="utf-8")
+    flag.set()
+
+
+def _worker(bundle, config):
+    cancel = threading.Event()
+    handle = os.environ.get("DAYZ_MCP_CANCEL_HANDLE")
+    if handle is not None:
+        threading.Thread(
+            target=_watch_cancel, args=(bundle, handle, cancel), daemon=True
+        ).start()
+    observed = {}
+    if config.get("read_bootstrap", True):
+        frame = _read_frame(sys.stdin.buffer)
+        observed["bootstrap_size"] = len(frame)
+    _observe(bundle, "worker", observed)
+    responses = []
+    responses_path = bundle / "obs" / ("responses-%d.json" % os.getpid())
+    for step in config.get("steps", []):
+        op = step["op"]
+        if op == "send":
+            frame = base64.b64decode(step["frame"])
+            sys.stdout.buffer.write(struct.pack("<I", len(frame)) + frame)
+            sys.stdout.buffer.flush()
+            if step.get("expect_response", True):
+                size = struct.unpack("<I", _read_exact(sys.stdin.buffer, 4))[0]
+                responses.append(_read_exact(sys.stdin.buffer, size).decode("utf-8"))
+                _write_json(responses_path, {"responses": responses})
+        elif op == "terminal":
+            body = b"DZW1" + _canonical(step["body"])
+            sys.stdout.buffer.write(struct.pack("<I", len(body)) + body)
+            sys.stdout.buffer.flush()
+        elif op == "raw":
+            sys.stdout.buffer.write(base64.b64decode(step["data"]))
+            sys.stdout.buffer.flush()
+        elif op == "sleep":
+            time.sleep(float(step["seconds"]))
+        elif op == "wait_cancel":
+            deadline = time.monotonic() + float(step.get("timeout", 10.0))
+            while not cancel.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+        elif op == "close_stdout":
+            sys.stdout.buffer.close()
+        elif op == "exit":
+            raise SystemExit(int(step["code"]))
+    return 0
+
+
+def _lifecycle(bundle, config):
+    frame = _read_frame(sys.stdin.buffer)
+    _observe(bundle, "lifecycle", {"frame": base64.b64encode(frame).decode("ascii")})
+    sleep = float(config.get("sleep", 0))
+    if sleep:
+        time.sleep(sleep)
+    if "raw" in config:
+        data = base64.b64decode(config["raw"])
+    else:
+        data = _canonical(config.get("response", {"ok": True}))
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+    return int(config.get("exit", 0))
+
+
+def main():
+    options = _options(sys.argv[1:])
+    bundle = Path(options["--bundle"])
+    config = json.loads((bundle / "fake-host.json").read_text(encoding="utf-8"))
+    if options["lifecycle"]:
+        return _lifecycle(bundle, config.get("lifecycle", {}))
+    return _worker(bundle, config.get("worker", {}))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+_ADDON_PROGRAM = r'''
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def _command_line():
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetCommandLineW.restype = ctypes.c_wchar_p
+    return kernel32.GetCommandLineW()
+
+
+def _canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def main():
+    here = Path(__file__).resolve().parent
+    behavior = json.loads((here / "addon.json").read_text(encoding="utf-8"))
+    arguments = list(sys.argv[1:])
+    target = None
+    prefix = None
+    temp = None
+    include = None
+    flags = []
+    for argument in arguments:
+        if argument.startswith("-prefix="):
+            prefix = argument.split("=", 1)[1]
+        elif argument.startswith("-temp="):
+            temp = Path(argument.split("=", 1)[1])
+        elif argument.startswith("-include="):
+            include = argument.split("=", 1)[1]
+        elif argument in ("-clear", "-packonly"):
+            flags.append(argument)
+        elif target is None:
+            target = Path(argument)
+    if temp is not None:
+        temp.mkdir(parents=True, exist_ok=True)
+    observed = {
+        "argv": arguments,
+        "command_line": _command_line(),
+        "cwd": os.getcwd(),
+        "env": dict(os.environ),
+        "flags": flags,
+        "include": None,
+        "pid": os.getpid(),
+        "prefix": prefix,
+        "target": None if target is None else str(target),
+        "temp": None if temp is None else str(temp),
+    }
+    if include is not None:
+        try:
+            raw = Path(include).read_bytes()
+        except OSError:
+            observed["include"] = {"present": False}
+        else:
+            observed["include"] = {
+                "present": True,
+                "length": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "path": include,
+            }
+    if temp is not None:
+        (temp / ("addon-observed-%d.json" % os.getpid())).write_text(
+            json.dumps(observed, sort_keys=True), encoding="utf-8"
+        )
+        (temp / ("addon-started-%d.json" % os.getpid())).write_text(
+            json.dumps({"pid": os.getpid(), "parent": os.getppid()}), encoding="utf-8"
+        )
+    if behavior.get("grandchild"):
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", "import time; time.sleep(120)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if temp is not None:
+            (temp / ("grandchild-%d.json" % os.getpid())).write_text(
+                json.dumps({"pid": child.pid, "parent": os.getpid()}), encoding="utf-8"
+            )
+    sleep = float(behavior.get("sleep", 0))
+    if sleep:
+        time.sleep(sleep)
+    output = behavior.get("output")
+    if output:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    action = behavior.get("pbo", "create")
+    pbo_name = behavior.get("pbo_name", prefix)
+    pbo = None if target is None or pbo_name is None else target / (pbo_name + ".pbo")
+    if action == "create" and pbo is not None:
+        target.mkdir(parents=True, exist_ok=True)
+        pbo.write_bytes(b"PBO" * int(behavior.get("size", 4)))
+    elif action == "empty" and pbo is not None:
+        target.mkdir(parents=True, exist_ok=True)
+        pbo.write_bytes(b"")
+    return int(behavior.get("exit", 0))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+@unittest.skipUnless(WINDOWS, "the Windows Python launcher relay")
+class AddonBuilderLookupTest(unittest.TestCase):
+    """The layout must be the one of the candidate whose builder was validated."""
+
+    def setUp(self) -> None:
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        self.root = Path(self._temporary.name)
+
+    def _tools(self, name: str) -> Path:
+        return self.root / name / "steamapps" / "common" / "DayZ Tools"
+
+    def _complete(self, name: str) -> Path:
+        tools = self._tools(name)
+        (self.root / name).mkdir(parents=True, exist_ok=True)
+        (self.root / name / dayz_tools_paths.STEAM_CLIENT_DLL).write_bytes(b"")
+        dayz = self.root / name / "steamapps" / "common" / "DayZ"
+        dayz.mkdir(parents=True, exist_ok=True)
+        (dayz / dayz_tools_paths.DIAG_NAME).write_bytes(b"")
+        return tools
+
+    def _builder(self, tools: Path, *, parts: tuple[str, ...] = ("Bin", "AddonBuilder")) -> Path:
+        expected = tools.joinpath(*parts, dayz_tools_paths.ADDON_BUILDER_EXE_NAME)
+        expected.parent.mkdir(parents=True, exist_ok=True)
+        expected.write_bytes(b"builder")
+        return expected
+
+    def _lookup_with(
+        self,
+        environ: dict[str, str],
+        read: object,
+        game_directories: list[str] | None = None,
+    ) -> str | None:
+        nowhere = self.root / "not-installed"
+        with (
+            patch.object(dayz_tools_paths, "read_registry_string", side_effect=read),
+            patch.multiple(
+                dayz_tools_paths,
+                DEFAULT_TOOLS_ROOT=nowhere / "tools",
+                DEFAULT_STEAM_ROOT=nowhere / "steam",
+                DEFAULT_DAYZ_ROOT=nowhere / "dayz",
+            ),
+        ):
+            return windows_relay._find_addon_builder(
+                environ, game_directories=game_directories
+            )
+
+    def _lookup(self, environ: dict[str, str], registered: Path) -> str | None:
+        key = dayz_tools_paths.REGISTRY_TOOLS_KEYS[0]
+
+        def read(hive: str, subkey: str, value: str) -> str | None:
+            return str(registered) if (hive, subkey, value) == key else None
+
+        return self._lookup_with(environ, read)
+
+    def test_the_candidate_that_passed_the_reparse_check_provides_the_program(self) -> None:
+        rejected = self._complete("first")
+        junction = rejected / "Bin" / "AddonBuilder" / "custom"
+        junction.parent.mkdir(parents=True)
+        target = self.root / "outside"
+        target.mkdir()
+        (target / dayz_tools_paths.ADDON_BUILDER_EXE_NAME).write_bytes(b"rejected")
+        _winapi.CreateJunction(str(target), str(junction))
+        accepted = self._complete("second")
+        expected = (
+            accepted
+            / "Bin"
+            / "AddonBuilder"
+            / "custom"
+            / dayz_tools_paths.ADDON_BUILDER_EXE_NAME
+        )
+        expected.parent.mkdir(parents=True)
+        expected.write_bytes(b"accepted")
+        found = self._lookup(
+            {
+                dayz_tools_paths.TOOLS_ENV: str(rejected),
+                dayz_tools_paths.ADDON_BUILDER_DIR_ENV: r"Bin\AddonBuilder\custom",
+            },
+            accepted,
+        )
+        assert found is not None
+        self.assertEqual(Path(found), expected)
+
+    def test_a_dayz_in_a_second_library_does_not_hide_the_addon_builder(self) -> None:
+        # Case (a): Steam and DayZ Tools under the default Steam folder, DayZ in
+        # another library whose libraryfolders.vdf the relay never reads.
+        steam = self.root / "first"
+        (steam / "steamapps" / "common").mkdir(parents=True)
+        (steam / dayz_tools_paths.STEAM_CLIENT_DLL).write_bytes(b"steamclient")
+        tools = self._tools("first")
+        expected = self._builder(tools)
+        library = self.root / "library-two" / "steamapps" / "common" / "DayZ"
+        library.mkdir(parents=True)
+        (library / dayz_tools_paths.DIAG_NAME).write_bytes(b"diag")
+        key = dayz_tools_paths.REGISTRY_TOOLS_KEYS[0]
+
+        def read(hive: str, subkey: str, value: str) -> str | None:
+            return str(tools) if (hive, subkey, value) == key else None
+
+        found = self._lookup_with({}, read)
+        self.assertIsNotNone(found)
+        self.assertEqual(Path(str(found)), expected)
+
+    def test_a_steam_on_another_drive_does_not_hide_the_addon_builder(self) -> None:
+        # Case (b): Steam on its own drive, DayZ and DayZ Tools together in
+        # another library named by DAYZ_TOOLS_PATH; no library has the client DLL
+        # beside the Tools.
+        library = self.root / "library-two"
+        (library / "steamapps" / "common" / "DayZ").mkdir(parents=True)
+        (library / "steamapps" / "common" / "DayZ" / dayz_tools_paths.DIAG_NAME).write_bytes(
+            b"diag"
+        )
+        tools = library / "steamapps" / "common" / "DayZ Tools"
+        expected = self._builder(tools)
+        steam = self.root / "steam-e"
+        (steam / "steamapps").mkdir(parents=True)
+        (steam / dayz_tools_paths.STEAM_CLIENT_DLL).write_bytes(b"steamclient")
+        steam_key = dayz_tools_paths.REGISTRY_STEAM_KEYS[0]
+
+        def read(hive: str, subkey: str, value: str) -> str | None:
+            return str(steam) if (hive, subkey, value) == steam_key else None
+
+        found = self._lookup_with({dayz_tools_paths.TOOLS_ENV: str(tools)}, read)
+        self.assertIsNotNone(found)
+        self.assertEqual(Path(str(found)), expected)
+
+    def test_a_dayz_in_a_second_library_provides_the_tools_through_its_game_directory(self) -> None:
+        # DayZ and DayZ Tools together in another library, named only by the
+        # bundle's game_directory: no DAYZ_TOOLS_PATH and no registry entry.
+        common = self.root / "library-two" / "steamapps" / "common"
+        dayz = common / "DayZ"
+        dayz.mkdir(parents=True)
+        expected = self._builder(common / "DayZ Tools")
+
+        def read(hive: str, subkey: str, value: str) -> str | None:
+            return None
+
+        self.assertIsNone(self._lookup_with({}, read))
+        found = self._lookup_with({}, read, game_directories=[str(dayz)])
+        self.assertIsNotNone(found)
+        self.assertEqual(Path(str(found)), expected)
+
+    def test_a_candidate_with_its_builder_is_used_without_steam_or_diag(self) -> None:
+        # Building needs AddonBuilder alone; the Steam client and DayZDiag are
+        # prerequisites of a run, not of finding the builder.
+        tools = self._tools("first")
+        expected = self._builder(tools)
+        found = self._lookup({dayz_tools_paths.TOOLS_ENV: str(tools)}, tools)
+        self.assertIsNotNone(found)
+        self.assertEqual(Path(str(found)), expected)
+
+    def test_a_candidate_without_its_builder_falls_through_to_the_next(self) -> None:
+        incomplete = self._tools("first")
+        (incomplete / "Bin" / "AddonBuilder").mkdir(parents=True)
+        accepted = self._complete("second")
+        expected = self._builder(accepted)
+        found = self._lookup({dayz_tools_paths.TOOLS_ENV: str(incomplete)}, accepted)
+        self.assertIsNotNone(found)
+        self.assertEqual(Path(str(found)), expected)
+
+
+@slow_test
+@unittest.skipUnless(WINDOWS, "the Windows Python launcher relay")
+class WindowsRelayTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        self.root = Path(os.path.realpath(self._temporary.name))
+        self.private_parent = self.root / "temp"
+        self.private_parent.mkdir()
+        self.bundle_root = self.root / "bundle"
+        self.bundle_root.mkdir()
+        self.obs = self.bundle_root / "obs"
+        self.obs.mkdir()
+        self.shared = self.root / "shared"
+        self.lifecycle_config: dict[str, object] = {}
+        environ = patch.dict(
+            os.environ,
+            {
+                "TEMP": str(self.private_parent),
+                "TMP": str(self.private_parent),
+                "TMPDIR": str(self.private_parent),
+                "DAYZ_MCP_SHARED_ROOT": str(self.shared),
+                "DAYZ_TOOLS_PATH": str(self.root / "missing-tools"),
+            },
+        )
+        environ.start()
+        self.addCleanup(environ.stop)
+        cached = patch.object(tempfile, "tempdir", str(self.private_parent))
+        cached.start()
+        self.addCleanup(cached.stop)
+        revalidate = patch.object(
+            windows_launcher.WindowsOpenedLauncher,
+            "revalidate",
+            lambda self: None,
+        )
+        revalidate.start()
+        self.addCleanup(revalidate.stop)
+        self.opened = windows_launcher.WindowsOpenedLauncher("dayz-test-v1", self.bundle_root)
+        self.bundle = windows_launcher.VerifiedWindowsBundle(
+            sealed_policies=(),
+            manifest_sha256="0" * 64,
+            app_sha256="AB" * 32,
+            root=self.bundle_root,
+            host_source=_FAKE_HOST.encode("utf-8"),
+        )
+        self.source: Path | None = None
+        self.target: Path | None = None
+        self.build_temp: Path | None = None
+
+    # ------------------------------------------------------------ fixtures
+
+    def reset_observations(self) -> None:
+        if self.obs.exists():
+            shutil.rmtree(self.obs, ignore_errors=True)
+        self.obs.mkdir(parents=True, exist_ok=True)
+
+    def configure(
+        self,
+        *,
+        worker: dict[str, object] | None = None,
+        lifecycle: dict[str, object] | None = None,
+    ) -> None:
+        self.lifecycle_config = lifecycle or {}
+        payload = {"worker": worker or {}, "lifecycle": self.lifecycle_config}
+        (self.bundle_root / "fake-host.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+
+    def bootstrap(self, body: object = None) -> bytes:
+        raw = json.dumps(body if body is not None else {"request": "test"}).encode("utf-8")
+        return encode_request(
+            BrokerKind.PRIVATE_WORKER,
+            {"request_sha256": hashlib.sha256(raw).hexdigest()},
+            stdin=raw,
+        )
+
+    @staticmethod
+    def lifecycle_frame(command: str = "start", *, run_id: str | None = None) -> bytes:
+        run = run_id if run_id is not None else RUN_ID
+        payload: dict[str, object] = {
+            "command": command,
+            "launch_operation_id": None,
+            "run_id": run,
+        }
+        stdin = b""
+        if command == "start":
+            stdin = b'{"action":"start"}'
+        if command in ("stop", "adopt", "reap", "ack") and run_id is None:
+            payload["run_id"] = RUN_ID
+        return encode_request(BrokerKind.LIFECYCLE_CLI, payload, stdin=stdin)
+
+    def _addon_payload(self, **overrides: object) -> dict[str, object]:
+        assert self.source is not None and self.target is not None and self.build_temp is not None
+        payload: dict[str, object] = {
+            "clear": False,
+            "pack_only": False,
+            "prefix": "Test",
+            "source": str(self.source),
+            "target": str(self.target),
+            "temp": str(self.build_temp),
+        }
+        payload.update(overrides)
+        return payload
+
+    def addon_frame(self, **overrides: object) -> bytes:
+        return encode_request(BrokerKind.ADDON_BUILDER, self._addon_payload(**overrides))
+
+    def prepare_addon_build(
+        self,
+        *,
+        prefix: str = "Test",
+        behavior: dict[str, object] | None = None,
+        marker: bytes | None = None,
+        leaf: str | None = None,
+    ) -> None:
+        source = self.root / "src" / (leaf or prefix)
+        source.mkdir(parents=True, exist_ok=True)
+        (source / "__main__.py").write_text(_ADDON_PROGRAM, encoding="utf-8")
+        settings = dict(behavior or {})
+        settings.setdefault("pbo_name", prefix)
+        (source / "addon.json").write_text(json.dumps(settings), encoding="utf-8")
+        if marker is not None:
+            (source / "$PBOPREFIX$").write_bytes(marker)
+        self.source = source
+        self.target = self.root / "mods" / ("@" + prefix) / "Addons"
+        self.target.mkdir(parents=True, exist_ok=True)
+        self.build_temp = self.root / "build" / prefix
+        self.build_temp.mkdir(parents=True, exist_ok=True)
+
+    def _install_fake_addon_program(self, tools: Path) -> None:
+        builder = tools / "Bin" / "AddonBuilder"
+        builder.mkdir(parents=True, exist_ok=True)
+        base = Path(sys.base_prefix)
+        dll_name = "python%d%d.dll" % (sys.version_info.major, sys.version_info.minor)
+        shutil.copyfile(
+            base / "python.exe" if (base / "python.exe").is_file() else _base_python(),
+            builder / "AddonBuilder.exe",
+        )
+        shutil.copyfile(base / dll_name, builder / dll_name)
+        for name in ("vcruntime140.dll", "vcruntime140_1.dll"):
+            if (base / name).is_file():
+                shutil.copyfile(base / name, builder / name)
+        (builder / (Path(dll_name).stem + "._pth")).write_text(
+            str(base / "Lib") + "\n" + str(base / "DLLs") + "\n", encoding="utf-8"
+        )
+
+    def install_fake_dayz_tools(self, *, with_program: bool = True) -> Path:
+        steam = self.root / "steam"
+        common = steam / "steamapps" / "common"
+        tools = common / "DayZ Tools"
+        builder = tools / "Bin" / "AddonBuilder"
+        builder.mkdir(parents=True, exist_ok=True)
+        (common / "DayZ").mkdir(parents=True, exist_ok=True)
+        (common / "DayZ" / "DayZDiag_x64.exe").write_bytes(b"MZ")
+        (steam / "steamclient.dll").write_bytes(b"MZ")
+        if with_program:
+            self._install_fake_addon_program(tools)
+        os.environ["DAYZ_TOOLS_PATH"] = str(tools)
+        return tools
+
+    def _runtime_document(self, game_directory: Path) -> dict[str, object]:
+        dev_root = self.root / "dev"
+        missions = dev_root / "_server" / "mpmissions"
+        mods_root = self.root / "mods"
+        build_temp_root = self.root / "build"
+        for folder in (
+            missions / "dayzOffline.chernarusplus",
+            missions / "dayzOffline.enoch",
+            missions / "dayzOffline.sakhal",
+            mods_root,
+            build_temp_root,
+        ):
+            folder.mkdir(parents=True, exist_ok=True)
+        return {
+            "format_version": 1,
+            "projects": [
+                {
+                    "build_source_basename": "Test",
+                    "build_temp_root": str(build_temp_root),
+                    "dev_root": str(dev_root),
+                    "diag_executable": str(game_directory / "DayZDiag_x64.exe"),
+                    "game_directory": str(game_directory),
+                    "mission_aliases": {
+                        "chernarus": str(missions / "dayzOffline.chernarusplus"),
+                        "livonia": str(missions / "dayzOffline.enoch"),
+                        "sakhal": str(missions / "dayzOffline.sakhal"),
+                    },
+                    "mod": "TestMod",
+                    "mods_root": str(mods_root),
+                }
+            ],
+        }
+
+    # ------------------------------------------------------------ assertions
+
+    def _observations(self, role: str) -> list[dict[str, object]]:
+        return [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted(self.obs.glob(role + "-*.json"))
+        ]
+
+    def _responses(self) -> list[str]:
+        files = sorted(self.obs.glob("responses-*.json"))
+        self.assertEqual(len(files), 1, files)
+        return list(json.loads(files[0].read_text(encoding="utf-8"))["responses"])
+
+    def _cancel_observed_at(self) -> float | None:
+        files = sorted(self.obs.glob("cancel-*.txt"))
+        if not files:
+            return None
+        return float(files[0].read_text(encoding="utf-8"))
+
+    def _child_processes(self) -> list[psutil.Process]:
+        return psutil.Process(os.getpid()).children(recursive=True)
+
+    def _relay_threads(self) -> list[str]:
+        return [
+            thread.name
+            for thread in threading.enumerate()
+            if thread.name.startswith("dayz-windows-relay")
+        ]
+
+    def assert_no_leftovers(self) -> None:
+        deadline = time.monotonic() + 3.0
+        children = self._child_processes()
+        while children and time.monotonic() < deadline:
+            time.sleep(0.02)
+            children = self._child_processes()
+        self.assertEqual(
+            [(child.pid, child.name()) for child in children], [], "child processes remain"
+        )
+        self.assertEqual(self._relay_threads(), [], "relay threads remain")
+        self.assertEqual(
+            [path.name for path in self.private_parent.glob("dayz-mcp-native-*")],
+            [],
+            "the private launch folder remains",
+        )
+
+    # ------------------------------------------------------------ harness
+
+    def launch(
+        self,
+        *,
+        request: bytes | None = None,
+        output_sink: object = None,
+        build: tuple[str, str] | None = None,
+        timeout: float = 30.0,
+    ) -> int:
+        self.reset_observations()
+
+        async def run() -> int:
+            cancel = asyncio.Event()
+            token = None
+            if build is not None:
+                token = native_launcher_backend.publish_supervisor_build_paths(*build)
+            try:
+                return await windows_relay.launch_registered_windows(
+                    self.opened,
+                    verified_bundle=self.bundle,
+                    identity_json=IDENTITY,
+                    lease_token=LEASE,
+                    daemon_policy_json=POLICY,
+                    canonical_request=request if request is not None else self.bootstrap(),
+                    cancel_event=cancel,
+                    output_sink=output_sink,
+                )
+            finally:
+                if token is not None:
+                    native_launcher_backend.reset_supervisor_build_paths(token)
+
+        return asyncio.run(asyncio.wait_for(run(), timeout))
+
+    async def _launch_with_cancel(
+        self,
+        start: object,
+        *,
+        build: tuple[str, str] | None = None,
+        output_sink: object = None,
+    ) -> int:
+        cancel = asyncio.Event()
+        token = None
+        if build is not None:
+            token = native_launcher_backend.publish_supervisor_build_paths(*build)
+        try:
+            setter = asyncio.ensure_future(start(cancel))
+            try:
+                return await windows_relay.launch_registered_windows(
+                    self.opened,
+                    verified_bundle=self.bundle,
+                    identity_json=IDENTITY,
+                    lease_token=LEASE,
+                    daemon_policy_json=POLICY,
+                    canonical_request=self.bootstrap(),
+                    cancel_event=cancel,
+                    output_sink=output_sink,
+                )
+            finally:
+                setter.cancel()
+                try:
+                    await setter
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            if token is not None:
+                native_launcher_backend.reset_supervisor_build_paths(token)
+
+    # ------------------------------------------------------------ whole launch
+
+    def test_whole_launch_gives_each_child_its_arguments_and_environment(self) -> None:
+        outputs: list[tuple[str, bytes]] = []
+        start = self.lifecycle_frame("start")
+        stop = self.lifecycle_frame("stop")
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(start)},
+                    {"op": "send", "frame": _b16(stop)},
+                    {"op": "terminal", "body": {"ok": True, "exit_code": 0}},
+                    {"op": "exit", "code": 0},
+                ]
+            },
+            lifecycle={"response": {"ok": True, "seen": True}, "exit": 0},
+        )
+        code = self.launch(output_sink=lambda channel, chunk: outputs.append((channel, chunk)))
+        self.assertEqual(code, 0)
+
+        stdout = b"".join(chunk for channel, chunk in outputs if channel == "stdout")
+        self.assertEqual(json.loads(stdout), {"exit_code": 0, "ok": True})
+        self.assertEqual([channel for channel, _chunk in outputs], ["stdout"])
+
+        [worker] = self._observations("worker")
+        self.assertEqual(
+            set(worker["env"]),
+            {"SYSTEMROOT", "TEMP", "TMP", "DAYZ_MCP_CANCEL_HANDLE"},
+        )
+        self.assertEqual(worker["env"]["TEMP"], worker["cwd"])
+        self.assertEqual(worker["env"]["TMP"], worker["cwd"])
+        self.assertEqual(Path(worker["cwd"]).parent, self.private_parent)
+        self.assertTrue(Path(worker["cwd"]).name.startswith("dayz-mcp-native-"))
+        self.assertEqual(worker["argv"][0], "-c")
+        self.assertEqual(
+            worker["argv"][1:],
+            [
+                "--bundle",
+                str(self.bundle_root),
+                "--app-sha256",
+                "AB" * 32,
+                "--site-packages",
+                str(Path(psutil.__file__).resolve().parent.parent),
+            ],
+        )
+        self.assertNotIn("--lifecycle-child", worker["argv"])
+        interpreter = _base_python()
+        self.assertTrue(
+            worker["command_line"].startswith(
+                (interpreter + " -I -S -c ", '"' + interpreter + '" -I -S -c ')
+            ),
+            worker["command_line"][:200],
+        )
+        self.assertNotIn(LEASE, json.dumps(worker))
+        self.assertNotIn(IDENTITY, json.dumps(worker))
+
+        lifecycle_children = self._observations("lifecycle")
+        self.assertEqual(len(lifecycle_children), 2)
+        by_frame = {item["frame"]: item for item in lifecycle_children}
+        self.assertEqual(set(by_frame), {_b16(start), _b16(stop)})
+        for child in lifecycle_children:
+            self.assertEqual(
+                set(child["env"]),
+                {
+                    "SYSTEMROOT",
+                    "TEMP",
+                    "TMP",
+                    "USERPROFILE",
+                    "DAYZ_MCP_CLIENT_ID_JSON",
+                    "DAYZ_MCP_LEASE_TOKEN",
+                    "DAYZ_MCP_NORMAL_POLICY_JSON",
+                },
+            )
+            self.assertEqual(child["env"]["DAYZ_MCP_LEASE_TOKEN"], LEASE)
+            self.assertEqual(child["env"]["DAYZ_MCP_CLIENT_ID_JSON"], IDENTITY)
+            self.assertEqual(child["env"]["DAYZ_MCP_NORMAL_POLICY_JSON"], POLICY)
+            self.assertEqual(child["env"]["USERPROFILE"], str(Path.home().resolve(strict=True)))
+            self.assertEqual(child["env"]["TEMP"], child["cwd"])
+            self.assertEqual(child["env"]["TMP"], child["cwd"])
+            self.assertEqual(child["cwd"], worker["cwd"])
+            self.assertEqual(child["argv"][0], "-c")
+            self.assertIn("--lifecycle-child", child["argv"])
+            self.assertIn("--site-packages", child["argv"])
+            self.assertNotIn(LEASE, child["command_line"])
+
+        self.assertEqual(
+            self._responses(),
+            [
+                '{"ok":true,"seen":true}',
+                '{"ok":true,"seen":true}',
+            ],
+        )
+        self.assert_no_leftovers()
+
+    def test_launch_registered_native_routes_the_windows_bundle_to_the_relay(self) -> None:
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "terminal", "body": {"ok": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        code = asyncio.run(
+            asyncio.wait_for(
+                native_launcher_backend.launch_registered_native(
+                    self.opened,
+                    verified_bundle=self.bundle,
+                    identity_json=IDENTITY,
+                    lease_token=LEASE,
+                    daemon_policy_json=POLICY,
+                    canonical_request=self.bootstrap(),
+                    cancel_event=asyncio.Event(),
+                ),
+                30.0,
+            )
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self._observations("worker")), 1)
+        self.assert_no_leftovers()
+
+    def test_invalid_runtime_inputs_are_refused_before_a_process_starts(self) -> None:
+        async def call(**overrides: object) -> int:
+            arguments: dict[str, object] = {
+                "verified_bundle": self.bundle,
+                "identity_json": IDENTITY,
+                "lease_token": LEASE,
+                "daemon_policy_json": POLICY,
+                "canonical_request": self.bootstrap(),
+                "cancel_event": asyncio.Event(),
+            }
+            arguments.update(overrides)
+            return await windows_relay.launch_registered_windows(self.opened, **arguments)
+
+        fixtures: dict[str, dict[str, object]] = {
+            "empty_token": {"lease_token": ""},
+            "token_in_request": {"canonical_request": b"x" + LEASE.encode("utf-8")},
+            "identity_in_request": {"canonical_request": b"x" + IDENTITY.encode("utf-8")},
+            "oversized_request": {"canonical_request": b"x" * 65_537},
+            "wrong_sink": {"output_sink": "not-callable"},
+            "closed_bundle": {"verified_bundle": windows_launcher.VerifiedWindowsBundle(
+                sealed_policies=(), manifest_sha256="0" * 64, app_sha256="AB" * 32,
+                root=self.bundle_root, host_source=_FAKE_HOST.encode("utf-8"), _closed=True,
+            )},
+        }
+        for label, overrides in fixtures.items():
+            with self.subTest(label=label):
+                with self.assertRaises(native_launcher_backend.NativeLauncherBackendError) as caught:
+                    asyncio.run(call(**overrides))
+                self.assertEqual(caught.exception.code, "invalid_windows_launcher_runtime")
+        self.assert_no_leftovers()
+
+    # ------------------------------------------------------------ cancel
+
+    def test_cancel_closes_the_pipe_and_only_stop_still_reaches_the_daemon(self) -> None:
+        start = self.lifecycle_frame("start")
+        stop = self.lifecycle_frame("stop")
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "wait_cancel", "timeout": 15},
+                    {"op": "send", "frame": _b16(start)},
+                    {"op": "send", "frame": _b16(stop)},
+                    {"op": "terminal", "body": {"ok": True, "cancelled": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            },
+            lifecycle={"response": {"ok": True, "cleanup": True}, "exit": 0},
+        )
+        self.reset_observations()
+        set_at: dict[str, float] = {}
+
+        async def start_cancel(cancel: asyncio.Event) -> None:
+            while not self._observations("worker"):
+                await asyncio.sleep(0.01)
+            set_at["value"] = time.time()
+            cancel.set()
+
+        code = asyncio.run(asyncio.wait_for(self._launch_with_cancel(start_cancel), 30.0))
+        self.assertEqual(code, 0)
+        responses = self._responses()
+        self.assertEqual(len(responses), 2)
+        self.assertEqual(json.loads(responses[0]), {"error": "broker_child_failed", "ok": False})
+        self.assertEqual(json.loads(responses[1]), {"cleanup": True, "ok": True})
+
+        lifecycle_children = self._observations("lifecycle")
+        self.assertEqual(len(lifecycle_children), 1)
+        self.assertEqual(lifecycle_children[0]["frame"], _b16(stop))
+        observed_at = self._cancel_observed_at()
+        self.assertIsNotNone(observed_at)
+        self.assertGreaterEqual(observed_at - set_at["value"], 0.0)
+        self.assertLess(observed_at - set_at["value"], 2.0)
+        self.assert_no_leftovers()
+
+    def test_a_worker_that_ignores_the_cancel_dies_after_the_grace(self) -> None:
+        self.configure(worker={"steps": [{"op": "sleep", "seconds": 30}]})
+        self.reset_observations()
+        cancelled_at: dict[str, float] = {}
+        with patch.object(windows_relay, "_CANCEL_GRACE_S", 0.4), patch.object(
+            windows_relay, "_EXIT_WAIT_S", 0.3
+        ):
+            async def start_cancel(cancel: asyncio.Event) -> None:
+                while not self._observations("worker"):
+                    await asyncio.sleep(0.01)
+                cancelled_at["value"] = time.monotonic()
+                cancel.set()
+
+            code = asyncio.run(asyncio.wait_for(self._launch_with_cancel(start_cancel), 30.0))
+            elapsed = time.monotonic() - cancelled_at["value"]
+        self.assertEqual(code, 1)
+        self.assertGreaterEqual(elapsed, 0.4)
+        self.assertLess(elapsed, 10.0)
+        [worker] = self._observations("worker")
+        self.assertFalse(psutil.pid_exists(worker["pid"]) and psutil.Process(worker["pid"]).is_running())
+        self.assert_no_leftovers()
+
+    def test_a_cancelled_coroutine_waits_for_the_cleanup(self) -> None:
+        self.configure(worker={"steps": [{"op": "sleep", "seconds": 30}]})
+        self.reset_observations()
+        with patch.object(windows_relay, "_CANCEL_GRACE_S", 0.5), patch.object(
+            windows_relay, "_EXIT_WAIT_S", 0.3
+        ):
+
+            async def scenario() -> None:
+                task = asyncio.ensure_future(
+                    windows_relay.launch_registered_windows(
+                        self.opened,
+                        verified_bundle=self.bundle,
+                        identity_json=IDENTITY,
+                        lease_token=LEASE,
+                        daemon_policy_json=POLICY,
+                        canonical_request=self.bootstrap(),
+                        cancel_event=asyncio.Event(),
+                    )
+                )
+                while not self._observations("worker"):
+                    await asyncio.sleep(0.01)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+            asyncio.run(asyncio.wait_for(scenario(), 30.0))
+        [worker] = self._observations("worker")
+        self.assertFalse(psutil.pid_exists(worker["pid"]) and psutil.Process(worker["pid"]).is_running())
+        self.assert_no_leftovers()
+
+    # ------------------------------------------------------------ worker failures
+
+    def test_worker_failures_end_the_launch_and_leave_nothing_behind(self) -> None:
+        cases: dict[str, tuple[dict[str, object], int]] = {
+            "dies": ({"steps": [{"op": "exit", "code": 5}]}, 5),
+            "wrong_size_low": (
+                {
+                    "steps": [
+                        {"op": "raw", "data": _b16(struct.pack("<I", 3))},
+                        {"op": "sleep", "seconds": 0.1},
+                        {"op": "exit", "code": 0},
+                    ]
+                },
+                1,
+            ),
+            "wrong_size_high": (
+                {
+                    "steps": [
+                        {"op": "raw", "data": _b16(struct.pack("<I", 70_000))},
+                        {"op": "sleep", "seconds": 0.1},
+                        {"op": "exit", "code": 0},
+                    ]
+                },
+                1,
+            ),
+            "closes_output": (
+                {
+                    "steps": [
+                        {"op": "close_stdout"},
+                        {"op": "sleep", "seconds": 0.1},
+                        {"op": "exit", "code": 4},
+                    ]
+                },
+                4,
+            ),
+        }
+        for label, (worker, expected) in cases.items():
+            with self.subTest(label=label):
+                self.configure(worker=worker)
+                code = self.launch()
+                self.assertEqual(code, expected)
+                self.assert_no_leftovers()
+
+    def test_a_worker_that_never_reads_the_request_is_killed_and_leaves_nothing(self) -> None:
+        self.configure(worker={"read_bootstrap": False, "steps": [{"op": "sleep", "seconds": 30}]})
+        body = b"x" * 65_000
+        request = encode_request(
+            BrokerKind.PRIVATE_WORKER,
+            {"request_sha256": hashlib.sha256(body).hexdigest()},
+            stdin=body,
+        )
+        started_children: list[subprocess.Popen[bytes]] = []
+        start_child = windows_relay._start_child
+
+        def recorded(process: subprocess.Popen[bytes], **limits: object) -> object:
+            # Taken here: on a busy machine the worker can die before its own note.
+            started_children.append(process)
+            return start_child(process, **limits)
+
+        started = time.monotonic()
+        with (
+            patch.object(windows_relay, "_WRITE_TIMEOUT_S", 1.5),
+            patch.object(windows_relay, "_start_child", recorded),
+        ):
+            code = self.launch(request=request)
+        elapsed = time.monotonic() - started
+        self.assertEqual(code, 1)
+        self.assertGreaterEqual(elapsed, 1.5)
+        self.assertLess(elapsed, 15.0)
+        [worker] = started_children
+        self.assertIsNotNone(worker.poll(), "the worker is still running")
+        self.assert_no_leftovers()
+
+    def test_a_failure_between_creating_and_resuming_a_child_leaves_no_process(self) -> None:
+        self.configure(
+            worker={"steps": [{"op": "terminal", "body": {"ok": True}}, {"op": "exit", "code": 0}]}
+        )
+        self.reset_observations()
+        with patch.object(psutil.Process, "resume", side_effect=OSError("injected resume failure")):
+            with self.assertRaises(native_launcher_backend.NativeLauncherBackendError) as caught:
+                self.launch()
+        self.assertEqual(caught.exception.code, "windows_launcher_create_failed")
+        self.assertEqual(self._observations("worker"), [])
+        self.assert_no_leftovers()
+
+    # ------------------------------------------------------------ lifecycle child
+
+    def test_lifecycle_child_failures_become_the_broker_failure(self) -> None:
+        status = self.lifecycle_frame("status", run_id=None)
+        cases: dict[str, dict[str, object]] = {
+            "non_canonical_json": {"raw": _b16(b'{"ok": true, "a": 1}')},
+            "not_an_object": {"raw": _b16(b"[1,2,3]")},
+            "not_json": {"raw": _b16(b"not json")},
+            "too_large": {"raw": _b16(b"{" + b" " * 70_000 + b"}")},
+            "empty_output_with_error_exit": {"raw": _b16(b""), "exit": 2},
+        }
+        for label, config in cases.items():
+            with self.subTest(label=label):
+                self.configure(
+                    worker={
+                        "steps": [
+                            {"op": "send", "frame": _b16(status)},
+                            {"op": "terminal", "body": {"ok": False}},
+                            {"op": "exit", "code": 0},
+                        ]
+                    },
+                    lifecycle=config,
+                )
+                self.launch()
+                responses = self._responses()
+                self.assertEqual(json.loads(responses[0]), {"error": "broker_child_failed", "ok": False})
+                self.assert_no_leftovers()
+
+    def test_a_lifecycle_reader_that_never_starts_still_closes_the_child_streams(self) -> None:
+        status = self.lifecycle_frame("status", run_id=None)
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(status)},
+                    {"op": "terminal", "body": {"ok": False}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        spawned: list[subprocess.Popen[bytes]] = []
+        real_spawn = windows_relay._spawn_lifecycle_child
+
+        def capture_spawn(bundle, *, temp, secrets_env):
+            child = real_spawn(bundle, temp=temp, secrets_env=secrets_env)
+            spawned.append(child)
+            return child
+
+        def refuse_start(_reader) -> None:
+            raise RuntimeError("can't start new thread")
+
+        with patch.object(
+            windows_relay, "_spawn_lifecycle_child", side_effect=capture_spawn
+        ), patch.object(windows_relay._OutputReader, "start", refuse_start):
+            code = self.launch()
+        self.assertEqual(code, 0)
+        responses = self._responses()
+        self.assertEqual(json.loads(responses[0]), {"error": "broker_child_failed", "ok": False})
+        self.assertEqual(len(spawned), 1)
+        self.assertTrue(spawned[0].stdin.closed, "lifecycle stdin left open")
+        self.assertTrue(spawned[0].stdout.closed, "lifecycle stdout left open")
+        self.assert_no_leftovers()
+
+    def test_a_lifecycle_child_that_overruns_its_deadline_is_killed(self) -> None:
+        status = self.lifecycle_frame("status", run_id=None)
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(status)},
+                    {"op": "terminal", "body": {"ok": False}},
+                    {"op": "exit", "code": 0},
+                ]
+            },
+            lifecycle={"sleep": 30, "response": {"ok": True}},
+        )
+        with patch.object(windows_relay, "_LIFECYCLE_DEFAULT_DEADLINE_S", 1.5):
+            code = self.launch()
+        self.assertEqual(code, 0)
+        responses = self._responses()
+        self.assertEqual(json.loads(responses[0]), {"error": "broker_child_failed", "ok": False})
+        [child] = self._observations("lifecycle")
+        self.assertFalse(psutil.pid_exists(child["pid"]) and psutil.Process(child["pid"]).is_running())
+        self.assert_no_leftovers()
+
+    # ------------------------------------------------------------ AddonBuilder
+
+    def _addon_command(
+        self,
+        *,
+        clear: bool,
+        pack_only: bool,
+        namespace: str = "Test",
+        source: str | None = None,
+        target: str | None = None,
+        temp: str | None = None,
+        include: str | None = None,
+    ) -> str:
+        command = '"%s" "%s" "%s" "-prefix=%s" "-temp=%s"' % (
+            self._builder_exe(),
+            source if source is not None else str(self.source),
+            target if target is not None else str(self.target),
+            namespace,
+            temp if temp is not None else str(self.build_temp),
+        )
+        if not pack_only:
+            command += ' "-include=%s"' % include
+        if clear:
+            command += " -clear"
+        if pack_only:
+            command += " -packonly"
+        return command
+
+    def _builder_exe(self) -> str:
+        tools = self.root / "steam" / "steamapps" / "common" / "DayZ Tools"
+        return str(tools / "Bin" / "AddonBuilder" / "AddonBuilder.exe")
+
+    def _run_addon(self, **frame_overrides: object) -> tuple[int, list[str]]:
+        frame = self.addon_frame(**frame_overrides)
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(frame)},
+                    {"op": "terminal", "body": {"ok": True, "exit_code": 0}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        self.install_fake_dayz_tools()
+        code = self.launch(
+            request=self.bootstrap({"build": True}),
+            build=(str(self.target), str(self.build_temp)),
+        )
+        return code, self._responses()
+
+    def _addon_observations(self) -> list[dict[str, object]]:
+        return [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted(self.build_temp.glob("addon-observed-*.json"))
+        ]
+
+    def test_addon_builder_command_line_in_the_four_flag_combinations(self) -> None:
+        for clear in (False, True):
+            for pack_only in (False, True):
+                with self.subTest(clear=clear, pack_only=pack_only):
+                    self.prepare_addon_build()
+                    code, responses = self._run_addon(clear=clear, pack_only=pack_only)
+                    self.assertEqual(code, 0)
+                    [observed] = self._addon_observations()
+                    include = None
+                    if not pack_only:
+                        include = str(
+                            Path(observed["cwd"]) / build_native_launcher.ADDONBUILDER_INCLUDE_NAME
+                        )
+                    self.assertEqual(
+                        observed["command_line"],
+                        self._addon_command(clear=clear, pack_only=pack_only, include=include),
+                    )
+                    self.assertEqual(
+                        set(observed["env"]), {"SYSTEMROOT", "TEMP", "TMP"}
+                    )
+                    self.assertEqual(observed["env"]["TEMP"], observed["cwd"])
+                    self.assertTrue(Path(observed["cwd"]).name.startswith("dayz-mcp-native-"))
+                    self.assertNotIn("--lifecycle-child", observed["argv"])
+                    self.assertEqual(
+                        sorted(observed["flags"]),
+                        sorted(
+                            (["-clear"] if clear else []) + (["-packonly"] if pack_only else [])
+                        ),
+                    )
+                    if pack_only:
+                        self.assertIsNone(observed["include"])
+                    else:
+                        self.assertEqual(
+                            observed["include"]["length"],
+                            len(build_native_launcher.ADDONBUILDER_INCLUDE_BYTES),
+                        )
+                        self.assertEqual(
+                            observed["include"]["sha256"],
+                            hashlib.sha256(build_native_launcher.ADDONBUILDER_INCLUDE_BYTES).hexdigest(),
+                        )
+                        self.assertEqual(Path(observed["include"]["path"]).parent, Path(observed["cwd"]))
+                    self.assertEqual(
+                        json.loads(responses[0]),
+                        {"exit_code": 0, "ok": True, "pbo_size": len(b"PBO" * 4)},
+                    )
+                    self.assert_no_leftovers()
+                    for path in self.build_temp.glob("addon-*.json"):
+                        path.unlink()
+                    for path in self.target.glob("*.pbo"):
+                        path.unlink()
+
+    def test_addon_builder_publishes_only_the_build_paths_the_frame_names(self) -> None:
+        self.prepare_addon_build()
+        other_target = self.root / "elsewhere" / "@Test" / "Addons"
+        other_target.mkdir(parents=True)
+        cases = {
+            "other_target": {"target": str(other_target)},
+            "other_temp": {"temp": str(self.root / "elsewhere-temp")},
+            "other_prefix": {"prefix": "Other"},
+        }
+        for label, overrides in cases.items():
+            with self.subTest(label=label):
+                code, responses = self._run_addon(**overrides)
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(responses[0]), {"error": "broker_child_failed", "ok": False})
+                self.assertEqual(self._addon_observations(), [])
+                self.assert_no_leftovers()
+
+    def test_addon_builder_namespace_from_the_marker_or_the_prefix(self) -> None:
+        cases: dict[str, tuple[dict[str, object], bytes | None, bool]] = {
+            "no_marker_matches_folder": ({}, None, True),
+            "marker_matches_folder": ({}, b"Test\n", True),
+            "marker_mismatch_is_refused": ({}, b"Other\n", False),
+            "marker_mismatch_pack_only_builds": ({"pack_only": True}, b"Other\n", True),
+            "multi_segment_marker_is_refused": ({}, b"Test\\Sub\n", False),
+        }
+        for label, (frame_overrides, marker, accepted) in cases.items():
+            with self.subTest(label=label):
+                self.prepare_addon_build(marker=marker)
+                pack_only = bool(frame_overrides.get("pack_only", False))
+                code, responses = self._run_addon(**frame_overrides)
+                self.assertEqual(code, 0)
+                if accepted:
+                    expected_namespace = "Test" if marker is None else marker.decode("utf-8").strip()
+                    [observed] = self._addon_observations()
+                    include = (
+                        None
+                        if pack_only
+                        else str(
+                            Path(observed["cwd"]) / build_native_launcher.ADDONBUILDER_INCLUDE_NAME
+                        )
+                    )
+                    self.assertEqual(
+                        observed["command_line"],
+                        self._addon_command(
+                            clear=False,
+                            pack_only=pack_only,
+                            namespace=expected_namespace,
+                            include=include,
+                        ),
+                    )
+                    self.assertEqual(
+                        json.loads(responses[0]),
+                        {"exit_code": 0, "ok": True, "pbo_size": 12},
+                    )
+                else:
+                    self.assertEqual(
+                        json.loads(responses[0]), {"error": "broker_child_failed", "ok": False}
+                    )
+                    self.assertEqual(self._addon_observations(), [])
+                self.assert_no_leftovers()
+                for path in self.build_temp.glob("addon-*.json"):
+                    path.unlink()
+                for path in self.build_temp.glob("*.pbo"):
+                    path.unlink()
+                for path in self.target.glob("*.pbo"):
+                    path.unlink()
+
+    def test_addon_builder_is_found_from_the_bundle_game_directory_without_env_or_registry(self) -> None:
+        common = self.root / "library-two" / "steamapps" / "common"
+        dayz = common / "DayZ"
+        dayz.mkdir(parents=True)
+        tools = common / "DayZ Tools"
+        self._install_fake_addon_program(tools)
+        document = self._runtime_document(dayz)
+        from dayz_mcp import dayz_test_worker
+
+        dayz_test_worker.worker_runtime_from_document(
+            document, "TestMod", str(self.root / "dev")
+        )
+        self.bundle = windows_launcher.VerifiedWindowsBundle(
+            sealed_policies=(),
+            manifest_sha256="0" * 64,
+            app_sha256="AB" * 32,
+            root=self.bundle_root,
+            host_source=_FAKE_HOST.encode("utf-8"),
+            worker_runtime_document=document,
+        )
+        self.prepare_addon_build()
+        os.environ.pop("DAYZ_TOOLS_PATH", None)
+        frame = self.addon_frame()
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(frame)},
+                    {"op": "terminal", "body": {"ok": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        nowhere = self.root / "not-installed"
+        with (
+            patch.object(dayz_tools_paths, "read_registry_string", return_value=None),
+            patch.multiple(
+                dayz_tools_paths,
+                DEFAULT_TOOLS_ROOT=nowhere / "tools",
+                DEFAULT_STEAM_ROOT=nowhere / "steam",
+                DEFAULT_DAYZ_ROOT=nowhere / "dayz",
+            ),
+        ):
+            code = self.launch(
+                request=self.bootstrap({"build": True}),
+                build=(str(self.target), str(self.build_temp)),
+            )
+        self.assertEqual(code, 0)
+        responses = self._responses()
+        self.assertEqual(
+            json.loads(responses[0]),
+            {"exit_code": 0, "ok": True, "pbo_size": len(b"PBO" * 4)},
+        )
+        self.assert_no_leftovers()
+
+    def test_addon_builder_missing_program_is_a_failed_build_with_a_stderr_line(self) -> None:
+        self.prepare_addon_build()
+        outputs: list[tuple[str, bytes]] = []
+        frame = self.addon_frame()
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(frame)},
+                    {"op": "terminal", "body": {"ok": False}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        empty_tools = self.root / "empty-tools"
+        empty_tools.mkdir()
+        with patch.object(dayz_tools_paths, "tools_root_candidates", return_value=[empty_tools]):
+            code = self.launch(
+                request=self.bootstrap({"build": True}),
+                build=(str(self.target), str(self.build_temp)),
+                output_sink=lambda channel, chunk: outputs.append((channel, chunk)),
+            )
+        self.assertEqual(code, 0)
+        responses = self._responses()
+        self.assertEqual(json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0})
+        stderr = b"".join(chunk for channel, chunk in outputs if channel == "stderr")
+        lines = stderr.decode("utf-8").splitlines()
+        self.assertEqual(len(lines), 1, stderr)
+        self.assertIn("DayZ Tools", lines[0])
+        self.assertIn("DAYZ_TOOLS_PATH", lines[0])
+        self.assertEqual(self._addon_observations(), [])
+        self.assert_no_leftovers()
+
+    def test_addon_builder_pbo_missing_empty_unchanged_or_failed(self) -> None:
+        # The program creates a fresh PBO: success.
+        self.prepare_addon_build(behavior={"pbo": "create", "size": 5})
+        code, responses = self._run_addon()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(responses[0]), {"exit_code": 0, "ok": True, "pbo_size": 15})
+        self.assert_no_leftovers()
+
+        # The program leaves the PBO empty: failed build, output on stderr.
+        self.prepare_addon_build(behavior={"pbo": "empty", "output": "ADDON_OUTPUT_MARKER\n"})
+        outputs: list[tuple[str, bytes]] = []
+        frame = self.addon_frame()
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(frame)},
+                    {"op": "terminal", "body": {"ok": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        self.install_fake_dayz_tools()
+        code = self.launch(
+            request=self.bootstrap({"build": True}),
+            build=(str(self.target), str(self.build_temp)),
+            output_sink=lambda channel, chunk: outputs.append((channel, chunk)),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(self._responses()[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        stderr = b"".join(chunk for channel, chunk in outputs if channel == "stderr")
+        self.assertIn(b"ADDON_OUTPUT_MARKER", stderr)
+        self.assert_no_leftovers()
+        for path in self.build_temp.glob("addon-*.json"):
+            path.unlink()
+
+        # The PBO that already exists is not changed by the program: failed build.
+        self.prepare_addon_build(behavior={"pbo": "unchanged"})
+        pbo = self.target / "Test.pbo"
+        pbo.write_bytes(b"EXISTING-PBO")
+        code, responses = self._run_addon()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0})
+        self.assert_no_leftovers()
+        for path in self.build_temp.glob("addon-*.json"):
+            path.unlink()
+        pbo.unlink()
+
+        # An existing invalid PBO (empty) refuses the frame before any process.
+        self.prepare_addon_build(behavior={"pbo": "create"})
+        (self.target / "Test.pbo").write_bytes(b"")
+        code, responses = self._run_addon()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(responses[0]), {"error": "broker_child_failed", "ok": False})
+        self.assertEqual(self._addon_observations(), [])
+        self.assert_no_leftovers()
+        (self.target / "Test.pbo").unlink()
+
+        # A nonzero exit code of the program with its output on stderr.
+        output = "A" * 20_000 + "TAIL_MARKER"
+        self.prepare_addon_build(behavior={"pbo": "create", "exit": 2, "output": output})
+        outputs.clear()
+        frame = self.addon_frame()
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(frame)},
+                    {"op": "terminal", "body": {"ok": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        self.install_fake_dayz_tools()
+        code = self.launch(
+            request=self.bootstrap({"build": True}),
+            build=(str(self.target), str(self.build_temp)),
+            output_sink=lambda channel, chunk: outputs.append((channel, chunk)),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(self._responses()[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        stderr = b"".join(chunk for channel, chunk in outputs if channel == "stderr")
+        self.assertEqual(len(stderr), 8192)
+        self.assertTrue(stderr.endswith(b"TAIL_MARKER"))
+
+    def test_addon_builder_cancel_in_the_middle_kills_the_builder(self) -> None:
+        self.prepare_addon_build(behavior={"pbo": "create", "sleep": 30, "grandchild": True})
+        frame = self.addon_frame()
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(frame)},
+                    {"op": "terminal", "body": {"ok": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        self.install_fake_dayz_tools()
+        self.reset_observations()
+
+        async def start_cancel(cancel: asyncio.Event) -> None:
+            while not list(self.build_temp.glob("addon-started-*.json")):
+                await asyncio.sleep(0.01)
+            cancel.set()
+
+        code = asyncio.run(
+            asyncio.wait_for(
+                self._launch_with_cancel(
+                    start_cancel, build=(str(self.target), str(self.build_temp))
+                ),
+                30.0,
+            )
+        )
+        self.assertEqual(code, 0)
+        responses = self._responses()
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        started = json.loads(
+            next(iter(self.build_temp.glob("addon-started-*.json"))).read_text(encoding="utf-8")
+        )
+        grandchild = json.loads(
+            next(iter(self.build_temp.glob("grandchild-*.json"))).read_text(encoding="utf-8")
+        )
+        for pid in (started["pid"], grandchild["pid"]):
+            self.assertFalse(
+                psutil.pid_exists(pid) and psutil.Process(pid).is_running(), pid
+            )
+        self.assert_no_leftovers()
+
+    def test_build_lock_byte1_is_held_during_the_build_and_free_afterwards(self) -> None:
+        self.prepare_addon_build(behavior={"pbo": "create", "sleep": 1.0})
+        frame = self.addon_frame()
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(frame)},
+                    {"op": "terminal", "body": {"ok": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        self.install_fake_dayz_tools()
+        self.reset_observations()
+        busy: dict[str, object] = {}
+        target, temp = str(self.target), str(self.build_temp)
+
+        async def probe(cancel: asyncio.Event) -> None:
+            while not list(self.build_temp.glob("addon-started-*.json")):
+                await asyncio.sleep(0.01)
+            busy["held"] = server_cli.try_hold_supervisor_byte(target, temp, root=self.shared)
+            busy["saw"] = True
+
+        code = asyncio.run(
+            asyncio.wait_for(
+                self._launch_with_cancel(probe, build=(target, temp)),
+                30.0,
+            )
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(busy.get("saw"))
+        self.assertIsNone(busy.get("held"))
+        free = server_cli.try_hold_supervisor_byte(target, temp, root=self.shared)
+        self.assertIsNotNone(free)
+        server_cli.release_supervisor_byte(free)
+        self.assert_no_leftovers()
+
+    def test_build_lock_byte1_busy_ends_the_launch(self) -> None:
+        self.prepare_addon_build(behavior={"pbo": "create"})
+        frame = self.addon_frame()
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(frame)},
+                    {"op": "terminal", "body": {"ok": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        self.install_fake_dayz_tools()
+        self.reset_observations()
+        held = server_cli.try_hold_supervisor_byte(
+            str(self.target), str(self.build_temp), root=self.shared
+        )
+        self.assertIsNotNone(held)
+        try:
+            with self.assertRaises(native_launcher_backend.NativeLauncherBackendError) as caught:
+                self.launch(
+                    request=self.bootstrap({"build": True}),
+                    build=(str(self.target), str(self.build_temp)),
+                )
+        finally:
+            server_cli.release_supervisor_byte(held)
+        self.assertEqual(caught.exception.code, "build_lock_byte1_busy")
+        self.assertEqual(self._addon_observations(), [])
+        self.assert_no_leftovers()
+
+    # ------------------------------------------------------------ relay killed
+
+    def test_killing_the_relay_process_kills_its_worker_and_the_addon_tree(self) -> None:
+        self.prepare_addon_build(
+            behavior={"pbo": "create", "sleep": 30, "grandchild": True}
+        )
+        self.install_fake_dayz_tools()
+        frame = self.addon_frame()
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(frame)},
+                    {"op": "sleep", "seconds": 30},
+                ]
+            }
+        )
+        self.reset_observations()
+        runner = self.root / "relay_runner.py"
+        runner.write_text(
+            "import asyncio, base64, json, sys\n"
+            "from pathlib import Path\n"
+            "from dayz_mcp import windows_launcher, windows_relay, native_launcher_backend\n"
+            "arguments = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+            "windows_launcher.WindowsOpenedLauncher.revalidate = lambda self: None\n"
+            "opened = windows_launcher.WindowsOpenedLauncher('dayz-test-v1', Path(arguments['bundle']))\n"
+            "bundle = windows_launcher.VerifiedWindowsBundle(\n"
+            "    sealed_policies=(), manifest_sha256='0' * 64, app_sha256='AB' * 32,\n"
+            "    root=Path(arguments['bundle']), host_source=Path(arguments['host']).read_bytes())\n"
+            "request = base64.b64decode(arguments['request'])\n"
+            "native_launcher_backend.publish_supervisor_build_paths(arguments['target'], arguments['temp'])\n"
+            "async def main():\n"
+            "    cancel = asyncio.Event()\n"
+            "    return await windows_relay.launch_registered_windows(\n"
+            "        opened, verified_bundle=bundle, identity_json=arguments['identity'],\n"
+            "        lease_token=arguments['lease'], daemon_policy_json=arguments['policy'],\n"
+            "        canonical_request=request, cancel_event=cancel)\n"
+            "sys.exit(asyncio.run(main()))\n",
+            encoding="utf-8",
+        )
+        host_file = self.root / "fake_host.py"
+        host_file.write_bytes(_FAKE_HOST.encode("utf-8"))
+        arguments_file = self.root / "runner_arguments.json"
+        arguments_file.write_text(
+            json.dumps(
+                {
+                    "bundle": str(self.bundle_root),
+                    "host": str(host_file),
+                    "request": _b16(self.bootstrap({"build": True})),
+                    "target": str(self.target),
+                    "temp": str(self.build_temp),
+                    "identity": IDENTITY,
+                    "lease": LEASE,
+                    "policy": POLICY,
+                }
+            ),
+            encoding="utf-8",
+        )
+        environment = dict(os.environ, PYTHONPATH=str(TOOLS))
+        relay = subprocess.Popen(
+            [sys.executable, str(runner), str(arguments_file)],
+            env=environment,
+            cwd=str(self.root),
+        )
+        try:
+            deadline = time.monotonic() + 30.0
+            pids: dict[str, int] = {}
+            while time.monotonic() < deadline:
+                workers = self._observations("worker")
+                started = list(self.build_temp.glob("addon-started-*.json"))
+                grandchildren = list(self.build_temp.glob("grandchild-*.json"))
+                if workers and started and grandchildren:
+                    pids["worker"] = workers[0]["pid"]
+                    pids["addon"] = json.loads(started[0].read_text(encoding="utf-8"))["pid"]
+                    pids["grandchild"] = json.loads(
+                        grandchildren[0].read_text(encoding="utf-8")
+                    )["pid"]
+                    break
+                if relay.poll() is not None:
+                    self.fail("the relay process ended before the children were observed")
+                time.sleep(0.05)
+            self.assertEqual(set(pids), {"worker", "addon", "grandchild"}, pids)
+            for pid in pids.values():
+                self.assertTrue(psutil.pid_exists(pid), pid)
+            relay.kill()
+            relay.wait(timeout=10)
+            deadline = time.monotonic() + 10.0
+            alive: list[int] = []
+            while time.monotonic() < deadline:
+                alive = [
+                    pid
+                    for pid in pids.values()
+                    if psutil.pid_exists(pid) and psutil.Process(pid).is_running()
+                ]
+                if not alive:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(alive, [], pids)
+        finally:
+            if relay.poll() is None:
+                relay.kill()
+                relay.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    unittest.main()

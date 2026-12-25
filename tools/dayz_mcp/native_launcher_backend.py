@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Protocol
 
+from dayz_mcp import windows_launcher
 from dayz_mcp.native_debug_state import (
     DBG_CONTINUE,
     DBG_EXCEPTION_NOT_HANDLED,
@@ -1851,6 +1852,19 @@ async def launch_registered_native(
     output_sink: Callable[[str, bytes], None] | None = None,
 ) -> int:
     """Run Create/Wait/Continue on one thread and join it before returning."""
+    if type(opened_launcher) is windows_launcher.WindowsOpenedLauncher:
+        from dayz_mcp import windows_relay
+
+        return await windows_relay.launch_registered_windows(
+            opened_launcher,
+            verified_bundle=verified_bundle,
+            identity_json=identity_json,
+            lease_token=lease_token,
+            daemon_policy_json=daemon_policy_json,
+            canonical_request=canonical_request,
+            cancel_event=cancel_event,
+            output_sink=output_sink,
+        )
     image_authority = getattr(verified_bundle, "debug_image_authority", None)
     if (
         not isinstance(cancel_event, asyncio.Event)

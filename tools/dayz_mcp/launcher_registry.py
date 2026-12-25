@@ -334,9 +334,47 @@ def _open_linux_launcher(launcher_id: str):
     return linux_launcher.open_launcher(launcher_id)
 
 
+def python_launcher_selected() -> bool:
+    """True when no compiled launcher registry stands beside the package.
+
+    Only on Windows. A broken link counts as present, so the compiled launcher
+    answers and fails closed as it always did. Setup asks here before the
+    bundle exists; ``python_launcher_applies`` adds that the bundle is
+    installed.
+    """
+    return os.name == "nt" and not os.path.lexists(_CANONICAL_REGISTRY)
+
+
+def python_launcher_applies() -> bool:
+    """True when the installed Python bundle stands in for the launcher registry.
+
+    Only on Windows, only when ``approved-launchers.json`` is absent (a broken
+    link counts as present), and only when the bundle is installed. Every
+    caller that chooses between the compiled and the Python launcher asks here.
+    """
+    if not python_launcher_selected():
+        return False
+    from dayz_mcp import windows_launcher
+
+    try:
+        root = windows_launcher.launchers_root()
+    except ValueError:
+        return False
+    return os.path.exists(root / windows_launcher.LAUNCHER_ID / windows_launcher.MANIFEST_NAME)
+
+
+def _open_python_launcher(launcher_id: str):
+    from dayz_mcp import windows_launcher
+
+    _validate_id(launcher_id)
+    return windows_launcher.open_launcher(launcher_id)
+
+
 def open_approved_launcher(launcher_id: str) -> _OpenedLauncher:
     if os.name != "nt":
         return _open_linux_launcher(launcher_id)
+    if python_launcher_applies():
+        return _open_python_launcher(launcher_id)
     from dayz_mcp.registry_lock import acquire_registry_lock_with_retry
 
     registry_lock = acquire_registry_lock_with_retry(exclusive=False)
@@ -374,6 +412,10 @@ async def open_approved_launcher_async(
     """
     if os.name != "nt":
         with _open_linux_launcher(launcher_id) as opened:
+            yield opened
+        return
+    if python_launcher_applies():
+        with _open_python_launcher(launcher_id) as opened:
             yield opened
         return
     from dayz_mcp.registry_lock import acquire_registry_lock
@@ -437,6 +479,8 @@ def read_approved_launcher(launcher_id: str) -> _OpenedLauncher:
     """
     if os.name != "nt":
         return _open_linux_launcher(launcher_id)
+    if python_launcher_applies():
+        return _open_python_launcher(launcher_id)
     validated = _validate_id(launcher_id)
     approved = _read_canonical_registry()
     return _open_from_approved(approved, validated)
@@ -458,6 +502,8 @@ def try_open_approved_launcher(launcher_id: str) -> _OpenedLauncher:
     """
     if os.name != "nt":
         return _open_linux_launcher(launcher_id)
+    if python_launcher_applies():
+        return _open_python_launcher(launcher_id)
     from dayz_mcp.registry_lock import acquire_registry_lock
 
     _validate_id(launcher_id)

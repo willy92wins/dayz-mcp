@@ -46,7 +46,8 @@ to read.
 
 ## Requirements
 
-- Windows, with DayZ and DayZ Tools installed (the server talks to `DayZDiag_x64`).
+- Windows, with DayZ, DayZ Tools and DayZ Server installed from Steam (the server talks to
+  `DayZDiag_x64`; a run loads the vanilla missions of DayZ Server, a free tool in the Steam library).
 - DayZ 1.30 (1.30.164289).
 - Python **3.11 or newer**.
 - **Claude Code or Codex**, installed as a native Windows executable

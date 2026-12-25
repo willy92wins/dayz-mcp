@@ -519,6 +519,105 @@ print(json.dumps({'before': before, 'after': after, 'missing_imports': missing})
         self.assertEqual(payload["after"]["status"], "fresh")
 
     @slow_test
+    @unittest.skipUnless(sys.platform == "win32", "Windows Python launcher path")
+    async def test_python_launcher_start_loads_no_module_after_server_snapshot(self) -> None:
+        code = r"""
+import asyncio, json, sys
+from dayz_mcp import server
+before = {name for name in sys.modules if name.startswith('dayz_mcp')}
+from dayz_mcp import native_launcher_backend, windows_launcher
+opened = object.__new__(windows_launcher.WindowsOpenedLauncher)
+async def attempt():
+    try:
+        await native_launcher_backend.launch_registered_native(
+            opened,
+            verified_bundle=object(),
+            identity_json='{"client":"freshness-probe"}',
+            lease_token='freshness-probe-lease',
+            daemon_policy_json='{}',
+            canonical_request=b'{"probe":true}',
+            cancel_event=asyncio.Event(),
+        )
+    except native_launcher_backend.NativeLauncherBackendError as error:
+        assert getattr(error, 'code', None) == 'invalid_windows_launcher_runtime', error
+    else:
+        raise AssertionError('the probe start unexpectedly succeeded')
+asyncio.run(attempt())
+after = {name for name in sys.modules if name.startswith('dayz_mcp')}
+loaded = sorted(after - before)
+status = server._SERVER_SOURCES.snapshot().get('status')
+print(json.dumps({'loaded': loaded, 'status': status}))
+"""
+        result = await asyncio.to_thread(
+            subprocess.run, [sys.executable, "-B", "-c", code],
+            cwd=Path(server.__file__).resolve().parents[1],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["loaded"], [])
+        self.assertEqual(payload["status"], "fresh")
+
+    @slow_test
+    @unittest.skipUnless(sys.platform == "win32", "Windows Python launcher path")
+    async def test_the_python_relay_addon_build_loads_no_module_after_the_server_snapshot(self) -> None:
+        # The relay imports the builder for the AddonBuilder include list on a
+        # non-pack-only build. A module first imported there is tracked by
+        # server_freshness as loaded_after_server_snapshot and every later tool
+        # answer carries SERVER_CODE_FRESHNESS unknown.
+        code = r"""
+import json, sys, tempfile, threading
+from pathlib import Path
+from unittest import mock
+from dayz_mcp import server
+from dayz_mcp.server_freshness import loaded_source_files
+before = server._SERVER_SOURCES.snapshot()
+from dayz_mcp import windows_relay
+
+class _Stop(Exception):
+    pass
+
+class _Pin:
+    def close(self):
+        pass
+
+request = windows_relay._AddonRequest(
+    clear=False, pack_only=False, prefix="ProbeMod", source="probe-source",
+    target="probe-target", temp="probe-temp", namespace="ProbeMod", pin=_Pin(),
+)
+with tempfile.TemporaryDirectory() as temp:
+    request.target = str(Path(temp) / "target")
+    request.temp = str(Path(temp) / "build")
+    with mock.patch.object(
+        windows_relay, "_find_addon_builder", return_value=str(Path(temp) / "AddonBuilder.exe")
+    ), mock.patch.object(windows_relay, "_spawn_addon_builder", side_effect=_Stop):
+        try:
+            windows_relay._run_addon_builder(
+                request, temp=temp, cancel_signal=threading.Event(), output_sink=None,
+            )
+        except _Stop:
+            pass
+        else:
+            raise AssertionError("the probe never reached the AddonBuilder spawn")
+after = server._SERVER_SOURCES.snapshot()
+print(json.dumps({
+    "status": after["status"],
+    "reasons": after["unreadable_reasons"],
+    "tracked": "build_native_launcher" in loaded_source_files(),
+}))
+"""
+        result = await asyncio.to_thread(
+            subprocess.run, [sys.executable, "-B", "-c", code],
+            cwd=Path(server.__file__).resolve().parents[1],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["status"], "fresh", payload)
+        self.assertEqual(payload["reasons"], {})
+        self.assertTrue(payload["tracked"], payload)
+
+    @slow_test
     async def test_detached_hook_is_unknown_in_real_bridge_status_payload(self) -> None:
         from mcp.shared.memory import create_connected_server_and_client_session
         lowlevel = self.app._mcp_server
