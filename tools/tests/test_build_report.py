@@ -705,11 +705,11 @@ class StagedSourceTest(unittest.TestCase):
 
     def test_the_short_and_differently_cased_form_is_rewritten_too(self) -> None:
         staged = (
-            "c:\\users\\WILLY-~1\\appdata\\local\\temp\\dayz-mcp-native-abc"
+            "c:\\users\\SOMEBO~1\\appdata\\local\\temp\\dayz-mcp-native-abc"
             "\\DAYZ-MCP-BUILD-17GVKI_C\\MyFirstMod"
         )
         logged = (
-            "C:\\USERS\\WILLY-~1\\AppData\\Local\\Temp\\Dayz-Mcp-Native-Abc"
+            "C:\\USERS\\SOMEBO~1\\AppData\\Local\\Temp\\Dayz-Mcp-Native-Abc"
             "\\dayz-mcp-build-17gvki_c\\MyFirstMod"
         )
         report = build_report.addon_builder_report(
