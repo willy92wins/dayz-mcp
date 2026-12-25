@@ -12965,12 +12965,16 @@ class ProcessLifecycle:
             return field
         if state != "present":
             return None
-        field = None
+        first_dialog = None
         for record in live:
             candidate = self._bridge_process_of_record(run, record, fns)
-            if candidate is not None:
-                field = candidate
-        return field
+            if candidate is None:
+                continue
+            if candidate.get("state") == stuck_box.PROCESS_STUCK_STATE:
+                return candidate
+            if first_dialog is None:
+                first_dialog = candidate
+        return first_dialog
 
     def _bridge_process_of_record(
         self,

@@ -830,6 +830,62 @@ class StartingReplacementTest(ProcessStateFixture):
         )
 
 
+class StuckBeatsDialogTest(ProcessStateFixture):
+    """Two live records of one role: a later dialog never hides a stuck one."""
+
+    SECOND_PID = 5363
+
+    def _pair(self) -> None:
+        self.add_run(
+            [
+                self.record(SERVER_PID, "server"),
+                self.record(CLIENT_PID, "client"),
+                self.record(self.SECOND_PID, "client"),
+            ],
+            state="RUNNING",
+            owned=True,
+        )
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID)
+        self.alive_process(self.SECOND_PID)
+
+    def test_a_later_dialog_does_not_hide_an_earlier_stuck_record(self) -> None:
+        self._pair()
+        self.fake.add_dialog(CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        self.fake.add_dialog(self.SECOND_PID, 710, title="Warning", text="No file")
+        payload = self.status_payload(server_peer=POLLING, client_peer=NOT_POLLED)
+        process = payload["client_peer"]["process"]
+        self.assertEqual(process["state"], "stuck")
+        self.assertEqual(process["reason"], "engine_dialog")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_stuck"},
+        )
+
+    def test_a_stuck_record_after_a_dialog_is_kept(self) -> None:
+        self._pair()
+        self.fake.add_dialog(CLIENT_PID, 700, title="Warning", text="No file")
+        self.fake.add_dialog(self.SECOND_PID, 710, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload(server_peer=POLLING, client_peer=NOT_POLLED)
+        process = payload["client_peer"]["process"]
+        self.assertEqual(process["state"], "stuck")
+        self.assertEqual(process["reason"], "engine_dialog")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_stuck"},
+        )
+
+    def test_without_a_stuck_record_the_first_dialog_is_kept(self) -> None:
+        self._pair()
+        self.fake.add_dialog(CLIENT_PID, 700, title="Warning", text="first")
+        self.fake.add_dialog(self.SECOND_PID, 710, title="Other", text="second")
+        payload = self.status_payload(server_peer=POLLING, client_peer=NOT_POLLED)
+        process = payload["client_peer"]["process"]
+        self.assertEqual(process["state"], "dialog")
+        self.assertEqual(process["title"], "Warning")
+        self.assertEqual(process["text"], "first")
+
+
 class MultipleRunsTest(ProcessStateFixture):
     """The peer's own run_id picks the run; another run never names it."""
 
