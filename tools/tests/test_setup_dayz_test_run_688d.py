@@ -1222,6 +1222,30 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertTrue(setup_cmd._is_junction(mods / "@DayZ_MCP"))
         self.assertEqual(Path(mods / "@DayZ_MCP").resolve(), self.item.resolve())
 
+    @slow_test
+    def test_compiled_launcher_answers_as_before_when_the_item_moves(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        before = self.policy_path().read_bytes()
+        item_b = self.base / "ItemB"
+        shutil.copytree(self.item, item_b)
+        code, payload, _text = self.run_setup(
+            self.policy_args() + ["--item", str(item_b)], launcher_probe=True
+        )
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(
+            obj["policy"], {"state": "existing", "path": str(self.policy_path())}
+        )
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertEqual(
+            Path(self.state / "mods" / "@DayZ_MCP").resolve(), self.item.resolve()
+        )
+        self.assertEqual(obj["launcher"]["kind"], "compiled")
+        self.assertTrue(obj["ready"])
+
     # -- R2 P1: a build must not target the bridge PBO -------------------------
 
     def test_project_mod_named_like_the_bridge_is_blocked_with_remedy(self) -> None:
@@ -2024,6 +2048,62 @@ class PythonLauncherSetupTest(unittest.TestCase):
                     content,
                 )
         return state
+
+    def hashed_tree(self, root: Path) -> dict[str, tuple[int, str]]:
+        result: dict[str, tuple[int, str]] = {}
+        for current, dirs, files in os.walk(root, followlinks=False):
+            base = Path(current)
+            for name in sorted(dirs):
+                path = base / name
+                result[str(path.relative_to(root)) + "\\"] = (0, "dir")
+            for name in sorted(files):
+                path = base / name
+                content = path.read_bytes()
+                result[str(path.relative_to(root))] = (
+                    len(content),
+                    hashlib.sha256(content).hexdigest(),
+                )
+        return result
+
+    def copy_item(self, name: str) -> Path:
+        destination = self.base / name
+        shutil.copytree(self.item, destination)
+        return destination
+
+    def bridge_paths(self) -> tuple[Path, Path]:
+        mods_dir = self.user_base / "mods"
+        return mods_dir, mods_dir / "@DayZ_MCP"
+
+    def read_link_target(self, link: Path) -> str:
+        target = os.readlink(str(link))
+        for prefix in ("\\\\?\\", "\\??\\"):
+            if target.startswith(prefix):
+                target = target[len(prefix) :]
+                break
+        return target
+
+    def assert_link_to(self, link: Path, target: Path) -> None:
+        self.assertTrue(setup_cmd._is_junction(link), link)
+        self.assertEqual(
+            os.path.normcase(os.path.normpath(self.read_link_target(link))),
+            os.path.normcase(os.path.normpath(str(target))),
+        )
+
+    def replace_bridge(self, target: Path) -> None:
+        mods_dir, bridge = self.bridge_paths()
+        self.assertTrue(setup_cmd._is_junction(mods_dir))
+        os.rmdir(str(bridge))
+        self.assertTrue(setup_cmd._create_directory_link(bridge, target))
+
+    def edit_policy(self, change: Callable[[dict[str, object]], None]) -> bytes:
+        document = self.policy_document()
+        change(document)
+        self.builder.validate_launcher_policy_source(document)
+        payload = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode(
+            "utf-8"
+        )
+        self.policy_path().write_bytes(payload)
+        return payload
 
     @slow_test
     def test_explicit_steam_is_used_with_explicit_game_and_item(self) -> None:
@@ -2874,6 +2954,304 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(probe_calls, [True])
         self.assertTrue(obj["launcher"]["ok"])
         self.assertTrue(obj["ready"])
+
+    # -- the mod folder follows the item and the policy -----------------------
+
+    @slow_test
+    def test_moved_mod_folder_policy_and_link_follow_the_item(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        original = self.policy_path().read_bytes()
+        moved = self.base / "ItemMoved"
+        shutil.move(str(self.item), str(moved))
+        before = self.hashed_tree(moved)
+        code, payload, _text = self.run_setup(["--item", str(moved)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(moved))
+        self.assertTrue((self.state / "launcher-policy.json.previous").read_bytes() == original)
+        self.assert_link_to(self.bridge_paths()[1], moved)
+        document = self.policy_document()
+        project = document["projects"][0]
+        self.assertEqual(project["mod_roots"][1]["path"], str(moved))
+        self.assertEqual(self.hashed_tree(moved), before)
+        self.assertTrue(obj["ready"])
+        self.assertTrue(obj["launcher"]["ok"])
+
+    @slow_test
+    def test_item_beside_the_old_one_repoints_policy_and_link(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assert_link_to(self.bridge_paths()[1], item_b)
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(project["mod_roots"][1]["path"], str(item_b))
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_adding_a_project_with_a_new_item_repoints_policy_and_link(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        code, payload, _text = self.run_setup(
+            self.policy_args("ThirdMod", self.source_two) + ["--item", str(item_b)]
+        )
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assertEqual(
+            policy["project"], {"mod": "ThirdMod", "source": str(self.source_two)}
+        )
+        self.assert_link_to(self.bridge_paths()[1], item_b)
+        document = self.policy_document()
+        self.assertEqual([p["mod"] for p in document["projects"]], ["ExampleMod", "ThirdMod"])
+        for project in document["projects"]:
+            self.assertEqual(project["mod_roots"][1]["path"], str(item_b))
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_link_already_right_updates_the_old_policy(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        original = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        self.replace_bridge(item_b)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assertEqual(self.previous_policy().read_bytes(), original)
+        self.assert_link_to(self.bridge_paths()[1], item_b)
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(project["mod_roots"][1]["path"], str(item_b))
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+
+    @slow_test
+    def test_policy_already_right_repoints_the_old_link(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+
+        def change(document: dict[str, object]) -> None:
+            project = document["projects"][0]
+            project["mod_roots"][1]["path"] = str(item_b)
+
+        self.edit_policy(change)
+        before = self.policy_path().read_bytes()
+        before_mtime = self.policy_path().stat().st_mtime_ns
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "existing")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertEqual(self.policy_path().stat().st_mtime_ns, before_mtime)
+        self.assertFalse(self.previous_policy().exists())
+        self.assert_link_to(self.bridge_paths()[1], item_b)
+
+    @slow_test
+    def test_policy_write_failure_puts_the_old_link_back(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        with mock.patch.object(
+            setup_cmd,
+            "_replace_policy_with_previous",
+            return_value={
+                "state": "blocked",
+                "path": str(self.policy_path()),
+                "missing": ["policy_write"],
+            },
+        ):
+            code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["policy_write"])
+        self.assertNotIn("mod_folder", policy)
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assert_link_to(self.bridge_paths()[1], self.item)
+        self.assertFalse(payload["dayz_test_run"]["ready"])
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_real_folder_in_place_of_the_bridge_is_blocked_with_remedy(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before_policy = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        _mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        bridge.mkdir()
+        sentinel = bridge / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("mods_bridge_junction", policy["missing"])
+        remedy = policy.get("remedy")
+        self.assertIsInstance(remedy, str)
+        self.assertIn("dayz-mcp setup --json", remedy)
+        self.assertIn("move", remedy.casefold())
+        self.assertFalse(setup_cmd._is_junction(bridge))
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(self.policy_path().read_bytes(), before_policy)
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_other_roots_and_other_projects_stay_as_they_were(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        code, second, _text = self.run_setup(self.policy_args("SecondMod", self.source_two))
+        self.assertEqual(code, 0, second)
+        item_b = self.copy_item("ItemB")
+        extra_root = self.base / "ExtraModRoot"
+        extra_root.mkdir()
+
+        def change(document: dict[str, object]) -> None:
+            first_project, second_project = document["projects"]
+            first_project["mod_roots"].append(
+                {"path": str(extra_root), "allow_root_junction": False}
+            )
+            first_project["default_base_mods"] = [str(self.item), str(extra_root)]
+            second_project["mod_roots"][1]["path"] = str(item_b)
+            second_project["mod_roots"].append(
+                {"path": str(extra_root), "allow_root_junction": False}
+            )
+            second_project["default_base_mods"] = [str(item_b), str(extra_root)]
+
+        self.edit_policy(change)
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        first_project, second_project = self.policy_document()["projects"]
+        self.assertEqual(
+            [entry["path"] for entry in first_project["mod_roots"]],
+            [str(self.user_base / "mods"), str(item_b), str(extra_root)],
+        )
+        self.assertEqual(
+            first_project["default_base_mods"], [str(item_b), str(extra_root)]
+        )
+        self.assertEqual(
+            [entry["path"] for entry in second_project["mod_roots"]],
+            [str(self.user_base / "mods"), str(item_b), str(extra_root)],
+        )
+        self.assertEqual(
+            second_project["default_base_mods"], [str(item_b), str(extra_root)]
+        )
+        self.assert_link_to(self.bridge_paths()[1], item_b)
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertEqual([entry.name for entry in extra_root.iterdir()], [])
+
+    @slow_test
+    def test_policy_of_a_project_with_another_mods_root_is_untouched(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        other_mods = self.base / "OtherModsRoot"
+        other_mods.mkdir()
+
+        def change(document: dict[str, object]) -> None:
+            project = document["projects"][0]
+            project["mods_root"] = str(other_mods)
+            project["mod_roots"][0]["path"] = str(other_mods)
+
+        self.edit_policy(change)
+        before = self.policy_path().read_bytes()
+        before_mtime = self.policy_path().stat().st_mtime_ns
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "existing")
+        self.assertNotIn("mod_folder", policy)
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertEqual(self.policy_path().stat().st_mtime_ns, before_mtime)
+        self.assert_link_to(self.bridge_paths()[1], self.item)
+
+    @slow_test
+    def test_new_policy_repoints_a_link_left_by_an_earlier_policy(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup([])
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        self.policy_path().unlink()
+        item_b = self.copy_item("ItemB")
+        before_a = self.hashed_tree(self.item)
+        before_b = self.hashed_tree(item_b)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "written")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assert_link_to(self.bridge_paths()[1], item_b)
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(project["mod_roots"][1]["path"], str(item_b))
+        self.assertEqual(self.hashed_tree(self.item), before_a)
+        self.assertEqual(self.hashed_tree(item_b), before_b)
+        self.assertTrue(obj["ready"])
+
+    @slow_test
+    def test_bridge_chain_into_the_project_source_is_still_refused(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        before = self.policy_path().read_bytes()
+        item_b = self.copy_item("ItemB")
+        before_source = self.hashed_tree(self.source)
+        self.replace_bridge(self.source)
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertIn("mods_bridge_junction", policy["missing"])
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assert_link_to(self.bridge_paths()[1], self.source)
+        self.assertEqual(self.hashed_tree(self.source), before_source)
+        self.assertEqual(len(self.install_calls), 1)
 
     @slow_test
     def test_registry_present_answers_and_writes_as_before(self) -> None:
