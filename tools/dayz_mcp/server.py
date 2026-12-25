@@ -15021,8 +15021,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             remediation = result.get("remediation")
             if (
                 error == "frame_client_all_black"
-                and isinstance(remediation, str)
-                and remediation
+                # Only the known constant passes: any other text could carry
+                # a host path into the MCP client's error.
+                and remediation == mcp_capture.LID_CLOSED_CAPTURE_TEXT
             ):
                 # ba3e0f4d: a closed lid draws nothing; say it beside the code.
                 error = f"{error}; {remediation}"

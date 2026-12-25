@@ -916,6 +916,18 @@ class CaptureErrorTextTest(unittest.IsolatedAsyncioTestCase):
                 text = await self.error_text(payload)
                 self.assertEqual("frame_client_all_black", text)
 
+    async def test_a_remediation_other_than_the_lid_text_does_not_reach_the_client(
+        self,
+    ) -> None:
+        # Only the known constant passes the filter; any other text could
+        # carry a host path, so the error is the bare code.
+        payload = _black_frame_capture(True)
+        assert isinstance(payload, dict)
+        payload["remediation"] = r"See C:\Games\DayZ\profiles\_client\dayz_mcp.json."
+        text = await self.error_text(payload)
+        self.assertEqual("frame_client_all_black", text)
+        self.assertNotIn("dayz_mcp.json", text)
+
 
 if __name__ == "__main__":
     unittest.main()
