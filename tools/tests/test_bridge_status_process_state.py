@@ -713,6 +713,57 @@ class StartingPeerProcessTest(ProcessStateFixture):
         )
 
 
+class NoRunProcessTest(ProcessStateFixture):
+    """After a restart nobody has polled: a peer's process is still named."""
+
+    def _pair(self) -> None:
+        self.add_run(
+            [self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")]
+        )
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID)
+
+    def test_a_gone_server_is_named_instead_of_no_run(self) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID, alive=False)
+        payload = self.status_payload()
+        self.assertEqual(payload["server_peer"]["process"]["state"], "gone")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_gone"},
+        )
+
+    def test_a_stuck_client_is_named_instead_of_no_run(self) -> None:
+        self._pair()
+        self.fake.add_dialog(CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload()
+        self.assertEqual(payload["client_peer"]["process"]["state"], "stuck")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_stuck"},
+        )
+
+    def test_without_a_process_block_the_answer_stays_no_run(self) -> None:
+        self._pair()
+        payload = self.status_payload()
+        self.assertNotIn("process", payload["server_peer"])
+        self.assertNotIn("process", payload["client_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "no_run"},
+        )
+
+    def test_the_server_process_goes_first(self) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID, alive=False)
+        self.fake.add_dialog(CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload()
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_gone"},
+        )
+
+
 class DuplicateRoleRecordTest(ProcessStateFixture):
     """A replaced role keeps two records; only the live one is the role."""
 
