@@ -15,6 +15,7 @@ import base64
 import hashlib
 import json
 import os
+import queue
 import shutil
 import struct
 import subprocess
@@ -57,6 +58,23 @@ BROKER_FAILURE = b'{"error":"broker_child_failed","ok":false}'
 
 def _base_python() -> str:
     return getattr(sys, "_base_executable", "") or sys.executable
+
+
+def _running(pid: int) -> bool:
+    """Whether the process is still there after five seconds.
+
+    A killed process ends a moment after the call that kills it. On a busy
+    machine that is longer than the short waits these tests patch in.
+    """
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            running = psutil.Process(pid).is_running()
+        except psutil.NoSuchProcess:
+            running = False
+        if not running or time.monotonic() >= deadline:
+            return running
+        time.sleep(0.02)
 
 
 def _b16(raw: bytes) -> str:
@@ -117,7 +135,10 @@ def _command_line():
 
 
 def _write_json(path, value):
-    path.write_bytes(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    # A test polls for these files: it must never see one half written.
+    partial = path.with_suffix(".partial")
+    partial.write_bytes(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    os.replace(partial, path)
 
 
 def _observe(bundle, role, extra=None):
@@ -254,6 +275,14 @@ def _canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def _note(folder, name, value):
+    # A test polls for these files: it must never see one half written.
+    path = folder / ("%s-%d.json" % (name, os.getpid()))
+    partial = path.with_suffix(".partial")
+    partial.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
+    os.replace(partial, path)
+
+
 def main():
     here = Path(__file__).resolve().parent
     behavior = json.loads((here / "addon.json").read_text(encoding="utf-8"))
@@ -301,12 +330,8 @@ def main():
                 "path": include,
             }
     if temp is not None:
-        (temp / ("addon-observed-%d.json" % os.getpid())).write_text(
-            json.dumps(observed, sort_keys=True), encoding="utf-8"
-        )
-        (temp / ("addon-started-%d.json" % os.getpid())).write_text(
-            json.dumps({"pid": os.getpid(), "parent": os.getppid()}), encoding="utf-8"
-        )
+        _note(temp, "addon-observed", observed)
+        _note(temp, "addon-started", {"pid": os.getpid(), "parent": os.getppid()})
     if behavior.get("grandchild"):
         child = subprocess.Popen(
             [sys.executable, "-I", "-S", "-c", "import time; time.sleep(120)"],
@@ -315,9 +340,7 @@ def main():
             stderr=subprocess.DEVNULL,
         )
         if temp is not None:
-            (temp / ("grandchild-%d.json" % os.getpid())).write_text(
-                json.dumps({"pid": child.pid, "parent": os.getpid()}), encoding="utf-8"
-            )
+            _note(temp, "grandchild", {"pid": child.pid, "parent": os.getpid()})
     sleep = float(behavior.get("sleep", 0))
     if sleep:
         time.sleep(sleep)
@@ -1003,6 +1026,43 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertLess(observed_at - set_at["value"], 2.0)
         self.assert_no_leftovers()
 
+    def test_a_cancel_that_arrives_with_the_start_command_does_not_start(self) -> None:
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(self.lifecycle_frame("start"))},
+                    {"op": "terminal", "body": {"ok": True, "cancelled": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            },
+            lifecycle={"response": {"ok": True}, "exit": 0},
+        )
+        supervise = windows_relay._supervise_in_temp
+        signals: list[threading.Event] = []
+
+        def watched(*args: object, cancel_signal: threading.Event, **kwargs: object) -> object:
+            signals.append(cancel_signal)
+            return supervise(*args, cancel_signal=cancel_signal, **kwargs)
+
+        class CancelWithTheFrame(queue.Queue):
+            def get(self, *args: object, **kwargs: object) -> object:
+                item = super().get(*args, **kwargs)
+                signals[0].set()
+                return item
+
+        with (
+            patch.object(windows_relay, "_supervise_in_temp", watched),
+            patch.object(windows_relay.queue, "Queue", CancelWithTheFrame),
+        ):
+            code = self.launch()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [json.loads(answer) for answer in self._responses()],
+            [{"error": "broker_child_failed", "ok": False}],
+        )
+        self.assertEqual(self._observations("lifecycle"), [])
+        self.assert_no_leftovers()
+
     def test_a_worker_that_ignores_the_cancel_dies_after_the_grace(self) -> None:
         self.configure(worker={"steps": [{"op": "sleep", "seconds": 30}]})
         self.reset_observations()
@@ -1022,7 +1082,7 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.4)
         self.assertLess(elapsed, 10.0)
         [worker] = self._observations("worker")
-        self.assertFalse(psutil.pid_exists(worker["pid"]) and psutil.Process(worker["pid"]).is_running())
+        self.assertFalse(_running(worker["pid"]))
         self.assert_no_leftovers()
 
     def test_a_cancelled_coroutine_waits_for_the_cleanup(self) -> None:
@@ -1052,7 +1112,7 @@ class WindowsRelayTest(unittest.TestCase):
 
             asyncio.run(asyncio.wait_for(scenario(), 30.0))
         [worker] = self._observations("worker")
-        self.assertFalse(psutil.pid_exists(worker["pid"]) and psutil.Process(worker["pid"]).is_running())
+        self.assertFalse(_running(worker["pid"]))
         self.assert_no_leftovers()
 
     # ------------------------------------------------------------ worker failures
@@ -1220,7 +1280,7 @@ class WindowsRelayTest(unittest.TestCase):
         responses = self._responses()
         self.assertEqual(json.loads(responses[0]), {"error": "broker_child_failed", "ok": False})
         [child] = self._observations("lifecycle")
-        self.assertFalse(psutil.pid_exists(child["pid"]) and psutil.Process(child["pid"]).is_running())
+        self.assertFalse(_running(child["pid"]))
         self.assert_no_leftovers()
 
     # ------------------------------------------------------------ AddonBuilder
@@ -1480,6 +1540,13 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertEqual(len(lines), 1, stderr)
         self.assertIn("DayZ Tools", lines[0])
         self.assertIn("DAYZ_TOOLS_PATH", lines[0])
+        from dayz_mcp import build_report
+
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_ADDON_BUILDER_MISSING)
+        self.assertIn("DAYZ_TOOLS_PATH", build_report.remediation(report))
         self.assertEqual(self._addon_observations(), [])
         self.assert_no_leftovers()
 
@@ -1515,6 +1582,14 @@ class WindowsRelayTest(unittest.TestCase):
             json.loads(self._responses()[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
         )
         stderr = b"".join(chunk for channel, chunk in outputs if channel == "stderr")
+        from dayz_mcp import build_report
+
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(list(report.errors), ["ADDON_OUTPUT_MARKER"])
+        self.assertIn("named no error", build_report.remediation(report))
         self.assertIn(b"ADDON_OUTPUT_MARKER", stderr)
         self.assert_no_leftovers()
         for path in self.build_temp.glob("addon-*.json"):
@@ -1567,8 +1642,758 @@ class WindowsRelayTest(unittest.TestCase):
             json.loads(self._responses()[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
         )
         stderr = b"".join(chunk for channel, chunk in outputs if channel == "stderr")
-        self.assertEqual(len(stderr), 8192)
-        self.assertTrue(stderr.endswith(b"TAIL_MARKER"))
+        from dayz_mcp import build_report
+
+        self.assertLessEqual(len(stderr), build_report.MAX_BLOCK_BYTES)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(list(report.errors), ["A" * build_report.MAX_LINE_CHARS])
+        self.assertNotIn(b"TAIL_MARKER", stderr)
+
+    def _launch_addon_with_output(
+        self,
+        *,
+        terminal_body: dict[str, object] | None = None,
+        request: bytes | None = None,
+        frame_overrides: dict[str, object] | None = None,
+    ) -> tuple[int, list[tuple[str, bytes]], list[str]]:
+        outputs: list[tuple[str, bytes]] = []
+        frame = self.addon_frame(**(frame_overrides or {}))
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(frame)},
+                    {"op": "terminal", "body": terminal_body or {"ok": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            }
+        )
+        self.install_fake_dayz_tools()
+        code = self.launch(
+            request=self.bootstrap({"build": True}) if request is None else request,
+            build=(str(self.target), str(self.build_temp)),
+            output_sink=lambda channel, chunk: outputs.append((channel, chunk)),
+        )
+        return code, outputs, self._responses()
+
+    @staticmethod
+    def _stderr_of(outputs: list[tuple[str, bytes]]) -> bytes:
+        return b"".join(chunk for channel, chunk in outputs if channel == "stderr")
+
+    def test_addon_builder_broken_config_becomes_a_build_report_block(self) -> None:
+        from dayz_mcp import build_report
+
+        log = (
+            "[2026-12-25 08:46:24,770] [INFO ]:  - Converting cfg \"C:\\dev\\MyMod\\config.cpp\"\n"
+            "[2026-12-25 08:46:24,798] [ERROR]: CfgConvert returned error. Canceling... [result]=1\n"
+            "[2026-12-25 08:46:24,798] [ERROR]: Process ended with non-zero code. Exit code: 1\n"
+            "log4net:WARN Exception while rendering format [!> File C:\\dev\\MyMod\\config.cpp, line 32]\n"
+            "[2026-12-25 08:46:24,799] [ERROR]: <log4net.Error>Exception during StringFormat: "
+            "Error in the application. <format>!> File C:\\dev\\MyMod\\config.cpp, line 32: "
+            "'/Rota.': '{' encountered instead of '='</format><args>{}</args></log4net.Error>\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> Config : some input after EndOfFile.\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> Error reading config file 'C:\\dev\\MyMod\\config.cpp'\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> \n"
+            "[2026-12-25 08:46:24,805] [ERROR]: Build failed\n"
+        )
+        # The stand-in exits 0 and writes no .pbo, as AddonBuilder does on failure.
+        self.prepare_addon_build(behavior={"pbo": "unchanged", "output": log})
+        code, outputs, responses = self._launch_addon_with_output(terminal_body={"ok": False})
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        stderr = self._stderr_of(outputs)
+        self.assertLessEqual(len(stderr), build_report.MAX_BLOCK_BYTES)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_ERROR)
+        self.assertEqual(
+            list(report.errors),
+            [
+                "File C:\\dev\\MyMod\\config.cpp, line 32: '/Rota.': '{' encountered instead of '='",
+                "Config : some input after EndOfFile.",
+                "Error reading config file 'C:\\dev\\MyMod\\config.cpp'",
+            ],
+        )
+        self.assertIn("config.cpp", build_report.remediation(report))
+        self.assertIn("line 32", build_report.remediation(report))
+        self.assert_no_leftovers()
+
+    def test_a_staged_build_error_names_the_projects_source(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "unchanged"})
+        staged = self.root / "stage" / "dayz-mcp-build-17gvki_c" / "Test"
+        staged.mkdir(parents=True)
+        for name in ("__main__.py", "addon.json"):
+            shutil.copyfile(self.source / name, staged / name)
+        self.source = staged
+        project = self.root / "projects" / "Test"
+        log = (
+            "[2026-12-25 08:46:24,799] [ERROR]: <log4net.Error>Exception during StringFormat: "
+            f"bad <format>!> File {staged}\\config.cpp, line 5: "
+            "'/CfgPatches/Test.units': 'w' encountered instead of ';'</format>"
+            "<args>{}</args></log4net.Error>\n"
+            f"[2026-12-25 08:46:24,805] [ERROR]: !> Error reading config file '{staged}\\config.cpp'\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> Build failed\n"
+        )
+        (staged / "addon.json").write_text(
+            json.dumps({"pbo": "unchanged", "pbo_name": "Test", "output": log}),
+            encoding="utf-8",
+        )
+        request = self.bootstrap({"build": True, "source": str(project)})
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False}, request=request
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        stderr = self._stderr_of(outputs)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_ERROR)
+        self.assertTrue(
+            report.errors[0].startswith(f"File {project}\\config.cpp, line 5:"),
+            report.errors,
+        )
+        self.assertIn(f"'{project}\\config.cpp'", report.errors[1])
+        self.assertIn(str(project) + "\\config.cpp", build_report.remediation(report))
+        self.assertIn("line 5", build_report.remediation(report))
+        self.assertNotIn("dayz-mcp-build-17gvki_c", " ".join(report.errors))
+        self.assertNotIn("dayz-mcp-build-17gvki_c", build_report.remediation(report))
+        self.assert_no_leftovers()
+
+    def test_a_source_folder_named_differently_from_the_mod_blocks_the_build(self) -> None:
+        from dayz_mcp import build_report
+
+        mod = "OtroMod"
+        folder = "mi-mod de prueba"
+        self.prepare_addon_build(
+            prefix=mod,
+            leaf=folder,
+            behavior={"pbo": "create", "pbo_name": folder},
+        )
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False},
+            frame_overrides={"pack_only": True, "prefix": mod},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        self.assertEqual(list(self.target.glob("*.pbo")), [])
+        stderr = self._stderr_of(outputs)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_FOLDER_NAME)
+        self.assertEqual(list(report.errors), [str(self.source), mod])
+        text = build_report.remediation(report)
+        self.assertIn(str(self.source), text)
+        self.assertIn(f"--project-mod {mod}", text)
+        new_folder = self.source.parent / mod
+        self.assertIn(f'--project-source "{new_folder}"', text)
+        self.assertIn("repeat the call", text)
+        self.assert_no_leftovers()
+
+    def test_a_source_folder_with_another_case_still_builds(self) -> None:
+        self.prepare_addon_build(prefix="Test", leaf="test")
+        code, responses = self._run_addon()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 0, "ok": True, "pbo_size": 12}
+        )
+        [observed] = self._addon_observations()
+        self.assertEqual(observed["prefix"], "Test")
+        command_line = str(observed["command_line"])
+        self.assertIn(str(self.source), command_line)
+        self.assertEqual(Path(command_line.split('"')[3]).name, "test")
+        self.assert_no_leftovers()
+
+    def test_a_staged_source_folder_mismatch_names_the_projects_folder(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(prefix="Test", leaf="mi-mod", marker=b"mi-mod\n")
+        staged = self.root / "stage" / "dayz-mcp-build-17gvki_c" / "mi-mod"
+        staged.mkdir(parents=True)
+        for name in ("__main__.py", "addon.json", "$PBOPREFIX$"):
+            shutil.copyfile(self.source / name, staged / name)
+        (staged / "addon.json").write_text(
+            json.dumps({"pbo": "create", "pbo_name": "mi-mod"}),
+            encoding="utf-8",
+        )
+        self.source = staged
+        project = self.root / "projects" / "mi-mod"
+        request = self.bootstrap({"build": True, "source": str(project)})
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False}, request=request
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        self.assertEqual(list(self.target.glob("*.pbo")), [])
+        stderr = self._stderr_of(outputs)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_FOLDER_NAME)
+        self.assertEqual(list(report.errors), [str(project), "Test"])
+        text = build_report.remediation(report)
+        self.assertIn(str(project), text)
+        self.assertNotIn("dayz-mcp-build-17gvki_c", text)
+        self.assertIn("--project-mod Test", text)
+        self.assert_no_leftovers()
+
+    def _hold_pbo_open(self, path: Path, share_mode: int) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.CreateFileW(
+            str(path), 0x80000000, share_mode, None, 3, 0x80, None
+        )
+        self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
+        self.addCleanup(kernel32.CloseHandle, handle)
+
+    def test_a_pbo_held_without_sharing_is_reported_as_locked(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "create"})
+        pbo = self.target / "Test.pbo"
+        pbo.write_bytes(b"EXISTING-PBO")
+        self._hold_pbo_open(pbo, 0)
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"error": "broker_child_failed", "ok": False}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        rest, report = build_report.decode(self._stderr_of(outputs))
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertEqual(report.pbo, str(pbo))
+        self.assertTrue(report.errors)
+        self.assertIn(str(pbo), report.errors[0])
+        self.assertIn("Windows error 32", report.errors[0])
+        self.assertIn(str(pbo), build_report.remediation(report))
+        self.assertIn("dayz_test_stop", build_report.remediation(report))
+        self.assert_no_leftovers()
+
+    def test_a_pbo_a_game_holds_for_reading_is_a_copy_failure(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "unchanged"})
+        pbo = self.target / "Test.pbo"
+        pbo.write_bytes(b"EXISTING-PBO")
+        log = (
+            "[2026-12-25 08:46:23,983] [INFO ]: Copying PBO. "
+            f"[source]=C:\\dev\\MyMod\\temp\\Test.pbo, [dest]={pbo}\n"
+            "[2026-12-25 08:46:23,987] [ERROR]: Build failed\n"
+        )
+        (self.source / "addon.json").write_text(
+            json.dumps({"pbo": "unchanged", "pbo_name": "Test", "output": log}),
+            encoding="utf-8",
+        )
+        self._hold_pbo_open(pbo, 1)
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        self.assertEqual(len(self._addon_observations()), 1)
+        self.assertEqual(pbo.read_bytes(), b"EXISTING-PBO")
+        rest, report = build_report.decode(self._stderr_of(outputs))
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertEqual(report.pbo, str(pbo))
+        self.assertIn("dayz_test_stop", build_report.remediation(report))
+        self.assert_no_leftovers()
+
+    def test_an_empty_pbo_in_place_is_named_and_told_to_delete(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "create"})
+        pbo = self.target / "Test.pbo"
+        pbo.write_bytes(b"")
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"error": "broker_child_failed", "ok": False}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        rest, report = build_report.decode(self._stderr_of(outputs))
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertEqual(len(report.errors), 1)
+        self.assertIn(str(pbo), report.errors[0])
+        self.assertIn("0 bytes", report.errors[0])
+        self.assertIn("delete", report.errors[0])
+        self.assertIn("repeat", report.errors[0])
+        remedy = build_report.remediation(report)
+        self.assertIn("the packer did not run", remedy)
+        self.assertIn("the reason is in build_errors", remedy)
+        self.assert_no_leftovers()
+
+    def test_a_pbo_with_another_hard_link_is_named_and_told_to_delete(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "create"})
+        pbo = self.target / "Test.pbo"
+        pbo.write_bytes(b"EXISTING-PBO")
+        os.link(pbo, self.root / "another-name.bin")
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"error": "broker_child_failed", "ok": False}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        rest, report = build_report.decode(self._stderr_of(outputs))
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertIn(str(pbo), report.errors[0])
+        self.assertIn("2 hard links", report.errors[0])
+        self.assertIn("delete", report.errors[0])
+        self.assertIn("repeat", report.errors[0])
+        remedy = build_report.remediation(report)
+        self.assertIn("the packer did not run", remedy)
+        self.assertIn("repeat the call", remedy)
+        self.assert_no_leftovers()
+
+    def test_a_pbo_that_cannot_be_read_says_the_windows_error(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "create"})
+        pbo = self.target / "Test.pbo"
+        pbo.write_bytes(b"EXISTING-PBO")
+        with (
+            patch.object(windows_relay, "_pbo_open_winerror", return_value=5, create=True),
+            patch.object(windows_relay, "_pbo_snapshot", return_value=None),
+        ):
+            code, outputs, responses = self._launch_addon_with_output(
+                terminal_body={"ok": False}
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"error": "broker_child_failed", "ok": False}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        rest, report = build_report.decode(self._stderr_of(outputs))
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertIn(str(pbo), report.errors[0])
+        self.assertIn("could not be read", report.errors[0])
+        self.assertIn("access is denied", report.errors[0])
+        self.assertIn("Windows error 5", report.errors[0])
+        remedy = build_report.remediation(report)
+        self.assertIn("the packer did not run", remedy)
+        self.assertIn("the reason is in build_errors", remedy)
+        self.assertNotIn("dayz_test_stop", remedy)
+        self.assert_no_leftovers()
+
+    def test_a_folder_named_like_the_pbo_is_not_an_access_denied_file(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "create"})
+        pbo = self.target / "Test.pbo"
+        pbo.mkdir()
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"error": "broker_child_failed", "ok": False}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        rest, report = build_report.decode(self._stderr_of(outputs))
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertEqual(len(report.errors), 1)
+        self.assertIn(str(pbo), report.errors[0])
+        self.assertIn("is not a regular file", report.errors[0])
+        self.assertNotIn("access is denied", report.errors[0])
+        self.assertIn("the packer did not run", build_report.remediation(report))
+        self.assert_no_leftovers()
+
+    def test_a_locked_pbo_that_lstat_cannot_read_is_still_a_locked_pbo(self) -> None:
+        from dayz_mcp import build_report
+
+        pbo = self.root / "Test.pbo"
+        with (
+            patch.object(
+                windows_relay.os, "lstat", side_effect=PermissionError(13, "denied")
+            ),
+            patch.object(windows_relay, "_pbo_open_winerror", return_value=32),
+        ):
+            report = windows_relay._snapshot_failure_report(pbo, ())
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertEqual(report.pbo, str(pbo))
+        self.assertIn("Windows error 32", report.errors[0])
+
+    def test_the_snapshot_failures_that_never_ran_the_packer_carry_its_reason(self) -> None:
+        from dayz_mcp import build_report
+
+        pbo = self.root / "Test.pbo"
+        pbo.write_bytes(b"EXISTING-PBO")
+        report = windows_relay._snapshot_failure_report(pbo, ())
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertIn("changed while the build was reading it", report.errors[0])
+        self.assertEqual(
+            build_report.remediation(report), build_report.PACKER_NOT_RUN_REMEDIATION
+        )
+        with patch.object(
+            windows_relay.os, "lstat", side_effect=PermissionError(13, "denied")
+        ):
+            report = windows_relay._snapshot_failure_report(pbo, ())
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertIn("could not be checked", report.errors[0])
+        self.assertIn("denied", report.errors[0])
+        self.assertIn("the packer did not run", build_report.remediation(report))
+
+    def _direct_addon_request(self) -> windows_relay._AddonRequest:
+        class _Pin:
+            def close(self) -> None:
+                pass
+
+        self.prepare_addon_build(prefix="Test")
+        assert (
+            self.source is not None
+            and self.target is not None
+            and self.build_temp is not None
+        )
+        return windows_relay._AddonRequest(
+            clear=False,
+            pack_only=True,
+            prefix="Test",
+            source=str(self.source),
+            target=str(self.target),
+            temp=str(self.build_temp),
+            namespace="Test",
+            pin=_Pin(),
+        )
+
+    def _assert_packer_not_run_failure(self, request: windows_relay._AddonRequest) -> None:
+        from dayz_mcp import build_report
+
+        with patch.object(
+            windows_relay,
+            "_find_addon_builder",
+            return_value=str(self.root / "AddonBuilder.exe"),
+        ):
+            with self.assertRaises(windows_relay._BuildReportedFailure) as caught:
+                windows_relay._run_addon_builder(
+                    request,
+                    temp=str(self.build_temp),
+                    cancel_signal=threading.Event(),
+                    output_sink=None,
+                )
+        report = caught.exception.report
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertIn("AddonBuilder could not be started", report.errors[0])
+        self.assertIn("the packer did not run", build_report.remediation(report))
+
+    def test_a_build_whose_log_cannot_be_opened_reports_that_the_packer_never_ran(self) -> None:
+        request = self._direct_addon_request()
+        assert self.build_temp is not None
+        (self.build_temp / "addonbuilder.log").mkdir()
+        self._assert_packer_not_run_failure(request)
+
+    def test_a_build_whose_child_cannot_be_started_reports_that_the_packer_never_ran(self) -> None:
+        class _Child:
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        request = self._direct_addon_request()
+        with patch.object(
+            windows_relay, "_spawn_addon_builder", return_value=_Child()
+        ), patch.object(
+            windows_relay,
+            "_start_child",
+            side_effect=native_launcher_backend.NativeLauncherBackendError(
+                "backend_broken"
+            ),
+        ):
+            self._assert_packer_not_run_failure(request)
+
+    def test_no_build_failure_from_an_exception_goes_without_a_report(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "create"})
+        pbo = self.target / "Test.pbo"
+        pbo.write_bytes(b"EXISTING-PBO")
+        cases = [
+            (
+                "prepare raises",
+                patch.object(
+                    windows_relay,
+                    "_prepare_addon_request",
+                    side_effect=RuntimeError("the marker cannot be read"),
+                ),
+                "the marker cannot be read",
+            ),
+            (
+                "run raises an OSError",
+                patch.object(
+                    windows_relay,
+                    "_run_addon_builder",
+                    side_effect=OSError(13, "Permission denied"),
+                ),
+                "Permission denied",
+            ),
+            (
+                "run raises a launcher code",
+                patch.object(
+                    windows_relay,
+                    "_run_addon_builder",
+                    side_effect=native_launcher_backend.NativeLauncherBackendError(
+                        "backend_broken"
+                    ),
+                ),
+                "backend_broken",
+            ),
+            (
+                "AddonBuilder cannot be started",
+                patch.object(
+                    windows_relay,
+                    "_spawn_addon_builder",
+                    side_effect=OSError(193, "not a valid Win32 application"),
+                ),
+                "AddonBuilder could not be started",
+            ),
+        ]
+        for label, patcher, expected in cases:
+            with self.subTest(label=label):
+                with patcher:
+                    code, outputs, responses = self._launch_addon_with_output(
+                        terminal_body={"ok": False}
+                    )
+                self.assertEqual(code, 0, label)
+                response = json.loads(responses[0])
+                self.assertIs(response.get("ok"), False, label)
+                rest, report = build_report.decode(self._stderr_of(outputs))
+                self.assertEqual(rest, b"", label)
+                self.assertIsNotNone(report, label)
+                assert report is not None
+                self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN, label)
+                self.assertTrue(report.errors, label)
+                self.assertIn(expected, report.errors[0], label)
+                remedy = build_report.remediation(report)
+                self.assertIn("the packer did not run", remedy, label)
+                self.assertIn("the reason is in build_errors", remedy, label)
+                self.assert_no_leftovers()
+
+    def test_a_cancelled_build_failure_leaves_no_report_on_stderr(self) -> None:
+        from dayz_mcp import build_report
+
+        class _Child:
+            def wait(self, timeout: float | None = None) -> int:
+                return 1
+
+        class _Job:
+            def close(self) -> None:
+                pass
+
+        real_basename = windows_relay.ntpath.basename
+
+        def run(
+            *,
+            cancel: bool,
+            exe_missing: bool = False,
+            folder_mismatch: bool = False,
+            exit_code: int = 1,
+        ) -> tuple[bytes, bytes]:
+            request = self._direct_addon_request()
+            assert self.target is not None and self.build_temp is not None
+            pbo = self.target / "Test.pbo"
+            pbo.write_bytes(b"EXISTING-PBO")
+            signal = threading.Event()
+            outputs: list[tuple[str, bytes]] = []
+            triggered = {"done": False}
+
+            def wait_addon_builder(*args: object) -> int:
+                if cancel:
+                    signal.set()
+                return exit_code
+
+            def basename(path: str) -> str:
+                if (
+                    folder_mismatch
+                    and not triggered["done"]
+                    and path == request.source.rstrip("\\/")
+                ):
+                    triggered["done"] = True
+                    if cancel:
+                        signal.set()
+                    return "Other"
+                return real_basename(path)
+
+            if cancel and exe_missing:
+                signal.set()
+            with (
+                patch.object(
+                    windows_relay,
+                    "_find_addon_builder",
+                    return_value=None
+                    if exe_missing
+                    else str(self.root / "AddonBuilder.exe"),
+                ),
+                patch.object(windows_relay, "_spawn_addon_builder", return_value=_Child()),
+                patch.object(windows_relay, "_start_child", return_value=_Job()),
+                patch.object(
+                    windows_relay, "_wait_addon_builder", side_effect=wait_addon_builder
+                ),
+                patch.object(windows_relay.ntpath, "basename", side_effect=basename),
+            ):
+                response = windows_relay._run_addon_builder(
+                    request,
+                    temp=str(self.build_temp),
+                    cancel_signal=signal,
+                    output_sink=lambda channel, chunk: outputs.append((channel, chunk)),
+                )
+            self.assertEqual(response, windows_relay._addon_response(False))
+            self.assertEqual(pbo.read_bytes(), b"EXISTING-PBO")
+            stderr = b"".join(chunk for channel, chunk in outputs if channel == "stderr")
+            stdout = b"".join(chunk for channel, chunk in outputs if channel == "stdout")
+            return stderr, stdout
+
+        failure_cases = (
+            ("exit_error", 1, False),
+            ("unchanged_pbo", 0, False),
+            ("source_folder_name", 1, True),
+        )
+        for label, exit_code, folder_mismatch in failure_cases:
+            with self.subTest(label=label):
+                stderr, stdout = run(
+                    cancel=True, exit_code=exit_code, folder_mismatch=folder_mismatch
+                )
+                self.assertEqual(stderr, b"")
+                self.assertEqual(stdout, b"")
+                stderr, _ = run(
+                    cancel=False, exit_code=exit_code, folder_mismatch=folder_mismatch
+                )
+                rest, report = build_report.decode(stderr)
+                self.assertEqual(rest, b"")
+                self.assertIsNotNone(report)
+        with self.subTest(label="exe_missing"):
+            stderr, stdout = run(cancel=True, exe_missing=True)
+            self.assertEqual(stderr, b"")
+            self.assertEqual(stdout, b"")
+            stderr, _ = run(cancel=False, exe_missing=True)
+            rest, report = build_report.decode(stderr)
+            self.assertEqual(rest, b"")
+            assert report is not None
+            self.assertEqual(report.cause, build_report.CAUSE_ADDON_BUILDER_MISSING)
+
+    def test_addon_builder_leaving_the_old_pbo_names_the_pbo_to_stop(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "unchanged"})
+        pbo = self.target / "Test.pbo"
+        pbo.write_bytes(b"EXISTING-PBO")
+        log = (
+            "[2026-12-25 08:46:23,939] [INFO ]: Packing \"C:\\dev\\MyMod\\temp\\mymod\"...\n"
+            "[2026-12-25 08:46:23,983] [INFO ]: Done.\n"
+            "[2026-12-25 08:46:23,983] [INFO ]: Copying PBO. "
+            f"[source]=C:\\dev\\MyMod\\temp\\Test.pbo, [dest]={pbo}\n"
+            "[2026-12-25 08:46:23,987] [ERROR]: Build failed\n"
+        )
+        settings = json.dumps(
+            {"pbo": "unchanged", "pbo_name": "Test", "output": log}
+        )
+        (self.source / "addon.json").write_text(settings, encoding="utf-8")
+        code, outputs, responses = self._launch_addon_with_output(terminal_body={"ok": False})
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        self.assertEqual(pbo.read_bytes(), b"EXISTING-PBO")
+        stderr = self._stderr_of(outputs)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertEqual(report.pbo, str(pbo))
+        self.assertIn("dayz_test_stop", build_report.remediation(report))
+        self.assertIn(str(pbo), build_report.remediation(report))
+        pbo.unlink()
+        self.assert_no_leftovers()
+
+    def test_addon_builder_deadline_becomes_a_timeout_block(self) -> None:
+        from dayz_mcp import build_report, linux_build
+
+        self.prepare_addon_build(behavior={"pbo": "create", "sleep": 30})
+        with patch.object(linux_build, "BUILD_DEADLINE_S", 0.6):
+            code, outputs, responses = self._launch_addon_with_output(
+                terminal_body={"ok": False}
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        stderr = self._stderr_of(outputs)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_BUILD_TIMEOUT)
+        self.assertEqual(report.deadline_s, 0.6)
+        self.assertEqual(report.errors, ())
+        self.assertIn("0.6", build_report.remediation(report))
+        self.assert_no_leftovers()
+
+    def test_the_build_report_never_carries_the_lease_token_or_the_identity(self) -> None:
+        from dayz_mcp import build_report
+
+        log = (
+            f"[2026-12-25 00:00:00,000] [ERROR]: !> bad build for {LEASE} and {IDENTITY}\n"
+            f"[2026-12-25 00:00:00,001] [ERROR]: !> again {IDENTITY}\n"
+        )
+        self.prepare_addon_build(behavior={"pbo": "unchanged", "output": log})
+        code, outputs, responses = self._launch_addon_with_output(terminal_body={"ok": False})
+        self.assertEqual(code, 0)
+        stderr = self._stderr_of(outputs)
+        self.assertNotIn(LEASE.encode("utf-8"), stderr)
+        self.assertNotIn(IDENTITY.encode("utf-8"), stderr)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        for field in (*report.errors, build_report.remediation(report), report.pbo or ""):
+            self.assertNotIn(LEASE, field)
+            self.assertNotIn(IDENTITY, field)
+        self.assertIn("[REDACTED]", report.errors[0])
+        self.assert_no_leftovers()
 
     def test_addon_builder_cancel_in_the_middle_kills_the_builder(self) -> None:
         self.prepare_addon_build(behavior={"pbo": "create", "sleep": 30, "grandchild": True})
@@ -1610,9 +2435,7 @@ class WindowsRelayTest(unittest.TestCase):
             next(iter(self.build_temp.glob("grandchild-*.json"))).read_text(encoding="utf-8")
         )
         for pid in (started["pid"], grandchild["pid"]):
-            self.assertFalse(
-                psutil.pid_exists(pid) and psutil.Process(pid).is_running(), pid
-            )
+            self.assertFalse(_running(pid), pid)
         self.assert_no_leftovers()
 
     def test_build_lock_byte1_is_held_during_the_build_and_free_afterwards(self) -> None:
@@ -1770,11 +2593,7 @@ class WindowsRelayTest(unittest.TestCase):
             deadline = time.monotonic() + 10.0
             alive: list[int] = []
             while time.monotonic() < deadline:
-                alive = [
-                    pid
-                    for pid in pids.values()
-                    if psutil.pid_exists(pid) and psutil.Process(pid).is_running()
-                ]
+                alive = [pid for pid in pids.values() if _running(pid)]
                 if not alive:
                     break
                 time.sleep(0.05)

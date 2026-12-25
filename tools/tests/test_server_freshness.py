@@ -574,7 +574,7 @@ from dayz_mcp.server_freshness import loaded_source_files
 before = server._SERVER_SOURCES.snapshot()
 from dayz_mcp import windows_relay
 
-class _Stop(Exception):
+class _Stop(BaseException):  # the relay turns an Exception here into a build report
     pass
 
 class _Pin:
@@ -582,7 +582,7 @@ class _Pin:
         pass
 
 request = windows_relay._AddonRequest(
-    clear=False, pack_only=False, prefix="ProbeMod", source="probe-source",
+    clear=False, pack_only=False, prefix="ProbeMod", source="probe-source/ProbeMod",
     target="probe-target", temp="probe-temp", namespace="ProbeMod", pin=_Pin(),
 )
 with tempfile.TemporaryDirectory() as temp:

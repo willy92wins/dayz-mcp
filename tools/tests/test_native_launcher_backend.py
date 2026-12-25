@@ -5,6 +5,7 @@ import asyncio
 import importlib
 import struct
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -111,6 +112,11 @@ class _FakeKernel32:
         self.environment_snapshot = ""
         self.current_directory_exists = False
         self.debug_events: list[object] = []
+        # For a root process that ends because of its request: its exit is
+        # reported once the writer thread has ended and the supervisor has
+        # looked again. With a slow thread, the exit used to come first.
+        self.root_exit_follows_request = False
+        self.request_writer: threading.Thread | None = None
         self.continues: list[tuple[int, int, int]] = []
         self.request_sizes: list[int] = []
         self.fail_request_write = False
@@ -230,9 +236,19 @@ class _FakeKernel32:
         return True
 
     def WaitForDebugEvent(self, *_args: object) -> object:
-        if self.debug_events:
-            return self.debug_events.pop(0)
-        return None
+        if not self.debug_events:
+            return None
+        if (
+            self.root_exit_follows_request
+            and self.debug_events[0].kind == "EXIT_PROCESS"
+        ):
+            if self.request_writer is None or self.request_writer.is_alive():
+                time.sleep(0.001)
+            else:
+                self.root_exit_follows_request = False
+            ctypes.set_last_error(121)  # ERROR_SEM_TIMEOUT: no event yet
+            return False
+        return self.debug_events.pop(0)
 
     def ContinueDebugEvent(self, pid: int, tid: int, status: int) -> bool:
         self.continues.append((pid, tid, status))
@@ -251,6 +267,7 @@ class _FakeKernel32:
         written: object,
         _overlapped: object,
     ) -> bool:
+        self.request_writer = threading.current_thread()
         if self.block_request_write:
             self.events.append("write_request_blocked")
             if callable(self.on_request_write_blocked):
@@ -1475,6 +1492,7 @@ class NativeDebugOwnershipTests(unittest.TestCase):
         backend = self._backend()
         fake = _FakeKernel32()
         fake.fail_request_write = True
+        fake.root_exit_follows_request = True
         fake.debug_events = [
             backend.NativeDebugEvent("CREATE_PROCESS", pid=703, tid=704, process_handle=801, thread_handle=802, file_handle=803),
             backend.NativeDebugEvent("EXIT_PROCESS", pid=703, tid=704, exit_code=1),
@@ -1534,6 +1552,7 @@ class NativeDebugOwnershipTests(unittest.TestCase):
     def test_started_cancellation_allows_cooperative_exit_before_job_close(self) -> None:
         backend = self._backend()
         fake = _FakeKernel32()
+        fake.root_exit_follows_request = True
         fake.debug_events = [
             backend.NativeDebugEvent(
                 "CREATE_PROCESS",
@@ -2028,6 +2047,7 @@ class NativeDebugOwnershipTests(unittest.TestCase):
         backend = self._backend()
         fake = _FakeKernel32()
         fake.block_request_write = True
+        fake.root_exit_follows_request = True
         fake.debug_events = [
             backend.NativeDebugEvent(
                 "CREATE_PROCESS",

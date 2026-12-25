@@ -5,6 +5,7 @@ import base64
 import contextvars
 import hashlib
 import json
+import logging
 import math
 import ntpath
 import os
@@ -20,19 +21,23 @@ from contextlib import (
 )
 from dataclasses import dataclass, replace
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Protocol, cast
 
 from dayz_mcp import (
+    build_report,
     dayz_test_attestation,
     dayz_test_modes,
     dayz_test_request,
     dayz_test_storage,
     dayz_test_worker,
+    launcher_registry,
     process_lifecycle,
     request_path_authority,
     secure_launcher,
     server_boot,
     windows_session,
+    working_copy,
 )
 from dayz_mcp.launcher_registry import open_approved_launcher_async
 
@@ -160,13 +165,31 @@ async def _open_verified() -> tuple[AsyncExitStack, object, object] | None:
         token = str(error)
         if token == _EXTERNAL_DRIFT:
             return None
-        if token in _PYTHON_LAUNCHER_ERRORS:
-            raise DayzTestToolError(f"{token}: {_PYTHON_LAUNCHER_REMEDY}") from None
+        answer = _python_launcher_error_answer(token)
+        if answer is not None:
+            raise DayzTestToolError(answer) from None
         raise
     except BaseException:
         await stack.aclose()
         raise
     return stack, opened, bundle
+
+
+def _python_launcher_error_answer(token: str) -> str | None:
+    """The tool's answer for a launcher ValueError token, or None to keep it.
+
+    With no approved-launchers.json at all and no Python bundle installed,
+    the compiled registry reader names invalid_launcher_registry; on Windows
+    that state is a missing Python launcher, not a broken registry.
+    """
+    if token in _PYTHON_LAUNCHER_ERRORS:
+        return f"{token}: {_PYTHON_LAUNCHER_REMEDY}"
+    if (
+        token == "invalid_launcher_registry"
+        and launcher_registry.python_launcher_selected()
+    ):
+        return f"windows_launcher_not_installed: {_PYTHON_LAUNCHER_REMEDY}"
+    return None
 
 
 @contextmanager
@@ -175,10 +198,96 @@ def _python_launcher_remedy() -> Iterator[None]:
     try:
         yield
     except ValueError as error:
-        token = str(error)
-        if token in _PYTHON_LAUNCHER_ERRORS:
-            raise DayzTestToolError(f"{token}: {_PYTHON_LAUNCHER_REMEDY}") from None
+        answer = _python_launcher_error_answer(str(error))
+        if answer is not None:
+            raise DayzTestToolError(answer) from None
         raise
+
+
+_PATH_AUTHORITY_SETUP_REMEDY = "run dayz-mcp setup --json again, then repeat the call"
+
+
+def _sealed_root_state(root: "request_path_authority.SealedPathRoot") -> str | None:
+    """None when the sealed folder's path and identity still match the disk.
+
+    "missing" when nothing is there, "unreadable" when it is there and this
+    Windows user cannot open it, "changed" when something else is: a new
+    folder in the same place (a fresh clone) has another identity.
+    """
+    path = getattr(root, "path", None)
+    if type(path) is not str or not path:
+        return "changed"
+    try:
+        opened = request_path_authority._open_sealed_root(root)
+    except (ValueError, OSError):
+        if not os.path.lexists(path):
+            return "missing"
+        if not _folder_can_be_opened(path):
+            return "unreadable"
+        return "changed"
+    for item in opened:
+        item.close()
+    return None
+
+
+def _folder_can_be_opened(path: str) -> bool:
+    """Whether this user may open the folder at ``path``."""
+    try:
+        with os.scandir(path):
+            return True
+    except PermissionError:
+        return False
+    except OSError:
+        return True
+
+
+def _bad_mod_authority_remedy(
+    sealed_policies: object, mod: str, dev_root: str
+) -> str | None:
+    """Which project folder setup saw is gone or cannot be used, for the Python launcher.
+
+    None with a compiled launcher, with another cause, or when every sealed
+    folder of the project still matches the disk.
+    """
+    if not launcher_registry.python_launcher_selected():
+        return None
+    if type(sealed_policies) is not tuple:
+        return None
+    selected = None
+    for item in sealed_policies:
+        if (
+            type(item) is request_path_authority.SealedRequestProjectPolicy
+            and item.policy.mod == mod
+            and item.policy.dev_root == dev_root
+        ):
+            selected = item
+            break
+    if selected is None:
+        return None
+    roots = (
+        selected.default_source,
+        selected.dev_root,
+        *selected.mission_roots,
+        *selected.mod_roots,
+    )
+    for root in roots:
+        state = _sealed_root_state(root)
+        if state is None:
+            continue
+        reason = (
+            "is not there any more"
+            if state == "missing"
+            else (
+                "cannot be opened by this Windows user"
+                if state == "unreadable"
+                else "is not the one setup saw (it was moved, or made again)"
+            )
+        )
+        return (
+            f'bad_mod_authority: the folder "{root.path}" of the project "{mod}" '
+            f"{reason}; {_PATH_AUTHORITY_SETUP_REMEDY}"
+        )
+    return None
 
 
 @asynccontextmanager
@@ -1424,11 +1533,60 @@ def _server_profile_root(
     return None
 
 
+def _profile_folder_state(folder: str) -> tuple[str, str]:
+    """What is at a needed profile folder: 'ok', 'missing', 'file' or
+    'unreadable'. The second item is the path in the way for 'file' (the
+    folder itself, or the first parent that exists and is not a folder) and
+    the OS error text when unreadable."""
+    state = _profile_folder_entry(folder)
+    if state is not None:
+        return state
+    for parent in Path(folder).parents:
+        state = _profile_folder_entry(str(parent))
+        if state is None:
+            continue
+        if state[0] == "ok":
+            # The first folder that is there can be listed: the leaf is absent.
+            return "missing", ""
+        if state[0] == "unreadable":
+            # The OS error text escapes the path; name the folder plainly.
+            return "unreadable", f"{parent}: {state[1]}"
+        return state
+    return "missing", ""
+
+
+def _profile_folder_entry(folder: str) -> tuple[str, str] | None:
+    """The state of ``folder`` itself ('ok', 'file' or 'unreadable', with the
+    detail) or None when nothing has that name and no parent blocks the look."""
+    try:
+        info = os.stat(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        try:
+            os.lstat(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as error:
+            return "unreadable", str(error)
+        # A file, or a link (a broken one too) with the folder's name.
+        return "file", folder
+    except OSError as error:
+        return "unreadable", str(error)
+    if not S_ISDIR(info.st_mode):
+        return "file", folder
+    try:
+        with os.scandir(folder):
+            pass
+    except OSError as error:
+        return "unreadable", str(error)
+    return "ok", ""
+
+
 def _instance_folder_missing(
     policy: dayz_test_request.RequestProjectPolicy, mode: str
-) -> str | None:
+) -> tuple[str, str, str] | None:
     """The first profile folder a launch of ``mode`` needs that is not a
-    directory, or None when every one of them is there.
+    readable directory, as ``(folder, state, detail)`` from that one read,
+    or None when every one of them is there.
 
     Every started role needs its root (dev_root\\_server, dev_root\\_client).
     The default instance also needs its ``profiles`` leaf: docs/INSTALL.md
@@ -1450,11 +1608,9 @@ def _instance_folder_missing(
         else:
             needed.append(root)
     for folder in needed:
-        try:
-            if not Path(folder).is_dir():
-                return folder
-        except OSError:
-            return folder
+        state, detail = _profile_folder_state(folder)
+        if state != "ok":
+            return folder, state, detail
     return None
 
 
@@ -1463,13 +1619,36 @@ def _instance_config_missing_remediation(
 ) -> str | None:
     """The next step when an instance_config_missing failure is a profile
     folder that is not there, or None for any other cause of that code."""
-    folder = _instance_folder_missing(policy, mode)
-    if folder is None:
+    problem = _instance_folder_missing(policy, mode)
+    if problem is None:
         return None
-    text = (
-        f"The profile folder {folder} is missing. Create it (an empty folder "
-        "is enough), then run the test again."
-    )
+    folder, state, detail = problem
+    if state == "file":
+        if detail == folder:
+            text = (
+                f"The profile folder {folder} is a file or a broken link, not "
+                "a folder."
+            )
+        else:
+            text = (
+                f"The profile folder cannot be created: {detail} is a file or "
+                "a broken link, not a folder."
+            )
+        text += (
+            " Move it away (a broken link can be removed alone, without "
+            "deleting what it points to), create the folder (an empty folder "
+            "is enough), then run the test again."
+        )
+    elif state == "unreadable":
+        text = (
+            f"The profile folder {folder} cannot be read ({detail}). Fix its "
+            "permissions, then run the test again."
+        )
+    else:
+        text = (
+            f"The profile folder {folder} is missing. Create it (an empty folder "
+            "is enough), then run the test again."
+        )
     record = _mode_record(mode)
     server_root = ntpath.join(policy.dev_root, "_server")
     if record is not None and any(
@@ -1965,6 +2144,13 @@ async def _collect_server_boot(
         return None
 
 
+def _fail_launcher_policy_missing() -> None:
+    """launcher_policy_missing, with the Python launcher remedy when it applies."""
+    if launcher_registry.python_launcher_selected():
+        _fail(f"launcher_policy_missing: {_PYTHON_LAUNCHER_REMEDY}")
+    _fail("launcher_policy_missing")
+
+
 def list_project_names() -> dict[str, object]:
     """Approved `dayz_test_run` project names. No host paths or file ids.
 
@@ -1991,7 +2177,7 @@ def list_project_names() -> dict[str, object]:
                     }
         except ValueError as error:
             if str(error) == "windows_launcher_not_installed":
-                _fail("launcher_policy_missing")
+                _fail_launcher_policy_missing()
             _fail("launcher_policy_invalid")
     path = (
         Path(__file__).resolve().parents[1]
@@ -2004,7 +2190,7 @@ def list_project_names() -> dict[str, object]:
     except FileNotFoundError:
         # FileNotFoundError is an OSError; it must be caught first so a
         # clone that has not built the launcher is not reported as invalid.
-        _fail("launcher_policy_missing")
+        _fail_launcher_policy_missing()
     except (OSError, UnicodeError, json.JSONDecodeError):
         _fail("launcher_policy_invalid")
     projects: list[dict[str, str]] = []
@@ -2854,6 +3040,7 @@ def _compact_result(
     project_mod_replaced: bool = False,
     client_exit: dict[str, object] | None = None,
     mod_fingerprints: list[dict[str, object]] | None = None,
+    build_errors: list[str] | None = None,
 ) -> dict[str, object]:
     projection = readiness or _NULL_READINESS
     startup = _steam_prep_token(steam_startup)
@@ -2952,6 +3139,9 @@ def _compact_result(
         # #578: a report of the packed files each -mod folder loads. null
         # when the folders cannot be resolved, in a refusal and in a failure.
         "mod_fingerprints": mod_fingerprints,
+        # The packer's errors when the Python launcher's relay sent a build
+        # report block and the terminal said build_failed; null otherwise.
+        "build_errors": list(build_errors) if build_errors is not None else None,
     }
     if terminal.attestation is not None:
         result["attestation"] = terminal.attestation
@@ -3241,19 +3431,13 @@ async def _execute_request(
     def capture(channel: str, chunk: bytes) -> None:
         if channel not in {"stdout", "stderr"} or type(chunk) is not bytes:
             _fail("terminal_invalid")
-        if channel == "stderr":
-            # Launcher diagnostics (AddonBuilder's failure output): never part
-            # of the terminal. Keep the tail, bounded like it.
-            stderr.extend(chunk)
-            if len(stderr) > 4096:
-                del stderr[: len(stderr) - 4096]
-            return
+        target = stdout if channel == "stdout" else stderr
         # parse_worker_terminal accepts 1..4096 bytes. One extra byte is
         # the overflow sentinel that trips that length check. Truncating
         # at 4096 would hide overflow from it. Valid terminals are far
         # smaller than the cap, so 4097 is never acceptance.
-        if len(stdout) <= 4096:
-            stdout.extend(chunk[: 4097 - len(stdout)])
+        if len(target) <= 4096:
+            target.extend(chunk[: 4097 - len(target)])
 
     if isinstance(box_ticket, str) and box_ticket:
         runtime.pending_start_ticket = box_ticket
@@ -3261,23 +3445,41 @@ async def _execute_request(
         runtime.pending_start_ticket = None
     try:
         with _python_launcher_remedy():
-            exit_code = await secure_launcher.execute_secure_launcher_request(
-                raw_request,
-                opened_launcher=opened_launcher,
-                verified_bundle=verified_bundle,
-                control_client=runtime,
-                daemon_policy=runtime.daemon_policy,
-                output_sink=capture,
-                max_wait_s=None,
-                queue_progress_cb=report_queued,
-                execution_started_cb=execution_started,
-            )
+            try:
+                exit_code = await secure_launcher.execute_secure_launcher_request(
+                    raw_request,
+                    opened_launcher=opened_launcher,
+                    verified_bundle=verified_bundle,
+                    control_client=runtime,
+                    daemon_policy=runtime.daemon_policy,
+                    output_sink=capture,
+                    max_wait_s=None,
+                    queue_progress_cb=report_queued,
+                    execution_started_cb=execution_started,
+                )
+            except ValueError as error:
+                # With the Python launcher, name the project folder setup saw
+                # that is gone or made again; any other cause keeps the bare code.
+                if str(error) == "invalid_dayz_test_path_authority":
+                    remedy = _bad_mod_authority_remedy(
+                        getattr(verified_bundle, "sealed_policies", None),
+                        policy.mod,
+                        policy.dev_root,
+                    )
+                    if remedy is not None:
+                        raise DayzTestToolError(remedy) from None
+                raise
     finally:
         runtime.pending_start_ticket = None
     await report("finalizing", None)
-    terminal = parse_worker_terminal(bytes(stdout), b"", exit_code)
-    if terminal.ok and stderr:
+    # The relay's build report travels on stderr; it is taken out here so the
+    # terminal rule judges the worker's own stderr exactly as before. Any other
+    # byte, and a cut, repeated or malformed block, leaves stderr untouched.
+    stderr_rest, failure = build_report.decode(bytes(stderr))
+    terminal = parse_worker_terminal(bytes(stdout), stderr_rest, exit_code)
+    if failure is not None and (terminal.ok or terminal.error_code != "build_failed"):
         _fail("terminal_invalid")
+    build_errors = list(failure.errors) if failure is not None else None
     _validate_terminal_context(
         terminal, preflight=preflight, expected_run_id=expected_run_id
     )
@@ -3583,8 +3785,11 @@ async def _execute_request(
             if terminal.error_code == "instance_config_missing"
             else _EXECUTABLE_NOT_ALLOWED_REMEDIATION
             if terminal.error_code == "executable_not_allowed"
+            else build_report.remediation(failure)
+            if failure is not None and not terminal.ok
             else None
         ),
+        build_errors=build_errors,
         client_terminated=client_terminated,
         client_relaunched=client_relaunched,
         client_replace_reason=None if replacement is None else replacement.reason,
@@ -3652,12 +3857,6 @@ async def _execute_request(
         result["extra_mods_defaulted"] = []
     if server_executable == "retail":
         result["server_executable"] = "retail"
-    if not terminal.ok and stderr and result.get("remediation") is None:
-        # What the launcher wrote while the run failed (AddonBuilder's log
-        # tail, a missing-DayZ-Tools line) is the caller's next step.
-        text = bytes(stderr).decode("utf-8", errors="replace").strip()
-        if text:
-            result["remediation"] = text
     return result
 
 
@@ -4228,6 +4427,9 @@ async def _execute_preflight(
                     phase="validating",
                     vpp_missing=list(vpp.missing),
                     vpp_warnings=list(vpp.warnings),
+                    remediation=_bad_mod_authority_remedy(
+                        sealed, policy.mod, policy.dev_root
+                    ),
                 )
                 return finish(failed, bridge_default)
         attestation_document = None
@@ -4324,6 +4526,37 @@ async def _execute_preflight(
             succeeded["display_timeout_s"] = display.display_timeout_s
             succeeded["lid_closed"] = display.lid_closed
         return finish(succeeded, bridge_default)
+
+
+async def _clean_for_stale_working_copy(
+    bundle: object,
+    policy: dayz_test_request.RequestProjectPolicy,
+    *,
+    pack_only: bool,
+) -> bool:
+    """Whether the build must pass clean=true: the working copy holds stale scripts or configs.
+
+    Best effort: a bundle that cannot give its runtime, or an unreadable folder,
+    keeps the clean the caller asked for.
+    """
+    try:
+        runtime_policy = bundle.validated_worker_runtime(  # type: ignore[attr-defined]
+            policy.mod, policy.dev_root
+        )
+        return await asyncio.to_thread(
+            working_copy.has_stale_input,
+            runtime_policy.build_temp_root,
+            runtime_policy.mod,
+            policy.default_source,
+            pack_only=pack_only,
+        )
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "could not check the AddonBuilder working copy; "
+            "the build continues without clean",
+            exc_info=True,
+        )
+        return False
 
 
 async def _execute_dayz_test_run(
@@ -4445,6 +4678,11 @@ async def _execute_dayz_test_run(
             "no_bridge": no_bridge,
             "server_executable": server_executable,
         }
+        if build and not clean:
+            selected = _selected_policy(bundle.sealed_policies, project)
+            request_arguments["clean"] = await _clean_for_stale_working_copy(
+                bundle, selected, pack_only=pack_only
+            )
         raw_request, policy = build_run_request(
             bundle.sealed_policies, **request_arguments
         )
@@ -5442,6 +5680,13 @@ async def execute_dayz_test_stop(
     if progress_cb is not None:
         await progress_cb("validating", None)
     await _require_idle_session(runtime, tool="dayz_test_stop")
+    owned_stop = False
+    stop_failed_reconcile = False
+    not_adoptable_reconcile = False
+    reconciled = False
+    stopped_row: dict[str, object] | None = None
+    blocked: tuple[str, list[int]] | None = None
+    timed_out = False
     async with _open_validated_launcher() as opened:
         with _python_launcher_remedy(), secure_launcher.load_verified_bundle(opened) as bundle:
             with _h14_stale_policy(runtime):
@@ -5480,11 +5725,8 @@ async def execute_dayz_test_stop(
                 run_id=run_id,
                 kill=True,
             )
-            rest = (
-                _h14_owned_stop_kill(runtime)
-                if _h14_owned_stop(runtime, status_snapshot, run_id)
-                else nullcontext()
-            )
+            owned_stop = _h14_owned_stop(runtime, status_snapshot, run_id)
+            rest = _h14_owned_stop_kill(runtime) if owned_stop else nullcontext()
             with rest:
                 result = await _execute_request(
                     runtime,
@@ -5522,71 +5764,71 @@ async def execute_dayz_test_stop(
                     reconciled, stopped_row, blocked = await _stop_row_settled(
                         runtime, run_id, stop_failed_reconcile
                     )
-                    # The order to end was already sent. While the row still
-                    # names processes, read it again every poll until it
-                    # settles by the same rules, bounded. A first read that
-                    # failed leaves no row: wait too, it may still name them.
-                    timed_out = False
-                    if (
-                        stop_failed_reconcile
-                        and not reconciled
-                        and blocked is None
-                        and (stopped_row is None or _row_names_processes(stopped_row))
-                    ):
-                        started_s = _stop_settle_clock()
-                        deadline = started_s + _STOP_SETTLE_MAX_S
-                        while True:
-                            remaining = deadline - _stop_settle_clock()
-                            if remaining <= 0.0:
-                                timed_out = True
-                                break
-                            await _stop_settle_sleep(
-                                min(_STOP_SETTLE_POLL_S, remaining)
-                            )
-                            if progress_cb is not None:
-                                waited = _stop_settle_clock() - started_s
-                                await progress_cb(
-                                    "stopping",
-                                    f"waiting for the run to end itself "
-                                    f"({waited:.0f} s of {_STOP_SETTLE_MAX_S:.0f} s)",
-                                )
-                            reconciled, stopped_row, blocked = await _stop_row_settled(
-                                runtime, run_id, stop_failed_reconcile
-                            )
-                            if reconciled:
-                                break
-                            if blocked is not None or (
-                                stopped_row is not None
-                                and not _row_names_processes(stopped_row)
-                            ):
-                                break
-                    if reconciled:
-                        result.update(
-                            status="succeeded",
-                            phase="completed",
-                            error_code=None,
-                            cleanup_degraded=False,
-                            run_id=run_id,
-                        )
-                    elif stop_failed_reconcile and (
-                        stopped_row is not None or timed_out
-                    ):
-                        # fb-20261223-191218-3477: the record of an already-dead
-                        # run stays while a DayZ nothing accounts for is open.
-                        if blocked is not None:
-                            reason, pids = blocked
-                            result["reason"] = reason
-                            result["remediation"] = _retire_blocked_remediation(pids)
-                        elif timed_out:
-                            result["remediation"] = _STOP_SETTLE_REMEDIATION
-                result["elapsed_s"] = round(time.monotonic() - started_at, 3)
-            # 2edd-2: dayz_test_stop always drives the kill path today. Surface
-            # that on the MCP envelope so "succeeded" is not read as "exit
-            # metrics were collected" (Leaked lines, Destroying game, etc.).
-            if result.get("status") == "succeeded":
-                result.setdefault("stop_method", "forced_kill")
-                result["exit_metrics_valid"] = False
-            return result
+    # The settle wait only reads lifecycle_status: it needs neither the
+    # launcher registry lock nor the verified bundle.
+    if (
+        stop_failed_reconcile
+        and not reconciled
+        and blocked is None
+        and (stopped_row is None or _row_names_processes(stopped_row))
+    ):
+        # The order to end was already sent. While the row still names
+        # processes, read it again every poll until it settles by the same
+        # rules, bounded. A first read that failed leaves no row: wait too,
+        # it may still name them.
+        settle_rest = _h14_owned_stop_kill(runtime) if owned_stop else nullcontext()
+        with settle_rest:
+            started_s = _stop_settle_clock()
+            deadline = started_s + _STOP_SETTLE_MAX_S
+            while True:
+                remaining = deadline - _stop_settle_clock()
+                if remaining <= 0.0:
+                    timed_out = True
+                    break
+                await _stop_settle_sleep(min(_STOP_SETTLE_POLL_S, remaining))
+                if progress_cb is not None:
+                    waited = _stop_settle_clock() - started_s
+                    await progress_cb(
+                        "stopping",
+                        f"waiting for the run to end itself "
+                        f"({waited:.0f} s of {_STOP_SETTLE_MAX_S:.0f} s)",
+                    )
+                reconciled, stopped_row, blocked = await _stop_row_settled(
+                    runtime, run_id, stop_failed_reconcile
+                )
+                if reconciled:
+                    break
+                if blocked is not None or (
+                    stopped_row is not None
+                    and not _row_names_processes(stopped_row)
+                ):
+                    break
+    if stop_failed_reconcile or not_adoptable_reconcile:
+        if reconciled:
+            result.update(
+                status="succeeded",
+                phase="completed",
+                error_code=None,
+                cleanup_degraded=False,
+                run_id=run_id,
+            )
+        elif stop_failed_reconcile and (stopped_row is not None or timed_out):
+            # fb-20261223-191218-3477: the record of an already-dead
+            # run stays while a DayZ nothing accounts for is open.
+            if blocked is not None:
+                reason, pids = blocked
+                result["reason"] = reason
+                result["remediation"] = _retire_blocked_remediation(pids)
+            elif timed_out:
+                result["remediation"] = _STOP_SETTLE_REMEDIATION
+    result["elapsed_s"] = round(time.monotonic() - started_at, 3)
+    # 2edd-2: dayz_test_stop always drives the kill path today. Surface
+    # that on the MCP envelope so "succeeded" is not read as "exit
+    # metrics were collected" (Leaked lines, Destroying game, etc.).
+    if result.get("status") == "succeeded":
+        result.setdefault("stop_method", "forced_kill")
+        result["exit_metrics_valid"] = False
+    return result
 
 
 _TERMINATION_LINE = "--- Termination successfully completed ---"

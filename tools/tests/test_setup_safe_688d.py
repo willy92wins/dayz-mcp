@@ -30,6 +30,7 @@ from dayz_mcp import setup_cmd
 from dayz_mcp.host_config import HostConfigError
 from dayz_mcp.identity_migration import listener_present
 from dayz_mcp.server_cli import InstanceSelectionError, reset_instance_context_for_tests
+from tests._ports import free_port as _free_port
 from tests.pe_helpers import write_fake_x64_pe
 from tests.setup_safe_helpers import FakeClientRunner, completed
 from tests._tiers import slow_test
@@ -294,12 +295,6 @@ SETUP_ERROR_CODES = (
     "unsupported_codex_registration",
     "installer_failed",
 )
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 @contextmanager
@@ -1311,6 +1306,64 @@ class SetupSafeTest(unittest.TestCase):
         self.assertEqual(code, 0, second)
         self.assertTrue(second["ok"])
         self.assertEqual(self._phase_two_bytes(), before)
+
+    OLD_GAME_PATH = r"D:\Old\DayZ"
+
+    def _write_entries_with_old_game_path(self, *extra: str) -> None:
+        # An earlier setup on another disk wrote --game-path into both entries.
+        common = [
+            "-m", "dayz_mcp", "--client", "--supervised", "--port", "8765",
+            "--client-platform",
+        ]
+        claude_args = common + ["claude", "--game-path", self.OLD_GAME_PATH, *extra]
+        codex_args = common + ["codex", "--game-path", self.OLD_GAME_PATH, *extra]
+        self.claude_config.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "dayz-mcp": {
+                            "type": "stdio",
+                            "command": r"C:\old\python.exe",
+                            "args": claude_args,
+                            "env": {},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        quoted = ", ".join(json.dumps(argument) for argument in codex_args)
+        old_command = json.dumps(r"C:\old\python.exe")
+        self.codex_config.write_text(
+            "[mcp_servers.dayz-mcp]\n"
+            f"command = {old_command}\n"
+            f"args = [{quoted}]\n",
+            encoding="utf-8",
+        )
+
+    def test_setup_registers_again_when_the_game_is_in_the_default_folder(self) -> None:
+        self._write_entries_with_old_game_path()
+        runner = FakeClientRunner(self.claude_config, self.codex_config)
+        code, payload, _text = self.run_setup(
+            runner=runner, args=self._setup_args(_free_port())
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        claude_args = json.loads(
+            self.claude_config.read_text(encoding="utf-8")
+        )["mcpServers"]["dayz-mcp"]["args"]
+        self.assertNotIn("--game-path", claude_args)
+        self.assertNotIn(self.OLD_GAME_PATH, claude_args)
+        self.assertNotIn("--game-path", self.codex_config.read_text(encoding="utf-8"))
+
+    def test_setup_refuses_another_dropped_option_next_to_the_game_path(self) -> None:
+        self._write_entries_with_old_game_path("--exec-audit-path", r"C:\audit")
+        runner = FakeClientRunner(self.claude_config, self.codex_config)
+        code, payload, _text = self.run_setup(
+            runner=runner, args=self._setup_args(_free_port())
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["error"]["code"], "registration_would_drop_options")
 
 
 if __name__ == "__main__":

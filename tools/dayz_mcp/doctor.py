@@ -1966,7 +1966,17 @@ def _diagnose(
             continue
         registrations[platform] = registration
         if not registration.client or registration.daemon or registration.embedded:
-            findings.append(_finding("CONFIG_EMBEDDED", platform=platform))
+            findings.append(
+                _finding(
+                    "CONFIG_EMBEDDED",
+                    platform=platform,
+                    remedy=(
+                        f"The {platform} dayz-mcp registration has no --client "
+                        f"entry or embeds the server. Run {_setup_remedy()} to "
+                        f"rewrite it for {platform}."
+                    ),
+                )
+            )
         if registration.platform != platform:
             findings.append(
                 _finding(

@@ -41,11 +41,14 @@ PATTERNS = (
 )
 BINARIZABLE_OR_SOURCE = (
     b"*.p3d", b"config.cpp", b"model.cfg",
-    b"*.wrp", b"*.rtm", b"*.png", b"*.tga", b"*.hpp",
+    b"*.wrp", b"*.rtm", b"*.png", b"*.tga", b"*.hpp", b"*.psd", b"*.h",
+    b"*.txa", b"*.meta",
 )
 MANIFEST = b'{"format_version":1}\n'
 ADDON = r"C:\DayZ Tools\Bin\AddonBuilder\AddonBuilder.exe"
-SCRATCH = ROOT / "_scratch" / "fb222d"
+# One folder per process. Every shard imports this module, and the first one to
+# end would delete the folder of the shard that is still using it.
+SCRATCH = ROOT / "_scratch" / f"fb222d-{os.getpid()}"
 atexit.register(lambda: shutil.rmtree(SCRATCH, ignore_errors=True))
 
 
@@ -193,7 +196,7 @@ class IncludeListBytesTest(unittest.TestCase):
             with self.subTest(extra=extra):
                 mutated = INCLUDE[:-1] + b";" + extra + b"\n"
                 self.assertNotEqual(mutated, INCLUDE)
-                self.assertNotIn(extra, INCLUDE)
+                self.assertNotIn(extra, INCLUDE[:-1].split(b";"))
 
     def test_launcher_literal_is_the_same_bytes(self) -> None:
         source = LAUNCHER.read_text(encoding="utf-8")

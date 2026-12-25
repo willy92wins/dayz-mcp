@@ -529,6 +529,11 @@ class BoxTurnF3(unittest.TestCase):
             except KeyboardInterrupt:
                 pass
             child_pid = int(pidfile.read_text(encoding="utf-8").strip())
+            # A venv's python.exe runs the command in a second process, and
+            # Windows ends that one some milliseconds after the first.
+            deadline = time.monotonic() + 5.0
+            while _alive(child_pid) and time.monotonic() < deadline:
+                time.sleep(0.02)
             alive = _alive(child_pid)
             status = box_turn.collect_status()
             self.assertFalse(alive and status["occupied"] is False)

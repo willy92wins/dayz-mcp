@@ -520,9 +520,11 @@ class SupervisorTtlTest(unittest.TestCase):
             workers.append(item)
             return item
 
+        out_stream = open(os.devnull, "wb")
+        self.addCleanup(out_stream.close)
         supervisor = mcp_supervisor.Supervisor(
             spawn=spawn,
-            out_stream=open(os.devnull, "wb"),
+            out_stream=out_stream,
             log=lambda _line: None,
             lease_status_timeout_s=1.0,
         )
@@ -811,7 +813,7 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
         original = server._profiles_dir_for_role
         loop = asyncio.get_running_loop()
 
-        async def wait_on_a_stuck_read() -> tuple[dict, float, bool]:
+        async def wait_on_a_stuck_read(timeout_s: float) -> tuple[dict, float, bool]:
             """One call whose read ends after it: answer, seconds, loop turned."""
             reading = asyncio.Event()
             returned = threading.Event()
@@ -829,18 +831,19 @@ class FileMatchesTest(unittest.IsolatedAsyncioTestCase):
                 with patch.object(server, "_profiles_dir_for_role", side_effect=slow):
                     result = await _wait_for_result(
                         self.runtime, "file_matches", pattern="READY",
-                        profile_file="mission.log", timeout_s=0.05, poll_interval_s=0.5,
+                        profile_file="mission.log", timeout_s=timeout_s, poll_interval_s=0.5,
                     )
                 return result, time.monotonic() - started, other.done()
             finally:
                 returned.set()
                 other.cancel()
 
-        # A stall can spend the 0.05 s before the read starts, and then nothing
-        # wakes the other task in time. That is luck, so the call is repeated;
-        # a loop held by the read does not turn in any of them.
-        for _ in range(20):
-            result, elapsed, turned = await wait_on_a_stuck_read()
+        # A stall can spend the budget before the read starts, and then nothing
+        # wakes the other task in time. That is luck, so the call is repeated
+        # with a little more each time; a loop held by the read does not turn
+        # in any of them.
+        for attempt in range(1, 21):
+            result, elapsed, turned = await wait_on_a_stuck_read(0.05 * attempt)
             self.assertFalse(result["satisfied"])
             self.assertLess(elapsed, 15.0)
             if turned:
@@ -1268,8 +1271,10 @@ class Round3SupervisorTest(unittest.TestCase):
             workers.append(item)
             return item
 
+        out_stream = open(os.devnull, "wb")
+        self.addCleanup(out_stream.close)
         supervisor = mcp_supervisor.Supervisor(
-            spawn=spawn, out_stream=open(os.devnull, "wb"), log=lambda _line: None,
+            spawn=spawn, out_stream=out_stream, log=lambda _line: None,
             lease_status_timeout_s=0.05,
         )
         supervisor.start_worker()
@@ -1356,8 +1361,10 @@ class Round3SupervisorTest(unittest.TestCase):
             workers.append(item)
             return item
 
+        out_stream = open(os.devnull, "wb")
+        self.addCleanup(out_stream.close)
         supervisor = mcp_supervisor.Supervisor(
-            spawn=spawn, out_stream=open(os.devnull, "wb"), log=lambda _line: None,
+            spawn=spawn, out_stream=out_stream, log=lambda _line: None,
             lease_status_timeout_s=0.05,
         )
         supervisor.start_worker()
@@ -1520,8 +1527,10 @@ class Round3SupervisorTest(unittest.TestCase):
         self.assertGreaterEqual(state["status_calls"], 1)
 
     def test_f13_local_pack_keeps_observer(self) -> None:
+        log_sink = open(os.devnull, "w")
+        self.addCleanup(log_sink.close)
         app, _runtime = build_app(ServerConfig(
-            key="k", port=0, log_sink=open(os.devnull, "w"),
+            key="k", port=0, log_sink=log_sink,
             auto_spawn_daemon=False, tool_pack="local8b",
         ))
         outcome = asyncio.run(_protocol(app, LEASE_TTL_OBSERVE_TOOL, {}))

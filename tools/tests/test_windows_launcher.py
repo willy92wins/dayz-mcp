@@ -1333,6 +1333,94 @@ class PythonLauncherPeerTest(unittest.TestCase):
             self.assertIs(box_reserve._python_launcher_peer(Connection()), False)
 
 
+class PythonLauncherPeerImageTest(unittest.TestCase):
+    """The lifecycle child's image must be the same file and resolved path."""
+
+    class _Process:
+        def __init__(self, pid: int, image: str, argv: list[str], created: float) -> None:
+            self.pid = pid
+            self._image = image
+            self._argv = argv
+            self._created = created
+            self._parent: "PythonLauncherPeerImageTest._Process | None" = None
+
+        def exe(self) -> str:
+            return self._image
+
+        def cmdline(self) -> list[str]:
+            return list(self._argv)
+
+        def create_time(self) -> float:
+            return self._created
+
+        def parent(self) -> "PythonLauncherPeerImageTest._Process | None":
+            return self._parent
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(os.path.realpath(self.temporary.name))
+        self.real_dir = self.root / "runtime"
+        self.real_dir.mkdir()
+        self.real_exe = self.real_dir / "python.exe"
+        self.real_exe.write_bytes(b"interpreter")
+
+    def _check(self, image: Path, expected: Path | None = None) -> object:
+        from dayz_mcp import box_reserve
+
+        expected_exe = str(self.real_exe if expected is None else expected)
+        argv = [expected_exe, "-I", "-S"]
+        parent = self._Process(2, expected_exe, argv, 10.0)
+        child = self._Process(1, str(image), argv, 11.0)
+        child._parent = parent
+
+        class Connection:
+            def getpeername(self) -> tuple[str, int]:
+                return ("127.0.0.1", 1)
+
+            def getsockname(self) -> tuple[str, int]:
+                return ("127.0.0.1", 2)
+
+        with patch.dict(
+            sys.modules, {"psutil": types.SimpleNamespace(Process=lambda pid: child)}
+        ), patch.object(
+            box_reserve,
+            "_python_launcher_lifecycle",
+            return_value=(argv, "ab" * 32),
+        ), patch.object(box_reserve, "_client_pid", return_value=1):
+            return box_reserve._python_launcher_peer_checked(Connection())
+
+    def _alias_folder(self) -> Path:
+        link = self.root / "linked"
+        if WINDOWS:
+            import _winapi
+
+            _winapi.CreateJunction(str(self.real_dir), str(link))
+        else:
+            os.symlink(self.real_dir, link, target_is_directory=True)
+        return link
+
+    def test_a_hard_link_in_another_folder_is_refused(self) -> None:
+        from dayz_mcp import box_reserve
+
+        other = self.root / "other"
+        other.mkdir()
+        image = other / "python.exe"
+        os.link(self.real_exe, image)
+        self.assertIs(self._check(image), False)
+        self.assertIs(self._check(self.real_exe, expected=image), False)
+        self.assertIsInstance(self._check(self.real_exe), box_reserve.SealedCaller)
+
+    def test_a_junction_or_symlink_to_the_runtime_folder_is_admitted(self) -> None:
+        from dayz_mcp import box_reserve
+
+        linked = self._alias_folder() / "python.exe"
+        self.assertIsInstance(self._check(linked), box_reserve.SealedCaller)
+        self.assertIsInstance(
+            self._check(self.real_exe, expected=linked), box_reserve.SealedCaller
+        )
+
+
 class _FakeLock:
     def __init__(self) -> None:
         self.closed = False

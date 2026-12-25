@@ -5,7 +5,6 @@ import importlib.util
 import io
 import json
 import os
-import socket
 import sys
 import threading
 import time
@@ -28,6 +27,7 @@ from dayz_mcp.native_process_guard import identity_hashes
 from dayz_mcp.process_lifecycle import ProcessRecord, RunRecord
 from dayz_mcp.server import ServerConfig
 from dayz_mcp.session_coordination import ClientIdentity
+from tests._ports import free_port as _free_port
 from tests.daemon_helpers import (
     DaemonHttpServer,
     _config,
@@ -55,16 +55,6 @@ IDENTITY_B = {
     "session_id": "daemon-test-b",
     "task_label": "waiter",
 }
-
-def _free_port() -> int:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-    finally:
-        sock.close()
-
-
 
 class DaemonEndpointTest(unittest.TestCase):
     def setUp(self) -> None:
