@@ -1357,6 +1357,7 @@ def _stable_box(value: object) -> object:
 _GOLDEN_OTHER_CAUSE: dict[str, object] = {'artifacts_paths': ['P:\\ExampleMod_Suite\\_server\\profiles'],
  'bridge_ready': None,
  'build_completed': False,
+ 'build_errors': None,
  'cleanup_degraded': False,
  'client_alive': None,
  'client_death_diagnosis': None,
