@@ -14992,11 +14992,18 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     _camera_attempt, status, presence
                 )
         if result.get("isError"):
-            raise ToolError(
-                _wire_safe_error(
-                    runtime, "capture_screenshot", result.get("error") or result
-                )
+            error = _wire_safe_error(
+                runtime, "capture_screenshot", result.get("error") or result
             )
+            remediation = result.get("remediation")
+            if (
+                error == "frame_client_all_black"
+                and isinstance(remediation, str)
+                and remediation
+            ):
+                # ba3e0f4d: a closed lid draws nothing; say it beside the code.
+                error = f"{error}; {remediation}"
+            raise ToolError(error)
         inline = result.get("inline") or {}
         data = inline.get("data")
         if not isinstance(data, str):

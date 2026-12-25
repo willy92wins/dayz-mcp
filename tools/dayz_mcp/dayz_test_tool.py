@@ -2814,8 +2814,11 @@ def _compact_result(
         # that starts no client, an answer before or without the desktop gate,
         # a refusal or failure after it, a host that is not Windows, or a read
         # that failed. A report: they authorize or refuse nothing.
+        # ba3e0f4d: lid_closed is the same reading's lid switch: true closed,
+        # false open, null no lid or no reading.
         "session_idle_s": None,
         "display_timeout_s": None,
+        "lid_closed": None,
         "server_boot": server_boot,
         "client_exit": client_exit,
         "build_completed": terminal.build_completed is True,
@@ -4141,6 +4144,7 @@ async def _execute_preflight(
         if display is not None:
             succeeded["session_idle_s"] = display.session_idle_s
             succeeded["display_timeout_s"] = display.display_timeout_s
+            succeeded["lid_closed"] = display.lid_closed
         return finish(succeeded, bridge_default)
 
 
@@ -4550,6 +4554,7 @@ async def _execute_dayz_test_run(
         if display is not None and result.get("status") == "succeeded":
             result["session_idle_s"] = display.session_idle_s
             result["display_timeout_s"] = display.display_timeout_s
+            result["lid_closed"] = display.lid_closed
         if preflight:
             result["preflight_skipped_checks"] = preflight_skipped_checks
         return _annotate_bridge_default(result, bridge_default, project_mod_replaced=project_mod_override)
