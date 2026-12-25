@@ -779,6 +779,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
         )
         self.assertEqual(obj["next_steps"][-1], LAUNCHER_BUILD_STEP)
 
+    @slow_test
     def test_compiled_launcher_projects_read_runs_inside_the_probe_budget(self) -> None:
         self.install_prerequisites()
         calls: list[bool] = []
@@ -903,6 +904,7 @@ class SetupDayzTestRunTest(unittest.TestCase):
             b"};\n",
         )
 
+    @slow_test
     def test_setup_server_config_can_start_dayz(self) -> None:
         from dayz_mcp import dayz_test_storage, native_launcher_transaction
 
@@ -2023,6 +2025,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
                 )
         return state
 
+    @slow_test
     def test_explicit_steam_is_used_with_explicit_game_and_item(self) -> None:
         self.install_prerequisites()
         code, payload, _text = self.run_setup(
@@ -2043,6 +2046,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
 
     # -- daemon game folder ---------------------------------------------------
 
+    @slow_test
     def test_game_in_another_folder_reaches_the_daemon_entry(self) -> None:
         from dayz_mcp import daemon, dayz_tools_paths, host_config, process_lifecycle
         from dayz_mcp.server_cli import parse_server_tail_silent
@@ -2091,6 +2095,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(diag.resolve(), (self.dayz / "DayZDiag_x64.exe").resolve())
         self.assertIsNone(lifecycle._canonical_error(diag))
 
+    @slow_test
     def test_default_game_folder_gets_no_game_path(self) -> None:
         from dayz_mcp import dayz_tools_paths
 
@@ -2107,6 +2112,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         args = list(payload["stdio_entry"]["args"])
         self.assertNotIn("--game-path", args)
 
+    @slow_test
     def test_policy_naming_a_missing_dayz_is_not_ready(self) -> None:
         from dayz_mcp import host_config
 
@@ -2150,6 +2156,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
 
     # -- first setup ----------------------------------------------------------
 
+    @slow_test
     def test_first_setup_without_flags_creates_the_starter_project_and_installs(self) -> None:
         self.install_prerequisites()
         code, payload, _text = self.run_setup([])
@@ -2236,6 +2243,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         for relative, content in starter_files.items():
             self.assertEqual((starter / relative).read_bytes(), content, relative)
 
+    @slow_test
     def test_second_setup_without_flags_changes_no_file_and_installs_again(self) -> None:
         self.install_prerequisites()
         code, first, _text = self.run_setup([])
@@ -2267,6 +2275,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
             obj["launcher"], {"kind": "python", "ok": True, "projects": ["MyFirstMod"]}
         )
 
+    @slow_test
     def test_existing_starter_folder_is_used_as_it_is(self) -> None:
         self.install_prerequisites()
         starter = self.starter_source()
@@ -2281,6 +2290,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
         self.assertFalse((starter / "config.cpp").exists())
 
+    @slow_test
     def test_project_folder_that_cannot_be_created_writes_no_policy(self) -> None:
         self.install_prerequisites()
         self.user_base.mkdir(parents=True)
@@ -2332,6 +2342,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
 
     # -- flagged project and policy updates -----------------------------------
 
+    @slow_test
     def test_setup_with_flags_writes_the_policy_and_the_mod_folder(self) -> None:
         self.install_prerequisites()
         code, payload, _text = self.run_setup(self.policy_args())
@@ -2358,6 +2369,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
             self.install_calls, [(str(self.policy_path()), "dayz-test-v1", True)]
         )
 
+    @slow_test
     def test_setup_with_flags_adds_another_project_and_keeps_the_previous_policy(self) -> None:
         self.install_prerequisites()
         first_code, first, _text = self.run_setup(self.policy_args())
@@ -2408,6 +2420,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(self.policy_path().read_bytes(), after_update)
         self.assertEqual(self.policy_document()["projects"][0], first_project)
 
+    @slow_test
     def test_same_mod_with_another_source_is_blocked_with_a_remedy(self) -> None:
         self.install_prerequisites()
         first_code, first, _text = self.run_setup(self.policy_args())
@@ -2424,6 +2437,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertFalse(self.previous_policy().exists())
         self.assertEqual(len(self.install_calls), 1)
 
+    @slow_test
     def test_invalid_policy_is_blocked_and_left_untouched(self) -> None:
         self.install_prerequisites()
         self.state.mkdir(parents=True, exist_ok=True)
@@ -2443,6 +2457,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
                 self.assertFalse((self.user_base / "mods").exists())
                 self.assertEqual(self.install_calls, [])
 
+    @slow_test
     def test_policy_that_changed_since_it_was_read_is_not_overwritten(self) -> None:
         self.install_prerequisites()
         first_code, first, _text = self.run_setup(self.policy_args())
@@ -2467,6 +2482,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(self.policy_path().read_bytes(), racing_writer)
         self.assertFalse(self.previous_policy().exists())
 
+    @slow_test
     def test_interrupted_policy_replace_keeps_the_previous_policy(self) -> None:
         self.install_prerequisites()
         first_code, first, _text = self.run_setup(self.policy_args())
@@ -2500,6 +2516,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
 
     # -- the consumer of the layout -------------------------------------------
 
+    @slow_test
     def test_first_run_layout_is_accredited_by_the_consumer(self) -> None:
         from dayz_mcp import (
             dayz_test_request,
@@ -2561,6 +2578,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
 
     # -- what can be absent or fail -------------------------------------------
 
+    @slow_test
     def test_without_dayz_tools_the_policy_is_written_and_build_ready_is_false(self) -> None:
         self.install_prerequisites()
         (self.tools_root / "Bin" / "AddonBuilder" / "AddonBuilder.exe").unlink()
@@ -2580,6 +2598,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
             obj["launcher"], {"kind": "python", "ok": True, "projects": ["MyFirstMod"]}
         )
 
+    @slow_test
     def test_failing_installer_is_reported_and_keeps_ok_and_exit_code(self) -> None:
         self.install_prerequisites()
         self.install_error = RuntimeError("bundle could not be written")
@@ -2600,6 +2619,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertIn(launcher["remedy"], obj["next_steps"])
         self.assertEqual(len(self.install_calls), 1)
 
+    @slow_test
     def test_not_verified_python_launcher_stops_ready(self) -> None:
         self.install_prerequisites()
         code, payload, _text = self.run_setup([], launcher_probe=False)
@@ -2617,6 +2637,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertTrue(launcher["remedy"].strip())
         self.assertEqual(obj["next_steps"], [launcher["remedy"]])
 
+    @slow_test
     def test_a_probe_that_fails_or_times_out_after_install_reports_no_projects(self) -> None:
         self.install_prerequisites()
 
@@ -2653,6 +2674,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
 
     # -- an installation without the builder leaves the policy alone ----------
 
+    @slow_test
     def test_installed_copy_without_the_builder_blocks_and_keeps_the_policy(self) -> None:
         self.install_prerequisites()
         code, first, _text = self.run_setup(self.policy_args())
@@ -2675,6 +2697,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertFalse((self.user_base / "mods-store" / "@SecondMod").exists())
         self.assertEqual(len(self.install_calls), 1)
 
+    @slow_test
     def test_a_missing_builder_writes_no_policy_at_all(self) -> None:
         self.install_prerequisites()
         with mock.patch.dict(sys.modules, {"build_native_launcher": None}):
@@ -2702,6 +2725,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         except (ImportError, AttributeError, OSError) as error:
             self.skipTest(f"cannot create a real junction in this temporary: {error}")
 
+    @slow_test
     def test_starter_creation_blocks_when_projects_becomes_a_junction_to_the_item(
         self,
     ) -> None:
@@ -2724,6 +2748,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(str(self.item / "MyFirstMod")))
         self.assertEqual(self.install_calls, [])
 
+    @slow_test
     def test_starter_creation_blocks_when_projects_path_becomes_a_plain_file(
         self,
     ) -> None:
@@ -2749,6 +2774,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         )
         self.assertEqual(self.install_calls, [])
 
+    @slow_test
     def test_starter_creation_reads_no_path_on_the_main_thread(self) -> None:
         self.install_prerequisites()
         source = self.starter_source()
@@ -2774,6 +2800,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
 
     # -- updating a policy protects the projects already in it -----------------
 
+    @slow_test
     def test_updating_a_policy_never_writes_into_an_existing_project_source(
         self,
     ) -> None:
@@ -2796,6 +2823,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
 
     # -- the report and the launcher probe budget -------------------------------
 
+    @slow_test
     def test_blocked_policy_reports_the_python_launcher_not_ready(self) -> None:
         self.install_prerequisites()
         code, first, _text = self.run_setup([])
@@ -2819,6 +2847,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertIsInstance(launcher.get("error"), str)
         self.assertIsInstance(launcher.get("remedy"), str)
 
+    @slow_test
     def test_launcher_probe_after_a_slow_install_gets_its_own_budget(self) -> None:
         self.install_prerequisites()
         real_install = self._fake_install
@@ -2846,6 +2875,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertTrue(obj["launcher"]["ok"])
         self.assertTrue(obj["ready"])
 
+    @slow_test
     def test_registry_present_answers_and_writes_as_before(self) -> None:
         self.install_prerequisites()
         self.launcher_registry.parent.mkdir(parents=True, exist_ok=True)

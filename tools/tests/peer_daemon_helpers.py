@@ -534,10 +534,12 @@ def orphan_answer(
 
 
 def base_python() -> str:
-    """The base interpreter an installed launcher starts its children with."""
-    return str(
-        Path(getattr(sys, "_base_executable", "") or sys.executable).resolve(strict=True)
-    )
+    """The base interpreter an installed launcher starts its children with.
+
+    Links are not resolved: uv reaches its interpreters through one, the
+    launcher uses that path, and the daemon compares the two paths as text.
+    """
+    return getattr(sys, "_base_executable", "") or sys.executable
 
 
 def canonical_request(value: object) -> bytes:
