@@ -520,6 +520,11 @@ class DoctorInstalledDiagnoseTest(unittest.TestCase):
                         "severity": "FAIL",
                         "scope": "listener",
                         "port": 8765,
+                        "remedy": (
+                            "Start or restart the dayz-mcp daemon (end any old "
+                            "process; the next MCP client call starts a new one) "
+                            "and run the doctor again."
+                        ),
                     }
                 ],
                 "summary": {"fail": 1, "warn": 0},

@@ -102,6 +102,14 @@ _CONFIG_PROBE_FAILED_MESSAGE = (
     "Read the platform config file directly before changing anything; "
     "do not re-register."
 )
+_CONFIG_PROBE_FAILED_REMEDY = (
+    "Make the client CLI run again: run its mcp get command by hand to see why "
+    "it failed, repair the CLI, then run the doctor again."
+)
+_DAEMON_STATUS_UNREADABLE_REMEDY = (
+    "Start or restart the dayz-mcp daemon (end any old process; the next MCP "
+    "client call starts a new one) and run the doctor again."
+)
 # The step a diagnostic_failure stopped at (fb-20260823-144715-88c2, part 3).
 # A bare diagnostic_failure next to fail=0/warn=0 read as healthy and named
 # nothing to fix. Each name is one real step of main, execute or _diagnose.
@@ -970,11 +978,23 @@ def _check_coordination(
 ) -> None:
     generation = status.get("daemon_generation")
     if not isinstance(generation, str) or not generation.strip():
-        findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+        findings.append(
+            _finding(
+                "DAEMON_STATUS_UNREADABLE",
+                port=port,
+                remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+            )
+        )
         return
     coordination = status.get("coordination")
     if not isinstance(coordination, dict):
-        findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+        findings.append(
+            _finding(
+                "DAEMON_STATUS_UNREADABLE",
+                port=port,
+                remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+            )
+        )
         return
 
     def number(value: object) -> bool:
@@ -1103,17 +1123,35 @@ def _check_coordination(
         or not valid_workers
         or not valid_tombstones
     ):
-        findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+        findings.append(
+            _finding(
+                "DAEMON_STATUS_UNREADABLE",
+                port=port,
+                remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+            )
+        )
         return
     audit_fault = coordination.get("audit_fault")
     if audit_fault is not None:
         try:
             validated_fault = CoordinationFaultStore.validate(audit_fault)
         except ValueError:
-            findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+            findings.append(
+                _finding(
+                    "DAEMON_STATUS_UNREADABLE",
+                    port=port,
+                    remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+                )
+            )
             return
         if coordination.get("claimable") is not False:
-            findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+            findings.append(
+                _finding(
+                    "DAEMON_STATUS_UNREADABLE",
+                    port=port,
+                    remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+                )
+            )
             return
         findings.append(
             _finding(
@@ -1139,7 +1177,13 @@ def _check_coordination(
             continue
         expiry = lease.get("expires_at_monotonic") if isinstance(lease, dict) else None
         if not isinstance(expiry, (int, float)) or isinstance(expiry, bool):
-            findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+            findings.append(
+                _finding(
+                    "DAEMON_STATUS_UNREADABLE",
+                    port=port,
+                    remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+                )
+            )
         elif float(expiry) <= float(captured):
             findings.append(
                 _finding("LEASE_STALE", lease_state=field, port=port)
@@ -1164,7 +1208,13 @@ def _check_credential_recovery(
         "last_recovered_age_s",
     }
     if not isinstance(recovery, dict) or set(recovery) != required:
-        findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+        findings.append(
+            _finding(
+                "DAEMON_STATUS_UNREADABLE",
+                port=port,
+                remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+            )
+        )
         return
     recovered_count = recovery.get("recovered_count")
     recent = recovery.get("recent")
@@ -1187,7 +1237,13 @@ def _check_credential_recovery(
         or (recent is True and (recovered_count == 0 or not valid_age))
         or (recent is False and age is not None)
     ):
-        findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port))
+        findings.append(
+            _finding(
+                "DAEMON_STATUS_UNREADABLE",
+                port=port,
+                remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+            )
+        )
         return
     if recent:
         findings.append(
@@ -1846,17 +1902,37 @@ def _diagnose(
                     "CONFIG_PROBE_FAILED",
                     platform=platform,
                     message=_CONFIG_PROBE_FAILED_MESSAGE,
+                    remedy=_CONFIG_PROBE_FAILED_REMEDY,
                 )
             )
             continue
         except (json.JSONDecodeError, TypeError, ValueError):
-            findings.append(_finding("CONFIG_UNREADABLE", platform=platform))
+            findings.append(
+                _finding(
+                    "CONFIG_UNREADABLE",
+                    platform=platform,
+                    remedy=(
+                        f"The {platform} dayz-mcp registration could not be read. "
+                        f"Run {_setup_remedy()} to rewrite it; fix or restore the "
+                        f"{platform} config file first if setup reports it unreadable."
+                    ),
+                )
+            )
             continue
         registrations[platform] = registration
         if not registration.client or registration.daemon or registration.embedded:
             findings.append(_finding("CONFIG_EMBEDDED", platform=platform))
         if registration.platform != platform:
-            findings.append(_finding("CONFIG_MISMATCH", platform=platform))
+            findings.append(
+                _finding(
+                    "CONFIG_MISMATCH",
+                    platform=platform,
+                    remedy=(
+                        f"The {platform} registration names another client platform. "
+                        f"Run {_setup_remedy()} to rewrite it for {platform}."
+                    ),
+                )
+            )
 
     if len(registrations) == 2:
         claude = registrations["claude"]
@@ -1869,7 +1945,17 @@ def _diagnose(
             or not same_keyfile
             or claude.policy != codex.policy
         ):
-            findings.append(_finding("CONFIG_MISMATCH", platform="shared"))
+            findings.append(
+                _finding(
+                    "CONFIG_MISMATCH",
+                    platform="shared",
+                    remedy=(
+                        "The claude and codex registrations disagree. "
+                        f"Run {_setup_remedy()} to register both from this install "
+                        "with the same port, keyfile and options."
+                    ),
+                )
+            )
 
     step[0] = "daemon_authority"
     authority_report = _check_daemon_authority(sources, registrations, findings)
@@ -1926,6 +2012,7 @@ def _diagnose(
                         "DAEMON_STATUS_UNREADABLE",
                         scope="listener",
                         port=registration.port,
+                        remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
                     )
                 )
         else:
@@ -1980,14 +2067,33 @@ def _diagnose(
                 )
             else:
                 findings.append(
-                    _finding("DAEMON_STATUS_UNREADABLE", port=port, pid=pid)
+                    _finding(
+                        "DAEMON_STATUS_UNREADABLE",
+                        port=port,
+                        pid=pid,
+                        remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+                    )
                 )
             continue
         except Exception:
-            findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port, pid=pid))
+            findings.append(
+                _finding(
+                    "DAEMON_STATUS_UNREADABLE",
+                    port=port,
+                    pid=pid,
+                    remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+                )
+            )
             continue
         if not isinstance(status, dict):
-            findings.append(_finding("DAEMON_STATUS_UNREADABLE", port=port, pid=pid))
+            findings.append(
+                _finding(
+                    "DAEMON_STATUS_UNREADABLE",
+                    port=port,
+                    pid=pid,
+                    remedy=_DAEMON_STATUS_UNREADABLE_REMEDY,
+                )
+            )
             continue
         if bridge_readiness is not None:
             reason = bridge_readiness.compute_bridge_ready(status)["reason"]

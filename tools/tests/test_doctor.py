@@ -689,6 +689,10 @@ class DoctorTest(unittest.TestCase):
                         "is invalid. Read the platform config file directly before "
                         "changing anything; do not re-register."
                     ),
+                    "remedy": (
+                        "Make the client CLI run again: run its mcp get command by hand "
+                        "to see why it failed, repair the CLI, then run the doctor again."
+                    ),
                 },
                 {
                     "code": "DAEMON_STATUS_OK",
@@ -1248,6 +1252,142 @@ class DoctorTest(unittest.TestCase):
         payload, exit_code = self.execute(daemon_status=lambda _port, _key: status)
         self.assertEqual(exit_code, 1)
         self.assertIn("DAEMON_STATUS_UNREADABLE", self.codes(payload))
+
+    def test_config_and_daemon_status_fail_findings_have_a_remedy(self) -> None:
+        module = self.require_doctor()
+        missing_generation = clean_status()
+        missing_generation.pop("daemon_generation")
+        not_dict = clean_status()
+        not_dict["coordination"] = "not-a-coordination"  # type: ignore[index]
+        invalid_coordination = clean_status()
+        invalid_coordination["coordination"] = {}  # type: ignore[index]
+        invalid_audit_fault = clean_status()
+        invalid_audit_fault["coordination"]["audit_fault"] = {"bad": 1}
+        audit_fault_claimable = clean_status()
+        audit_fault_claimable["coordination"]["audit_fault"] = public_audit_fault()
+        bad_recovery_shape = clean_status()
+        bad_recovery_shape["credential_recovery"] = "not-a-recovery"
+        bad_recovery_values = clean_status()
+        bad_recovery_values["credential_recovery"] = {
+            "recovered_count": -1,
+            "recent": False,
+            "last_recovered_age_s": None,
+        }
+
+        def status_unavailable(_port: int, _key: str) -> dict[str, object]:
+            raise module._DaemonStatusError("status_unavailable")
+
+        def status_raises(_port: int, _key: str) -> dict[str, object]:
+            raise RuntimeError("boom")
+
+        cases = (
+            (
+                "config_probe_failed",
+                {"claude_config": lambda: (1, "")},
+                "CONFIG_PROBE_FAILED",
+            ),
+            (
+                "config_unreadable",
+                {"claude_config": lambda: (0, "not-a-registration")},
+                "CONFIG_UNREADABLE",
+            ),
+            (
+                "config_mismatch_platform",
+                {
+                    "claude_config": lambda: (
+                        0,
+                        CLAUDE_GOOD.replace(
+                            "--client-platform claude", "--client-platform codex"
+                        ),
+                    )
+                },
+                "CONFIG_MISMATCH",
+            ),
+            (
+                "config_mismatch_shared",
+                {
+                    "codex_config": lambda: (
+                        0,
+                        CODEX_GOOD.replace("shared.key", "other.key"),
+                    )
+                },
+                "CONFIG_MISMATCH",
+            ),
+            (
+                "daemon_status_missing_generation",
+                {"daemon_status": lambda _port, _key: missing_generation},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_not_dict_coordination",
+                {"daemon_status": lambda _port, _key: not_dict},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_invalid_coordination",
+                {"daemon_status": lambda _port, _key: invalid_coordination},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_invalid_audit_fault",
+                {"daemon_status": lambda _port, _key: invalid_audit_fault},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_audit_fault_claimable",
+                {"daemon_status": lambda _port, _key: audit_fault_claimable},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_bad_recovery_shape",
+                {"daemon_status": lambda _port, _key: bad_recovery_shape},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_bad_recovery_values",
+                {"daemon_status": lambda _port, _key: bad_recovery_values},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_listener_missing",
+                {"listener_pid": lambda _port: None},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_unavailable",
+                {"daemon_status": status_unavailable},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_raises",
+                {"daemon_status": status_raises},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+            (
+                "daemon_status_not_a_dict",
+                {"daemon_status": lambda _port, _key: "not-a-status"},
+                "DAEMON_STATUS_UNREADABLE",
+            ),
+        )
+        target_codes = {
+            "CONFIG_PROBE_FAILED",
+            "CONFIG_UNREADABLE",
+            "CONFIG_MISMATCH",
+            "DAEMON_STATUS_UNREADABLE",
+        }
+        for name, overrides, expected_code in cases:
+            with self.subTest(name=name):
+                payload, exit_code = self.execute(**overrides)
+                self.assertEqual(exit_code, 1)
+                relevant = [
+                    item
+                    for item in payload["findings"]
+                    if item["code"] in target_codes
+                ]
+                self.assertIn(expected_code, [item["code"] for item in relevant])
+                for item in relevant:
+                    self.assertIsInstance(item.get("remedy"), str)
+                    self.assertTrue(item["remedy"].strip(), item)
 
     def test_well_formed_non_null_coordination_snapshot_is_clean(self) -> None:
         status = clean_status(captured=100.0)
