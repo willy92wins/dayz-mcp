@@ -12,10 +12,11 @@ import hashlib
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -27,9 +28,10 @@ if str(TOOLS_DIR) not in sys.path:
 import install_mcp
 from dayz_mcp import setup_cmd
 from dayz_mcp.host_config import HostConfigError
+from dayz_mcp.identity_migration import listener_present
 from dayz_mcp.server_cli import InstanceSelectionError, reset_instance_context_for_tests
 from tests.pe_helpers import write_fake_x64_pe
-from tests.setup_safe_helpers import FakeClientRunner
+from tests.setup_safe_helpers import FakeClientRunner, completed
 from tests._tiers import slow_test
 
 # Error codes that host_config.py raises as HostConfigError (not as an
@@ -292,6 +294,67 @@ SETUP_ERROR_CODES = (
     "unsupported_codex_registration",
     "installer_failed",
 )
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+@contextmanager
+def _listening(port: int):
+    """A socket of the test listening on the port, like an open client's daemon."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+    if exclusive is not None:
+        listener.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+    try:
+        listener.bind(("127.0.0.1", port))
+        listener.listen(1)
+        yield listener
+    finally:
+        listener.close()
+
+
+@contextmanager
+def _held_for_reading(path: Path):
+    """A handle that lets others read the file but not write it, like a reader."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    handle = kernel.CreateFileW(str(path), 0x80000000, 0x1, None, 3, 0x80, None)
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        raise AssertionError(f"CreateFileW failed: {ctypes.get_last_error()}")
+    try:
+        yield
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+
+class ListenerGateRunner(FakeClientRunner):
+    """Gate that refuses like p0s_gate.py while a socket listens on the port."""
+
+    def __call__(self, argv: object, **kwargs: object):
+        command = [str(part) for part in argv]  # type: ignore[attr-defined]
+        if any(part.endswith("p0s_gate.py") for part in command):
+            self.calls.append(command)
+            port = int(command[command.index("--port") + 1])
+            if listener_present(port):
+                return completed(2, '{"status": "rejected", "error": "listener_present"}\n')
+            return completed(0, '{"source_absent":true,"status":"verified"}\n')
+        return super().__call__(argv, **kwargs)
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires Windows")
@@ -972,6 +1035,282 @@ class SetupSafeTest(unittest.TestCase):
             code, payload, _text = self.run_setup()
         self.assertEqual(code, 0)
         self.assertTrue(payload["ok"])
+
+    # -- setup again while an MCP client has the daemon open ---------------
+    def _setup_args(self, port: int) -> list[str]:
+        return [
+            "--json",
+            "--port",
+            str(port),
+            "--dayz",
+            str(self.dayz),
+            "--item",
+            str(self.item),
+            "--claude-exe",
+            str(self.claude_exe),
+            "--codex-exe",
+            str(self.codex_exe),
+        ]
+
+    def _phase_two_bytes(self) -> dict[str, bytes]:
+        return {
+            str(path): path.read_bytes()
+            for path in (
+                self.state / "security" / "installer-cli-manifest-v1.json",
+                self.state / "security" / "installer-not-found-fixtures-v1.json",
+                self.state / "dayz_mcp.key",
+                self.state / "profiles" / "server" / "dayz_mcp.json",
+                self.state / "profiles" / "client" / "dayz_mcp.json",
+                self.state / "daemon-authority" / "daemon-authority.json",
+                self.claude_config,
+                self.codex_config,
+            )
+        }
+
+    @staticmethod
+    def _adds_or_removes(calls: list[list[str]]) -> list[list[str]]:
+        return [
+            command
+            for command in calls
+            if command[1:3] in (["mcp", "add"], ["mcp", "remove"])
+        ]
+
+    @staticmethod
+    def _gate_calls(calls: list[list[str]]) -> list[list[str]]:
+        return [
+            command
+            for command in calls
+            if any(part.endswith("p0s_gate.py") for part in command)
+        ]
+
+    def test_second_setup_while_a_client_listens_on_the_port_succeeds(self) -> None:
+        port = _free_port()
+        args = self._setup_args(port)
+        runner = ListenerGateRunner(self.claude_config, self.codex_config)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, first, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 0, first)
+        self.assertTrue(first["ok"])
+        before = self._phase_two_bytes()
+        calls_before = len(runner.calls)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+            _listening(port),
+        ):
+            code, second, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 0, second)
+        self.assertTrue(second["ok"])
+        self.assertEqual(second, first)
+        self.assertEqual(self._phase_two_bytes(), before)
+        second_calls = runner.calls[calls_before:]
+        self.assertEqual(self._gate_calls(second_calls), [])
+        self.assertEqual(self._adds_or_removes(second_calls), [])
+
+    def test_second_setup_while_a_client_listens_reaches_the_launcher_policy(
+        self,
+    ) -> None:
+        port = _free_port()
+        project = self.base / "MyProject"
+        project.mkdir()
+        args = self._setup_args(port) + [
+            "--project-mod",
+            "MyProject",
+            "--project-source",
+            str(project),
+        ]
+        runner = ListenerGateRunner(self.claude_config, self.codex_config)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, first, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 0, first)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+            _listening(port),
+        ):
+            code, payload, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["path"], str(self.state / "launcher-policy.json"))
+        self.assertEqual(policy["state"], "blocked")
+        self.assertNotIn("project_mod", policy.get("missing", []))
+        self.assertNotIn("project_source", policy.get("missing", []))
+
+    def test_a_changed_registration_refuses_while_a_client_listens(self) -> None:
+        port = _free_port()
+        args = self._setup_args(port)
+        runner = ListenerGateRunner(self.claude_config, self.codex_config)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, payload, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 0, payload)
+        # One entry no longer matches the requested spec.
+        written = json.loads(self.claude_config.read_text(encoding="utf-8"))
+        entry = written["mcpServers"]["dayz-mcp"]
+        args_written = list(entry["args"])
+        args_written[args_written.index("--idle-timeout") + 1] = "900"
+        entry["args"] = args_written
+        self.claude_config.write_text(json.dumps(written), encoding="utf-8")
+        host_before = (self.claude_config.read_bytes(), self.codex_config.read_bytes())
+        calls_before = len(runner.calls)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+            _listening(port),
+        ):
+            code, payload, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        error = payload["error"]
+        self.assertEqual(error["code"], "runs_backup_gate_failed")
+        self.assertEqual(error["gate"], "listener_present")
+        self.assertIn("is running on this machine", error["remedy"])
+        self.assertIn("Close the MCP clients", error["remedy"])
+        self.assertEqual(
+            (self.claude_config.read_bytes(), self.codex_config.read_bytes()),
+            host_before,
+        )
+        self.assertEqual(self._adds_or_removes(runner.calls[calls_before:]), [])
+
+    def test_second_setup_repairs_an_entry_with_an_env_variable(self) -> None:
+        port = _free_port()
+        args = self._setup_args(port)
+        runner = FakeClientRunner(self.claude_config, self.codex_config)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, first, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 0, first)
+        written = json.loads(self.claude_config.read_text(encoding="utf-8"))
+        written["mcpServers"]["dayz-mcp"]["env"] = {"X": "1"}
+        self.claude_config.write_text(json.dumps(written), encoding="utf-8")
+        calls_before = len(runner.calls)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, second, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 0, second)
+        self.assertTrue(second["ok"])
+        repaired = json.loads(self.claude_config.read_text(encoding="utf-8"))
+        self.assertEqual(repaired["mcpServers"]["dayz-mcp"].get("env"), {})
+        second_calls = runner.calls[calls_before:]
+        self.assertNotEqual(self._gate_calls(second_calls), [])
+        self.assertNotEqual(self._adds_or_removes(second_calls), [])
+
+    @staticmethod
+    def _profile_config_paths(root: Path) -> tuple[Path, Path]:
+        return (
+            root / "profiles" / "server" / "dayz_mcp.json",
+            root / "profiles" / "client" / "dayz_mcp.json",
+        )
+
+    def test_refused_registration_leaves_existing_profile_configs_untouched(self) -> None:
+        first_port = _free_port()
+        runner = ListenerGateRunner(self.claude_config, self.codex_config)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, first, _text = self.run_setup(
+                runner=runner, args=self._setup_args(first_port)
+            )
+        self.assertEqual(code, 0, first)
+        configs = self._profile_config_paths(self.state)
+        before = tuple(config.read_bytes() for config in configs)
+        key_before = (self.state / "dayz_mcp.key").read_bytes()
+        second_port = _free_port()
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+            _listening(second_port),
+        ):
+            code, payload, _text = self.run_setup(
+                runner=runner, args=self._setup_args(second_port)
+            )
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "runs_backup_gate_failed")
+        self.assertEqual(tuple(config.read_bytes() for config in configs), before)
+        self.assertEqual((self.state / "dayz_mcp.key").read_bytes(), key_before)
+
+    def test_refused_first_registration_creates_no_profile_configs(self) -> None:
+        port = _free_port()
+        runner = ListenerGateRunner(self.claude_config, self.codex_config)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+            _listening(port),
+        ):
+            code, payload, _text = self.run_setup(
+                runner=runner, args=self._setup_args(port)
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["error"]["code"], "runs_backup_gate_failed")
+        self.assertEqual(payload["error"]["gate"], "listener_present")
+        for config in self._profile_config_paths(self.state):
+            self.assertFalse(config.exists(), config)
+
+    def test_registration_with_a_new_port_writes_both_profile_configs(self) -> None:
+        first_port = _free_port()
+        runner = ListenerGateRunner(self.claude_config, self.codex_config)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, first, _text = self.run_setup(
+                runner=runner, args=self._setup_args(first_port)
+            )
+        self.assertEqual(code, 0, first)
+        key_before = (self.state / "dayz_mcp.key").read_bytes()
+        second_port = _free_port()
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, second, _text = self.run_setup(
+                runner=runner, args=self._setup_args(second_port)
+            )
+        self.assertEqual(code, 0, second)
+        self.assertTrue(second["ok"])
+        self.assertEqual((self.state / "dayz_mcp.key").read_bytes(), key_before)
+        expected = (
+            install_mcp.config_payload(second_port, "test-key-123") + "\n"
+        ).encode("ascii")
+        for config in self._profile_config_paths(self.state):
+            self.assertEqual(config.read_bytes(), expected)
+
+    def test_second_setup_keeps_configs_another_reader_holds_open(self) -> None:
+        port = _free_port()
+        args = self._setup_args(port)
+        runner = ListenerGateRunner(self.claude_config, self.codex_config)
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+        ):
+            code, first, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 0, first)
+        before = self._phase_two_bytes()
+        with (
+            mock.patch.object(setup_cmd, "_launcher_bundle_ready", return_value=False),
+            mock.patch.object(setup_cmd, "_probe_toolchains", return_value=(None, None)),
+            _held_for_reading(self.state / "profiles" / "server" / "dayz_mcp.json"),
+            _held_for_reading(self.state / "profiles" / "client" / "dayz_mcp.json"),
+        ):
+            code, second, _text = self.run_setup(runner=runner, args=args)
+        self.assertEqual(code, 0, second)
+        self.assertTrue(second["ok"])
+        self.assertEqual(self._phase_two_bytes(), before)
 
 
 if __name__ == "__main__":

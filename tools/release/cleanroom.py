@@ -6,9 +6,10 @@ throwaway profile root: fetch ``uv`` (pinned, checksummed), install Python
 3.14, create a ``--without-pip`` venv, install the release wheel's
 ``--require-hashes`` requirements, run ``dayz-mcp setup --json`` against a
 minimal Steam/DayZ/Workshop fixture and verify the registrations the setup
-wrote. Every child runs with its user profile redirected inside ``--root`` and
-the real ``~/.claude.json`` / ``~/.codex/config.toml`` digests are compared
-before and after the run.
+wrote. Every child runs with its user profile redirected inside ``--root``,
+``CODEX_HOME`` pointing at the isolated ``.codex`` folder, and the digests of
+the real ``~/.claude.json`` / ``~/.codex/config.toml`` registrations are
+compared before and after the run.
 
 Standard library only, Python >= 3.11.
 """
@@ -33,8 +34,29 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 GITHUB_REPOSITORY = "willy92wins/dayz-mcp"
+WHEEL_PROJECT = "dayz-mcp-tools"
 WORKSHOP_APP_ID = "221100"
 WORKSHOP_ITEM_ID = "3846741037"
+
+# Written under --root when setup refuses with client_home_mismatch only: it
+# replaces setup_cmd._windows_known_profile and calls the entry point.
+SETUP_ISOLATED_FILENAME = "setup_isolated.py"
+SETUP_ISOLATED_SOURCE = '''"""Run dayz-mcp setup with the isolated profile as the known home.
+
+The clean room sets USERPROFILE and HOME inside --root. On Windows, setup
+compares them with SHGetKnownFolderPath(FOLDERID_Profile), which ignores both
+and refuses with client_home_mismatch (#568). This file replaces only that
+check and calls the same entry point as dayz-mcp.exe.
+"""
+
+import sys
+from pathlib import Path
+
+from dayz_mcp import entry, setup_cmd
+
+setup_cmd._windows_known_profile = lambda: Path.home().resolve()
+sys.exit(entry.main())
+'''
 
 # Pinned uv release used when uv is not already on PATH.
 UV_VERSION = "0.13.17"
@@ -72,6 +94,10 @@ _STEAM_ID_PATTERNS = (
     re.compile(r"\bU:1:\d+\b"),
 )
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+_WHEEL_LINE_RE = re.compile(
+    r"^(?P<project>[A-Za-z0-9][A-Za-z0-9._-]*)\s*@\s*(?P<url>\S+)\s+"
+    r"--hash=sha256:(?P<digest>[0-9a-fA-F]{64})$"
+)
 
 
 class CleanroomError(Exception):
@@ -169,6 +195,10 @@ def build_child_env(
             "LOCALAPPDATA": str(paths["localappdata"]),
             "TEMP": str(paths["temp"]),
             "TMP": str(paths["temp"]),
+            # The Codex CLI resolves its home from CODEX_HOME first; pinning
+            # it inside --root keeps it away from the real config on releases
+            # without the Windows profile guard too.
+            "CODEX_HOME": str(paths["codex_config"].parent),
             "UV_PYTHON_INSTALL_DIR": str(Path(root) / "uv-python"),
             "UV_CACHE_DIR": str(Path(root) / "uv-cache"),
             "UV_NO_CONFIG": "1",
@@ -194,16 +224,59 @@ def assert_isolation(
             )
 
 
+def _registration_digest(registrations: object) -> str:
+    text = json.dumps(
+        registrations, sort_keys=True, separators=(",", ":"), default=str
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _claude_registration_digest(path: Path) -> str:
+    raw = path.read_bytes()
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return hashlib.sha256(raw).hexdigest()
+    if not isinstance(payload, dict):
+        return hashlib.sha256(raw).hexdigest()
+    projects = payload.get("projects")
+    project_servers: dict[str, object] = {}
+    if isinstance(projects, dict):
+        for project, entry in projects.items():
+            if isinstance(entry, dict) and "mcpServers" in entry:
+                project_servers[str(project)] = entry["mcpServers"]
+    return _registration_digest(
+        {"mcpServers": payload.get("mcpServers"), "projects": project_servers}
+    )
+
+
+def _codex_registration_digest(path: Path) -> str:
+    raw = path.read_bytes()
+    try:
+        payload = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeError, tomllib.TOMLDecodeError):
+        return hashlib.sha256(raw).hexdigest()
+    return _registration_digest({"mcp_servers": payload.get("mcp_servers")})
+
+
 def real_config_digests(home: Path | str) -> dict[str, str | None]:
+    """Digest of the registrations in the real ``home`` configs, not the files.
+
+    Claude Code rewrites ``.claude.json`` while any session is open, so only
+    its ``mcpServers`` (user and per project) count; likewise only the
+    ``mcp_servers`` table of ``config.toml``. A file that does not parse is
+    compared by its bytes.
+    """
+
     base = Path(home)
     result: dict[str, str | None] = {}
-    for name, relative in (
-        ("claude", ".claude.json"),
-        ("codex", Path(".codex") / "config.toml"),
+    for name, relative, digest in (
+        ("claude", ".claude.json", _claude_registration_digest),
+        ("codex", Path(".codex") / "config.toml", _codex_registration_digest),
     ):
         path = base / relative
         try:
-            result[name] = sha256_file(path) if path.is_file() else None
+            result[name] = digest(path) if path.is_file() else None
         except OSError:
             result[name] = None
     return result
@@ -311,6 +384,91 @@ def verify_asset_checksums(directory: Path) -> list[str]:
             )
         verified.append(name)
     return verified
+
+
+def local_requirements_file(
+    assets_dir: Path, root: Path, version: str
+) -> tuple[Path, str]:
+    """Copy a folder release's requirements under ``root`` with the wheel URI.
+
+    The published requirements line names the wheel by its GitHub release
+    address, which does not exist before publishing. The line must be the only
+    wheel line, name this version's wheel at the expected release address and
+    carry the sha256 of the wheel in the folder; the copy replaces only that
+    address with the wheel's ``file:`` URI. Returns ``(path, wheel_uri)``.
+    """
+
+    source = assets_dir / "dayz-mcp-requirements.txt"
+    try:
+        text = source.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError) as error:
+        raise CleanroomError(
+            "assets_invalid", f"dayz-mcp-requirements.txt: {error}"
+        ) from error
+    lines = text.splitlines(keepends=True)
+    wheel_lines = [
+        index for index, line in enumerate(lines) if ".whl" in line.casefold()
+    ]
+    if len(wheel_lines) != 1:
+        raise CleanroomError(
+            "assets_invalid",
+            "dayz-mcp-requirements.txt must have exactly one wheel line, "
+            f"found {len(wheel_lines)}",
+        )
+    index = wheel_lines[0]
+    match = _WHEEL_LINE_RE.match(lines[index].rstrip("\r\n"))
+    if match is None:
+        raise CleanroomError(
+            "assets_invalid",
+            "dayz-mcp-requirements.txt wheel line is not "
+            "'name @ URL --hash=sha256:<hex>'",
+        )
+    wheel = assets_dir / f"dayz_mcp_tools-{version}-py3-none-any.whl"
+    expected_url = (
+        f"https://github.com/{GITHUB_REPOSITORY}/releases/download/"
+        f"v{version}/{wheel.name}"
+    )
+    if match.group("project") != WHEEL_PROJECT:
+        raise CleanroomError(
+            "assets_invalid",
+            f"wheel line names {match.group('project')}, expected {WHEEL_PROJECT}",
+        )
+    if match.group("url") != expected_url:
+        raise CleanroomError(
+            "assets_invalid",
+            f"wheel address is {match.group('url')}, expected {expected_url}",
+        )
+    actual = sha256_file(wheel)
+    if match.group("digest").lower() != actual:
+        raise CleanroomError(
+            "assets_invalid",
+            f"wheel hash is {match.group('digest').lower()}, "
+            f"the wheel in the folder is {actual}",
+        )
+    uri = wheel.resolve().as_uri()
+    lines[index] = (
+        lines[index][: match.start("url")]
+        + uri
+        + lines[index][match.end("url") :]
+    )
+    target = root / "requirements" / "dayz-mcp-requirements.txt"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes("".join(lines).encode("utf-8"))
+    except OSError as error:
+        raise CleanroomError(
+            "assets_invalid", f"cannot write {target}: {error}"
+        ) from error
+    return target, uri
+
+
+def write_setup_script(root: Path | str) -> Path:
+    """Write the isolated-home setup runner under ``root`` and return it."""
+
+    path = Path(root) / SETUP_ISOLATED_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(SETUP_ISOLATED_SOURCE, encoding="utf-8")
+    return path
 
 
 def build_steam_fixture(
@@ -479,20 +637,53 @@ def _summarize_output(result: ProcessResult) -> dict[str, object]:
     return output
 
 
-def _setup_problem(payload: object) -> tuple[str | None, str | None]:
-    if not isinstance(payload, dict):
-        return None, None
-    problem = None
-    missing = payload.get("missing")
-    if isinstance(missing, list) and missing and isinstance(missing[0], dict):
-        problem = missing[0]
-    elif isinstance(payload.get("error"), dict):
-        problem = payload["error"]
-    if not isinstance(problem, dict):
-        return None, None
-    code = problem.get("code") if isinstance(problem.get("code"), str) else None
-    remedy = problem.get("remedy") if isinstance(problem.get("remedy"), str) else None
+def _stdout_json(stdout: str) -> object:
+    stripped = stdout.strip()
+    if not stripped:
+        return None
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+
+
+def _problem_fields(problem: Mapping[str, object]) -> tuple[str | None, str | None]:
+    raw_code = problem.get("code")
+    raw_remedy = problem.get("remedy")
+    code: str | None = raw_code if isinstance(raw_code, str) else None
+    remedy: str | None = raw_remedy if isinstance(raw_remedy, str) else None
     return code, remedy
+
+
+def _setup_problems(payload: object) -> list[tuple[str | None, str | None]]:
+    """Every complaint of a setup ``--json`` payload: ``missing``, else ``error``."""
+
+    if not isinstance(payload, dict):
+        return []
+    problems: list[tuple[str | None, str | None]] = []
+    missing = payload.get("missing")
+    if isinstance(missing, list):
+        for item in missing:
+            if isinstance(item, dict):
+                problems.append(_problem_fields(item))
+    if not problems and isinstance(payload.get("error"), dict):
+        problems.append(_problem_fields(payload["error"]))
+    return problems
+
+
+def _setup_problem(payload: object) -> tuple[str | None, str | None]:
+    problems = _setup_problems(payload)
+    return problems[0] if problems else (None, None)
+
+
+def _setup_outcome(result: ProcessResult) -> tuple[object, bool]:
+    payload = _stdout_json(result.stdout)
+    ok = (
+        result.returncode == 0
+        and isinstance(payload, dict)
+        and payload.get("ok") is True
+    )
+    return payload, ok
 
 
 def run_checks(
@@ -697,6 +888,21 @@ def main(
 
     try:
         assets_dir, version, assets_source = resolve_assets(args.assets, root)
+        if assets_source == "directory":
+            requirements_path, wheel_uri = local_requirements_file(
+                assets_dir, root, version
+            )
+            requirements_info: dict[str, object] = {
+                "mode": "local_wheel",
+                "path": str(requirements_path),
+                "uri": wheel_uri,
+            }
+        else:
+            requirements_path = assets_dir / "dayz-mcp-requirements.txt"
+            requirements_info = {
+                "mode": "published",
+                "path": str(requirements_path),
+            }
         verified = verify_asset_checksums(assets_dir)
     except CleanroomError as error:
         report["code"] = error.code
@@ -708,6 +914,7 @@ def main(
         "dir": str(assets_dir),
         "version": version,
         "checksums_verified": verified,
+        "requirements": requirements_info,
     }
 
     try:
@@ -719,6 +926,9 @@ def main(
         return finish()
 
     env = build_child_env(root)
+    # CODEX_HOME must exist before the first child runs (setup accepts only
+    # this value, and the Codex CLI creates its config inside it).
+    Path(env["CODEX_HOME"]).mkdir(parents=True, exist_ok=True)
 
     def record_step(
         name: str,
@@ -915,7 +1125,6 @@ def main(
     dayz_mcp_exe = venv_dir / "Scripts" / "dayz-mcp.exe"
 
     # (4) install the release requirements with hashes enforced.
-    requirements = assets_dir / "dayz-mcp-requirements.txt"
     pip_cmd = [
         uv_exe,
         "pip",
@@ -925,7 +1134,7 @@ def main(
         "--link-mode=copy",
         "--require-hashes",
         "-r",
-        str(requirements),
+        str(requirements_path),
     ]
     pip_result, pip_duration = run_step("install", pip_cmd)
     record_step(
@@ -974,8 +1183,7 @@ def main(
         report["failed_step"] = "setup"
         report["error"] = {"code": error.code, "detail": redact_text(error.detail)}
         return finish()
-    setup_cmd: list[str] = [
-        str(dayz_mcp_exe),
+    setup_args: list[str] = [
         "setup",
         "--json",
         "--steam",
@@ -990,42 +1198,103 @@ def main(
         fixture["client_profiles"],
     ]
     if "claude" in clients and args.claude_exe:
-        setup_cmd.extend(["--claude-exe", args.claude_exe])
+        setup_args.extend(["--claude-exe", args.claude_exe])
     if "codex" in clients and args.codex_exe:
-        setup_cmd.extend(["--codex-exe", args.codex_exe])
+        setup_args.extend(["--codex-exe", args.codex_exe])
+    setup_cmd: list[str] = [str(dayz_mcp_exe), *setup_args]
     setup_result, setup_duration = run_step("setup", setup_cmd)
-    setup_payload: object = None
-    stripped_setup = setup_result.stdout.strip()
-    if stripped_setup:
-        try:
-            setup_payload = json.loads(stripped_setup)
-        except json.JSONDecodeError:
-            setup_payload = None
-    setup_ok = (
-        setup_result.returncode == 0
-        and isinstance(setup_payload, dict)
-        and setup_payload.get("ok") is True
+    setup_payload, setup_ok = _setup_outcome(setup_result)
+    problems = _setup_problems(setup_payload)
+    guard_only = (
+        not setup_ok
+        and bool(problems)
+        and all(code == "client_home_mismatch" for code, _ in problems)
     )
-    setup_code: str | None = None
-    setup_remedy: str | None = None
-    if not setup_ok:
-        setup_code, setup_remedy = _setup_problem(setup_payload)
+    if setup_ok:
+        record_step(
+            "setup",
+            _command_string(setup_cmd),
+            setup_result.returncode,
+            setup_duration,
+            _summarize_output(setup_result),
+        )
+    elif guard_only:
+        # The #568 guard refusing the redirected USERPROFILE is expected here.
+        step = record_step(
+            "setup",
+            _command_string(setup_cmd),
+            setup_result.returncode,
+            setup_duration,
+            _summarize_output(setup_result),
+            code="client_home_mismatch",
+            remedy=problems[0][1],
+        )
+        step["accepted"] = True
+        try:
+            script = write_setup_script(root)
+        except OSError as error:
+            record_step(
+                "setup_isolated",
+                f"write {root / SETUP_ISOLATED_FILENAME}",
+                1,
+                0.0,
+                {"error": redact_text(str(error))},
+                code="setup_script_failed",
+            )
+            return fail_step("setup_isolated", "setup_script_failed")
+        isolated_cmd = [str(venv_python), str(script), *setup_args]
+        isolated_result, isolated_duration = run_step("setup_isolated", isolated_cmd)
+        isolated_payload, isolated_ok = _setup_outcome(isolated_result)
+        isolated_code: str | None = None
+        isolated_remedy: str | None = None
+        if not isolated_ok:
+            isolated_code, isolated_remedy = _setup_problem(isolated_payload)
+            if not isolated_code:
+                isolated_code = (
+                    "setup_failed"
+                    if isolated_result.returncode != 0
+                    else "setup_not_ok"
+                )
+        record_step(
+            "setup_isolated",
+            _command_string(isolated_cmd),
+            isolated_result.returncode,
+            isolated_duration,
+            _summarize_output(isolated_result),
+            code=isolated_code,
+            remedy=isolated_remedy,
+        )
+        if not isolated_ok:
+            return fail_step("setup_isolated", isolated_code, isolated_remedy)
+    else:
+        other = [
+            (code, remedy)
+            for code, remedy in problems
+            if code != "client_home_mismatch"
+        ]
+        setup_code: str | None
+        setup_remedy: str | None
+        if other:
+            setup_code, setup_remedy = other[0]
+        elif problems:
+            setup_code, setup_remedy = problems[0]
+        else:
+            setup_code, setup_remedy = None, None
         if not setup_code:
             setup_code = (
                 "setup_failed"
                 if setup_result.returncode != 0
                 else "setup_not_ok"
             )
-    record_step(
-        "setup",
-        _command_string(setup_cmd),
-        setup_result.returncode,
-        setup_duration,
-        _summarize_output(setup_result),
-        code=setup_code,
-        remedy=setup_remedy,
-    )
-    if not setup_ok:
+        record_step(
+            "setup",
+            _command_string(setup_cmd),
+            setup_result.returncode,
+            setup_duration,
+            _summarize_output(setup_result),
+            code=setup_code,
+            remedy=setup_remedy,
+        )
         return fail_step("setup", setup_code, setup_remedy)
 
     # (7) registrations, keyfile and profile configs inside the isolated root.

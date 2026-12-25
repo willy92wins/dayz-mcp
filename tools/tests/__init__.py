@@ -33,6 +33,11 @@ host file under LOCALAPPDATA looks in the run's folder: the
 launcher-policy test in test_native_launcher_bundle skips unless
 DAYZ_MCP_LAUNCHER_POLICY names the policy, and test_setup_worktree finds a
 per-user Git Bash only through git on PATH.
+
+Building the app costs about 0.2 s on a CI runner, nearly all of it FastMCP
+deriving the models of its tools, and over a thousand tests do it. Every app of
+the process reuses them (_tool_models.py), unless its test asks for the real
+registration with @real_tool_models.
 """
 
 import functools
@@ -83,6 +88,9 @@ if os.name != "nt":
 from dayz_mcp import box_reservation as _box_reservation  # noqa: E402
 from dayz_mcp import native_launcher_transaction as _launcher_transaction  # noqa: E402
 from dayz_mcp import server as _server  # noqa: E402
+from tests._tool_models import install_tool_model_cache  # noqa: E402
+
+install_tool_model_cache()
 
 
 def no_steam_app_view() -> None:

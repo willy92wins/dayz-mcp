@@ -21,6 +21,7 @@ from dayz_mcp.server import ServerConfig, build_app
 from dayz_mcp.effective_schema import resolve_effective_schemas
 from tests.camera_tool_helpers import _ToolCase
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 REMOVED_TOOLS = frozenset(
     {
@@ -37,6 +38,7 @@ REMOVED_TOOLS = frozenset(
 
 
 @slow_test
+@real_tool_models
 class ToolSurfaceTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -87,6 +89,7 @@ class ToolSurfaceTest(unittest.TestCase):
             self.assertIn(field, self.schemas["input_trigger"]["params"])
 
 
+@real_tool_models
 class FoldedCommandCensusTest(unittest.TestCase):
     # A command that used to front its own tool still has to be announced: a
     # bridge without it reports the surviving tool as not announced.

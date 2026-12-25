@@ -28,6 +28,7 @@ from tests.catalog_helpers import list_tools_after_lease
 from tests.fence_helpers import bind_both_peers
 from tests.mcp_helpers import FakePeer, _assert_tool_error, _content_json
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 
 _VALID_PEER_VERSION = f"{EXPECTED_BRIDGE_VERSION}~1.29.0"
@@ -286,6 +287,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("only applies to", message)
 
     @slow_test
+    @real_tool_models
     def test_exact_session_tool_surface_has_no_force_or_mutation_token_args(self) -> None:
         app, _runtime = build_app(
             ServerConfig(key=self.key, port=0, log_sink=lambda _message: None)
@@ -1407,6 +1409,7 @@ def _announced(
     return block
 
 
+@real_tool_models
 class BridgeCapabilityComparisonTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         app, _runtime = build_app(

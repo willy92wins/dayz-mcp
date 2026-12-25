@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +15,9 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
 from dayz_mcp import knowledge, knowledge_pack
+from dayz_mcp.instance_context import python_command
 from dayz_mcp.server import ServerConfig, build_app
+from tests._tool_models import real_tool_models
 
 
 INDEX = [
@@ -128,6 +131,7 @@ class KnowledgeMcpToolsTest(unittest.IsolatedAsyncioTestCase):
         target.write_text(json.dumps(INDEX), encoding="utf-8")
         return target
 
+    @real_tool_models
     async def test_server_build_registers_the_knowledge_query_tool(self) -> None:
         app, _runtime = build_app(ServerConfig(log_sink=lambda _message: None))
 
@@ -233,6 +237,16 @@ class KnowledgeMcpToolsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(knowledge_pack.INSTALLER_REMEDY, status_desc)
         self.assertIn("can_prepare", status_desc)
 
+    async def test_no_tool_description_names_this_python(self) -> None:
+        app, _runtime = build_app(ServerConfig(log_sink=lambda _message: None))
+        tools = await app.list_tools()
+        self.assertTrue(tools)
+        secrets = {sys.executable, python_command()}
+        for tool in tools:
+            description = tool.description or ""
+            for secret in secrets:
+                self.assertNotIn(secret, description, tool.name)
+
     async def test_status_reports_independent_index_and_pack_states_read_only(self) -> None:
         index_path = self._write_index()
         before_bytes = index_path.read_bytes()
@@ -257,7 +271,7 @@ class KnowledgeMcpToolsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(status["can_prepare"])
         self.assertEqual(status["index_path"], str(index_path.resolve()))
         self.assertEqual(status["pack_path"], str(missing_pack.resolve()))
-        self.assertEqual(status["install_command"], knowledge_pack.INSTALLER_REMEDY)
+        self.assertEqual(status["install_command"], knowledge_pack.install_command())
         self.assertEqual(index_path.read_bytes(), before_bytes)
         self.assertEqual(sorted(path.name for path in index_path.parent.iterdir()), before_names)
 

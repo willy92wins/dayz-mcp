@@ -854,7 +854,9 @@ class DivergentClientRegistrationTest(unittest.TestCase):
                 )
 
     def test_the_same_spec_there_registers_the_selected_client(self) -> None:
-        self._seed(claude_port=8765, codex_port=8765)
+        # The unselected client holds the requested spec, so it does not
+        # conflict; the selected one holds another spec, so it is registered.
+        self._seed(claude_port=8766, codex_port=8765)
         codex_before = self.codex_config.read_bytes()
         claude_before = self.claude_config.read_bytes()
         code, payload, _text, transactions = self._run(

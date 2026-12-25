@@ -47,6 +47,7 @@ if sys.platform != "win32":
 from dayz_mcp import tool_pack
 from dayz_mcp.server import ServerConfig, build_app, parse_args
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 
 ADMIN_NAMES = frozenset(
@@ -158,6 +159,7 @@ class _FakeClientRuntime:
         self._registered_tool_names = None
 
 
+@real_tool_models
 class AdminToolPackTest(unittest.IsolatedAsyncioTestCase):
     def test_pack_is_closed_and_has_22_tools(self) -> None:
         self.assertEqual(tool_pack.tool_names("admin"), ADMIN_NAMES)

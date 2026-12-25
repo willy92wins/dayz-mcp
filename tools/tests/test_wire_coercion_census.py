@@ -36,6 +36,7 @@ from pydantic import Strict, StrictBool, StrictFloat, StrictInt
 from dayz_mcp.server import ServerConfig, ToolError, build_app
 from tests._source_snapshot import source_of
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 
 # Floor against an empty census, which would otherwise read as "all clear".
@@ -543,6 +544,7 @@ class AnnotationClassifierTests(unittest.TestCase):
 
 
 @slow_test
+@real_tool_models
 class RegistryCensusTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

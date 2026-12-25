@@ -10,6 +10,7 @@ from dayz_mcp.server_cli import parse_server_tail_silent
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
 from tests._tiers import slow_test
+from tests._tool_models import real_tool_models
 
 
 LOCAL8B_NAMES = frozenset(
@@ -96,6 +97,7 @@ def _assert_suggestions(
     return suggestions
 
 
+@real_tool_models
 class ToolPackCliTest(unittest.IsolatedAsyncioTestCase):
     def test_parse_args_defaults_to_full(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
@@ -190,6 +192,7 @@ class ToolPackCliTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("object_inspect", {tool.name for tool in await app.list_tools()})
 
 
+@real_tool_models
 class Local8BToolPackTest(unittest.IsolatedAsyncioTestCase):
     @slow_test
     async def test_local8b_catalog_is_small_and_exact(self) -> None:
