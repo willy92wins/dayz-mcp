@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from tests.steam_helpers import FakeSteamGate
 
+import contextlib
 import json
 import os
 import sys
@@ -1142,8 +1143,28 @@ class StopAnswerRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
             dayz_test_tool.secure_launcher,
             "execute_secure_launcher_request",
             side_effect=launch,
-        ):
+        ), self._instant_settle_wait():
             return await dayz_test_tool.execute_dayz_test_stop(runtime, RUN_ID)
+
+    @staticmethod
+    def _instant_settle_wait():
+        """The stop's settle wait on a clock that does not spend real seconds.
+
+        This test is about the retire_blocked naming, not about the wait
+        (test_dayz_test_tool.StopSettleWaitTest drives that one).
+        """
+        now_s = [0.0]
+
+        def now() -> float:
+            return now_s[0]
+
+        async def sleep(seconds: float) -> None:
+            now_s[0] += seconds
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(dayz_test_tool, "_stop_settle_clock", now))
+        stack.enter_context(patch.object(dayz_test_tool, "_stop_settle_sleep", sleep))
+        return stack
 
     async def test_the_failed_stop_names_the_dayz_and_what_happens_next(self) -> None:
         result = await self._stop(self._refused_row())
@@ -1490,7 +1511,7 @@ class StaleRetireBlockedTest(unittest.IsolatedAsyncioTestCase):
             dayz_test_tool.secure_launcher,
             "execute_secure_launcher_request",
             side_effect=launch,
-        ):
+        ), StopAnswerRetireBlockedTest._instant_settle_wait():
             result = await dayz_test_tool.execute_dayz_test_stop(
                 runtime, RUN_ID
             )

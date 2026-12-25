@@ -4934,6 +4934,80 @@ def _retire_blocked_remediation(pids: list[int]) -> str:
     )
 
 
+# A PC at 100 % CPU with little free memory let the stopped processes go 30
+# to 90 s after the kill order; the daemon then retires the run by itself.
+# The wait of the kill is in native_process_guard, which does not change.
+_STOP_SETTLE_POLL_S = 2.0
+_STOP_SETTLE_MAX_S = 90.0
+_STOP_SETTLE_REMEDIATION = (
+    "The order to end the run was sent. Windows can take 30 to 90 s to let "
+    "the processes go on a loaded PC; the daemon retires the run by itself "
+    "when they end, and session_status shows it until then."
+)
+
+
+def _stop_settle_clock() -> float:
+    return time.monotonic()
+
+
+async def _stop_settle_sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _row_names_processes(row: dict[str, object] | None) -> bool:
+    """True when the run row still lists at least one process."""
+    if not isinstance(row, dict):
+        return False
+    processes = row.get("processes")
+    return isinstance(processes, list) and bool(processes)
+
+
+async def _stop_row_settled(
+    runtime: _Runtime, run_id: str, stop_failed_reconcile: bool
+) -> tuple[bool, dict[str, object] | None, tuple[str, list[int]] | None]:
+    """One read of the run row after a failed stop or adopt.
+
+    Returns (settled, row, retire_blocked). The rules are the ones the stop
+    already used; nothing here calls a run stopped on its own.
+    """
+    reconciled = False
+    stopped_row: dict[str, object] | None = None
+    blocked: tuple[str, list[int]] | None = None
+    try:
+        snapshot = await runtime.lifecycle_status()
+    except Exception:
+        return reconciled, stopped_row, blocked
+    try:
+        stopped_row = _exact_run(snapshot, run_id)
+    except DayzTestToolError as exc:
+        # fb-20260918-165857-744a / fb-20261116-020242-8bed: a reaped/missing
+        # row after the worker already tried to stop or adopt is success, not
+        # a leftover DayZ process.
+        if exc.code == "run_not_found":
+            reconciled = True
+    except Exception:
+        pass
+    else:
+        processes = stopped_row.get("processes")
+        blocked = _retire_blocked_of(stopped_row)
+        # fb-20261212-123521-3b07: a row that still claims RUNNING/RUNNING_IDLE
+        # is still the row the box lists, so an empty process list is not a
+        # finished stop; only a settled row (EXITED, or the UNRECONCILED 744a
+        # case) reconciles. fb-20261223-191218-3477: nor does one a DayZ
+        # nothing accounts for still holds.
+        processes_gone = (
+            stop_failed_reconcile
+            and blocked is None
+            and isinstance(processes, list)
+            and not processes
+            and stopped_row.get("state") != "RUNNING_IDLE"
+            and stopped_row.get("state") != "RUNNING"
+        )
+        if stopped_row.get("state") == "EXITED" or processes_gone:
+            reconciled = True
+    return reconciled, stopped_row, blocked
+
+
 def _h14_caller_session(runtime: _Runtime) -> str | None:
     identity = getattr(runtime, "identity", None)
     if identity is None:
@@ -5345,45 +5419,46 @@ async def execute_dayz_test_stop(
                     and (result_run_id is None or result_run_id == run_id)
                 )
                 if stop_failed_reconcile or not_adoptable_reconcile:
-                    reconciled = False
-                    stopped_row: dict[str, object] | None = None
-                    blocked: tuple[str, list[int]] | None = None
-                    try:
-                        snapshot = await runtime.lifecycle_status()
-                    except Exception:
-                        pass
-                    else:
-                        try:
-                            stopped_row = _exact_run(snapshot, run_id)
-                        except DayzTestToolError as exc:
-                            # fb-20260918-165857-744a / fb-20261116-020242-8bed:
-                            # a reaped/missing row after the worker already
-                            # tried to stop or adopt is success, not a leftover
-                            # DayZ process.
-                            if exc.code == "run_not_found":
-                                reconciled = True
-                        except Exception:
-                            pass
-                        else:
-                            processes = stopped_row.get("processes")
-                            blocked = _retire_blocked_of(stopped_row)
-                            # fb-20261212-123521-3b07: a row that still claims
-                            # RUNNING/RUNNING_IDLE is still the row the box
-                            # lists, so an empty process list is not a finished
-                            # stop; only a settled row (EXITED, or the
-                            # UNRECONCILED 744a case) reconciles.
-                            # fb-20261223-191218-3477: nor does one a DayZ
-                            # nothing accounts for still holds.
-                            processes_gone = (
-                                stop_failed_reconcile
-                                and blocked is None
-                                and isinstance(processes, list)
-                                and not processes
-                                and stopped_row.get("state") != "RUNNING_IDLE"
-                                and stopped_row.get("state") != "RUNNING"
+                    reconciled, stopped_row, blocked = await _stop_row_settled(
+                        runtime, run_id, stop_failed_reconcile
+                    )
+                    # The order to end was already sent. While the row still
+                    # names processes, read it again every poll until it
+                    # settles by the same rules, bounded.
+                    timed_out = False
+                    if (
+                        stop_failed_reconcile
+                        and not reconciled
+                        and blocked is None
+                        and _row_names_processes(stopped_row)
+                    ):
+                        started_s = _stop_settle_clock()
+                        deadline = started_s + _STOP_SETTLE_MAX_S
+                        while True:
+                            remaining = deadline - _stop_settle_clock()
+                            if remaining <= 0.0:
+                                timed_out = True
+                                break
+                            await _stop_settle_sleep(
+                                min(_STOP_SETTLE_POLL_S, remaining)
                             )
-                            if stopped_row.get("state") == "EXITED" or processes_gone:
-                                reconciled = True
+                            if progress_cb is not None:
+                                waited = _stop_settle_clock() - started_s
+                                await progress_cb(
+                                    "stopping",
+                                    f"waiting for the run to end itself "
+                                    f"({waited:.0f} s of {_STOP_SETTLE_MAX_S:.0f} s)",
+                                )
+                            reconciled, stopped_row, blocked = await _stop_row_settled(
+                                runtime, run_id, stop_failed_reconcile
+                            )
+                            if reconciled:
+                                break
+                            if blocked is not None or (
+                                stopped_row is not None
+                                and not _row_names_processes(stopped_row)
+                            ):
+                                break
                     if reconciled:
                         result.update(
                             status="succeeded",
@@ -5399,6 +5474,8 @@ async def execute_dayz_test_stop(
                             reason, pids = blocked
                             result["reason"] = reason
                             result["remediation"] = _retire_blocked_remediation(pids)
+                        elif timed_out:
+                            result["remediation"] = _STOP_SETTLE_REMEDIATION
             # 2edd-2: dayz_test_stop always drives the kill path today. Surface
             # that on the MCP envelope so "succeeded" is not read as "exit
             # metrics were collected" (Leaked lines, Destroying game, etc.).
