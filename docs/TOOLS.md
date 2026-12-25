@@ -45,15 +45,15 @@ pump messages for tens of seconds. A peer that polls, a role the run never
 started, a run in `STARTING` or `STOPPING`, and a state that cannot be read
 leave the answer as before; with `remote_server` only the client is looked at.
 
-`ready.reason` then reads `server_process_stuck`, `server_process_gone`,
-`client_process_stuck` or `client_process_gone` in place of
-`binding_not_ready`, `server_poll_stale` or `client_not_polling`. `wait_for`
-never retries those four: a `players_*` or `entity_state` wait ends at its
-first probe and its error carries the window's text and the `hint` after the
-reason. `session_status` names on the row of a run, in `box.runs[].dead_roles`
-(only when it is not empty), the roles whose registered process is gone.
-Nothing is closed by itself: a managed run is still stopped with
-`dayz_test_stop(run_id=...)`.
+`ready.reason` reads `server_process_stuck`, `server_process_gone`,
+`client_process_stuck` or `client_process_gone` for `binding_not_ready`,
+`server_poll_stale` or `client_not_polling`. `wait_for` on `players_at_least`,
+`players_at_most` or `entity_state` reads the server: only
+`server_process_stuck` and `server_process_gone` end it at its first probe
+(window text and `hint`); a dead client shows in `bridge_status`.
+`session_status` names in `box.runs[].dead_roles` (only when not empty) the
+roles whose process is gone. Nothing is closed by itself: stop a managed run
+with `dayz_test_stop(run_id=...)`.
 
 **Godmode is off by default** (SUPUESTO D1, option a, not confirmed). Players
 take vanilla damage in every run that loads DayZ_MCP, unless the run is a
