@@ -59,6 +59,14 @@ def _base_python() -> str:
     return getattr(sys, "_base_executable", "") or sys.executable
 
 
+def _running(pid: int) -> bool:
+    """False as soon as the process ends, also between two looks at it."""
+    try:
+        return psutil.Process(pid).is_running()
+    except psutil.NoSuchProcess:
+        return False
+
+
 def _b16(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
 
@@ -1022,7 +1030,7 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.4)
         self.assertLess(elapsed, 10.0)
         [worker] = self._observations("worker")
-        self.assertFalse(psutil.pid_exists(worker["pid"]) and psutil.Process(worker["pid"]).is_running())
+        self.assertFalse(_running(worker["pid"]))
         self.assert_no_leftovers()
 
     def test_a_cancelled_coroutine_waits_for_the_cleanup(self) -> None:
@@ -1052,7 +1060,7 @@ class WindowsRelayTest(unittest.TestCase):
 
             asyncio.run(asyncio.wait_for(scenario(), 30.0))
         [worker] = self._observations("worker")
-        self.assertFalse(psutil.pid_exists(worker["pid"]) and psutil.Process(worker["pid"]).is_running())
+        self.assertFalse(_running(worker["pid"]))
         self.assert_no_leftovers()
 
     # ------------------------------------------------------------ worker failures
@@ -1220,7 +1228,7 @@ class WindowsRelayTest(unittest.TestCase):
         responses = self._responses()
         self.assertEqual(json.loads(responses[0]), {"error": "broker_child_failed", "ok": False})
         [child] = self._observations("lifecycle")
-        self.assertFalse(psutil.pid_exists(child["pid"]) and psutil.Process(child["pid"]).is_running())
+        self.assertFalse(_running(child["pid"]))
         self.assert_no_leftovers()
 
     # ------------------------------------------------------------ AddonBuilder
@@ -2136,9 +2144,7 @@ class WindowsRelayTest(unittest.TestCase):
             next(iter(self.build_temp.glob("grandchild-*.json"))).read_text(encoding="utf-8")
         )
         for pid in (started["pid"], grandchild["pid"]):
-            self.assertFalse(
-                psutil.pid_exists(pid) and psutil.Process(pid).is_running(), pid
-            )
+            self.assertFalse(_running(pid), pid)
         self.assert_no_leftovers()
 
     def test_build_lock_byte1_is_held_during_the_build_and_free_afterwards(self) -> None:
@@ -2296,11 +2302,7 @@ class WindowsRelayTest(unittest.TestCase):
             deadline = time.monotonic() + 10.0
             alive: list[int] = []
             while time.monotonic() < deadline:
-                alive = [
-                    pid
-                    for pid in pids.values()
-                    if psutil.pid_exists(pid) and psutil.Process(pid).is_running()
-                ]
+                alive = [pid for pid in pids.values() if _running(pid)]
                 if not alive:
                     break
                 time.sleep(0.05)
