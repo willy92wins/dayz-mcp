@@ -1139,6 +1139,30 @@ _PYTHON_LAUNCHER_INSTALL_REMEDY = (
     "run dayz-mcp setup --json again from a normal Windows terminal "
     "(cmd.exe or PowerShell)"
 )
+# A launcher failure whose folder this Windows user cannot open carries the
+# folder after this prefix (build_native_launcher._file_details).
+_LAUNCHER_IDENTITY_OPEN_FAILED = "identity_open_failed:"
+_PYTHON_LAUNCHER_DETAIL_MAX = 300
+
+
+def _python_launcher_install_detail(error: BaseException) -> str:
+    """The first line of an installer failure, short enough for the report."""
+    lines = str(error).splitlines()
+    return lines[0][:_PYTHON_LAUNCHER_DETAIL_MAX] if lines else ""
+
+
+def _python_launcher_install_remedy(detail: str) -> str:
+    if detail.startswith(_LAUNCHER_IDENTITY_OPEN_FAILED):
+        folder = detail[len(_LAUNCHER_IDENTITY_OPEN_FAILED):].strip()
+        if folder:
+            return (
+                f"this Windows user cannot open the folder {folder}: give that "
+                "user permission on it or remove it, then run dayz-mcp setup "
+                "--json again"
+            )
+    return _PYTHON_LAUNCHER_INSTALL_REMEDY
+
+
 _PYTHON_LAUNCHER_BUNDLE_IN_USE_REMEDY = (
     "a program has a file of the installed launcher bundle open; close the "
     "running games (dayz_test_stop) and the MCP clients that use it, then "
@@ -4358,6 +4382,7 @@ def _python_launcher_dayz_test_run_report(
                 policy_missing_folder = (str(folder[0]), str(folder[1]))
     install_result: object = None
     install_error: str | None = None
+    install_detail: str | None = None
     if (
         launcher_served
         and policy_missing_error is None
@@ -4373,6 +4398,7 @@ def _python_launcher_dayz_test_run_report(
                 install_error = _PYTHON_LAUNCHER_BUNDLE_IN_USE
             else:
                 install_error = _PYTHON_LAUNCHER_INSTALL_ERROR
+                install_detail = _python_launcher_install_detail(error)
     # The policy report and the install ran since the first deadline: the
     # launcher probe gets a fresh probe_timeout_s budget of its own.
     launcher_value: object = None
@@ -4407,6 +4433,8 @@ def _python_launcher_dayz_test_run_report(
         "ok": launcher_ok,
         "projects": projects,
     }
+    if install_error == _PYTHON_LAUNCHER_INSTALL_ERROR and install_detail is not None:
+        launcher_entry["detail"] = install_detail
     if not launcher_ok:
         if policy_missing_game is not None:
             launcher_entry["error"] = _PYTHON_LAUNCHER_GAME_MISSING
@@ -4430,7 +4458,7 @@ def _python_launcher_dayz_test_run_report(
             launcher_entry["remedy"] = (
                 _PYTHON_LAUNCHER_BUNDLE_IN_USE_REMEDY
                 if install_error == _PYTHON_LAUNCHER_BUNDLE_IN_USE
-                else _PYTHON_LAUNCHER_INSTALL_REMEDY
+                else _python_launcher_install_remedy(install_detail or "")
             )
         elif launcher_error is not None:
             launcher_entry["error"] = launcher_error

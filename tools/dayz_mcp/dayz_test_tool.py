@@ -208,7 +208,8 @@ _PATH_AUTHORITY_SETUP_REMEDY = "run dayz-mcp setup --json again, then repeat the
 def _sealed_root_state(root: "request_path_authority.SealedPathRoot") -> str | None:
     """None when the sealed folder's path and identity still match the disk.
 
-    "missing" when nothing is there, "changed" when something else is: a new
+    "missing" when nothing is there, "unreadable" when it is there and this
+    Windows user cannot open it, "changed" when something else is: a new
     folder in the same place (a fresh clone) has another identity.
     """
     path = getattr(root, "path", None)
@@ -217,16 +218,32 @@ def _sealed_root_state(root: "request_path_authority.SealedPathRoot") -> str | N
     try:
         opened = request_path_authority._open_sealed_root(root)
     except (ValueError, OSError):
-        return "missing" if not os.path.lexists(path) else "changed"
+        if not os.path.lexists(path):
+            return "missing"
+        if not _folder_can_be_opened(path):
+            return "unreadable"
+        return "changed"
     for item in opened:
         item.close()
     return None
 
 
+def _folder_can_be_opened(path: str) -> bool:
+    """Whether this user may open the folder at ``path``."""
+    try:
+        with os.scandir(path):
+            return True
+    except PermissionError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _bad_mod_authority_remedy(
     sealed_policies: object, mod: str, dev_root: str
 ) -> str | None:
-    """Which project folder setup saw is gone or made again, for the Python launcher.
+    """Which project folder setup saw is gone or cannot be used, for the Python launcher.
 
     None with a compiled launcher, with another cause, or when every sealed
     folder of the project still matches the disk.
@@ -259,7 +276,11 @@ def _bad_mod_authority_remedy(
         reason = (
             "is not there any more"
             if state == "missing"
-            else "is not the one setup saw (it was moved, or made again)"
+            else (
+                "cannot be opened by this Windows user"
+                if state == "unreadable"
+                else "is not the one setup saw (it was moved, or made again)"
+            )
         )
         return (
             f'bad_mod_authority: the folder "{root.path}" of the project "{mod}" '

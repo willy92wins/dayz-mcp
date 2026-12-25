@@ -3105,7 +3105,48 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertIsInstance(launcher["remedy"], str)
         self.assertIn("dayz-mcp setup --json", launcher["remedy"])
         self.assertIn(launcher["remedy"], obj["next_steps"])
+        self.assertEqual(launcher["detail"], "bundle could not be written")
         self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_an_identity_open_failure_reports_its_detail_and_names_the_folder(
+        self,
+    ) -> None:
+        self.install_prerequisites()
+        folder = (
+            "C:\\Users\\someone\\AppData\\Local\\..\\..\\..\\..\\DayZ_MCP"
+            "\\projects\\MyFirstMod"
+        )
+        self.install_error = ValueError(
+            f"identity_open_failed:{folder}\nsecond line of the error"
+        )
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        launcher = obj["launcher"]
+        self.assertEqual(launcher["error"], "python_launcher_install_failed")
+        self.assertEqual(launcher["detail"], f"identity_open_failed:{folder}")
+        remedy = launcher["remedy"]
+        self.assertIn(folder, remedy)
+        self.assertIn("cannot open", remedy)
+        self.assertIn("dayz-mcp setup --json again", remedy)
+        self.assertIn(remedy, obj["next_steps"])
+        self.assertEqual(len(self.install_calls), 1)
+
+    @slow_test
+    def test_a_long_installer_message_is_cut_to_its_first_line_and_300_chars(
+        self,
+    ) -> None:
+        self.install_prerequisites()
+        self.install_error = ValueError("x" * 500 + "\nTraceback (most recent call last)")
+        code, payload, _text = self.run_setup([])
+        self.assertEqual(code, 0, payload)
+        launcher = payload["dayz_test_run"]["launcher"]
+        self.assertEqual(launcher["error"], "python_launcher_install_failed")
+        self.assertEqual(launcher["detail"], "x" * 300)
+        self.assertEqual(
+            launcher["remedy"], setup_cmd._PYTHON_LAUNCHER_INSTALL_REMEDY
+        )
 
     @slow_test
     def test_a_busy_installed_bundle_names_its_own_error_and_remedy(self) -> None:
@@ -3124,6 +3165,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(launcher["kind"], "python")
         self.assertFalse(launcher["ok"])
         self.assertEqual(launcher["error"], "python_launcher_bundle_in_use")
+        self.assertNotIn("detail", launcher)
         remedy = launcher["remedy"]
         self.assertIsInstance(remedy, str)
         self.assertIn("dayz_test_stop", remedy)
