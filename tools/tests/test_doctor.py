@@ -291,6 +291,49 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(payload["summary"], {"fail": 0, "warn": 0})
         self.assertEqual(self.codes(payload), ["DAEMON_STATUS_OK"])
 
+    def test_named_instance_keeps_the_setup_remedy_flag_in_cli_not_pinned(self) -> None:
+        from dayz_mcp.instance_context import (
+            bind_instance_context,
+            reset_instance_context_for_tests,
+        )
+
+        self.addCleanup(reset_instance_context_for_tests)
+        bind_instance_context("demo", replace=True)
+        payload, exit_code = self.execute(installed=True, claude_config=None)
+        self.assertEqual(exit_code, 1)
+        finding = next(
+            item for item in payload["findings"] if item["code"] == "CLI_NOT_PINNED"
+        )
+        self.assertEqual(
+            finding["remedy"], "dayz-mcp setup --json --instance demo"
+        )
+
+    def test_named_instance_keeps_the_setup_remedy_flag_in_authority_findings(
+        self,
+    ) -> None:
+        from dayz_mcp.instance_context import (
+            bind_instance_context,
+            reset_instance_context_for_tests,
+        )
+
+        self.addCleanup(reset_instance_context_for_tests)
+        bind_instance_context("demo", replace=True)
+        with patch.object(
+            host_config,
+            "read_daemon_authority",
+            side_effect=host_config.HostConfigError("daemon_authority_invalid"),
+        ):
+            payload, exit_code = self.execute()
+        self.assertEqual(exit_code, 1)
+        finding = next(
+            item
+            for item in payload["findings"]
+            if item["code"] == "DAEMON_AUTHORITY_INVALID"
+        )
+        self.assertEqual(
+            finding["remedy"], "dayz-mcp setup --json --instance demo"
+        )
+
     def test_fb_0e4c_coordination_or_credential_finding_omits_status_ok(
         self,
     ) -> None:
@@ -2476,4 +2519,21 @@ class ClientStartRefusedDoctorTest(unittest.TestCase):
                 ],
                 "summary": {"fail": 1, "warn": 0},
             },
+        )
+
+    def test_a_named_instance_remedy_carries_its_instance_flag(self) -> None:
+        from dayz_mcp.instance_context import (
+            bind_instance_context,
+            reset_instance_context_for_tests,
+        )
+
+        self.addCleanup(reset_instance_context_for_tests)
+        bind_instance_context("demo", replace=True)
+        self._write_claude(self._entry("claude", env={"X": "1"}))
+        self._write_codex(self._entry("codex"))
+        payload, exit_code = self.execute()
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            self._refused(payload)["remedy"],
+            "dayz-mcp setup --json --instance demo",
         )

@@ -19,7 +19,11 @@ from dayz_mcp import accredited_daemon_transport as transport
 from dayz_mcp import daemon_policy, host_config, orphan_guard
 from dayz_mcp import pinned_keyfile
 from dayz_mcp.daemon_policy import AccreditedDaemonPolicy
-from dayz_mcp.instance_context import host_config_code
+from dayz_mcp.instance_context import (
+    command_instance_selector,
+    current_instance_token,
+    host_config_code,
+)
 from dayz_mcp.knowledge_pack import (
     default_manifest_path,
     install_command,
@@ -121,6 +125,11 @@ DIAGNOSTIC_CHECKS = frozenset(
         "summary",
     }
 )
+_SETUP_COMMAND = "dayz-mcp setup --json"
+
+
+def _setup_remedy() -> str:
+    return _SETUP_COMMAND + command_instance_selector(current_instance_token())
 
 
 CommandSource = Callable[[], tuple[int, str]]
@@ -1680,7 +1689,7 @@ def _registration_elsewhere_payload(
                     "REGISTRATION_POINTS_ELSEWHERE",
                     platform=platform,
                     command=command,
-                    remedy="dayz-mcp setup --json",
+                    remedy=_setup_remedy(),
                 )
             )
     if not findings:
@@ -1701,7 +1710,7 @@ def _check_daemon_authority(
     Absence is the historical (legacy) mode and adds no finding; a record that
     exists but is invalid or not met is a FAIL finding with a remedy.
     """
-    remedy = "dayz-mcp setup --json"
+    remedy = _setup_remedy()
     server_name = host_config.registration_name_for_state_root(
         sources.runtime_paths.root.name
     ) or "dayz-mcp"
@@ -1821,7 +1830,7 @@ def _diagnose(
                 _finding(
                     "CLI_NOT_PINNED",
                     platform=platform,
-                    remedy="dayz-mcp setup --json",
+                    remedy=_setup_remedy(),
                 )
             )
             continue
@@ -1875,7 +1884,7 @@ def _diagnose(
                 _finding(
                     "CLIENT_START_REFUSED",
                     reason=host_config_code(str(error)) or "host_config_error",
-                    remedy="dayz-mcp setup --json",
+                    remedy=_setup_remedy(),
                 )
             )
     step[0] = "listeners"
@@ -2258,7 +2267,7 @@ def main(argv: list[str] | None = None) -> int:
                             _finding(
                                 "CLIENT_START_REFUSED",
                                 reason=code,
-                                remedy="dayz-mcp setup --json",
+                                remedy=_setup_remedy(),
                             )
                         ]
                     ),

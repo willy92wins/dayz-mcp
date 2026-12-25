@@ -1283,13 +1283,15 @@ class DoctorInstalledMainTest(unittest.TestCase):
         )
 
     @staticmethod
-    def elsewhere(platform: str, command: str) -> dict[str, object]:
+    def elsewhere(
+        platform: str, command: str, remedy: str = SETUP_REMEDY
+    ) -> dict[str, object]:
         return {
             "code": "REGISTRATION_POINTS_ELSEWHERE",
             "severity": "FAIL",
             "platform": platform,
             "command": command,
-            "remedy": SETUP_REMEDY,
+            "remedy": remedy,
         }
 
     @staticmethod
@@ -1451,14 +1453,15 @@ class DoctorInstalledMainTest(unittest.TestCase):
         command = str(self.other_python)
         entries = {"dayz-mcp": sys.executable, "dayz-mcp-x": command}
         self.write_client_files(entries, entries)
+        remedy = SETUP_REMEDY + " --instance x"
         self.assert_exact(
             self.run_doctor(["--instance", "x"]),
             1,
             {
                 "ok": False,
                 "findings": [
-                    self.elsewhere("claude", command),
-                    self.elsewhere("codex", command),
+                    self.elsewhere("claude", command, remedy),
+                    self.elsewhere("codex", command, remedy),
                 ],
                 "summary": {"fail": 2, "warn": 0},
             },
