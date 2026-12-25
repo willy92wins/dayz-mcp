@@ -6,7 +6,7 @@ From tools/, as a file and not with -m:
 
 Job <i> of <N> runs shards i, i + N, i + 2N... (<processes> of them) of the
 N * <processes> shards of tests/_shard.py, so jobs 1 to N together run every
-shard once. `1/1 8` is the whole suite on one machine.
+shard once. `1/1 4` is the whole suite on one machine, in four processes.
 
 This file must not import the tests package, and -m would. Importing it points
 LOCALAPPDATA and DAYZ_MCP_SHARED_ROOT at a folder of the importing process

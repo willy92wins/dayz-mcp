@@ -427,7 +427,7 @@ when one of them takes 1 s or more. The tier is a subset, not a verdict: CI
 runs the whole suite on every pull request, as four jobs per interpreter,
 each with three shards at the same time
 (`python -B tests/_shards_at_once.py <i>/4 3` from `tools/`), and that run is
-the one that has to pass. `1/1 8` runs the whole suite on one machine in eight
+the one that has to pass. `1/1 4` runs the whole suite on one machine, in four
 processes.
 
 ```powershell
