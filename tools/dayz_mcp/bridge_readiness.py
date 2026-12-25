@@ -261,10 +261,18 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
     c_bind = client.get("binding_state")
     s_block = _FENCE_BLOCK_READY.get(s_bind)
     c_block = _FENCE_BLOCK_READY.get(c_bind)
-    if s_block:
-        return _not_ready_with_process(status, "server", s_block)
-    if c_block:
-        return _not_ready_with_process(status, "client", c_block)
+    block = s_block or c_block
+    if block:
+        if block == "binding_not_ready":
+            # A starting peer hides nothing: the same rule as the BOUND peer
+            # with no poll below, the server's process first, then the client's.
+            reason = _reason_with_process(status, "server", "binding_not_ready")
+            if reason == "binding_not_ready":
+                reason = _reason_with_process(status, "client", "binding_not_ready")
+            return {"ready": False, "reason": reason}
+        return _not_ready_with_process(
+            status, "server" if s_block else "client", block
+        )
     if s_bind == "LEGACY_UNBOUND" and s_age is not None:
         return {"ready": False, "reason": "legacy_unbound"}
     if c_bind == "LEGACY_UNBOUND" and c_age is not None:

@@ -645,6 +645,74 @@ class ClientProcessTest(ProcessStateFixture):
         )
 
 
+class StartingPeerProcessTest(ProcessStateFixture):
+    """A binding in STARTING does not hide the other peer's process reason."""
+
+    def _pair(self) -> None:
+        self.add_run(
+            [self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")]
+        )
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID)
+
+    def test_a_gone_client_is_named_while_the_server_binding_is_starting(self) -> None:
+        self._pair()
+        self.alive_process(CLIENT_PID, alive=False)
+        payload = self.status_payload(
+            server_peer={**NOT_POLLED, "binding_state": "STARTING"},
+            client_peer=NOT_POLLED,
+        )
+        self.assertEqual(payload["client_peer"]["process"]["state"], "gone")
+        self.assertNotIn("process", payload["server_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_gone"},
+        )
+
+    def test_a_stuck_server_is_named_while_the_client_binding_is_starting(self) -> None:
+        self._pair()
+        self.fake.add_dialog(SERVER_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload(
+            server_peer=NOT_POLLED,
+            client_peer={**NOT_POLLED, "binding_state": "STARTING"},
+        )
+        self.assertEqual(payload["server_peer"]["process"]["state"], "stuck")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_stuck"},
+        )
+
+    def test_a_gone_server_goes_before_a_stuck_client_while_the_client_is_starting(
+        self,
+    ) -> None:
+        self._pair()
+        self.alive_process(SERVER_PID, alive=False)
+        self.fake.add_dialog(CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload(
+            server_peer=NOT_POLLED,
+            client_peer={**NOT_POLLED, "binding_state": "STARTING"},
+        )
+        self.assertEqual(payload["server_peer"]["process"]["state"], "gone")
+        self.assertEqual(payload["client_peer"]["process"]["state"], "stuck")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_gone"},
+        )
+
+    def test_another_block_reason_is_not_replaced(self) -> None:
+        self._pair()
+        self.alive_process(CLIENT_PID, alive=False)
+        payload = self.status_payload(
+            server_peer={**NOT_POLLED, "binding_state": "RETIRED"},
+            client_peer=NOT_POLLED,
+        )
+        self.assertEqual(payload["client_peer"]["process"]["state"], "gone")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_retired"},
+        )
+
+
 class DuplicateRoleRecordTest(ProcessStateFixture):
     """A replaced role keeps two records; only the live one is the role."""
 
