@@ -2432,42 +2432,36 @@ def _update_policy_mod_folders(
                 project["mod_roots"] = new_mod_roots
                 changed = True
         elif unknown_old:
+            # default_base_mods stays: the bridge there would stop the default
+            # extra_mods from naming it, and every run would miss the bridge.
             project["mod_roots"] = [
                 *mod_roots,
                 {"path": item_text, "allow_root_junction": False},
             ]
             changed = True
         base_mods = project.get("default_base_mods")
-        if isinstance(base_mods, list):
-            if old_folder is not None:
-                new_base: list[object] = []
-                changed_base = False
-                new_present = any(
-                    isinstance(value, str) and _path_is_same_text(value, item_text)
-                    for value in base_mods
-                )
-                for value in base_mods:
-                    if (
-                        isinstance(value, str)
-                        and ntpath.isabs(value)
-                        and _path_is_same_text(value, old_folder)
-                    ):
-                        changed_base = True
-                        if new_present:
-                            continue
-                        new_base.append(item_text)
-                    else:
-                        new_base.append(value)
-                if changed_base:
-                    project["default_base_mods"] = new_base
-                    changed = True
-            elif unknown_old:
-                if not any(
-                    isinstance(value, str) and _path_is_same_text(value, item_text)
-                    for value in base_mods
+        if old_folder is not None and isinstance(base_mods, list):
+            new_base: list[object] = []
+            changed_base = False
+            new_present = any(
+                isinstance(value, str) and _path_is_same_text(value, item_text)
+                for value in base_mods
+            )
+            for value in base_mods:
+                if (
+                    isinstance(value, str)
+                    and ntpath.isabs(value)
+                    and _path_is_same_text(value, old_folder)
                 ):
-                    project["default_base_mods"] = [*base_mods, item_text]
-                    changed = True
+                    changed_base = True
+                    if new_present:
+                        continue
+                    new_base.append(item_text)
+                else:
+                    new_base.append(value)
+            if changed_base:
+                project["default_base_mods"] = new_base
+                changed = True
     return changed, had_managed
 
 

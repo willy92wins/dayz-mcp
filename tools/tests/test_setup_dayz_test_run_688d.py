@@ -3526,6 +3526,35 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertTrue(obj["ready"])
 
     @slow_test
+    def test_an_unknown_old_root_does_not_turn_the_bridge_into_a_base_mod(self) -> None:
+        # default_base_mods is empty in a policy that setup wrote. The bridge
+        # there would keep @DayZ_MCP out of the default extra_mods, and every
+        # run would answer bridge_mod_missing.
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        item_b = self.copy_item("ItemB")
+        gone = [self.base / "GoneRootOne", self.base / "GoneRootTwo"]
+
+        def change(document: dict[str, object]) -> None:
+            project = document["projects"][0]
+            project["mod_roots"] = [
+                project["mod_roots"][0],
+                *({"path": str(path), "allow_root_junction": False} for path in gone),
+            ]
+
+        self.edit_policy(change)
+        _mods_dir, bridge = self.bridge_paths()
+        os.rmdir(str(bridge))
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["dayz_test_run"]["policy"]["state"], "updated")
+        project = self.policy_document()["projects"][0]
+        self.assertIn(str(item_b), [entry["path"] for entry in project["mod_roots"]])
+        self.assertEqual(project["default_base_mods"], [])
+        self.assert_link_to(bridge, item_b)
+
+    @slow_test
     def test_an_unknown_old_root_adds_the_new_root_and_keeps_the_others(self) -> None:
         self.install_prerequisites()
         code, first, _text = self.run_setup(self.policy_args())
@@ -3573,7 +3602,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         )
         self.assertEqual(
             project["default_base_mods"],
-            [str(first_root), str(second_root), str(item_b)],
+            [str(first_root), str(second_root)],
         )
         self.assertEqual(self.plain_tree(first_root), before_first)
         self.assertEqual(self.plain_tree(second_root), before_second)
