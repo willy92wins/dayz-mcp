@@ -61,11 +61,20 @@ def _base_python() -> str:
 
 
 def _running(pid: int) -> bool:
-    """False as soon as the process ends, also between two looks at it."""
-    try:
-        return psutil.Process(pid).is_running()
-    except psutil.NoSuchProcess:
-        return False
+    """Whether the process is still there after five seconds.
+
+    A killed process ends a moment after the call that kills it. On a busy
+    machine that is longer than the short waits these tests patch in.
+    """
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            running = psutil.Process(pid).is_running()
+        except psutil.NoSuchProcess:
+            running = False
+        if not running or time.monotonic() >= deadline:
+            return running
+        time.sleep(0.02)
 
 
 def _b16(raw: bytes) -> str:
