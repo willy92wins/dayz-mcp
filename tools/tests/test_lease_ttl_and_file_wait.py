@@ -520,9 +520,11 @@ class SupervisorTtlTest(unittest.TestCase):
             workers.append(item)
             return item
 
+        out_stream = open(os.devnull, "wb")
+        self.addCleanup(out_stream.close)
         supervisor = mcp_supervisor.Supervisor(
             spawn=spawn,
-            out_stream=open(os.devnull, "wb"),
+            out_stream=out_stream,
             log=lambda _line: None,
             lease_status_timeout_s=1.0,
         )
@@ -1268,8 +1270,10 @@ class Round3SupervisorTest(unittest.TestCase):
             workers.append(item)
             return item
 
+        out_stream = open(os.devnull, "wb")
+        self.addCleanup(out_stream.close)
         supervisor = mcp_supervisor.Supervisor(
-            spawn=spawn, out_stream=open(os.devnull, "wb"), log=lambda _line: None,
+            spawn=spawn, out_stream=out_stream, log=lambda _line: None,
             lease_status_timeout_s=0.05,
         )
         supervisor.start_worker()
@@ -1356,8 +1360,10 @@ class Round3SupervisorTest(unittest.TestCase):
             workers.append(item)
             return item
 
+        out_stream = open(os.devnull, "wb")
+        self.addCleanup(out_stream.close)
         supervisor = mcp_supervisor.Supervisor(
-            spawn=spawn, out_stream=open(os.devnull, "wb"), log=lambda _line: None,
+            spawn=spawn, out_stream=out_stream, log=lambda _line: None,
             lease_status_timeout_s=0.05,
         )
         supervisor.start_worker()
@@ -1520,8 +1526,10 @@ class Round3SupervisorTest(unittest.TestCase):
         self.assertGreaterEqual(state["status_calls"], 1)
 
     def test_f13_local_pack_keeps_observer(self) -> None:
+        log_sink = open(os.devnull, "w")
+        self.addCleanup(log_sink.close)
         app, _runtime = build_app(ServerConfig(
-            key="k", port=0, log_sink=open(os.devnull, "w"),
+            key="k", port=0, log_sink=log_sink,
             auto_spawn_daemon=False, tool_pack="local8b",
         ))
         outcome = asyncio.run(_protocol(app, LEASE_TTL_OBSERVE_TOOL, {}))

@@ -22,6 +22,30 @@ from dayz_mcp import entry, host_config, launcher_registry, setup_cmd
 from dayz_mcp.server_cli import InstanceSelectionError, reset_instance_context_for_tests
 from tests.pe_helpers import write_fake_x64_pe
 
+# setUp patches install_mcp.register_transaction with a recorder; the tests of
+# the embedded rewrite restore this real transaction to exercise the guard.
+_REAL_REGISTER_TRANSACTION = install_mcp.register_transaction
+
+
+class _FakeRegistrationProvider:
+    """In-memory stand-in for install_mcp.CliRegistrationProvider."""
+
+    def __init__(self, initial: dict[str, object], *args: object, **kwargs: object) -> None:
+        self.states = dict(initial)
+        self.events: list[tuple[str, str]] = []
+
+    def get(self, role: str) -> object:
+        self.events.append(("get", role))
+        return self.states.get(role)
+
+    def remove(self, role: str) -> None:
+        self.events.append(("remove", role))
+        self.states.pop(role, None)
+
+    def add(self, role: str, spec: object) -> None:
+        self.events.append(("add", role))
+        self.states[role] = spec
+
 
 def _completed(returncode: int, stdout: str, stderr: str) -> SimpleNamespace:
     return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
@@ -378,6 +402,8 @@ class SetupCmdTest(unittest.TestCase):
         self.assertEqual(manifest.entries["CLAUDE"].path, self.claude_exe.resolve())
         self.assertEqual(manifest.entries["CODEX"].path, self.codex_exe.resolve())
         self.assertEqual(len(self.register_calls), 1)
+        # setup never asks to drop options. It declares as its own only the two
+        # modes that --client replaces (the embedded-rewrite tests below).
         self.assertEqual(
             self.register_calls[0]["kwargs"],
             {
@@ -386,6 +412,7 @@ class SetupCmdTest(unittest.TestCase):
                     self.home / ".claude.json",
                     self.home / ".codex" / "config.toml",
                 ),
+                "managed_options": frozenset({"--embedded", "--daemon"}),
             },
         )
         desired = self.register_calls[0]["desired"]
@@ -418,6 +445,118 @@ class SetupCmdTest(unittest.TestCase):
             },
         )
         self.assertEqual(self.venv_snapshot(), before)
+
+    def _desired_options(self) -> install_mcp.InstallerOptions:
+        return install_mcp.InstallerOptions(
+            port=8765,
+            keyfile=self.state / "dayz_mcp.key",
+            server_profiles=self.state / "profiles" / "server",
+            client_profiles=self.state / "profiles" / "client",
+            mission_path=None,
+            expected_game_version="",
+            idle_timeout_seconds=1800.0,
+            allow_legacy=False,
+            register=True,
+            pin_clis=False,
+            claude_exe=None,
+            codex_exe=None,
+            tools_root=Path(install_mcp.__file__).resolve().parent,
+            skip_knowledge_pack=True,
+            instance_token=None,
+            clients=("claude", "codex"),
+            daemon_authority=True,
+        )
+
+    def _previous_registration(
+        self, client_flag: str, *, extra: tuple[str, ...] = ()
+    ) -> dict[str, object]:
+        options = self._desired_options()
+        states: dict[str, object] = {}
+        for role, platform in (("CLAUDE", "claude"), ("CODEX", "codex")):
+            arguments = [
+                "--embedded" if argument == "--client" and client_flag == "--embedded"
+                else "--daemon" if argument == "--client" and client_flag == "--daemon"
+                else argument
+                for argument in install_mcp.build_client_args(options, platform)
+            ]
+            arguments.extend(extra)
+            states[role] = install_mcp.RegistrationSpec(
+                self.venv_python, tuple(arguments)
+            )
+        return states
+
+    def _run_setup_with_real_registration(
+        self, previous: dict[str, object]
+    ) -> tuple[int, dict[str, object], _FakeRegistrationProvider]:
+        provider = _FakeRegistrationProvider(previous)
+        with (
+            mock.patch.object(
+                install_mcp, "register_transaction", _REAL_REGISTER_TRANSACTION
+            ),
+            mock.patch.object(
+                install_mcp, "CliRegistrationProvider", lambda *_a, **_k: provider
+            ),
+            mock.patch.object(
+                install_mcp, "apply_host_timeouts", lambda *_a, **_k: {}
+            ),
+        ):
+            code, payload, _text = self.run_setup(self.good_args())
+        return code, payload, provider
+
+    def test_setup_rewrites_an_embedded_registration_to_client(self) -> None:
+        previous = self._previous_registration("--embedded")
+        code, payload, provider = self._run_setup_with_real_registration(previous)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload, self.expected_success())
+        for role in ("CLAUDE", "CODEX"):
+            spec = provider.states[role]
+            assert isinstance(spec, install_mcp.RegistrationSpec)
+            self.assertEqual(spec.command, self.venv_python)
+            self.assertIn("--client", spec.arguments)
+            self.assertNotIn("--embedded", spec.arguments)
+            self.assertNotIn("--daemon", spec.arguments)
+            self.assertIn("--client-platform", spec.arguments)
+
+    def test_setup_rewrites_a_daemon_registration_to_client(self) -> None:
+        previous = self._previous_registration("--daemon")
+        code, payload, provider = self._run_setup_with_real_registration(previous)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload, self.expected_success())
+        for role in ("CLAUDE", "CODEX"):
+            spec = provider.states[role]
+            assert isinstance(spec, install_mcp.RegistrationSpec)
+            self.assertEqual(spec.command, self.venv_python)
+            self.assertIn("--client", spec.arguments)
+            self.assertNotIn("--embedded", spec.arguments)
+            self.assertNotIn("--daemon", spec.arguments)
+
+    def test_setup_still_refuses_to_drop_an_option_of_the_user(self) -> None:
+        previous = self._previous_registration(
+            "--embedded", extra=("--no-progressive-disclosure",)
+        )
+        code, payload, provider = self._run_setup_with_real_registration(previous)
+        self.assertNotEqual(code, 0)
+        self.assertFalse(payload.get("ok"))
+        self.assertEqual(
+            payload["error"]["code"], "registration_would_drop_options"
+        )
+        self.assertEqual(provider.states, previous)
+        self.assertNotIn(("add", "CLAUDE"), provider.events)
+        self.assertNotIn(("add", "CODEX"), provider.events)
+
+    def test_setup_still_refuses_a_foreign_flag_it_does_not_manage(self) -> None:
+        previous = self._previous_registration(
+            "--client", extra=("--exec-audit-path", r"C:\audit")
+        )
+        code, payload, provider = self._run_setup_with_real_registration(previous)
+        self.assertNotEqual(code, 0)
+        self.assertFalse(payload.get("ok"))
+        self.assertEqual(
+            payload["error"]["code"], "registration_would_drop_options"
+        )
+        self.assertEqual(provider.states, previous)
+        self.assertNotIn(("add", "CLAUDE"), provider.events)
+        self.assertNotIn(("add", "CODEX"), provider.events)
 
     def test_phase_two_passes_the_exact_options_to_register_clients(self) -> None:
         seen: dict[str, object] = {}
@@ -454,6 +593,7 @@ class SetupCmdTest(unittest.TestCase):
                 instance_token=None,
                 clients=("claude", "codex"),
                 daemon_authority=True,
+                managed_options=frozenset({"--embedded", "--daemon"}),
             ),
         )
 

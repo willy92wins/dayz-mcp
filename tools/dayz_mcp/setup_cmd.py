@@ -4099,6 +4099,9 @@ def _run_setup(
                 steam_root=steam_root,
                 dayz_root=dayz_root,
             ),
+            # The doctor's CONFIG_EMBEDDED finding sends people to setup, which
+            # replaces both modes with --client. Any other lost option refuses.
+            managed_options=frozenset({"--embedded", "--daemon"}),
         )
         report = install_mcp.register_clients(options, venv_python, runner=runner)
         reported = report.get("clients") if isinstance(report, dict) else None

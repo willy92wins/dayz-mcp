@@ -646,7 +646,7 @@ class DoctorFailedCheckTest(unittest.TestCase):
         )
         self.assertNotIn(str(keyfile), doctor.render_json(payload))
 
-    def test_main_names_the_policy_step_and_a_host_config_code(self) -> None:
+    def test_doctor_answers_client_start_refused_with_its_reason_and_remedy(self) -> None:
         with patch.object(
             doctor.daemon_policy,
             "load_daemon_policy",
