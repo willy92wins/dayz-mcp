@@ -126,7 +126,10 @@ def _command_line():
 
 
 def _write_json(path, value):
-    path.write_bytes(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    # A test polls for these files: it must never see one half written.
+    partial = path.with_suffix(".partial")
+    partial.write_bytes(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    os.replace(partial, path)
 
 
 def _observe(bundle, role, extra=None):
