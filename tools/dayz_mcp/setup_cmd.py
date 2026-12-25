@@ -3914,7 +3914,13 @@ def _execute_launcher_policy_write(
             "missing": ["policy_write"],
         }
     if plan.get("python") is True:
-        bridge_state = _bridge_link_state(mods_dir, item_root)
+        try:
+            bridge_state = _bounded_read(
+                lambda: _bridge_link_state(mods_dir, item_root), probe_timeout_s
+            )
+        except _BoundedReadTimeout as error:
+            return blocked_read(error)
+        assert isinstance(bridge_state, dict)
         bridge = Path(str(bridge_state["path"]))
         if (
             bridge_state["exists"]
@@ -4383,13 +4389,22 @@ def _python_launcher_dayz_test_run_report(
     )
     # A new project's bad input leaves the installed policy in force: the
     # launcher that serves the other projects is the one to report.
-    blocked_on_project = _policy_blocked_on_project_input(policy)
-    launcher_served = policy_installed or blocked_on_project
-    # Only the new project's input is missing: check the bundle without it.
-    launcher_check_mod = None if blocked_on_project else project_mod
     policy_missing_game: str | None = None
     policy_missing_folder: tuple[str, str] | None = None
     policy_missing_error: str | None = None
+    try:
+        blocked_on_project = bool(
+            _bounded_read(
+                lambda: _policy_blocked_on_project_input(policy), probe_timeout_s
+            )
+        )
+    except _BoundedReadTimeout as error:
+        # Unreadable installed policy: it cannot vouch for the new project.
+        blocked_on_project = False
+        policy_missing_error = error.error
+    launcher_served = policy_installed or blocked_on_project
+    # Only the new project's input is missing: check the bundle without it.
+    launcher_check_mod = None if blocked_on_project else project_mod
     if launcher_served:
         policy_deadline = time.monotonic() + max(0.0, probe_timeout_s)
         game, policy_missing_error = _probe_with_deadline(

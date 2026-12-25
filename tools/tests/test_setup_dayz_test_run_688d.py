@@ -3999,6 +3999,81 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(len(self.install_calls), installs)
 
     @slow_test
+    def test_a_hanging_bridge_state_read_in_the_policy_write_is_bounded(self) -> None:
+        self.install_prerequisites()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        real_state = setup_cmd._bridge_link_state
+        calls = {"count": 0}
+
+        def hanging_state(mods_dir: Path, item_root: Path) -> dict[str, object]:
+            calls["count"] += 1
+            if calls["count"] >= 2:
+                release.wait(10)
+            return real_state(mods_dir, item_root)
+
+        started = time.monotonic()
+        with mock.patch.object(
+            setup_cmd, "_bridge_link_state", side_effect=hanging_state
+        ):
+            code, payload, _text = self.run_setup(
+                self.policy_args(), launcher_probe=True, probe_timeout_s=1.0
+            )
+        elapsed = time.monotonic() - started
+        release.set()
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy.get("error"), "probe_timeout")
+        self.assertEqual(policy.get("path"), str(self.policy_path()))
+        self.assertLess(elapsed, 8.0)
+        self.assertGreaterEqual(calls["count"], 2)
+        self.assertFalse(self.policy_path().exists())
+        self.assertFalse(os.path.lexists(str(self.state / "mods")))
+
+    @slow_test
+    def test_a_hanging_project_policy_check_is_bounded_and_reported(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup([])
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        other = self.base / "elsewhere" / "MyFirstMod"
+        other.mkdir(parents=True)
+        installs = len(self.install_calls)
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hanging(policy_path: str) -> bool:
+            release.wait(10)
+            return True
+
+        started = time.monotonic()
+        with mock.patch.object(
+            setup_cmd, "_installed_policy_valid", side_effect=hanging
+        ):
+            code, payload, _text = self.run_setup(
+                self.policy_args("MyFirstMod", other), probe_timeout_s=1.0
+            )
+        elapsed = time.monotonic() - started
+        release.set()
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "blocked")
+        self.assertEqual(obj["policy"]["missing"], ["project_source"])
+        launcher = obj["launcher"]
+        self.assertEqual(launcher["kind"], "python")
+        self.assertFalse(launcher["ok"])
+        self.assertEqual(launcher["error"], "probe_timeout")
+        self.assertEqual(launcher["projects"], [])
+        self.assertTrue(launcher["remedy"].strip())
+        self.assertIn(launcher["remedy"], obj["next_steps"])
+        self.assertLess(elapsed, 8.0)
+        self.assertEqual(len(self.install_calls), installs)
+        self.assertFalse(obj["ready"])
+
+    @slow_test
     def test_deleted_link_with_a_good_policy_is_created(self) -> None:
         self.install_prerequisites()
         code, first, _text = self.run_setup(self.policy_args())
