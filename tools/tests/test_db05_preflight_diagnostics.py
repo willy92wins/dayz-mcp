@@ -86,7 +86,8 @@ class Db05DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
         self.remediate.assert_not_called()
         self.assertGreaterEqual(self.runtime.session_calls, 1)
         self.provider.active_user = 0
-        self.assertEqual(self.runtime.bridge_calls, 0)
+        # The no-desktop probe reads the bridge status once in the dry run.
+        self.assertEqual(self.runtime.bridge_calls, 1)
         real = await self.run_tool()
         self.assertEqual(real["error_code"], "steam_session_stale")
         self.assertNotIn("preflight_skipped_checks", real)
@@ -170,7 +171,8 @@ class Db05DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.get("run_not_extensible_cause"), state)
                 self.assertNotIn("preflight_skipped_checks", result)
         self.launch.assert_not_awaited()
-        self.assertEqual(self.runtime.bridge_calls, 0)
+        # One no-desktop probe per refused state.
+        self.assertEqual(self.runtime.bridge_calls, 5)
 
     async def test_missing_state_is_unknown_without_changing_rejection_token(self):
         self.runtime.lifecycle["runs"][0].pop("state")
@@ -204,7 +206,8 @@ class Db05DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["error_code"], "steam_session_stale")
         self.assertEqual(self.runtime.lifecycle, before)
         self.assertEqual(self.runtime.lifecycle_calls, 0)
-        self.assertEqual(self.runtime.bridge_calls, 0)
+        # One no-desktop probe per refused call.
+        self.assertEqual(self.runtime.bridge_calls, 6)
         self.assertEqual(self.runtime.reconcile_calls, 0)
         self.launch.assert_not_awaited()
         self.remediate.assert_not_called()

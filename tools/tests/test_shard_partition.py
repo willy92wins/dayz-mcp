@@ -1576,20 +1576,46 @@ class ShardRunnerParityTest(unittest.TestCase):
         self.assertEqual(admit(_shard.discover_suite()), [])
 
 
+def _no_op_test(self: unittest.TestCase) -> None:
+    pass
+
+
+def _module_group(*parts: tuple[str, int]) -> _shard.Group:
+    """A Group of hand-built tests, count tests in each named module."""
+    modules: list[str] = []
+    tests: list[unittest.TestCase] = []
+    for module, count in parts:
+        names = [f"test_{index}" for index in range(count)]
+        case = type(
+            "ProbeCase",
+            (unittest.TestCase,),
+            {"__module__": module, **dict.fromkeys(names, _no_op_test)},
+        )
+        modules.append(module)
+        tests.extend(case(name) for name in names)
+    return _shard.Group(tuple(modules), tuple(tests), (), ())
+
+
+def _register_probe_module(
+    case: unittest.TestCase, root: Path, source: str
+) -> tuple[str, Path]:
+    name = "test_slowcount_probe_tmp"
+    path = root / f"{name}.py"
+    path.write_text(source, encoding="utf-8")
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    sys.modules[name] = module
+    _shard._SLOW_COUNT_CACHE.pop(name, None)
+    case.addCleanup(sys.modules.pop, name, None)
+    case.addCleanup(_shard._SLOW_COUNT_CACHE.pop, name, None)
+    return name, path
+
+
 class SlowCountGateTest(unittest.TestCase):
     """The substring gate and the per-source cache keep the AST counts."""
 
     def _temp_module(self, root: Path, source: str) -> tuple[str, Path]:
-        name = "test_slowcount_probe_tmp"
-        path = root / f"{name}.py"
-        path.write_text(source, encoding="utf-8")
-        module = types.ModuleType(name)
-        module.__file__ = str(path)
-        sys.modules[name] = module
-        _shard._SLOW_COUNT_CACHE.pop(name, None)
-        self.addCleanup(sys.modules.pop, name, None)
-        self.addCleanup(_shard._SLOW_COUNT_CACHE.pop, name, None)
-        return name, path
+        return _register_probe_module(self, root, source)
 
     def test_ascii_source_without_the_name_counts_zero(self) -> None:
         source = "class A:\n    def test_x(self): pass\n"
@@ -1640,6 +1666,80 @@ class SlowCountGateTest(unittest.TestCase):
                 self.assertEqual(_shard.slow_test_count(name), 1)
                 self.assertEqual(_shard.slow_test_count(name), 1)
             parse.assert_called_once()
+
+
+class GroupWeightTest(unittest.TestCase):
+    """group_weight turns a group into the seconds it is expected to take."""
+
+    def test_a_measured_module_weighs_its_seconds(self) -> None:
+        with mock.patch.dict(_shard.MODULE_SECONDS, {"tests.measured": 40}, clear=True):
+            one = _module_group(("tests.measured", 1))
+            five = _module_group(("tests.measured", 5))
+            self.assertEqual(_shard.group_weight(one), 40)
+            self.assertEqual(_shard.group_weight(five), 40)
+
+    def test_any_other_module_weighs_by_its_tests_and_marks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="shard-weight-") as tmp:
+            name, _path = _register_probe_module(
+                self,
+                Path(tmp),
+                "import unittest\n"
+                "from tests._tiers import slow_test\n"
+                "class Probe(unittest.TestCase):\n"
+                "    @slow_test\n"
+                "    def test_slow(self): pass\n"
+                "    def test_fast(self): pass\n",
+            )
+            with mock.patch.dict(_shard.MODULE_SECONDS, {}, clear=True):
+                group = _module_group((name, 2))
+                self.assertAlmostEqual(
+                    _shard.group_weight(group),
+                    2 * _shard.TEST_SECONDS + _shard.SLOW_TEST_SECONDS,
+                )
+
+    def test_a_group_of_two_modules_adds_both(self) -> None:
+        with mock.patch.dict(_shard.MODULE_SECONDS, {"tests.listed": 40}, clear=True):
+            group = _module_group(("tests.listed", 2), ("tests.plain", 3))
+            self.assertAlmostEqual(
+                _shard.group_weight(group),
+                40 + 3 * _shard.TEST_SECONDS,
+            )
+
+    def test_heavy_modules_go_to_different_shards(self) -> None:
+        seconds = {
+            "tests.heavy_a": 100,
+            "tests.heavy_b": 60,
+            "tests.heavy_c": 40,
+            "tests.heavy_d": 30,
+        }
+        with mock.patch.dict(_shard.MODULE_SECONDS, seconds, clear=True):
+            groups = [_module_group((name, 1)) for name in seconds]
+            groups.append(_module_group(("tests.plain_many", 200)))
+            buckets = _shard.assign_groups(groups, 4)
+        shard_of = {
+            group.modules[0]: index
+            for index, bucket in enumerate(buckets)
+            for group in bucket
+        }
+        heavy_shards = {shard_of[name] for name in seconds}
+        self.assertEqual(len(heavy_shards), 4, shard_of)
+        lightest = min(seconds, key=lambda name: seconds[name])
+        self.assertEqual(
+            shard_of["tests.plain_many"],
+            shard_of[lightest],
+            "the plain module did not join the lightest heavy shard",
+        )
+
+    def test_every_measured_module_is_a_test_file(self) -> None:
+        """A renamed heavy module would silently unbalance the shards."""
+        tools = Path(__file__).resolve().parent.parent
+        for name in _shard.MODULE_SECONDS:
+            with self.subTest(module=name):
+                self.assertTrue(
+                    (tools / f"{name.replace('.', '/')}.py").is_file(),
+                    f"{name} is not a module of the suite: write its new name in "
+                    "_shard.MODULE_SECONDS, or take the entry out if it is gone",
+                )
 
 
 # Runs main() of the shard file in argv[1] on whatever tests/ is in cwd.

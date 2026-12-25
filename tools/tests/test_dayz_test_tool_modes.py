@@ -346,7 +346,8 @@ class ModeAuthorityExecutionTest(unittest.IsolatedAsyncioTestCase):
         ):
             result = await self._run(runtime, policy, "server")
         self.assertEqual(result["status"], "succeeded")
-        self.assertEqual(runtime.bridge_calls, 1)
+        # Readiness and the no-desktop probe both consult the bridge snapshot.
+        self.assertEqual(runtime.bridge_calls, 2)
         self.assertEqual(self.steam_calls, 1)
 
     async def test_stop_reaches_its_terminal_without_consulting_the_authority(self) -> None:
