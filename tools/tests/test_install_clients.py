@@ -114,8 +114,14 @@ class ClientSelectionTest(unittest.TestCase):
             runner=absent_probe_runner,
         )
 
-    def _register(self, argv: list[str]) -> tuple[dict[str, Any], dict[str, object]]:
+    def _register(
+        self, argv: list[str], *, managed_options: frozenset[str] = frozenset()
+    ) -> tuple[dict[str, Any], dict[str, object]]:
+        from dataclasses import replace
+
         options = parse_args(["--register", *argv], tools_root=self.root)
+        if managed_options:
+            options = replace(options, managed_options=managed_options)
         seen: dict[str, object] = {}
 
         def transaction(
@@ -125,9 +131,12 @@ class ClientSelectionTest(unittest.TestCase):
             host_configs: tuple[Path, ...] | None = None,
             allow_option_removal: bool = False,
             server_name: str = "dayz-mcp",
+            managed_options: frozenset[str] = frozenset(),
         ) -> None:
             seen["desired"] = set(desired)
             seen["host_configs"] = host_configs
+            seen["server_name"] = server_name
+            seen["managed_options"] = managed_options
 
         with (
             patch.object(installer, "register_transaction", side_effect=transaction),
@@ -233,6 +242,21 @@ class ClientSelectionTest(unittest.TestCase):
         self.assertEqual(
             seen["host_configs"], (self.claude_config, self.codex_config)
         )
+
+    def test_managed_options_reach_the_default_and_the_named_transaction(self) -> None:
+        self._pin(clients=("claude", "codex"), claude=True, codex=True)
+        for argv, server_name in (
+            (["--clients", "claude,codex"], "dayz-mcp"),
+            (["--instance", "7a"], "dayz-mcp-7a"),
+        ):
+            with self.subTest(argv=argv):
+                _report, seen = self._register(
+                    argv, managed_options=frozenset({"--game-path"})
+                )
+                self.assertEqual(
+                    seen["managed_options"], frozenset({"--game-path"})
+                )
+                self.assertEqual(seen["server_name"], server_name)
 
     def test_register_codex_only_is_quiet_when_claude_is_registered(self) -> None:
         self.claude_config.write_text(

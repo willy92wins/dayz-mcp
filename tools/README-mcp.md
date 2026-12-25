@@ -845,7 +845,7 @@ budget.
 - `version_blocked` with the game off means no DayZ peers, not a protocol mismatch.
 - `lease_required`: call `session_acquire_wait` before the mutating tool.
 - Timeout errors include peer liveness so you can distinguish a quiet peer from a command-level failure.
-- `CONFIG_EMBEDDED`/`CONFIG_MISMATCH`: the finding's remedy is `dayz-mcp setup --json` (with `--instance NAME` on a named instance), which rewrites the registration of that platform; `python install_mcp.py --pin-clis` then `python install_mcp.py --register --allow-option-removal` also repairs both registrations, since an `--embedded` or `--daemon` entry is otherwise refused as `registration_would_drop_options`. Do not fall back to embedded.
+- `CONFIG_EMBEDDED`/`CONFIG_MISMATCH`: the finding's remedy is `dayz-mcp setup --json` (with `--instance NAME` on a named instance), which rewrites the registration of that platform, also one with `--embedded` or `--daemon`; any other option that someone added stops it with `registration_would_drop_options`. `python install_mcp.py --pin-clis` then `python install_mcp.py --register --allow-option-removal` also repairs both registrations. Do not fall back to embedded.
 - `PROCESS_UNREGISTERED`, `RUN_STALE`, or `RUN_IDENTITY_MISMATCH`: preserve the process and manifest for explicit lifecycle/admin review; doctor performs no cleanup.
 - `PROCESS_SCAN_FAILED`: the process snapshot is unknown, so the result is fail-closed rather than clean.
 - `PROCESS_SCAN_DECODE_FAILED`: process-scan output could not be decoded; fail-closed and distinct from a missing process.
