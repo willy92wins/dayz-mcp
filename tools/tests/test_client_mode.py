@@ -757,8 +757,18 @@ class ClientModeTest(unittest.IsolatedAsyncioTestCase):
         # answering 200 with an odd shape raised INSIDE the timeout handler and
         # substituted the timeout ToolError with an unrelated AttributeError or
         # TypeError. The invariant: the caller always learns it timed out.
+        # The transport is scripted so the 0.3 s budget is spent waiting for
+        # the answer, not reaching the daemon over HTTP: a loaded CPU could
+        # otherwise spend it on the hop and answer daemon_unavailable.
         srv = self._daemon()
         runtime = self._client(srv)
+
+        def scripted(method, path, payload=None, query=None, timeout=5.0):
+            if path == "/enqueue":
+                return 200, {"id": 7}
+            return 200, {"status": "pending"}
+
+        runtime._request_once = scripted
         for malformed in (
             {"server_peer": None},                        # .get on None
             {"server_peer": {"last_poll_age_s": "n/a"}},  # format str as float
