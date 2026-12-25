@@ -12906,6 +12906,8 @@ class ProcessLifecycle:
         """
         if peer not in {"server", "client"}:
             return None
+        if not isinstance(run_id, str) or not run_id:
+            return None
         fns = self._stuck_fns()
         if not isinstance(fns, stuck_box.StuckWin32Fns):
             return None
@@ -12914,7 +12916,7 @@ class ProcessLifecycle:
         except Exception:
             return None
         for run in runs:
-            if run_id is not None and getattr(run, "run_id", None) != run_id:
+            if getattr(run, "run_id", None) != run_id:
                 continue
             if getattr(run, "state", None) not in _BRIDGE_PROCESS_RUN_STATES:
                 continue

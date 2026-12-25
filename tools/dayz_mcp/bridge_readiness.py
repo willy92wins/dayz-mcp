@@ -283,7 +283,13 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
             reason = _reason_with_process(status, "client", "binding_not_ready")
         return {"ready": False, "reason": reason}
     if c_bind == "BOUND" and not _finite_poll_age(client.get("bound_last_poll_age_s")):
-        return _not_ready_with_process(status, "client", "binding_not_ready")
+        # The server may already have polled and then died or sat on an engine
+        # error box while the client still has not polled: the server's own
+        # process goes before the client's.
+        reason = _reason_with_process(status, "server", "binding_not_ready")
+        if reason == "binding_not_ready":
+            reason = _reason_with_process(status, "client", "binding_not_ready")
+        return {"ready": False, "reason": reason}
     if s_age is None and c_age is None:
         return {"ready": False, "reason": "no_run"}
     if not s_live:

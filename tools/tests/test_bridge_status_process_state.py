@@ -472,6 +472,80 @@ class GoneServerTest(ProcessStateFixture):
         self.assertNotIn("error_dump", payload["server_peer"]["process"])
 
 
+class StaleServerWithClientNotPolledTest(ProcessStateFixture):
+    """The server polled once and died or stuck before the client's first poll."""
+
+    def test_a_stuck_server_after_poll_is_named_while_the_client_not_polled(self) -> None:
+        self.stuck_server_setup(dump=False)
+        payload = self.status_payload(server_peer=STALE, client_peer=NOT_POLLED)
+        self.assertEqual(payload["server_peer"]["process"]["state"], "stuck")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_stuck"},
+        )
+
+    def test_a_gone_server_after_poll_is_named_while_the_client_not_polled(self) -> None:
+        self.add_run([self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")])
+        self.alive_process(SERVER_PID, alive=False)
+        self.alive_process(CLIENT_PID)
+        payload = self.status_payload(server_peer=STALE, client_peer=NOT_POLLED)
+        self.assertEqual(payload["server_peer"]["process"]["state"], "gone")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_gone"},
+        )
+
+    def test_a_healthy_stale_server_lets_the_gone_client_be_named(self) -> None:
+        self.add_run([self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")])
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID, alive=False)
+        payload = self.status_payload(server_peer=STALE, client_peer=NOT_POLLED)
+        self.assertNotIn("process", payload["server_peer"])
+        self.assertEqual(payload["client_peer"]["process"]["state"], "gone")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "client_process_gone"},
+        )
+
+    def test_the_server_process_goes_before_the_client_when_both_are_gone(self) -> None:
+        self.add_run([self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")])
+        self.alive_process(SERVER_PID, alive=False)
+        self.alive_process(CLIENT_PID, alive=False)
+        payload = self.status_payload(server_peer=STALE, client_peer=NOT_POLLED)
+        self.assertEqual(payload["server_peer"]["process"]["state"], "gone")
+        self.assertEqual(payload["client_peer"]["process"]["state"], "gone")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_gone"},
+        )
+
+    def test_the_stuck_server_process_goes_before_a_gone_client(self) -> None:
+        self.add_run([self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")])
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID, alive=False)
+        self.fake.add_dialog(SERVER_PID, 700, title="DayZ", text=OOM_RAW_TEXT)
+        payload = self.status_payload(server_peer=STALE, client_peer=NOT_POLLED)
+        self.assertEqual(payload["server_peer"]["process"]["state"], "stuck")
+        self.assertEqual(payload["client_peer"]["process"]["state"], "gone")
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "server_process_stuck"},
+        )
+        self.assertEqual(payload["server_peer"]["process"]["hint"], STOP_HINT)
+
+    def test_without_process_fields_it_stays_binding_not_ready(self) -> None:
+        self.add_run([self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")])
+        self.alive_process(SERVER_PID)
+        self.alive_process(CLIENT_PID)
+        payload = self.status_payload(server_peer=STALE, client_peer=NOT_POLLED)
+        self.assertNotIn("process", payload["server_peer"])
+        self.assertNotIn("process", payload["client_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_not_ready"},
+        )
+
+
 class ClientProcessTest(ProcessStateFixture):
     """The client's own two reasons, and the server on another machine."""
 
@@ -744,6 +818,89 @@ class MultipleRunsTest(ProcessStateFixture):
         self.assertEqual(
             bridge_readiness.compute_bridge_ready(payload),
             {"ready": False, "reason": "server_process_gone"},
+        )
+
+
+class UnnamedRunProcessTest(ProcessStateFixture):
+    """A peer whose run_id is unknown says nothing: no other run names it."""
+
+    RUN_A = "run-a"
+    RUN_B = "run-b"
+    OTHER_SERVER_PID = 5153
+    OTHER_CLIENT_PID = 5254
+
+    def _two_runs(self) -> None:
+        # run-a comes first in sorted order and its server is dead.
+        self.add_run(
+            [self.record(SERVER_PID, "server"), self.record(CLIENT_PID, "client")],
+            run_id=self.RUN_A,
+        )
+        self.alive_process(SERVER_PID, alive=False)
+        self.alive_process(CLIENT_PID)
+        # run-b is still starting and its server is alive.
+        self.add_run(
+            [
+                self.record(self.OTHER_SERVER_PID, "server", CREATE_TIME + 50.0),
+                self.record(self.OTHER_CLIENT_PID, "client", CREATE_TIME + 50.0),
+            ],
+            state="RUNNING",
+            run_id=self.RUN_B,
+            owned=True,
+        )
+        self.alive_process(self.OTHER_SERVER_PID, CREATE_TIME + 50.0)
+        self.alive_process(self.OTHER_CLIENT_PID, CREATE_TIME + 50.0)
+
+    def test_a_direct_lookup_without_run_id_returns_none(self) -> None:
+        self._two_runs()
+        self.assertIsNone(self.lifecycle.bridge_peer_process("server", run_id=None))
+        self.assertIsNone(self.lifecycle.bridge_peer_process("server", run_id=""))
+
+    def test_a_direct_lookup_with_run_id_still_names_that_run(self) -> None:
+        self._two_runs()
+        field = self.lifecycle.bridge_peer_process("server", run_id=self.RUN_A)
+        self.assertEqual(
+            field,
+            {
+                "state": "gone",
+                "reason": "process_not_found",
+                "hint": f"call dayz_test_stop(run_id={self.RUN_A})",
+            },
+        )
+
+    def test_a_peer_without_run_id_gets_no_process_of_a_dead_run(self) -> None:
+        self._two_runs()
+        payload = self.status_payload(
+            server_peer={**NOT_POLLED, "run_id": None},
+            client_peer={**POLLING, "run_id": None},
+        )
+        self.assertNotIn("process", payload["server_peer"], payload["server_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_not_ready"},
+        )
+
+    def test_two_bound_runs_with_an_unknown_run_id_publish_no_foreign_process(self) -> None:
+        self.add_run(
+            [self.record(SERVER_PID, "server")],
+            run_id=self.RUN_A,
+        )
+        self.alive_process(SERVER_PID, alive=False)
+        self.add_run(
+            [self.record(self.OTHER_SERVER_PID, "server", CREATE_TIME + 50.0)],
+            state="RUNNING",
+            run_id=self.RUN_B,
+            owned=True,
+        )
+        self.alive_process(self.OTHER_SERVER_PID, CREATE_TIME + 50.0)
+        payload = self.status_payload(
+            server_peer={**NOT_POLLED, "run_id": None},
+            client_peer=NOT_POLLED,
+        )
+        self.assertNotIn("process", payload["server_peer"], payload["server_peer"])
+        self.assertNotIn("process", payload["client_peer"], payload["client_peer"])
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(payload),
+            {"ready": False, "reason": "binding_not_ready"},
         )
 
 
