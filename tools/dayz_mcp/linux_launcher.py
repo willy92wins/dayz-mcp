@@ -77,6 +77,14 @@ _EXIT_WAIT_S = 5.0
 _LIFECYCLE_DEADLINE_S = {"start": 240.0}
 _LIFECYCLE_DEFAULT_DEADLINE_S = 30.0
 _CHILD_ENV_KEYS = ("HOME", "PATH", "LANG", "LC_ALL", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "LOCALAPPDATA")
+# The only refusals linux_build emits: each is one line opening with one of
+# these. A dayzmake build log that starts with its own name is not a refusal.
+_DAYZMAKE_REFUSALS = (
+    b"dayzmake not found on PATH ",
+    b"dayzmake at ",
+    b"dayzmake_pin_mismatch: ",
+    b"dayzmake_sealed_image_unavailable: ",
+)
 
 
 class LinuxLauncherError(RuntimeError):
@@ -668,7 +676,7 @@ def _build_failure_block(
         return None  # a cancelled call stays as today: no text
     if not text_seen:
         return build_report.encode(build_report.timeout_report(linux_build.BUILD_DEADLINE_S))
-    if text.startswith(b"dayzmake"):
+    if text.startswith(_DAYZMAKE_REFUSALS):
         refusal = build_report.decode_text(text)
         return build_report.encode(build_report.refused_report(refusal, secrets=secrets))
     target = payload.get("target")
