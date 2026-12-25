@@ -362,6 +362,16 @@ _RUNS_BACKUP_GATE_RUNNING_REMEDY = (
     "the daemon ends (it ends by itself some time after the last client and "
     "the last game), then run dayz-mcp setup --json again"
 )
+# Gate refusals that mean setup could not read some process on this machine.
+_RUNS_BACKUP_GATE_PROCESS_SCAN_REASONS = frozenset(
+    {"process_scan_incomplete", "process_scan_failed"}
+)
+_RUNS_BACKUP_GATE_PROCESS_SCAN_REMEDY = (
+    "setup could not read one of the Python or DayZ processes on this "
+    "machine, so it cannot tell whether dayz-mcp is open. Close the Python "
+    "programs and the DayZ servers that run as administrator or as a "
+    "service, or restart the computer, then run dayz-mcp setup --json again"
+)
 
 _PHASE_TWO_REMEDIES: dict[str, str] = {
     "registration_transaction_failed": (
@@ -866,12 +876,11 @@ _INSTANCE_REMEDIES: dict[str, str] = {
 
 
 def _phase_two_remedy(code: str, gate: object = None) -> str:
-    if (
-        code == "runs_backup_gate_failed"
-        and isinstance(gate, str)
-        and gate in _RUNS_BACKUP_GATE_RUNNING_REASONS
-    ):
-        return _RUNS_BACKUP_GATE_RUNNING_REMEDY
+    if code == "runs_backup_gate_failed" and isinstance(gate, str):
+        if gate in _RUNS_BACKUP_GATE_RUNNING_REASONS:
+            return _RUNS_BACKUP_GATE_RUNNING_REMEDY
+        if gate in _RUNS_BACKUP_GATE_PROCESS_SCAN_REASONS:
+            return _RUNS_BACKUP_GATE_PROCESS_SCAN_REMEDY
     remedy = _PHASE_TWO_REMEDIES.get(code)
     if remedy:
         return remedy

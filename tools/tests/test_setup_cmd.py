@@ -1100,6 +1100,34 @@ class SetupCmdTest(unittest.TestCase):
                 self.assertNotIn("printed", remedy)
                 self.assertEqual(self.register_calls, [])
 
+    def test_gate_refusal_with_an_unreadable_process_scan_names_what_to_close(
+        self,
+    ) -> None:
+        for reason in ("process_scan_incomplete", "process_scan_failed"):
+            with self.subTest(reason=reason):
+                self.runner.gate_refusal = (
+                    2,
+                    json.dumps({"status": "rejected", "error": reason}) + "\n",
+                    "",
+                )
+                code, payload, _text = self.run_setup(self.good_args())
+                self.assertEqual(code, 2)
+                problem = payload["error"]
+                self.assertEqual(problem["code"], "runs_backup_gate_failed")
+                self.assertEqual(problem["gate"], reason)
+                remedy = problem["remedy"]
+                self.assertEqual(
+                    remedy, setup_cmd._RUNS_BACKUP_GATE_PROCESS_SCAN_REMEDY
+                )
+                self.assertNotIn("writable", remedy)
+                self.assertIn("Python", remedy)
+                self.assertIn("DayZ", remedy)
+                self.assertIn("administrator", remedy)
+                self.assertIn("service", remedy)
+                self.assertIn("restart", remedy)
+                self.assertIn("dayz-mcp setup --json again", remedy)
+                self.assertEqual(self.register_calls, [])
+
     def test_gate_refusal_with_another_reason_does_not_speak_of_printed_output(
         self,
     ) -> None:
