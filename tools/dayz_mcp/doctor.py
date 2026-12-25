@@ -2239,6 +2239,12 @@ def render_human(payload: dict[str, object]) -> str:
                 if isinstance(message, str) and message:
                     line += f": {message}"
             lines.append(line)
+            for key in ("reason", "remedy"):
+                text = finding.get(key)
+                if isinstance(text, str) and text.strip():
+                    # One line per field: a line break in the text must not
+                    # break the layout of the report.
+                    lines.append(f"    {key}: {' '.join(text.split())}")
             policy = finding.get("renewal_policy")
             if isinstance(policy, dict) and policy.get("path"):
                 # Which document, and which bytes of it, the renewal compared:

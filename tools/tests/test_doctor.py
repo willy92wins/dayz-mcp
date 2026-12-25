@@ -2677,3 +2677,76 @@ class ClientStartRefusedDoctorTest(unittest.TestCase):
             self._refused(payload)["remedy"],
             "dayz-mcp setup --json --instance demo",
         )
+
+
+class DoctorRenderHumanTest(unittest.TestCase):
+    """render_human prints a finding's reason and remedy under its first line."""
+
+    def render(self, finding: dict[str, object]) -> list[str]:
+        assert doctor is not None
+        payload: dict[str, object] = {
+            "ok": False,
+            "summary": {"fail": 1, "warn": 0},
+            "findings": [finding],
+        }
+        return doctor.render_human(payload).splitlines()
+
+    def test_a_finding_with_reason_and_remedy_adds_one_indented_line_each(self) -> None:
+        lines = self.render(
+            {
+                "code": "CLIENT_START_REFUSED",
+                "severity": "FAIL",
+                "reason": "daemon_provenance_conflict",
+                "remedy": "dayz-mcp setup --json",
+            }
+        )
+        self.assertEqual(
+            lines,
+            [
+                "DayZ-MCP doctor: FINDINGS",
+                "[FAIL] CLIENT_START_REFUSED",
+                "    reason: daemon_provenance_conflict",
+                "    remedy: dayz-mcp setup --json",
+            ],
+        )
+
+    def test_a_text_with_line_breaks_prints_on_a_single_line(self) -> None:
+        lines = self.render(
+            {
+                "code": "CLIENT_START_REFUSED",
+                "severity": "FAIL",
+                "reason": "first\nsecond",
+                "remedy": "run setup\n\nthen retry\r\n",
+            }
+        )
+        self.assertEqual(
+            lines[2:],
+            [
+                "    reason: first second",
+                "    remedy: run setup then retry",
+            ],
+        )
+
+    def test_empty_text_adds_no_line(self) -> None:
+        lines = self.render(
+            {"code": "X", "severity": "WARN", "reason": "", "remedy": "  "}
+        )
+        self.assertEqual(lines, ["DayZ-MCP doctor: FINDINGS", "[WARN] X"])
+
+    def test_config_probe_failed_keeps_its_message_and_gains_the_remedy(self) -> None:
+        lines = self.render(
+            {
+                "code": "CONFIG_PROBE_FAILED",
+                "severity": "FAIL",
+                "platform": "claude",
+                "message": "The CLI probe failed.",
+                "remedy": "Run it by hand.",
+            }
+        )
+        self.assertEqual(
+            lines[1:],
+            [
+                "[FAIL] CONFIG_PROBE_FAILED (claude): The CLI probe failed.",
+                "    remedy: Run it by hand.",
+            ],
+        )
