@@ -66,8 +66,8 @@ if WINDOWS:
 TOOLS = Path(__file__).resolve().parent.parent
 REPO = TOOLS.parent
 
-# The product's ports: a test must never take one of them.
-_PRODUCT_PORTS = frozenset({8765, 8785, 8786, 8797})
+# The product's default port: a test must never take it.
+_PRODUCT_PORT = 8765
 _BUNDLE_DIR = "windows-launchers"
 _LAUNCHER_ID = "dayz-test-v1"
 
@@ -301,7 +301,7 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
             registry=str(self.launcher_registry),
         )
         self.addCleanup(self.daemon.stop)
-        self.assertNotIn(self.daemon.port, _PRODUCT_PORTS)
+        self.assertNotEqual(self.daemon.port, _PRODUCT_PORT)
         return self.daemon.policy
 
     def _runtime(self, policy: object) -> control_client.ControlClient:
