@@ -86,6 +86,16 @@ class PythonCommandTest(unittest.TestCase):
                 "& 'C:\\Day''z\\python.exe'",
             )
 
+    def test_a_windows_path_with_a_typographic_single_quote_doubles_it(self) -> None:
+        with patch.object(sys, "platform", "win32"):
+            for quote in "\u2018\u2019\u201a\u201b":
+                with self.subTest(quote=quote):
+                    path = f"C:\\Day{quote}z\\python.exe"
+                    self.assertEqual(
+                        python_command(path),
+                        f"& 'C:\\Day{quote}{quote}z\\python.exe'",
+                    )
+
     def test_elsewhere_the_path_is_shell_quoted(self) -> None:
         with patch.object(sys, "platform", "linux"):
             self.assertEqual(python_command("/usr/bin/python3"), "/usr/bin/python3")
@@ -287,6 +297,21 @@ class PowerShellParseTest(unittest.TestCase):
             f'{python_command(sys.executable)} -m dayz_mcp.knowledge_pack install'
             " --instance demo"
         )
+
+    @slow_test
+    def test_a_path_with_a_typographic_single_quote_parses(self) -> None:
+        if shutil.which("powershell") is None:
+            self.skipTest("powershell not available on this host")
+        for quote in "\u2018\u2019\u201a\u201b":
+            with self.subTest(quote=quote):
+                with (
+                    patch.object(
+                        sys, "executable", f"C:\\Program Files\\O{quote}Brien\\python.exe"
+                    ),
+                    patch.object(sys, "platform", "win32"),
+                ):
+                    command = f"{python_command()} -m dayz_mcp.knowledge_pack install"
+                self._assert_parses(command)
 
 
 if __name__ == "__main__":
