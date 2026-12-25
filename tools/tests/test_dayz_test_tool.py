@@ -1283,7 +1283,13 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
             ),
             "generic": (
                 build_report.dayzmake_report(b"boom\n", pbo=pbo),
-                ("AddonBuilder (dayzmake) could not pack this mod; its errors are in build_errors",),
+                ("named no error", "last lines", "build_errors"),
+            ),
+            "packer_tail": (
+                build_report.addon_builder_report(
+                    b"the packer stopped without naming an error\n", pbo=pbo
+                ),
+                ("named no error", "last lines", "build_errors"),
             ),
             "folder_name": (
                 build_report.source_folder_name_report(

@@ -1401,9 +1401,9 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertEqual(rest, b"")
         assert report is not None
         self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
-        self.assertEqual(report.errors, ())
-        self.assertEqual(build_report.remediation(report), build_report.PACKER_FAILED_REMEDIATION)
-        self.assertNotIn(b"ADDON_OUTPUT_MARKER", stderr)
+        self.assertEqual(list(report.errors), ["ADDON_OUTPUT_MARKER"])
+        self.assertIn("named no error", build_report.remediation(report))
+        self.assertIn(b"ADDON_OUTPUT_MARKER", stderr)
         self.assert_no_leftovers()
         for path in self.build_temp.glob("addon-*.json"):
             path.unlink()
@@ -1462,7 +1462,7 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertEqual(rest, b"")
         assert report is not None
         self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
-        self.assertNotIn(b"AAAA", stderr)
+        self.assertEqual(list(report.errors), ["A" * build_report.MAX_LINE_CHARS])
         self.assertNotIn(b"TAIL_MARKER", stderr)
 
     def _launch_addon_with_output(

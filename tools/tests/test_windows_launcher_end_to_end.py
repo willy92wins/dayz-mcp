@@ -616,14 +616,17 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
         self.assertEqual(result["status"], "failed", result)
         self.assertEqual(result["error_code"], "build_failed", result)
         self.assertFalse(result["build_completed"], result)
-        # The stand-in wrote no [ERROR] line, so the block carries no errors and
-        # the answer says so instead of guessing a cause.
-        self.assertEqual(result["build_errors"], [], result)
+        # The stand-in wrote no [ERROR] line: the block carries the packer's last
+        # log line and the answer says the packer named no error.
         self.assertEqual(
-            result["remediation"],
-            "AddonBuilder (dayzmake) could not pack this mod; its errors are in build_errors",
+            result["build_errors"],
+            ["MyFirstMod: config.cpp, line 7: syntax error"],
             result,
         )
+        remediation = result["remediation"]
+        self.assertIsInstance(remediation, str)
+        self.assertIn("named no error", remediation)
+        self.assertIn("last lines", remediation)
         self._assert_nothing_left(baseline)
 
     def test_a_broken_config_build_answers_build_failed_with_the_packer_errors(self) -> None:

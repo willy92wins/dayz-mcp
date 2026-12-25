@@ -437,13 +437,93 @@ class ProducerBlocksTest(unittest.TestCase):
         self.assertIn("/work/src/config.cpp", text)
         self.assertIn("line 32", text)
 
-    def test_the_packer_failed_remedy_is_the_generic_sentence(self) -> None:
+    def test_the_packer_failed_remedy_says_the_packer_named_no_error(self) -> None:
         report = build_report.dayzmake_report(b"boom\n", pbo=PBO)
         self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
-        self.assertEqual(
-            build_report.remediation(report),
-            "AddonBuilder (dayzmake) could not pack this mod; its errors are in build_errors",
+        text = build_report.remediation(report)
+        self.assertIn("named no error", text)
+        self.assertIn("last lines", text)
+        self.assertIn("build_errors", text)
+
+
+class PackerFailedLogTailTest(unittest.TestCase):
+    """The general cause without errors carries the log's last lines."""
+
+    def test_an_empty_log_says_its_log_is_empty(self) -> None:
+        for label, report in {
+            "addonbuilder": build_report.addon_builder_report(b"", pbo=PBO),
+            "dayzmake": build_report.dayzmake_report(b"", pbo=PBO),
+        }.items():
+            with self.subTest(label=label):
+                self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+                self.assertEqual(report.errors, ())
+                decoded = _decode(build_report.encode(report))
+                self.assertEqual(decoded.errors, ())
+                text = build_report.remediation(decoded)
+                self.assertIn("named no error", text)
+                self.assertIn("log is empty", text)
+
+    def test_one_line_of_the_log_is_what_build_errors_carries(self) -> None:
+        report = build_report.addon_builder_report(
+            b"the packer printed only this line\n", pbo=PBO
         )
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(list(report.errors), ["the packer printed only this line"])
+        decoded = _decode(build_report.encode(report))
+        self.assertEqual(decoded.errors, report.errors)
+        text = build_report.remediation(decoded)
+        self.assertIn("named no error", text)
+        self.assertIn("last lines", text)
+        self.assertIn("build_errors", text)
+
+    def test_many_lines_keep_the_last_three_with_text_in_order(self) -> None:
+        log = b"one\n\n two \nthree\nfour\nfive\n\n"
+        report = build_report.addon_builder_report(log, pbo=PBO)
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(list(report.errors), ["three", "four", "five"])
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        self.assertEqual(_decode(block).errors, report.errors)
+
+    def test_the_lines_are_cleaned_cut_and_redacted_like_the_others(self) -> None:
+        lease = "lease-token-for-build-report-tests"
+        long_line = b"\x07" + b"x" * 10_000 + b"\x00\n"
+        report = build_report.addon_builder_report(long_line, pbo=PBO)
+        self.assertEqual(len(report.errors), 1)
+        self.assertEqual(len(report.errors[0]), build_report.MAX_LINE_CHARS)
+        self.assertFalse(
+            any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in report.errors[0])
+        )
+        report = build_report.addon_builder_report(
+            f"the last line names {lease}\n".encode("utf-8"), pbo=PBO, secrets=(lease,)
+        )
+        self.assertIn("[REDACTED]", report.errors[0])
+        self.assertNotIn(lease.encode(), build_report.encode(report))
+
+    def test_the_staged_folder_in_a_tail_line_becomes_the_projects_folder(self) -> None:
+        staged = (
+            "C:\\Users\\me\\AppData\\Local\\Temp\\dayz-mcp-native-abc"
+            "\\dayz-mcp-build-17gvki_c\\MyMod"
+        )
+        project = "C:\\dev\\projects\\MyMod"
+        log = f"the packer stopped while reading {staged}\\config.cpp\n".encode("utf-8")
+        report = build_report.addon_builder_report(
+            log, pbo=PBO, staged_source=staged, source=project
+        )
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(
+            list(report.errors),
+            ["the packer stopped while reading C:\\dev\\projects\\MyMod\\config.cpp"],
+        )
+
+    def test_three_long_lines_still_fit_the_block(self) -> None:
+        log = ("\n".join("\U0001f680" * 300 for _ in range(6)) + "\n").encode("utf-8")
+        report = build_report.addon_builder_report(log, pbo=PBO)
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        decoded = _decode(block)
+        self.assertEqual(decoded.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertTrue(1 <= len(decoded.errors) <= 3)
 
     def test_the_lease_token_and_the_identity_never_reach_the_errors_or_the_pbo(self) -> None:
         lease = "lease-token-for-build-report-tests"

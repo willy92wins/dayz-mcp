@@ -10,7 +10,9 @@ in the 4,096 the tool keeps.  ``decode`` is its other half: it takes the block
 out of stderr and leaves every other byte for the terminal rule.
 
 The block carries the errors only: the ``[ERROR]`` lines of AddonBuilder, or
-the last non-empty lines of dayzmake.  ``cause`` names what the log itself
+the last non-empty lines of dayzmake.  When the packer names no error at all
+(``packer_failed``), AddonBuilder's last three log lines travel instead and
+the remedy says the packer named no error.  ``cause`` names what the log itself
 shows, and ``remediation`` is the sentence the tool publishes for it.  One
 cause has no log: ``source_folder_name`` is decided by the relay before the
 packer starts, and its ``errors`` are the source folder and the mod's name.
@@ -30,6 +32,7 @@ from dataclasses import dataclass
 MARK = b"DAYZ_MCP_BUILD_REPORT_V1 "
 MAX_BLOCK_BYTES = 3000
 MAX_ERRORS = 12
+MAX_TAIL_LINES = 3
 MAX_LINE_CHARS = 300
 MAX_DEADLINE_S = 1e9
 
@@ -55,7 +58,11 @@ CAUSES = frozenset(
 )
 
 PACKER_FAILED_REMEDIATION = (
-    "AddonBuilder (dayzmake) could not pack this mod; its errors are in build_errors"
+    "AddonBuilder (dayzmake) could not pack this mod and named no error: "
+    "the last lines of its log are in build_errors"
+)
+PACKER_FAILED_EMPTY_REMEDIATION = (
+    "AddonBuilder (dayzmake) could not pack this mod and named no error: its log is empty"
 )
 REDACTED = "[REDACTED]"
 _BLOCK_KEYS = frozenset({"cause", "deadline_s", "errors", "pbo"})
@@ -268,13 +275,25 @@ def _addonbuilder_errors(text: str, secrets: tuple[str, ...]) -> list[str]:
     return _named_first(chosen)[:MAX_ERRORS]
 
 
-def _dayzmake_errors(text: str, secrets: tuple[str, ...]) -> list[str]:
+def _text_tail(text: str, secrets: tuple[str, ...], maximum: int) -> list[str]:
     lines: list[str] = []
     for raw_line in _lines(text):
         line = _clean(_redact(raw_line, secrets))[:MAX_LINE_CHARS].strip()
         if line:
             lines.append(line)
-    return lines[-MAX_ERRORS:]
+    return lines[-maximum:]
+
+
+def _dayzmake_errors(text: str, secrets: tuple[str, ...]) -> list[str]:
+    return _text_tail(text, secrets, MAX_ERRORS)
+
+
+def _build_succeeded(text: str) -> bool:
+    for raw_line in reversed(_lines(text)):
+        line = raw_line.strip()
+        if line:
+            return line.endswith("Build Successful")
+    return False
 
 
 def _pbo_copy_line(text: str) -> str | None:
@@ -386,6 +405,8 @@ def addon_builder_report(
     errors = _addonbuilder_errors(text, hidden)
     cause, named = _classified(errors, _pbo_copy_line(text), pbo)
     cause, pbo_field = _named_pbo_cause(cause, named, hidden)
+    if cause == CAUSE_PACKER_FAILED and not errors and not _build_succeeded(text):
+        errors = _text_tail(text, hidden, MAX_TAIL_LINES)
     return BuildReport(
         cause=cause,
         errors=tuple(errors),
@@ -492,6 +513,8 @@ def remediation(report: BuildReport) -> str:
             "(BUILD_DEADLINE_S), and this mod was not packed. Repeat the call when "
             "the build can finish within that time"
         )
+    elif report.cause == CAUSE_PACKER_FAILED and not report.errors:
+        return PACKER_FAILED_EMPTY_REMEDIATION
     return PACKER_FAILED_REMEDIATION
 
 
