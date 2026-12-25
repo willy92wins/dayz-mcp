@@ -29,6 +29,7 @@ from dayz_mcp import (
     dayz_test_request,
     dayz_test_storage,
     dayz_test_worker,
+    launcher_registry,
     process_lifecycle,
     request_path_authority,
     secure_launcher,
@@ -180,6 +181,72 @@ def _python_launcher_remedy() -> Iterator[None]:
         if token in _PYTHON_LAUNCHER_ERRORS:
             raise DayzTestToolError(f"{token}: {_PYTHON_LAUNCHER_REMEDY}") from None
         raise
+
+
+_PATH_AUTHORITY_SETUP_REMEDY = "run dayz-mcp setup --json again, then repeat the call"
+
+
+def _sealed_root_state(root: "request_path_authority.SealedPathRoot") -> str | None:
+    """None when the sealed folder's path and identity still match the disk.
+
+    "missing" when nothing is there, "changed" when something else is: a new
+    folder in the same place (a fresh clone) has another identity.
+    """
+    path = getattr(root, "path", None)
+    if type(path) is not str or not path:
+        return "changed"
+    try:
+        opened = request_path_authority._open_sealed_root(root)
+    except (ValueError, OSError):
+        return "missing" if not os.path.isdir(path) else "changed"
+    for item in opened:
+        item.close()
+    return None
+
+
+def _bad_mod_authority_remedy(
+    sealed_policies: object, mod: str, dev_root: str
+) -> str | None:
+    """Which project folder setup saw is gone or made again, for the Python launcher.
+
+    None with a compiled launcher, with another cause, or when every sealed
+    folder of the project still matches the disk.
+    """
+    if not launcher_registry.python_launcher_selected():
+        return None
+    if type(sealed_policies) is not tuple:
+        return None
+    selected = None
+    for item in sealed_policies:
+        if (
+            type(item) is request_path_authority.SealedRequestProjectPolicy
+            and item.policy.mod == mod
+            and item.policy.dev_root == dev_root
+        ):
+            selected = item
+            break
+    if selected is None:
+        return None
+    roots = (
+        selected.default_source,
+        selected.dev_root,
+        *selected.mission_roots,
+        *selected.mod_roots,
+    )
+    for root in roots:
+        state = _sealed_root_state(root)
+        if state is None:
+            continue
+        reason = (
+            "is not there any more"
+            if state == "missing"
+            else "is not the one setup saw (it was moved, or made again)"
+        )
+        return (
+            f'bad_mod_authority: the folder "{root.path}" of the project "{mod}" '
+            f"{reason}; {_PATH_AUTHORITY_SETUP_REMEDY}"
+        )
+    return None
 
 
 @asynccontextmanager
@@ -3188,17 +3255,30 @@ async def _execute_request(
     else:
         runtime.pending_start_ticket = None
     try:
-        exit_code = await secure_launcher.execute_secure_launcher_request(
-            raw_request,
-            opened_launcher=opened_launcher,
-            verified_bundle=verified_bundle,
-            control_client=runtime,
-            daemon_policy=runtime.daemon_policy,
-            output_sink=capture,
-            max_wait_s=None,
-            queue_progress_cb=report_queued,
-            execution_started_cb=execution_started,
-        )
+        try:
+            exit_code = await secure_launcher.execute_secure_launcher_request(
+                raw_request,
+                opened_launcher=opened_launcher,
+                verified_bundle=verified_bundle,
+                control_client=runtime,
+                daemon_policy=runtime.daemon_policy,
+                output_sink=capture,
+                max_wait_s=None,
+                queue_progress_cb=report_queued,
+                execution_started_cb=execution_started,
+            )
+        except ValueError as error:
+            # With the Python launcher, name the project folder setup saw that
+            # is gone or made again; any other cause keeps the bare code.
+            if str(error) == "invalid_dayz_test_path_authority":
+                remedy = _bad_mod_authority_remedy(
+                    getattr(verified_bundle, "sealed_policies", None),
+                    policy.mod,
+                    policy.dev_root,
+                )
+                if remedy is not None:
+                    raise DayzTestToolError(remedy) from None
+            raise
     finally:
         runtime.pending_start_ticket = None
     await report("finalizing", None)
@@ -4153,6 +4233,9 @@ async def _execute_preflight(
                     phase="validating",
                     vpp_missing=list(vpp.missing),
                     vpp_warnings=list(vpp.warnings),
+                    remediation=_bad_mod_authority_remedy(
+                        sealed, policy.mod, policy.dev_root
+                    ),
                 )
                 return finish(failed, bridge_default)
         attestation_document = None

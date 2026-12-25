@@ -5,6 +5,8 @@ import asyncio
 import inspect
 import os
 import re
+import shutil
+import tempfile
 import types
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -4829,6 +4831,266 @@ class DayzTestServerBootTest(unittest.IsolatedAsyncioTestCase):
                 "missing_files": None,
             },
         )
+
+
+class BadModAuthorityRemedyTest(unittest.IsolatedAsyncioTestCase):
+    """Point 4: the Python launcher names the project folder that changed."""
+
+    def setUp(self) -> None:
+        self.tree = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tree.cleanup)
+        self.root = os.path.realpath(self.tree.name)
+        self.dev = os.path.join(self.root, "dev")
+        self.source = os.path.join(self.root, "src")
+        self.missions = os.path.join(self.dev, "_server", "mpmissions")
+        self.mods = os.path.join(self.root, "mods")
+        self.other = os.path.join(self.root, "other")
+        for path in (
+            self.source,
+            self.missions,
+            os.path.join(self.missions, "dayzOffline.chernarusplus"),
+            os.path.join(self.mods, "@ExampleMod"),
+            os.path.join(self.mods, "@DayZ_MCP"),
+            self.other,
+        ):
+            os.makedirs(path, exist_ok=True)
+        self.policy = dayz_test_request.RequestProjectPolicy(
+            mod="ExampleMod",
+            dev_root=self.dev,
+            default_source=self.source,
+            default_base_mods=(),
+            mission_roots=(self.missions,),
+            mod_roots=(self.mods, self.other),
+        )
+        from dayz_mcp import request_path_authority
+
+        self.sealed = request_path_authority._seal_project_policy_for_test(
+            self.policy
+        )
+
+    def _remedy(self, *, selected: bool = True) -> str | None:
+        with patch.object(
+            dayz_test_tool.launcher_registry,
+            "python_launcher_selected",
+            return_value=selected,
+        ):
+            return dayz_test_tool._bad_mod_authority_remedy(
+                (self.sealed,), self.policy.mod, self.policy.dev_root
+            )
+
+    def _expected(self, path: str, reason: str) -> str:
+        return (
+            f'bad_mod_authority: the folder "{path}" of the project "ExampleMod" '
+            f"{reason}; run dayz-mcp setup --json again, then repeat the call"
+        )
+
+    def test_a_deleted_source_is_named_as_not_there_any_more(self) -> None:
+        shutil.rmtree(self.source)
+        self.assertEqual(
+            self._remedy(),
+            self._expected(
+                self.sealed.default_source.path, "is not there any more"
+            ),
+        )
+
+    def test_a_source_made_again_is_not_the_one_setup_saw(self) -> None:
+        from dayz_mcp import request_path_authority
+
+        shutil.rmtree(self.source)
+        os.makedirs(self.source)
+        recreated = request_path_authority._capture_root_for_test(
+            self.source, allow_root_junction=False
+        )
+        self.assertNotEqual(recreated.identity, self.sealed.default_source.identity)
+        self.assertEqual(
+            self._remedy(),
+            self._expected(
+                self.sealed.default_source.path,
+                "is not the one setup saw (it was moved, or made again)",
+            ),
+        )
+
+    def test_another_mod_root_made_again_is_named(self) -> None:
+        shutil.rmtree(self.mods)
+        os.makedirs(self.mods)
+        self.assertEqual(
+            self._remedy(),
+            self._expected(
+                self.sealed.mod_roots[0].path,
+                "is not the one setup saw (it was moved, or made again)",
+            ),
+        )
+
+    def test_every_folder_right_is_the_bare_code_as_before(self) -> None:
+        self.assertIsNone(self._remedy())
+        self.assertIsNone(self._remedy(selected=False))
+
+    def test_a_compiled_launcher_keeps_the_bare_code(self) -> None:
+        shutil.rmtree(self.source)
+        self.assertIsNone(self._remedy(selected=False))
+
+    def _patches(self, sealed_policies: tuple[object, ...]):
+        async def launch(raw_request: bytes, **launch_kwargs: object) -> int:
+            raise ValueError("invalid_dayz_test_path_authority")
+
+        return (
+            patch.object(
+                dayz_test_tool, "open_approved_launcher", return_value=_Opened()
+            ),
+            patch.object(
+                dayz_test_tool.secure_launcher,
+                "load_verified_bundle",
+                return_value=_Bundle(sealed_policies),
+            ),
+            patch.object(
+                dayz_test_tool.secure_launcher,
+                "execute_secure_launcher_request",
+                side_effect=launch,
+            ),
+            patch.object(
+                dayz_test_tool,
+                "evaluate_steam_session",
+                return_value=steam_preflight.SteamSessionResult(
+                    error_code=None,
+                    steam_registered_pid=1,
+                    steam_live_pids=(1,),
+                    remediation=steam_preflight.REMEDIATION,
+                ),
+            ),
+            patch.object(
+                dayz_test_tool,
+                "evaluate_prerun_desktop",
+                return_value=mcp_capture.PrerunDesktopResult(
+                    error_code=None,
+                    desktop="unlocked",
+                    mean_brightness=80.0,
+                    nonblack_ratio=0.9,
+                    waited_s=0.01,
+                    remediation="",
+                ),
+            ),
+            patch.object(
+                dayz_test_tool,
+                "preflight_vpp_request",
+                return_value=native_launcher_transaction.VppPreflightResult(
+                    error_code=None,
+                    missing=(),
+                    warnings=(),
+                    hint=native_launcher_transaction.VPP_PREFLIGHT_HINT,
+                ),
+            ),
+            patch.object(
+                dayz_test_tool.launcher_registry,
+                "python_launcher_selected",
+                return_value=True,
+            ),
+        )
+
+    async def test_the_launch_error_names_the_folder_with_the_python_launcher(self) -> None:
+        from contextlib import ExitStack
+
+        shutil.rmtree(self.source)
+        expected = self._expected(
+            self.sealed.default_source.path, "is not there any more"
+        )
+        with ExitStack() as stack:
+            for patcher in self._patches((self.sealed,)):
+                stack.enter_context(patcher)
+            with self.assertRaises(dayz_test_tool.DayzTestToolError) as caught:
+                await dayz_test_tool.execute_dayz_test_run(
+                    _Runtime(),
+                    project="ExampleMod",
+                    mode="server",
+                    extra_mods=["@DayZ_MCP"],
+                )
+        self.assertEqual(caught.exception.code, expected)
+
+    async def test_the_launch_error_keeps_the_bare_code_when_every_folder_is_right(self) -> None:
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            for patcher in self._patches((self.sealed,)):
+                stack.enter_context(patcher)
+            with self.assertRaises(ValueError) as caught:
+                await dayz_test_tool.execute_dayz_test_run(
+                    _Runtime(),
+                    project="ExampleMod",
+                    mode="server",
+                    extra_mods=["@DayZ_MCP"],
+                )
+        self.assertEqual(str(caught.exception), "invalid_dayz_test_path_authority")
+
+    async def test_the_preflight_answer_carries_the_same_text_as_remediation(self) -> None:
+        from contextlib import ExitStack
+
+        from dayz_mcp import dayz_test_worker, request_path_authority
+
+        shutil.rmtree(self.source)
+        expected = self._expected(
+            self.sealed.default_source.path, "is not there any more"
+        )
+        runtime_policy = dayz_test_worker.WorkerRuntimePolicy(
+            dev_root=self.dev,
+            mod="ExampleMod",
+            diag_executable=r"C:\Program Files (x86)\Steam\steamapps\common\DayZ\DayZDiag_x64.exe",
+            game_directory=r"C:\Program Files (x86)\Steam\steamapps\common\DayZ",
+            mission_aliases=(
+                ("chernarus", os.path.join(self.missions, "dayzOffline.chernarusplus")),
+                ("livonia", os.path.join(self.missions, "dayzOffline.enoch")),
+                ("sakhal", os.path.join(self.missions, "dayzOffline.sakhal")),
+            ),
+            mods_root=self.mods,
+            build_temp_root=os.path.join(self.root, "tmp"),
+            build_source_basename=None,
+        )
+        os.makedirs(runtime_policy.build_temp_root, exist_ok=True)
+        for name in ("dayzOffline.enoch", "dayzOffline.sakhal"):
+            os.makedirs(os.path.join(self.missions, name), exist_ok=True)
+
+        expected_dev = self.dev
+
+        class Bundle:
+            sealed_policies: tuple[object, ...] = ()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def validated_worker_runtime(self, mod: str, dev_root: str):
+                if mod != "ExampleMod" or dev_root != expected_dev:
+                    raise ValueError("runtime_policy_invalid")
+                if not dayz_test_worker.runtime_policy_acceptable(runtime_policy):
+                    raise ValueError("runtime_policy_invalid")
+                return runtime_policy
+
+        bundle = Bundle()
+        bundle.sealed_policies = (self.sealed,)
+        self.assertIsInstance(
+            self.sealed, request_path_authority.SealedRequestProjectPolicy
+        )
+        with ExitStack() as stack:
+            for patcher in self._patches((self.sealed,)):
+                stack.enter_context(patcher)
+            stack.enter_context(
+                patch.object(
+                    dayz_test_tool.secure_launcher,
+                    "load_verified_bundle",
+                    return_value=bundle,
+                )
+            )
+            result = await dayz_test_tool.execute_dayz_test_run(
+                _Runtime(),
+                project="ExampleMod",
+                mode="server",
+                preflight=True,
+                extra_mods=["@DayZ_MCP"],
+            )
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error_code"], "invalid_dayz_test_path_authority")
+        self.assertEqual(result["remediation"], expected)
+        self.assertIsNone(result["build_errors"])
 
 
 if __name__ == "__main__":
