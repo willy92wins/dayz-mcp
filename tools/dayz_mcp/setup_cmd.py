@@ -4333,14 +4333,29 @@ def _python_launcher_dayz_test_run_report(
     launcher_served = policy_installed or _policy_blocked_on_project_input(policy)
     policy_missing_game: str | None = None
     policy_missing_folder: tuple[str, str] | None = None
+    policy_missing_error: str | None = None
     if launcher_served:
-        policy_missing_game = _policy_missing_diag(policy)
-        if policy_missing_game is None:
-            policy_missing_folder = _policy_missing_folder(policy)
+        policy_deadline = time.monotonic() + max(0.0, probe_timeout_s)
+        game, policy_missing_error = _probe_with_deadline(
+            lambda: _policy_missing_diag(policy), policy_deadline
+        )
+        if policy_missing_error is None and isinstance(game, str):
+            policy_missing_game = game
+        if policy_missing_error is None and policy_missing_game is None:
+            folder, policy_missing_error = _probe_with_deadline(
+                lambda: _policy_missing_folder(policy), policy_deadline
+            )
+            if (
+                policy_missing_error is None
+                and isinstance(folder, tuple)
+                and len(folder) == 2
+            ):
+                policy_missing_folder = (str(folder[0]), str(folder[1]))
     install_result: object = None
     install_error: str | None = None
     if (
         launcher_served
+        and policy_missing_error is None
         and policy_missing_game is None
         and policy_missing_folder is None
     ):
@@ -4360,6 +4375,7 @@ def _python_launcher_dayz_test_run_report(
     if (
         launcher_served
         and install_error is None
+        and policy_missing_error is None
         and policy_missing_game is None
         and policy_missing_folder is None
     ):
@@ -4371,6 +4387,7 @@ def _python_launcher_dayz_test_run_report(
         verified
         and install_error is None
         and launcher_served
+        and policy_missing_error is None
         and policy_missing_game is None
         and policy_missing_folder is None
     )
@@ -4396,6 +4413,9 @@ def _python_launcher_dayz_test_run_report(
             launcher_entry["remedy"] = _policy_folder_missing_remedy(
                 str(policy["path"]), project_name, folder
             )
+        elif policy_missing_error is not None:
+            launcher_entry["error"] = policy_missing_error
+            launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY
         elif not launcher_served:
             launcher_entry["error"] = _PYTHON_LAUNCHER_NOT_INSTALLED
             launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY

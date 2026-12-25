@@ -3662,6 +3662,43 @@ class PythonLauncherSetupTest(unittest.TestCase):
                 self.assertNotIn("error", obj["launcher"])
 
     @slow_test
+    def test_a_hanging_policy_missing_check_is_bounded_and_reported(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup([])
+        self.assertEqual(code, 0, first)
+        installs = len(self.install_calls)
+        real_diag = setup_cmd._policy_missing_diag
+        real_folder = setup_cmd._policy_missing_folder
+
+        def slow(probe: Callable[[dict[str, object]], object]) -> Callable[[dict[str, object]], object]:
+            def waiting(policy: dict[str, object]) -> object:
+                time.sleep(2.0)
+                return probe(policy)
+
+            return waiting
+
+        for name, patched in (
+            ("_policy_missing_diag", slow(real_diag)),
+            ("_policy_missing_folder", slow(real_folder)),
+        ):
+            with self.subTest(probe=name):
+                with mock.patch.object(setup_cmd, name, patched):
+                    code, payload, _text = self.run_setup([], probe_timeout_s=1.0)
+                self.assertEqual(code, 0, payload)
+                obj = payload["dayz_test_run"]
+                self.assertFalse(obj["ready"])
+                self.assertIn("launcher", obj["missing"])
+                launcher = obj["launcher"]
+                self.assertEqual(launcher["kind"], "python")
+                self.assertFalse(launcher["ok"])
+                self.assertEqual(launcher["projects"], [])
+                self.assertEqual(launcher["error"], "probe_timeout")
+                self.assertIsInstance(launcher["remedy"], str)
+                self.assertTrue(launcher["remedy"].strip())
+                self.assertIn(launcher["remedy"], obj["next_steps"])
+        self.assertEqual(len(self.install_calls), installs)
+
+    @slow_test
     def test_deleted_link_with_a_good_policy_is_created(self) -> None:
         self.install_prerequisites()
         code, first, _text = self.run_setup(self.policy_args())
