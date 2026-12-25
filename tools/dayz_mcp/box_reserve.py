@@ -372,6 +372,31 @@ def _python_launcher_lifecycle() -> tuple[list[str], str] | None:
         bundle.close()
 
 
+def _python_launcher_argv_matches(argv: list[str], expected: list[str]) -> bool:
+    """The launcher's line: only the two option paths fold case on Windows.
+
+    Flags and the ``-c`` source are text: folding them admits ``-i -s`` for
+    ``-I -S``.
+    """
+
+    if not argv or len(argv) != len(expected) or not _same_path(argv[0], expected[0]):
+        return False
+    folded = {
+        expected.index(name) + 1
+        for name in ("--bundle", "--site-packages")
+        if name in expected
+    }
+    for position in range(1, len(expected)):
+        if position in folded:
+            if os.path.normcase(argv[position]) != os.path.normcase(
+                expected[position]
+            ):
+                return False
+        elif argv[position] != expected[position]:
+            return False
+    return True
+
+
 def _python_launcher_peer(connection: object) -> SealedCaller | bool:
     """The lifecycle child the installed Python launcher starts, and no other.
 
@@ -407,15 +432,10 @@ def _python_launcher_peer_checked(connection: object) -> SealedCaller | bool:
     if parent is None:
         return False
     argv = child.cmdline()
-    if len(argv) != len(expected) or any(
-        os.path.normcase(actual) != os.path.normcase(wanted)
-        for actual, wanted in zip(argv, expected)
-    ):
+    if not _python_launcher_argv_matches(argv, expected):
         return False
     # samefile follows junctions and symlinks: an alias of the interpreter in
     # another folder would read its own pyvenv.cfg before this host runs.
-    if not _same_path(argv[0], expected[0]):
-        return False
     image = child.exe()
     if not _same_file(image, expected[0]):
         return False
