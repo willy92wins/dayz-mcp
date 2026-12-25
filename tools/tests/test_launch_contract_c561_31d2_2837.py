@@ -519,7 +519,12 @@ class AttestationTests(unittest.TestCase):
 
 class PreflightTests(unittest.IsolatedAsyncioTestCase):
     async def _preflight(self, runtime, **kwargs):
-        policy = _policy()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        # The preflight checks the profile folders of every started role exist.
+        for root in ("_server", "_client"):
+            os.makedirs(os.path.join(temporary.name, root, "profiles"))
+        policy = _policy(dev_root=temporary.name)
         with patch.object(dayz_test_tool, "open_approved_launcher", return_value=_Opened()), patch.object(
             dayz_test_tool.secure_launcher, "load_verified_bundle", return_value=_Bundle(_sealed(policy))
         ), patch.object(
@@ -1137,6 +1142,8 @@ class Round3Tests(unittest.IsolatedAsyncioTestCase):
             os.path.join(mods, "@DayZ_MCP"),
             os.path.join(missions, "dayzOffline.chernarusplus"),
             os.path.join(mods, "@Present"),
+            os.path.join(dev, "_server", "profiles"),
+            os.path.join(dev, "_client", "profiles"),
             other,
         ):
             os.makedirs(path)
@@ -1233,6 +1240,8 @@ class Round3Tests(unittest.IsolatedAsyncioTestCase):
             os.path.join(missions, "dayzOffline.chernarusplus"),
             os.path.join(mods, "@Present"),
             os.path.join(mods, "@Candidate"),
+            os.path.join(dev, "_server", "profiles"),
+            os.path.join(dev, "_client", "profiles"),
             os.path.join(mods, "@Dup"),
             os.path.join(other, "@Dup"),
             os.path.join(other, "@SecondRoot"),
@@ -1570,9 +1579,13 @@ class Round4Tests(unittest.IsolatedAsyncioTestCase):
 class Round5RegressionTests(unittest.IsolatedAsyncioTestCase):
     async def test_r5_client_reattach_preflight_survives_stopped_steam(self) -> None:
         """Previous tree: client reattach preflight returns status failed on steam_not_running."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        # The preflight checks the client's profile folder exists.
+        os.makedirs(os.path.join(temporary.name, "_client", "profiles"))
         runtime = _Runtime()
         with patch.object(dayz_test_tool, "open_approved_launcher", return_value=_Opened()), patch.object(
-            dayz_test_tool.secure_launcher, "load_verified_bundle", return_value=_Bundle(_sealed(_policy()))
+            dayz_test_tool.secure_launcher, "load_verified_bundle", return_value=_Bundle(_sealed(_policy(dev_root=temporary.name)))
         ), patch.object(
             dayz_test_tool, "preflight_vpp_request",
             return_value=type("V", (), {"error_code": None, "missing": (), "warnings": (), "hint": ""})(),

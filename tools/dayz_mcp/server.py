@@ -172,6 +172,7 @@ from dayz_mcp.server_cli import (
 from dayz_mcp.process_lifecycle import (
     ADOPTION_REVERT_PENDING,
     _caller_owns_run,
+    attach_peer_process_fields,
     caller_launched_row,
     caller_may_adopt_ownerless,
     empty_box,
@@ -260,6 +261,7 @@ from dayz_mcp.bridge_readiness import (
     _with_ready,
     _world_read_not_ready,
     compute_bridge_ready,
+    game_not_ready_error,
     server_arg_contract_canonical,
     server_arg_contract_hash,
 )
@@ -1597,6 +1599,7 @@ class Runtime:
         payload["live_admin_enabled"] = (
             admin if isinstance(admin, bool) else False
         )
+        attach_peer_process_fields(payload, getattr(self.state, "lifecycle", None))
         return payload
 
     def _version_state_for(self, version: str | None) -> tuple[str, str]:
@@ -1636,15 +1639,13 @@ class Runtime:
         state = peer_status["version_state"]
         if state == "never_polled_this_generation":
             if snapshot.get("require_version"):
-                raise ToolError(
-                    f"game_not_ready:reason={_game_not_ready_reason(snapshot, peer)}"
-                )
+                reason = _game_not_ready_reason(snapshot, peer)
+                raise ToolError(game_not_ready_error(snapshot, reason))
             return
         if state in {"legacy_blocked", "version_mismatch"}:
             if peer_status.get("last_poll_age_s") is None or not _peer_is_live(peer_status):
-                raise ToolError(
-                    f"game_not_ready:reason={_game_not_ready_reason(snapshot, peer)}"
-                )
+                reason = _game_not_ready_reason(snapshot, peer)
+                raise ToolError(game_not_ready_error(snapshot, reason))
             raise ToolError(f"{peer} peer version_state={state}: {peer_status['version_detail']}")
 
     def liveness_message(self, peer: str) -> str:
@@ -5149,7 +5150,12 @@ def _structured_not_ready_message(result: object) -> str | None:
     reason = result.get("reason")
     if not isinstance(reason, str) or not reason:
         return None
-    return f"game_not_ready:reason={reason}"
+    token = f"game_not_ready:reason={reason}"
+    error = result.get("error")
+    # A process reason travels with the window's text and hint after the token.
+    if isinstance(error, str) and (error == token or error.startswith(token + ":")):
+        return error
+    return token
 
 
 def _engine_readback_error_code(error: BaseException) -> str:
@@ -8513,6 +8519,25 @@ def _bridge_status_description() -> str:
         "daemon_modules.stale = source newer than daemon, not a crash. "
         "server_modules watches this tools process's loaded Python sources; "
         "stale lists changed content, unreadable lists unverifiable sources. "
+        "A peer that is not polling carries one additive field, process "
+        "(server_peer.process or client_peer.process): state is stuck (an "
+        "engine error dialog, reason engine_dialog, or a crash_reporter child: "
+        "the process exists but does not serve), gone (the run registered that "
+        "role with a pid and a creation time, the run is RUNNING or "
+        "RUNNING_IDLE, and that exact process no longer exists; reason "
+        "process_not_found, or process_identity_mismatch when the pid now "
+        "belongs to a process created at another time) or dialog (a window "
+        "without a terminal error marker: published, changes nothing). reason "
+        "names the cause, title and text the window when there is one, "
+        "error_dump the newest ErrorMessage_*.mdmp of that role's profile "
+        "folder not older than the process start (a file name only), and hint "
+        "the next call (call dayz_test_stop(run_id=...)); not_responding is "
+        "not published there. ready.reason then reads server_process_stuck, "
+        "server_process_gone, client_process_stuck or client_process_gone in "
+        "place of binding_not_ready, server_poll_stale or client_not_polling. "
+        "A peer that polls is not looked at, an unreadable state leaves the "
+        "answer without the field, and a run whose server is on another "
+        "machine has only the client's process. "
         "tool_registry_source_stale is always a boolean: true for stale OR "
         "unknown, false only for verified fresh. tool_registry_schema_signal "
         "is fresh | stale_client | unknown (stale_client means reopen the MCP "
@@ -8533,6 +8558,24 @@ def _bridge_status_description() -> str:
         "machine: ready judges only the local client, and a command for the "
         "server answers server_remote."
     )
+
+
+def _rebuild_fastmcp_settings() -> None:
+    """Complete FastMCP's Settings model before FastMCP is built.
+
+    mcp 1.27.2 quotes FastMCP in Settings.lifespan before FastMCP is defined
+    in its module, and pydantic-settings 2.16 warns about that incomplete
+    definition on every build. Another mcp without that Settings, or a failed
+    rebuild, leaves the start as it was.
+    """
+    try:
+        from mcp.server.fastmcp.server import Settings
+    except Exception:
+        return
+    try:
+        Settings.model_rebuild()
+    except Exception:
+        pass
 
 
 def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
@@ -8590,6 +8633,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     )
     pointer = skills_catalog.instructions_pointer(catalog)
     instructions = f"{base_instructions}\n{pointer}" if pointer else base_instructions
+    # Settings.lifespan quotes FastMCP before its definition; pydantic-settings
+    # 2.16 warns on every build until the model is rebuilt.
+    _rebuild_fastmcp_settings()
     app = FastMCP(
         name="dayz-mcp",
         instructions=instructions,
@@ -8862,6 +8908,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "and the box wait FIFO). box.foreign_holder names the other MCP "
             "instance, run and session (holder, purpose) behind a "
             "foreign DayZ when that instance's record matches it. "
+            "A box.runs[] row carries dead_roles when one of its roles has "
+            "no registered process any more. "
             "box.available_for distinguishes new_launch "
             "from adopt of an ownerless RUNNING_IDLE this session launched or "
             "whose use_state is abandoned. A protected run names use_state and, "
@@ -9157,7 +9205,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "wait_for_box_s and repeat the call. "
             "build=false never builds, even with clean=true. clean=true only "
             "passes -clear to AddonBuilder when build=true; pack_only=true "
-            "also requires build=true. "
+            "also requires build=true. Every call without preflight=true opens "
+            "DayZ, also with build=true and pack_only=true; pack_only only "
+            "skips binarization. "
             "build=true binarizes only when pack_only is false and the source "
             "has binarizable assets. Binarize requires the source folder name "
             "to match the PBO namespace, ignoring ASCII case, and otherwise "
@@ -14996,11 +15046,19 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     _camera_attempt, status, presence
                 )
         if result.get("isError"):
-            raise ToolError(
-                _wire_safe_error(
-                    runtime, "capture_screenshot", result.get("error") or result
-                )
+            error = _wire_safe_error(
+                runtime, "capture_screenshot", result.get("error") or result
             )
+            remediation = result.get("remediation")
+            if (
+                error == "frame_client_all_black"
+                # Only the known constant passes: any other text could carry
+                # a host path into the MCP client's error.
+                and remediation == mcp_capture.LID_CLOSED_CAPTURE_TEXT
+            ):
+                # ba3e0f4d: a closed lid draws nothing; say it beside the code.
+                error = f"{error}; {remediation}"
+            raise ToolError(error)
         inline = result.get("inline") or {}
         data = inline.get("data")
         if not isinstance(data, str):
@@ -16583,6 +16641,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "binding_not_ready is retried until "
             "timeout_s (not_ready_probes, last_error in the response); any "
             "other not-ready reason aborts on the first probe. "
+            "players_at_least, players_at_most and entity_state read the server, "
+            "so only server_process_stuck and server_process_gone end them at the first "
+            "probe, with the window's title and text and the hint (call "
+            "dayz_test_stop(run_id=...)); a stuck or gone client does not end "
+            "them: look for it in bridge_status client_peer.process. "
             "players_* probes are server reads and need no client: while a "
             "client loads they count the players the server has, so a client "
             "that never joins ends the wait at timeout_s with satisfied false. "
@@ -16698,7 +16761,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "Appends to a local shared inbox under a cross-process lock; ids "
             "are checked unique under the append lock. If another writer "
             "holds that lock for 10 s, the call fails with inbox_busy and "
-            "writes nothing. Works even when the game and daemon are down."
+            "writes nothing. Works even when the game and daemon are down. "
+            "This inbox stays on this PC only and is sent to nobody; a "
+            "dayz-mcp bug worth telling its authors about goes, if the person "
+            "wants, to https://github.com/willy92wins/dayz-mcp/issues, and "
+            "the agent does not open it on its own."
         )
     )
     async def pipeline_feedback(
@@ -16713,7 +16780,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         ],
         project: Annotated[str, Field(max_length=inbox.PROJECT_MAX_CHARS)] = "",
     ) -> dict[str, Any]:
-        """File pipeline feedback from any agent session: a bug you hit, a request for a missing capability, a finding worth recording, or a tool/playbook you built (kind=tool_contribution). For contributions, reference artifacts at DURABLE paths (never session scratchpads). Enforced limits, in characters: title 1..120, body 1..8000, project 0..64. An over-length value is rejected by the published inputSchema (Pydantic type=string_too_long) before inbox; trim to those caps without guessing. Published minLength counts raw characters, spaces included; inbox strips title, so a whitespace-only title is schema-legal then bad_args: title empty. Appends to a local shared inbox under a cross-process lock; ids are checked unique under the append lock. If another writer holds that lock for 10 s, the call fails with inbox_busy and writes nothing. Works even when the game and daemon are down."""
+        """File pipeline feedback from any agent session: a bug you hit, a request for a missing capability, a finding worth recording, or a tool/playbook you built (kind=tool_contribution). For contributions, reference artifacts at DURABLE paths (never session scratchpads). Enforced limits, in characters: title 1..120, body 1..8000, project 0..64. An over-length value is rejected by the published inputSchema (Pydantic type=string_too_long) before inbox; trim to those caps without guessing. Published minLength counts raw characters, spaces included; inbox strips title, so a whitespace-only title is schema-legal then bad_args: title empty. Appends to a local shared inbox under a cross-process lock; ids are checked unique under the append lock. If another writer holds that lock for 10 s, the call fails with inbox_busy and writes nothing. Works even when the game and daemon are down. This inbox stays on this PC only and is sent to nobody; a dayz-mcp bug worth telling its authors about goes, if the person wants, to https://github.com/willy92wins/dayz-mcp/issues, and the agent does not open it on its own."""
         # The lock here only preserves the one-tool-at-a-time client invariant;
         # these tools do not call the bridge.
         async with runtime.tool_lock:
@@ -17179,6 +17246,13 @@ def _answer_start_refusal(reason: str, instance_token: str | None = None) -> Non
     older server and falls back to initialize.
     """
     remedy = _start_refusal_remedy(instance_token)
+    isatty = getattr(sys.stdin, "isatty", None)
+    if callable(isatty):
+        try:
+            if isatty():
+                return
+        except Exception:
+            pass
     reader = getattr(sys.stdin, "buffer", sys.stdin)
     if reader is None:
         return

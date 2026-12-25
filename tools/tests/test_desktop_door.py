@@ -1505,11 +1505,25 @@ class DesktopDoorRecordTest(_DoorCase):
         self.assertEqual(result.stdout, b"ok")
         self.assertEqual(self._stop_serve(serve), 0)
         data = json.loads(report.read_text(encoding="utf-8"))
-        self.assertEqual(data["outcomes"][0][0], "failed")
-        self.assertIn(
-            data["outcomes"][0][1], desktop_door.ATOMIC_REPLACE_RETRY_WINERRORS
+        outcomes = data["outcomes"]
+        # _wait_door reads the file in a loop, so it can hold its handle open
+        # on any retry after the first: every failure is a retry winerror,
+        # the last attempt is the one replace that succeeds.
+        self.assertGreaterEqual(len(outcomes), 2, outcomes)
+        self.assertEqual(outcomes[0][0], "failed", outcomes)
+        for status, winerror in outcomes[:-1]:
+            self.assertEqual(status, "failed", outcomes)
+            self.assertIn(
+                winerror,
+                desktop_door.ATOMIC_REPLACE_RETRY_WINERRORS,
+                outcomes,
+            )
+        self.assertEqual(outcomes[-1], ["replaced", None], outcomes)
+        self.assertEqual(
+            [status for status, _winerror in outcomes].count("replaced"),
+            1,
+            outcomes,
         )
-        self.assertEqual(data["outcomes"][1], ["replaced", None])
 
     def test_a_permission_error_without_a_retry_winerror_is_tried_once(self) -> None:
         report = self.base / "replace-report.json"

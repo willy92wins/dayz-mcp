@@ -48,7 +48,20 @@ READY_REASONS = frozenset({
     "creation_time_unreadable",
     "bridge_disabled",
     "server_remote",
+    "server_process_stuck",
+    "server_process_gone",
+    "client_process_stuck",
+    "client_process_gone",
 })
+# ready.reason values that name the peer's own process.  They only take the
+# place of binding_not_ready, server_poll_stale and client_not_polling.
+PROCESS_READY_REASONS = frozenset({
+    "server_process_stuck",
+    "server_process_gone",
+    "client_process_stuck",
+    "client_process_gone",
+})
+_PROCESS_STATE_REASON_TAIL = {"stuck": "process_stuck", "gone": "process_gone"}
 # Public tools named when ready is false. Never lifecycle_status.
 # OK payloads do not get next_step here.
 _READY_NEXT_TOOLS: dict[str, str] = {
@@ -72,6 +85,10 @@ _READY_NEXT_TOOLS: dict[str, str] = {
     "arg_contract_mismatch": "bridge_status",
     "capabilities_unknown": "bridge_status",
     "client_legacy_blocked": "dayz_test_run",
+    "server_process_stuck": "dayz_test_stop",
+    "server_process_gone": "dayz_test_stop",
+    "client_process_stuck": "dayz_test_stop",
+    "client_process_gone": "dayz_test_stop",
 }
 
 
@@ -145,6 +162,76 @@ def _server_caps_not_ready(server: dict[str, Any]) -> str | None:
     return "capabilities_unknown"
 
 
+_READY_WITH_PROCESS_FALLBACKS = frozenset({
+    "binding_not_ready",
+    "server_poll_stale",
+    "client_not_polling",
+})
+
+
+def _peer_process_reason(status: Any, peer: str) -> str | None:
+    """The ready reason the peer's own process gives (stuck or gone), or None.
+
+    A ``dialog`` is a window without a terminal marker: it changes nothing.
+    """
+    if not isinstance(status, dict):
+        return None
+    block = status.get(f"{peer}_peer")
+    if not isinstance(block, dict):
+        return None
+    process = block.get("process")
+    if not isinstance(process, dict):
+        return None
+    state = process.get("state")
+    tail = _PROCESS_STATE_REASON_TAIL.get(state) if isinstance(state, str) else None
+    return f"{peer}_{tail}" if tail else None
+
+
+def _reason_with_process(status: Any, peer: str, fallback: str) -> str:
+    """fallback, or the process reason when that is one of the three fallbacks."""
+    if fallback in _READY_WITH_PROCESS_FALLBACKS:
+        process_reason = _peer_process_reason(status, peer)
+        if process_reason is not None:
+            return process_reason
+    return fallback
+
+
+def _not_ready_with_process(status: Any, peer: str, fallback: str) -> dict[str, Any]:
+    return {"ready": False, "reason": _reason_with_process(status, peer, fallback)}
+
+
+def _process_error_detail(status: object, reason: str) -> str:
+    """Window text and hint of a process reason, or '' when there are none."""
+    if reason not in PROCESS_READY_REASONS:
+        return ""
+    peer = reason.split("_", 1)[0]
+    block = status.get(f"{peer}_peer") if isinstance(status, dict) else None
+    process = block.get("process") if isinstance(block, dict) else None
+    if not isinstance(process, dict):
+        return ""
+    if _peer_process_reason(status, peer) != reason:
+        return ""
+    title = process.get("title")
+    text = process.get("text")
+    hint = process.get("hint")
+    detail = ""
+    if isinstance(title, str) and title.strip():
+        detail = title.strip()
+    if isinstance(text, str) and text.strip():
+        detail = f"{detail}: {text.strip()}" if detail else text.strip()
+    if isinstance(hint, str) and hint.strip():
+        detail = f"{detail}; {hint.strip()}" if detail else hint.strip()
+    return detail
+
+
+def game_not_ready_error(status: object, reason: str) -> str:
+    """``game_not_ready:reason=<reason>``, with the window text and hint when
+    the reason names a peer's stuck or gone process."""
+    base = f"game_not_ready:reason={reason}"
+    detail = _process_error_detail(status, reason)
+    return f"{base}: {detail}" if detail else base
+
+
 def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
     """Return {ready, reason} for a bridge_status snapshot. Additive field.
 
@@ -175,9 +262,9 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
     s_block = _FENCE_BLOCK_READY.get(s_bind)
     c_block = _FENCE_BLOCK_READY.get(c_bind)
     if s_block:
-        return {"ready": False, "reason": s_block}
+        return _not_ready_with_process(status, "server", s_block)
     if c_block:
-        return {"ready": False, "reason": c_block}
+        return _not_ready_with_process(status, "client", c_block)
     if s_bind == "LEGACY_UNBOUND" and s_age is not None:
         return {"ready": False, "reason": "legacy_unbound"}
     if c_bind == "LEGACY_UNBOUND" and c_age is not None:
@@ -188,16 +275,24 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
             return {"ready": False, "reason": caps_reason}
     if s_live and c_live and s_state == "ok" and c_state == "ok":
         return {"ready": True, "reason": "ready"}
-    if s_bind == "BOUND" and not _finite_poll_age(server.get("bound_last_poll_age_s")):
-        return {"ready": False, "reason": "binding_not_ready"}
-    if c_bind == "BOUND" and not _finite_poll_age(client.get("bound_last_poll_age_s")):
-        return {"ready": False, "reason": "binding_not_ready"}
+    s_bound_age = server.get("bound_last_poll_age_s")
+    c_bound_age = client.get("bound_last_poll_age_s")
+    if (s_bind == "BOUND" and not _finite_poll_age(s_bound_age)) or (
+        c_bind == "BOUND" and not _finite_poll_age(c_bound_age)
+    ):
+        # A server that polled before and then died or got stuck is named
+        # before the client's first poll; a healthy one still lets the
+        # client's own stuck or gone process be named.
+        reason = _reason_with_process(status, "server", "binding_not_ready")
+        if reason == "binding_not_ready":
+            reason = _reason_with_process(status, "client", "binding_not_ready")
+        return {"ready": False, "reason": reason}
     if s_age is None and c_age is None:
         return {"ready": False, "reason": "no_run"}
     if not s_live:
-        return {"ready": False, "reason": "server_poll_stale"}
+        return _not_ready_with_process(status, "server", "server_poll_stale")
     if not c_live:
-        return {"ready": False, "reason": "client_not_polling"}
+        return _not_ready_with_process(status, "client", "client_not_polling")
     if c_age is not None and c_state == "legacy_blocked":
         return {"ready": False, "reason": "client_legacy_blocked"}
     if (
@@ -228,15 +323,15 @@ def _remote_server_client_ready(status: dict[str, Any]) -> dict[str, Any]:
     c_bind = client.get("binding_state")
     c_block = _FENCE_BLOCK_READY.get(c_bind)
     if c_block:
-        return {"ready": False, "reason": c_block}
+        return _not_ready_with_process(status, "client", c_block)
     if c_bind == "LEGACY_UNBOUND" and c_age is not None:
         return {"ready": False, "reason": "legacy_unbound"}
     if c_live and c_state == "ok":
         return {"ready": True, "reason": "ready"}
     if c_bind == "BOUND" and not _finite_poll_age(client.get("bound_last_poll_age_s")):
-        return {"ready": False, "reason": "binding_not_ready"}
+        return _not_ready_with_process(status, "client", "binding_not_ready")
     if not c_live:
-        return {"ready": False, "reason": "client_not_polling"}
+        return _not_ready_with_process(status, "client", "client_not_polling")
     if c_age is not None and c_state == "legacy_blocked":
         return {"ready": False, "reason": "client_legacy_blocked"}
     return {"ready": False, "reason": "version_mismatch"}
@@ -261,7 +356,7 @@ def _server_read_ready(status: dict[str, Any]) -> dict[str, Any]:
     s_bind = server.get("binding_state")
     s_block = _FENCE_BLOCK_READY.get(s_bind)
     if s_block:
-        return {"ready": False, "reason": s_block}
+        return _not_ready_with_process(status, "server", s_block)
     if s_bind == "LEGACY_UNBOUND" and s_age is not None:
         return {"ready": False, "reason": "legacy_unbound"}
     if s_live:
@@ -271,11 +366,11 @@ def _server_read_ready(status: dict[str, Any]) -> dict[str, Any]:
         if server.get("version_state") == "ok":
             return {"ready": True, "reason": "ready"}
     if s_bind == "BOUND" and not _finite_poll_age(server.get("bound_last_poll_age_s")):
-        return {"ready": False, "reason": "binding_not_ready"}
+        return _not_ready_with_process(status, "server", "binding_not_ready")
     if s_age is None and client.get("last_poll_age_s") is None:
         return {"ready": False, "reason": "no_run"}
     if not s_live:
-        return {"ready": False, "reason": "server_poll_stale"}
+        return _not_ready_with_process(status, "server", "server_poll_stale")
     return {"ready": False, "reason": "version_mismatch"}
 
 
@@ -297,7 +392,7 @@ def _world_read_not_ready(
     reason = str(verdict["reason"])
     return {
         "ok": False,
-        "error": f"game_not_ready:reason={reason}",
+        "error": game_not_ready_error(status, reason),
         "code": "not_ready",
         "reason": reason,
         "next_step": _next_public_call(runtime, "bridge_status"),
@@ -1018,7 +1113,8 @@ def _game_not_ready_reason(
             return "server_remote"
         key = "client_peer" if peer == "client" else "server_peer"
         if not _peer_is_live(status.get(key)):
-            return "client_not_polling" if peer == "client" else "server_poll_stale"
+            fallback = "client_not_polling" if peer == "client" else "server_poll_stale"
+            return _reason_with_process(status, peer, fallback)
     if not isinstance(status, dict):
         return "no_run"
     reason = compute_bridge_ready(status)["reason"]

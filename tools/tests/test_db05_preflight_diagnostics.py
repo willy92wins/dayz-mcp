@@ -16,6 +16,9 @@ from tests.test_steam_preflight import _MutableSteamProvider
 class Db05DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.policy = fixtures._policy()
+        # The fixture policy's dev_root is not on disk: the instance folder
+        # check has its own tests (test_instance_config_missing_remedy).
+        self._patch(tool, "_instance_folder_missing", return_value=None)
         self.provider = _MutableSteamProvider()
         self.runtime = fixtures._Runtime({"runs": [{
             "run_id": fixtures.RUN_ID, "state": "RUNNING_IDLE",

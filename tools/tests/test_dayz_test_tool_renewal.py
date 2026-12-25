@@ -59,11 +59,14 @@ class DayzTestRunRenewalTest(unittest.IsolatedAsyncioTestCase):
         return (
             patch.object(dayz_test_tool, "open_approved_launcher", side_effect=[_Opened(), _Opened()]),
             patch.object(dayz_test_tool.secure_launcher, "load_verified_bundle", side_effect=loader),
+            # The fixture policy's dev_root is not on disk: the instance folder
+            # check has its own tests (test_instance_config_missing_remedy).
+            patch.object(dayz_test_tool, "_instance_folder_missing", return_value=None),
         )
 
     async def _run(self, runtime, loader):
-        opened, loading = self._patches(loader)
-        with opened, loading:
+        opened, loading, folders = self._patches(loader)
+        with opened, loading, folders:
             return await dayz_test_tool.execute_dayz_test_run(
                 runtime,
                 project="ExampleMod",
@@ -150,11 +153,8 @@ class DayzTestRunRenewalTest(unittest.IsolatedAsyncioTestCase):
         policy = _policy()
         loader = [_Bundle(_sealed(policy))]
         runtime = _RenewingRuntime(RENEWED)
-        with patch.object(
-            dayz_test_tool, "open_approved_launcher", return_value=_Opened()
-        ), patch.object(
-            dayz_test_tool.secure_launcher, "load_verified_bundle", side_effect=loader
-        ):
+        opened, loading, folders = self._patches(loader)
+        with opened, loading, folders:
             result = await dayz_test_tool.execute_dayz_test_run(
                 runtime,
                 project="ExampleMod",

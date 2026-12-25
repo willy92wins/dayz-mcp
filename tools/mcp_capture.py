@@ -1270,14 +1270,27 @@ def run_prerun_desktop_gate(
 GUID_VIDEO_SUBGROUP = "7516b95f-f776-4464-8c53-06167f40cc99"
 # powercfg VIDEOIDLE: seconds until the display turns off, 0 never.
 GUID_VIDEO_POWERDOWN_TIMEOUT = "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e"
+# ba3e0f4d: a laptop with its lid closed and no other display ran the game for
+# minutes and every capture read frame_client_all_black.
+GUID_LIDSWITCH_STATE_CHANGE = "ba3e0f4d-b817-4094-a2d1-d56379e6a0f3"
+DEVICE_NOTIFY_CALLBACK = 2
+PBT_POWERSETTINGCHANGE = 0x8013
+# The registration answers at once, from another thread.
+LID_STATE_WAIT_S = 1.0
+LID_CLOSED_CAPTURE_TEXT = (
+    "The lid of this PC is closed, so the client window may draw nothing; "
+    "open the lid or connect another display, then capture again."
+)
 
 
 @dataclass(frozen=True, slots=True)
 class DisplayIdle:
-    """Session idle and display-off timeout, as read_display_idle read them."""
+    """Session idle, display-off timeout and lid state, as read_display_idle
+    read them."""
 
     session_idle_s: float | None
     display_timeout_s: int | None
+    lid_closed: bool | None
 
 
 def _idle_s(tick_ms: int, last_input_ms: int) -> float:
@@ -1379,20 +1392,168 @@ def _read_display_timeout_s() -> int | None:
         return None
 
 
+def _read_lid_closed() -> bool | None:
+    """True when this PC has a lid and the lid switch reports it closed,
+    False when it reports it open, None when there is no lid or the read
+    failed.
+
+    GetPwrCapabilities says whether a lid exists: without one nobody is
+    registered for and nothing waits. With one, the lid-switch setting
+    answers at once, from another thread, with a POWERBROADCAST_SETTING
+    whose Data is a DWORD: 0 closed, 1 open. The wait is bounded, the
+    registration is always removed, and the callback object stays alive
+    until after that. Nothing raises.
+    """
+    try:
+        import ctypes
+        import threading
+        import uuid
+
+        class _SystemPowerCapabilities(ctypes.Structure):
+            # One BOOLEAN per field, as powrprof.h declares them; LidPresent is
+            # the third byte.
+            _fields_ = [
+                ("PowerButtonPresent", ctypes.c_ubyte),
+                ("SleepButtonPresent", ctypes.c_ubyte),
+                ("LidPresent", ctypes.c_ubyte),
+                ("SystemS1", ctypes.c_ubyte),
+                ("SystemS2", ctypes.c_ubyte),
+                ("SystemS3", ctypes.c_ubyte),
+                ("SystemS4", ctypes.c_ubyte),
+                ("SystemS5", ctypes.c_ubyte),
+                ("HiberFilePresent", ctypes.c_ubyte),
+                ("FullWake", ctypes.c_ubyte),
+                ("VideoDimPresent", ctypes.c_ubyte),
+                ("ApmPresent", ctypes.c_ubyte),
+                ("UpsPresent", ctypes.c_ubyte),
+                ("ThermalControl", ctypes.c_ubyte),
+                ("ProcessorThrottle", ctypes.c_ubyte),
+                ("ProcessorMinThrottle", ctypes.c_ubyte),
+                ("ProcessorMaxThrottle", ctypes.c_ubyte),
+                ("FastSystemS4", ctypes.c_ubyte),
+                ("Hiberboot", ctypes.c_ubyte),
+                ("WakeAlarmPresent", ctypes.c_ubyte),
+                ("AoAc", ctypes.c_ubyte),
+                ("DiskSpinDown", ctypes.c_ubyte),
+                ("HiberFileType", ctypes.c_ubyte),
+                ("AoAcConnectivitySupported", ctypes.c_ubyte),
+                ("spare3", ctypes.c_ubyte * 6),
+                ("SystemBatteriesPresent", ctypes.c_ubyte),
+                ("BatteriesAreShortTerm", ctypes.c_ubyte),
+                ("BatteryScale", ctypes.c_uint * 6),
+                ("AcOnLineWake", ctypes.c_int),
+                ("SoftLidWake", ctypes.c_int),
+                ("RtcWake", ctypes.c_int),
+                ("MinDeviceWakeState", ctypes.c_int),
+                ("DefaultLowLatencyWake", ctypes.c_int),
+            ]
+
+        class _PowerBroadcastSetting(ctypes.Structure):
+            _fields_ = [
+                ("PowerSetting", ctypes.c_ubyte * 16),
+                ("DataLength", ctypes.c_uint),
+                ("Data", ctypes.c_ubyte * 4),
+            ]
+
+        callback_type = ctypes.WINFUNCTYPE(
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+        )
+
+        class _SubscribeParameters(ctypes.Structure):
+            _fields_ = [
+                ("Callback", callback_type),
+                ("Context", ctypes.c_void_p),
+            ]
+
+        powrprof = ctypes.WinDLL("powrprof", use_last_error=True)
+        powrprof.GetPwrCapabilities.argtypes = [
+            ctypes.POINTER(_SystemPowerCapabilities)
+        ]
+        powrprof.GetPwrCapabilities.restype = ctypes.c_ubyte
+        powrprof.PowerSettingRegisterNotification.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        powrprof.PowerSettingRegisterNotification.restype = ctypes.c_uint
+        powrprof.PowerSettingUnregisterNotification.argtypes = [ctypes.c_void_p]
+        powrprof.PowerSettingUnregisterNotification.restype = ctypes.c_uint
+
+        capabilities = _SystemPowerCapabilities()
+        if not powrprof.GetPwrCapabilities(ctypes.byref(capabilities)):
+            return None
+        if not capabilities.LidPresent:
+            return None
+
+        lid_setting = uuid.UUID(GUID_LIDSWITCH_STATE_CHANGE)
+        guid = (ctypes.c_ubyte * 16).from_buffer_copy(lid_setting.bytes_le)
+        closed: list[bool] = []
+        reported = threading.Event()
+
+        def _on_setting(_context, kind, setting):
+            try:
+                if kind != PBT_POWERSETTINGCHANGE or not setting:
+                    return 0
+                broadcast = ctypes.cast(
+                    setting, ctypes.POINTER(_PowerBroadcastSetting)
+                ).contents
+                if uuid.UUID(bytes_le=bytes(broadcast.PowerSetting)) != lid_setting:
+                    return 0
+                if broadcast.DataLength < ctypes.sizeof(ctypes.c_uint):
+                    return 0
+                state = int.from_bytes(bytes(broadcast.Data[:4]), "little")
+                if state in (0, 1) and not closed:
+                    closed.append(state == 0)
+                    reported.set()
+            except Exception:
+                pass
+            return 0
+
+        callback = callback_type(_on_setting)
+        parameters = _SubscribeParameters(Callback=callback, Context=None)
+        registration = ctypes.c_void_p()
+        code = powrprof.PowerSettingRegisterNotification(
+            ctypes.byref(guid),
+            DEVICE_NOTIFY_CALLBACK,
+            ctypes.byref(parameters),
+            ctypes.byref(registration),
+        )
+        if code != 0:
+            return None
+        try:
+            if not reported.wait(LID_STATE_WAIT_S):
+                return None
+            return closed[0] if closed else None
+        finally:
+            # callback and parameters are still referenced here: Windows may
+            # call the callback until the registration is removed.
+            powrprof.PowerSettingUnregisterNotification(registration)
+    except Exception:
+        return None
+
+
 def read_display_idle() -> DisplayIdle:
-    """Seconds since the last input of the session this process runs in, and
+    """Seconds since the last input of the session this process runs in,
     the display-off timeout of the active power scheme for the current power
-    source, in seconds, 0 never.
+    source, in seconds, 0 never, and whether a laptop lid is closed.
 
     Each is read on its own and is None when its read fails; the timeout is
-    also None when Windows reports neither AC nor battery power, and both are
+    also None when Windows reports neither AC nor battery power, the lid is
+    None when the PC has no lid or the lid read failed, and all three are
     None off Windows. Nothing raises. An application can hold the display on
     past the timeout, so idle past a non-zero timeout says the display MAY be
-    off. Nothing here keeps the display awake (d490).
+    off. A laptop lid reported closed says so. Nothing here keeps the display
+    awake (d490).
     """
     if sys.platform != "win32":
-        return DisplayIdle(None, None)
-    return DisplayIdle(_read_session_idle_s(), _read_display_timeout_s())
+        return DisplayIdle(None, None, None)
+    return DisplayIdle(
+        _read_session_idle_s(), _read_display_timeout_s(), _read_lid_closed()
+    )
 
 
 def _grab_subprocess_env(base: dict[str, str] | None = None) -> dict[str, str]:
@@ -1941,6 +2102,9 @@ def grab_stable_frame(
                 "(identical sha by construction); use detail.distinct_frames "
                 "/ max_adjacent_delta"
             )
+            # ba3e0f4d: a closed lid draws nothing and answers the same code.
+            if read_display_idle().lid_closed is True:
+                payload["remediation"] = LID_CLOSED_CAPTURE_TEXT
             return payload
         chosen.info["window"] = chosen_result.get("window")
         chosen.info["sha256"] = chosen_result.get("sha256")
