@@ -16,13 +16,13 @@ the dayz_test_run wiring patches evaluate_display_idle.
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import struct
+import tempfile
 import threading
 import time
 import unittest
 import uuid
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -584,6 +584,14 @@ def _steam(error_code: str | None = None) -> steam_preflight.SteamSessionResult:
 class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         no_server_boot_wait(self)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        # A dev root whose role roots and default leaves exist, so the
+        # preflight's instance-folder check passes (test_instance_config_
+        # missing_remedy covers the check itself).
+        dev_root = Path(temporary.name)
+        for root in ("_server", "_client"):
+            (dev_root / root / "profiles").mkdir(parents=True)
         self.terminal = {
             "cleanup_degraded": False,
             "error_code": None,
@@ -595,7 +603,7 @@ class DisplayIdleWiringTest(unittest.IsolatedAsyncioTestCase):
         self.desktop = Mock(return_value=_desktop())
         self.display = Mock(return_value=_IDLE)
         self.steam = Mock(return_value=_steam())
-        bundle = _Bundle(_sealed(_policy()))
+        bundle = _Bundle(_sealed(_policy(dev_root=str(dev_root))))
         for owner, name, value in (
             (dayz_test_tool, "open_approved_launcher", Mock(return_value=_Opened())),
             (

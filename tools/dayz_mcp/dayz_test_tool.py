@@ -1378,6 +1378,59 @@ def _server_profile_root(
     return None
 
 
+def _instance_folder_missing(
+    policy: dayz_test_request.RequestProjectPolicy, mode: str
+) -> str | None:
+    """The first profile folder a launch of ``mode`` needs that is not a
+    directory, or None when every one of them is there.
+
+    Every started role needs its root (dev_root\\_server, dev_root\\_client).
+    The default instance also needs its ``profiles`` leaf: docs/INSTALL.md
+    requires it and setup creates it. A named instance creates its own
+    ``profiles-<token>`` leaf during the launch, so only its root is needed.
+    """
+    record = _mode_record(mode)
+    if record is None:
+        return None
+    leaf = _planned_profile_leaf()
+    needed: list[str] = []
+    for step in record.steps:
+        if step.kind != "start" or not step.root:
+            continue
+        root = ntpath.join(policy.dev_root, step.root)
+        needed.append(root)
+        if leaf == "profiles":
+            needed.append(ntpath.join(root, leaf))
+    for folder in needed:
+        try:
+            if not Path(folder).is_dir():
+                return folder
+        except OSError:
+            return folder
+    return None
+
+
+def _instance_config_missing_remediation(
+    policy: dayz_test_request.RequestProjectPolicy, mode: str
+) -> str | None:
+    """The next step when an instance_config_missing failure is a profile
+    folder that is not there, or None for any other cause of that code."""
+    folder = _instance_folder_missing(policy, mode)
+    if folder is None:
+        return None
+    from dayz_mcp.instance_context import command_instance_selector
+    from dayz_mcp.server_cli import bound_instance_token
+
+    try:
+        selector = command_instance_selector(bound_instance_token())
+    except Exception:
+        selector = ""
+    return (
+        f"The profile folder {folder} is missing: run "
+        f"dayz-mcp setup --json{selector} to create it, then run the test again."
+    )
+
+
 def _probe_server_boot_rpt(
     profiles_dir: Path,
     dev_root: str,
@@ -3437,6 +3490,8 @@ async def _execute_request(
             if terminal.error_code == SERVER_START_HUNG
             else _NAMESPACE_SOURCE_MISMATCH_REMEDIATION
             if terminal.error_code == _NAMESPACE_SOURCE_MISMATCH
+            else _instance_config_missing_remediation(policy, public_mode)
+            if terminal.error_code == "instance_config_missing"
             else None
         ),
         client_terminated=client_terminated,
@@ -4123,6 +4178,28 @@ async def _execute_preflight(
                 vpp_warnings=list(vpp.warnings),
             )
             return finish(failed, bridge_default)
+        missing_remediation = _instance_config_missing_remediation(policy, mode)
+        if missing_remediation is not None:
+            # The launch would fail as instance_config_missing on this folder;
+            # answer the same code and text here, and create nothing.
+            refused = _compact_result(
+                terminal=WorkerTerminal(
+                    cleanup_degraded=False,
+                    error_code="instance_config_missing",
+                    exit_code=1,
+                    ok=False,
+                    run_id=None,
+                ),
+                project=policy.mod,
+                mode=mode,
+                started_at=started_at,
+                artifacts_paths=[],
+                phase="validating",
+                remediation=missing_remediation,
+                vpp_missing=list(vpp.missing),
+                vpp_warnings=list(vpp.warnings),
+            )
+            return finish(refused, bridge_default)
         succeeded = _compact_result(
             terminal=WorkerTerminal(
                 cleanup_degraded=False,

@@ -459,10 +459,19 @@ class PreflightTest(unittest.IsolatedAsyncioTestCase):
 
         vpp = native_launcher_transaction.VppPreflightResult(error_code=None, missing=(), warnings=(), hint="fixture")
         launch = AsyncMock()
+        import tempfile
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        # The preflight checks the server's profile folder exists.
+        os.makedirs(os.path.join(temporary.name, "_server", "profiles"))
+        policy = dataclasses.replace(
+            _policy(dev_root=temporary.name), allow_retail_server=True
+        )
         with (
             patch.object(dayz_test_tool, "open_approved_launcher", return_value=_Opened()),
             patch.object(
-                dayz_test_tool.secure_launcher, "load_verified_bundle", return_value=_Bundle(_sealed(_retail_policy()))
+                dayz_test_tool.secure_launcher, "load_verified_bundle", return_value=_Bundle(_sealed(policy))
             ),
             patch.object(dayz_test_tool, "build_run_request", side_effect=capture),
             patch.object(dayz_test_tool, "preflight_vpp_request", return_value=vpp),

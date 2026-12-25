@@ -1713,7 +1713,13 @@ class DayzTestExecutionTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["status"], "succeeded")
 
     async def test_preflight_client_reattach_preserves_requested_run_id(self) -> None:
-        policy = _policy()
+        import tempfile
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        # The preflight checks the client's profile folder exists.
+        os.makedirs(os.path.join(temporary.name, "_client", "profiles"))
+        policy = _policy(dev_root=temporary.name)
         runtime = _Runtime()
 
         async def launch(raw_request: bytes, **kwargs: object) -> int:
