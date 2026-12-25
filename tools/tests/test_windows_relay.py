@@ -15,6 +15,7 @@ import base64
 import hashlib
 import json
 import os
+import queue
 import shutil
 import struct
 import subprocess
@@ -1009,6 +1010,43 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertIsNotNone(observed_at)
         self.assertGreaterEqual(observed_at - set_at["value"], 0.0)
         self.assertLess(observed_at - set_at["value"], 2.0)
+        self.assert_no_leftovers()
+
+    def test_a_cancel_that_arrives_with_the_start_command_does_not_start(self) -> None:
+        self.configure(
+            worker={
+                "steps": [
+                    {"op": "send", "frame": _b16(self.lifecycle_frame("start"))},
+                    {"op": "terminal", "body": {"ok": True, "cancelled": True}},
+                    {"op": "exit", "code": 0},
+                ]
+            },
+            lifecycle={"response": {"ok": True}, "exit": 0},
+        )
+        supervise = windows_relay._supervise_in_temp
+        signals: list[threading.Event] = []
+
+        def watched(*args: object, cancel_signal: threading.Event, **kwargs: object) -> object:
+            signals.append(cancel_signal)
+            return supervise(*args, cancel_signal=cancel_signal, **kwargs)
+
+        class CancelWithTheFrame(queue.Queue):
+            def get(self, *args: object, **kwargs: object) -> object:
+                item = super().get(*args, **kwargs)
+                signals[0].set()
+                return item
+
+        with (
+            patch.object(windows_relay, "_supervise_in_temp", watched),
+            patch.object(windows_relay.queue, "Queue", CancelWithTheFrame),
+        ):
+            code = self.launch()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [json.loads(answer) for answer in self._responses()],
+            [{"error": "broker_child_failed", "ok": False}],
+        )
+        self.assertEqual(self._observations("lifecycle"), [])
         self.assert_no_leftovers()
 
     def test_a_worker_that_ignores_the_cancel_dies_after_the_grace(self) -> None:

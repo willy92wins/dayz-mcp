@@ -1052,6 +1052,7 @@ def _supervise_in_temp(
                 continue
             if kind != "frame":
                 break
+            note_cancel()  # it may have arrived during that wait
             message = value
             if message.startswith(_TERMINAL_MAGIC):
                 terminal = message[len(_TERMINAL_MAGIC) :]
