@@ -8531,6 +8531,24 @@ def _bridge_status_description() -> str:
     )
 
 
+def _rebuild_fastmcp_settings() -> None:
+    """Complete FastMCP's Settings model before FastMCP is built.
+
+    mcp 1.27.2 quotes FastMCP in Settings.lifespan before FastMCP is defined
+    in its module, and pydantic-settings 2.16 warns about that incomplete
+    definition on every build. Another mcp without that Settings, or a failed
+    rebuild, leaves the start as it was.
+    """
+    try:
+        from mcp.server.fastmcp.server import Settings
+    except Exception:
+        return
+    try:
+        Settings.model_rebuild()
+    except Exception:
+        pass
+
+
 def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     # Numeric tool annotations are strict at FastMCP ingress: handler guards
     # cannot reject bool after Pydantic has already converted it to 0/1.
@@ -8586,6 +8604,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     )
     pointer = skills_catalog.instructions_pointer(catalog)
     instructions = f"{base_instructions}\n{pointer}" if pointer else base_instructions
+    # Settings.lifespan quotes FastMCP before its definition; pydantic-settings
+    # 2.16 warns on every build until the model is rebuilt.
+    _rebuild_fastmcp_settings()
     app = FastMCP(
         name="dayz-mcp",
         instructions=instructions,
