@@ -250,6 +250,25 @@ def _pbo_field(pbo: str | None, secrets: tuple[str, ...]) -> str | None:
     return value or None
 
 
+def _named_pbo_cause(
+    cause: str, named: str | None, secrets: tuple[str, ...]
+) -> tuple[str, str | None]:
+    """The pbo copy causes need a file to name; with none left, nothing was seen."""
+    pbo = _pbo_field(named, secrets)
+    if pbo is None and cause in (CAUSE_PBO_COPY_CODEPAGE, CAUSE_PBO_COPY_LOCKED):
+        return CAUSE_PACKER_FAILED, None
+    return cause, pbo
+
+
+def _encoded_deadline(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or not 0.0 < number <= MAX_DEADLINE_S:
+        return None
+    return number
+
+
 # ---------------------------------------------------------------- reports
 
 
@@ -261,10 +280,11 @@ def addon_builder_report(
     text = decode_text(raw)
     errors = _addonbuilder_errors(text, hidden)
     cause, named = _classified(errors, _pbo_copy_dest(text), pbo)
+    cause, pbo_field = _named_pbo_cause(cause, named, hidden)
     return BuildReport(
         cause=cause,
         errors=tuple(errors),
-        pbo=_pbo_field(named, hidden),
+        pbo=pbo_field,
     )
 
 
@@ -276,10 +296,11 @@ def dayzmake_report(
     text = decode_text(raw)
     errors = _dayzmake_errors(text, hidden)
     cause, named = _classified(errors, _pbo_copy_dest(text), pbo)
+    cause, pbo_field = _named_pbo_cause(cause, named, hidden)
     return BuildReport(
         cause=cause,
         errors=tuple(errors),
-        pbo=_pbo_field(named, hidden),
+        pbo=pbo_field,
         trim_oldest_first=True,
     )
 
@@ -309,7 +330,11 @@ def missing_report(text: str) -> BuildReport:
 
 def timeout_report(deadline_s: float) -> BuildReport:
     """The build reached its deadline and was stopped without any text."""
-    return BuildReport(cause=CAUSE_BUILD_TIMEOUT, deadline_s=float(deadline_s))
+    deadline = _encoded_deadline(deadline_s)
+    if deadline is None:
+        # decode accepts a timeout only with the seconds that name it.
+        return BuildReport(cause=CAUSE_PACKER_FAILED)
+    return BuildReport(cause=CAUSE_BUILD_TIMEOUT, deadline_s=deadline)
 
 
 # ---------------------------------------------------------------- the answer
@@ -362,15 +387,6 @@ def _clean_line(value: object) -> str:
     return _clean(str(value))[:MAX_LINE_CHARS].strip()
 
 
-def _encoded_deadline(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    number = float(value)
-    if not math.isfinite(number) or not 0.0 < number <= MAX_DEADLINE_S:
-        return None
-    return number
-
-
 def _encodable_cause(
     cause: str, errors: list[str], pbo: str | None, deadline: float | None
 ) -> str:
@@ -410,7 +426,7 @@ def encode(report: BuildReport) -> bytes:
         [line for line in map(_clean_line, report.errors[:MAX_ERRORS]) if line]
     )
     raw_pbo = report.pbo if isinstance(report.pbo, str) else ""
-    pbo: str | None = _clean_line(raw_pbo) if raw_pbo else None
+    pbo: str | None = _clean_line(raw_pbo) or None
     deadline = _encoded_deadline(report.deadline_s)
     cause = _encodable_cause(report.cause, errors, pbo, deadline)
     if cause != CAUSE_BUILD_TIMEOUT:
@@ -419,7 +435,7 @@ def encode(report: BuildReport) -> bytes:
         "cause": cause,
         "deadline_s": deadline,
         "errors": errors,
-        "pbo": pbo if pbo else None,
+        "pbo": pbo,
     }
     while True:
         block = MARK + canonical_json(value) + b"\n"

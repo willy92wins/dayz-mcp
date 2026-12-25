@@ -471,6 +471,24 @@ class EncoderDecoderAgreementTest(unittest.TestCase):
         self.assertIn(lines[-1], decoded.errors)
         self.assertNotIn(lines[0], decoded.errors)
 
+    def test_a_pbo_that_is_empty_after_cleaning_is_not_written_as_the_cause(self) -> None:
+        for cause in (
+            build_report.CAUSE_PBO_COPY_LOCKED,
+            build_report.CAUSE_PBO_COPY_CODEPAGE,
+        ):
+            with self.subTest(cause=cause):
+                report = build_report.BuildReport(
+                    cause=cause, errors=("Build failed",), pbo="\x01"
+                )
+                block = build_report.encode(report)
+                rest, decoded = build_report.decode(block)
+                self.assertEqual(rest, b"")
+                self.assertIsNotNone(decoded)
+                assert decoded is not None
+                self.assertEqual(decoded.cause, build_report.CAUSE_PACKER_FAILED)
+                self.assertIsNone(decoded.pbo)
+                self.assertEqual(decoded.errors, ("Build failed",))
+
     def test_a_lone_surrogate_in_a_path_is_replaced_and_never_raises(self) -> None:
         report = build_report.BuildReport(
             cause=build_report.CAUSE_PBO_COPY_LOCKED,
@@ -528,9 +546,19 @@ class EncoderDecoderAgreementTest(unittest.TestCase):
                 return useful_line()
             if roll < 0.45:
                 return junk(rng.randint(1, 40))
-            if roll < 0.75:
+            if roll < 0.70:
                 return junk(rng.randint(41, 200))
-            return junk(rng.randint(201, 620))
+            if roll < 0.82:
+                return "x " + " " * rng.randint(2, 290) + str(rng.randint(0, 99))
+            if roll < 0.9:
+                return junk(rng.randint(201, 620))
+            return (
+                "  File  "
+                + rng.choice(names)
+                + "  ,  line  "
+                + str(rng.randint(1, 4000))
+                + "  "
+            )
 
         def addonbuilder_log() -> bytes:
             lines: list[str] = []
@@ -578,8 +606,15 @@ class EncoderDecoderAgreementTest(unittest.TestCase):
             return value
 
         def maybe_pbo() -> str | None:
-            if rng.random() < 0.1:
+            roll = rng.random()
+            if roll < 0.1:
                 return None
+            if roll < 0.25:
+                # Only control characters: cleaning leaves nothing to name.
+                return "".join(
+                    rng.choice("\x00\x01\x02\x07\x1b\x7f\x9f")
+                    for _ in range(rng.randint(1, 5))
+                )
             return maybe_surrogate(
                 f"C:\\dev\\{junk(rng.randint(1, 12))}\\out\\Addons\\{junk(rng.randint(1, 12))}.pbo"
             )
@@ -604,7 +639,23 @@ class EncoderDecoderAgreementTest(unittest.TestCase):
                 "\n".join(random_line() for _ in range(rng.randint(0, 6)))
             ),
             "timeout": lambda: build_report.timeout_report(
-                rng.choice([0.5, 0.8, 6.0, 60.0, 7200.0, 1e9])
+                rng.choice(
+                    [
+                        0.5,
+                        0.8,
+                        6.0,
+                        60.0,
+                        7200.0,
+                        1e9,
+                        0,
+                        0.0,
+                        float("nan"),
+                        float("inf"),
+                        float("-inf"),
+                        True,
+                        1e12,
+                    ]
+                )
             ),
         }
         kinds = tuple(causes)
