@@ -411,8 +411,8 @@ The clone: after `git pull`, do these again:
   `.\.venv-mcp\Scripts\python.exe build_native_launcher.py --offline --verify-reproducible`, then
   `.\.venv-mcp\Scripts\python.exe -m dayz_mcp.launcher_registry_update replace-dayz-test-v1 --expected-sha256 <sha256 of tools/approved-launchers.json>`.
 - **The client session.** Reopen it: a live session keeps the tool code it started with, and a running `--daemon` keeps the pre-pull daemon code
-  until its idle timeout or until you stop it; while it runs, registering again with `python tools/install_mcp.py --register` fails with
-  `runs_backup_gate_failed`.
+  until its idle timeout or until you stop it; while it runs, registering an entry that changes with `python tools/install_mcp.py --register` fails
+  with `runs_backup_gate_failed` (an entry that is already right is left as it is).
 
 ## Tests
 
