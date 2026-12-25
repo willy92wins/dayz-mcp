@@ -191,8 +191,8 @@ class InstallerOptions:
     # --register refuses to drop a flag the current registration has unless
     # this is set (fb-20260927-210146-0f68).
     allow_option_removal: bool = False
-    # Option names the caller computes itself (setup writes --game-path): a
-    # registration that drops one of them is not a lost option.
+    # Option names the caller manages itself: a registration that drops one of
+    # them is not a lost option.
     managed_options: frozenset[str] = frozenset()
     instance_token: str | None = None
     game_path: str | None = None
