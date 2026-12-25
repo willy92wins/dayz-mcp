@@ -268,7 +268,8 @@ def compute_bridge_ready(status: dict[str, Any]) -> dict[str, Any]:
             # A starting peer hides nothing: the same rule as the BOUND peer
             # with no poll below, the server's process first, then the client's.
             reason = _reason_with_process(status, "server", "binding_not_ready")
-            if reason == "binding_not_ready":
+            # A client binding with a block reason of its own names nothing.
+            if reason == "binding_not_ready" and c_block in (None, "binding_not_ready"):
                 reason = _reason_with_process(status, "client", "binding_not_ready")
             return {"ready": False, "reason": reason}
         return _not_ready_with_process(

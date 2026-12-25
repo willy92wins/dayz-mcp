@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.steam_helpers import FakeSteamGate
+from tests._tiers import slow_test
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
@@ -711,6 +712,72 @@ class StartingPeerProcessTest(ProcessStateFixture):
             bridge_readiness.compute_bridge_ready(payload),
             {"ready": False, "reason": "binding_retired"},
         )
+
+    @slow_test
+    def test_a_clients_own_block_reason_is_not_replaced_by_its_process(self) -> None:
+        # The server is STARTING, but the client's binding has a block reason
+        # of its own (one other than binding_not_ready): its gone or stuck
+        # process names nothing, and the answer stays binding_not_ready.
+        for binding_state, block in sorted(bridge_readiness._FENCE_BLOCK_READY.items()):
+            if block == "binding_not_ready":
+                continue
+            for process_state in ("gone", "stuck"):
+                with self.subTest(binding_state=binding_state, process=process_state):
+                    self.setUp()
+                    self._pair()
+                    if process_state == "gone":
+                        self.alive_process(CLIENT_PID, alive=False)
+                    else:
+                        self.fake.add_dialog(
+                            CLIENT_PID, 700, title="DayZ", text=OOM_RAW_TEXT
+                        )
+                    payload = self.status_payload(
+                        server_peer={**NOT_POLLED, "binding_state": "STARTING"},
+                        client_peer={**NOT_POLLED, "binding_state": binding_state},
+                    )
+                    client_peer = payload["client_peer"]
+                    assert isinstance(client_peer, dict)
+                    process = client_peer["process"]
+                    assert isinstance(process, dict)
+                    self.assertEqual(process["state"], process_state)
+                    self.assertEqual(
+                        bridge_readiness.compute_bridge_ready(payload),
+                        {"ready": False, "reason": "binding_not_ready"},
+                    )
+
+    def test_a_client_without_a_block_reason_of_its_own_still_names_its_process(
+        self,
+    ) -> None:
+        # Control: a client binding in STARTING, or BOUND with no poll yet,
+        # has no block reason of its own, so its gone or stuck process is
+        # named as today.
+        server = {
+            "binding_state": "BOUND",
+            "last_poll_age_s": 0.2,
+            "bound_last_poll_age_s": 0.2,
+            "version_state": "ok",
+            "capabilities": {"state": "match"},
+        }
+        cases = (
+            ("STARTING", "gone", "client_process_gone"),
+            ("STARTING", "stuck", "client_process_stuck"),
+            ("BOUND", "gone", "client_process_gone"),
+            ("BOUND", "stuck", "client_process_stuck"),
+        )
+        for binding_state, process_state, expected in cases:
+            with self.subTest(binding_state=binding_state, process=process_state):
+                payload = {
+                    "server_peer": dict(server),
+                    "client_peer": {
+                        "binding_state": binding_state,
+                        "bound_last_poll_age_s": None,
+                        "process": {"state": process_state},
+                    },
+                }
+                self.assertEqual(
+                    bridge_readiness.compute_bridge_ready(payload),
+                    {"ready": False, "reason": expected},
+                )
 
 
 class NoRunProcessTest(ProcessStateFixture):
