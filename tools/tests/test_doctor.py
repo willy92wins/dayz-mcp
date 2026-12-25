@@ -2727,6 +2727,14 @@ class DoctorRenderHumanTest(unittest.TestCase):
             ],
         )
 
+    def test_the_spaces_of_a_path_in_a_remedy_are_kept(self) -> None:
+        # A remedy is a command to paste: two spaces in a path are not one.
+        remedy = "& 'C:\\My  Folder\\a\u00a0b\\python.exe' -m dayz_mcp.knowledge_pack install"
+        lines = self.render(
+            {"code": "KNOWLEDGE_PACK_MISSING", "severity": "WARN", "remedy": remedy}
+        )
+        self.assertEqual(lines[2:], [f"    remedy: {remedy}"])
+
     def test_empty_text_adds_no_line(self) -> None:
         lines = self.render(
             {"code": "X", "severity": "WARN", "reason": "", "remedy": "  "}

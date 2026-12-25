@@ -2244,8 +2244,10 @@ def render_human(payload: dict[str, object]) -> str:
                 text = finding.get(key)
                 if isinstance(text, str) and text.strip():
                     # One line per field: a line break in the text must not
-                    # break the layout of the report.
-                    lines.append(f"    {key}: {' '.join(text.split())}")
+                    # break the layout of the report. The spaces inside a line
+                    # stay: they can belong to a path of a command to paste.
+                    parts = (part.strip() for part in text.splitlines())
+                    lines.append(f"    {key}: {' '.join(filter(None, parts))}")
             policy = finding.get("renewal_policy")
             if isinstance(policy, dict) and policy.get("path"):
                 # Which document, and which bytes of it, the renewal compared:
