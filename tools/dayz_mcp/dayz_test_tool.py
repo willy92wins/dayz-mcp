@@ -5354,6 +5354,13 @@ async def execute_dayz_test_stop(
     if progress_cb is not None:
         await progress_cb("validating", None)
     await _require_idle_session(runtime, tool="dayz_test_stop")
+    owned_stop = False
+    stop_failed_reconcile = False
+    not_adoptable_reconcile = False
+    reconciled = False
+    stopped_row: dict[str, object] | None = None
+    blocked: tuple[str, list[int]] | None = None
+    timed_out = False
     async with _open_launcher() as opened:
         opened.validate_native_pe()
         with secure_launcher.load_verified_bundle(opened) as bundle:
@@ -5393,11 +5400,8 @@ async def execute_dayz_test_stop(
                 run_id=run_id,
                 kill=True,
             )
-            rest = (
-                _h14_owned_stop_kill(runtime)
-                if _h14_owned_stop(runtime, status_snapshot, run_id)
-                else nullcontext()
-            )
+            owned_stop = _h14_owned_stop(runtime, status_snapshot, run_id)
+            rest = _h14_owned_stop_kill(runtime) if owned_stop else nullcontext()
             with rest:
                 result = await _execute_request(
                     runtime,
@@ -5435,71 +5439,71 @@ async def execute_dayz_test_stop(
                     reconciled, stopped_row, blocked = await _stop_row_settled(
                         runtime, run_id, stop_failed_reconcile
                     )
-                    # The order to end was already sent. While the row still
-                    # names processes, read it again every poll until it
-                    # settles by the same rules, bounded. A first read that
-                    # failed leaves no row: wait too, it may still name them.
-                    timed_out = False
-                    if (
-                        stop_failed_reconcile
-                        and not reconciled
-                        and blocked is None
-                        and (stopped_row is None or _row_names_processes(stopped_row))
-                    ):
-                        started_s = _stop_settle_clock()
-                        deadline = started_s + _STOP_SETTLE_MAX_S
-                        while True:
-                            remaining = deadline - _stop_settle_clock()
-                            if remaining <= 0.0:
-                                timed_out = True
-                                break
-                            await _stop_settle_sleep(
-                                min(_STOP_SETTLE_POLL_S, remaining)
-                            )
-                            if progress_cb is not None:
-                                waited = _stop_settle_clock() - started_s
-                                await progress_cb(
-                                    "stopping",
-                                    f"waiting for the run to end itself "
-                                    f"({waited:.0f} s of {_STOP_SETTLE_MAX_S:.0f} s)",
-                                )
-                            reconciled, stopped_row, blocked = await _stop_row_settled(
-                                runtime, run_id, stop_failed_reconcile
-                            )
-                            if reconciled:
-                                break
-                            if blocked is not None or (
-                                stopped_row is not None
-                                and not _row_names_processes(stopped_row)
-                            ):
-                                break
-                    if reconciled:
-                        result.update(
-                            status="succeeded",
-                            phase="completed",
-                            error_code=None,
-                            cleanup_degraded=False,
-                            run_id=run_id,
-                        )
-                    elif stop_failed_reconcile and (
-                        stopped_row is not None or timed_out
-                    ):
-                        # fb-20261223-191218-3477: the record of an already-dead
-                        # run stays while a DayZ nothing accounts for is open.
-                        if blocked is not None:
-                            reason, pids = blocked
-                            result["reason"] = reason
-                            result["remediation"] = _retire_blocked_remediation(pids)
-                        elif timed_out:
-                            result["remediation"] = _STOP_SETTLE_REMEDIATION
-                result["elapsed_s"] = round(time.monotonic() - started_at, 3)
-            # 2edd-2: dayz_test_stop always drives the kill path today. Surface
-            # that on the MCP envelope so "succeeded" is not read as "exit
-            # metrics were collected" (Leaked lines, Destroying game, etc.).
-            if result.get("status") == "succeeded":
-                result.setdefault("stop_method", "forced_kill")
-                result["exit_metrics_valid"] = False
-            return result
+    # The settle wait only reads lifecycle_status: it needs neither the
+    # launcher registry lock nor the verified bundle.
+    if (
+        stop_failed_reconcile
+        and not reconciled
+        and blocked is None
+        and (stopped_row is None or _row_names_processes(stopped_row))
+    ):
+        # The order to end was already sent. While the row still names
+        # processes, read it again every poll until it settles by the same
+        # rules, bounded. A first read that failed leaves no row: wait too,
+        # it may still name them.
+        settle_rest = _h14_owned_stop_kill(runtime) if owned_stop else nullcontext()
+        with settle_rest:
+            started_s = _stop_settle_clock()
+            deadline = started_s + _STOP_SETTLE_MAX_S
+            while True:
+                remaining = deadline - _stop_settle_clock()
+                if remaining <= 0.0:
+                    timed_out = True
+                    break
+                await _stop_settle_sleep(min(_STOP_SETTLE_POLL_S, remaining))
+                if progress_cb is not None:
+                    waited = _stop_settle_clock() - started_s
+                    await progress_cb(
+                        "stopping",
+                        f"waiting for the run to end itself "
+                        f"({waited:.0f} s of {_STOP_SETTLE_MAX_S:.0f} s)",
+                    )
+                reconciled, stopped_row, blocked = await _stop_row_settled(
+                    runtime, run_id, stop_failed_reconcile
+                )
+                if reconciled:
+                    break
+                if blocked is not None or (
+                    stopped_row is not None
+                    and not _row_names_processes(stopped_row)
+                ):
+                    break
+    if stop_failed_reconcile or not_adoptable_reconcile:
+        if reconciled:
+            result.update(
+                status="succeeded",
+                phase="completed",
+                error_code=None,
+                cleanup_degraded=False,
+                run_id=run_id,
+            )
+        elif stop_failed_reconcile and (stopped_row is not None or timed_out):
+            # fb-20261223-191218-3477: the record of an already-dead
+            # run stays while a DayZ nothing accounts for is open.
+            if blocked is not None:
+                reason, pids = blocked
+                result["reason"] = reason
+                result["remediation"] = _retire_blocked_remediation(pids)
+            elif timed_out:
+                result["remediation"] = _STOP_SETTLE_REMEDIATION
+    result["elapsed_s"] = round(time.monotonic() - started_at, 3)
+    # 2edd-2: dayz_test_stop always drives the kill path today. Surface
+    # that on the MCP envelope so "succeeded" is not read as "exit
+    # metrics were collected" (Leaked lines, Destroying game, etc.).
+    if result.get("status") == "succeeded":
+        result.setdefault("stop_method", "forced_kill")
+        result["exit_metrics_valid"] = False
+    return result
 
 
 _TERMINATION_LINE = "--- Termination successfully completed ---"
