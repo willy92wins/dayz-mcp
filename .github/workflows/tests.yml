@@ -6,13 +6,10 @@
 # Issue #93 was a 3.11/3.12-only identity failure (the venv redirector's
 # argv[0], fixed in #112) that a 3.14-only CI could not see.
 #
-# Two tiers (tools/tests/_tiers.py). On a pull request the fast tier gives the
-# first answer and the whole suite runs beside it, also when the pull request
-# changes only Markdown: slow-tier tests read the docs (test_docs_truth). On
-# main the whole suite runs on every push, and the concurrency group folds
-# merges that land close together into one run. On 3.14 the fast tier fails
-# when an unmarked test or setUpClass takes 1 s or more
-# (tools/tests/_fast_tier.py).
+# The whole suite runs on every pull request, also when it changes only
+# Markdown: slow-tier tests read the docs (test_docs_truth). On main it runs on
+# every push, and the concurrency group folds merges that land close together
+# into one run.
 #
 # The whole suite is twelve shards per interpreter (tools/tests/_shard.py), on
 # four machines, three at the same time on each
@@ -20,7 +17,13 @@
 # discovery the single job used (unittest discover -s tests -t .). Shards are
 # balanced by the seconds each module is expected to take. A shard with no
 # tests fails. fail-fast is off, so one red shard does not cancel the others.
-# The fast tier stays one job per interpreter and does not shard.
+#
+# On a pull request one more job runs the fast tier (tools/tests/_tiers.py), the
+# part of the suite meant for the edit-run loop. The whole suite takes about as
+# long and has all of its tests, so this job is only there to fail when an
+# unmarked test or setUpClass takes 1 s or more (tools/tests/_fast_tier.py). It
+# runs alone on its machine, so that the time is the test's own, and only on
+# 3.14: unittest collects durations since 3.12.
 name: tests
 
 on:
@@ -151,19 +154,10 @@ jobs:
           tests.test_audit_append
 
   fast:
-    name: unittest, fast tier (windows, Python ${{ matrix.python }})
+    name: unittest, fast tier (windows, Python 3.14)
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      # Only 3.14 has the limit: unittest collects durations since 3.12.
-      matrix:
-        include:
-          - python: "3.11"
-            command: unittest discover -s tests -t .
-          - python: "3.14"
-            command: tests._fast_tier
     defaults:
       run:
         shell: pwsh
@@ -177,7 +171,7 @@ jobs:
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.14"
           cache: pip
           cache-dependency-path: tools/requirements-mcp.txt
 
@@ -194,4 +188,4 @@ jobs:
           TMP: ${{ runner.temp }}
           DAYZ_MCP_FOREIGN_TOOLCHAIN: "1"
           DAYZ_MCP_FAST_TESTS: "1"
-        run: .\.venv-mcp\Scripts\python.exe -B -m ${{ matrix.command }}
+        run: .\.venv-mcp\Scripts\python.exe -B -m tests._fast_tier
