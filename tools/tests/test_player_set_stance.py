@@ -37,7 +37,7 @@ UID = "76561198000000001"
 CMD = "player_set_stance"
 VALID = {"uid": UID, "stance": "erect", "recover": False}
 # MCP_PlayerMove.c:24 MCP_RPC_CONN_GEN; the test harness routes it like the
-# client PlayerBase.OnRPC handler in MCP_PlayerMove.c:1235-1255.
+# client PlayerBase.OnRPC handler of that file.
 MCP_RPC_CONN_GEN = 78541073
 
 

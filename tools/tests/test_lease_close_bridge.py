@@ -1886,6 +1886,8 @@ class LeaseCloseCensusTests(unittest.TestCase):
                     "GetGame": lambda: game,
                     "super": _NS(OnRPC=lambda *a: None),
                     "MCP_RPC_CONN_GEN": 78541073,
+                    "MCP_RPC_CONN_GEN_ASK": 78541074,
+                    "MCPAnswerConnGenAsk": lambda _sender: None,
                     "m_MCPConnGen": 0,
                 }
                 body = method_body(move_src, sig)
