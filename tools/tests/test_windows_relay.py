@@ -1466,7 +1466,10 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertNotIn(b"TAIL_MARKER", stderr)
 
     def _launch_addon_with_output(
-        self, *, terminal_body: dict[str, object] | None = None
+        self,
+        *,
+        terminal_body: dict[str, object] | None = None,
+        request: bytes | None = None,
     ) -> tuple[int, list[tuple[str, bytes]], list[str]]:
         outputs: list[tuple[str, bytes]] = []
         frame = self.addon_frame()
@@ -1481,7 +1484,7 @@ class WindowsRelayTest(unittest.TestCase):
         )
         self.install_fake_dayz_tools()
         code = self.launch(
-            request=self.bootstrap({"build": True}),
+            request=self.bootstrap({"build": True}) if request is None else request,
             build=(str(self.target), str(self.build_temp)),
             output_sink=lambda channel, chunk: outputs.append((channel, chunk)),
         )
@@ -1530,6 +1533,52 @@ class WindowsRelayTest(unittest.TestCase):
         )
         self.assertIn("config.cpp", build_report.remediation(report))
         self.assertIn("line 32", build_report.remediation(report))
+        self.assert_no_leftovers()
+
+    def test_a_staged_build_error_names_the_projects_source(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "unchanged"})
+        staged = self.root / "stage" / "dayz-mcp-build-17gvki_c" / "Test"
+        staged.mkdir(parents=True)
+        for name in ("__main__.py", "addon.json"):
+            shutil.copyfile(self.source / name, staged / name)
+        self.source = staged
+        project = self.root / "projects" / "Test"
+        log = (
+            "[2026-12-25 08:46:24,799] [ERROR]: <log4net.Error>Exception during StringFormat: "
+            f"bad <format>!> File {staged}\\config.cpp, line 5: "
+            "'/CfgPatches/Test.units': 'w' encountered instead of ';'</format>"
+            "<args>{}</args></log4net.Error>\n"
+            f"[2026-12-25 08:46:24,805] [ERROR]: !> Error reading config file '{staged}\\config.cpp'\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> Build failed\n"
+        )
+        (staged / "addon.json").write_text(
+            json.dumps({"pbo": "unchanged", "pbo_name": "Test", "output": log}),
+            encoding="utf-8",
+        )
+        request = self.bootstrap({"build": True, "source": str(project)})
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False}, request=request
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"exit_code": 1, "ok": False, "pbo_size": 0}
+        )
+        stderr = self._stderr_of(outputs)
+        rest, report = build_report.decode(stderr)
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_ERROR)
+        self.assertTrue(
+            report.errors[0].startswith(f"File {project}\\config.cpp, line 5:"),
+            report.errors,
+        )
+        self.assertIn(f"'{project}\\config.cpp'", report.errors[1])
+        self.assertIn(str(project) + "\\config.cpp", build_report.remediation(report))
+        self.assertIn("line 5", build_report.remediation(report))
+        self.assertNotIn("dayz-mcp-build-17gvki_c", " ".join(report.errors))
+        self.assertNotIn("dayz-mcp-build-17gvki_c", build_report.remediation(report))
         self.assert_no_leftovers()
 
     def test_addon_builder_leaving_the_old_pbo_names_the_pbo_to_stop(self) -> None:

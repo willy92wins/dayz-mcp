@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import locale
 import math
+import ntpath
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -173,6 +174,60 @@ def file_line(text: str) -> tuple[str, int] | None:
     return None
 
 
+def _drive_start(text: str, end: int, floor: int) -> int | None:
+    """Where the drive-lettered path that ends at ``end`` begins, if it does."""
+    for index in range(end - 2, floor - 1, -1):
+        letter = text[index]
+        if (
+            ("A" <= letter <= "Z" or "a" <= letter <= "z")
+            and text[index + 1] == ":"
+            and index + 2 < end
+            and text[index + 2] in "\\/"
+            and (
+                index == floor
+                or not (text[index - 1].isalnum() or text[index - 1] == "_")
+            )
+        ):
+            if not any(char in text[index:end] for char in "\r\n\"'"):
+                return index
+    return None
+
+
+def _rewrite_staged(text: str, staged: str | None, source: str | None) -> str:
+    """Name the project's folder where the log names the build's stage copy.
+
+    The stage is a fresh folder in the launcher's TEMP, so the log can carry
+    its long or short form and another case: only its last two names are
+    known to be there, and the path is replaced from its drive letter.
+    """
+    if not staged or not source:
+        return text
+    if ntpath.normcase(ntpath.normpath(staged)) == ntpath.normcase(
+        ntpath.normpath(source)
+    ):
+        return text
+    parts = [part for part in re.split(r"[\\/]+", staged) if part]
+    if len(parts) < 2:
+        return text
+    tail = re.compile(
+        re.escape(parts[-2]) + r"[\\/]" + re.escape(parts[-1]) + r"(?=$|[\\/\s,;'\"\)\]])",
+        re.I,
+    )
+    pieces: list[str] = []
+    copied = 0
+    for match in tail.finditer(text):
+        start = _drive_start(text, match.start(), copied)
+        if start is None:
+            continue
+        pieces.append(text[copied:start])
+        pieces.append(source)
+        copied = match.end()
+    if not pieces:
+        return text
+    pieces.append(text[copied:])
+    return "".join(pieces)
+
+
 def _named_first(lines: list[str]) -> list[str]:
     """Lines that name a file and a line number go first: they are the evidence
     of a source error, and the ones a block that must shrink cannot lose."""
@@ -281,11 +336,16 @@ def _encoded_deadline(value: object) -> float | None:
 
 
 def addon_builder_report(
-    raw: bytes, *, pbo: str | None = None, secrets: object = ()
+    raw: bytes,
+    *,
+    pbo: str | None = None,
+    secrets: object = (),
+    staged_source: str | None = None,
+    source: str | None = None,
 ) -> BuildReport:
     """The report of one AddonBuilder log (Windows relay)."""
     hidden = _secret_list(secrets)
-    text = decode_text(raw)
+    text = _rewrite_staged(decode_text(raw), staged_source, source)
     errors = _addonbuilder_errors(text, hidden)
     cause, named = _classified(errors, _pbo_copy_line(text), pbo)
     cause, pbo_field = _named_pbo_cause(cause, named, hidden)

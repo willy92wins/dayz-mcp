@@ -632,6 +632,9 @@ def _emit_addon_failure(
     output_sink: Callable[[str, bytes], None] | None,
     pbo: Path,
     secrets: tuple[str, ...] = (),
+    *,
+    staged_source: str | None = None,
+    source: str | None = None,
 ) -> None:
     """Publish the packer's errors as one build report block, not its log."""
     if output_sink is None:
@@ -640,8 +643,26 @@ def _emit_addon_failure(
         raw = log_path.read_bytes()
     except OSError:
         raw = b""
-    report = build_report.addon_builder_report(raw, pbo=str(pbo), secrets=secrets)
+    report = build_report.addon_builder_report(
+        raw,
+        pbo=str(pbo),
+        secrets=secrets,
+        staged_source=staged_source,
+        source=source,
+    )
     output_sink("stderr", build_report.encode(report))
+
+
+def _request_source(canonical_request: bytes) -> str | None:
+    """The project's own source folder, as the canonical request names it."""
+    try:
+        body = native_launcher_backend._decode_supervisor_request_body(canonical_request)
+    except Exception:
+        return None
+    if not isinstance(body, dict):
+        return None
+    source = body.get("source")
+    return source if isinstance(source, str) and source else None
 
 
 def _wait_addon_builder(
@@ -669,6 +690,7 @@ def _run_addon_builder(
     cancel_signal: threading.Event,
     output_sink: Callable[[str, bytes], None] | None,
     secrets: tuple[str, ...] = (),
+    project_source: str | None = None,
 ) -> bytes:
     try:
         exe = _find_addon_builder()
@@ -728,11 +750,25 @@ def _run_addon_builder(
                 )
             return _addon_response(False)
         if code != 0:
-            _emit_addon_failure(log_path, output_sink, pbo, secrets)
+            _emit_addon_failure(
+                log_path,
+                output_sink,
+                pbo,
+                secrets,
+                staged_source=request.source,
+                source=project_source,
+            )
             return _addon_response(False)
         after = _pbo_snapshot(pbo, allow_missing=False)
         if after is None or not _pbo_snapshot_changed(before, after):
-            _emit_addon_failure(log_path, output_sink, pbo, secrets)
+            _emit_addon_failure(
+                log_path,
+                output_sink,
+                pbo,
+                secrets,
+                staged_source=request.source,
+                source=project_source,
+            )
             return _addon_response(False)
         return _addon_response(True, int(after["size"]))
     finally:
@@ -769,6 +805,7 @@ def _supervise_in_temp(
         for key, value in secrets_env.items()
         if key in ("DAYZ_MCP_LEASE_TOKEN", "DAYZ_MCP_CLIENT_ID_JSON") and value
     )
+    project_source = _request_source(canonical_request)
     cancel_read, cancel_write = os.pipe()
     worker: subprocess.Popen[bytes] | None = None
     job: ChildJob | None = None
@@ -881,6 +918,7 @@ def _supervise_in_temp(
                                 cancel_signal=cancel_signal,
                                 output_sink=report,
                                 secrets=build_secrets,
+                                project_source=project_source,
                             )
                         except Exception:
                             response = _BROKER_FAILURE

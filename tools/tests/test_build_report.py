@@ -463,6 +463,94 @@ class ProducerBlocksTest(unittest.TestCase):
         self.assertIn("[REDACTED]", decoded.errors[0])
 
 
+class StagedSourceTest(unittest.TestCase):
+    """An error in the build's staged copy names the project's own file."""
+
+    PROJECT = "C:\\dev\\projects\\MyFirstMod"
+    STAGED = (
+        "C:\\dev\\tools-temp\\dayz-mcp-native-wcl2ifmo"
+        "\\dayz-mcp-build-17gvki_c\\MyFirstMod"
+    )
+
+    def _log(self, path: str) -> bytes:
+        return (
+            f"[2026-12-25 08:46:24,799] [ERROR]: <log4net.Error>Exception during StringFormat: "
+            f"bad <format>!> File {path}\\config.cpp, line 5: /CfgPatches/MyFirstMod.units: "
+            "'w' encountered instead of ';'</format><args>{}</args></log4net.Error>\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> Config : some input after EndOfFile.\n"
+            f"[2026-12-25 08:46:24,805] [ERROR]: !> Error reading config file '{path}\\config.cpp'\n"
+        ).encode("utf-8")
+
+    def test_the_staged_folder_becomes_the_projects_folder(self) -> None:
+        report = build_report.addon_builder_report(
+            self._log(self.STAGED),
+            pbo="C:\\dev\\mods\\@MyFirstMod\\Addons\\MyFirstMod.pbo",
+            staged_source=self.STAGED,
+            source=self.PROJECT,
+        )
+        self.assertEqual(
+            list(report.errors),
+            [
+                "File C:\\dev\\projects\\MyFirstMod\\config.cpp, line 5: "
+                "/CfgPatches/MyFirstMod.units: 'w' encountered instead of ';'",
+                "Config : some input after EndOfFile.",
+                "Error reading config file 'C:\\dev\\projects\\MyFirstMod\\config.cpp'",
+            ],
+        )
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_ERROR)
+        text = build_report.remediation(report)
+        self.assertIn("C:\\dev\\projects\\MyFirstMod\\config.cpp", text)
+        self.assertIn("line 5", text)
+        self.assertNotIn("dayz-mcp-build-", text)
+        self.assertNotIn("dayz-mcp-build-", " ".join(report.errors))
+
+    def test_the_short_and_differently_cased_form_is_rewritten_too(self) -> None:
+        staged = (
+            "c:\\users\\WILLY-~1\\appdata\\local\\temp\\dayz-mcp-native-abc"
+            "\\DAYZ-MCP-BUILD-17GVKI_C\\MyFirstMod"
+        )
+        logged = (
+            "C:\\USERS\\WILLY-~1\\AppData\\Local\\Temp\\Dayz-Mcp-Native-Abc"
+            "\\dayz-mcp-build-17gvki_c\\MyFirstMod"
+        )
+        report = build_report.addon_builder_report(
+            self._log(logged), pbo=PBO, staged_source=staged, source=self.PROJECT
+        )
+        self.assertEqual(
+            list(report.errors),
+            [
+                "File C:\\dev\\projects\\MyFirstMod\\config.cpp, line 5: "
+                "/CfgPatches/MyFirstMod.units: 'w' encountered instead of ';'",
+                "Config : some input after EndOfFile.",
+                "Error reading config file 'C:\\dev\\projects\\MyFirstMod\\config.cpp'",
+            ],
+        )
+
+    def test_a_path_that_is_already_the_projects_is_left_alone(self) -> None:
+        report = build_report.addon_builder_report(
+            self._log(self.PROJECT),
+            pbo=PBO,
+            staged_source=self.PROJECT,
+            source=self.PROJECT,
+        )
+        self.assertEqual(
+            report.errors[0],
+            "File C:\\dev\\projects\\MyFirstMod\\config.cpp, line 5: "
+            "/CfgPatches/MyFirstMod.units: 'w' encountered instead of ';'",
+        )
+
+    def test_the_rewrite_happens_before_the_line_is_cut(self) -> None:
+        long_staged = "C:\\" + "segment\\" * 45 + "dayz-mcp-build-x\\MyFirstMod"
+        report = build_report.addon_builder_report(
+            self._log(long_staged), pbo=PBO, staged_source=long_staged, source=self.PROJECT
+        )
+        self.assertEqual(len(report.errors[0]), len(report.errors[0].strip()))
+        self.assertIn("C:\\dev\\projects\\MyFirstMod\\config.cpp", report.errors[0])
+        self.assertTrue(report.errors[0].endswith("'w' encountered instead of ';'"))
+        self.assertNotIn("dayz-mcp-build-", " ".join(report.errors))
+        self.assertNotIn("dayz-mcp-build-", build_report.remediation(report))
+
+
 class FileLineCostTest(unittest.TestCase):
     """``file_line`` stays linear on the text a packer can print."""
 
