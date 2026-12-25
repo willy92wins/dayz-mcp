@@ -189,7 +189,7 @@ Aceptación detallada: `plans/2026-07-14-agent-session-coordination-design.md` �
   **salvaguarda de seguridad** del breakglass (gating allowlist-exacto + audit JSONL + OFF-default);
   el efecto del script en el server headless es best-effort, no contractual. No es nuestro trabajo
   hacer funcionar una API Developer-only en contexto headless.
-- **Distribución por el Workshop y para agentes (E7 y E8, 2026-11-25)**: repartir el lanzador nativo de `dayz_test_run`, que sigue saliendo del clon; el modo instalado en Linux y macOS; PyPI, MSI y `.mcpb`; y suscribirse al item o arrancar el juego sin la persona.
+- **Distribución por el Workshop y para agentes (E7 y E8, 2026-11-25)**: repartir el lanzador nativo compilado de `dayz_test_run` dentro del wheel (sigue saliendo del clon); el modo instalado en Linux y macOS; PyPI, MSI y `.mcpb`; y suscribirse al item o arrancar el juego sin la persona. En Windows, una instalación hecha con el wheel y `dayz-mcp setup` ya puede arrancar y controlar DayZ con `dayz_test_run` sin compilar nada: sin `approved-launchers.json` junto al paquete, `setup` crea la policy y el proyecto inicial `MyFirstMod` e instala el lanzador Python; donde existe el registro, el lanzador compilado y aprobado sigue mandando.
 
 ## Referencia de paridad (anatomía del "MCP que controla un juego")
 

@@ -9,6 +9,7 @@ import ntpath
 import os
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -20,7 +21,14 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import install_mcp
-from dayz_mcp import app_virtualization, dayz_tools_paths, host_config
+from dayz_mcp import (
+    app_virtualization,
+    dayz_tools_paths,
+    host_config,
+    launcher_registry,
+    starter_project,
+    windows_launcher,
+)
 from dayz_mcp.host_config import HostConfigError
 from dayz_mcp.install_layout import installed_venv_root
 from dayz_mcp.runtime_state import RuntimePaths
@@ -1043,6 +1051,12 @@ _POLICY_NEEDS_PROJECT_REMEDY = (
     "--project-dev-root <dir>) to write the launcher policy once; setup "
     "never overwrites an existing policy file"
 )
+_LAUNCHER_BUILDER_MISSING = "launcher_builder_missing"
+_LAUNCHER_BUILDER_MISSING_REMEDY = (
+    "this installation is incomplete: the launcher policy validator "
+    "(build_native_launcher) cannot be imported; reinstall dayz-mcp, then run "
+    "dayz-mcp setup --json again"
+)
 # Review R2: --project-mod must never name the @DayZ_MCP bridge; its build
 # output would be Addons of the sealed Workshop item.
 _BRIDGE_PROJECT_MOD_NAMES = frozenset({"dayz_mcp", "@dayz_mcp"})
@@ -1056,12 +1070,29 @@ _DAYZ_TEST_RUN_PROBE_TIMEOUT_S = 10.0
 _PROBE_TIMEOUT_ERROR = "probe_timeout"
 _PROBE_FAILED_ERROR = "probe_failed"
 # dev_root resources required before a run (docs/INSTALL.md:228-231,
-# tools/README-mcp.md:225, tools/README-mcp.md:257). The config text is the
-# minimal one tools/tests/test_vpp_preflight.py:128 uses as healthy.
+# tools/README-mcp.md:225, tools/README-mcp.md:257). DayZ closes a server that
+# lacks hostName ("hostName parameter is missing", "Server name must not be
+# empty") or a valid instanceId ("instanceId parameter is mandatory and must be
+# valid 32-bit integer"); instanceId = 1 matches dayz_test_storage.STORAGE_NAME.
 _SERVER_CONFIG_NAME = "serverDZ.cfg"
 _SERVER_CONFIG_BYTES = (
+    'hostname = "DayZ-MCP test server";\n'
+    'password = "";\n'
+    'passwordAdmin = "";\n'
+    "maxPlayers = 10;\n"
+    "verifySignatures = 0;\n"
+    "forceSameBuild = 0;\n"
+    "disableVoN = 1;\n"
     "allowFilePatching = 1;\n"
+    "instanceId = 1;\n"
     "vppDisablePassword = 1;\n"
+    "class Missions\n"
+    "{\n"
+    "    class DayZ\n"
+    "    {\n"
+    '        template = "dayzOffline.chernarusplus";\n'
+    "    };\n"
+    "};\n"
 ).encode("ascii")
 # Directory layout of the repo-owned mods area (review R1 P1-3): request_path_authority
 # only accredits a leaf mount point under a root that is itself a mount point with
@@ -1069,6 +1100,71 @@ _SERVER_CONFIG_BYTES = (
 # `mods\\@DayZ_MCP` is a junction to the Workshop item.
 _MODS_STORE_DIR = "mods-store"
 _BRIDGE_MOD_DIR = "@DayZ_MCP"
+# The Python launcher (no approved-launchers.json beside the package). The
+# worker and AddonBuilder may run inside a packaged app whose %LOCALAPPDATA% is
+# a private copy, while the daemon starts DayZ outside it: a new policy keeps
+# its folders under %USERPROFILE%\DayZ_MCP instead.
+_USER_BASE_DIR = "DayZ_MCP"
+_PROJECTS_SUBDIR = "projects"
+_STARTER_MOD_NAME = starter_project.STARTER_MOD
+_PREVIOUS_POLICY_SUFFIX = ".previous"
+# What stops `ready`: dayz_tools only stops building, not a run without build.
+_PYTHON_READY_PREREQUISITES = (
+    "dayz_diag",
+    "steam_client",
+    "dayz_server_missions",
+)
+_PYTHON_POLICY_PREREQUISITES = (
+    "steam_client",
+    "dayz_diag",
+    "dayz_server_missions",
+)
+_LAUNCHER_NOT_VERIFIED = "launcher_not_verified"
+_PYTHON_LAUNCHER_NOT_VERIFIED = "python_launcher_not_verified"
+_PYTHON_LAUNCHER_NOT_INSTALLED = "python_launcher_not_installed"
+_PYTHON_LAUNCHER_INSTALL_ERROR = "python_launcher_install_failed"
+_PYTHON_LAUNCHER_GAME_MISSING = "python_launcher_game_missing"
+_PYTHON_LAUNCHER_REMEDY = (
+    "run dayz-mcp setup --json from a normal Windows terminal (cmd.exe or "
+    "PowerShell) to install or repair the Python launcher"
+)
+_PYTHON_LAUNCHER_INSTALL_REMEDY = (
+    "run dayz-mcp setup --json again from a normal Windows terminal "
+    "(cmd.exe or PowerShell)"
+)
+_DAYZ_TOOLS_BUILD_STEP = (
+    _DAYZ_TEST_RUN_REMEDIES["dayz_tools"]
+    + "; DayZ Tools is needed to build mods (dayz_test_run with build=true)"
+)
+_PROJECT_SOURCE_CONFLICT_REMEDY = (
+    "the launcher policy already has a project with that mod name and another "
+    "source; pass --project-mod <AnotherName> for a new project, or edit the "
+    "policy file by hand"
+)
+_POLICY_INVALID_REMEDY = (
+    "the launcher policy file is not a valid launcher policy; fix it or move "
+    "it aside, then run dayz-mcp setup --json again"
+)
+_POLICY_CHANGED_REMEDY = (
+    "the launcher policy changed while setup was running; run dayz-mcp setup "
+    "--json again"
+)
+_USERPROFILE_REMEDY = (
+    "setup could not determine your user profile folder from USERPROFILE; run "
+    "dayz-mcp setup from a normal Windows session (cmd.exe or PowerShell)"
+)
+
+
+def _user_dayz_base(environ: Mapping[str, str]) -> Path | None:
+    """``%USERPROFILE%\\DayZ_MCP``, or None when it cannot be named safely."""
+    home = environ.get("USERPROFILE")
+    if not isinstance(home, str) or not home.strip():
+        return None
+    candidate = ntpath.normpath(home.strip())
+    if not _valid_policy_path(candidate):
+        return None
+    base = ntpath.join(candidate, _USER_BASE_DIR)
+    return Path(base) if _valid_policy_path(base) else None
 
 
 def _is_file(path: Path) -> bool:
@@ -1440,8 +1536,9 @@ def _bounded_read(
 def _resolve_launcher_policy_path(environ: Mapping[str, str] | None = None) -> Path:
     """Same chain as build_native_launcher.resolve_launcher_policy_path.
 
-    build_native_launcher.py is not shipped in the wheel, so setup repeats the
-    selection (env, then %LOCALAPPDATA%\\DayZ_MCP) instead of importing it.
+    DAYZ_MCP_LAUNCHER_POLICY when set, else %LOCALAPPDATA%\\DayZ_MCP. The
+    builder has its own resolver with the same answers; setting up a policy
+    reads this one so a missing policy path can be reported, not raised.
     """
     env = os.environ if environ is None else environ
     if _LAUNCHER_POLICY_ENV in env:
@@ -1458,8 +1555,8 @@ def _resolve_launcher_policy_path(environ: Mapping[str, str] | None = None) -> P
 def _valid_policy_path(value: object) -> bool:
     """Local absolute path accepted by validate_launcher_policy_source.
 
-    Mirrors dayz_test_request._valid_local_absolute_path (the builder's
-    validator lives in an unpackaged module setup cannot import).
+    Mirrors dayz_test_request._valid_local_absolute_path for the paths setup
+    checks before it asks the builder to validate the whole document.
     """
     if not isinstance(value, str) or not 3 <= len(value) <= 520:
         return False
@@ -1479,6 +1576,169 @@ def _valid_policy_path(value: object) -> bool:
         and ":" not in tail
         and ntpath.normpath(value) == value
     )
+
+
+def _load_policy_document(raw: bytes) -> object | None:
+    """Parsed policy JSON, or None when it is not closed UTF-8 JSON."""
+    def closed(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        document: dict[str, object] = {}
+        for key, value in pairs:
+            if key in document:
+                raise ValueError("duplicate_json_key")
+            document[key] = value
+        return document
+
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=closed)
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _policy_document_valid(document: object) -> bool | None:
+    """True when the builder's own validation accepts this policy document.
+
+    None when build_native_launcher cannot be imported: the installation is
+    incomplete and the caller leaves the policy untouched.
+    """
+    try:
+        import build_native_launcher as builder
+    except ImportError:
+        return None
+    try:
+        builder.validate_launcher_policy_source(document)
+    except ValueError:
+        return False
+    return True
+
+
+def _policy_missing_diag(policy: Mapping[str, object]) -> str | None:
+    """The policy's DayZDiag_x64.exe that is not on disk, or None."""
+    path_value = policy.get("path")
+    if not isinstance(path_value, str) or not path_value:
+        return None
+    try:
+        raw = Path(path_value).read_bytes()
+    except OSError:
+        return None
+    document = _load_policy_document(raw)
+    if not isinstance(document, dict):
+        return None
+    projects = document.get("projects")
+    if not isinstance(projects, list):
+        return None
+    for project in projects:
+        if not isinstance(project, dict):
+            continue
+        diag = project.get("diag_executable")
+        if isinstance(diag, str) and diag and not _is_file(Path(diag)):
+            return diag
+    return None
+
+
+def _policy_game_missing_remedy(policy_path: str) -> str:
+    quoted = subprocess.list2cmdline([policy_path])
+    return (
+        f"the launcher policy names a DayZDiag_x64.exe that is not there; "
+        f"rename {quoted} to a free name that does not exist yet, then run "
+        f"dayz-mcp setup --json"
+    )
+
+
+def _daemon_game_path(
+    *,
+    environ: Mapping[str, str],
+    registry_reader: Callable[[str, str, str], str | None] | None,
+    steam_root: Path | None,
+    dayz_root: Path | None,
+) -> str | None:
+    """Game folder for the client entry's --game-path, or None for the daemon default.
+
+    It is the folder of the DayZDiag_x64.exe the policy names (or would name),
+    so the daemon accepts the same executable the policy launches. A policy
+    that is not valid, or whose DayZDiag_x64.exe is not on disk, names no
+    folder for the daemon: a run with it is refused, and discovery below
+    answers instead of registering a path that does not exist.
+    """
+    folder: str | None = None
+    try:
+        policy_path = _resolve_launcher_policy_path(environ)
+    except ValueError:
+        policy_path = None
+    if policy_path is not None:
+        try:
+            raw = policy_path.read_bytes()
+        except OSError:
+            raw = b""
+        document = _load_policy_document(raw) if raw else None
+        if isinstance(document, dict) and _policy_document_valid(document) is True:
+            projects = document.get("projects")
+            if isinstance(projects, list):
+                for project in projects:
+                    if not isinstance(project, dict):
+                        continue
+                    diag = project.get("diag_executable")
+                    if (
+                        isinstance(diag, str)
+                        and _valid_policy_path(diag)
+                        and _is_file(Path(diag))
+                    ):
+                        folder = ntpath.dirname(ntpath.normpath(diag))
+                        break
+    if folder is None:
+        tools = _dayz_tools_root(environ, registry_reader, steam_root, dayz_root)
+        steam = _steam_client_root(steam_root, tools, dayz_root)
+        diag_executable = _dayz_diag_executable(dayz_root, tools, steam)
+        if diag_executable is not None:
+            folder = ntpath.normpath(str(diag_executable.parent))
+    if folder is None:
+        return None
+    if _same_path(folder, dayz_tools_paths.default_game_path()):
+        return None
+    return folder
+
+
+def _project_intent(
+    *,
+    project_mod: str,
+    source_text: str,
+    dev_text: str,
+    mods_text: str,
+    temp_text: str,
+    missions_text: str,
+    diag_text: str,
+    item_text: str,
+) -> dict[str, object]:
+    return {
+        "mod": project_mod,
+        # The junction mods\@DayZ_MCP that setup creates is the bridge folder
+        # the default extra_mods names; a base mod does not count as the
+        # bridge (dayz_test_tool._extra_mods_with_bridge_default).
+        "default_base_mods": [],
+        "default_source": {"path": source_text, "allow_root_junction": False},
+        "dev_root": {"path": dev_text, "allow_root_junction": False},
+        "mission_roots": [
+            {"path": missions_text, "allow_root_junction": False}
+        ],
+        "mod_roots": [
+            # request_path_authority accredits the relative @DayZ_MCP bridge
+            # only as a leaf mount point under a root that is itself a mount
+            # point with allow_root_junction (setup creates mods as a junction).
+            {"path": mods_text, "allow_root_junction": True},
+            {"path": item_text, "allow_root_junction": False},
+        ],
+        "build_temp_root": temp_text,
+        "build_source_basename": None,
+        "diag_executable": diag_text,
+        "game_directory": ntpath.dirname(diag_text),
+        "mission_aliases": {
+            "chernarus": ntpath.join(missions_text, "dayzOffline.chernarusplus"),
+            "livonia": ntpath.join(missions_text, "dayzOffline.enoch"),
+            "sakhal": ntpath.join(missions_text, "dayzOffline.sakhal"),
+        },
+        "mods_root": mods_text,
+        "server_extra_args": [],
+        "client_extra_args": [],
+    }
 
 
 def _publish_temp_create_only(temp_name: str, path: Path) -> bool:
@@ -1682,8 +1942,10 @@ def _write_destination_problem(
         return False
 
     if destination_allowed:
-        # The two junctions are exempt by physical destination; still require
-        # their parent chain not to live inside a protected tree.
+        # The link target is checked where the writes land (the store, the
+        # @<mod> folders and the dev root are destinations of their own); the
+        # link itself must not be written inside a protected tree. An anchor
+        # that merely holds the source and the link side by side is fine.
         if not protected:
             return None
         if destination_exists and len(existing) >= 2:
@@ -1693,8 +1955,20 @@ def _write_destination_problem(
         else:
             anchor = None
         anchor_physical = _physical_path(Path(anchor)) if anchor is not None else None
-        if anchor_physical is None or overlaps(anchor_physical):
+        if anchor_physical is None:
             return normalized
+        for root_path in protected:
+            root_real = _physical_path(root_path)
+            if root_real is None:
+                return normalized
+            try:
+                inside = ntpath.commonpath(
+                    (anchor_physical, root_real)
+                ) == root_real
+            except ValueError:
+                inside = False
+            if inside:
+                return normalized
         return None
     if destination_exists:
         physical = _physical_path(Path(normalized))
@@ -1840,10 +2114,11 @@ def _prepare_dev_root(
 
     docs/INSTALL.md:228-231 and tools/README-mcp.md:225 require
     _server/profiles, _client/profiles and _server/serverDZ.cfg before a run;
-    the config text is the minimal healthy one in
-    tools/tests/test_vpp_preflight.py:128. With probe_timeout_s every
-    read-only check runs under the probe deadline; only mkdir and the create-
-    only file publish run on this thread (review R4).
+    the config text is _SERVER_CONFIG_BYTES (the settings DayZ asks for:
+    hostname, instanceId = 1 for storage_1, verifySignatures = 0 and
+    allowFilePatching = 1). With probe_timeout_s every read-only check runs
+    under the probe deadline; only mkdir and the create-only file publish run
+    on this thread (review R4).
     """
     server = dev_root / "_server"
     client = dev_root / "_client"
@@ -1914,11 +2189,12 @@ def _policy_write_destinations(
     temp_dir: Path,
     policy_path: Path,
     project_mod: str,
+    previous_path: Path | None = None,
 ) -> tuple[tuple[Path, str, bool], ...]:
     """Every destination setup writes, with its blocked key and kind."""
     store = mods_dir.parent / _MODS_STORE_DIR
     build_output = "@" + project_mod
-    return (
+    destinations: tuple[tuple[Path, str, bool], ...] = (
         (temp_dir, "build_temp_root", True),
         (dev_path, "project_dev_root", True),
         (dev_path / "_server" / "profiles", "project_dev_root", True),
@@ -1940,6 +2216,9 @@ def _policy_write_destinations(
         (mods_dir / build_output, "build_output", True),
         (mods_dir / build_output / "Addons", "build_output", True),
     )
+    if previous_path is not None:
+        destinations = destinations + ((previous_path, "policy_write", False),)
+    return destinations
 
 
 def _blocked_destination(
@@ -1954,7 +2233,7 @@ def _blocked_destination(
     }
 
 
-def _plan_launcher_policy(
+def _plan_compiled_launcher_policy(
     *,
     environ: Mapping[str, str],
     prerequisites: dict[str, dict[str, object]],
@@ -2056,10 +2335,10 @@ def _plan_launcher_policy(
     temp_text = ntpath.normpath(str(temp_dir))
     project: dict[str, object] = {
         "mod": project_mod,
-        # The bridge Workshop item lives outside %LOCALAPPDATA%; the schema
-        # (build_native_launcher.py:649-653 via _valid_mod_entry) requires
-        # every absolute default_base_mods entry inside one of mod_roots.
-        "default_base_mods": [item_text],
+        # The junction mods\@DayZ_MCP that setup creates is the bridge folder
+        # the default extra_mods names; a base mod does not count as the
+        # bridge (dayz_test_tool._extra_mods_with_bridge_default).
+        "default_base_mods": [],
         "default_source": {"path": source_text, "allow_root_junction": False},
         "dev_root": {"path": dev_text, "allow_root_junction": False},
         "mission_roots": [
@@ -2121,6 +2400,515 @@ def _plan_launcher_policy(
     }
 
 
+def _plan_launcher_policy(
+    *,
+    environ: Mapping[str, str],
+    prerequisites: dict[str, dict[str, object]],
+    item_root: Path | None,
+    project_mod: str | None,
+    project_source: str | None,
+    project_dev_root: str | None,
+    local_appdata: str | None,
+    python_launcher: bool = False,
+) -> dict[str, object]:
+    if python_launcher:
+        return _plan_python_launcher_policy(
+            environ=environ,
+            prerequisites=prerequisites,
+            item_root=item_root,
+            project_mod=project_mod,
+            project_source=project_source,
+            project_dev_root=project_dev_root,
+        )
+    return _plan_compiled_launcher_policy(
+        environ=environ,
+        prerequisites=prerequisites,
+        item_root=item_root,
+        project_mod=project_mod,
+        project_source=project_source,
+        project_dev_root=project_dev_root,
+        local_appdata=local_appdata,
+    )
+
+
+def _plan_python_launcher_policy(
+    *,
+    environ: Mapping[str, str],
+    prerequisites: dict[str, dict[str, object]],
+    item_root: Path | None,
+    project_mod: str | None,
+    project_source: str | None,
+    project_dev_root: str | None,
+) -> dict[str, object]:
+    """Read-only planning for the Python launcher.
+
+    Without flags and without a policy the default project is the starter mod
+    under %USERPROFILE%\\DayZ_MCP\\projects. With flags and no policy it writes
+    a new policy. With flags and a valid policy: the same mod and source is
+    ``existing``, the same mod with another source is ``blocked``, an unknown
+    mod is added and the file replaced in one step (previous kept beside it).
+    A policy the builder's validation refuses is ``blocked`` and not touched.
+    """
+    try:
+        policy_path = _resolve_launcher_policy_path(environ)
+    except ValueError:
+        return {"state": "blocked", "path": None, "missing": ["policy_path"]}
+    policy_exists = os.path.lexists(str(policy_path))
+    starter = False
+    if project_mod is None and project_source is None:
+        if policy_exists:
+            return {"state": "existing", "path": str(policy_path)}
+        starter = True
+        project_mod = _STARTER_MOD_NAME
+    elif project_mod is None or project_source is None:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": ["project_mod" if project_mod is None else "project_source"],
+        }
+    blocked: list[str] = []
+    for name in _PYTHON_POLICY_PREREQUISITES:
+        if not prerequisites[name]["ok"]:
+            blocked.append(name)
+    bridge_named_mod = (
+        isinstance(project_mod, str)
+        and project_mod.casefold() in _BRIDGE_PROJECT_MOD_NAMES
+    )
+    if bridge_named_mod or _PROJECT_MOD_RE.fullmatch(project_mod) is None:
+        blocked.append("project_mod")
+    source_text: str | None = None
+    dev_text_flag: str | None = None
+    if not starter:
+        if isinstance(project_source, str):
+            candidate = ntpath.normpath(project_source)
+            if _valid_policy_path(candidate) and _is_dir(Path(candidate)):
+                source_text = candidate
+        if source_text is None:
+            blocked.append("project_source")
+        if project_dev_root is not None:
+            candidate = ntpath.normpath(project_dev_root)
+            if _valid_policy_path(candidate):
+                dev_text_flag = candidate
+            else:
+                blocked.append("project_dev_root")
+    if blocked:
+        blocked_result: dict[str, object] = {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": blocked,
+        }
+        if bridge_named_mod:
+            blocked_result["remedy"] = _BRIDGE_PROJECT_MOD_REMEDY
+        return blocked_result
+    if item_root is None:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": ["workshop_item"],
+        }
+    user_base = _user_dayz_base(environ)
+    if user_base is None:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": ["userprofile"],
+            "remedy": _USERPROFILE_REMEDY,
+        }
+    assert isinstance(project_mod, str)
+    if starter:
+        source_path = user_base / _PROJECTS_SUBDIR / project_mod
+        source_text = ntpath.normpath(str(source_path))
+    else:
+        assert source_text is not None
+        source_path = Path(source_text)
+    if dev_text_flag is not None:
+        dev_path = Path(dev_text_flag)
+        dev_text = dev_text_flag
+    else:
+        dev_path = user_base / "dayz-test-dev" / project_mod
+        dev_text = ntpath.normpath(str(dev_path))
+    mods_dir = user_base / "mods"
+    temp_dir = user_base / "build-temp"
+    item_text = ntpath.normpath(str(item_root))
+    project = _project_intent(
+        project_mod=project_mod,
+        source_text=source_text,
+        dev_text=dev_text,
+        mods_text=ntpath.normpath(str(mods_dir)),
+        temp_text=ntpath.normpath(str(temp_dir)),
+        missions_text=ntpath.normpath(str(prerequisites["dayz_server_missions"]["path"])),
+        diag_text=ntpath.normpath(str(prerequisites["dayz_diag"]["path"])),
+        item_text=item_text,
+    )
+    allowed = {
+        mods_dir: user_base / _MODS_STORE_DIR,
+        mods_dir / _BRIDGE_MOD_DIR: Path(item_text),
+    }
+    previous_path = policy_path.with_name(policy_path.name + _PREVIOUS_POLICY_SUFFIX)
+    original: bytes | None = None
+    existing_document: dict[str, object] | None = None
+    existing_projects: list[object] = []
+
+    def builder_missing() -> dict[str, object]:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": [_LAUNCHER_BUILDER_MISSING],
+            "remedy": _LAUNCHER_BUILDER_MISSING_REMEDY,
+        }
+
+    # The policy is read and checked first: an existing, conflicting or
+    # invalid file answers before any write destination is judged.
+    if policy_exists:
+        try:
+            original = policy_path.read_bytes()
+        except OSError:
+            return {
+                "state": "blocked",
+                "path": str(policy_path),
+                "missing": ["policy_write"],
+            }
+        loaded = _load_policy_document(original)
+        accepted = None if loaded is None else _policy_document_valid(loaded)
+        if loaded is not None and accepted is None:
+            return builder_missing()
+        if not accepted:
+            return {
+                "state": "blocked",
+                "path": str(policy_path),
+                "missing": ["policy_invalid"],
+                "remedy": _POLICY_INVALID_REMEDY,
+            }
+        assert isinstance(loaded, dict)
+        projects_value = loaded["projects"]
+        assert isinstance(projects_value, list)
+        for existing in projects_value:
+            if not isinstance(existing, dict):
+                continue
+            if str(existing.get("mod", "")).casefold() != project_mod.casefold():
+                continue
+            existing_source = existing.get("default_source", {}).get("path", "")
+            if isinstance(existing_source, str) and _same_path(
+                existing_source, source_text
+            ):
+                return {"state": "existing", "path": str(policy_path)}
+            return {
+                "state": "blocked",
+                "path": str(policy_path),
+                "missing": ["project_source"],
+                "remedy": _PROJECT_SOURCE_CONFLICT_REMEDY,
+            }
+        existing_document = loaded
+        existing_projects = projects_value
+    existing_sources: list[Path] = []
+    for existing in existing_projects:
+        if not isinstance(existing, dict):
+            continue
+        existing_root = existing.get("default_source")
+        if isinstance(existing_root, dict) and isinstance(existing_root.get("path"), str):
+            existing_sources.append(Path(str(existing_root["path"])))
+    destinations = _policy_write_destinations(
+        dev_path,
+        mods_dir,
+        temp_dir,
+        policy_path,
+        project_mod,
+        previous_path if policy_exists else None,
+    )
+    if starter:
+        # The project folder is the source itself: it is checked against the
+        # Workshop item only, not against the source it becomes.
+        starter_protected = (Path(item_text),)
+        problem = _write_destination_problem(
+            source_path,
+            protected=starter_protected,
+            allowed_links=allowed,
+            directory=True,
+        )
+        if problem is not None:
+            return _blocked_destination(policy_path, "project_folder", problem, source_path)
+        if not os.path.lexists(str(source_path)):
+            for relative in starter_project.files(project_mod):
+                destination = source_path / relative
+                problem = _write_destination_problem(
+                    destination,
+                    protected=starter_protected,
+                    allowed_links=allowed,
+                    directory=False,
+                )
+                if problem is not None:
+                    return _blocked_destination(
+                        policy_path, "project_folder", problem, destination
+                    )
+    protected = (source_path, Path(item_text), *existing_sources)
+    for destination, key, directory in destinations:
+        problem = _write_destination_problem(
+            destination,
+            protected=protected,
+            allowed_links=allowed,
+            directory=directory,
+        )
+        if problem is not None:
+            return _blocked_destination(policy_path, key, problem, destination)
+    if existing_document is not None:
+        assert original is not None
+        updated = dict(existing_document)
+        updated["projects"] = [*existing_projects, project]
+        accepted = _policy_document_valid(updated)
+        if accepted is None:
+            return builder_missing()
+        if not accepted:
+            return {
+                "state": "blocked",
+                "path": str(policy_path),
+                "missing": ["policy_invalid"],
+                "remedy": _POLICY_INVALID_REMEDY,
+            }
+        encoded = (
+            json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+        return {
+            "policy_path": policy_path,
+            "encoded": encoded,
+            "previous_path": previous_path,
+            "original_bytes": original,
+            "dev_path": dev_path,
+            "mods_dir": mods_dir,
+            "temp_dir": temp_dir,
+            "item_root": Path(item_text),
+            "source_path": source_path,
+            "project_mod": project_mod,
+            "protected_sources": [str(path) for path in existing_sources],
+            "starter": False,
+            "starter_files": {},
+            "replace": True,
+            "python": True,
+        }
+    document = {"format_version": 1, "projects": [project]}
+    accepted = _policy_document_valid(document)
+    if accepted is None:
+        return builder_missing()
+    if not accepted:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": ["policy_invalid"],
+            "remedy": _POLICY_INVALID_REMEDY,
+        }
+    encoded = (
+        json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    create_starter = starter and not os.path.lexists(str(source_path))
+    starter_files = starter_project.files(project_mod) if create_starter else {}
+    return {
+        "policy_path": policy_path,
+        "encoded": encoded,
+        "dev_path": dev_path,
+        "mods_dir": mods_dir,
+        "temp_dir": temp_dir,
+        "item_root": Path(item_text),
+        "source_path": source_path,
+        "project_mod": project_mod,
+        "protected_sources": [],
+        "starter": starter,
+        "starter_files": starter_files,
+        "replace": False,
+        "python": True,
+    }
+
+
+def _prepare_project_mod_folder(
+    store: Path,
+    project_mod: str,
+    *,
+    probe_timeout_s: float | None = None,
+) -> bool:
+    """Create ``mods-store\\@<mod>\\Addons`` create-only, never replacing a node."""
+    mod_dir = store / ("@" + project_mod)
+    addons = mod_dir / "Addons"
+
+    def plain_dir(path: Path) -> bool:
+        return _is_dir(path) and not _is_reparse_point(path)
+
+    if _bounded_read(lambda: os.path.lexists(str(mod_dir)), probe_timeout_s):
+        if not _bounded_read(lambda: plain_dir(mod_dir), probe_timeout_s):
+            return False
+    else:
+        try:
+            mod_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return False
+        if not _bounded_read(lambda: plain_dir(mod_dir), probe_timeout_s):
+            return False
+    if not _bounded_read(lambda: os.path.lexists(str(addons)), probe_timeout_s):
+        try:
+            addons.mkdir(exist_ok=True)
+        except OSError:
+            return False
+    return bool(_bounded_read(lambda: plain_dir(addons), probe_timeout_s))
+
+
+def _replace_policy_with_previous(
+    policy_path: Path,
+    previous_path: Path,
+    original_bytes: bytes,
+    encoded: bytes,
+) -> dict[str, object]:
+    """Replace the policy in one step, keeping the file setup read beside it.
+
+    The complete new document is written and fsynced to a temporary file
+    first, the version setup read goes to ``*.previous`` through its own
+    fsynced temporary file and ``os.replace``, and the policy is replaced with
+    ``os.replace``. Nothing is written when the policy no longer holds the
+    bytes this run read.
+    """
+    def blocked(missing: str, **extra: object) -> dict[str, object]:
+        return {
+            "state": "blocked",
+            "path": str(policy_path),
+            "missing": [missing],
+            **extra,
+        }
+
+    def current() -> bytes | None:
+        try:
+            return policy_path.read_bytes()
+        except OSError:
+            return None
+
+    if current() != original_bytes:
+        return blocked("policy_changed", remedy=_POLICY_CHANGED_REMEDY)
+    new_name: str | None = None
+    previous_name: str | None = None
+    try:
+        descriptor, new_name = tempfile.mkstemp(
+            prefix="." + policy_path.name + ".",
+            suffix=".tmp",
+            dir=str(policy_path.parent),
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        descriptor, previous_name = tempfile.mkstemp(
+            prefix="." + previous_path.name + ".",
+            suffix=".tmp",
+            dir=str(previous_path.parent),
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(original_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if current() != original_bytes:
+            return blocked("policy_changed", remedy=_POLICY_CHANGED_REMEDY)
+        os.replace(previous_name, previous_path)
+        previous_name = None
+        os.replace(new_name, policy_path)
+        new_name = None
+    except OSError:
+        return blocked("policy_write")
+    finally:
+        for leftover in (new_name, previous_name):
+            if leftover is not None:
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
+    return {"state": "updated", "path": str(policy_path)}
+
+
+def _prepare_starter_project(
+    source_path: Path,
+    starter_files: Mapping[str, object],
+    *,
+    protected: Sequence[Path] = (),
+    allowed_links: Mapping[Path, Path] | None = None,
+    probe_timeout_s: float | None = None,
+) -> bool:
+    """Create the starter project folder and its files under the write rule.
+
+    Every read-only check runs under the probe deadline; only mkdir and the
+    create-only file publishes run on this thread. An existing plain folder
+    is used as it is and nothing inside it is written; a file or reparse
+    point there fails instead of publishing a policy that points at it.
+    """
+    destinations = ((source_path, True),) + tuple(
+        (source_path / relative, False)
+        for relative, payload in starter_files.items()
+        if isinstance(relative, str) and isinstance(payload, bytes)
+    )
+
+    def destinations_blocked() -> bool:
+        for destination, directory in destinations:
+            if (
+                _write_destination_problem(
+                    destination,
+                    protected=protected,
+                    allowed_links=allowed_links,
+                    directory=directory,
+                )
+                is not None
+            ):
+                return True
+        return False
+
+    if _bounded_read(destinations_blocked, probe_timeout_s):
+        return False
+
+    def plain_folder() -> bool:
+        return (
+            _is_dir(source_path)
+            and not _is_reparse_point(source_path)
+        )
+
+    if _bounded_read(lambda: os.path.lexists(str(source_path)), probe_timeout_s):
+        return bool(_bounded_read(plain_folder, probe_timeout_s))
+    # Stage the whole folder in a sibling temporary directory and publish it
+    # with one rename, create-only: an interrupted write never leaves a
+    # partial MyFirstMod folder that a later run would take as the user's.
+    try:
+        source_path.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(
+            tempfile.mkdtemp(
+                prefix="." + source_path.name + ".",
+                dir=str(source_path.parent),
+            )
+        )
+    except OSError:
+        return False
+    try:
+        for relative, payload in starter_files.items():
+            if not isinstance(relative, str) or not isinstance(payload, bytes):
+                continue
+            staged = staging / relative
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            with open(staged, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+        os.rename(staging, source_path)
+    except FileExistsError:
+        shutil.rmtree(staging, ignore_errors=True)
+        return bool(_bounded_read(plain_folder, probe_timeout_s))
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        return False
+    if not _bounded_read(plain_folder, probe_timeout_s):
+        return False
+    if not _bounded_read(
+        lambda: _write_destination_problem(
+            source_path,
+            protected=protected,
+            allowed_links=allowed_links,
+            directory=True,
+        )
+        is None,
+        probe_timeout_s,
+    ):
+        return False
+    return True
+
+
 def _execute_launcher_policy_write(
     plan: dict[str, object],
     *,
@@ -2147,19 +2935,56 @@ def _execute_launcher_policy_write(
     assert isinstance(dev_path, Path) and isinstance(mods_dir, Path)
     assert isinstance(temp_dir, Path) and isinstance(item_root, Path)
     assert isinstance(source_path, Path) and isinstance(project_mod, str)
-    protected = (source_path, item_root)
+    previous_path = plan.get("previous_path")
+    previous_destination = previous_path if isinstance(previous_path, Path) else None
+    replace = plan.get("replace") is True
+    original_bytes = plan.get("original_bytes")
+    starter_files = plan.get("starter_files")
+    if not isinstance(starter_files, dict):
+        starter_files = {}
+    stored_sources = plan.get("protected_sources")
+    protected_sources = (
+        tuple(Path(text) for text in stored_sources if isinstance(text, str))
+        if isinstance(stored_sources, list)
+        else ()
+    )
+    starter = plan.get("starter") is True
+    destinations = _policy_write_destinations(
+        dev_path,
+        mods_dir,
+        temp_dir,
+        policy_path,
+        project_mod,
+        previous_destination,
+    )
+    protected = (source_path, item_root, *protected_sources)
+    starter_protected = (item_root,)
     allowed = {
         mods_dir: mods_dir.parent / _MODS_STORE_DIR,
         mods_dir / _BRIDGE_MOD_DIR: item_root,
     }
+    rules: list[tuple[Path, str, bool, tuple[Path, ...]]] = [
+        (destination, key, directory, protected)
+        for destination, key, directory in destinations
+    ]
+    if starter:
+        rules.append((source_path, "project_folder", True, starter_protected))
+        for relative in starter_files:
+            if isinstance(relative, str):
+                rules.append(
+                    (
+                        source_path / relative,
+                        "project_folder",
+                        False,
+                        starter_protected,
+                    )
+                )
 
     def first_rule_problem() -> tuple[str, str, Path] | None:
-        for destination, key, directory in _policy_write_destinations(
-            dev_path, mods_dir, temp_dir, policy_path, project_mod
-        ):
+        for destination, key, directory, rule_protected in rules:
             problem = _write_destination_problem(
                 destination,
-                protected=protected,
+                protected=rule_protected,
                 allowed_links=allowed,
                 directory=directory,
             )
@@ -2222,6 +3047,21 @@ def _execute_launcher_policy_write(
     blocked = blocked_rule()
     if blocked is not None:
         return blocked
+    if plan.get("python") is True:
+        try:
+            prepared_mod_folder = _prepare_project_mod_folder(
+                mods_dir.parent / _MODS_STORE_DIR,
+                project_mod,
+                probe_timeout_s=probe_timeout_s,
+            )
+        except _BoundedReadTimeout as error:
+            return blocked_read(error)
+        if not prepared_mod_folder:
+            return {
+                "state": "blocked",
+                "path": str(policy_path),
+                "missing": ["build_output"],
+            }
     try:
         prepared_dev_root = _prepare_dev_root(
             dev_path,
@@ -2237,20 +3077,50 @@ def _execute_launcher_policy_write(
             "path": str(policy_path),
             "missing": ["dev_root_resources"],
         }
-    try:
-        written, cleanup_failed = _write_policy_create_only(policy_path, encoded)
-    except OSError:
-        return {
-            "state": "blocked",
-            "path": str(policy_path),
-            "missing": ["policy_write"],
-        }
-    if not written:
-        result: dict[str, object] = {"state": "existing", "path": str(policy_path)}
+    if starter_files:
+        try:
+            prepared_starter = _prepare_starter_project(
+                source_path,
+                starter_files,
+                protected=starter_protected,
+                allowed_links=allowed,
+                probe_timeout_s=probe_timeout_s,
+            )
+        except _BoundedReadTimeout as error:
+            return blocked_read(error)
+        if not prepared_starter:
+            return {
+                "state": "blocked",
+                "path": str(policy_path),
+                "missing": ["project_folder"],
+            }
+    result: dict[str, object]
+    if replace:
+        assert isinstance(previous_destination, Path)
+        assert isinstance(original_bytes, bytes)
+        result = _replace_policy_with_previous(
+            policy_path, previous_destination, original_bytes, encoded
+        )
     else:
-        result = {"state": "written", "path": str(policy_path)}
-    if cleanup_failed:
-        result["temp_cleanup_failed"] = True
+        try:
+            written, cleanup_failed = _write_policy_create_only(policy_path, encoded)
+        except OSError:
+            return {
+                "state": "blocked",
+                "path": str(policy_path),
+                "missing": ["policy_write"],
+            }
+        if not written:
+            result = {"state": "existing", "path": str(policy_path)}
+        else:
+            result = {"state": "written", "path": str(policy_path)}
+        if cleanup_failed:
+            result["temp_cleanup_failed"] = True
+    if plan.get("python") is True and result.get("state") in {"written", "updated"}:
+        result["project"] = {
+            "mod": project_mod,
+            "source": ntpath.normpath(str(source_path)),
+        }
     return result
 
 
@@ -2264,6 +3134,7 @@ def _launcher_policy_report(
     project_dev_root: str | None,
     local_appdata: str | None,
     probe_timeout_s: float = _DAYZ_TEST_RUN_PROBE_TIMEOUT_S,
+    python_launcher: bool = False,
 ) -> dict[str, object]:
     """Plan the policy under the probe deadline and write it on this thread.
 
@@ -2287,6 +3158,7 @@ def _launcher_policy_report(
             project_source=project_source,
             project_dev_root=project_dev_root,
             local_appdata=local_appdata,
+            python_launcher=python_launcher,
         ),
         deadline,
     )
@@ -2305,6 +3177,33 @@ def _launcher_policy_report(
 
 
 
+def _compiled_launcher_projects() -> list[str]:
+    """Mod names of the verified compiled bundle; [] when it cannot be read."""
+    try:
+        from dayz_mcp import native_bundle
+        from dayz_mcp.launcher_registry import read_approved_launcher
+
+        with read_approved_launcher(_LAUNCHER_ID) as opened:
+            with native_bundle.load_verified_bundle(
+                opened, record_signers=False
+            ) as bundle:
+                return [str(item.policy.mod) for item in bundle.sealed_policies]
+    except Exception:  # noqa: BLE001 - an informative report never fails setup
+        return []
+
+
+def _compiled_launcher_status(
+    launcher_probe: Callable[[], bool],
+) -> tuple[bool, list[str]]:
+    """The launcher probe and, when it passes, the bundle's project names.
+
+    Both reads run inside the same probe thread and deadline, so a slow or
+    wedged bundle read is reported as probe_timeout instead of holding setup.
+    """
+    ok = bool(launcher_probe())
+    return ok, (_compiled_launcher_projects() if ok else [])
+
+
 def _dayz_test_run_report(
     *,
     environ: Mapping[str, str],
@@ -2319,6 +3218,7 @@ def _dayz_test_run_report(
     project_source: str | None,
     project_dev_root: str | None,
     probe_timeout_s: float = _DAYZ_TEST_RUN_PROBE_TIMEOUT_S,
+    python_launcher: bool = False,
 ) -> dict[str, object]:
     """Informational dayz_test_run report under one global probe deadline.
 
@@ -2332,9 +3232,35 @@ def _dayz_test_run_report(
     planning, so a timed-out read can never abandon a writer still running
     (review R2/R3).
     """
+    if python_launcher:
+        return _python_launcher_dayz_test_run_report(
+            environ=environ,
+            registry_reader=registry_reader,
+            steam_root=steam_root,
+            library_root=library_root,
+            dayz_root=dayz_root,
+            item_root=item_root,
+            launcher_probe=launcher_probe,
+            project_mod=project_mod,
+            project_source=project_source,
+            project_dev_root=project_dev_root,
+            probe_timeout_s=probe_timeout_s,
+        )
     deadline = time.monotonic() + max(0.0, probe_timeout_s)
-    launcher_value, launcher_error = _probe_with_deadline(launcher_probe, deadline)
-    launcher_ok = bool(launcher_value) if launcher_error is None else False
+    launcher_value, launcher_error = _probe_with_deadline(
+        lambda: _compiled_launcher_status(launcher_probe), deadline
+    )
+    launcher_projects: list[str] = []
+    launcher_ok = False
+    if (
+        launcher_error is None
+        and isinstance(launcher_value, tuple)
+        and len(launcher_value) == 2
+    ):
+        launcher_ok = bool(launcher_value[0])
+        reported_projects = launcher_value[1]
+        if launcher_ok and isinstance(reported_projects, list):
+            launcher_projects = [str(item) for item in reported_projects]
     tools, tools_error = _probe_with_deadline(
         lambda: _dayz_tools_root(environ, registry_reader, steam_root, dayz_root),
         deadline,
@@ -2413,16 +3339,182 @@ def _dayz_test_run_report(
                 "path": policy_path_text,
                 "missing": [_PROBE_FAILED_ERROR],
             }
-    report: dict[str, object] = {
-        "ready": ready,
-        "prerequisites": prerequisites,
+    launcher_entry: dict[str, object] = {
+        "kind": "compiled",
+        "ok": bool(launcher_ok),
+        "projects": launcher_projects,
+    }
+    if not launcher_ok:
+        launcher_entry["error"] = (
+            launcher_error if launcher_error is not None else _LAUNCHER_NOT_VERIFIED
+        )
+        launcher_entry["remedy"] = _LAUNCHER_BUILD_STEP
+    return {
+        "build_ready": ready and bool(prerequisites["dayz_tools"]["ok"]),
+        "launcher": launcher_entry,
         "missing": missing,
         "next_steps": next_steps,
         "policy": policy,
+        "prerequisites": prerequisites,
+        "ready": ready,
     }
-    if launcher_error is not None:
-        report["launcher"] = {"ok": False, "error": launcher_error}
-    return report
+
+
+def _python_launcher_dayz_test_run_report(
+    *,
+    environ: Mapping[str, str],
+    registry_reader: Callable[[str, str, str], str | None] | None,
+    steam_root: Path | None,
+    library_root: Path | None,
+    dayz_root: Path | None,
+    item_root: Path | None,
+    launcher_probe: Callable[[], bool],
+    project_mod: str | None,
+    project_source: str | None,
+    project_dev_root: str | None,
+    probe_timeout_s: float = _DAYZ_TEST_RUN_PROBE_TIMEOUT_S,
+) -> dict[str, object]:
+    """Report for the Python launcher: no MSVC, no Windows SDK, no compiled PE.
+
+    ``ready`` is the launcher verification the tool itself uses plus the
+    three prerequisites a run needs; ``dayz_tools`` only gates ``build_ready``.
+    The installer runs on this (main) thread after the policy report, every
+    time the policy is written, updated or existing; its failure is reported
+    and changes neither ok nor the exit code. When the policy is not accepted
+    the installer is not called and the launcher is not ok. The launcher probe
+    runs after the policy report and the installer, with its own
+    probe_timeout_s budget.
+    """
+    deadline = time.monotonic() + max(0.0, probe_timeout_s)
+    tools, tools_error = _probe_with_deadline(
+        lambda: _dayz_tools_root(environ, registry_reader, steam_root, dayz_root),
+        deadline,
+    )
+    tools_value: Path | None = tools if tools_error is None and isinstance(tools, Path) else None
+    steam, steam_error = _probe_with_deadline(
+        lambda: _steam_client_root(steam_root, tools_value, dayz_root), deadline
+    )
+    steam_value: Path | None = steam if steam_error is None and isinstance(steam, Path) else None
+    diag, diag_error = _probe_with_deadline(
+        lambda: _dayz_diag_executable(dayz_root, tools_value, steam_value), deadline
+    )
+    diag_value: Path | None = diag if diag_error is None and isinstance(diag, Path) else None
+    missions, missions_error = _probe_with_deadline(
+        lambda: _dayz_server_missions_root(library_root, steam_root, dayz_root),
+        deadline,
+    )
+    missions_value: Path | None = (
+        missions if missions_error is None and isinstance(missions, Path) else None
+    )
+    prerequisites = {
+        "dayz_tools": _probe_entry(tools_value, tools_error, "dayz_tools"),
+        "dayz_diag": _probe_entry(diag_value, diag_error, "dayz_diag"),
+        "steam_client": _probe_entry(steam_value, steam_error, "steam_client"),
+        "dayz_server_missions": _probe_entry(
+            missions_value, missions_error, "dayz_server_missions"
+        ),
+    }
+    try:
+        policy_path_text: str | None = str(_resolve_launcher_policy_path(environ))
+    except ValueError:
+        policy_path_text = None
+    try:
+        policy_value = _launcher_policy_report(
+            environ=environ,
+            prerequisites=prerequisites,
+            item_root=item_root,
+            project_mod=project_mod,
+            project_source=project_source,
+            project_dev_root=project_dev_root,
+            local_appdata=environ.get("LOCALAPPDATA"),
+            probe_timeout_s=probe_timeout_s,
+            python_launcher=True,
+        )
+    except Exception:  # noqa: BLE001 - an informative report never fails setup
+        policy_value = None
+    if isinstance(policy_value, dict):
+        policy = policy_value
+    else:
+        policy = {
+            "state": "blocked",
+            "path": policy_path_text,
+            "missing": [_PROBE_FAILED_ERROR],
+        }
+    policy_installed = policy.get("state") in {"written", "updated", "existing"} and isinstance(
+        policy.get("path"), str
+    )
+    policy_missing_game: str | None = None
+    if policy_installed:
+        policy_missing_game = _policy_missing_diag(policy)
+    install_result: object = None
+    install_error: str | None = None
+    if policy_installed and policy_missing_game is None:
+        try:
+            install_result = windows_launcher.install(Path(str(policy["path"])))
+        except Exception:  # noqa: BLE001 - a launcher failure never changes ok
+            install_error = _PYTHON_LAUNCHER_INSTALL_ERROR
+    # The policy report and the install ran since the first deadline: the
+    # launcher probe gets a fresh probe_timeout_s budget of its own.
+    launcher_value: object = None
+    launcher_error: str | None = None
+    if policy_installed and install_error is None and policy_missing_game is None:
+        launcher_value, launcher_error = _probe_with_deadline(
+            launcher_probe, time.monotonic() + max(0.0, probe_timeout_s)
+        )
+    verified = bool(launcher_value) if launcher_error is None else False
+    launcher_ok = (
+        verified
+        and install_error is None
+        and policy_installed
+        and policy_missing_game is None
+    )
+    projects: list[str] = []
+    if launcher_ok and isinstance(install_result, dict):
+        reported = install_result.get("projects")
+        if isinstance(reported, list) and all(isinstance(item, str) for item in reported):
+            projects = list(reported)
+    launcher_entry: dict[str, object] = {
+        "kind": "python",
+        "ok": launcher_ok,
+        "projects": projects,
+    }
+    if not launcher_ok:
+        if policy_missing_game is not None:
+            launcher_entry["error"] = _PYTHON_LAUNCHER_GAME_MISSING
+            launcher_entry["remedy"] = _policy_game_missing_remedy(
+                str(policy["path"])
+            )
+        elif not policy_installed:
+            launcher_entry["error"] = _PYTHON_LAUNCHER_NOT_INSTALLED
+            launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY
+        elif install_error is not None:
+            launcher_entry["error"] = install_error
+            launcher_entry["remedy"] = _PYTHON_LAUNCHER_INSTALL_REMEDY
+        elif launcher_error is not None:
+            launcher_entry["error"] = launcher_error
+            launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY
+        else:
+            launcher_entry["error"] = _PYTHON_LAUNCHER_NOT_VERIFIED
+            launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY
+    missing = [
+        name for name in _PYTHON_READY_PREREQUISITES if not prerequisites[name]["ok"]
+    ]
+    next_steps = [str(prerequisites[name]["remedy"]) for name in missing]
+    if not launcher_ok:
+        missing.append("launcher")
+        next_steps.append(str(launcher_entry["remedy"]))
+    if not prerequisites["dayz_tools"]["ok"]:
+        next_steps.append(_DAYZ_TOOLS_BUILD_STEP)
+    ready = not missing
+    return {
+        "build_ready": ready and bool(prerequisites["dayz_tools"]["ok"]),
+        "launcher": launcher_entry,
+        "missing": missing,
+        "next_steps": next_steps,
+        "policy": policy,
+        "prerequisites": prerequisites,
+        "ready": ready,
+    }
 
 
 def _stdio_entry(
@@ -2587,7 +3679,7 @@ def _run_setup(
     steam_root: Path | None = None
     library_root: Path | None = None
     needs_steam = args.dayz is None or args.item is None
-    if needs_steam:
+    if args.steam is not None or needs_steam:
         if args.steam is not None:
             steam_root = Path(args.steam)
         else:
@@ -2980,6 +4072,9 @@ def _run_setup(
             runner=runner,
         )
         key = install_mcp._load_or_create_key(keyfile, key_factory)
+        # When --dayz and --item were both explicit, phase 1 never read the
+        # registry; the informative probe must keep that promise too.
+        probe_registry = registry_reader if needs_steam else (lambda *_args: None)
         options = install_mcp.InstallerOptions(
             port=port,
             keyfile=keyfile,
@@ -2998,6 +4093,12 @@ def _run_setup(
             instance_token=token,
             clients=selected_clients,
             daemon_authority=True,
+            game_path=_daemon_game_path(
+                environ=os.environ,
+                registry_reader=probe_registry,
+                steam_root=steam_root,
+                dayz_root=dayz_root,
+            ),
         )
         report = install_mcp.register_clients(options, venv_python, runner=runner)
         reported = report.get("clients") if isinstance(report, dict) else None
@@ -3066,9 +4167,6 @@ def _run_setup(
     probe_toolchain: Callable[[], tuple[object, object]] = (
         _probe_toolchains if toolchain_probe is None else toolchain_probe
     )
-    # When --dayz and --item were both explicit, phase 1 never read the
-    # registry; the informative probe must keep that promise too.
-    probe_registry = registry_reader if needs_steam else (lambda *_args: None)
     dayz_test_run = _dayz_test_run_report(
         environ=os.environ,
         registry_reader=probe_registry,
@@ -3082,6 +4180,7 @@ def _run_setup(
         project_source=args.project_source,
         project_dev_root=args.project_dev_root,
         probe_timeout_s=probe_timeout_s,
+        python_launcher=launcher_registry.python_launcher_selected(),
     )
 
     return _emit(

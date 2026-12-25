@@ -9,9 +9,11 @@ in [docs/INSTALL.md](docs/INSTALL.md).
 
 Everything else in this repo is optional until this works.
 
-**You need** Windows, DayZ **and** DayZ Tools from Steam, Python **3.11 or newer**,
-and a DayZ server you may load mods on. The daemon binds `127.0.0.1` and drives a game on the same machine;
-there is no remote mode.
+**You need** Windows, DayZ, DayZ Tools and DayZ Server from Steam (the last two are
+free tools of the Steam library; a run loads the vanilla missions of DayZ Server),
+Python **3.11 or newer**, and a DayZ server you may load mods on. DayZ Tools is
+needed to build mods. The daemon binds `127.0.0.1` and drives a game on the same
+machine; there is no remote mode.
 
 You also need **Claude Code** installed as a native Windows executable
 (`claude.exe`). `dayz-mcp setup` requires Claude Code today: a Codex-only host
@@ -54,17 +56,28 @@ Cursor or Cline: the process is the one setup registered, and its args carry the
 keyfile path, never the key. Setup still requires a supported client
 (`installer_no_clients` otherwise), so the entry adds another client on a machine
 that already has one.
-It also returns the informational `dayz_test_run` object (`ready`,
+It also returns the `dayz_test_run` object (`ready`, `build_ready`, `launcher`
+with `kind`/`ok`/`projects` and `error`/`remedy` when it is not ok,
 `prerequisites` with `ok`/`path`/`remedy` and `error` when a probe timed out
 or failed, `missing`, `next_steps`, `policy`); those checks run under a 10 s
-global deadline and never change `ok`. Pass `--project-mod <Name> --project-source <dir>`
-(optionally `--project-dev-root <dir>`) to have setup write
-`%LOCALAPPDATA%\DayZ_MCP\launcher-policy.json` once (`written`, or `existing`
-without touching the file; `needs_project` without the flags; `blocked` when a
-path prerequisite is missing), create the run workspace (`dev_root\_server\profiles`,
-`dev_root\_client\profiles`, `dev_root\_server\serverDZ.cfg`, create-only) and
-link the `@DayZ_MCP` bridge into `mods`. Building and registering the native launcher is
-a separate step: [tools/README-mcp.md#native-launcher-host-policy](tools/README-mcp.md#native-launcher-host-policy).
+global deadline and never change `ok`. Without a compiled launcher registry
+beside the package (a wheel install), setup itself prepares the Python
+launcher: with no project flags and no policy it creates the starter mod
+`MyFirstMod` in `%USERPROFILE%\DayZ_MCP\projects\MyFirstMod`, writes
+`%LOCALAPPDATA%\DayZ_MCP\launcher-policy.json` (`written`; `existing` or
+`updated` when the file is already there; `blocked` with a `remedy` when a
+path prerequisite or the policy is not right), puts `mods`, `build-temp` and
+the dev root under `%USERPROFILE%\DayZ_MCP\`, links `@DayZ_MCP` into `mods`,
+creates `@<mod>\Addons` in the mods store and installs or repairs the launcher
+bundle on every run (the Python launcher does not approve each program that a
+child loads; the compiled launcher's debugger gate does). Pass
+`--project-mod <Name> --project-source <dir>`
+(optionally `--project-dev-root <dir>`) to use your own project instead; a
+second such call adds another project (`updated`, previous file kept as
+`launcher-policy.json.previous`). A compiled launcher registry beside the
+package still wins, and then building and registering the compiled launcher is
+a separate step:
+[tools/README-mcp.md#native-launcher-host-policy](tools/README-mcp.md#native-launcher-host-policy).
 Restart the MCP client after it succeeds.
 
 **4 — Start the server and the client** with the `-mod=` and `-profiles=` arguments
@@ -76,15 +89,15 @@ To load the addon only on the server, see [docs/SERVERMOD.md](docs/SERVERMOD.md)
 **5 — Check the installation and connectivity.** This does not read live game
 state. Call `session_status` (it starts the daemon and answers) and run the
 read-only doctor from the venv's `Scripts` folder:
-`.\dayz-mcp.exe doctor --daemon-policy normal --json`. Then call `bridge_status`:
-a game started by hand is not bound to a run, so it reports `ready.ready` false
+`.\dayz-mcp.exe doctor --daemon-policy normal --json`. Then call `list_projects` to see the policy's projects (`MyFirstMod` on a fresh
+install) and `dayz_test_run` with one of them to start the game; once the run
+is up, `bridge_status` reports `ready.ready` true with the server peer polling.
+A game started by hand is not bound to a run, so it reports `ready.ready` false
 with `reason` `legacy_unbound`, and mutating calls are refused with
-`legacy_unbound`; that still confirms the daemon is up and where the server's poll
-stands. That is expected today; reading live state (players, logs) needs a run
-started by `dayz_test_run`, which `setup` reports on (its `dayz_test_run`
-object and `policy`) but does not build yet. Other reasons are `no_run` (no server seen), `server_poll_stale` (mod
-loaded but not polling — check `dayz_mcp.json` landed in the profiles folder the
-server actually uses) and `version_mismatch` (the Workshop item and the wheel are
+`legacy_unbound`; that is expected — relaunch it through `dayz_test_run`. Other
+reasons are `no_run` (no server seen), `server_poll_stale` (mod loaded but not
+polling — check `dayz_mcp.json` landed in the profiles folder the server
+actually uses) and `version_mismatch` (the Workshop item and the wheel are
 different releases; run `setup --json` again and follow its `remedy`).
 
 **Recommended next:** install the
@@ -99,8 +112,9 @@ from `addon/` with DayZ Tools; it is the development route. The reference is
 [docs/INSTALL.md](docs/INSTALL.md). Five steps, from a fresh clone to an agent
 reading live state out of your server.
 
-**You need** Windows, DayZ **and** DayZ Tools from Steam, Python **3.11 or newer**,
-and a DayZ server you may load mods on.
+**You need** Windows, DayZ, DayZ Tools **and** DayZ Server from Steam (the last two
+are free tools of the Steam library; a run loads the vanilla missions of DayZ
+Server), Python **3.11 or newer**, and a DayZ server you may load mods on.
 
 You also need **Claude Code or Codex** installed as a native Windows
 executable. `.\install-mcp.ps1 -Register` registers every client it finds;
@@ -204,13 +218,15 @@ For lease cadences (heartbeat 45 s vs TTL 120 s) and coordination details, see [
 
 If you need the installer `--client` on stdin/stdout instead of the host MCP channel, spawn that registered process (plan B) and close it at handoff: [tools/README-mcp.md#host-vsock-failure-official-stdio-plan-b](tools/README-mcp.md#host-vsock-failure-official-stdio-plan-b). Host-only policy (when a host transport is dead for the rest of a session) lives in the host runbook, not here.
 
-The installation steps above do not build the native launcher or the launcher
-registry: `setup` reports what `dayz_test_run` still needs (the `dayz_test_run`
-object) and can write the launcher policy with `--project-mod` and
-`--project-source`, but building and registering the launcher is a separate step
-([tools/README-mcp.md#native-launcher-host-policy](tools/README-mcp.md#native-launcher-host-policy),
-[docs/INSTALL.md](docs/INSTALL.md)). Those pieces let the agent *start* the game
-itself. [docs/README.md](docs/README.md)
+The installation steps above need no compiler. With no `approved-launchers.json`
+beside the package, `setup` creates the starter project and the launcher policy
+and installs the Python launcher bundle, so `dayz_test_run` can start the game
+without building anything; its `launcher` field says whether that bundle
+verifies. A compiled native launcher is optional and still takes the separate
+step in
+[tools/README-mcp.md#native-launcher-host-policy](tools/README-mcp.md#native-launcher-host-policy)
+and [docs/INSTALL.md](docs/INSTALL.md); wherever its registry exists it always
+wins over the Python launcher. [docs/README.md](docs/README.md)
 indexes the run modes, the security model, the tool surface and what this project
 cannot do.
 

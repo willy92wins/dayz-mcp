@@ -417,7 +417,7 @@ class LlmsInstallDocsTest(unittest.TestCase):
                     'in a backslash and delivers client")',
                 )
 
-    def test_quickstart_public_steps_do_not_promise_game_reads(self) -> None:
+    def test_quickstart_public_steps_route_the_game_through_dayz_test_run(self) -> None:
         body = _read("QUICKSTART.md")
         public, separator, _clone = body.partition(
             "## Development install from a clone"
@@ -438,14 +438,12 @@ class LlmsInstallDocsTest(unittest.TestCase):
             "connectivity check",
         )
         self.assertNotIn("**5 — Check it.**", public)
-        self.assertNotRegex(
-            public,
-            r"ready\.ready`?\s*(?:is\s*)?`?true",
-            "the public Quickstart must not promise ready.ready true",
-        )
         step5 = public[public.index("**5 —") :]
+        # A hand-launched game stays legacy_unbound; a run started by
+        # dayz_test_run is ready once the bridge polls.
+        for token in ("list_projects", "dayz_test_run", "bridge_status", "`ready.ready` true"):
+            self.assertIn(token, step5)
         self.assertIn("legacy_unbound", step5)
-        self.assertIn("dayz_test_run", step5)
         self.assertRegex(step5, r"(?i)does not read live game")
         self.assertIn(
             "TrimEnd('\\')",

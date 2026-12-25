@@ -44,7 +44,7 @@ _LEASE_CLEANUP = (
     "Cleanup is scoped to the owner and never kills DayZ or the daemon."
 )
 _INVARIANT_5_START = "5. **One box, one lease.**"
-_INVARIANT_5_END = "6. **Only the sealed"
+_INVARIANT_5_END = "6. **Only a sealed"
 # A published constant is one backtick name plus its number, once.
 # `WARNING_SHOW_S` 60 has no parentheses; the others use `(N s)` or `(N)`.
 _QUOTED_CONSTANT = re.compile(

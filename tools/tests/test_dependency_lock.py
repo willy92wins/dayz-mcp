@@ -289,6 +289,9 @@ class DependencyLockTest(unittest.TestCase):
                 "setup could not determine your user profile folder from userprofile or home, so it cannot check that the claude and codex clis will write the config files the daemon reads. run dayz-mcp setup from a normal windows session (cmd.exe or powershell) with your own profile, then try again",
                 "windows did not confirm whether this process runs inside a packaged app (getcurrentpackagefullname failed), so setup cannot rule out a virtualized %localappdata%. run dayz-mcp setup from a normal windows terminal (cmd.exe or powershell); if you know this process is not packaged, pass --allow-packaged-shell",
                 "windows did not report the user profile folder (shgetknownfolderpath failed), so setup cannot prove the claude and codex clis will write the config files the daemon reads. run dayz-mcp setup from a normal windows session (cmd.exe or powershell) with your own profile, then try again",
+                "run dayz-mcp setup --json from a normal windows terminal (cmd.exe or powershell) to install or repair the python launcher",
+                "run dayz-mcp setup --json again from a normal windows terminal (cmd.exe or powershell)",
+                "setup could not determine your user profile folder from userprofile; run dayz-mcp setup from a normal windows session (cmd.exe or powershell)",
             },
         }
         for source_path in (TOOLS_DIR / "dayz_mcp").rglob("*.py"):

@@ -42,7 +42,7 @@ What changes with the token:
 - Loopback port, chosen with `--port` / `-Port` (the default remains `8765`, so a second instance needs its own port).
 - Keyfile, the tools tree's `.dayz_mcp.key` unless `--keyfile` / `-KeyFile` names another absolute file.
 - MCP registration name `dayz-mcp-<token>`.
-- Game folder, an absolute `--game-path` / `-GamePath`.
+- Game folder, an absolute `--game-path` / `-GamePath`. On Windows, `dayz-mcp setup` fills this alone from the folder of the policy's `DayZDiag_x64.exe` (no `--game-path` when that is the daemon's default), under either launcher.
 
 What stays one per host:
 
@@ -222,7 +222,7 @@ its runtime image, built once with `python -m dayz_mcp.podman_server image` (a s
 `runtime_image_missing` without it, and never builds it); for `build=true`, the pinned `dayzmake` v1.0.0
 release asset on `PATH` (`dayzmake-v1.0.0-debian-trixie-x86_64.tar.gz` from
 https://github.com/bzed/dayzmake/releases/tag/v1.0.0; the build refuses any other binary, see **Build**).
-Then a dev root with `_server/serverDZ.cfg` (`allowFilePatching = 1`), `_server/profiles/` and
+Then a dev root with `_server/serverDZ.cfg` (`allowFilePatching = 1`, a `hostname` and `instanceId = 1`), `_server/profiles/` and
 `_client/profiles/`, the missions under a mission root, the mods under a mod root, `diag_executable` =
 `<game>/DayZDiag_x64.exe` (see "Which binary runs"); then
 `python -m dayz_mcp.linux_launcher install --policy <file>` and `status`.
@@ -254,7 +254,7 @@ and of the `Popen` launch path are skipped off Windows (`skipIf(os.name != "nt")
 - **`<game_path>/DayZDiag_x64.exe`, the normal setup**: server and client are both `DayZDiag_x64.exe` under Proton,
   as on Windows (`dayz_mcp/proton_client.py`). A `DayZDiag` client only joins a `DayZDiag` server: on the native
   `DayZServer` it stops at the modal `CONNECTING FAILED (0x00020017): Client is using Diag exe while the server is
-  not` (measured 2026-11-06). `serverDZ.cfg` needs `allowFilePatching = 1`.
+  not` (measured 2026-11-06). `serverDZ.cfg` needs `allowFilePatching = 1`, a `hostname` and `instanceId = 1` (DayZ closes the server without them).
 - **`.../DayZServer`, server-only**: the native server in podman (`dayz_mcp/podman_server.py`), for a project that
   never starts a client. A client launch is refused with `client_needs_diag_executable`.
 
@@ -352,9 +352,9 @@ tests; neither can start the game, so the measurements above are not repeated th
 .\.venv-mcp\Scripts\python.exe -m dayz_mcp.doctor --daemon-policy normal --json --require-clean
 ```
 
-Doctor exit codes are `0` for clean or warning-only output, `1` for findings with severity `FAIL`, and `2` when no stable diagnosis can be produced. Externally opened retail DayZ is `RETAIL_MANUAL_CLOSE_REQUIRED`: warning/exit 0 normally and fail/exit 1 with `--require-clean`, including in the installed mode from a wheel's venv. Installed mode still does not report `PROCESS_UNREGISTERED`: `dayz-mcp setup` installs no native launcher, so `dayz_test_run` starts no game there, and the DayZ server and client on the machine are the person's own. Close retail through its UI and rerun doctor; the doctor never stops, adopts, reclaims, or assigns ownership to a process.
+Doctor exit codes are `0` for clean or warning-only output, `1` for findings with severity `FAIL`, and `2` when no stable diagnosis can be produced. Externally opened retail DayZ is `RETAIL_MANUAL_CLOSE_REQUIRED`: warning/exit 0 normally and fail/exit 1 with `--require-clean`, including in the installed mode from a wheel's venv. Installed mode still does not report `PROCESS_UNREGISTERED`: a DayZ server or client the person started is their own, not an unregistered run. It reports `PYTHON_LAUNCHER_NOT_READY` (WARN, remedy `dayz-mcp setup --json`) when no compiled launcher registry exists beside the package and the installed Python launcher bundle does not verify; nothing is reported when it does. Close retail through its UI and rerun doctor; the doctor never stops, adopts, reclaims, or assigns ownership to a process.
 
-An exit `2` payload is `error: diagnostic_failure` with no findings, so its `fail: 0, warn: 0` does not mean healthy. One exit `2` does carry a finding: when there is no authority record and the host configuration itself is refused, the payload is a single `CLIENT_START_REFUSED` (`fail: 1`, no `error`), whose `reason` is the code that the client gives and whose `remedy` is the `setup` command. The others name `failed_check`, the step that raised (`daemon_policy`, `sources`, `registrations`, `listeners`, `daemon_status`, `processes`, `runs`, `manifest_backup_retention`, `manifest_backup_quarantine`, `launchers`, `native_bundle`, `knowledge_pack` or `summary`), and `exception_class`. No exception message is printed, because it can hold a host path or the key; the one exception is a `HostConfigError`, whose literal code (for example `daemon_provenance_conflict`) travels as `exception_code`.
+An exit `2` payload is `error: diagnostic_failure` with no findings, so its `fail: 0, warn: 0` does not mean healthy. One exit `2` does carry a finding: when there is no authority record and the host configuration itself is refused, the payload is a single `CLIENT_START_REFUSED` (`fail: 1`, no `error`), whose `reason` is the code that the client gives and whose `remedy` is the `setup` command. The others name `failed_check`, the step that raised (`daemon_policy`, `sources`, `registrations`, `listeners`, `daemon_status`, `processes`, `runs`, `manifest_backup_retention`, `manifest_backup_quarantine`, `launchers`, `native_bundle`, `python_launcher`, `knowledge_pack` or `summary`), and `exception_class`. No exception message is printed, because it can hold a host path or the key; the one exception is a `HostConfigError`, whose literal code (for example `daemon_provenance_conflict`) travels as `exception_code`.
 
 There is no embedded fallback for interactive agent sessions. If client/daemon discovery fails, diagnose it; do not start another bare or `--embedded` server on the shared port. Explicit embedded mode exists only for CI/backcompat harnesses:
 
@@ -548,6 +548,47 @@ The builder reads a host-only intent file. It never loads the published example.
    run this cycle.
    Live MCP client sessions keep the tool code and the bundle layout they started with: after a
    tools deploy, a daemon restart or a bundle layout change, reopen the client session.
+
+### The Python launcher on Windows (wheel installs)
+
+The compiled launcher always wins: if `approved-launchers.json` exists beside
+the package, in whatever state, everything works as above and `dayz-mcp setup`
+answers and writes as before. Where that file is absent (a wheel install),
+`dayz_test_run` on Windows uses the Python launcher instead (`dayz_mcp/windows_launcher.py`):
+the same sealed `app.pyz` over the modules of `tools/packaged-modules.lock.json`
+and the same two policy documents, installed under
+`%LOCALAPPDATA%\DayZ_MCP\windows-launchers\dayz-test-v1`.
+
+- **When it is used:** Windows only, when no launcher registry exists beside
+  the package and `dayz-mcp setup` has installed the bundle.
+- **What setup does for it:** writes the launcher policy (a new policy keeps
+  `mods` (a junction to `mods-store`), `build-temp` and `dayz-test-dev\<mod>`
+  under `%USERPROFILE%\DayZ_MCP\`, because the worker and AddonBuilder can run
+  inside a packaged app that virtualizes `%LOCALAPPDATA%` while the daemon
+  starts DayZ outside it; creates `@<mod>\Addons` in the mods store; with no
+  project flags and no policy creates the starter mod `MyFirstMod` in
+  `%USERPROFILE%\DayZ_MCP\projects\MyFirstMod`; with an existing valid policy
+  adds an unknown project and keeps the previous file as
+  `launcher-policy.json.previous`), and calls `windows_launcher.install(policy)`
+  on every run whose policy is `written`, `updated` or `existing`, which also
+  repairs a bundle an update of the package left stale. Its `dayz_test_run`
+  report answers `ready`, `build_ready` and `launcher` (`kind`, `ok`,
+  `projects`, and `error` and `remedy` when it is not ok).
+- **What it checks:** the bundle is verified again on every open, the same
+  verification `_launcher_bundle_ready` uses; an existing policy is checked
+  with the builder's own `validate_launcher_policy_source` and refused
+  (`blocked`, untouched) when it does not pass. A policy whose
+  `DayZDiag_x64.exe` is not on disk (the game folder was moved or removed)
+  leaves `ready: false` with the launcher error `python_launcher_game_missing`
+  and a remedy naming the policy file to rename aside; the policy is not
+  rewritten and the bundle is not installed. In an installed copy doctor
+  warns `PYTHON_LAUNCHER_NOT_READY` with the `dayz-mcp setup --json` remedy
+  when that verification fails, and says nothing when it passes.
+- **What it does not do:** it does not approve each program that a child
+  loads; the compiled launcher's debugger gate does that and this one does not.
+  No real game has been started with it yet: the whole run of the installed
+  wheel has been tried with a small program in the place of DayZ, with and
+  without a build.
 
 ### Automatic renewal after a Steam update
 

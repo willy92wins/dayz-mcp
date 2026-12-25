@@ -27,6 +27,17 @@ def stage_wheel_tree(
     shutil.copyfile(tools / "pyproject.toml", target / "pyproject.toml")
     for source in sorted((tools / "dayz_mcp").glob("*.py")):
         shutil.copyfile(source, package_stage / source.name)
+    launcher_src = package_stage / "launcher_src"
+    launcher_src.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(
+        tools / "packaged-modules.lock.json",
+        launcher_src / "packaged-modules.lock.json",
+    )
+    shutil.copyfile(
+        tools / "native-launchers" / "dayz-test-v1" / "src" / "app_main.py",
+        launcher_src / "app_main.py",
+    )
+    shutil.copyfile(tools / "build_native_launcher.py", target / "build_native_launcher.py")
     shutil.copyfile(tools / "mcp_capture.py", target / "mcp_capture.py")
     shutil.copyfile(tools / "install_mcp.py", target / "install_mcp.py")
     shutil.copyfile(tools / "p0s_gate.py", target / "p0s_gate.py")

@@ -52,14 +52,16 @@ If you are about to change one of these rules, you are changing the design, not 
      - D-81: activity that resets the 10-minute cut is a leased agent, or keyboard or mouse while a window of the run is in front. Warn at 10:00 and close at 11:00. Those are the owner's words, and they are the measured outcome when the lease queue is empty (pass B round 1), not a deadline. The run is a candidate from 600 s; the warning follows the lease; the close is no earlier than 60 s after the last confirmed warning. With no way to warn, a live client is not cut. While someone is playing, only the session that launched the run may adopt it or stop it.
      - D-82: before that cut, only the launching session may adopt an ownerless `RUNNING_IDLE` run. An ownerless `UNRECONCILED` run has no `use_state` and keeps its recovery adoption, so another session may adopt it. Once `use_state` is `abandoned`, any session may adopt that `RUNNING_IDLE` run, or the warden may close it.
 
-6. **Only the sealed native launcher starts DayZ.**
+6. **Only a sealed launcher starts DayZ.**
    - `dayz_test_run`, `dayz_test_stop` and `dayz_test_close` (the graceful close) are the agent's lifecycle interface.
    - The launcher embeds CPython pinned by bytes and SHA-256, takes its request on stdin and keeps the lease token internal.
    - Its policy is external, so it can be published.
+   - The compiled native launcher always wins where its registry (`approved-launchers.json` beside the package) exists. On Windows without that registry, a wheel install uses the Python launcher (`tools/dayz_mcp/windows_launcher.py`), which seals the same modules and policy documents and starts the same worker; `dayz-mcp setup` installs and repairs it. It does not approve each program that a child loads, which the compiled launcher's debugger gate does.
    - *Where:*
      - `tools/native-launchers/dayz-test-v1/`;
      - `tools/build_native_launcher.py`;
-     - `tools/packaged-modules.lock.json`, which pins the Python modules sealed inside it.
+     - `tools/packaged-modules.lock.json`, which pins the Python modules sealed inside it;
+     - `tools/dayz_mcp/windows_launcher.py` (Python launcher) and `tools/dayz_mcp/starter_project.py` (the starter mod setup writes).
    - *Consequence:* changing one of `PACKAGED_MODULES` means rebuilding and re-registering the launcher before the live tree moves past that change.
    - *Decisions:* D-23, D-25, D-27, D-28 and D-35.
 
