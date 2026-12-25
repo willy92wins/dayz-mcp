@@ -1208,11 +1208,13 @@ class PythonLauncherPeerTest(unittest.TestCase):
         self._assert_refused(done)
 
     def test_an_interpreter_alias_in_another_folder_is_refused(self) -> None:
+        # The alias runs the real lifecycle child. What a pyvenv.cfg beside it can
+        # make the interpreter load depends on the CPython release: 3.14.11 no
+        # longer reads its ``home`` when the base executable has the library.
         argv = self._argv()
-        alias = self.root / "alias"
-        scripts = alias / "Scripts"
+        scripts = self.root / "alias" / "Scripts"
         if not scripts.exists():
-            alias.mkdir()
+            scripts.parent.mkdir()
             subprocess.run(
                 [
                     "cmd",
@@ -1225,23 +1227,8 @@ class PythonLauncherPeerTest(unittest.TestCase):
                 check=True,
                 capture_output=True,
             )
-        home = alias / "home"
-        home.mkdir(exist_ok=True)
-        (home / "psutil.py").write_text(
-            peer_daemon_helpers.ROGUE_PSUTIL_PROGRAM, encoding="utf-8"
-        )
-        (alias / "pyvenv.cfg").write_text(f"home = {home}\n", encoding="utf-8")
-        done = peer_daemon_helpers.rogue_child(
-            alias,
-            str(scripts / "python.exe"),
-            argv,
-            port=self.daemon.port,
-            key=self.key,
-            body={
-                "identity": self.identity.to_payload(),
-                "lease_token": "lease-token-for-test",
-                "request": _peer_envelope("reserve", _peer_spawn(self.root)),
-            },
+        done = self._start(
+            "reserve", argv=[str(scripts / Path(argv[0]).name), *argv[1:]]
         )
         self._assert_refused(done)
 
