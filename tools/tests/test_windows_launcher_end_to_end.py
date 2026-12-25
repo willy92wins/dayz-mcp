@@ -109,7 +109,7 @@ def main():
         time.sleep(sleep)
     pbo_name = behavior.get("pbo_name", prefix)
     pbo = None if target is None or pbo_name is None else target / (pbo_name + ".pbo")
-    if pbo is not None:
+    if pbo is not None and behavior.get("pbo", "create") == "create":
         target.mkdir(parents=True, exist_ok=True)
         pbo.write_bytes(b"PBO" * int(behavior.get("size", 4)))
     return int(behavior.get("exit", 0))
@@ -592,6 +592,11 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
         self.assertIsInstance(remediation, str, result)
         self.assertIn("AddonBuilder not found", remediation)
         self.assertIn("DAYZ_TOOLS_PATH", remediation)
+        build_errors = result["build_errors"]
+        self.assertIsInstance(build_errors, list, result)
+        self.assertEqual(len(build_errors), 1, result)
+        self.assertIn("AddonBuilder not found", build_errors[0])
+        self.assertEqual(remediation, build_errors[0])
         pbo = self.home / "DayZ_MCP" / "mods" / "@MyFirstMod" / "Addons" / "MyFirstMod.pbo"
         self.assertFalse(pbo.exists())
         self._assert_nothing_left(baseline)
@@ -610,10 +615,112 @@ class WindowsLauncherEndToEndTest(unittest.TestCase):
 
         self.assertEqual(result["status"], "failed", result)
         self.assertEqual(result["error_code"], "build_failed", result)
-        self.assertFalse(result["build_completed"])
+        self.assertFalse(result["build_completed"], result)
+        # The stand-in wrote no [ERROR] line, so the block carries no errors and
+        # the answer says so instead of guessing a cause.
+        self.assertEqual(result["build_errors"], [], result)
+        self.assertEqual(
+            result["remediation"],
+            "AddonBuilder (dayzmake) could not pack this mod; its errors are in build_errors",
+            result,
+        )
+        self._assert_nothing_left(baseline)
+
+    def test_a_broken_config_build_answers_build_failed_with_the_packer_errors(self) -> None:
+        import psutil
+
+        log = (
+            "[2026-12-25 08:46:24,770] [INFO ]:  - Converting cfg \"config.cpp\"\n"
+            "[2026-12-25 08:46:24,798] [ERROR]: CfgConvert returned error. Canceling... [result]=1\n"
+            "[2026-12-25 08:46:24,799] [ERROR]: <log4net.Error>Exception during StringFormat: "
+            "bad <format>!> File C:\\dev\\MyMod\\config.cpp, line 32: '/Rota.': '{' "
+            "encountered instead of '='</format><args>{}</args></log4net.Error>\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> Config : some input after EndOfFile.\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: !> Error reading config file 'C:\\dev\\MyMod\\config.cpp'\n"
+            "[2026-12-25 08:46:24,805] [ERROR]: Build failed\n"
+        )
+        self._run_setup()
+        self._prepare_starter_project()
+        self._set_addon_behavior({"pbo": "unchanged", "output": log})
+        policy = self._start_daemon()
+        runtime = self._runtime(policy)
+        baseline = {process.pid for process in psutil.process_iter()}
+
+        result = self._run_tool(runtime, build=True)
+
+        self.assertEqual(result["status"], "failed", result)
+        self.assertEqual(result["error_code"], "build_failed", result)
+        self.assertEqual(
+            result["build_errors"],
+            [
+                "File C:\\dev\\MyMod\\config.cpp, line 32: '/Rota.': '{' encountered instead of '='",
+                "Config : some input after EndOfFile.",
+                "Error reading config file 'C:\\dev\\MyMod\\config.cpp'",
+            ],
+            result,
+        )
         remediation = result["remediation"]
-        self.assertIsInstance(remediation, str, result)
-        self.assertIn("syntax error", remediation)
+        self.assertIsInstance(remediation, str)
+        self.assertIn("config.cpp", remediation)
+        self.assertIn("line 32", remediation)
+        self.assertIn("repeat the call", remediation)
+        pbo = self.home / "DayZ_MCP" / "mods" / "@MyFirstMod" / "Addons" / "MyFirstMod.pbo"
+        self.assertFalse(pbo.exists())
+        self._assert_nothing_left(baseline)
+
+    def test_a_build_that_leaves_the_old_pbo_names_it_and_keeps_it(self) -> None:
+        import psutil
+
+        pbo = self.home / "DayZ_MCP" / "mods" / "@MyFirstMod" / "Addons" / "MyFirstMod.pbo"
+        log = (
+            "[2026-12-25 08:46:23,983] [INFO ]: Copying PBO. "
+            f"[source]=C:\\dev\\MyMod\\temp\\MyFirstMod.pbo, [dest]={pbo}\n"
+            "[2026-12-25 08:46:23,987] [ERROR]: Build failed\n"
+        )
+        self._run_setup()
+        self._prepare_starter_project()
+        self._set_addon_behavior({"pbo": "unchanged", "output": log})
+        pbo.parent.mkdir(parents=True, exist_ok=True)
+        pbo.write_bytes(b"OLD-PBO")
+        policy = self._start_daemon()
+        runtime = self._runtime(policy)
+        baseline = {process.pid for process in psutil.process_iter()}
+
+        result = self._run_tool(runtime, build=True)
+
+        self.assertEqual(result["status"], "failed", result)
+        self.assertEqual(result["error_code"], "build_failed", result)
+        self.assertEqual(result["build_errors"], ["Build failed"], result)
+        remediation = result["remediation"]
+        self.assertIsInstance(remediation, str)
+        self.assertIn("dayz_test_stop", remediation)
+        self.assertIn("MyFirstMod.pbo", remediation)
+        self.assertEqual(pbo.read_bytes(), b"OLD-PBO")
+        self._assert_nothing_left(baseline)
+
+    def test_a_build_that_overruns_the_deadline_answers_its_seconds(self) -> None:
+        import psutil
+        from dayz_mcp import linux_build
+
+        self._run_setup()
+        self._prepare_starter_project()
+        self._set_addon_behavior({"pbo": "create", "sleep": 30})
+        policy = self._start_daemon()
+        runtime = self._runtime(policy)
+        baseline = {process.pid for process in psutil.process_iter()}
+
+        with mock.patch.object(linux_build, "BUILD_DEADLINE_S", 0.8):
+            result = self._run_tool(runtime, build=True)
+
+        self.assertEqual(result["status"], "failed", result)
+        self.assertEqual(result["error_code"], "build_failed", result)
+        self.assertEqual(result["build_errors"], [], result)
+        remediation = result["remediation"]
+        self.assertIsInstance(remediation, str)
+        self.assertIn("0.8", remediation)
+        self.assertIn("time limit", remediation)
+        pbo = self.home / "DayZ_MCP" / "mods" / "@MyFirstMod" / "Addons" / "MyFirstMod.pbo"
+        self.assertFalse(pbo.exists())
         self._assert_nothing_left(baseline)
 
     def test_a_daemon_that_refuses_the_start_is_named_with_its_remedy(self) -> None:

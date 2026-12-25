@@ -23,11 +23,13 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Protocol, cast
 
 from dayz_mcp import (
+    build_report,
     dayz_test_attestation,
     dayz_test_modes,
     dayz_test_request,
     dayz_test_storage,
     dayz_test_worker,
+    launcher_registry,
     process_lifecycle,
     request_path_authority,
     secure_launcher,
@@ -179,6 +181,72 @@ def _python_launcher_remedy() -> Iterator[None]:
         if token in _PYTHON_LAUNCHER_ERRORS:
             raise DayzTestToolError(f"{token}: {_PYTHON_LAUNCHER_REMEDY}") from None
         raise
+
+
+_PATH_AUTHORITY_SETUP_REMEDY = "run dayz-mcp setup --json again, then repeat the call"
+
+
+def _sealed_root_state(root: "request_path_authority.SealedPathRoot") -> str | None:
+    """None when the sealed folder's path and identity still match the disk.
+
+    "missing" when nothing is there, "changed" when something else is: a new
+    folder in the same place (a fresh clone) has another identity.
+    """
+    path = getattr(root, "path", None)
+    if type(path) is not str or not path:
+        return "changed"
+    try:
+        opened = request_path_authority._open_sealed_root(root)
+    except (ValueError, OSError):
+        return "missing" if not os.path.isdir(path) else "changed"
+    for item in opened:
+        item.close()
+    return None
+
+
+def _bad_mod_authority_remedy(
+    sealed_policies: object, mod: str, dev_root: str
+) -> str | None:
+    """Which project folder setup saw is gone or made again, for the Python launcher.
+
+    None with a compiled launcher, with another cause, or when every sealed
+    folder of the project still matches the disk.
+    """
+    if not launcher_registry.python_launcher_selected():
+        return None
+    if type(sealed_policies) is not tuple:
+        return None
+    selected = None
+    for item in sealed_policies:
+        if (
+            type(item) is request_path_authority.SealedRequestProjectPolicy
+            and item.policy.mod == mod
+            and item.policy.dev_root == dev_root
+        ):
+            selected = item
+            break
+    if selected is None:
+        return None
+    roots = (
+        selected.default_source,
+        selected.dev_root,
+        *selected.mission_roots,
+        *selected.mod_roots,
+    )
+    for root in roots:
+        state = _sealed_root_state(root)
+        if state is None:
+            continue
+        reason = (
+            "is not there any more"
+            if state == "missing"
+            else "is not the one setup saw (it was moved, or made again)"
+        )
+        return (
+            f'bad_mod_authority: the folder "{root.path}" of the project "{mod}" '
+            f"{reason}; {_PATH_AUTHORITY_SETUP_REMEDY}"
+        )
+    return None
 
 
 @asynccontextmanager
@@ -2792,6 +2860,7 @@ def _compact_result(
     project_mod_replaced: bool = False,
     client_exit: dict[str, object] | None = None,
     mod_fingerprints: list[dict[str, object]] | None = None,
+    build_errors: list[str] | None = None,
 ) -> dict[str, object]:
     projection = readiness or _NULL_READINESS
     startup = _steam_prep_token(steam_startup)
@@ -2887,6 +2956,9 @@ def _compact_result(
         # #578: a report of the packed files each -mod folder loads. null
         # when the folders cannot be resolved, in a refusal and in a failure.
         "mod_fingerprints": mod_fingerprints,
+        # The packer's errors when the Python launcher's relay sent a build
+        # report block and the terminal said build_failed; null otherwise.
+        "build_errors": list(build_errors) if build_errors is not None else None,
     }
     if terminal.attestation is not None:
         result["attestation"] = terminal.attestation
@@ -3176,19 +3248,13 @@ async def _execute_request(
     def capture(channel: str, chunk: bytes) -> None:
         if channel not in {"stdout", "stderr"} or type(chunk) is not bytes:
             _fail("terminal_invalid")
-        if channel == "stderr":
-            # Launcher diagnostics (AddonBuilder's failure output): never part
-            # of the terminal. Keep the tail, bounded like it.
-            stderr.extend(chunk)
-            if len(stderr) > 4096:
-                del stderr[: len(stderr) - 4096]
-            return
+        target = stdout if channel == "stdout" else stderr
         # parse_worker_terminal accepts 1..4096 bytes. One extra byte is
         # the overflow sentinel that trips that length check. Truncating
         # at 4096 would hide overflow from it. Valid terminals are far
         # smaller than the cap, so 4097 is never acceptance.
-        if len(stdout) <= 4096:
-            stdout.extend(chunk[: 4097 - len(stdout)])
+        if len(target) <= 4096:
+            target.extend(chunk[: 4097 - len(target)])
 
     if isinstance(box_ticket, str) and box_ticket:
         runtime.pending_start_ticket = box_ticket
@@ -3196,23 +3262,41 @@ async def _execute_request(
         runtime.pending_start_ticket = None
     try:
         with _python_launcher_remedy():
-            exit_code = await secure_launcher.execute_secure_launcher_request(
-                raw_request,
-                opened_launcher=opened_launcher,
-                verified_bundle=verified_bundle,
-                control_client=runtime,
-                daemon_policy=runtime.daemon_policy,
-                output_sink=capture,
-                max_wait_s=None,
-                queue_progress_cb=report_queued,
-                execution_started_cb=execution_started,
-            )
+            try:
+                exit_code = await secure_launcher.execute_secure_launcher_request(
+                    raw_request,
+                    opened_launcher=opened_launcher,
+                    verified_bundle=verified_bundle,
+                    control_client=runtime,
+                    daemon_policy=runtime.daemon_policy,
+                    output_sink=capture,
+                    max_wait_s=None,
+                    queue_progress_cb=report_queued,
+                    execution_started_cb=execution_started,
+                )
+            except ValueError as error:
+                # With the Python launcher, name the project folder setup saw
+                # that is gone or made again; any other cause keeps the bare code.
+                if str(error) == "invalid_dayz_test_path_authority":
+                    remedy = _bad_mod_authority_remedy(
+                        getattr(verified_bundle, "sealed_policies", None),
+                        policy.mod,
+                        policy.dev_root,
+                    )
+                    if remedy is not None:
+                        raise DayzTestToolError(remedy) from None
+                raise
     finally:
         runtime.pending_start_ticket = None
     await report("finalizing", None)
-    terminal = parse_worker_terminal(bytes(stdout), b"", exit_code)
-    if terminal.ok and stderr:
+    # The relay's build report travels on stderr; it is taken out here so the
+    # terminal rule judges the worker's own stderr exactly as before. Any other
+    # byte, and a cut, repeated or malformed block, leaves stderr untouched.
+    stderr_rest, failure = build_report.decode(bytes(stderr))
+    terminal = parse_worker_terminal(bytes(stdout), stderr_rest, exit_code)
+    if failure is not None and (terminal.ok or terminal.error_code != "build_failed"):
         _fail("terminal_invalid")
+    build_errors = list(failure.errors) if failure is not None else None
     _validate_terminal_context(
         terminal, preflight=preflight, expected_run_id=expected_run_id
     )
@@ -3516,8 +3600,11 @@ async def _execute_request(
             if terminal.error_code == _NAMESPACE_SOURCE_MISMATCH
             else _EXECUTABLE_NOT_ALLOWED_REMEDIATION
             if terminal.error_code == "executable_not_allowed"
+            else build_report.remediation(failure)
+            if failure is not None and not terminal.ok
             else None
         ),
+        build_errors=build_errors,
         client_terminated=client_terminated,
         client_relaunched=client_relaunched,
         client_replace_reason=None if replacement is None else replacement.reason,
@@ -3585,12 +3672,6 @@ async def _execute_request(
         result["extra_mods_defaulted"] = []
     if server_executable == "retail":
         result["server_executable"] = "retail"
-    if not terminal.ok and stderr and result.get("remediation") is None:
-        # What the launcher wrote while the run failed (AddonBuilder's log
-        # tail, a missing-DayZ-Tools line) is the caller's next step.
-        text = bytes(stderr).decode("utf-8", errors="replace").strip()
-        if text:
-            result["remediation"] = text
     return result
 
 
@@ -4161,6 +4242,9 @@ async def _execute_preflight(
                     phase="validating",
                     vpp_missing=list(vpp.missing),
                     vpp_warnings=list(vpp.warnings),
+                    remediation=_bad_mod_authority_remedy(
+                        sealed, policy.mod, policy.dev_root
+                    ),
                 )
                 return finish(failed, bridge_default)
         attestation_document = None

@@ -40,7 +40,7 @@ from typing import Callable
 import msvcrt
 import psutil
 
-from dayz_mcp import linux_build, native_launcher_backend
+from dayz_mcp import build_report, linux_build, native_launcher_backend
 from dayz_mcp.linux_launcher import (
     _BROKER_FAILURE,
     _CANCEL_GRACE_S,
@@ -59,7 +59,6 @@ from dayz_mcp.windows_launcher import VerifiedWindowsBundle, WindowsOpenedLaunch
 
 _WRITE_TIMEOUT_S = native_launcher_backend._REQUEST_WRITE_SECONDS
 _BUILD_POLL_S = 0.2
-_ERROR_TAIL_BYTES = linux_build._ERROR_TAIL_BYTES
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 _JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
@@ -628,14 +627,21 @@ def _addon_response(ok: bool, size: int = 0) -> bytes:
     )
 
 
-def _emit_addon_failure(log_path: Path, output_sink: Callable[[str, bytes], None] | None) -> None:
+def _emit_addon_failure(
+    log_path: Path,
+    output_sink: Callable[[str, bytes], None] | None,
+    pbo: Path,
+    secrets: tuple[str, ...] = (),
+) -> None:
+    """Publish the packer's errors as one build report block, not its log."""
     if output_sink is None:
         return
     try:
         raw = log_path.read_bytes()
     except OSError:
-        return
-    output_sink("stderr", raw[-_ERROR_TAIL_BYTES:])
+        raw = b""
+    report = build_report.addon_builder_report(raw, pbo=str(pbo), secrets=secrets)
+    output_sink("stderr", build_report.encode(report))
 
 
 def _wait_addon_builder(
@@ -662,12 +668,20 @@ def _run_addon_builder(
     temp: str,
     cancel_signal: threading.Event,
     output_sink: Callable[[str, bytes], None] | None,
+    secrets: tuple[str, ...] = (),
 ) -> bytes:
     try:
         exe = _find_addon_builder()
         if exe is None:
             if output_sink is not None:
-                output_sink("stderr", _ADDON_BUILDER_MISSING)
+                output_sink(
+                    "stderr",
+                    build_report.encode(
+                        build_report.missing_report(
+                            _ADDON_BUILDER_MISSING.decode("utf-8").strip()
+                        )
+                    ),
+                )
             return _addon_response(False)
         if cancel_signal.is_set():
             return _addon_response(False)
@@ -704,13 +718,21 @@ def _run_addon_builder(
                     job.close()
                 _reap(child)
         if code is None:
+            # Cancel stays as it was and leaves no text; the deadline names itself.
+            if not cancel_signal.is_set() and output_sink is not None:
+                output_sink(
+                    "stderr",
+                    build_report.encode(
+                        build_report.timeout_report(linux_build.BUILD_DEADLINE_S)
+                    ),
+                )
             return _addon_response(False)
         if code != 0:
-            _emit_addon_failure(log_path, output_sink)
+            _emit_addon_failure(log_path, output_sink, pbo, secrets)
             return _addon_response(False)
         after = _pbo_snapshot(pbo, allow_missing=False)
         if after is None or not _pbo_snapshot_changed(before, after):
-            _emit_addon_failure(log_path, output_sink)
+            _emit_addon_failure(log_path, output_sink, pbo, secrets)
             return _addon_response(False)
         return _addon_response(True, int(after["size"]))
     finally:
@@ -742,6 +764,11 @@ def _supervise_in_temp(
                 target_sink(channel, chunk)
 
         report = _send
+    build_secrets = tuple(
+        value
+        for key, value in secrets_env.items()
+        if key in ("DAYZ_MCP_LEASE_TOKEN", "DAYZ_MCP_CLIENT_ID_JSON") and value
+    )
     cancel_read, cancel_write = os.pipe()
     worker: subprocess.Popen[bytes] | None = None
     job: ChildJob | None = None
@@ -853,6 +880,7 @@ def _supervise_in_temp(
                                 temp=temp,
                                 cancel_signal=cancel_signal,
                                 output_sink=report,
+                                secrets=build_secrets,
                             )
                         except Exception:
                             response = _BROKER_FAILURE

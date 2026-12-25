@@ -1230,5 +1230,53 @@ class ProductSpecH5LeaseEndDocsTest(unittest.TestCase):
         self.assertFalse(_h5_names_the_exemption(row))
 
 
+class WorkingCopyCleanSentenceDocsTest(unittest.TestCase):
+    """Point 5: the `clean` sentence and the new field are documented."""
+
+    SENTENCE = (
+        "AddonBuilder keeps its working copy between builds, so a file deleted "
+        "or renamed in the source stays in the PBO until `clean=true`."
+    )
+
+    @staticmethod
+    def _description(name: str) -> str:
+        tree = ast.parse(_module_text("dayz_mcp/server.py"))
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.AsyncFunctionDef) and node.name == name):
+                continue
+            for dec in node.decorator_list:
+                if not isinstance(dec, ast.Call):
+                    continue
+                for kw in dec.keywords:
+                    if kw.arg == "description":
+                        return "".join(
+                            item.value
+                            for item in ast.walk(kw.value)
+                            if isinstance(item, ast.Constant)
+                            and isinstance(item.value, str)
+                        )
+        raise AssertionError(f"{name} description not found")
+
+    @slow_test
+    def test_tool_description_states_the_working_copy(self) -> None:
+        description = self._description("dayz_test_run")
+        self.assertIn("AddonBuilder keeps its working copy between builds", description)
+        self.assertIn(
+            "a file deleted or renamed in the source stays in the next PBO until clean=true",
+            description,
+        )
+
+    def test_guides_state_the_working_copy_sentence(self) -> None:
+        for rel in ("docs/TOOLS.md", "tools/README-mcp.md"):
+            with self.subTest(rel=rel):
+                self.assertIn(self.SENTENCE, _doc(rel))
+
+    def test_readme_documents_build_errors_and_its_null(self) -> None:
+        text = _doc("tools/README-mcp.md")
+        self.assertIn("`build_errors`", text)
+        self.assertIn("`build_failed`", text)
+        self.assertIn("when no build report block came", text)
+
+
 if __name__ == "__main__":
     unittest.main()
