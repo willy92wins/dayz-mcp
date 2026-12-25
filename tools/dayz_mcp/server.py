@@ -17174,6 +17174,13 @@ def _answer_start_refusal(reason: str, instance_token: str | None = None) -> Non
     older server and falls back to initialize.
     """
     remedy = _start_refusal_remedy(instance_token)
+    isatty = getattr(sys.stdin, "isatty", None)
+    if callable(isatty):
+        try:
+            if isatty():
+                return
+        except Exception:
+            pass
     reader = getattr(sys.stdin, "buffer", sys.stdin)
     if reader is None:
         return
