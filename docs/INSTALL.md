@@ -11,7 +11,7 @@ below is the development install.
 
 - Windows, with DayZ and DayZ Tools installed (the server talks to
   `DayZDiag_x64`)
-- DayZ 1.30: v1.6 is verified on 1.30.164289
+- DayZ 1.30 (1.30.164289)
 - Python **3.11 or newer**
 - **Claude Code or Codex** installed as a native Windows executable — either
   one is enough, or both. The installed wheel path (`dayz-mcp setup`) registers

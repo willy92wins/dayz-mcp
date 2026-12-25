@@ -104,7 +104,7 @@ From the venv's `Scripts` folder, run doctor:
 .\dayz-mcp.exe doctor --daemon-policy normal --json
 ```
 
-In a clean PowerShell the `.\` prefix is required; `dayz-mcp` or `dayz-mcp.exe` without it is not found. With a mod folder that is not the Workshop subscription, add the `--item` that `setup` got. When the Workshop item and the installed wheel still match, doctor exits 0; otherwise each finding carries a `remedy`. The clone's development install runs the same check as `.\tools\.venv-mcp\Scripts\python.exe -m dayz_mcp.doctor --daemon-policy normal --json` (see `docs/INSTALL.md`).
+In a clean PowerShell the `.\` prefix is required; `dayz-mcp` or `dayz-mcp.exe` without it is not found. With a mod folder that is not the Workshop subscription, add the `--item` that `setup` got. When the Workshop item and the installed wheel still match, doctor exits 0; otherwise it exits 1 when a finding has severity `FAIL` (follow its `remedy` when it has one; the others name the file, the port or the process to look at), and 2 when no stable diagnosis could be produced. The clone's development install runs the same check as `.\tools\.venv-mcp\Scripts\python.exe -m dayz_mcp.doctor --daemon-policy normal --json` (see `docs/INSTALL.md`).
 
 ## Updating from an earlier version
 

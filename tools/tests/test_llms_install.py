@@ -126,14 +126,24 @@ def classify_release_tag_page(status: int | None, error: BaseException | None) -
 
 
 def partition_urls_by_tag_status(
-    found: list[tuple[str, str]], tag_statuses: dict[str, str]
+    found: list[tuple[str, str]],
+    tag_statuses: dict[str, str],
+    *,
+    expected_unpublished_tag: str,
 ) -> tuple[list[tuple[str, str]], list[str]]:
-    """Split documented URLs into those to GET now and unpublished tags.
+    """Split documented URLs into those to GET now and the pending tag.
 
-    A tag whose release page is ``missing`` is not published yet, so its asset
-    URLs are reported apart; every other tag's URLs stay in the check.
+    Only the release tag of the version in tools/pyproject.toml may be
+    ``missing``: GitHub has no release for it yet because it is the next one
+    being prepared. A 404 release page for any other tag is an errata in the
+    guides, so its URLs stay in the check and their GET reports the 404 as a
+    failure instead of skipping silently.
     """
-    unpublished = [tag for tag, verdict in tag_statuses.items() if verdict == "missing"]
+    unpublished = [
+        tag
+        for tag, verdict in tag_statuses.items()
+        if verdict == "missing" and tag == expected_unpublished_tag
+    ]
     pending = set(unpublished)
     to_check = [
         (rel, url)
@@ -141,6 +151,42 @@ def partition_urls_by_tag_status(
         if release_tag_from_asset_url(url) not in pending
     ]
     return to_check, unpublished
+
+
+def decide_release_asset_check(
+    *,
+    failures: list[str],
+    offline: list[str],
+    unpublished: list[str],
+) -> tuple[str, str] | None:
+    """Classify the documented release asset check.
+
+    Returns ``("fail", message)``, ``("skip", reason)`` or None when every
+    checked asset answered HTTP 200. A transient failure of a release tag
+    page adds no skip of its own: its assets stayed in the check, so the
+    asset GETs decide (all 200 passes, 403/404 fails, all offline skips).
+    """
+    if failures:
+        return (
+            "fail",
+            "documented release asset URL(s) did not return HTTP 200:\n"
+            + "\n".join(failures),
+        )
+    if offline:
+        return (
+            "skip",
+            "offline: cannot GET GitHub to verify release assets: "
+            + "; ".join(offline),
+        )
+    if unpublished:
+        return (
+            "skip",
+            "release tag(s) not published yet: "
+            + ", ".join(unpublished)
+            + "; their documented asset URLs are checked once the release "
+            "is published",
+        )
+    return None
 
 
 def fetch_url_status(
@@ -261,7 +307,9 @@ def _module_string_constant(rel: str, name: str) -> str:
 
 
 def _project_version() -> str:
-    data = tomllib.loads(_read("tools/pyproject.toml"))
+    data = tomllib.loads(
+        (REPO / "tools/pyproject.toml").read_text(encoding="utf-8")
+    )
     project = data.get("project")
     version = project.get("version") if isinstance(project, dict) else None
     if not isinstance(version, str) or not version:
@@ -758,6 +806,37 @@ class LlmsInstallDocsTest(unittest.TestCase):
             "(that hits server.run and requires --keyfile)",
         )
 
+    def test_doctor_remedy_is_not_promised_for_every_finding(self) -> None:
+        body = _read("llms-install.md")
+        self.assertNotIn(
+            "each finding carries a `remedy`",
+            body,
+            "llms-install.md promises a remedy on findings that carry none; "
+            "say to follow it only when the finding has one",
+        )
+        self.assertGreaterEqual(
+            body.count("follow its `remedy` when it has one"),
+            2,
+            "both doctor passages of llms-install.md must say to follow the "
+            "remedy only when the finding has one",
+        )
+
+    def test_requirements_docs_do_not_carry_a_stale_verified_version(self) -> None:
+        current = f"v{_project_version()}"
+        for doc_name in ("README.md", "docs/INSTALL.md"):
+            body = _read(doc_name)
+            with self.subTest(doc=doc_name):
+                self.assertRegex(body, r"DayZ 1\.30")
+                self.assertIn("1.30.164289", body)
+                named = re.findall(r"\bv(\d+\.\d+)\s+is verified\b", body)
+                stale = [tag for tag in named if f"v{tag}" != current]
+                self.assertEqual(
+                    stale,
+                    [],
+                    f"{doc_name} still says v{stale[0] if stale else ''} is "
+                    f"verified while tools/pyproject.toml is {current}",
+                )
+
     def test_changelog_1_6_does_not_promise_no_clone_install(self) -> None:
         changelog = _read("CHANGELOG.md")
         start = changelog.index("## [1.6]")
@@ -958,11 +1037,13 @@ class LlmsInstallDocsTest(unittest.TestCase):
         The no-clone install path advertised a requirements file that returned
         404. The test fails if the guides name no asset to check. HTTP 403/404
         are failures once the release tag is published; only a network or
-        timeout error is treated as offline. A release tag whose GitHub release
-        page answers 404 is not published yet (for example while preparing the
-        next release), so its assets are not required to exist and the test
-        skips while naming those tags; the rest of the suite does not depend
-        on publishing first.
+        timeout error is treated as offline. Only the release tag of the
+        version in tools/pyproject.toml may be unpublished (its release page
+        answers 404 while preparing the next release), so its assets are not
+        required to exist and the test skips while naming that tag; a 404 on
+        any other tag's page is an errata and its assets stay in the check.
+        An offline release tag page adds no skip of its own: its assets stay
+        in the check and their GET decides.
         """
         doc_texts = {name: _read(name) for name in USER_GUIDE_DOCS}
         found = collect_documented_release_asset_urls(doc_texts)
@@ -979,46 +1060,33 @@ class LlmsInstallDocsTest(unittest.TestCase):
             if tag is not None and tag not in tags:
                 tags.append(tag)
         tag_statuses: dict[str, str] = {}
-        offline_tag_pages: list[str] = []
         for tag in tags:
             status, error = fetch_url_status(
                 f"https://github.com/willy92wins/dayz-mcp/releases/tag/{tag}"
             )
-            verdict = classify_release_tag_page(status, error)
-            tag_statuses[tag] = verdict
-            if verdict == "offline":
-                offline_tag_pages.append(f"{tag}: {error}")
-        to_check, unpublished = partition_urls_by_tag_status(found, tag_statuses)
+            tag_statuses[tag] = classify_release_tag_page(status, error)
+        expected_unpublished_tag = f"v{_project_version()}"
+        to_check, unpublished = partition_urls_by_tag_status(
+            found,
+            tag_statuses,
+            expected_unpublished_tag=expected_unpublished_tag,
+        )
 
         outcomes: list[tuple[str, str, int | None, Exception | None]] = []
         for rel, url in to_check:
             status, error = fetch_url_status(url)
             outcomes.append((rel, url, status, error))
 
-        successes, failures, offline = summarize_release_asset_gets(outcomes)
-        if failures:
-            self.fail(
-                "documented release asset URL(s) did not return HTTP 200:\n"
-                + "\n".join(failures)
-            )
-        if offline:
-            # Only when every GET failed with a network or timeout error.
-            self.skipTest(
-                "offline: cannot GET GitHub to verify release assets: "
-                + "; ".join(offline)
-            )
-        if offline_tag_pages:
-            self.skipTest(
-                "offline: cannot GET GitHub release tag page(s): "
-                + "; ".join(offline_tag_pages)
-            )
-        if unpublished:
-            self.skipTest(
-                "release tag(s) not published yet: "
-                + ", ".join(unpublished)
-                + "; their documented asset URLs are checked once the release "
-                "is published"
-            )
+        _successes, failures, offline = summarize_release_asset_gets(outcomes)
+        outcome = decide_release_asset_check(
+            failures=failures, offline=offline, unpublished=unpublished
+        )
+        if outcome is None:
+            return
+        verdict, message = outcome
+        if verdict == "fail":
+            self.fail(message)
+        self.skipTest(message)
 
 
 class DocumentedReleaseAssetGetHelpersTest(unittest.TestCase):
@@ -1169,7 +1237,9 @@ class DocumentedReleaseAssetGetHelpersTest(unittest.TestCase):
             ),
         ]
         to_check, unpublished = partition_urls_by_tag_status(
-            found, {"v2.0": "missing", "v1.6": "published"}
+            found,
+            {"v2.0": "missing", "v1.6": "published"},
+            expected_unpublished_tag="v2.0",
         )
         self.assertEqual(unpublished, ["v2.0"])
         self.assertEqual(to_check, [found[1]])
@@ -1178,6 +1248,22 @@ class DocumentedReleaseAssetGetHelpersTest(unittest.TestCase):
         )
         self.assertEqual(len(failures), 1)
         self.assertEqual(unpublished, ["v2.0"])
+
+    def test_a_404_page_for_any_other_tag_stays_in_the_check(self) -> None:
+        found = [
+            (
+                "README.md",
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v1.99/VERSION.json",
+            )
+        ]
+        to_check, unpublished = partition_urls_by_tag_status(
+            found,
+            {"v1.99": "missing"},
+            expected_unpublished_tag="v2.0",
+        )
+        self.assertEqual(unpublished, [])
+        self.assertEqual(to_check, found)
 
     def test_unknown_tag_status_keeps_its_assets_in_the_check(self) -> None:
         found = [
@@ -1188,10 +1274,239 @@ class DocumentedReleaseAssetGetHelpersTest(unittest.TestCase):
             )
         ]
         to_check, unpublished = partition_urls_by_tag_status(
-            found, {"v2.0": "unknown"}
+            found,
+            {"v2.0": "unknown"},
+            expected_unpublished_tag="v2.0",
         )
         self.assertEqual(unpublished, [])
         self.assertEqual(to_check, found)
+
+    def test_a_typo_tag_404_fails_the_documented_asset_check(self) -> None:
+        """The review repro: a 404 page for v1.99 must not skip as pending."""
+        import sys
+        from unittest import mock
+
+        test_module = sys.modules[__name__]
+        original_read = _read
+        docs = {
+            "llms-install.md": "https://github.com/willy92wins/dayz-mcp/"
+            "releases/download/v1.5/VERSION.json",
+            "README.md": "https://github.com/willy92wins/dayz-mcp/"
+            "releases/download/v1.99/VERSION.json",
+            "QUICKSTART.md": "",
+        }
+        case = LlmsInstallDocsTest(
+            "test_documented_release_assets_return_http_200"
+        )
+        with mock.patch.object(
+            test_module,
+            "_read",
+            side_effect=lambda rel: docs[rel] if rel in docs else original_read(rel),
+        ), mock.patch.object(
+            test_module,
+            "fetch_url_status",
+            side_effect=lambda url, timeout=30: (200, None)
+            if "/v1.5" in url
+            else (404, None),
+        ):
+            with self.assertRaises(AssertionError) as caught:
+                case.test_documented_release_assets_return_http_200()
+        self.assertIn("v1.99/VERSION.json", str(caught.exception))
+
+    def test_an_offline_tag_page_with_every_asset_at_200_does_not_skip(self) -> None:
+        """The review repro: a transient tag-page failure must not skip a pass."""
+        import sys
+        import urllib.error
+        from unittest import mock
+
+        test_module = sys.modules[__name__]
+        original_read = _read
+        pending = f"v{_project_version()}"
+        docs = {
+            "llms-install.md": "https://github.com/willy92wins/dayz-mcp/"
+            f"releases/download/{pending}/VERSION.json",
+            "README.md": "",
+            "QUICKSTART.md": "",
+        }
+        case = LlmsInstallDocsTest(
+            "test_documented_release_assets_return_http_200"
+        )
+        calls: list[str] = []
+
+        def fetch(url: str, timeout: float = 30) -> tuple[int | None, Exception | None]:
+            calls.append(url)
+            if "/releases/tag/" in url:
+                return None, urllib.error.URLError("name or service not known")
+            return 200, None
+
+        with mock.patch.object(
+            test_module,
+            "_read",
+            side_effect=lambda rel: docs[rel] if rel in docs else original_read(rel),
+        ), mock.patch.object(test_module, "fetch_url_status", side_effect=fetch):
+            case.test_documented_release_assets_return_http_200()
+        self.assertEqual(
+            len(calls),
+            2,
+            "the tag page and the asset were both requested",
+        )
+
+
+class StorageRotationDocsTest(unittest.TestCase):
+    """docs/LIMITS.md and llms-install.md describe storage_1 as the code does."""
+
+    LIMITS_MARKER = "**A test run sets aside the saved world of the mission.**"
+
+    def _limits_section(self) -> str:
+        text = _read("docs/LIMITS.md")
+        self.assertIn(
+            self.LIMITS_MARKER,
+            text,
+            "docs/LIMITS.md lost its storage_1 section",
+        )
+        start = text.index(self.LIMITS_MARKER)
+        end = text.find("\n**", start + len(self.LIMITS_MARKER))
+        return text[start:] if end == -1 else text[start:end]
+
+    def test_limits_and_install_guide_name_the_documented_storage_fields(self) -> None:
+        limits = " ".join(self._limits_section().split())
+        for token in (
+            "storage_1",
+            "storage_1.modset-<date>-<seal>",
+            "storage_rotated",
+            "storage_backup",
+            "storage_reset_notice",
+            'storage_policy="keep"',
+            ".marker.json",
+            "storage_1.modset.json",
+            "Nothing is deleted",
+        ):
+            with self.subTest(doc="docs/LIMITS.md", token=token):
+                self.assertIn(
+                    token,
+                    limits,
+                    f"docs/LIMITS.md storage_1 section no longer names {token!r}",
+                )
+        install = _read("llms-install.md")
+        with self.subTest(doc="llms-install.md", token="storage_1"):
+            self.assertIn("storage_1", install)
+        with self.subTest(doc="llms-install.md", token="nothing is deleted"):
+            self.assertIn("nothing is deleted", install.casefold())
+        with self.subTest(doc="llms-install.md", token="docs/LIMITS.md"):
+            self.assertIn("docs/LIMITS.md", install)
+
+    def test_code_carries_the_names_the_docs_promise(self) -> None:
+        storage_source = _read("tools/dayz_mcp/dayz_test_storage.py")
+        for literal in (
+            'STORAGE_NAME = "storage_1"',
+            'MARKER_NAME = "storage_1.modset.json"',
+            'RESET_NOTICE = "mission_world_and_character_reset"',
+            'KEEP_NOTICE = "storage_kept_by_policy"',
+            'backup = f"{STORAGE_NAME}.modset-{_backup_stamp(now)}-{old_seal8}"',
+            'marker_backup = f"{backup}.marker.json"',
+        ):
+            with self.subTest(literal=literal):
+                self.assertIn(
+                    literal,
+                    storage_source,
+                    f"dayz_test_storage.py no longer carries {literal!r}",
+                )
+        tool_source = _read("tools/dayz_mcp/dayz_test_tool.py")
+        for field_name in (
+            "storage_rotated",
+            "storage_backup",
+            "storage_reset_notice",
+            "storage_policy",
+        ):
+            with self.subTest(field=field_name):
+                self.assertIn(
+                    field_name,
+                    tool_source,
+                    f"dayz_test_tool.py no longer carries {field_name}",
+                )
+        request_source = _read("tools/dayz_mcp/dayz_test_request.py")
+        self.assertRegex(
+            request_source,
+            r'storage_policy\s+not\s+in\s+\{"rotate",\s*"keep"\}',
+            "dayz_test_request.py no longer accepts exactly rotate and keep",
+        )
+
+    def test_rotate_and_keep_behave_as_the_limits_page_says(self) -> None:
+        import json
+        from tempfile import TemporaryDirectory
+
+        from dayz_mcp import dayz_test_storage as storage
+
+        def make_mission(root: Path, seal: str) -> Path:
+            mission = root / "dayzOffline.chernarusplus"
+            tree = mission / storage.STORAGE_NAME
+            (tree / "players").mkdir(parents=True)
+            (tree / "players" / "p1.bin").write_bytes(b"world-and-characters")
+            marker = {
+                "schema_version": storage.MARKER_SCHEMA_VERSION,
+                "algorithm": storage.MARKER_ALGORITHM,
+                "seal": seal,
+                "project": "DayZ_MCP",
+            }
+            (mission / storage.MARKER_NAME).write_text(
+                json.dumps(marker), encoding="utf-8"
+            )
+            return mission
+
+        old_seal = "a" * 64
+        new_seal = "b" * 64
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            # Another mod set wrote the world: it is renamed, not deleted.
+            mission = make_mission(root / "rotate", old_seal)
+            result = storage.prepare_storage(
+                str(mission),
+                seal=new_seal,
+                project="DayZ_MCP",
+                now=1_756_000_000.0,
+                txid="0" * 32,
+                policy="rotate",
+            )
+            self.assertTrue(result.launch_allowed)
+            self.assertTrue(result.storage_rotated)
+            self.assertEqual(result.storage_reset_notice, storage.RESET_NOTICE)
+            backup = result.storage_backup
+            self.assertIsNotNone(backup)
+            self.assertRegex(
+                str(backup),
+                r"^storage_1\.modset-\d{8}-\d{6}-" + old_seal[:8] + r"$",
+            )
+            self.assertTrue((mission / str(backup) / "players" / "p1.bin").is_file())
+            self.assertTrue((mission / (str(backup) + ".marker.json")).is_file())
+            self.assertFalse((mission / storage.STORAGE_NAME).exists())
+
+            # storage_policy="keep": the world stays in place for the test.
+            mission = make_mission(root / "keep", old_seal)
+            result = storage.prepare_storage(
+                str(mission),
+                seal=new_seal,
+                project="DayZ_MCP",
+                now=1_756_000_000.0,
+                txid="1" * 32,
+                policy="keep",
+            )
+            self.assertTrue(result.launch_allowed)
+            self.assertFalse(result.storage_rotated)
+            self.assertIsNone(result.storage_backup)
+            self.assertEqual(result.storage_reset_notice, storage.KEEP_NOTICE)
+            self.assertTrue(
+                (mission / storage.STORAGE_NAME / "players" / "p1.bin").is_file()
+            )
+            backups = [
+                entry.name
+                for entry in mission.iterdir()
+                if entry.name.startswith(storage.STORAGE_NAME + ".modset-")
+            ]
+            self.assertEqual(
+                backups,
+                [],
+                "keep must not set the world aside",
+            )
 
 
 class UpdatingFromEarlierVersionDocsTest(unittest.TestCase):
