@@ -469,6 +469,46 @@ class ProducerBlocksTest(unittest.TestCase):
         self.assertIn("build_errors", text)
 
 
+class PackerNotRunTest(unittest.TestCase):
+    """A failure before the packer starts has no log and says so."""
+
+    def test_the_cause_is_in_the_closed_list(self) -> None:
+        self.assertIn("packer_not_run", build_report.CAUSES)
+        self.assertEqual(build_report.CAUSE_PACKER_NOT_RUN, "packer_not_run")
+
+    def test_the_remedy_says_the_packer_did_not_run_and_build_errors_has_the_reason(self) -> None:
+        text = "AddonBuilder could not be started: boom"
+        report = build_report.packer_not_run_report(text)
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertEqual(list(report.errors), [text])
+        decoded = _decode(build_report.encode(report))
+        self.assertEqual(decoded.cause, build_report.CAUSE_PACKER_NOT_RUN)
+        self.assertEqual(decoded.errors, report.errors)
+        remedy = build_report.remediation(decoded)
+        self.assertEqual(remedy, build_report.remediation(report))
+        self.assertIn("the packer did not run", remedy)
+        self.assertIn("the reason is in build_errors", remedy)
+        self.assertIn("repeat the call", remedy)
+        self.assertNotIn("named no error", remedy)
+        self.assertNotIn("last lines", remedy)
+
+    def test_a_packer_not_run_cause_without_its_reason_is_refused(self) -> None:
+        value = {
+            "cause": "packer_not_run",
+            "deadline_s": None,
+            "errors": [],
+            "pbo": None,
+        }
+        block = build_report.MARK + build_report.canonical_json(value) + b"\n"
+        rest, report = build_report.decode(block)
+        self.assertEqual(rest, block)
+        self.assertIsNone(report)
+        empty = build_report.BuildReport(cause=build_report.CAUSE_PACKER_NOT_RUN)
+        decoded = _decode(build_report.encode(empty))
+        self.assertEqual(decoded.cause, build_report.CAUSE_PACKER_FAILED)
+        self.assertEqual(decoded.errors, ())
+
+
 class PackerFailedLogTailTest(unittest.TestCase):
     """The general cause without errors carries the log's last lines."""
 
@@ -562,6 +602,35 @@ class PackerFailedLogTailTest(unittest.TestCase):
         decoded = _decode(block)
         self.assertEqual(decoded.cause, build_report.CAUSE_PACKER_FAILED)
         self.assertTrue(1 <= len(decoded.errors) <= 3)
+
+    def test_when_three_lines_of_three_byte_letters_do_not_fit_the_oldest_one_goes(self) -> None:
+        header = "[2026-12-25 00:00:00,000] [ERROR]: "
+        lines: list[str] = []
+        for index in range(3):
+            marker = f"_{index}_ "
+            lines.append(
+                header
+                + marker
+                + "中" * (build_report.MAX_LINE_CHARS - len(header) - len(marker))
+            )
+        messages = [line[len(header) :] for line in lines]
+        pbo = "C:\\dev\\" + "中" * 289 + ".pbo"
+        log = (
+            "\n".join(lines)
+            + "\nCopying PBO. [source]=C:\\dev\\M\\temp\\M.pbo, "
+            "[dest]=C:\\dev\\@M\\Addons\\M.pbo\n"
+            "[ERROR]: Build failed\n"
+        ).encode("utf-8")
+        report = build_report.addon_builder_report(log, pbo=pbo)
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertEqual(report.pbo, pbo)
+        self.assertEqual(list(report.errors), messages)
+        block = build_report.encode(report)
+        self.assertLessEqual(len(block), build_report.MAX_BLOCK_BYTES)
+        decoded = _decode(block)
+        self.assertEqual(decoded.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertIn(messages[-1], decoded.errors)
+        self.assertNotIn(messages[0], decoded.errors)
 
     def test_the_lease_token_and_the_identity_never_reach_the_errors_or_the_pbo(self) -> None:
         lease = "lease-token-for-build-report-tests"

@@ -20,7 +20,9 @@ One cause has no log: ``source_folder_name`` is decided by the relay before
 the packer starts, and its ``errors`` are the source folder and the mod's name.
 When the call's source is a folder inside the project's own, not the project's,
 the cause is ``source_subfolder_name``: the subfolder is renamed and the call
-passes its new path as ``source``, with no setup run.
+passes its new path as ``source``, with no setup run.  A build whose packer
+never started, or whose .pbo could not be looked at, is ``packer_not_run``:
+its ``errors`` carry the reason and it has no log either.
 """
 
 from __future__ import annotations
@@ -50,6 +52,7 @@ CAUSE_ADDON_BUILDER_MISSING = "addon_builder_missing"
 CAUSE_DAYZMAKE_REFUSED = "dayzmake_refused"
 CAUSE_BUILD_TIMEOUT = "build_timeout"
 CAUSE_PACKER_FAILED = "packer_failed"
+CAUSE_PACKER_NOT_RUN = "packer_not_run"
 CAUSES = frozenset(
     {
         CAUSE_SOURCE_ERROR,
@@ -61,6 +64,7 @@ CAUSES = frozenset(
         CAUSE_DAYZMAKE_REFUSED,
         CAUSE_BUILD_TIMEOUT,
         CAUSE_PACKER_FAILED,
+        CAUSE_PACKER_NOT_RUN,
     }
 )
 
@@ -74,6 +78,10 @@ PACKER_FAILED_EMPTY_REMEDIATION = (
 PACKER_FAILED_BUILD_SUCCESSFUL_REMEDIATION = (
     "AddonBuilder said it had finished, but the .pbo did not change: the last "
     "lines of its log are in build_errors. Repeat the call with clean=true"
+)
+PACKER_NOT_RUN_REMEDIATION = (
+    "the packer did not run: the reason is in build_errors. Correct it and "
+    "repeat the call"
 )
 REDACTED = "[REDACTED]"
 _BLOCK_KEYS = frozenset({"cause", "deadline_s", "errors", "pbo"})
@@ -364,6 +372,13 @@ def _encoded_deadline(value: object) -> float | None:
 # ---------------------------------------------------------------- reports
 
 
+def packer_not_run_report(text: str, *, secrets: object = ()) -> BuildReport:
+    """The packer never started: its reason is the one line kept in errors."""
+    hidden = _secret_list(secrets)
+    line = _clean(_redact(text, hidden))[:MAX_LINE_CHARS].strip()
+    return BuildReport(cause=CAUSE_PACKER_NOT_RUN, errors=(line,) if line else ())
+
+
 def packer_failed_report(text: str, *, secrets: object = ()) -> BuildReport:
     """``packer_failed`` with the one line that says what happened."""
     hidden = _secret_list(secrets)
@@ -424,6 +439,7 @@ def addon_builder_report(
         cause=cause,
         errors=tuple(errors),
         pbo=pbo_field,
+        trim_oldest_first=True,
     )
 
 
@@ -540,6 +556,8 @@ def remediation(report: BuildReport) -> str:
         )
     elif report.cause == CAUSE_PACKER_FAILED and not report.errors:
         return PACKER_FAILED_EMPTY_REMEDIATION
+    elif report.cause == CAUSE_PACKER_NOT_RUN:
+        return PACKER_NOT_RUN_REMEDIATION
     elif (
         report.cause == CAUSE_PACKER_FAILED
         and report.errors[-1].endswith("Build Successful")
@@ -571,7 +589,10 @@ def _encodable_cause(
         and pbo is None
     ):
         return cause
-    if cause in (CAUSE_ADDON_BUILDER_MISSING, CAUSE_DAYZMAKE_REFUSED) and errors:
+    if (
+        cause in (CAUSE_ADDON_BUILDER_MISSING, CAUSE_DAYZMAKE_REFUSED, CAUSE_PACKER_NOT_RUN)
+        and errors
+    ):
         return cause
     if cause in (CAUSE_PBO_COPY_CODEPAGE, CAUSE_PBO_COPY_LOCKED) and pbo is not None:
         return cause
@@ -696,7 +717,10 @@ def _validate(value: dict[str, object]) -> BuildReport | None:
         len(errors) != 2 or pbo is not None
     ):
         return None
-    if cause in (CAUSE_ADDON_BUILDER_MISSING, CAUSE_DAYZMAKE_REFUSED) and not errors:
+    if (
+        cause in (CAUSE_ADDON_BUILDER_MISSING, CAUSE_DAYZMAKE_REFUSED, CAUSE_PACKER_NOT_RUN)
+        and not errors
+    ):
         return None
     if cause in (CAUSE_PBO_COPY_CODEPAGE, CAUSE_PBO_COPY_LOCKED) and pbo is None:
         return None

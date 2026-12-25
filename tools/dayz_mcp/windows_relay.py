@@ -751,7 +751,7 @@ def _snapshot_failure_report(
     else:
         state = _pbo_file_state(info)
         if state is not None:
-            return build_report.packer_failed_report(
+            return build_report.packer_not_run_report(
                 f'the packed file "{pbo}" {state}: delete it and repeat the call',
                 secrets=secrets,
             )
@@ -766,17 +766,17 @@ def _snapshot_failure_report(
         )
     if error is not None:
         reason = "access is denied" if error == 5 else "it cannot be opened"
-        return build_report.packer_failed_report(
+        return build_report.packer_not_run_report(
             f'the packed file "{pbo}" could not be read: {reason} '
             f"(Windows error {error})",
             secrets=secrets,
         )
     if failure is not None:
-        return build_report.packer_failed_report(
+        return build_report.packer_not_run_report(
             f'the packed file "{pbo}" could not be checked: {failure}',
             secrets=secrets,
         )
-    return build_report.packer_failed_report(
+    return build_report.packer_not_run_report(
         f'the packed file "{pbo}" changed while the build was reading it: '
         "repeat the call",
         secrets=secrets,
@@ -837,7 +837,7 @@ def _broker_build_failure(
     """The one answer for a build that raised: its block, then the failure."""
     report = getattr(failure, "report", None)
     if not isinstance(report, build_report.BuildReport):
-        report = build_report.packer_failed_report(
+        report = build_report.packer_not_run_report(
             f"AddonBuilder could not be started: {_failure_detail(failure)}",
             secrets=secrets,
         )
@@ -926,7 +926,7 @@ def _run_addon_builder(
             stream = open(log_path, "wb")
         except OSError as failure:
             raise _BuildReportedFailure(
-                build_report.packer_failed_report(
+                build_report.packer_not_run_report(
                     f"AddonBuilder could not be started: {failure}", secrets=secrets
                 )
             ) from failure
@@ -946,7 +946,7 @@ def _run_addon_builder(
                 )
             except Exception as failure:
                 raise _BuildReportedFailure(
-                    build_report.packer_failed_report(
+                    build_report.packer_not_run_report(
                         f"AddonBuilder could not be started: {failure}", secrets=secrets
                     )
                 ) from failure
@@ -956,7 +956,7 @@ def _run_addon_builder(
                     job = _start_child(child, active_process_limit=None)
                 except NativeLauncherBackendError as failure:
                     raise _BuildReportedFailure(
-                        build_report.packer_failed_report(
+                        build_report.packer_not_run_report(
                             f"AddonBuilder could not be started: "
                             f"{failure.code or failure}",
                             secrets=secrets,

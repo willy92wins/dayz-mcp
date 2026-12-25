@@ -463,7 +463,7 @@ class AddonBuilderExceptionBlockTest(unittest.TestCase):
         stderr = b"".join(chunk for channel, chunk in outputs if channel == "stderr")
         return answer, stderr
 
-    def test_mkdir_replace_and_rmtree_exceptions_become_a_packer_failed_block(self) -> None:
+    def test_mkdir_replace_and_rmtree_exceptions_become_a_packer_not_run_block(self) -> None:
         from dayz_mcp import build_report, linux_launcher
 
         def raiser(failure):
@@ -486,10 +486,13 @@ class AddonBuilderExceptionBlockTest(unittest.TestCase):
                 rest, report = build_report.decode(stderr)
                 self.assertEqual(rest, b"")
                 assert report is not None
-                self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
+                self.assertEqual(report.cause, build_report.CAUSE_PACKER_NOT_RUN)
                 self.assertTrue(report.errors)
                 self.assertIn(failure.strerror, report.errors[0])
-                self.assertTrue(build_report.remediation(report))
+                remedy = build_report.remediation(report)
+                self.assertIn("the packer did not run", remedy)
+                self.assertIn("the reason is in build_errors", remedy)
+                self.assertIn("repeat the call", remedy)
 
     def test_the_exception_line_carries_no_secrets(self) -> None:
         from dayz_mcp import build_report
