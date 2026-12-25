@@ -4071,6 +4071,27 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertTrue(obj["ready"])
 
     @slow_test
+    def test_deleted_mods_junction_with_another_item_updates_policy_and_link(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        mods_dir, bridge = self.bridge_paths()
+        item_b = self.copy_item("ItemB")
+        os.rmdir(str(mods_dir))
+        self.assertFalse(os.path.lexists(str(mods_dir)))
+        code, payload, _text = self.run_setup(["--item", str(item_b)])
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
+        self.assertEqual(policy["state"], "updated")
+        self.assertEqual(policy["mod_folder"], str(item_b))
+        self.assertTrue(setup_cmd._is_junction(mods_dir))
+        self.assert_link_to(bridge, item_b)
+        project = self.policy_document()["projects"][0]
+        self.assertEqual(project["mod_roots"][1]["path"], str(item_b))
+        self.assertTrue(obj["ready"])
+
+    @slow_test
     def test_a_cut_link_creation_is_healed_by_the_next_run(self) -> None:
         self.install_prerequisites()
         code, first, _text = self.run_setup(self.policy_args())

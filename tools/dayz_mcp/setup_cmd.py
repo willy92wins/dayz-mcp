@@ -2411,20 +2411,33 @@ def _path_is_same_text(left: str, right: str) -> bool:
 
 
 def _bridge_link_state(mods_dir: Path, item_root: Path) -> dict[str, object]:
+    """The bridge link under mods, or the one in mods-store when mods is gone."""
+    mods_missing = not os.path.lexists(str(mods_dir))
     bridge = mods_dir / _BRIDGE_MOD_DIR
+    if mods_missing:
+        store = mods_dir.parent / _MODS_STORE_DIR
+        if _is_dir(store) and not _is_reparse_point(store):
+            stored = store / _BRIDGE_MOD_DIR
+            if _is_junction_link(stored):
+                bridge = stored
+    state: dict[str, object] = {"path": str(bridge), "mods_missing": mods_missing}
     if not os.path.lexists(str(bridge)):
-        return {"exists": False, "link": False, "target": None, "different": False}
+        state.update(exists=False, link=False, target=None, different=False)
+        return state
     if not _is_junction_link(bridge):
-        return {"exists": True, "link": False, "target": None, "different": True}
+        state.update(exists=True, link=False, target=None, different=True)
+        return state
     target = _read_link_target(bridge)
     if target is None:
-        return {"exists": True, "link": True, "target": None, "different": True}
-    return {
-        "exists": True,
-        "link": True,
-        "target": target,
-        "different": not _path_is_same_text(target, str(item_root)),
-    }
+        state.update(exists=True, link=True, target=None, different=True)
+        return state
+    state.update(
+        exists=True,
+        link=True,
+        target=target,
+        different=not _path_is_same_text(target, str(item_root)),
+    )
+    return state
 
 
 def _select_old_mod_root(entries: Sequence[str]) -> str | None:
@@ -2601,7 +2614,8 @@ def _reconcile_python_mod_folder(
         "had_managed": had_managed,
         "mods_dir": mods_dir,
         "link_different": bool(link_state["different"]),
-        "link_missing": not bool(link_state["exists"]),
+        "link_missing": not bool(link_state["exists"])
+        or bool(link_state["mods_missing"]),
         "link_target": link_state["target"],
     }
 
@@ -3664,11 +3678,12 @@ def _execute_python_reconcile(
             "error": error.error,
         }
     assert isinstance(state, dict)
-    link_was_missing = not bool(state["exists"])
+    link_was_missing = not bool(state["exists"]) or bool(state["mods_missing"])
     if state["exists"] and not state["link"]:
         return _blocked_bridge_or_destination(
             policy_path, "mods_bridge_junction", str(bridge), bridge
         )
+    bridge = Path(str(state["path"]))
 
     def restore_bridge() -> None:
         if not (replaced or created_link):
@@ -3900,6 +3915,7 @@ def _execute_launcher_policy_write(
         }
     if plan.get("python") is True:
         bridge_state = _bridge_link_state(mods_dir, item_root)
+        bridge = Path(str(bridge_state["path"]))
         if (
             bridge_state["exists"]
             and bridge_state["link"]
