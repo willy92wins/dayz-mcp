@@ -3129,6 +3129,8 @@ class PythonLauncherSetupTest(unittest.TestCase):
         remedy = launcher["remedy"]
         self.assertIn(folder, remedy)
         self.assertIn("cannot open", remedy)
+        self.assertIn(f'icacls "{folder}" /reset /T', remedy)
+        self.assertNotIn("remove", remedy)
         self.assertIn("dayz-mcp setup --json again", remedy)
         self.assertIn(remedy, obj["next_steps"])
         self.assertEqual(len(self.install_calls), 1)

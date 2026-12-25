@@ -1148,8 +1148,8 @@ _PYTHON_LAUNCHER_INSTALL_REMEDY = (
     "run dayz-mcp setup --json again from a normal Windows terminal "
     "(cmd.exe or PowerShell)"
 )
-# A launcher failure whose folder this Windows user cannot open carries the
-# folder after this prefix (build_native_launcher._file_details).
+# A launcher failure over a folder or a file that this Windows user cannot open
+# carries its path after this prefix (build_native_launcher._file_details).
 _LAUNCHER_IDENTITY_OPEN_FAILED = "identity_open_failed:"
 _PYTHON_LAUNCHER_DETAIL_MAX = 300
 
@@ -1162,12 +1162,14 @@ def _python_launcher_install_detail(error: BaseException) -> str:
 
 def _python_launcher_install_remedy(detail: str) -> str:
     if detail.startswith(_LAUNCHER_IDENTITY_OPEN_FAILED):
-        folder = detail[len(_LAUNCHER_IDENTITY_OPEN_FAILED):].strip()
-        if folder:
+        path = detail[len(_LAUNCHER_IDENTITY_OPEN_FAILED):].strip()
+        if path:
+            # Never "remove it": the path can be the person's own mod folder.
             return (
-                f"this Windows user cannot open the folder {folder}: give that "
-                "user permission on it or remove it, then run dayz-mcp setup "
-                "--json again"
+                f"this Windows user cannot open {path}: give that user "
+                f'permission on it (from an administrator terminal, icacls "{path}" '
+                "/reset /T gives it back the permissions of the folder it is in), "
+                "then run dayz-mcp setup --json again"
             )
     return _PYTHON_LAUNCHER_INSTALL_REMEDY
 

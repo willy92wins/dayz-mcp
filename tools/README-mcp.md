@@ -579,8 +579,8 @@ and the same two policy documents, installed under
   `projects`, and `error` and `remedy` when it is not ok; `detail` carries the
   first line, at most 300 characters, of the installer error when `error` is
   `python_launcher_install_failed`, and when that line is
-  `identity_open_failed:<folder>` the remedy names the folder this Windows
-  user cannot open); on those folder moves `policy` carries `mod_folder` with
+  `identity_open_failed:<path>` the remedy names the folder or file this
+  Windows user cannot open); on those folder moves `policy` carries `mod_folder` with
   the new folder. Before calling the installer it checks the folders the
   policy names (`default_source`, `dev_root`, `mod_roots`, `mission_roots`):
   the first one not on disk answers

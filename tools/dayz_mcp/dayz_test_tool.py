@@ -237,7 +237,6 @@ def _folder_can_be_opened(path: str) -> bool:
         return False
     except OSError:
         return True
-    return True
 
 
 def _bad_mod_authority_remedy(
