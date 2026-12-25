@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import locale
 import math
-import ntpath
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -68,6 +67,8 @@ _FILE_LINE = re.compile(r"(?P<path>[^\r\n]+?)\s*,?\s+line\s+(?P<line>\d+)\b", re
 _PATH_TOKEN = re.compile(r"[^\s\"'<>|,]+?\.[A-Za-z0-9]{1,8}\b")
 _LINE_NUMBER = re.compile(r"\bline\s+(?P<line>\d+)\b", re.I)
 _LEADING_PATH_WORDS = re.compile(r"^(?:file|in|at)\s+", re.I)
+_PATH_SEPARATOR = re.compile(r"[/\\]")
+_NAMED_EXTENSION = re.compile(r"\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,8}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +146,11 @@ _INLINE_FILE = re.compile(r"^.*\bfile\s+", re.I)
 _WHITESPACE_RUN = re.compile(r"\s+")
 
 
+def _is_file_token(token: str) -> bool:
+    """A path in a folder with a named extension; "version 1.30" is neither."""
+    return bool(_PATH_SEPARATOR.search(token)) and _NAMED_EXTENSION.search(token) is not None
+
+
 def file_line(text: str) -> tuple[str, int] | None:
     """The file and line number a packer line names, if it names one."""
     if "line" not in text.lower():
@@ -160,9 +166,10 @@ def file_line(text: str) -> tuple[str, int] | None:
         if _looks_like_file(path):
             return path, int(match.group("line"))
     number = _LINE_NUMBER.search(text)
-    token = _PATH_TOKEN.search(text)
-    if number is not None and token is not None:
-        return token.group(0), int(number.group("line"))
+    if number is not None:
+        for match in _PATH_TOKEN.finditer(text):
+            if _is_file_token(match.group(0)):
+                return match.group(0), int(number.group("line"))
     return None
 
 
@@ -211,8 +218,8 @@ def _dayzmake_errors(text: str, secrets: tuple[str, ...]) -> list[str]:
     return lines[-MAX_ERRORS:]
 
 
-def _pbo_copy_dest(text: str) -> str | None:
-    """The ``[dest]`` of a ``Build failed`` that right follows ``Copying PBO.``."""
+def _pbo_copy_line(text: str) -> str | None:
+    """The ``Copying PBO.`` line that a ``Build failed`` right follows."""
     lines = _lines(text)
     for index, line in enumerate(lines):
         if _BUILD_FAILED.search(line) is None:
@@ -222,24 +229,25 @@ def _pbo_copy_dest(text: str) -> str | None:
             previous -= 1
         if previous < 0 or "Copying PBO." not in lines[previous]:
             continue
-        dest = _PBO_DEST.search(lines[previous])
-        if dest is not None:
-            return dest.group(1).strip()
+        if _PBO_DEST.search(lines[previous]) is not None:
+            return lines[previous]
     return None
 
 
 def _classified(
-    errors: list[str], copied_dest: str | None, pbo: str | None
+    errors: list[str], copied_line: str | None, pbo: str | None
 ) -> tuple[str, str | None]:
     for line in errors:
         if file_line(line) is not None:
             return CAUSE_SOURCE_ERROR, None
-    if copied_dest is not None:
-        if "?" in copied_dest and (
-            pbo is None or ntpath.normcase(copied_dest) != ntpath.normcase(pbo)
-        ):
-            return CAUSE_PBO_COPY_CODEPAGE, (pbo or copied_dest)
-        return CAUSE_PBO_COPY_LOCKED, (pbo or copied_dest)
+    if copied_line is not None:
+        dest = _PBO_DEST.search(copied_line)
+        named = dest.group(1).strip() if dest is not None else copied_line.strip()
+        # A '?' in either path of the copy is where our own path has another
+        # character; the working copy under the temp root counts too.
+        if "?" in copied_line and (pbo is None or "?" not in pbo):
+            return CAUSE_PBO_COPY_CODEPAGE, (pbo or named)
+        return CAUSE_PBO_COPY_LOCKED, (pbo or named)
     return CAUSE_PACKER_FAILED, None
 
 
@@ -279,7 +287,7 @@ def addon_builder_report(
     hidden = _secret_list(secrets)
     text = decode_text(raw)
     errors = _addonbuilder_errors(text, hidden)
-    cause, named = _classified(errors, _pbo_copy_dest(text), pbo)
+    cause, named = _classified(errors, _pbo_copy_line(text), pbo)
     cause, pbo_field = _named_pbo_cause(cause, named, hidden)
     return BuildReport(
         cause=cause,
@@ -295,7 +303,7 @@ def dayzmake_report(
     hidden = _secret_list(secrets)
     text = decode_text(raw)
     errors = _dayzmake_errors(text, hidden)
-    cause, named = _classified(errors, _pbo_copy_dest(text), pbo)
+    cause, named = _classified(errors, _pbo_copy_line(text), pbo)
     cause, pbo_field = _named_pbo_cause(cause, named, hidden)
     return BuildReport(
         cause=cause,
@@ -348,7 +356,7 @@ def remediation(report: BuildReport) -> str:
             if found is not None:
                 path, number = found
                 return (
-                    f'AddonBuilder stopped on an error in "{path}" at line {number}: '
+                    f'the build stopped on an error in "{path}" at line {number}: '
                     "correct that file and repeat the call"
                 )
     elif report.cause == CAUSE_PBO_COPY_CODEPAGE:

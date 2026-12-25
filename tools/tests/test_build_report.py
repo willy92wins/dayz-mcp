@@ -108,6 +108,19 @@ class AddonBuilderLogTest(unittest.TestCase):
         self.assertIn("code page", text)
         self.assertIn("Language for non-Unicode programs", text)
 
+    def test_question_marks_only_in_the_temp_source_are_the_code_page_too(self) -> None:
+        log = (
+            "[2026-12-25 08:46:23,554] [INFO ]: Copying PBO. "
+            "[source]=C:\\dev\\????\\temp\\MyFirstMod.pbo, "
+            "[dest]=C:\\dev\\plain\\salida\\Addons\\MyFirstMod.pbo\n"
+            "[2026-12-25 08:46:23,561] [ERROR]: Build failed\n"
+        ).encode("utf-8")
+        pbo = "C:\\dev\\plain\\salida\\Addons\\MyFirstMod.pbo"
+        report = build_report.addon_builder_report(log, pbo=pbo)
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_CODEPAGE)
+        self.assertEqual(report.pbo, pbo)
+        self.assertIn("code page", build_report.remediation(report))
+
     def test_the_code_page_remedy_keeps_the_windows_setting_and_asks_to_restart(self) -> None:
         report = build_report.addon_builder_report(CIRILIC_LOG, pbo=CIRILIC_REAL)
         text = build_report.remediation(report)
@@ -162,6 +175,48 @@ class AddonBuilderLogTest(unittest.TestCase):
         report = build_report.addon_builder_report(log, pbo=PBO)
         self.assertEqual(list(report.errors), ["bad [31m value"])
         self.assertFalse(any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in report.errors[0]))
+
+
+class FileLineFalsePositiveTest(unittest.TestCase):
+    """A dotted word that is not a path never becomes a source error."""
+
+    def test_a_dotted_word_beside_a_line_number_is_not_a_file(self) -> None:
+        for text in (
+            "Error in command line 0: version 1.30",
+            "System.IO.IOException at line 42",
+            "dayzmake v1.0.0 failed at line 5",
+            "dayzmake v1.0 failed at line 5",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(build_report.file_line(text))
+
+    def test_a_path_after_the_line_number_is_still_read(self) -> None:
+        self.assertEqual(
+            build_report.file_line("Invalid value at line 7 of C:\\dev\\M\\scripts\\x.c"),
+            ("C:\\dev\\M\\scripts\\x.c", 7),
+        )
+        self.assertEqual(
+            build_report.file_line("bad value at line 7 of /work/src/config.cpp"),
+            ("/work/src/config.cpp", 7),
+        )
+
+    def test_a_version_line_leaves_the_dayzmake_copy_failure_as_a_copy_failure(self) -> None:
+        log = (
+            b"dayzmake v1.0.0 failed at line 5\n"
+            b"Copying PBO. [source]=/work/temp/M.pbo, [dest]=/work/@M/Addons/M.pbo\n"
+            b"[ERROR]: Build failed\n"
+        )
+        report = build_report.dayzmake_report(log, pbo="/work/@M/Addons/M.pbo")
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertEqual(report.pbo, "/work/@M/Addons/M.pbo")
+
+    def test_an_addonbuilder_error_that_mentions_a_version_is_not_a_source_error(self) -> None:
+        log = (
+            "[2026-12-25 00:00:00,000] [ERROR]: !> Error in command line 0: version 1.30\n"
+            "[2026-12-25 00:00:00,001] [ERROR]: Build failed\n"
+        ).encode("utf-8")
+        report = build_report.addon_builder_report(log, pbo=PBO)
+        self.assertEqual(report.cause, build_report.CAUSE_PACKER_FAILED)
 
 
 class SizeAndEncodingTest(unittest.TestCase):
@@ -372,6 +427,15 @@ class ProducerBlocksTest(unittest.TestCase):
         self.assertEqual(len(tail.errors), build_report.MAX_ERRORS)
         self.assertEqual(tail.errors[0], "line 8")
         self.assertEqual(tail.errors[-1], "line 19")
+
+    def test_a_dayzmake_source_error_does_not_name_addonbuilder(self) -> None:
+        log = b"error: File /work/src/config.cpp, line 32: '{' encountered instead of '='\n"
+        report = build_report.dayzmake_report(log, pbo="/work/@M/Addons/M.pbo")
+        self.assertEqual(report.cause, build_report.CAUSE_SOURCE_ERROR)
+        text = build_report.remediation(report)
+        self.assertNotIn("AddonBuilder", text)
+        self.assertIn("/work/src/config.cpp", text)
+        self.assertIn("line 32", text)
 
     def test_the_packer_failed_remedy_is_the_generic_sentence(self) -> None:
         report = build_report.dayzmake_report(b"boom\n", pbo=PBO)
