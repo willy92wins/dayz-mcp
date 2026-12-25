@@ -1851,10 +1851,14 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.program_files = self.base / "ProgramFiles"
         self.program_files_x86.mkdir()
         self.program_files.mkdir()
-        self.source = self.base / "ExampleModSource"
+        self.source = self.base / "ExampleMod"
         self.source.mkdir()
-        self.source_two = self.base / "SecondModSource"
+        self.source_two = self.base / "SecondMod"
         self.source_two.mkdir()
+        self.source_third = self.base / "ThirdMod"
+        self.source_third.mkdir()
+        self.source_elsewhere = self.base / "elsewhere" / "ExampleMod"
+        self.source_elsewhere.mkdir(parents=True)
         self.runner = FakeRunner()
         self.register_calls: list[dict[str, object]] = []
         # No approved-launchers.json beside the package: the Python launcher.
@@ -2586,16 +2590,118 @@ class PythonLauncherSetupTest(unittest.TestCase):
         first_code, first, _text = self.run_setup(self.policy_args())
         self.assertEqual(first_code, 0, first)
         before = self.policy_path().read_bytes()
-        code, payload, _text = self.run_setup(self.policy_args("ExampleMod", self.source_two))
+        code, payload, _text = self.run_setup(
+            self.policy_args("ExampleMod", self.source_elsewhere)
+        )
         self.assertEqual(code, 0, payload)
-        policy = payload["dayz_test_run"]["policy"]
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
         self.assertEqual(policy["state"], "blocked")
         self.assertEqual(policy["missing"], ["project_source"])
-        self.assertIsInstance(policy.get("remedy"), str)
-        self.assertTrue(policy["remedy"].strip())
+        remedy = policy.get("remedy")
+        self.assertIsInstance(remedy, str)
+        self.assertIn(str(self.source), remedy)
+        self.assertIn("--project-mod", remedy)
+        self.assertIn("move", remedy.casefold())
+        self.assertIn("dayz-mcp setup --json", remedy)
         self.assertEqual(self.policy_path().read_bytes(), before)
         self.assertFalse(self.previous_policy().exists())
-        self.assertEqual(len(self.install_calls), 1)
+        # The installed policy still serves the project the report names.
+        self.assertEqual(
+            obj["launcher"], {"kind": "python", "ok": True, "projects": ["ExampleMod"]}
+        )
+        self.assertEqual(len(self.install_calls), 2)
+
+    @slow_test
+    def test_project_source_folder_must_be_named_like_the_mod(self) -> None:
+        self.install_prerequisites()
+        other = self.base / "otra_carpeta"
+        other.mkdir()
+        spaced = self.base / "mi-mod de prueba"
+        spaced.mkdir()
+        for folder, proposes_mod_flag in ((other, True), (spaced, False)):
+            with self.subTest(folder=folder.name):
+                code, payload, _text = self.run_setup(
+                    self.policy_args("OtroMod", folder)
+                )
+                self.assertEqual(code, 0, payload)
+                policy = payload["dayz_test_run"]["policy"]
+                self.assertEqual(policy["state"], "blocked")
+                self.assertEqual(policy["missing"], ["project_source"])
+                remedy = policy.get("remedy")
+                self.assertIsInstance(remedy, str)
+                self.assertIn(str(folder), remedy)
+                self.assertIn("OtroMod", remedy)
+                if proposes_mod_flag:
+                    self.assertIn("--project-mod otra_carpeta", remedy)
+                else:
+                    self.assertNotIn("--project-mod", remedy)
+                self.assertFalse(self.policy_path().exists())
+
+    @slow_test
+    def test_project_source_folder_name_matches_the_mod_ignoring_case(self) -> None:
+        self.install_prerequisites()
+        folder = self.base / "lower-case" / "examplemod"
+        folder.mkdir(parents=True)
+        code, payload, _text = self.run_setup(self.policy_args("ExampleMod", folder))
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "written")
+        document = self.policy_document()
+        self.assertEqual(
+            document["projects"][0]["default_source"]["path"], str(folder)
+        )
+
+    @slow_test
+    def test_renamed_project_folder_updates_the_policy(self) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+
+        def change(document: dict[str, object]) -> None:
+            document["projects"][0]["client_extra_args"] = ["-dologs"]
+
+        before = self.edit_policy(change)
+        old_project = json.loads(json.dumps(self.policy_document()["projects"][0]))
+        moved = self.base / "renamed" / "ExampleMod"
+        moved.parent.mkdir()
+        shutil.move(str(self.source), str(moved))
+        installs = len(self.install_calls)
+        code, payload, _text = self.run_setup(self.policy_args("ExampleMod", moved))
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(
+            obj["policy"],
+            {
+                "state": "updated",
+                "path": str(self.policy_path()),
+                "project": {"mod": "ExampleMod", "source": str(moved)},
+            },
+        )
+        document = self.policy_document()
+        self.assertEqual(len(document["projects"]), 1)
+        project = document["projects"][0]
+        old_project["default_source"]["path"] = str(moved)
+        self.assertEqual(project, old_project)
+        self.assertEqual(project["client_extra_args"], ["-dologs"])
+        self.assertEqual(self.previous_policy().read_bytes(), before)
+        self.assertEqual(len(self.install_calls), installs + 1)
+        self.assertEqual(
+            obj["launcher"], {"kind": "python", "ok": True, "projects": ["ExampleMod"]}
+        )
+        self.assertTrue(obj["ready"])
+        # The same flags again change nothing.
+        after_update = self.policy_path().read_bytes()
+        after_mtime = self.policy_path().stat().st_mtime_ns
+        code, repeat, _text = self.run_setup(self.policy_args("ExampleMod", moved))
+        self.assertEqual(code, 0, repeat)
+        self.assertEqual(
+            repeat["dayz_test_run"]["policy"],
+            {"state": "existing", "path": str(self.policy_path())},
+        )
+        self.assertEqual(self.policy_path().read_bytes(), after_update)
+        self.assertEqual(self.policy_path().stat().st_mtime_ns, after_mtime)
 
     @slow_test
     def test_invalid_policy_is_blocked_and_left_untouched(self) -> None:
@@ -2973,39 +3079,91 @@ class PythonLauncherSetupTest(unittest.TestCase):
             + ["--project-dev-root", str(self.source)]
         )
         self.assertEqual(code, 0, payload)
-        policy = payload["dayz_test_run"]["policy"]
+        obj = payload["dayz_test_run"]
+        policy = obj["policy"]
         self.assertEqual(policy["state"], "blocked")
         self.assertEqual(policy["missing"], ["project_dev_root"])
         self.assertEqual(self.policy_path().read_bytes(), before)
         self.assertFalse((self.source / "_server").exists())
         self.assertFalse((self.source / "_client").exists())
-        self.assertEqual(len(self.install_calls), 1)
+        self.assertEqual(
+            obj["launcher"], {"kind": "python", "ok": True, "projects": ["ExampleMod"]}
+        )
+        self.assertEqual(len(self.install_calls), 2)
 
     # -- the report and the launcher probe budget -------------------------------
 
     @slow_test
-    def test_blocked_policy_reports_the_python_launcher_not_ready(self) -> None:
+    def test_blocked_policy_reports_the_installed_python_launcher(self) -> None:
         self.install_prerequisites()
         code, first, _text = self.run_setup([])
         self.assertEqual(code, 0, first)
         self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        before = self.policy_path().read_bytes()
+        other = self.base / "elsewhere" / "MyFirstMod"
+        other.mkdir(parents=True)
         installs = len(self.install_calls)
-        code, payload, _text = self.run_setup(
-            self.policy_args("MyFirstMod", self.source_two)
-        )
+        code, payload, _text = self.run_setup(self.policy_args("MyFirstMod", other))
         self.assertEqual(code, 0, payload)
         obj = payload["dayz_test_run"]
         self.assertEqual(obj["policy"]["state"], "blocked")
         self.assertEqual(obj["policy"]["missing"], ["project_source"])
-        self.assertEqual(len(self.install_calls), installs)
-        self.assertFalse(obj["ready"])
-        self.assertIn("launcher", obj["missing"])
+        self.assertEqual(self.policy_path().read_bytes(), before)
+        self.assertEqual(len(self.install_calls), installs + 1)
+        self.assertTrue(obj["ready"])
+        self.assertEqual(obj["missing"], [])
+        self.assertEqual(
+            obj["launcher"], {"kind": "python", "ok": True, "projects": ["MyFirstMod"]}
+        )
+
+    @slow_test
+    def test_bad_new_project_reports_the_installed_launcher_not_a_missing_one(
+        self,
+    ) -> None:
+        self.install_prerequisites()
+        code, first, _text = self.run_setup(self.policy_args())
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["dayz_test_run"]["policy"]["state"], "written")
+        bad = self.base / "mal nombre"
+        bad.mkdir()
+        code, payload, _text = self.run_setup(self.policy_args("ThirdMod", bad))
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "blocked")
+        self.assertEqual(obj["policy"]["missing"], ["project_source"])
+        self.assertEqual(
+            obj["launcher"], {"kind": "python", "ok": True, "projects": ["ExampleMod"]}
+        )
+        self.assertTrue(obj["ready"])
+        # The installed policy names a folder that is gone: that is the report.
+        moved = self.base / "old-away" / "ExampleMod"
+        moved.parent.mkdir()
+        shutil.move(str(self.source), str(moved))
+        code, payload, _text = self.run_setup(self.policy_args("ThirdMod", bad))
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "blocked")
+        self.assertEqual(obj["policy"]["missing"], ["project_source"])
         launcher = obj["launcher"]
-        self.assertEqual(launcher["kind"], "python")
         self.assertFalse(launcher["ok"])
-        self.assertEqual(launcher["projects"], [])
-        self.assertIsInstance(launcher.get("error"), str)
-        self.assertIsInstance(launcher.get("remedy"), str)
+        self.assertEqual(launcher["error"], "python_launcher_folder_missing")
+        self.assertIn(str(self.source), launcher["remedy"])
+        self.assertIn("ExampleMod", launcher["remedy"])
+
+    @slow_test
+    def test_bad_first_project_reports_python_launcher_not_installed(self) -> None:
+        self.install_prerequisites()
+        bad = self.base / "mal nombre"
+        bad.mkdir()
+        code, payload, _text = self.run_setup(self.policy_args("ThirdMod", bad))
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "blocked")
+        launcher = obj["launcher"]
+        self.assertFalse(launcher["ok"])
+        self.assertEqual(launcher["error"], "python_launcher_not_installed")
+        self.assertEqual(self.install_calls, [])
+        self.assertFalse(self.policy_path().exists())
 
     @slow_test
     def test_launcher_probe_after_a_slow_install_gets_its_own_budget(self) -> None:
@@ -3092,7 +3250,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         before_a = self.hashed_tree(self.item)
         before_b = self.hashed_tree(item_b)
         code, payload, _text = self.run_setup(
-            self.policy_args("ThirdMod", self.source_two) + ["--item", str(item_b)]
+            self.policy_args("ThirdMod", self.source_third) + ["--item", str(item_b)]
         )
         self.assertEqual(code, 0, payload)
         obj = payload["dayz_test_run"]
@@ -3100,7 +3258,7 @@ class PythonLauncherSetupTest(unittest.TestCase):
         self.assertEqual(policy["state"], "updated")
         self.assertEqual(policy["mod_folder"], str(item_b))
         self.assertEqual(
-            policy["project"], {"mod": "ThirdMod", "source": str(self.source_two)}
+            policy["project"], {"mod": "ThirdMod", "source": str(self.source_third)}
         )
         self.assert_link_to(self.bridge_paths()[1], item_b)
         document = self.policy_document()

@@ -1142,10 +1142,19 @@ _DAYZ_TOOLS_BUILD_STEP = (
     _DAYZ_TEST_RUN_REMEDIES["dayz_tools"]
     + "; DayZ Tools is needed to build mods (dayz_test_run with build=true)"
 )
-_PROJECT_SOURCE_CONFLICT_REMEDY = (
-    "the launcher policy already has a project with that mod name and another "
-    "source; pass --project-mod <AnotherName> for a new project, or edit the "
-    "policy file by hand"
+_PROJECT_FOLDER_NAME_REMEDY = (
+    "AddonBuilder names the built .pbo after the source folder and the "
+    "launcher expects {mod}.pbo: the folder {folder} has to be named like "
+    "the mod; rename it to {mod}, or pass --project-mod {folder_name} to "
+    "build that folder as its own mod"
+)
+_PROJECT_FOLDER_RENAME_REMEDY = (
+    "AddonBuilder names the built .pbo after the source folder and the "
+    "launcher expects {mod}.pbo: the folder {folder} has to be named like "
+    "the mod; rename it to {mod}"
+)
+_PROJECT_INPUT_MISSING = frozenset(
+    {"project_mod", "project_source", "project_dev_root"}
 )
 _POLICY_INVALID_REMEDY = (
     "the launcher policy file is not a valid launcher policy; fix it or move "
@@ -1615,6 +1624,35 @@ def _policy_document_valid(document: object) -> bool | None:
     except ValueError:
         return False
     return True
+
+
+def _installed_policy_valid(path_text: str) -> bool:
+    """True when the policy file exists and the builder accepts it."""
+    try:
+        raw = Path(path_text).read_bytes()
+    except OSError:
+        return False
+    loaded = _load_policy_document(raw)
+    if not isinstance(loaded, dict):
+        return False
+    return _policy_document_valid(loaded) is True
+
+
+def _policy_blocked_on_project_input(policy: Mapping[str, object]) -> bool:
+    """True for a blocked policy whose only missing inputs are the new project's.
+
+    The policy already installed is then still the one in force: it serves
+    the other projects and its launcher is the one the report must describe.
+    """
+    if policy.get("state") != "blocked":
+        return False
+    missing = policy.get("missing")
+    if not isinstance(missing, list) or not missing:
+        return False
+    if not set(missing) <= _PROJECT_INPUT_MISSING:
+        return False
+    path_value = policy.get("path")
+    return isinstance(path_value, str) and _installed_policy_valid(path_value)
 
 
 def _policy_missing_diag(policy: Mapping[str, object]) -> str | None:
@@ -2927,6 +2965,29 @@ def _plan_python_existing_policy_only(
     return plan
 
 
+def _project_source_conflict_remedy(project_mod: str, old_source: str) -> str:
+    quoted = subprocess.list2cmdline([old_source])
+    return (
+        f"the launcher policy already has a project named {project_mod} with "
+        f"the source {quoted}; pass --project-mod <AnotherName> for a new "
+        f"project, or move the folder {quoted} aside and run dayz-mcp setup "
+        "--json again"
+    )
+
+
+def _project_folder_name_remedy(project_mod: str, source_text: str) -> str:
+    folder = subprocess.list2cmdline([source_text])
+    folder_name = ntpath.basename(source_text)
+    if _PROJECT_MOD_RE.fullmatch(folder_name) is None or (
+        folder_name.casefold() in _BRIDGE_PROJECT_MOD_NAMES
+    ):
+        return _PROJECT_FOLDER_RENAME_REMEDY.format(mod=project_mod, folder=folder)
+    quoted_name = subprocess.list2cmdline([folder_name])
+    return _PROJECT_FOLDER_NAME_REMEDY.format(
+        mod=project_mod, folder=folder, folder_name=quoted_name
+    )
+
+
 def _plan_python_launcher_policy(
     *,
     environ: Mapping[str, str],
@@ -2941,9 +3002,13 @@ def _plan_python_launcher_policy(
     Without flags and without a policy the default project is the starter mod
     under %USERPROFILE%\\DayZ_MCP\\projects. With flags and no policy it writes
     a new policy. With flags and a valid policy: the same mod and source is
-    ``existing``, the same mod with another source is ``blocked``, an unknown
-    mod is added and the file replaced in one step (previous kept beside it).
-    A policy the builder's validation refuses is ``blocked`` and not touched.
+    ``existing``, the same mod with another source is ``blocked`` unless its
+    old source folder is gone: then only the source path of that project
+    changes and the file is replaced in one step; an unknown mod is added and
+    the file replaced in one step (previous kept beside it). The source folder
+    must be named like the mod, ignoring case: AddonBuilder names the .pbo
+    after the folder. A policy the builder's validation refuses is ``blocked``
+    and not touched.
     """
     try:
         policy_path = _resolve_launcher_policy_path(environ)
@@ -2979,6 +3044,7 @@ def _plan_python_launcher_policy(
         blocked.append("project_mod")
     source_text: str | None = None
     dev_text_flag: str | None = None
+    folder_name_remedy: str | None = None
     if not starter:
         if isinstance(project_source, str):
             candidate = ntpath.normpath(project_source)
@@ -2986,6 +3052,15 @@ def _plan_python_launcher_policy(
                 source_text = candidate
         if source_text is None:
             blocked.append("project_source")
+        elif (
+            not bridge_named_mod
+            and _PROJECT_MOD_RE.fullmatch(project_mod) is not None
+            and ntpath.basename(source_text).casefold() != project_mod.casefold()
+        ):
+            # AddonBuilder names the built .pbo after the source folder; the
+            # launcher expects <mod>.pbo.
+            blocked.append("project_source")
+            folder_name_remedy = _project_folder_name_remedy(project_mod, source_text)
         if project_dev_root is not None:
             candidate = ntpath.normpath(project_dev_root)
             if _valid_policy_path(candidate):
@@ -3000,6 +3075,8 @@ def _plan_python_launcher_policy(
         }
         if bridge_named_mod:
             blocked_result["remedy"] = _BRIDGE_PROJECT_MOD_REMEDY
+        elif folder_name_remedy is not None:
+            blocked_result["remedy"] = folder_name_remedy
         return blocked_result
     if item_root is None:
         return {
@@ -3057,6 +3134,7 @@ def _plan_python_launcher_policy(
     existing_document: dict[str, object] | None = None
     existing_projects: list[object] = []
     reconcile: dict[str, object] | None = None
+    update_index: int | None = None
 
     def builder_missing() -> dict[str, object]:
         return {
@@ -3091,12 +3169,17 @@ def _plan_python_launcher_policy(
         assert isinstance(loaded, dict)
         projects_value = loaded["projects"]
         assert isinstance(projects_value, list)
-        for existing in projects_value:
+        for index, existing in enumerate(projects_value):
             if not isinstance(existing, dict):
                 continue
             if str(existing.get("mod", "")).casefold() != project_mod.casefold():
                 continue
-            existing_source = existing.get("default_source", {}).get("path", "")
+            existing_root_value = existing.get("default_source")
+            existing_source = (
+                existing_root_value.get("path", "")
+                if isinstance(existing_root_value, dict)
+                else ""
+            )
             if isinstance(existing_source, str) and _same_path(
                 existing_source, source_text
             ):
@@ -3106,12 +3189,24 @@ def _plan_python_launcher_policy(
                     item_root=item_root,
                     project_mod=project_mod,
                 )
-            return {
-                "state": "blocked",
-                "path": str(policy_path),
-                "missing": ["project_source"],
-                "remedy": _PROJECT_SOURCE_CONFLICT_REMEDY,
-            }
+            if not (
+                isinstance(existing_source, str)
+                and existing_source
+                and not os.path.exists(existing_source)
+            ):
+                return {
+                    "state": "blocked",
+                    "path": str(policy_path),
+                    "missing": ["project_source"],
+                    "remedy": _project_source_conflict_remedy(
+                        project_mod,
+                        existing_source if isinstance(existing_source, str) else "",
+                    ),
+                }
+            # The mod's source folder is gone: only that project's source
+            # path changes, everything else in the entry stays.
+            update_index = index
+            break
         existing_document = loaded
         existing_projects = projects_value
         reconcile = _reconcile_python_mod_folder(
@@ -3124,6 +3219,15 @@ def _plan_python_launcher_policy(
             blocked_result = reconcile["blocked"]
             assert isinstance(blocked_result, dict)
             return blocked_result
+        if update_index is not None:
+            update_project = existing_projects[update_index]
+            if isinstance(update_project, dict):
+                update_dev_root = update_project.get("dev_root")
+                if isinstance(update_dev_root, dict) and isinstance(
+                    update_dev_root.get("path"), str
+                ):
+                    dev_path = Path(str(update_dev_root["path"]))
+                    dev_text = ntpath.normpath(str(dev_path))
     existing_sources: list[Path] = []
     for existing in existing_projects:
         if not isinstance(existing, dict):
@@ -3181,7 +3285,22 @@ def _plan_python_launcher_policy(
     if existing_document is not None:
         assert original is not None
         updated = dict(existing_document)
-        updated["projects"] = [*existing_projects, project]
+        if update_index is not None:
+            assert source_text is not None
+            updated_projects = list(existing_projects)
+            previous_project = updated_projects[update_index]
+            assert isinstance(previous_project, dict)
+            previous_root = previous_project.get("default_source")
+            assert isinstance(previous_root, dict)
+            replacement = dict(previous_project)
+            replacement["default_source"] = {
+                **previous_root,
+                "path": source_text,
+            }
+            updated_projects[update_index] = replacement
+            updated["projects"] = updated_projects
+        else:
+            updated["projects"] = [*existing_projects, project]
         accepted = _policy_document_valid(updated)
         if accepted is None:
             return builder_missing()
@@ -4205,16 +4324,19 @@ def _python_launcher_dayz_test_run_report(
     policy_installed = policy.get("state") in {"written", "updated", "existing"} and isinstance(
         policy.get("path"), str
     )
+    # A new project's bad input leaves the installed policy in force: the
+    # launcher that serves the other projects is the one to report.
+    launcher_served = policy_installed or _policy_blocked_on_project_input(policy)
     policy_missing_game: str | None = None
     policy_missing_folder: tuple[str, str] | None = None
-    if policy_installed:
+    if launcher_served:
         policy_missing_game = _policy_missing_diag(policy)
         if policy_missing_game is None:
             policy_missing_folder = _policy_missing_folder(policy)
     install_result: object = None
     install_error: str | None = None
     if (
-        policy_installed
+        launcher_served
         and policy_missing_game is None
         and policy_missing_folder is None
     ):
@@ -4227,7 +4349,7 @@ def _python_launcher_dayz_test_run_report(
     launcher_value: object = None
     launcher_error: str | None = None
     if (
-        policy_installed
+        launcher_served
         and install_error is None
         and policy_missing_game is None
         and policy_missing_folder is None
@@ -4239,7 +4361,7 @@ def _python_launcher_dayz_test_run_report(
     launcher_ok = (
         verified
         and install_error is None
-        and policy_installed
+        and launcher_served
         and policy_missing_game is None
         and policy_missing_folder is None
     )
@@ -4265,7 +4387,7 @@ def _python_launcher_dayz_test_run_report(
             launcher_entry["remedy"] = _policy_folder_missing_remedy(
                 str(policy["path"]), project_name, folder
             )
-        elif not policy_installed:
+        elif not launcher_served:
             launcher_entry["error"] = _PYTHON_LAUNCHER_NOT_INSTALLED
             launcher_entry["remedy"] = _PYTHON_LAUNCHER_REMEDY
         elif install_error is not None:
