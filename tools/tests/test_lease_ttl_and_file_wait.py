@@ -27,8 +27,11 @@ from mcp import types
 from dayz_mcp import dayz_test_tool, log_tail, mcp_supervisor, server
 from dayz_mcp.lease_result_ttl import (
     LEASE_LOCAL_TOOL,
+    LEASE_RENEW_TOOL,
     LEASE_TTL_OBSERVE_TOOL,
+    answer_internal_probe,
     classify_status,
+    is_internal_probe,
 )
 from dayz_mcp.server import ServerConfig, ToolError, build_app, execute_wait_for
 from tests.hang_guard_helpers import HANG_GUARD_S
@@ -427,7 +430,7 @@ class _Worker:
                         "isError": False,
                     }
                     self._outer.stdout.push((json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": body}) + "\n").encode())
-                elif message.get("id") in (mcp_supervisor.REPLAY_ID, mcp_supervisor.HEARTBEAT_ID):
+                elif message.get("id") == mcp_supervisor.REPLAY_ID or name == LEASE_RENEW_TOOL:
                     self._outer.stdout.push((json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"ok": True}}) + "\n").encode())
 
             def flush(self) -> None:
@@ -1525,6 +1528,14 @@ class Round3SupervisorTest(unittest.TestCase):
         self.assertIsNone(runtime._control.active_lease_id)
         self.assertGreaterEqual(state["local_calls"], 2)
         self.assertGreaterEqual(state["status_calls"], 1)
+
+    def test_a_server_without_a_control_client_has_no_lease_to_renew(self) -> None:
+        request = types.CallToolRequest(
+            method="tools/call", params=types.CallToolRequestParams(name=LEASE_RENEW_TOOL)
+        )
+        self.assertTrue(is_internal_probe(request))
+        answer = asyncio.run(answer_internal_probe(SimpleNamespace(), request))
+        self.assertEqual(answer.root.structuredContent, {"renewal": "no_lease"})
 
     def test_f13_local_pack_keeps_observer(self) -> None:
         log_sink = open(os.devnull, "w")
