@@ -1,8 +1,7 @@
 # Loading the addon on the server only with `-serverMod=`
 
-> Checked on 2026-11-11 with DayZDiag `1.30.164289` and
-> `dayz_test_run(project="DayZ_MCP", mode="all", server_only_mods=["@DayZ_MCP"])`.
-> The measurements are at the end of this page.
+> The answers on this page follow this version's code and its tests. What was
+> measured in the game, on 2026-11-11 with DayZDiag `1.30.164289`, is at the end.
 
 ## What it is for and how to ask for it
 
@@ -49,7 +48,9 @@ never polling (it has no mod).
   `server_peer.binding_state` is `LEGACY_UNBOUND`; `ready.reason`, the server
   reads (`game_not_ready:reason=legacy_unbound`) and every change with the
   lease held answer `legacy_unbound` ("Do not mutate a hand-launched game").
-  Nothing below applies.
+  Nothing below applies, except that the client tools that check for
+  themselves keep their own refusal: `player_look_at`, `object_delete`, and
+  `action_use` with `hold=true` or a selector.
 - Both bridges write with `Print`, so their lines land in the script log
   (`script_*.log`), not in the RPT. Server lines start with `[DayZ-MCP]`,
   client lines with `[MCP-CLIENT]`.
@@ -87,7 +88,7 @@ server) and the lease, unless the row says otherwise.
 | What you call | What comes back | What it means or what to do |
 |---|---|---|
 | `camera_get`, `chat_read`, `gameplay_state`, `input_describe`, `ui_tree`, `vehicle_telemetry` | At once: `ok: false`, `code: "not_ready"`, `reason: "binding_not_ready"`, `error: "game_not_ready:reason=binding_not_ready"`, `next_step: {"tool": "bridge_status", "args": {}}` | The client bridge is not polling. Nothing was sent. Read `bridge_status`. With no client binding at all it says `client_not_polling`; a hand-launched server says `legacy_unbound`. |
-| Any client tool that changes something, with no lease, except `player_look_at` | `lease_required: call session_acquire_wait(purpose=...); next_step=session_acquire_wait` | Take the lease first; with it the call moves on to the answer of its row. |
+| Any client tool that changes something, with no lease, except `player_look_at` and the rows that say they are refused before the lease or ask for none | `lease_required: call session_acquire_wait(purpose=...); next_step=session_acquire_wait` | Take the lease first; with it the call moves on to the answer of its row. |
 | `action_cursor` | `bridge_capability_missing` at once | A read, so no lease is asked; the bound client never announced the command. Nothing was sent. |
 | `action_use` with `hold=true` | `hold_not_supported` at once | Refused before the lease; the bound client never announced `action_hold`. Nothing was sent. |
 | `action_use` with `door_index`, `component_index`, `target="hands"` or `"self"` | `door_not_supported`, `component_not_supported` or `target_not_supported` at once | Refused before the lease; the bound client never announced that command. Nothing was sent. |
@@ -100,7 +101,7 @@ server) and the lease, unless the row says otherwise.
 | `session_release` | The lease is released and the cleanup runs with the daemon; runs listed in `cleanup.runs_released` stay alive as ownerless. After delivered work, a lease-end round opens and `session_status` can list the client in `lease_end.unconfirmed` (`close_support_unknown`) while it never polls | Works without a client bridge. The lease still releases cleanly. Releasing never stops DayZ. |
 | `vehicle_enter` | `authority="server"` (the default) seats the player on the server. `authority="client"` waits like the client tools above | Use the default. |
 | `ai_group_spawn`, `ai_group_order`, `actor_emote` with `object_id` | At once: `expansion_unavailable; detail=lease_close_not_supported` (with the Expansion AI adapter loaded) | The bound client never announces the lease close the adapter verbs require. In a server-only run they work only in `mode="server"`. |
-| `inventory_move` | Default `authority="client"`: the server sends the move to the client addon, and without it the job ends in `timeout` (`accepted: true`, `confirmed: false`) and nothing moves. With `item_object_id=0` it answers `ok: true`, `accepted: true`, `confirmed: false` at once. | Use `authority="server"` to run the move on the server alone. |
+| `inventory_move` | Default `authority="client"`: the server sends the move to the client addon; without it nothing moves and the call fails with `timeout`. With `item_object_id=0` it answers `ok: true`, `accepted: true`, `confirmed: false` at once. | Use `authority="server"`, with the item's own `item_object_id`, to run the move on the server alone. |
 | `player_set_stance` | `ok: true`, with `applied: true` in its report; without the client addon the stance never changes and the server cancels after 5 s | Needs the addon on the client. |
 
 With `--require-version`, once the lease is held, a client tool that changes
