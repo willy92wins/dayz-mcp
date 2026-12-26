@@ -11818,6 +11818,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._log(
                     f"RESULT id={reply.command_id} reply_not_json=1 "
                     f"non_finite={reply.non_finite_values} http=400 kept=1"
+                    + (" retry=1" if retry else "")
                 )
                 self._reject_unread_body(400, "bad_json")
                 return

@@ -666,9 +666,12 @@ class UnreadableReplyReleaseTest(_ReplyHttpCase):
             '"telemetry": {"speedo": ' % (command_id, hold_id)
         )
         before = len(self.log)
-        self.assertEqual(
-            self.post_result(raw, inst=INST_CLIENT), (400, {"error": "bad_json"})
-        )
+        # The addon posts a refused reply once more, marked retry=1.
+        for retry in (False, True):
+            self.assertEqual(
+                self.post_result(raw, inst=INST_CLIENT, retry=retry),
+                (400, {"error": "bad_json"}),
+            )
         self.assertNotIn(command_id, self.state._results)
         record = self.state._holds[hold_id]
         self.assertIs(record["closed"], False)
@@ -676,7 +679,10 @@ class UnreadableReplyReleaseTest(_ReplyHttpCase):
         self.assertNotIn("test-run", self.state._hold_blocked_runs)
         self.assertEqual(
             [line for line in self.log[before:] if line.startswith(f"RESULT id={command_id} ")],
-            [f"RESULT id={command_id} reply_not_json=1 non_finite=0 http=400 kept=1"],
+            [
+                f"RESULT id={command_id} reply_not_json=1 non_finite=0 http=400 kept=1",
+                f"RESULT id={command_id} reply_not_json=1 non_finite=0 http=400 kept=1 retry=1",
+            ],
         )
 
         abandoned = self.state.abandon_command(command_id, "cancelled")
