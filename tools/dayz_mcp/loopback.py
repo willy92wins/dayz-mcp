@@ -7907,6 +7907,20 @@ class ServerState:
             and row.get("state") == "delivered"
         )
 
+    def _reply_release_due_locked(self, command_id: int) -> bool:
+        """A delivered row with a release plan, which an unreadable reply abandons.
+
+        Caller holds self._lock. A row whose answer is already kept is not
+        abandoned: its good answer is never replaced by the error.
+        """
+        row = self._broker_rows.get(command_id)
+        if not isinstance(row, dict) or row.get("state") != "delivered":
+            return False
+        if row.get("answered") is True:
+            return False
+        release = row.get("release")
+        return isinstance(release, tuple) and len(release) == 2
+
     def whitelisted_commands(self) -> set[str]:
         commands = set(WHITELISTED_COMMANDS)
         if self.enable_exec_enforce:
@@ -8689,25 +8703,22 @@ class ServerState:
         if cv is not None:
             cv.notify_all()
 
-    def unreadable_reply_may_finish(self, command_id: int) -> bool:
-        """Whether a reply that does not read as JSON may finish command_id.
-
-        A row that still carries its release plan has something to undo, so
-        the reply is refused and the deadline or the caller's abandon keeps
-        the release. A row already gone answers True; store_result discards
-        that answer.
-        """
-        with self._lock:
-            row = self._broker_rows.get(command_id)
-            return not (isinstance(row, dict) and row.get("release") is not None)
-
     def store_result(
-        self, body: dict, instance: str | None = None, *, retry: bool = False
+        self,
+        body: dict,
+        instance: str | None = None,
+        *,
+        retry: bool = False,
+        unreadable: bool = False,
     ) -> tuple[int, dict]:
         pending_fence_audits: list[dict[str, object]] = []
         try:
             return self._store_result_impl(
-                body, instance, retry=retry, pending_fence_audits=pending_fence_audits
+                body,
+                instance,
+                retry=retry,
+                unreadable=unreadable,
+                pending_fence_audits=pending_fence_audits,
             )
         finally:
             for payload in pending_fence_audits:
@@ -8720,6 +8731,7 @@ class ServerState:
         instance: str | None = None,
         *,
         retry: bool = False,
+        unreadable: bool = False,
         pending_fence_audits: list[dict[str, object]] | None = None,
     ) -> tuple[int, dict]:
         if pending_fence_audits is None:
@@ -8732,11 +8744,16 @@ class ServerState:
         t_result = self._now()
         with self._lock:
             late_due = self._late_answered_spawn_due_locked(command_id, t_result)
-        # Read before the broker lock, as abandon_command does, and only for a
-        # spawn that may be abandoned below.
-        late_quarantine = self._retail_quarantine_reason() if late_due else None
+            reply_release = unreadable and self._reply_release_due_locked(command_id)
+        # Read before the broker lock, as abandon_command does, and only when
+        # a row may be abandoned below.
+        abandon_quarantine = (
+            self._retail_quarantine_reason() if late_due or reply_release else None
+        )
         late_outcome: dict | None = None
         late_expected: str | None = None
+        reply_outcome: dict | None = None
+        reply_release_status: str | None = None
         stored = dict(body)
         meta: dict[str, float] = {"t_result": t_result}
 
@@ -8744,6 +8761,7 @@ class ServerState:
         discarded = False
         same_instance_audit: dict[str, object] | None = None
         close_handled = False
+        reply_handled = False
         coordination = self.coordination
         deferred_quarantine = self._deferred_close_quarantine(any_close=True)
         with self._lock:
@@ -8828,8 +8846,43 @@ class ServerState:
                     "ok_value": None,
                     "duplicate": True,
                 }
+            if unreadable and (
+                command_id in self._results
+                or (isinstance(kept_row, dict) and kept_row.get("answered") is True)
+            ):
+                # An answer already stored is not replaced by the error.
+                return 200, {
+                    "ok": True,
+                    "id": command_id,
+                    "ok_value": None,
+                    "duplicate": True,
+                }
             if same_instance_audit is not None:
                 pending_fence_audits.append(same_instance_audit)
+            # The unreadable reply of a delivered order that has something to
+            # undo abandons it here, as its own abandon would: the release goes
+            # out, the hold is fenced and the tracking is forgotten.
+            if reply_release and self._reply_release_due_locked(command_id):
+                reply_deadline = self._operation_deadlines.get(command_id)
+                reply_late = reply_deadline is not None and t_result >= reply_deadline
+                reply_enqueued = self._enqueued_at.get(command_id)
+                reply_outcome = self._abandon_row_locked(
+                    command_id, "reply_not_json", abandon_quarantine
+                )
+                reply_status = str(reply_outcome["body"].get("status") or "")
+                if reply_status in ("release_queued", "cleanup_degraded"):
+                    reply_release_status = reply_status
+                if reply_late:
+                    discarded = True
+                    if same_instance_audit is not None:
+                        same_instance_audit["decision"] = "discarded"
+                else:
+                    if reply_enqueued is not None:
+                        meta["t_enqueue"] = reply_enqueued
+                        meta["rtt_s"] = t_result - reply_enqueued
+                    stored["_server"] = meta
+                    self._remember_result_locked(command_id, stored)
+                reply_handled = True
             # Past the fence and the retry check: the reaper's abandon for a
             # late-answered spawn. Its row leaves here, so the answer below is
             # discarded as unknown and its release is published at most once.
@@ -8838,7 +8891,7 @@ class ServerState:
             ):
                 late_expected = fence[0] if fence is not None else None
                 late_outcome = self._abandon_row_locked(
-                    command_id, "tool_timeout", late_quarantine
+                    command_id, "tool_timeout", abandon_quarantine
                 )
                 if late_outcome is not None:
                     outcome_body = dict(late_outcome["body"])
@@ -8871,7 +8924,7 @@ class ServerState:
                     self._close_outcome_from_result_locked(
                         command_id, stored, close_row
                     )
-            if not close_handled:
+            if not close_handled and not reply_handled:
                 deadline = self._operation_deadlines.get(command_id)
                 known = (
                     command_id in self._enqueued_at
@@ -8933,6 +8986,11 @@ class ServerState:
         self._flush_close_outcomes(close_outcomes)
         if late_outcome is not None:
             self._flush_abandon_outcome(late_outcome)
+        if reply_outcome is not None:
+            try:
+                self._flush_abandon_outcome(reply_outcome)
+            finally:
+                self._audit_abandon_release(reply_outcome, "reply_not_json")
 
         if owner_operation is not None and self.coordination is not None:
             ok_value = stored.get("ok")
@@ -8953,6 +9011,8 @@ class ServerState:
         response = {"ok": True, "id": command_id, "ok_value": stored.get("ok")}
         if discarded:
             response["discarded"] = True
+        if reply_release_status is not None:
+            response["release"] = reply_release_status
         return 200, response
 
     def take_result(
@@ -11812,18 +11872,8 @@ class Handler(BaseHTTPRequestHandler):
             if reply.command_id is None:
                 self._reject_unread_body(400, "bad_json")
                 return
-            if not self.state.unreadable_reply_may_finish(reply.command_id):
-                # Its row keeps the release plan; the deadline or the caller's
-                # abandon publishes it.
-                self._log(
-                    f"RESULT id={reply.command_id} reply_not_json=1 "
-                    f"non_finite={reply.non_finite_values} http=400 kept=1"
-                    + (" retry=1" if retry else "")
-                )
-                self._reject_unread_body(400, "bad_json")
-                return
-            # The game answered; finish its command at once (200) so the addon
-            # does not post the same unreadable reply again.
+            # The game answered; the reply ends its command at once, and
+            # store_result publishes the release of an order that has one.
             body: dict = {
                 "id": reply.command_id,
                 "ok": 0,
@@ -11839,7 +11889,7 @@ class Handler(BaseHTTPRequestHandler):
                 body["non_finite_fields"] = list(reply.non_finite_fields)
 
         status, payload = self.state.store_result(
-            body, instance=instance, retry=retry
+            body, instance=instance, retry=retry, unreadable=refused
         )
         if status == 200 or refused:
             if refused:
@@ -11855,6 +11905,10 @@ class Handler(BaseHTTPRequestHandler):
                 line += " retry=1"
             if payload.get("duplicate"):
                 line += " duplicate=1"
+            if refused and payload.get("discarded"):
+                line += " discarded=1"
+            if refused and payload.get("release"):
+                line += f" release={payload['release']}"
             self._log(line)
         if status != 200:
             self._json(status, payload)
