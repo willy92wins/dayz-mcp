@@ -231,6 +231,8 @@ def _sealed_root_state(root: "request_path_authority.SealedPathRoot") -> str | N
             os.lstat(path)
         except PermissionError:
             return "unreadable"
+        except FileNotFoundError:
+            return "missing"
         except (OSError, ValueError):
             if not present:
                 return "missing"

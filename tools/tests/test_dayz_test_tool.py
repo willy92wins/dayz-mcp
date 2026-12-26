@@ -5470,6 +5470,23 @@ class BadModAuthorityRemedyTest(unittest.IsolatedAsyncioTestCase):
                     ),
                 )
 
+    def test_a_source_that_disappears_before_lstat_is_not_there_any_more(self) -> None:
+        with patch.object(
+            dayz_test_tool.request_path_authority,
+            "_open_sealed_root",
+            side_effect=FileNotFoundError(2, "gone"),
+        ), patch.object(
+            dayz_test_tool.os.path, "lexists", return_value=True
+        ), patch.object(
+            dayz_test_tool.os, "lstat", side_effect=FileNotFoundError(2, "gone")
+        ):
+            self.assertEqual(
+                self._remedy(),
+                self._expected(
+                    self.sealed.default_source.path, "is not there any more"
+                ),
+            )
+
     def test_another_mod_root_made_again_is_named(self) -> None:
         shutil.rmtree(self.mods)
         os.makedirs(self.mods)
