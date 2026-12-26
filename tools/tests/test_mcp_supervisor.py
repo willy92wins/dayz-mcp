@@ -354,6 +354,17 @@ class RetirementTest(SupervisorTestBase):
         self.assertEqual(killed, [9999])
         self.assertTrue(any("killing tree" in line for line in self.logs))
 
+    def test_a_thread_that_cannot_start_raises_what_a_refused_process_does(self) -> None:
+        import dayz_mcp.mcp_supervisor as module
+        from unittest.mock import patch
+
+        for refusal in (RuntimeError("can't start new thread"), MemoryError()):
+            thread = threading.Thread(target=lambda: None)
+            with self.subTest(refusal=refusal), patch.object(thread, "start", side_effect=refusal):
+                with self.assertRaises(OSError) as raised:
+                    module._start_thread(thread)
+                self.assertEqual(raised.exception.errno, errno.EAGAIN)
+
     def test_a_worker_is_ended_when_the_system_refuses_every_thread(self) -> None:
         # On Windows, reading what taskkill says took two threads. Refused, they ended
         # the supervisor and left the worker running.
@@ -653,6 +664,23 @@ class WorkerDeathTest(SupervisorTestBase):
             result_text(message), {"error": "worker_start_failed", "os_error": errno.EAGAIN}
         )
         self.assertEqual(len(self.workers), 1)
+        self.supervisor.handle_host_line(self._call(8))
+        self.assertEqual(len(self.workers), 2)
+        self.workers[1].wait_for_sent(lambda m: m.get("id") == 8)
+
+    def test_a_reload_whose_worker_gets_no_memory_says_so_too(self) -> None:
+        # subprocess.Popen takes the buffers of the pipes before it creates the process.
+        from unittest.mock import patch
+
+        self.start()
+        self.handshake()
+        with patch.object(self.supervisor, "_spawn", side_effect=MemoryError):
+            self.supervisor.handle_host_line(reload_call(7))
+            message = self.host.wait_for(lambda m: m.get("id") == 7)
+            _wait_for_the_reload_to_end()
+        self.assertEqual(
+            result_text(message), {"error": "worker_start_failed", "os_error": errno.ENOMEM}
+        )
         self.supervisor.handle_host_line(self._call(8))
         self.assertEqual(len(self.workers), 2)
         self.workers[1].wait_for_sent(lambda m: m.get("id") == 8)
@@ -1108,6 +1136,21 @@ class IdleRetirementTest(SupervisorTestBase):
             self.supervisor.handle_host_line(self._call(9))
         self.assertEqual(result_text(self.host.wait_for(lambda m: m.get("id") == 9))["error"], "worker_died")
         self.assertEqual(len(self.workers), 1)
+        self.supervisor.handle_host_line(self._call(10))
+        self.assertEqual(len(self.workers), 2)
+        self.workers[1].wait_for_sent(lambda m: m.get("id") == 10)
+
+    def test_a_worker_that_gets_no_memory_is_one_that_cannot_start(self) -> None:
+        # The buffers of its pipes raise MemoryError, and that ended the supervisor too.
+        from unittest.mock import patch
+
+        self.start()
+        self._handshake()
+        self.ahead_s += 60.0
+        self.assertTrue(self.supervisor.park_if_idle())
+        with patch.object(self.supervisor, "_spawn", side_effect=MemoryError):
+            self.supervisor.handle_host_line(self._call(9))
+        self.assertEqual(result_text(self.host.wait_for(lambda m: m.get("id") == 9))["error"], "worker_died")
         self.supervisor.handle_host_line(self._call(10))
         self.assertEqual(len(self.workers), 2)
         self.workers[1].wait_for_sent(lambda m: m.get("id") == 10)
