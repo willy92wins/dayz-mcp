@@ -257,9 +257,9 @@ class ResultTokenTest(_ReplyHttpCase):
 
     def test_a_string_spelled_with_escapes_is_not_a_lost_value(self) -> None:
         command_id = self.delivered()
-        # The old placeholder text, written with unicode escapes, next to a real
-        # token: the escaped string must arrive unchanged and only the token is
-        # lost.
+        # A string of the reply is never taken for a lost number, however it is
+        # spelled: this one, in unicode escapes, stands next to a real token and
+        # must arrive unchanged.
         raw = (
             '{"id": %d, "ok": 1, "note": "\\u0000\\u006e\\u0000", '
             '"telemetry": {"speedo": nan}}'
