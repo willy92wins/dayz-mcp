@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
+
+from mcp.server.fastmcp.exceptions import ToolError
 
 from tests._addon_paths import addon_root
 from dayz_mcp import loopback, server
@@ -43,6 +48,70 @@ def _content_json(content: object) -> dict:
     if not isinstance(parsed, dict):
         raise AssertionError("expected dict")
     return parsed
+
+
+_WRAPPER = f"Error executing tool {COMMAND}: "
+
+
+def _error_message(exc: BaseException) -> str:
+    text = str(exc)
+    return text[len(_WRAPPER) :] if text.startswith(_WRAPPER) else text
+
+
+def _braced_block(source: str, open_brace: int) -> tuple[str, int]:
+    depth = 0
+    for index in range(open_brace, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[open_brace + 1 : index], index + 1
+    raise AssertionError("unterminated block")
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class _ClockTime:
+    def __init__(self, clock: _FakeClock) -> None:
+        self._clock = clock
+
+    def monotonic(self) -> float:
+        return self._clock.monotonic()
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
+
+
+class _ClockAsyncio:
+    def __init__(self, clock: _FakeClock) -> None:
+        self._clock = clock
+
+    async def sleep(self, seconds: float) -> None:
+        await self._clock.sleep(seconds)
+
+    def __getattr__(self, name: str):
+        return getattr(asyncio, name)
+
+
+@contextlib.contextmanager
+def _fake_clock(clock: _FakeClock):
+    with (
+        patch.object(server, "time", _ClockTime(clock)),
+        patch.object(server, "asyncio", _ClockAsyncio(clock)),
+    ):
+        yield
 
 
 class PlayerTeleportIngressTest(unittest.TestCase):
@@ -124,6 +193,56 @@ class PlayerTeleportEnforceContractTest(unittest.TestCase):
             body.index('result.error = "occupant_client_seated"'),
             set_transform,
         )
+
+
+class PlayerTeleportClimbRefusalSourceTest(unittest.TestCase):
+    """A player on foot who is climbing is refused instead of moved."""
+
+    def _branches(self) -> tuple[str, str, str, str]:
+        body = _method_body(
+            BRIDGE_PATH.read_text(encoding="utf-8"),
+            "protected bool DispatchPlayerTeleport(",
+        )
+        vehicle_open = body.index("{", body.index("if (veh)"))
+        vehicle, after_vehicle = _braced_block(body, vehicle_open)
+        seated_head = body.index("else if (player.IsInTransport())", after_vehicle)
+        seated, after_seated = _braced_block(body, body.index("{", seated_head))
+        foot_head = body.index("else", after_seated)
+        foot, _foot_end = _braced_block(body, body.index("{", foot_head))
+        return vehicle, seated, foot, body
+
+    def test_on_foot_branch_refuses_a_climb_before_moving(self) -> None:
+        _vehicle, _seated, foot, body = self._branches()
+        guard = foot.index("DayZPlayerConstants.COMMANDID_CLIMB")
+        self.assertIn("player.GetCurrentCommandID()", foot[:guard])
+        ok_false = foot.index("result.ok = false", guard)
+        code = foot.index('result.error = "player_climbing"', ok_false)
+        reply = foot.index("return true", code)
+        move = foot.index("player.SetPosition(position)", reply)
+        self.assertLess(guard, ok_false)
+        self.assertLess(code, move)
+        self.assertEqual(body.count("player.SetPosition(position)"), 1)
+        self.assertEqual(body.count("player_climbing"), 1)
+
+    def test_seated_and_vehicle_branches_carry_no_player_climbing(self) -> None:
+        vehicle, seated, _foot, _body = self._branches()
+        for name, branch in (("vehicle", vehicle), ("seated", seated)):
+            with self.subTest(branch=name):
+                self.assertNotIn("player_climbing", branch)
+                self.assertNotIn("COMMANDID_CLIMB", branch)
+
+
+class PlayerTeleportClimbWordingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_description_says_a_climbing_player_is_moved_when_the_climb_ends(self) -> None:
+        app, _runtime = server.build_app(
+            server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
+        )
+        tools = {tool.name: tool for tool in await app.list_tools()}
+        text = tools[COMMAND].description or ""
+        self.assertIn("climbing", text)
+        self.assertIn("vaulting", text)
+        self.assertIn("player_climbing", text)
+        self.assertIn("nobody was moved", text)
 
 
 class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
@@ -417,6 +536,167 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
                 },
             )
         self.assertEqual([item.args[0] for item in call.await_args_list], [COMMAND])
+
+
+class PlayerTeleportClimbRetryTest(unittest.IsolatedAsyncioTestCase):
+    """fb-20261222-232808-9006: a climb undoes the teleport, so the tool asks again."""
+
+    async def _build(self, client_status: dict | None = None):
+        app, runtime = server.build_app(
+            server.ServerConfig(key="test-key", port=0, log_sink=lambda _message: None)
+        )
+        payload = DEAD_CLIENT if client_status is None else client_status
+        runtime.bridge_status_payload = AsyncMock(return_value=payload)
+        return app, runtime
+
+    @staticmethod
+    def _always_climbing(*_args, **_kwargs):
+        raise ToolError("player_climbing")
+
+    async def _call(self, app, clock: _FakeClock, **overrides):
+        arguments: dict = {
+            "uid": "player-1",
+            "pos": [7500.0, 0.0, 7500.0],
+            "skip_clearance_check": True,
+            "timeout_s": 2.0,
+        }
+        arguments.update(overrides)
+        with _fake_clock(clock):
+            return await app.call_tool(COMMAND, arguments)
+
+    async def test_one_refusal_then_ok_asks_twice_with_the_same_arguments(self) -> None:
+        app, runtime = await self._build()
+        clock = _FakeClock()
+        answer = {"ok": 1, "pos_real": [7500.0, 10.0, 7500.0]}
+        with patch.object(
+            runtime,
+            "call_bridge",
+            new=AsyncMock(side_effect=[ToolError("player_climbing"), answer]),
+        ) as call:
+            result = _content_json(await self._call(app, clock))
+        self.assertEqual(result, answer)
+        self.assertEqual(call.await_count, 2)
+        first, second = call.await_args_list
+        expected = (COMMAND, {"uid": "player-1", "pos": [7500.0, 0.0, 7500.0]}, "server", 2.0)
+        self.assertEqual(first.args, expected)
+        self.assertEqual(second.args, first.args)
+        self.assertEqual(clock.sleeps, [0.25])
+        self.assertEqual(clock.now, 0.25)
+
+    async def test_two_refusals_then_ok_asks_three_times(self) -> None:
+        app, runtime = await self._build()
+        clock = _FakeClock()
+        answer = {"ok": 1, "pos_real": [7500.0, 10.0, 7500.0]}
+        with patch.object(
+            runtime,
+            "call_bridge",
+            new=AsyncMock(
+                side_effect=[
+                    ToolError("player_climbing"),
+                    ToolError("player_climbing"),
+                    answer,
+                ]
+            ),
+        ) as call:
+            result = _content_json(await self._call(app, clock))
+        self.assertEqual(result, answer)
+        self.assertEqual(call.await_count, 3)
+        self.assertEqual(clock.sleeps, [0.25, 0.25])
+        self.assertEqual(clock.now, 0.5)
+
+    async def test_always_climbing_fails_at_the_window(self) -> None:
+        app, runtime = await self._build()
+        clock = _FakeClock()
+        with patch.object(
+            runtime, "call_bridge", new=AsyncMock(side_effect=self._always_climbing)
+        ) as call:
+            with self.assertRaises(ToolError) as caught:
+                await self._call(app, clock, timeout_s=15.0)
+        self.assertEqual(call.await_count, 13)
+        self.assertEqual(clock.sleeps, [0.25] * 12)
+        self.assertEqual(clock.now, 3.0)
+        text = _error_message(caught.exception)
+        self.assertTrue(text.startswith("player_climbing; "), text)
+        self.assertIn("nobody was moved", text)
+        self.assertIn("repeat the call", text)
+
+    async def test_a_shorter_timeout_s_bounds_the_wait(self) -> None:
+        for timeout_s, expected_asks, expected_now in ((1.0, 5, 1.0), (0.6, 4, 0.6)):
+            with self.subTest(timeout_s=timeout_s):
+                app, runtime = await self._build()
+                clock = _FakeClock()
+                with patch.object(
+                    runtime,
+                    "call_bridge",
+                    new=AsyncMock(side_effect=self._always_climbing),
+                ) as call:
+                    with self.assertRaises(ToolError) as caught:
+                        await self._call(app, clock, timeout_s=timeout_s)
+                self.assertEqual(call.await_count, expected_asks)
+                self.assertEqual(clock.now, expected_now)
+                self.assertLessEqual(clock.now, timeout_s)
+                self.assertEqual(sum(clock.sleeps), expected_now)
+                self.assertTrue(_error_message(caught.exception).startswith("player_climbing; "))
+
+    async def test_other_failures_are_asked_once_and_keep_their_error(self) -> None:
+        cases: tuple[BaseException, ...] = (
+            ToolError("no_player"),
+            ToolError("timeout waiting for player_teleport id=7; server has not polled"),
+            asyncio.CancelledError(),
+        )
+        for raised in cases:
+            with self.subTest(raised=repr(raised)):
+                app, runtime = await self._build()
+                clock = _FakeClock()
+                with patch.object(
+                    runtime, "call_bridge", new=AsyncMock(side_effect=raised)
+                ) as call:
+                    with self.assertRaises(type(raised)) as caught:
+                        await self._call(app, clock)
+                self.assertEqual(call.await_count, 1)
+                self.assertEqual(clock.sleeps, [])
+                if isinstance(raised, ToolError):
+                    self.assertEqual(_error_message(caught.exception), str(raised))
+
+    async def test_a_second_ask_refused_for_another_reason_gives_that_reason(self) -> None:
+        app, runtime = await self._build()
+        clock = _FakeClock()
+        with patch.object(
+            runtime,
+            "call_bridge",
+            new=AsyncMock(
+                side_effect=[ToolError("player_climbing"), ToolError("no_player")]
+            ),
+        ) as call:
+            with self.assertRaises(ToolError) as caught:
+                await self._call(app, clock)
+        self.assertEqual(call.await_count, 2)
+        self.assertEqual(clock.sleeps, [0.25])
+        self.assertEqual(_error_message(caught.exception), "no_player")
+
+    async def test_seat_and_clearance_checks_are_not_repeated(self) -> None:
+        app, runtime = await self._build(LIVE_CLIENT)
+        clock = _FakeClock()
+        responses = [
+            ON_FOOT,
+            {"ok": 1, "y": 10.0},
+            {"ok": 1, "raycast": {"hit": True, "pos": [7500.0, 10.02, 7500.0]}},
+            ToolError("player_climbing"),
+            {"ok": 1, "pos_real": [7500.0, 10.0, 7500.0]},
+        ]
+        with patch.object(
+            runtime, "call_bridge", new=AsyncMock(side_effect=responses)
+        ) as call:
+            result = _content_json(
+                await self._call(app, clock, skip_clearance_check=False)
+            )
+        self.assertEqual(result["pos_real"], [7500.0, 10.0, 7500.0])
+        awaited = [item.args[0] for item in call.await_args_list]
+        self.assertEqual(
+            awaited,
+            ["vehicle_telemetry", "surface_query", "scene_raycast", COMMAND, COMMAND],
+        )
+        self.assertEqual(clock.sleeps, [0.25])
 
 
 class OccupantClientSeatedPredicateTest(unittest.TestCase):
