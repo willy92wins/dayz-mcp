@@ -1170,13 +1170,20 @@ class DesktopDoorHandshakeAndBudgetTest(unittest.TestCase):
     def test_terminate_tree_uses_the_named_timeout(self) -> None:
         process = SimpleNamespace(pid=4242, kill=mock.Mock())
         run = mock.Mock()
-        fake_subprocess = SimpleNamespace(run=run, SubprocessError=Exception)
+        fake_subprocess = SimpleNamespace(
+            run=run, DEVNULL=subprocess.DEVNULL, SubprocessError=Exception
+        )
         with mock.patch.object(
             mcp_supervisor, "sys", SimpleNamespace(platform="win32")
         ), mock.patch.object(mcp_supervisor, "subprocess", fake_subprocess):
             mcp_supervisor.terminate_tree(process, log=lambda _line: None)
         self.assertEqual(
             run.call_args.kwargs["timeout"], mcp_supervisor.TERMINATE_TREE_TIMEOUT_S
+        )
+        # Inherited, what taskkill says would go down the host's own pipe.
+        self.assertEqual(
+            (run.call_args.kwargs["stdout"], run.call_args.kwargs["stderr"]),
+            (subprocess.DEVNULL, subprocess.DEVNULL),
         )
         process.kill.assert_not_called()
 

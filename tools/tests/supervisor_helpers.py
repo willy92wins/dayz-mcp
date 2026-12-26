@@ -11,6 +11,33 @@ from dayz_mcp.mcp_supervisor import RELOAD_TOOL_NAME
 DEADLINE_S = 5.0
 
 
+def _wait_for_the_reload_to_end() -> None:
+    """Its answer goes out a little before the end."""
+    for thread in threading.enumerate():
+        if thread.name == "dayz-mcp-recycle":
+            thread.join(DEADLINE_S)
+
+
+class _RefusingThreading:
+    """threading as mcp_supervisor sees it, where the thread of that name cannot start."""
+
+    def __init__(self, refused: str) -> None:
+        self._refused = refused
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(threading, name)
+
+    def Thread(self, *, target, args=(), daemon=None, name=None) -> threading.Thread:  # noqa: N802
+        thread = threading.Thread(target=target, args=args, daemon=daemon, name=name)
+        if name == self._refused:
+
+            def refuse() -> None:
+                raise RuntimeError("can't start new thread")
+
+            thread.start = refuse  # type: ignore[method-assign]
+        return thread
+
+
 class _BlockingLines:
     """A stdout the pump can readline() on, fed by the test thread."""
 
