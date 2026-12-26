@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import queue
 import subprocess
 import sys
@@ -1183,7 +1184,8 @@ class IdleRetirementTest(SupervisorTestBase):
 
         self.supervisor._spawn = second_spawn_works  # type: ignore[method-assign]
         self.supervisor.handle_host_line(reload_call(10))
-        self.assertEqual(result_text(self.host.wait_for(lambda m: m.get("id") == 10))["status"], "recycled")
+        answer = result_text(self.host.wait_for(lambda m: m.get("id") == 10))
+        self.assertEqual((answer["status"], answer["generation"]), ("recycled", 2))
         self.supervisor.handle_host_line(self._call(11))
         self.workers[1].wait_for_sent(lambda m: m.get("id") == 11)
         self.assertEqual(len(self.workers), 2)
@@ -1601,15 +1603,67 @@ class ModernSessionTest(SupervisorTestBase):
         self._call(2)
         self._served_by(self.workers[1], 2)
 
-    def test_server_reload_of_a_parked_session_renews_it(self) -> None:
+    def test_server_reload_of_a_parked_session_starts_one_worker(self) -> None:
+        # The one that the call itself wakes serves the sources on disk now.
         self._discover()
         self._park()
-        self.assertEqual(result_text(self._reload_answer(1))["status"], "recycled")
-        self._call(2)
-        self._served_by(self.workers[-1], 2)
+
+        def spawn() -> FakeWorker:
+            self.ahead_s += 3.0
+            return self._spawn()
+
+        self.supervisor._spawn = spawn  # type: ignore[method-assign]
+        payload = result_text(self._reload_answer(1))
+        self.assertGreaterEqual(payload.pop("elapsed_s"), 3.0)
         self.assertEqual(
-            [w.pid for w in self.workers if not w.stdin_closed.is_set()], [self.workers[-1].pid]
+            payload,
+            {"status": "recycled", "generation": 2, "launcher_pid": self.workers[1].pid,
+             "supervisor_pid": os.getpid(), "lease_heartbeat": "no_lease"},
         )
+        self._assert_asked_as_the_host(self.workers[1])
+        self._call(2)
+        self._served_by(self.workers[1], 2)
+        self.assertEqual(len(self.workers), 2)
+
+    def test_a_request_in_a_version_the_worker_refuses_changes_nothing_here(self) -> None:
+        # Kept as the session's, that version would bring no new worker up. A reload in it
+        # retired a healthy worker, and then had nothing to replace it with.
+        first = self._discover()
+        for ident, version in enumerate(("2027-01-01", None), start=1):
+            with self.subTest(version=version):
+                self.supervisor.handle_host_line(
+                    _reload(ident, {**_MODERN_META, _VERSION_KEY: version})
+                )
+                first.wait_for_sent(lambda m: m.get("id") == ident)
+                first.answer_error(ident, {"code": -32022, "message": "Unsupported protocol version"})
+                answer = self.host.wait_for(lambda m: m.get("id") == ident)
+                self.assertEqual(answer["error"]["code"], -32022)
+        self.assertFalse(first.stdin_closed.is_set())
+        self._park()
+        self._call(3)
+        self._served_by(self.workers[1], 3)
+        self._assert_asked_as_the_host(self.workers[1])
+
+    def test_the_wait_for_a_new_worker_counts_from_before_it_is_asked(self) -> None:
+        # A test that moves the clock does so as soon as the worker has the request: set
+        # after that, the deadline would move with it.
+        self._discover()
+        self.auto_answer = False
+
+        def spawn() -> FakeWorker:
+            worker = self._spawn()
+            record = worker.record
+
+            def take_40_s(raw: bytes) -> None:
+                self.ahead_s += 40.0
+                record(raw)
+
+            worker.record = take_40_s  # type: ignore[method-assign]
+            return worker
+
+        self.supervisor._spawn = spawn  # type: ignore[method-assign]
+        self.supervisor._replay_timeout_s = 15.0
+        self.assertEqual(result_text(self._reload_answer(1))["error"], "initialize_replay_failed")
 
     def test_a_call_in_flight_holds_the_retirement_and_the_reload(self) -> None:
         worker = self._discover()
@@ -1678,11 +1732,15 @@ class ModernSessionTest(SupervisorTestBase):
         self.handshake()
         self.host.wait_for(lambda m: m.get("id") == 1)
         self._park()
-        self.supervisor.handle_host_line(reload_call(2))
-        self.assertNotIn("resultType", self.host.wait_for(lambda m: m.get("id") == 2)["result"])
-        for worker in self.workers[1:]:
+        # The first reload finds the worker retired, and the second one finds it running.
+        for ident in (2, 3):
+            self.supervisor.handle_host_line(reload_call(ident))
+            answer = self.host.wait_for(lambda m: m.get("id") == ident)
+            self.assertNotIn("resultType", answer["result"])
+            self.assertEqual(result_text(answer)["status"], "recycled")
+            self.assertEqual(len(self.workers), ident)
             self.assertEqual(
-                [(m.get("id"), m.get("method")) for m in worker.sent][:2],
+                [(m.get("id"), m.get("method")) for m in self.workers[-1].sent][:2],
                 [(REPLAY_ID, "initialize"), (None, "notifications/initialized")],
             )
         self.host.wait_for(lambda m: m.get("method") == "notifications/tools/list_changed")
@@ -2226,7 +2284,7 @@ class ModernWorkerProcessTest(unittest.TestCase):
         )
         supervisor.start_worker()
 
-        def answer(ident: int) -> dict:
+        def answer(ident: object) -> dict:
             return host.wait_for(lambda m: m.get("id") == ident, timeout=60.0)
 
         def ask(ident: int, method: str, **params: object) -> dict:
@@ -2240,6 +2298,9 @@ class ModernWorkerProcessTest(unittest.TestCase):
         first = who(2)
         # Refused at once: a listen stream would hold the worker for as long as it is open.
         self.assertIn("error", ask(3, "subscriptions/listen", notifications={}))
+        # Also refused, and the next worker must not be asked in that version.
+        supervisor.handle_host_line(_reload("newer", {**_MODERN_META, _VERSION_KEY: "2027-01-01"}))
+        self.assertEqual(answer("newer")["error"]["code"], -32022)
         ahead[0] += 300.0
         self.assertTrue(supervisor.park_if_idle())
         self.assertEqual(spawned[0].poll(), 0, "it ends by itself when its stdin closes")
@@ -2268,7 +2329,7 @@ class ModernWorkerProcessTest(unittest.TestCase):
         self.assertEqual(
             [first["client"], second["client"], third["client"]], ["claude-code"] * 3
         )
-        self.assertEqual([m["id"] for m in host.messages()], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual([m["id"] for m in host.messages()], [1, 2, 3, "newer", 4, 5, 6, 7])
 
 
 if __name__ == "__main__":
