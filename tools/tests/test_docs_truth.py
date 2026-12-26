@@ -1346,6 +1346,12 @@ class GuideNameReferencesDocsTest(unittest.TestCase):
         ("docs/VEHICLE_TESTING.md", "MCPClientBridge.c:3519-3525"):
             ("test_vehicle_testing_doc.py",
              "test_cited_release_lines_match_the_bridge"),
+        ("docs/RELEASE.md", "tools/pack-addon.ps1:2-10"):
+            ("test_pack_addon_staging.py",
+             "test_fb_63c9_r2_runbooks_pack_from_git"),
+        ("docs/RELEASE.md", "tools/pack-addon.ps1:649-649"):
+            ("test_pack_addon_staging.py",
+             "test_fb_63c9_r2_runbooks_pack_from_git"),
     }
 
     @staticmethod
@@ -1375,10 +1381,20 @@ class GuideNameReferencesDocsTest(unittest.TestCase):
         hits = by_name.get(cited, [])
         return hits[0] if hits else None
 
+    @classmethod
+    def _pinned_anchors(cls, rel: str) -> set[tuple[str, str]]:
+        anchors: set[tuple[str, str]] = set()
+        for guide, cite in cls.PINNED_LINE_CITES:
+            path, _, lines = cite.rpartition(":")
+            if guide == rel and path and lines:
+                anchors.add((path, "#L" + lines.replace("-", "-L")))
+        return anchors
+
     def test_guides_cite_repo_files_without_line_numbers(self) -> None:
         by_name = self._repo_files_by_name()
         offenders: list[str] = []
         for rel in self.GUIDES:
+            pinned_anchors = self._pinned_anchors(rel)
             for lineno, line in enumerate(_doc(rel).splitlines(), 1):
                 for m in self.LINE_CITE.finditer(line):
                     resolved = self._resolve(m.group(1), by_name)
@@ -1393,6 +1409,13 @@ class GuideNameReferencesDocsTest(unittest.TestCase):
                 for m in self.LOOSE_LINE_CITE.finditer(line):
                     offenders.append(f"{rel}:{lineno}: loose cite {m.group(0)}")
                 for m in self.LINE_ANCHOR.finditer(line):
+                    prefix = re.search(r"[A-Za-z0-9_./\\-]+$", line[:m.start()])
+                    target = os.path.normpath(
+                        os.path.join(os.path.dirname(rel),
+                                     prefix.group(0) if prefix else "")
+                    ).replace("\\", "/")
+                    if (target, m.group(0)) in pinned_anchors:
+                        continue
                     offenders.append(f"{rel}:{lineno}: line anchor {m.group(0)}")
         self.assertEqual(
             offenders, [],
@@ -1503,6 +1526,26 @@ class GuideNameReferencesDocsTest(unittest.TestCase):
         ):
             with self.subTest(cite=cite):
                 self.assertIsNotNone(self.LINE_CITE.search(cite))
+
+    def test_unpinned_line_anchors_are_offenders(self) -> None:
+        cases = (
+            ("docs/RELEASE.md",
+             "([pack-addon.ps1](../tools/pack-addon.ps1#L3-L10))",
+             "#L3-L10"),
+            ("docs/LIMITS.md",
+             "([pack-addon.ps1](../tools/pack-addon.ps1#L2-L10))",
+             "#L2-L10"),
+        )
+        for rel, line, anchor in cases:
+            with self.subTest(rel=rel, anchor=anchor):
+                with mock.patch.object(
+                    sys.modules[__name__], "_doc",
+                    side_effect=lambda name, _rel=rel, _line=line:
+                        _line if name == _rel else "",
+                ):
+                    with self.assertRaises(AssertionError) as caught:
+                        self.test_guides_cite_repo_files_without_line_numbers()
+                self.assertIn(f"line anchor {anchor}", str(caught.exception))
 
 
 if __name__ == "__main__":
