@@ -3570,7 +3570,7 @@ class ClientRuntime:
                     snapshot = None
                 except ToolError as error:
                     # That request finds out for itself, unless this error left
-                    # it too little time. Then wait_for reports this one.
+                    # it too little time. Then wait_for asks the daemon again.
                     snapshot, status_error = None, error
                 except Exception:
                     snapshot = None
@@ -6982,9 +6982,10 @@ async def execute_wait_for(
         precheck. Its next request then reads ``daemon_unavailable``, autospawn
         disabled or ``daemon_response_ambiguous``, as with a daemon that is
         gone, so the text does not decide. The daemon has to be there: its port
-        is open. A probe that had a second of its own to answer may be hung,
-        so it also has to answer a /status now; if it does not, the answer is
-        ambiguous. If it does, only the wait's time ran out.
+        is open. In doubt it also has to answer a /status now. There is doubt
+        when the probe had a second of its own, because the daemon may be hung,
+        and when that precheck failed for another reason than time. If the
+        daemon answers, only the wait's time ran out.
         """
         # With wait left, only the probe's own budget ended. The margin is for
         # a clock that still shows a few ms after the socket used them up.
@@ -6994,17 +6995,20 @@ async def execute_wait_for(
             or not await asyncio.to_thread(runtime.daemon_port_open)
         ):
             return False
-        # The /status of call_bridge failed and left this request too little time.
-        if error.__cause__ is not None:
-            raise error.__cause__
         # The precheck of call_bridge belongs to the probe: what counts is the
         # budget the probe started with, not what its /status left behind.
-        if probe_budget_s < LIVENESS_STATUS_TIMEOUT_S:
+        precheck_error = error.__cause__
+        if precheck_error is None and probe_budget_s < LIVENESS_STATUS_TIMEOUT_S:
             return True
+        # With the 5 s of any other request, not the 1 s of a liveness probe:
+        # this answer decides the result, and a daemon that is only short of
+        # CPU has needed 2 s to give it.
         try:
-            await runtime.bridge_status_payload(timeout_s=LIVENESS_STATUS_TIMEOUT_S)
+            await runtime.bridge_status_payload()
         except _CallOutOfTime:
-            raise ToolError("daemon_response_ambiguous") from None
+            raise (
+                precheck_error or ToolError("daemon_response_ambiguous")
+            ) from None
         except ToolError:
             raise
         except Exception:

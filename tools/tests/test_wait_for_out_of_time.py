@@ -589,27 +589,32 @@ class WaitForOutOfTimeTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_unanswered_enqueue_with_time_and_a_daemon_that_answers_status(self) -> None:
         # /enqueue had 1.5 s and got no answer. A hung daemon does the same, so
-        # this one is only slow because it answers the /status that follows.
-        for condition in _CONDITIONS:
-            with self.subTest(condition=condition):
-                daemon = self._new_daemon(condition)
-                daemon.costs["/enqueue"] = lambda now: 60.0 if now >= 2.5 else 0.0
-                outcome, clock, _, _ = await self._execute(
-                    daemon,
-                    condition=condition,
-                    timeout_s=4.0,
-                    poll_interval_s=2.5,
-                    on_timeout="return",
-                )
-                self._assert_normal_timeout(
-                    outcome,
-                    condition=condition,
-                    on_timeout="return",
-                    probes=2,
-                    clock=clock,
-                    deadline=4.0,
-                    observed=_expected_observed(condition),
-                )
+        # this one is only slow because it answers the /status that follows. A
+        # daemon short of CPU can need 2 s for that.
+        for status_takes in (0.0, 2.0):
+            for condition in _CONDITIONS:
+                with self.subTest(status_takes=status_takes, condition=condition):
+                    daemon = self._new_daemon(condition)
+                    daemon.costs["/enqueue"] = lambda now: 60.0 if now >= 2.5 else 0.0
+                    daemon.costs["/status"] = (
+                        lambda now, takes=status_takes: takes if now >= 4.0 else 0.0
+                    )
+                    outcome, clock, _, _ = await self._execute(
+                        daemon,
+                        condition=condition,
+                        timeout_s=4.0,
+                        poll_interval_s=2.5,
+                        on_timeout="return",
+                    )
+                    self._assert_normal_timeout(
+                        outcome,
+                        condition=condition,
+                        on_timeout="return",
+                        probes=2,
+                        clock=clock,
+                        deadline=4.0 + status_takes,
+                        observed=_expected_observed(condition),
+                    )
 
     def test_the_port_is_open_while_a_process_listens_on_it(self) -> None:
         # The real list of sockets, with a listener that never accepts.
@@ -774,7 +779,7 @@ class WaitForOutOfTimeTest(unittest.IsolatedAsyncioTestCase):
     async def test_hung_daemon_keeps_daemon_response_ambiguous(self) -> None:
         # Hung from the start, and hung only from the last probe. Its port is
         # open and it takes the connections, but /enqueue had more than a
-        # second and the /status sent after it gets no answer either.
+        # second and the /status sent after it gets no answer in 5 s either.
         variants = (
             ("from the first probe", 0.0, 2.5, 0.5),
             ("only from the last probe", 1.0, 4.0, 1.5),
@@ -788,13 +793,14 @@ class WaitForOutOfTimeTest(unittest.IsolatedAsyncioTestCase):
                         if now >= hung_from
                         else "alive"
                     )
-                    outcome, _, _, _ = await self._execute(
+                    outcome, clock, _, _ = await self._execute(
                         daemon,
                         condition=condition,
                         timeout_s=timeout_s,
                         poll_interval_s=poll_interval_s,
                     )
                     self._assert_exact_error(outcome, _DAEMON_RESPONSE_AMBIGUOUS)
+                    self.assertLessEqual(clock.now, timeout_s + 5.0)
 
     async def test_hung_daemon_whose_probe_budget_went_to_its_status(self) -> None:
         # The last probe starts with a full second or more, but its /status
@@ -1046,9 +1052,83 @@ class WaitForOutOfTimeTest(unittest.IsolatedAsyncioTestCase):
                         kind, text = outcome
                         self.assertEqual(kind, "error", text)
                         self.assertIn(expected, str(text))
-                        last = daemon.requests[-1]
-                        self.assertEqual(last["path"], "/enqueue")
-                        self.assertAlmostEqual(last["left"], 0.005)
+                        enqueued = [
+                            request["left"]
+                            for request in daemon.requests
+                            if request["path"] == "/enqueue"
+                        ]
+                        self.assertAlmostEqual(enqueued[-1], 0.005)
+
+    async def test_status_precheck_that_fails_once_is_not_the_error(self) -> None:
+        # That /status fails and nothing is left for /enqueue. The wait asks the
+        # daemon again: when it answers, only the time ran out. When it does
+        # not, the first error stays.
+        unverified = (
+            "raise",
+            0.0,
+            "daemon_identity_unverified",
+            "pre_request",
+            0,
+            ConnectionError("daemon_identity_unverified"),
+        )
+        failures = {
+            # The daemon passes the check when it is repeated, and then the
+            # time of its answer ends. This is what a busy PC does.
+            "reaccreditation_stage=replay_response": (
+                unverified,
+                (
+                    "raise",
+                    0.05,
+                    "daemon_transport_failure",
+                    "post_request",
+                    1,
+                    TimeoutError("timed out"),
+                ),
+            ),
+            "reaccreditation_stage=replay_deadline": (
+                (unverified[0], 0.05, *unverified[2:]),
+            ),
+            "stale_client_credential_refresh_failed": (
+                ("respond", 0.05, 401, {"error": "unauthorized"}),
+            ),
+        }
+        for expected, script in failures.items():
+            for answers in (True, False):
+                for condition in _CONDITIONS:
+                    with self.subTest(
+                        failure=expected, answers=answers, condition=condition
+                    ):
+                        daemon = self._new_daemon(condition)
+                        pending = list(script)
+                        daemon.hook = lambda _daemon, path, now, _left, pending=pending: (
+                            pending.pop(0)
+                            if path == "/status" and now >= 1.0 and pending
+                            else None
+                        )
+                        daemon.state_at = lambda now, answers=answers: (
+                            "alive" if answers or now < 1.05 else "hung"
+                        )
+                        outcome, clock, _, _ = await self._execute(
+                            daemon,
+                            condition=condition,
+                            timeout_s=1.05,
+                            poll_interval_s=0.5,
+                        )
+                        self.assertEqual(pending, [])
+                        if answers:
+                            self._assert_normal_timeout(
+                                outcome,
+                                condition=condition,
+                                on_timeout="error",
+                                probes=3,
+                                clock=clock,
+                                deadline=1.05,
+                                observed=_expected_observed(condition),
+                            )
+                        else:
+                            kind, text = outcome
+                            self.assertEqual(kind, "error", text)
+                            self.assertIn(expected, str(text))
 
     async def test_daemon_that_dies_during_the_status_precheck_keeps_its_error(
         self,
