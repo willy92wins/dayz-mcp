@@ -12,7 +12,7 @@ Verified on DayZ 1.30.164484: `dayz_test_run` starts the server and the client w
 
 ### Removed (breaking)
 
-A client sees 105 tools where 1.6 had 123: 26 are gone and 8 are new. No aliases or shims; the homonymous bridge commands are unchanged protocol.
+A client sees 105 tools (the server's 104 and `server_reload`, which the supervisor adds) where 1.6 had 123: 26 are gone and 8 are new. No aliases or shims; the homonymous bridge commands are unchanged protocol.
 
 - `lease_acquire`: use `session_acquire_wait`.
 - `camera_set_focus`: use `camera_set` with its five focus fields (it still sends the `camera_set_focus` bridge command).
