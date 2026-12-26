@@ -53,8 +53,10 @@ import importlib.util
 import os
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from tests._tiers import slow_test
 
 REPO = Path(
@@ -1315,6 +1317,192 @@ class WorkingCopyCleanSentenceDocsTest(unittest.TestCase):
         self.assertIn("`build_errors`", text)
         self.assertIn("`build_failed`", text)
         self.assertIn("when no build report block came", text)
+
+
+class GuideNameReferencesDocsTest(unittest.TestCase):
+    """The four 2.0 guides cite repo files by name, not by line number.
+
+    Line numbers move under active code; a symbol or a document heading does
+    not. The only line cites kept are those a test reads from the guide and
+    compares with the code, each listed with the test that watches it.
+    """
+
+    GUIDES = (
+        "tools/README-mcp.md",
+        "docs/VEHICLE_TESTING.md",
+        "docs/LIMITS.md",
+        "docs/RELEASE.md",
+    )
+    LINE_CITE = re.compile(
+        r"([A-Za-z0-9_./\\-]+\.(?:py|cpp|hpp|h|c|md|toml|ps1|json|ya?ml|txt)):(\d+(?:-\d+)?)"
+    )
+    LOOSE_LINE_CITE = re.compile(r"`:\d+(?:-\d+)?`")
+    LINE_ANCHOR = re.compile(r"#L\d+(?:-L\d+)?")
+    SYMBOL_REF = re.compile(
+        r"`([A-Za-z_][A-Za-z0-9_.]*)`\s+in\s+`([^`\n]+)`"
+    )
+    # (guide, citation) -> (test module, test method that watches it).
+    PINNED_LINE_CITES = {
+        ("docs/VEHICLE_TESTING.md", "MCPClientBridge.c:3519-3525"):
+            ("test_vehicle_testing_doc.py",
+             "test_cited_release_lines_match_the_bridge"),
+    }
+
+    @staticmethod
+    def _repo_files_by_name() -> dict[str, list[Path]]:
+        by_name: dict[str, list[Path]] = {}
+        for root, dirs, files in os.walk(REPO):
+            root_path = Path(root)
+            dirs[:] = sorted(
+                dirname for dirname in dirs
+                if not dirname.startswith(".venv")
+                and dirname not in {".git", "__pycache__", "node_modules"}
+                and not (root_path == REPO
+                         and dirname in {"reviews", "plans", "reports"})
+            )
+            for filename in sorted(files):
+                path = root_path / filename
+                if path.is_file():
+                    by_name.setdefault(filename, []).append(path)
+        return by_name
+
+    def _resolve(self, cited: str, by_name: dict[str, list[Path]]) -> Path | None:
+        for candidate in (REPO / cited, _TOOLS / cited):
+            if candidate.is_file():
+                return candidate
+        if "/" in cited or "\\" in cited:
+            return None
+        hits = by_name.get(cited, [])
+        return hits[0] if hits else None
+
+    def test_guides_cite_repo_files_without_line_numbers(self) -> None:
+        by_name = self._repo_files_by_name()
+        offenders: list[str] = []
+        for rel in self.GUIDES:
+            for lineno, line in enumerate(_doc(rel).splitlines(), 1):
+                for m in self.LINE_CITE.finditer(line):
+                    resolved = self._resolve(m.group(1), by_name)
+                    if resolved is None:
+                        continue  # vanilla script or artifact outside the repo
+                    if (rel, m.group(0)) in self.PINNED_LINE_CITES:
+                        continue
+                    offenders.append(
+                        f"{rel}:{lineno}: {m.group(0)} -> "
+                        f"{resolved.relative_to(REPO).as_posix()}"
+                    )
+                for m in self.LOOSE_LINE_CITE.finditer(line):
+                    offenders.append(f"{rel}:{lineno}: loose cite {m.group(0)}")
+                for m in self.LINE_ANCHOR.finditer(line):
+                    offenders.append(f"{rel}:{lineno}: line anchor {m.group(0)}")
+        self.assertEqual(
+            offenders, [],
+            "these guides still cite this repository's files by line number; "
+            "replace the number with the symbol or heading that holds it, or "
+            "list the citation in PINNED_LINE_CITES with the test that reads "
+            f"it: {offenders}",
+        )
+
+    def test_pinned_line_citations_are_present_and_watched(self) -> None:
+        for (rel, cite), (module, method) in self.PINNED_LINE_CITES.items():
+            with self.subTest(cite=cite):
+                self.assertIn(
+                    cite, _doc(rel),
+                    f"{rel} no longer carries the pinned citation {cite}; "
+                    "drop the entry from PINNED_LINE_CITES",
+                )
+                source = (REPO / "tools" / "tests" / module).read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn(
+                    f"def {method}(", source,
+                    f"{rel} pins {cite} to {module}::{method}, but that test "
+                    "does not exist",
+                )
+
+    def test_named_references_exist_in_their_files(self) -> None:
+        by_name = self._repo_files_by_name()
+        offenders: list[str] = []
+        checked = 0
+        for rel in self.GUIDES:
+            for m in self.SYMBOL_REF.finditer(_doc(rel)):
+                name, cited = m.group(1), m.group(2)
+                target = self._resolve(cited, by_name)
+                if target is None:
+                    continue  # prose, registry file or release artifact
+                checked += 1
+                body = target.read_text(encoding="utf-8", errors="replace")
+                whole = rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])"
+                if not re.search(whole, body):
+                    offenders.append(
+                        f"{rel}: `{name}` in `{cited}`: name not found in "
+                        f"{target.relative_to(REPO).as_posix()}"
+                    )
+        self.assertGreater(checked, 0, "no `Name` in `path` reference was found")
+        self.assertEqual(
+            offenders, [],
+            f"references name a symbol that is not in the cited file: {offenders}",
+        )
+
+    def test_repo_file_index_skips_archival_trees(self) -> None:
+        by_name = self._repo_files_by_name()
+        for hits in by_name.values():
+            for hit in hits:
+                top = hit.relative_to(REPO).parts[0]
+                self.assertNotIn(top, {"reviews", "plans", "reports"})
+
+    def test_repo_file_index_skips_virtualenvs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / "tools" / "core.py"
+            hidden = root / "tools" / ".venv-mcp" / "core.py"
+            (root / "tools").mkdir()
+            hidden.parent.mkdir()
+            live.write_text("", encoding="utf-8")
+            hidden.write_text("", encoding="utf-8")
+            with mock.patch.object(sys.modules[__name__], "REPO", root):
+                by_name = self._repo_files_by_name()
+        self.assertEqual(by_name.get("core.py"), [live])
+
+    def test_bare_name_resolves_to_live_source_not_backup(self) -> None:
+        by_name = self._repo_files_by_name()
+        self.assertEqual(
+            self._resolve("MCPBridge.c", by_name),
+            REPO / "addon" / "scripts" / "5_Mission" / "MCPBridge.c",
+        )
+
+    def test_named_reference_check_uses_live_source_not_backup(self) -> None:
+        for name, in_live in (
+            ("CaptureDriveProbeOwnership", False),
+            ("ApplySpawnLifetime", True),
+        ):
+            with self.subTest(name=name):
+                line = f"`{name}` in `MCPBridge.c`"
+                with mock.patch.object(
+                    sys.modules[__name__], "_doc", return_value=line
+                ):
+                    if in_live:
+                        self.test_named_references_exist_in_their_files()
+                    else:
+                        with self.assertRaises(AssertionError):
+                            self.test_named_references_exist_in_their_files()
+
+    def test_path_with_separator_does_not_fall_back_to_basename(self) -> None:
+        by_name = self._repo_files_by_name()
+        self.assertIsNone(self._resolve("tools/typo/core.py", by_name))
+
+    def test_named_reference_matches_whole_identifiers_only(self) -> None:
+        line = "`occupant_client` in `tools/dayz_mcp/occupant_seat.py`"
+        with mock.patch.object(sys.modules[__name__], "_doc", return_value=line):
+            with self.assertRaises(AssertionError):
+                self.test_named_references_exist_in_their_files()
+
+    def test_line_cite_recognizes_other_repo_source_extensions(self) -> None:
+        for cite in (
+            "addon/config.cpp:10",
+            "tools/tests/fixtures/fb_222d/addon_roots.h:3",
+        ):
+            with self.subTest(cite=cite):
+                self.assertIsNotNone(self.LINE_CITE.search(cite))
 
 
 if __name__ == "__main__":
