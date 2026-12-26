@@ -93,7 +93,7 @@ If the server verifies signatures (`verifySignatures = 2`, the default on retail
 
 Ask the person to restart the MCP client, because the newly registered server appears only after a restart. The tools answer only in the client that has been restarted: a session that was already open while `setup` ran does not have them.
 
-Run the read-only doctor from the venv's `Scripts` folder: `.\dayz-mcp.exe doctor --daemon-policy normal --json`. It exits 0 when clean or warning-only, 1 when a finding has severity `FAIL` (follow its `remedy` when it has one; the others name the file, the port or the process to look at), and 2 when no stable diagnosis could be produced. If you passed `--item` to `setup`, pass the same folder here (`--item "<folder>"`): without it, doctor looks for the Workshop subscription and reports `WORKSHOP_ITEM_MISSING`. The warning `KNOWLEDGE_PACK_MISSING` is a recommendation, not a step of the installation: see the end of this section.
+Run the read-only doctor from the venv's `Scripts` folder: `.\dayz-mcp.exe doctor --daemon-policy normal --json`. It exits 0 when clean or warning-only, 1 when a finding has severity `FAIL` (follow its `remedy` when it has one; the others name the file, the port or the process to look at), and 2 when no stable diagnosis could be produced. If you passed `--item` to `setup`, pass the same folder here (`--item "<folder>"`): without it, doctor looks for the Workshop subscription and reports `WORKSHOP_ITEM_MISSING`. If you passed `--instance <token>`, pass it here too: without it, doctor looks at the default installation. The warning `KNOWLEDGE_PACK_MISSING` is a recommendation, not a step of the installation: see the end of this section.
 
 If nobody can restart the client now, the check ends with doctor. Leave the rest written down for the person: which client to restart (the ones in `setup`'s `registered`, or the client you added by hand with `stdio_entry`) and the three calls to make in the new session:
 
@@ -135,9 +135,9 @@ Each version has its own venv (`%USERPROFILE%\dayz-mcp\venv-<version>`), so the 
    ```
 
 3. **Run block 2** in a normal PowerShell window, with the same `--port`, `--instance` and `--clients` as the first time, if they were used, and `--item` only if the mod still comes from a zip. Without `--clients`, `setup` registers every client that it finds on the PC, also one that did not have dayz-mcp. The key and the port stay as they are. `setup` writes both `dayz_mcp.json` files again, with `pollHz` at 5: if the person changed anything in them, note it before and put it back afterwards. While anything of dayz-mcp is still running, `setup` answers exit code 2 with `runs_backup_gate_failed` and changes nothing: close it and run the block again.
-4. **Open the client, call `session_status`, and run doctor** as in [Checking the installation later](#checking-the-installation-later).
+4. **In a client that is neither Claude Code nor Codex** (Cursor, Cline and similar), replace the dayz-mcp entry with the new `stdio_entry`: the old one starts the old venv. Then **open the client, call `session_status`, and run doctor** as in [Checking the installation later](#checking-the-installation-later).
 5. **Removed tools.** Prompts, scripts and lists of allowed tools that name a tool removed in 2.0: "Removed (breaking)" in [CHANGELOG.md](CHANGELOG.md#removed-breaking) lists the 26 and what replaces each one.
-6. **Going back** works with nothing of dayz-mcp running: run the `setup` of the old venv with the mod of that version in its place. Delete the folder of the old venv only when the new one works.
+6. **Going back** works with nothing of dayz-mcp running: run the `setup` of the old venv with the mod of that version in its place. The `setup` of 1.6 does not know `--clients`, needs Claude Code on the PC, and gets its mod with `--item "<folder of the 1.6 zip>"`. Delete the folder of the old venv only when the new one works.
 
 ## Removing it
 

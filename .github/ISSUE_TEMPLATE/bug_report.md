@@ -50,6 +50,8 @@ From a clone, in the repository root:
 .\tools\.venv-mcp\Scripts\python.exe -m dayz_mcp.doctor --daemon-policy normal --json
 ```
 
+If you installed with `--instance <token>` or with `--item "<folder>"`, add the same option: without it, doctor looks at the default installation, or for the Workshop subscription.
+
 ```text
 
 ```
