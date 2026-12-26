@@ -8882,6 +8882,9 @@ class ServerState:
                         meta["rtt_s"] = t_result - reply_enqueued
                     stored["_server"] = meta
                     self._remember_result_locked(command_id, stored)
+                    if fence is not None:
+                        # As for any stored answer: no other instance touches it.
+                        self._command_fence[command_id] = fence
                 reply_handled = True
             # Past the fence and the retry check: the reaper's abandon for a
             # late-answered spawn. Its row leaves here, so the answer below is

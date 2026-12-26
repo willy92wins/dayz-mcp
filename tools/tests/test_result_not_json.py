@@ -825,6 +825,23 @@ class UnreadableReplyReleaseTest(_ReplyHttpCase):
         self.assertIs(record["needs_fence"], False)
         self.assertNotIn(command_id, self.state._broker_rows)
 
+    def test_another_instance_cannot_touch_the_error_of_a_released_order(self) -> None:
+        audits = _AuditSink()
+        self.state.audit_writer = audits
+        _coordinator, token = self._owned()
+        command_id, hold_id = self._armed_hold(token, timeout_s=30.0)
+        self.assertEqual(
+            self.post_result(self._cut(command_id, hold_id), inst=INST_CLIENT),
+            (200, {"ok": True}),
+        )
+        self.assertEqual(
+            self.post_result(json.dumps({"id": command_id, "ok": 1}), inst=INST_SERVER),
+            (200, {"ok": True, "discarded": True}),
+        )
+        fenced = [event for event in audits if event.get("event") == "late_result_fenced"]
+        self.assertEqual([event.get("command_id") for event in fenced], [command_id], audits)
+        self.assertEqual(self.await_result(command_id)["error"], "reply_not_json")
+
     def test_an_unreadable_copy_of_a_stored_spawn_answer_changes_nothing(self) -> None:
         _coordinator, token = self._owned()
         self._poll_commands("server", expansion=True)
