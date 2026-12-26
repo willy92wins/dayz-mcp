@@ -7,7 +7,6 @@ import io
 import json
 import os
 import struct
-import time
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -381,10 +380,15 @@ class SecureLauncherRegistryTests(unittest.TestCase):
             reject(fixture, error_code="registry_reparse")
 
 
-def _legacy_pop0_redact(secrets: tuple[bytes, ...], chunks: tuple[bytes, ...]) -> bytes:
+def _legacy_pop0_redact(
+    secrets: tuple[bytes, ...],
+    chunks: tuple[bytes, ...],
+    pending: bytearray | None = None,
+) -> bytes:
     """Byte-identical predecessor of _IncrementalRedactor._consume (pop(0))."""
 
-    pending = bytearray()
+    if pending is None:
+        pending = bytearray()
     max_secret = max((len(value) for value in secrets if value), default=1)
     kept = tuple(sorted({value for value in secrets if value}, key=len, reverse=True))
     output = bytearray()
@@ -406,6 +410,45 @@ def _legacy_pop0_redact(secrets: tuple[bytes, ...], chunks: tuple[bytes, ...]) -
         consume(final=False)
     consume(final=True)
     return bytes(output)
+
+
+class _CountingBuffer(bytearray):
+    """Pending buffer that counts the bytes the redactor reads or moves.
+
+    Unlike a time, the count does not change when the machine is busy.
+    Deleting a prefix adds nothing: CPython moves the start of the buffer and
+    leaves the rest where it is.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.work = 0
+
+    def startswith(self, prefix, *bounds) -> bool:
+        self.work += len(prefix)
+        return super().startswith(prefix, *bounds)
+
+    def find(self, sub, start=None, end=None) -> int:
+        found = super().find(sub, start, end)
+        span = range(len(self))[start:end]
+        self.work += len(span) if found < 0 else found + len(sub) - span.start
+        return found
+
+    def pop(self, index: int = -1) -> int:
+        self.work += len(self) - range(len(self))[index]
+        return super().pop(index)
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        self.work += 1 if isinstance(key, int) else len(value)
+        return value
+
+    def _uncounted(self, *_args):
+        raise AssertionError("this call can read the whole buffer: count its bytes too")
+
+    # Any other search would go unnoticed, so it fails until it is counted.
+    index = rindex = rfind = count = partition = rpartition = _uncounted
+    split = rsplit = replace = __contains__ = _uncounted
 
 
 class PrivateIncrementalRedactorTests(unittest.TestCase):
@@ -460,7 +503,6 @@ class PrivateIncrementalRedactorTests(unittest.TestCase):
         self.assertEqual(current, legacy)
         self.assertEqual(current, payload)
 
-    @slow_test
     def test_repeated_and_absent_real_secrets_stay_linear_across_sizes(self) -> None:
         identity = '{"session_id":"identity-secret"}'
         lease = "lease-secret"
@@ -474,32 +516,43 @@ class PrivateIncrementalRedactorTests(unittest.TestCase):
         absent = identity.encode("utf-16le")
         # Unmatched filler keeps pending large so pop(0) memmoves the
         # tail on every miss. A dense ".lease-secret" stream only pops
-        # the separator and hides that cost under 0.30 s at 200 kB.
+        # the separator and hides that cost.
         unit = b"X" * 256 + repeated
-        small = unit * 4
-        self.assertEqual(
-            self._redact(secrets, (small,)),
-            _legacy_pop0_redact(secrets, (small,)),
-        )
-        self.assertNotIn(absent, small)
 
-        sizes = (100_000, 400_000)
-        timings: list[float] = []
+        sizes = (4_000, 16_000)
+        work: list[int] = []
+        legacy_work: list[int] = []
         for size in sizes:
             payload = (unit * (size // len(unit) + 1))[:size]
             self.assertIn(repeated, payload)
             self.assertNotIn(absent, payload)
-            started = time.perf_counter()
-            output = self._redact(secrets, (payload,))
-            timings.append(time.perf_counter() - started)
+
+            redactor = launcher._IncrementalRedactor(secrets)  # type: ignore[attr-defined]
+            counted = _CountingBuffer()
+            redactor._pending = counted
+            output = redactor.feed(payload) + redactor.flush()
             for secret in secrets:
                 self.assertNotIn(secret, output)
             self.assertIn(b"[REDACTED]", output)
 
-        # 4x size: indexed growth measured ~3.6-4.6x, pop(0) ~10x. 7x sits
-        # between them and holds under load, where an absolute cap accused
-        # the correct implementation (0.666 s with a valid 4.63x slope).
-        self.assertLess(timings[-1] / timings[0], 7.0)
+            legacy_counted = _CountingBuffer()
+            self.assertEqual(
+                output,
+                _legacy_pop0_redact(secrets, (payload,), legacy_counted),
+            )
+            work.append(counted.work)
+            legacy_work.append(legacy_counted.work)
+
+        # A redactor that stopped working on the counted buffer would count
+        # almost nothing, and the ratios below would then prove nothing.
+        self.assertGreater(
+            work[0],
+            sizes[0] / 2,
+            "the redactor no longer touches the counted buffer: its work count is meaningless",
+        )
+        # 4x size: the indexed redactor grows about 4x, pop(0) about 16x.
+        self.assertLess(work[1] / work[0], 5.0)
+        self.assertGreater(legacy_work[1] / legacy_work[0], 10.0)
 
 
 class SecureLauncherRuntimeTests(unittest.TestCase):
