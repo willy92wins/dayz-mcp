@@ -28,7 +28,7 @@ Use `--allow-dirty` only for an explicitly non-published rehearsal.
 
 The packer header states that the source must be reachable through `P:\` and that
 DayZ Tools are required
-([`tools/pack-addon.ps1`](../tools/pack-addon.ps1)). Do not run this step
+([`tools/pack-addon.ps1:2-10`](../tools/pack-addon.ps1#L2-L10)). Do not run this step
 on a host without that environment.
 
 [EXACT]
@@ -50,7 +50,7 @@ its root, so a PBO says which commit built it. Enforce never reads it:
 `addon/config.cpp` compiles only `scripts/4_World` and `scripts/5_Mission`.
 The script prints the resulting `DayZ_MCP.pbo` path and byte size after
 AddonBuilder succeeds
-([`tools/pack-addon.ps1`](../tools/pack-addon.ps1)). Record that
+([`tools/pack-addon.ps1:649-649`](../tools/pack-addon.ps1#L649-L649)). Record that
 printed path; do not substitute a source-tree file or an older deployed PBO.
 
 Sign that PBO with `DSSignFile.exe` from `Bin\DsUtils` in DayZ Tools. The
