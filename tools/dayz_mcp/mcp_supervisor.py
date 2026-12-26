@@ -125,7 +125,8 @@ REPLAY_TIMEOUT_S = 60.0
 WAKE_TIMEOUT_S = 120.0
 HEARTBEAT_TIMEOUT_S = 5.0
 # Bound for the session_status the supervisor reads before it annotates a
-# result it synthesized. A heartbeat receipt is not a TTL.
+# result it synthesized. A heartbeat receipt is not a TTL. Also for the renewal by a
+# worker that a reload has just woken.
 LEASE_STATUS_TIMEOUT_S = 1.0
 
 
@@ -538,7 +539,7 @@ class Supervisor:
             # still owns it, so the replacement inherits a full window rather than whatever
             # was left. Before the drain: it may outlast what was left, and a call in flight
             # that only reads does not renew.
-            beat = self._heartbeat(generation)
+            beat = self._heartbeat(generation, self._heartbeat_timeout_s)
             drained, remaining = self._drain(generation)
             if not drained:
                 # Refusing is the whole point of admission: a call still in flight would
@@ -553,7 +554,7 @@ class Supervisor:
             if in_flight and beat["lease_heartbeat"] != "not_renewed":
                 # The drain spent some of that window. Not after a refusal: a worker whose
                 # lease was gone has forgotten it, and would now say that it has none.
-                beat = self._heartbeat(generation)
+                beat = self._heartbeat(generation, self._heartbeat_timeout_s)
 
             self._retire(generation)
             try:
@@ -623,7 +624,7 @@ class Supervisor:
                 self._state.wait(timeout=min(remaining, 1.0))
             return True, []
 
-    def _heartbeat(self, generation: _Generation) -> dict[str, str]:
+    def _heartbeat(self, generation: _Generation, timeout_s: float) -> dict[str, str]:
         """Have the worker renew the lease it holds, and say how that went.
 
         A session without a lease, or one whose lease could not be renewed, is recycled all
@@ -632,9 +633,7 @@ class Supervisor:
         """
         from dayz_mcp.lease_result_ttl import LEASE_RENEW_TOOL, parse_tool_status
 
-        answer = self._ask_worker(
-            generation, LEASE_RENEW_TOOL, self._monotonic() + self._heartbeat_timeout_s
-        )
+        answer = self._ask_worker(generation, LEASE_RENEW_TOOL, self._monotonic() + timeout_s)
         if answer is None:
             with self._state:
                 died = generation.failed or generation.retired
@@ -1046,7 +1045,9 @@ class Supervisor:
                 # The worker that this call has just woken serves the sources on disk now, so
                 # it is the answer, unless it is gone already. It can hold a lease: a reload
                 # that failed renews it and leaves no worker, and the next one takes it over.
-                beat = self._heartbeat(generation)
+                # The host is not read meanwhile, so the wait is short. This worker stays: it
+                # renews the lease all the same if it is late to say so.
+                beat = self._heartbeat(generation, self._lease_status_timeout_s)
                 if beat["lease_heartbeat"] != "worker_died":
                     self._answer_recycled(ident, generation, beat, woken_at)
                     return

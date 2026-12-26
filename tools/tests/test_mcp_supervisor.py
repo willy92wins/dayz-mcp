@@ -21,6 +21,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from dayz_mcp.lease_result_ttl import LEASE_RENEW_TOOL  # noqa: E402
 from dayz_mcp.mcp_supervisor import (  # noqa: E402
+    HEARTBEAT_TIMEOUT_S,
     LEASE_STATUS_TIMEOUT_S,
     RELOAD_TOOL_NAME,
     REPLAY_ID,
@@ -208,7 +209,6 @@ class RecycleTest(SupervisorTestBase):
                 unknown,
             ),
         )
-        self.supervisor._heartbeat_timeout_s = DEADLINE_S
         for answer, reported in cases:
             with self.subTest(reported=reported):
                 worker = self.start()
@@ -222,7 +222,8 @@ class RecycleTest(SupervisorTestBase):
                         record(raw)
 
                 worker.record = answer_the_beat  # type: ignore[method-assign]
-                self.assertEqual(self.supervisor._heartbeat(self.supervisor._current), reported)
+                beat = self.supervisor._heartbeat(self.supervisor._current, DEADLINE_S)
+                self.assertEqual(beat, reported)
 
     @slow_test
     def test_a_worker_that_does_not_answer_the_beat_does_not_abort_the_recycle(self) -> None:
@@ -1720,6 +1721,34 @@ class ModernSessionTest(SupervisorTestBase):
         self.assertEqual((payload.get("status"), payload.get("generation")), ("recycled", 3), payload)
         self._call(2)
         self._served_by(self.workers[2], 2)
+
+    def test_a_reload_that_woke_a_worker_does_not_hold_the_host_for_a_slow_renewal(self) -> None:
+        # Nothing else of the host's is read meanwhile: not a renewal of the client's own
+        # either, which it may have sent behind the reload with the lease about to run out.
+        class SilentAtTheBeat(FakeWorker):
+            def record(self, raw: bytes) -> None:
+                if not _is_beat(json.loads(raw)):
+                    super().record(raw)
+
+        self._discover()
+        self._park()
+        self.supervisor._spawn = (  # type: ignore[method-assign]
+            lambda: self.workers.append(SilentAtTheBeat(1001)) or self.workers[-1]
+        )
+        now = [self.supervisor._monotonic()]
+
+        def clock() -> float:
+            now[0] += 0.1  # it moves only as the supervisor waits
+            return now[0]
+
+        self.supervisor._monotonic = clock
+        self.supervisor._heartbeat_timeout_s = HEARTBEAT_TIMEOUT_S
+        asked = now[0]
+        payload = result_text(self._reload_answer(1))
+        self.assertLess(now[0] - asked, HEARTBEAT_TIMEOUT_S)
+        self.assertEqual((payload["status"], payload["lease_heartbeat"]), ("recycled", "timeout"))
+        self._call(2)
+        self._served_by(self.workers[1], 2)
 
     def test_a_request_in_a_version_the_worker_refuses_changes_nothing_here(self) -> None:
         # Kept as the session's, that version would bring no new worker up. A reload in it
