@@ -34,7 +34,8 @@ already have reached the daemon.
 The lease is carried by dayz_mcp.session_handoff, whose contract the rehearsal of
 2026-09-10 fixed (REHEARSAL-LEASE.md, 34/34). This module never reads the token: it
 hands the carrier PATH to each worker generation and lets the worker write and consume
-it, which also covers a worker that dies unplanned.
+it, which also covers a worker that dies unplanned. A recycle renews the lease for the
+same reason through the worker, which names its token itself and answers only how it went.
 
 A worker that has had no host line, no answer, no call in flight and no request of its
 own waiting on the host for the idle timeout is retired, and the next host line starts
@@ -74,9 +75,8 @@ from dayz_mcp.instance_context import host_config_code
 # their responses are swallowed rather than forwarded: a client that sees a response it
 # has no pending request for logs it as a protocol fault, which the spike hit.
 REPLAY_ID = "__dayz_mcp_supervisor_replay__"
-HEARTBEAT_ID = "__dayz_mcp_supervisor_heartbeat__"
 STATUS_ID = "__dayz_mcp_supervisor_status__"
-_RESERVED_IDS = frozenset({REPLAY_ID, HEARTBEAT_ID, STATUS_ID})
+_RESERVED_IDS = frozenset({REPLAY_ID, STATUS_ID})
 _OBSERVE_PREFIX = "__dayz_mcp_supervisor_obs_"
 
 
@@ -96,26 +96,29 @@ RELOAD_TOOL = {
     "name": RELOAD_TOOL_NAME,
     "description": (
         "Replace the worker process so it serves the sources on disk now. Waits for "
-        "calls in flight, carries the session lease across, and refuses rather than "
-        "recycle while a call cannot be drained."
+        "calls in flight, renews the session lease and carries it across, and refuses "
+        "rather than recycle while a call cannot be drained."
     ),
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
 }
 
-# The recycle runs against the lease TTL with nobody beating, so it gets a hard ceiling
-# far below it. SESSION_TTL_S is 120 s and the spike's recycle took 2.24 s with a call in
-# flight; 30 s is generous for the drain and still leaves the lease three quarters alive.
+# Nobody beats while a recycle waits, so each of its waits gets a ceiling far below
+# SESSION_TTL_S (120 s), which starts again at the beat sent before it. The spike's recycle
+# took 2.24 s with a call in flight; 30 s is generous for the drain.
 DRAIN_TIMEOUT_S = 30.0
 STDIN_CLOSE_GRACE_S = 5.0
 # Bound for taskkill in terminate_tree before it falls back to process.kill().
 TERMINATE_TREE_TIMEOUT_S = 10.0
 # Worst case of Supervisor._retire: close stdin, wait, end the tree, wait again.
 RETIRE_TIMEOUT_S = 2 * STDIN_CLOSE_GRACE_S + TERMINATE_TREE_TIMEOUT_S
-REPLAY_TIMEOUT_S = 15.0
-# The same wait after an idle retirement, when no lease is running out. On a machine
-# short of memory 13 of 367 starts took over 15 s, and one 38 s: a call that finds its
-# worker retired must not fail for that. It has an end because the thread that reads
-# the host is the one waiting, and a worker hung at its start would hold it for good.
+# On a machine short of memory 13 of 367 starts took over 15 s, and one 38 s. Giving up on
+# one of those does not spare the lease: the next call starts another worker while it runs,
+# and the one given up on may have consumed the carrier. After the worst retirement this
+# still leaves the lease 40 s.
+REPLAY_TIMEOUT_S = 60.0
+# The same wait after an idle retirement, when no lease is running out. It has an end
+# because the thread that reads the host is the one waiting, and a worker hung at its start
+# would hold it for good.
 WAKE_TIMEOUT_S = 120.0
 HEARTBEAT_TIMEOUT_S = 5.0
 # Bound for the session_status the supervisor reads before it annotates a
@@ -505,6 +508,13 @@ class Supervisor:
             generation = self._current
 
         try:
+            with self._state:
+                in_flight = bool(generation.inflight)
+            # The lease TTL runs while nobody is beating. Renew it through the worker that
+            # still owns it, so the replacement inherits a full window rather than whatever
+            # was left. Before the drain: it may outlast what was left, and a call in flight
+            # that only reads does not renew.
+            beat = self._heartbeat(generation)
             drained, remaining = self._drain(generation)
             if not drained:
                 # Refusing is the whole point of admission: a call still in flight would
@@ -516,10 +526,10 @@ class Supervisor:
                 )
                 return
 
-            # The lease TTL runs while nobody is beating. Refresh it against the daemon
-            # through the worker that still owns it, so the replacement inherits a full
-            # window rather than whatever was left.
-            beat = self._heartbeat(generation)
+            if in_flight and beat["lease_heartbeat"] != "not_renewed":
+                # The drain spent some of that window. Not after a refusal: a worker whose
+                # lease was gone has forgotten it, and would now say that it has none.
+                beat = self._heartbeat(generation)
 
             self._retire(generation)
             replacement = self.start_worker()
@@ -554,7 +564,7 @@ class Supervisor:
                 "generation": replacement.number,
                 "launcher_pid": replacement.process.pid,
                 "supervisor_pid": os.getpid(),
-                "lease_heartbeat": beat,
+                **beat,
                 "elapsed_s": round(elapsed, 3),
             },
             is_error=False,
@@ -571,34 +581,30 @@ class Supervisor:
                 self._state.wait(timeout=min(remaining, 1.0))
             return True, []
 
-    def _heartbeat(self, generation: _Generation) -> str:
-        """Ask the outgoing worker to refresh its lease. Best effort by design.
+    def _heartbeat(self, generation: _Generation) -> dict[str, str]:
+        """Have the worker renew the lease it holds, and say how that went.
 
-        A worker holding no lease answers with an error, which is not a reason to abort
-        a recycle: there is simply nothing to preserve. The answer is reported so a
-        failed refresh is visible rather than assumed.
+        A session without a lease, or one whose lease could not be renewed, is recycled all
+        the same: the outcome is reported so that a failed renewal is visible rather than
+        assumed. Only the worker's own word makes it "renewed".
         """
-        with self._state:
-            if generation.failed:
-                return "worker_died"
-            generation.inflight[HEARTBEAT_ID] = "tools/call"
-        if not self._send_worker(generation, self._own_call(HEARTBEAT_ID, "session_heartbeat")):
-            # The failed write marked the generation dead, which detached the heartbeat.
-            return "worker_died"
-        deadline = self._monotonic() + self._heartbeat_timeout_s
-        with self._state:
-            while True:
-                if HEARTBEAT_ID in generation.detached:
-                    # The transport died while waiting. EOF is not an answer.
-                    return "worker_died"
-                if HEARTBEAT_ID not in generation.inflight:
-                    break
-                remaining = deadline - self._monotonic()
-                if remaining <= 0:
-                    generation.inflight.pop(HEARTBEAT_ID, None)
-                    return "timeout"
-                self._state.wait(timeout=min(remaining, 0.5))
-        return "answered"
+        from dayz_mcp.lease_result_ttl import LEASE_RENEW_TOOL, parse_tool_status
+
+        answer = self._ask_worker(
+            generation, LEASE_RENEW_TOOL, self._monotonic() + self._heartbeat_timeout_s
+        )
+        if answer is None:
+            with self._state:
+                died = generation.failed or generation.retired
+            return {"lease_heartbeat": "worker_died" if died else "timeout"}
+        body = parse_tool_status(answer) or {}
+        outcome = body.get("renewal")
+        if outcome in ("renewed", "no_lease"):
+            return {"lease_heartbeat": outcome}
+        return {
+            "lease_heartbeat": "not_renewed",
+            "lease_heartbeat_reason": host_config_code(body.get("reason")) or "unknown_answer",
+        }
 
     def _retire(self, generation: _Generation) -> None:
         """Close stdin first: the stdio contract says a worker exits when its peer goes."""
@@ -811,10 +817,11 @@ class Supervisor:
     def _ask_worker(self, generation: _Generation, tool_name: str, deadline: float) -> dict | None:
         """One correlated tools/call. A late body for an expired id is ignored."""
 
-        ident = self._observe_seq()
         with self._state:
             if generation.failed or generation.retired:
                 return None
+            # Numbered in here: a refused host line reads the lease on another thread.
+            ident = self._observe_seq()
             generation.inflight[ident] = "tools/call"
         if not self._send_worker(generation, self._own_call(ident, tool_name)):
             with self._state:

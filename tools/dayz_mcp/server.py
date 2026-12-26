@@ -2989,6 +2989,30 @@ class ClientRuntime:
         await self._refresh_lease_carrier(lease_token)
         return result
 
+    async def renew_held_lease(self) -> dict[str, str]:
+        """Renew the lease this worker holds, before the supervisor replaces it.
+
+        The answer is only how it went: the daemon's carries the token, and the
+        supervisor never sees that. No daemon is started for it, because one that
+        is not running holds no lease.
+        """
+        token = self._control.active_lease_token
+        if not token:
+            return {"renewal": "no_lease"}
+        try:
+            answer = await self._control.session_heartbeat(token)
+        except ControlClientError as error:
+            # A token the daemon disowned is forgotten, and so is its carrier.
+            await self._finish_carrier_io()
+            return {"renewal": "not_renewed", "reason": error.code}
+        # Also when the daemon would not extend it: the lease is alive, and the next
+        # worker inherits it from the carrier. This one may have consumed its own.
+        await self._refresh_lease_carrier(token)
+        refused = answer.get("renewal_refused")
+        if refused:
+            return {"renewal": "not_renewed", "reason": str(refused)}
+        return {"renewal": "renewed"}
+
     async def session_release(self, lease_token: str) -> dict[str, Any]:
         result = await self._control_with_lazy_spawn(
             self._control.session_release, lease_token

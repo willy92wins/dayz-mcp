@@ -4,6 +4,9 @@ The number is the daemon's expires_in_s for the caller's own active lease,
 including the operation pin that status already folds in. It authorizes
 nothing. Observation uses ControlClient.session_status and does not acquire,
 heartbeat, reconcile, or spawn a daemon.
+
+The calls the supervisor makes to its worker are answered here too, and one of
+them does renew: LEASE_RENEW_TOOL, the beat of a server_reload.
 """
 
 from __future__ import annotations
@@ -27,6 +30,10 @@ LEASE_TTL_OBSERVE_S = 0.75
 # does not lazy-spawn. Hidden from the public catalog.
 LEASE_TTL_OBSERVE_TOOL = "__dayz_mcp_lease_ttl_status__"
 LEASE_LOCAL_TOOL = "__dayz_mcp_lease_local__"
+# The beat of a server_reload: the worker renews the lease it holds with the token
+# it holds. Neither the token nor the daemon's answer, which carries it, leaves the
+# worker. Not a registered tool: answer_internal_probe is all there is of it.
+LEASE_RENEW_TOOL = "__dayz_mcp_lease_renew__"
 _VISIBLE = "lease_ttl_s"
 
 
@@ -216,9 +223,13 @@ def _request_tool_name(request: object) -> str | None:
 
 
 def is_internal_probe(request: object) -> bool:
-    """Tools whose body is an ownership probe. Their result must not be decorated."""
+    """The supervisor's own calls. Their result must not be decorated."""
 
-    return _request_tool_name(request) in (LEASE_LOCAL_TOOL, LEASE_TTL_OBSERVE_TOOL)
+    return _request_tool_name(request) in (
+        LEASE_LOCAL_TOOL,
+        LEASE_TTL_OBSERVE_TOOL,
+        LEASE_RENEW_TOOL,
+    )
 
 
 def _probe_result(payload: dict[str, Any], *, is_error: bool = False) -> types.ServerResult:
@@ -268,6 +279,10 @@ async def answer_internal_probe(runtime: object, request: object) -> types.Serve
     """
 
     name = _request_tool_name(request)
+    if name == LEASE_RENEW_TOOL:
+        renew = getattr(runtime, "renew_held_lease", None)
+        # An embedded server is its own daemon: it holds no lease.
+        return _probe_result(await renew() if callable(renew) else {"renewal": "no_lease"})
     if name == LEASE_TTL_OBSERVE_TOOL:
         try:
             status = await asyncio.wait_for(
