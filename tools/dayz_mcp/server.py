@@ -839,6 +839,12 @@ LIVENESS_STATUS_TIMEOUT_S = 1.0
 # just renewed share it, so a burst does not fsync once per call.
 _CARRIER_REFRESH_S = 5.0
 POLL_INTERVAL_S = 0.05
+# player_teleport: the longest climb measured lasts 2.3 s (DayZ 1.30.164484), so
+# ask again for up to this long after the first refusal; the whole call never
+# outlasts timeout_s.
+PLAYER_CLIMB_RETRY_WINDOW_S = 3.0
+# A quarter second between asks: a climb of 0.72 m lasts 1.1 s.
+PLAYER_CLIMB_RETRY_DELAY_S = 0.25
 # Do not long-poll in the last stretch of the caller's budget. wait_ms is
 # chosen on the worker thread from that deadline at the instant the request
 # is about to be sent, so time already queued on the default executor is
@@ -11830,7 +11836,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "no zero-speed hold exists. After a long teleport the client "
             "streams the new area; a capture taken right after it can show "
             "an untextured scene, for minutes on an unfocused client "
-            "(reported; not a measured duration)."
+            "(reported; not a measured duration). A player who is climbing or "
+            "vaulting is moved when the climb ends, because until then the "
+            "engine would put them back; the tool asks again until 3 s have "
+            "passed since the first refusal (a quarter of a second between "
+            "asks) and the call never lasts longer than timeout_s. "
+            "player_climbing means that nobody was moved, and the call can be "
+            "repeated."
         )
     )
     async def player_teleport(
@@ -11875,7 +11887,42 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 refusal = await _surface_clearance(args["pos"], _timeout(timeout_s), uid)
                 if refusal is not None:
                     return refusal
-            return await runtime.call_bridge("player_teleport", args, "server", _timeout(timeout_s))
+            budget_s = _timeout(timeout_s)
+            # The climb window decides whether another ask goes out; each ask
+            # gets what is left of timeout_s.
+            tool_deadline = time.monotonic() + budget_s
+            climb_deadline: float | None = None
+            refusal: ToolError | None = None
+            climb_error = (
+                "player_climbing; nobody was moved and the player was "
+                "still climbing: repeat the call when the climb ends"
+            )
+            while True:
+                if climb_deadline is None:
+                    remaining = budget_s
+                else:
+                    now = time.monotonic()
+                    if now >= climb_deadline:
+                        raise ToolError(climb_error) from refusal
+                    remaining = tool_deadline - now
+                try:
+                    return await runtime.call_bridge(
+                        "player_teleport", args, "server", remaining
+                    )
+                except ToolError as exc:
+                    if str(exc) != "player_climbing":
+                        raise
+                    now = time.monotonic()
+                    if climb_deadline is None:
+                        climb_deadline = min(
+                            tool_deadline, now + PLAYER_CLIMB_RETRY_WINDOW_S
+                        )
+                    if now >= climb_deadline:
+                        raise ToolError(climb_error) from exc
+                    refusal = exc
+                    await asyncio.sleep(
+                        min(PLAYER_CLIMB_RETRY_DELAY_S, climb_deadline - now)
+                    )
 
     # inbox bef7: after two 9 m falls left the player at health 0.03, the only
     # remedy was player_respawn, which killed the character and moved it.
