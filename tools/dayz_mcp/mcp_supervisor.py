@@ -51,10 +51,10 @@ run_supervisor sets no idle timeout shorter than it lasts after the last one
 A 2026-07-28 (modern stateless) client never sends ``initialize``. Each of its requests
 says in ``params._meta`` which version it speaks and who it is, so a new worker can serve
 it with nothing replayed. What takes the place of the replay is the request such a client
-starts with, ``server/discover``, sent with the ``_meta`` the host last used: its answer
-says that the worker is up, and an error, a dead transport or silence is a handshake that
-failed. A host that sent ``initialize``, also after a ``server/discover`` that took too
-long, gets the replay.
+starts with, ``server/discover``, sent with the ``_meta`` of the last one in that version:
+its answer says that the worker is up, and an error, a dead transport or silence is a
+handshake that failed. A host that sent ``initialize``, also after a ``server/discover``
+that took too long, gets the replay.
 """
 
 from __future__ import annotations
@@ -85,6 +85,8 @@ def _is_observe_id(ident: object) -> bool:
 
 RELOAD_TOOL_NAME = "server_reload"
 _MODERN_PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+# The one that dual_era serves; it answers any other with an error that says so.
+_MODERN_VERSION = "2026-07-28"
 # The part of a 2026-07-28 _meta that is the same in every request of a session. The
 # rest is one request's own: its progressToken, for one, must not be used again.
 _MODERN_SESSION_KEYS = (
@@ -732,7 +734,7 @@ class Supervisor:
                 self._state.notify_all()
         return True
 
-    def _wake(self) -> None:
+    def _wake(self) -> bool:
         """Start a worker for the host line that found the last one parked.
 
         When none can be started, the line meets the retired worker, which answers
@@ -742,16 +744,17 @@ class Supervisor:
             replacement = self.start_worker()
         except OSError as exc:
             self._log(f"no worker could be started after the idle retirement: {exc}")
-            return
+            return False
         if not self._replay_handshake(replacement, self._wake_timeout_s):
             if replacement.replay_error_reason is not None:
                 with self._state:
                     replacement.start_refused = replacement.replay_error_reason
             self._log("the worker started after the idle retirement did not take the handshake")
             self._park_after_failed_wake(replacement)
-            return
+            return False
         # It serves the sources on disk now, as a recycle does.
         self._announce_catalogue()
+        return True
 
     def _announce_catalogue(self) -> None:
         """Tell the host its tools may have changed, unless it speaks 2026-07-28.
@@ -929,7 +932,7 @@ class Supervisor:
         retirement and starts a worker, and no worker is retired while a line is routed.
         """
         with self._state:
-            self._last_activity_s = self._monotonic()
+            self._last_activity_s = came_at = self._monotonic()
             while self._parking:
                 self._state.wait()
             # A recycle in progress brings its own worker up: a line that comes
@@ -938,14 +941,19 @@ class Supervisor:
             parked = self._parked and not self._draining
             self._routing += 1
         try:
-            if parked:
-                self._wake()
-            self._route_host_line(raw)
+            if parked and self._wake():
+                self._route_host_line(raw, woken_at=came_at)
+            else:
+                self._route_host_line(raw)
         finally:
             with self._state:
                 self._routing -= 1
 
-    def _route_host_line(self, raw: bytes) -> None:
+    def _route_host_line(self, raw: bytes, *, woken_at: float | None = None) -> None:
+        """Hand one host line to whoever answers it.
+
+        woken_at: when the line came, if a worker was started for it.
+        """
         with self._state:
             generation = self._current
         if generation is None:
@@ -971,11 +979,15 @@ class Supervisor:
 
         params = message.get("params")
         meta = params.get("_meta") if isinstance(params, dict) else None
+        modern = isinstance(meta, dict) and _MODERN_PROTOCOL_VERSION_KEY in meta
+        # A version that the worker refuses is not the session's, and a reload in it is
+        # not run: a new worker asked in it would not come up.
+        refused = modern and meta[_MODERN_PROTOCOL_VERSION_KEY] != _MODERN_VERSION
         if method == "initialize":
             self._initialize_line = raw
         elif method == "notifications/initialized":
             self._initialized_line = raw
-        elif isinstance(meta, dict) and _MODERN_PROTOCOL_VERSION_KEY in meta:
+        elif modern and not refused:
             self._modern_meta = {key: meta[key] for key in _MODERN_SESSION_KEYS if key in meta}
 
         if ident in _RESERVED_IDS:
@@ -988,7 +1000,24 @@ class Supervisor:
             method == "tools/call"
             and isinstance(params, dict)
             and params.get("name") == RELOAD_TOOL_NAME
+            and not refused
         ):
+            if woken_at is not None:
+                # The worker that this call has just woken serves the sources on disk now.
+                # There was no lease to renew: it ran out before the last one was retired.
+                self._reply(
+                    ident,
+                    {
+                        "status": "recycled",
+                        "generation": generation.number,
+                        "launcher_pid": generation.process.pid,
+                        "supervisor_pid": os.getpid(),
+                        "lease_heartbeat": "no_lease",
+                        "elapsed_s": round(self._monotonic() - woken_at, 3),
+                    },
+                    is_error=False,
+                )
+                return
             if self._reserve_recycle(ident):
                 try:
                     threading.Thread(
