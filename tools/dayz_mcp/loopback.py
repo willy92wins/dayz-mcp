@@ -8689,6 +8689,18 @@ class ServerState:
         if cv is not None:
             cv.notify_all()
 
+    def unreadable_reply_may_finish(self, command_id: int) -> bool:
+        """Whether a reply that does not read as JSON may finish command_id.
+
+        A row that still carries its release plan has something to undo, so
+        the reply is refused and the deadline or the caller's abandon keeps
+        the release. A row already gone answers True; store_result discards
+        that answer.
+        """
+        with self._lock:
+            row = self._broker_rows.get(command_id)
+            return not (isinstance(row, dict) and row.get("release") is not None)
+
     def store_result(
         self, body: dict, instance: str | None = None, *, retry: bool = False
     ) -> tuple[int, dict]:
@@ -11800,6 +11812,15 @@ class Handler(BaseHTTPRequestHandler):
             if reply.command_id is None:
                 self._reject_unread_body(400, "bad_json")
                 return
+            if not self.state.unreadable_reply_may_finish(reply.command_id):
+                # Its row keeps the release plan; the deadline or the caller's
+                # abandon publishes it.
+                self._log(
+                    f"RESULT id={reply.command_id} reply_not_json=1 "
+                    f"non_finite={reply.non_finite_values} http=400 kept=1"
+                )
+                self._reject_unread_body(400, "bad_json")
+                return
             # The game answered; finish its command at once (200) so the addon
             # does not post the same unreadable reply again.
             body: dict = {
@@ -11813,7 +11834,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._reject_unread_body(400, "bad_json_type")
                 return
             body = reply.body
-            if reply.non_finite_values:
+            if reply.non_finite_fields:
                 body["non_finite_fields"] = list(reply.non_finite_fields)
 
         status, payload = self.state.store_result(
@@ -11823,7 +11844,7 @@ class Handler(BaseHTTPRequestHandler):
             if refused:
                 line = (
                     f"RESULT id={reply.command_id} reply_not_json=1 "
-                    f"non_finite={reply.non_finite_values}"
+                    f"non_finite={reply.non_finite_values} http={status}"
                 )
             else:
                 line = f"RESULT id={payload['id']} ok={payload.get('ok_value')}"

@@ -5,10 +5,13 @@ a NaN or an infinite float as text json.loads refuses (``nan``, ``inf``,
 ``nan(ind)``, ``1.#IND`` ...). POST /result reads such a reply anyway: the
 tokens become null outside strings, the lost paths travel back in
 ``non_finite_fields``, and a reply that still does not read finishes its
-command at once with ``reply_not_json``.
+command at once with ``reply_not_json``. A command whose broker row carries a
+release plan is refused with ``bad_json`` instead, so its abandon or deadline
+releases it.
 """
 from __future__ import annotations
 
+import copy
 import json
 import socket
 import threading
@@ -18,10 +21,19 @@ import urllib.parse
 import urllib.request
 from unittest import mock
 
-from dayz_mcp import game_json, loopback, result_prune
+from dayz_mcp import game_json, loopback, result_prune, server
 from dayz_mcp.bridge_errors import _bridge_error
+from dayz_mcp.core import EXPECTED_BRIDGE_VERSION
+from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
 from tests._tiers import slow_test
-from tests.fence_helpers import INST_CLIENT, INST_SERVER, bind_both_peers
+from tests.fence_helpers import (
+    INST_CLIENT,
+    INST_SERVER,
+    bind_both_peers,
+    poll_census_query,
+)
+from tests.lease_helpers import SequentialIds
+from tests.xai_helpers import _base_commands, wire_caps, xai_wire
 
 KEY = "test-key"
 
@@ -355,7 +367,8 @@ class UnreadableReplyTest(_ReplyHttpCase):
             if line.startswith(f"RESULT id={command_id} ") and "reply_not_json=1" in line
         ]
         self.assertEqual(
-            refusal, [f"RESULT id={command_id} reply_not_json=1 non_finite=0"]
+            refusal,
+            [f"RESULT id={command_id} reply_not_json=1 non_finite=0 http=200"],
         )
         self.assertNotIn("speedo", "".join(self.log))
 
@@ -396,7 +409,7 @@ class UnreadableReplyTest(_ReplyHttpCase):
             if line.startswith(f"RESULT id={command_id} ") and "reply_not_json=1" in line
         ]
         self.assertEqual(
-            refusal, [f"RESULT id={command_id} reply_not_json=1 non_finite=2"]
+            refusal, [f"RESULT id={command_id} reply_not_json=1 non_finite=2 http=200"]
         )
         self.assertTrue(str(result.get("detail")).startswith(f"position {len(raw)}: "), result)
         # The position still points into the text the game sent after tokens of
@@ -543,6 +556,284 @@ class OtherRoutesAndSizeTest(_ReplyHttpCase):
         self.assertIsNone(wheels[-1])
         self.assertEqual(
             result["non_finite_fields"], [f"telemetry.wheels[{index}]" for index in range(20)]
+        )
+
+
+HOLD_OWNER = {
+    "platform": "unknown",
+    "pid": 4343,
+    "ppid": 10,
+    "started_at_utc": "2026-07-14T20:00:01Z",
+    "session_id": "session-unreadable",
+    "task_label": "unreadable",
+}
+HOLD_ARGS = {"action": "ActionDeployObject", "selector": "world", "hold_timeout_s": 1.0}
+CAMERA_KEYS = [
+    {"t": t, "cam_pos": [t, 2.0, 0.0], "cam_orientation": [0.0, 0.0, 0.0]}
+    for t in (0, 3.0, 6.0)
+]
+SPAWN_WIRE = {
+    "faction": "West",
+    "count": 2,
+    "pos": [1.0, 2.0, 3.0],
+    "loadout": "",
+    "formation": "Vee",
+    "behaviour": "HOLD",
+    "waypoints": [],
+    "spawn_token": "b" * 32,
+}
+# Wire arguments each RELEASE_REGISTRY source needs to be admitted. A new
+# registry entry without them fails the walk.
+RELEASE_WIRES = {
+    "player_look_at": ("client", {"pos": [0.0, 1.0, 10.0], "timeout_s": 4.0}),
+    "action_hold": ("client", HOLD_ARGS),
+    "survivor_drive": (
+        "server",
+        {"object_id": 7, "heading": 90.0, "heading_set": True, "speed": 1.0, "speed_set": True},
+    ),
+    "camera_path_play": (
+        "client",
+        {"mode": "play", "keys": CAMERA_KEYS, "easing": "linear", "path_id": "unreadable"},
+    ),
+    "ai_group_spawn": ("server", SPAWN_WIRE),
+}
+
+
+class UnreadableReplyReleaseTest(_ReplyHttpCase):
+    """An unreadable reply never skips the release of the order it answers."""
+
+    def _poll_commands(self, peer: str, *, expansion: bool = False) -> list[dict]:
+        query: dict[str, str] = {
+            "peer": peer,
+            "inst": INST_SERVER if peer == "server" else INST_CLIENT,
+            "ver": f"{EXPECTED_BRIDGE_VERSION}~1.29",
+        }
+        if expansion and peer == "server":
+            commands = list(
+                dict.fromkeys(
+                    [*_base_commands(), "ai_group_spawn", "ai_group_release", "lease_close"]
+                )
+            )
+            query["caps"] = ",".join(wire_caps(commands))
+            query["ach"] = server.EXPECTED_SERVER_ARG_CONTRACT_HASH
+            query["xai"] = xai_wire(commands)
+        else:
+            query.update(poll_census_query(peer))
+        status, body = self.request("GET", "/poll", None, **query)
+        self.assertEqual(status, 200, body)
+        return list(body["commands"])
+
+    def _owned(self, cleanup=None) -> tuple[SessionCoordinator, str]:
+        state = self.state
+        state.daemon_generation = "gen-unreadable"
+        state.retail_probe = lambda: {"known": True, "processes": []}
+        coordinator = SessionCoordinator(
+            token_fn=SequentialIds("unreadable-token"),
+            id_fn=SequentialIds("unreadable-lease"),
+            audit=lambda _event: True,
+            cleanup=cleanup or state.cleanup_owner,
+        )
+        state.coordination = coordinator
+        self._poll_commands("client")
+        status, active = coordinator.acquire(
+            ClientIdentity.from_payload(HOLD_OWNER), "unreadable"
+        )
+        self.assertEqual(status, 200, active)
+        return coordinator, str(active["lease_token"])
+
+    def _armed_hold(self, token: str) -> tuple[int, str]:
+        status, queued = self.state.enqueue_command(
+            "action_hold",
+            copy.deepcopy(HOLD_ARGS),
+            peer="client",
+            identity_payload=HOLD_OWNER,
+            lease_token=token,
+            operation_timeout_s=30.0,
+        )
+        self.assertEqual(status, 200, queued)
+        command_id = int(queued["id"])
+        hold_id = str(queued["hold_id"])
+        delivered = self._poll_commands("client")
+        self.assertIn(command_id, [item["id"] for item in delivered])
+        self.assertIs(self.state._holds[hold_id]["delivered"], True)
+        return command_id, hold_id
+
+    def test_an_unreadable_hold_reply_keeps_the_hold_for_its_abandon_to_release(self) -> None:
+        _coordinator, token = self._owned()
+        command_id, hold_id = self._armed_hold(token)
+        raw = (
+            '{"id": %d, "ok": 1, "hold_protocol": 1, "hold_id": "%s", '
+            '"telemetry": {"speedo": ' % (command_id, hold_id)
+        )
+        before = len(self.log)
+        self.assertEqual(
+            self.post_result(raw, inst=INST_CLIENT), (400, {"error": "bad_json"})
+        )
+        self.assertNotIn(command_id, self.state._results)
+        record = self.state._holds[hold_id]
+        self.assertIs(record["closed"], False)
+        self.assertIs(record["needs_fence"], False)
+        self.assertNotIn("test-run", self.state._hold_blocked_runs)
+        self.assertEqual(
+            [line for line in self.log[before:] if line.startswith(f"RESULT id={command_id} ")],
+            [f"RESULT id={command_id} reply_not_json=1 non_finite=0 http=400 kept=1"],
+        )
+
+        abandoned = self.state.abandon_command(command_id, "cancelled")
+        self.assertEqual(abandoned.get("status"), "release_queued", abandoned)
+        cancels = [
+            item
+            for item in self._poll_commands("client")
+            if item["cmd"] == "action_hold_cancel"
+        ]
+        self.assertEqual([item["args"] for item in cancels], [{"hold_id": hold_id}])
+        status, again = self.state.enqueue_command(
+            "action_hold",
+            copy.deepcopy(HOLD_ARGS),
+            peer="client",
+            identity_payload=HOLD_OWNER,
+            lease_token=token,
+            operation_timeout_s=30.0,
+        )
+        self.assertEqual((status, again.get("error")), (409, "hold_unreconciled"))
+
+    def test_a_readable_hold_reply_with_a_lost_number_still_closes_the_hold(self) -> None:
+        _coordinator, token = self._owned()
+        command_id, hold_id = self._armed_hold(token)
+        raw = (
+            '{"id": %d, "ok": 1, "hold_protocol": 1, "hold_id": "%s", '
+            '"cleanup_complete": 1, "duration_s": nan}'
+        ) % (command_id, hold_id)
+        self.assertEqual(self.post_result(raw, inst=INST_CLIENT), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(result["ok"], 1)
+        self.assertIsNone(result["duration_s"])
+        self.assertEqual(result["non_finite_fields"], ["duration_s"])
+        record = self.state._holds[hold_id]
+        self.assertIs(record["closed"], True)
+        self.assertIs(record["needs_fence"], False)
+        self.assertNotIn("test-run", self.state._hold_blocked_runs)
+
+    def test_an_unreadable_lease_close_reply_is_rejected_and_never_clean(self) -> None:
+        state = self.state
+        client = ClientIdentity.from_payload(HOLD_OWNER)
+
+        def cleanup(session_id: str, lease_id: str, reason: str, vehicle_active: bool):
+            result = state.cleanup_owner(session_id, lease_id, reason, vehicle_active)
+            state.fence_runs(["test-run"])
+            return result
+
+        coordinator, token = self._owned(cleanup)
+        status, queued = state.enqueue_command(
+            "camera_path_play",
+            copy.deepcopy(RELEASE_WIRES["camera_path_play"][1]),
+            peer="client",
+            identity_payload=HOLD_OWNER,
+            lease_token=token,
+            operation_timeout_s=30.0,
+        )
+        self.assertEqual(status, 200, queued)
+        play_id = int(queued["id"])
+        self.assertIn(play_id, [item["id"] for item in self._poll_commands("client")])
+        self.assertEqual(
+            self.post_result('{"id": %d, "ok": 1}' % play_id, inst=INST_CLIENT),
+            (200, {"ok": True}),
+        )
+        status, released = coordinator.release(client, token, "owner_release")
+        self.assertEqual(status, 200, released)
+        self.assertEqual(released["cleanup"].get("lease_close_enqueued"), 1, released)
+        closes = [
+            item for item in self._poll_commands("client") if item["cmd"] == "lease_close_client"
+        ]
+        self.assertEqual(len(closes), 1, closes)
+        close_id = int(closes[0]["id"])
+        raw = '{"id": %d, "ok": 1, "lease_close_client": {"state": "clean"' % close_id
+        self.assertEqual(self.post_result(raw, inst=INST_CLIENT), (200, {"ok": True}))
+        row = coordinator._lease_end_rows[("test-run", "client")]
+        self.assertEqual(row.state, "owed")
+        self.assertEqual(row.reasons, ["close_rejected:reply_not_json"])
+        round_ = coordinator._lease_end_round
+        self.assertIsNotNone(round_)
+        assert round_ is not None
+        self.assertEqual(
+            [item for item in round_.settled if item.get("peer") == "client"], []
+        )
+
+    def test_an_unreadable_cancel_reply_is_discarded_and_clears_no_fence(self) -> None:
+        _coordinator, token = self._owned()
+        command_id, hold_id = self._armed_hold(token)
+        abandoned = self.state.abandon_command(command_id, "cancelled")
+        self.assertEqual(abandoned.get("status"), "release_queued", abandoned)
+        cancel_id = int(abandoned["release_id"])
+        delivered = self._poll_commands("client")
+        self.assertIn(
+            cancel_id,
+            [item["id"] for item in delivered if item["cmd"] == "action_hold_cancel"],
+        )
+        self.assertIn("test-run", self.state._hold_blocked_runs)
+        raw = (
+            '{"id": %d, "ok": 1, "hold_protocol": 1, "hold_id": "%s", "note": "'
+            % (cancel_id, hold_id)
+        )
+        self.assertEqual(
+            self.post_result(raw, inst=INST_CLIENT), (200, {"ok": True})
+        )
+        self.assertNotIn(cancel_id, self.state._results)
+        self.assertIsNone(self.state.take_result(cancel_id))
+        self.assertNotIn(cancel_id, self.state._fire_and_forget_ids)
+        self.assertIn("test-run", self.state._hold_blocked_runs)
+        self.assertIs(self.state._holds[hold_id]["closed"], False)
+        self.assertIs(self.state._holds[hold_id]["needs_fence"], True)
+
+    def test_a_duplicated_key_leaves_no_empty_non_finite_fields(self) -> None:
+        command_id = self.delivered()
+        raw = '{"id": %d, "ok": 1, "a": nan, "a": 1.0}' % command_id
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(self.without_meta(result), {"id": command_id, "ok": 1, "a": 1.0})
+
+    def test_every_release_source_keeps_the_order_for_its_abandon(self) -> None:
+        registry = loopback.RELEASE_REGISTRY
+        self.assertTrue(registry)
+        for index, (source, release, _builder) in enumerate(registry):
+            with self.subTest(source=source):
+                if index:
+                    self.tearDown()
+                    self.setUp()
+                self._registry_entry_keeps_its_release(source, release)
+
+    def _registry_entry_keeps_its_release(self, source: str, release: str) -> None:
+        self.assertIn(source, RELEASE_WIRES, f"no wire arguments for {source}")
+        peer, wire = RELEASE_WIRES[source]
+        _coordinator, token = self._owned()
+        if peer == "server":
+            self._poll_commands("server", expansion=True)
+        status, queued = self.state.enqueue_command(
+            source,
+            copy.deepcopy(wire),
+            peer=peer,
+            identity_payload=HOLD_OWNER,
+            lease_token=token,
+            operation_timeout_s=30.0,
+        )
+        self.assertEqual(status, 200, queued)
+        command_id = int(queued["id"])
+        delivered = self._poll_commands(peer, expansion=peer == "server")
+        self.assertIn(command_id, [item["id"] for item in delivered])
+        instance = INST_SERVER if peer == "server" else INST_CLIENT
+        raw = '{"id": %d, "ok": 1, "telemetry": {"speedo": ' % command_id
+        self.assertEqual(
+            self.post_result(raw, inst=instance), (400, {"error": "bad_json"})
+        )
+        self.assertNotIn(command_id, self.state._results)
+        self.assertIn(command_id, self.state._broker_rows)
+        abandoned = self.state.abandon_command(command_id, "cancelled")
+        self.assertEqual(abandoned.get("status"), "release_queued", abandoned)
+        after = self._poll_commands(peer, expansion=peer == "server")
+        self.assertEqual(
+            [item["id"] for item in after if item["cmd"] == release],
+            [abandoned["release_id"]],
+            after,
         )
 
 
