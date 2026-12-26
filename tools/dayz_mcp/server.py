@@ -1953,11 +1953,14 @@ class _CallBudgetExpired(Exception):
     """``ClientRuntime._call`` had no time left to start this HTTP hop."""
 
 
-class _ProbeOutOfTime(ToolError):
-    """The /status of a daemon probe was sent and got no answer in its time.
+class _CallOutOfTime(ToolError):
+    """A request to the daemon got no answer in the time that it had.
 
-    It reads ``daemon_response_ambiguous``, like any other answer that is
-    lost. Only /await tells it apart: there it is the timeout of the call.
+    It reads what that request reads when the daemon is missing or breaks the
+    connection. Two callers tell it apart: /await, where it is the timeout of
+    the call, and wait_for, whose last probe may have had too little time to be
+    answered (``_only_time_ran_out``). Its cause is the error of the /status
+    that call_bridge sends first, when that one was not about time.
     """
 
 
@@ -3267,7 +3270,7 @@ class ClientRuntime:
             ):
                 return False
             if _socket_ran_out_of_time(error):
-                raise _ProbeOutOfTime("daemon_response_ambiguous") from None
+                raise _CallOutOfTime("daemon_response_ambiguous") from None
             raise ToolError("daemon_response_ambiguous") from None
         except daemon_credential.CredentialRefreshError as error:
             raise ToolError(daemon_credential.public_refresh_error(error)) from None
@@ -3284,6 +3287,25 @@ class ClientRuntime:
             raise ToolError("daemon_health_invalid_response")
         self._learn_serving_live_profile(payload)
         return True
+
+    def daemon_port_open(self) -> bool:
+        """Whether a process listens on the daemon's port.
+
+        A daemon with too little CPU stops taking connections, and Windows
+        then refuses them as if it were gone. The list of open sockets tells
+        both apart, and needs no answer from the daemon.
+        """
+
+        return orphan_guard._native_listener_pid_for_port(self.port) is not None
+
+    def daemon_answers(self, timeout_s: float = 5.0) -> bool:
+        """Whether the daemon that is there answers one /status.
+
+        False when it does not take the connection. ``_call`` would then look
+        for another daemon, and start one.
+        """
+
+        return self._daemon_healthy(self._time_fn() + timeout_s)
 
     def _daemon_missing_error(self) -> str:
         if not self._auto_spawn_daemon:
@@ -3428,6 +3450,16 @@ class ClientRuntime:
         if deadline is not None:
             call_deadline = min(call_deadline, float(deadline))
 
+        def no_answer(
+            text: str, error: AccreditedTransportError | None = None
+        ) -> ToolError:
+            # The same text, typed when what ended is the time of the request.
+            if call_deadline - self._time_fn() <= 0.0 or (
+                error is not None and _socket_ran_out_of_time(error)
+            ):
+                return _CallOutOfTime(text)
+            return ToolError(text)
+
         def remaining_timeout() -> float:
             remaining = call_deadline - self._time_fn()
             if remaining <= 0.0:
@@ -3435,7 +3467,7 @@ class ClientRuntime:
                 # caller-imposed deadline is a timeout, not a missing daemon.
                 if path == "/await":
                     raise _CallBudgetExpired()
-                raise ToolError("daemon_unavailable")
+                raise no_answer("daemon_unavailable")
             return remaining
 
         def raise_ambiguous(error: AccreditedTransportError) -> None:
@@ -3449,6 +3481,10 @@ class ClientRuntime:
                 or call_deadline - self._time_fn() <= 0.0
             ):
                 raise _CallBudgetExpired()
+            # The other requests are out of time only when the socket waited to
+            # the end: a connection that breaks is an error, however late.
+            if _socket_ran_out_of_time(error):
+                raise _CallOutOfTime("daemon_response_ambiguous")
             raise ToolError("daemon_response_ambiguous")
 
         try:
@@ -3472,7 +3508,7 @@ class ClientRuntime:
                 # A deadline that expires inside the discovery probe raises a bare
                 # TimeoutError there; it is the same expired budget as above.
                 daemon_ready = False
-            except _ProbeOutOfTime:
+            except _CallOutOfTime:
                 # And so it is when it expires once the probe sent its /status.
                 if path != "/await":
                     raise
@@ -3480,7 +3516,7 @@ class ClientRuntime:
             if not daemon_ready:
                 if path == "/await":
                     raise _CallBudgetExpired() from None
-                raise ToolError(self._daemon_missing_error()) from None
+                raise no_answer(self._daemon_missing_error(), error) from None
             try:
                 # This hop is a resend. _await_replay_query drops wait_ms so
                 # the first transmission of the recovery is the immediate poll.
@@ -3506,15 +3542,15 @@ class ClientRuntime:
                     raise_ambiguous(retry_error)
                 if path == "/await":
                     raise _CallBudgetExpired() from None
-                raise ToolError("daemon_unavailable") from None
+                raise no_answer("daemon_unavailable", retry_error) from None
             except (ConnectionError, OSError):
                 if path == "/await":
                     raise _CallBudgetExpired() from None
-                raise ToolError("daemon_unavailable") from None
+                raise no_answer("daemon_unavailable") from None
         except (ConnectionError, OSError):
             if path == "/await":
                 raise _CallBudgetExpired() from None
-            raise ToolError("daemon_unavailable") from None
+            raise no_answer("daemon_unavailable") from None
 
     async def call_bridge(
         self,
@@ -3525,6 +3561,7 @@ class ClientRuntime:
         expected_fence: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         deadline = self._time_fn() + timeout_s
+        status_error: ToolError | None = None
         if cmd in _BRIDGE_WORLD_READ_COMMANDS:
             # BUG-037: the liveness probe must not outlive the caller's deadline.
             probe_budget = min(
@@ -3536,6 +3573,14 @@ class ClientRuntime:
                     snapshot = await self.bridge_status_payload(
                         timeout_s=probe_budget
                     )
+                except _CallOutOfTime:
+                    # A precheck that ran out of time belongs to the caller's
+                    # request, which reports it below.
+                    snapshot = None
+                except ToolError as error:
+                    # That request finds out for itself, unless this error left
+                    # it too little time. Then wait_for asks the daemon again.
+                    snapshot, status_error = None, error
                 except Exception:
                     snapshot = None
             if _has_ready_snapshot_shape(snapshot):
@@ -3559,13 +3604,16 @@ class ClientRuntime:
         self._allow_stale_policy = not command_requires_lease(cmd)
         command_id: int | None = None
         try:
-            status, payload = await _enqueue_through_cancellation(
-                self,
-                lambda: self._call(
-                    "POST", "/enqueue", request_payload, None, timeout_s, deadline
-                ),
-                lease_token,
-            )
+            try:
+                status, payload = await _enqueue_through_cancellation(
+                    self,
+                    lambda: self._call(
+                        "POST", "/enqueue", request_payload, None, timeout_s, deadline
+                    ),
+                    lease_token,
+                )
+            except _CallOutOfTime as error:
+                raise error from status_error
             if status == 200:
                 if "id" not in payload:
                     raise ToolError("daemon_bad_enqueue_response")
@@ -6914,7 +6962,8 @@ async def execute_wait_for(
         ``timeout waiting for`` is the probe budget from ``_await_result``.
         Before the global deadline that message stays a tool error. Ownership,
         version, authentication and ambiguous-response errors do not match
-        this prefix, so a late clock never rewrites them.
+        this prefix, so a late clock never rewrites them. A probe with no time
+        to be answered is ``_only_time_ran_out``.
         """
         if not message.startswith("timeout waiting for"):
             return None
@@ -6932,6 +6981,44 @@ async def execute_wait_for(
             last_error="probe_timeout",
             on_timeout=on_timeout,
         )
+
+    async def _only_time_ran_out(
+        error: ToolError, probe_budget_s: float
+    ) -> bool:
+        """Whether this probe failed only because the wait had no time left.
+
+        The last probe can start with a few ms, or spend them on its /status
+        precheck. Its next request then reads ``daemon_unavailable``, autospawn
+        disabled or ``daemon_response_ambiguous``, as with a daemon that is
+        gone, so the text does not decide. The daemon has to be there: its port
+        is open. In doubt it also has to answer a /status now. There is doubt
+        when the probe had a second of its own, because the daemon may be hung,
+        and when that precheck failed for another reason than time. If the
+        daemon answers, only the wait's time ran out.
+        """
+        # With wait left, only the probe's own budget ended. The margin is for
+        # a clock that still shows a few ms after the socket used them up.
+        if (
+            not isinstance(error, _CallOutOfTime)
+            or deadline - time.monotonic() > POLL_INTERVAL_S
+            or not await asyncio.to_thread(runtime.daemon_port_open)
+        ):
+            return False
+        # The precheck of call_bridge belongs to the probe: what counts is the
+        # budget the probe started with, not what its /status left behind.
+        precheck_error = error.__cause__
+        if precheck_error is None and probe_budget_s < LIVENESS_STATUS_TIMEOUT_S:
+            return True
+        # With the 5 s of any other request, not the 1 s of a liveness probe:
+        # this answer decides the result, and a daemon that is only short of
+        # CPU has needed 2 s to give it.
+        try:
+            answers = await asyncio.to_thread(runtime.daemon_answers)
+        except (_CallOutOfTime, OSError):
+            answers, error = False, ToolError("daemon_response_ambiguous")
+        if not answers:
+            raise (precheck_error or error) from None
+        return True
 
     if condition == "log_matches":
         async with _tool_lock_until(runtime, deadline) as held:
@@ -7159,6 +7246,9 @@ async def execute_wait_for(
                         "telemetry_read", entity_args, "server", probe_timeout
                     )
                 except ToolError as exc:
+                    if await _only_time_ran_out(exc, probe_timeout):
+                        last_error = last_error or "probe_timeout"
+                        break
                     structured = _probe_timeout_at_deadline(str(exc))
                     if structured is not None:
                         return structured
@@ -7182,6 +7272,9 @@ async def execute_wait_for(
                     if not_ready is not None:
                         raise ToolError(not_ready)
                 except ToolError as exc:
+                    if await _only_time_ran_out(exc, probe_timeout):
+                        last_error = last_error or "probe_timeout"
+                        break
                     message = str(exc)
                     if message in _WAIT_FOR_RETRYABLE_NOT_READY:
                         not_ready_probes += 1
