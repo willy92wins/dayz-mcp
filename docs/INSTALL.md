@@ -160,6 +160,13 @@ host has not answered, and starts a new one on the next host line, which waits
 for it to start: a host that leaves a finished thread's stdin open keeps only
 the supervisor. The lease has run out by then, so the next call that needs it
 reads `lease_required`. `--no-supervised` / `-NoSupervised` opts out.
+
+Neither the reload nor the retirement works yet for a client that speaks MCP
+`2026-07-28`, which recent Claude Code versions do when the server answers in
+time: its worker stays up, and `server_reload` answers
+`modern_protocol_unsupported`. To pick up edited sources there, reconnect the
+server from the client.
+
 `python install_mcp.py --register` refuses to drop an option the current
 registrations carry (`registration_would_drop_options` names each one) unless
 you add `--allow-option-removal`. `.\install-mcp.ps1 -Register` only adds
