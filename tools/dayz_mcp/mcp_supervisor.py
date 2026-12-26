@@ -655,9 +655,9 @@ class Supervisor:
             if generation.failed:
                 return False
             generation.inflight[REPLAY_ID] = method
+        deadline = self._monotonic() + timeout_s
         if not self._send_worker(generation, (json.dumps(replay) + "\n").encode("utf-8")):
             return False
-        deadline = self._monotonic() + timeout_s
         with self._state:
             while True:
                 if REPLAY_ID in generation.detached:
