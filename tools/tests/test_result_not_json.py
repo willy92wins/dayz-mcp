@@ -5,23 +5,35 @@ a NaN or an infinite float as text json.loads refuses (``nan``, ``inf``,
 ``nan(ind)``, ``1.#IND`` ...). POST /result reads such a reply anyway: the
 tokens become null outside strings, the lost paths travel back in
 ``non_finite_fields``, and a reply that still does not read finishes its
-command at once with ``reply_not_json``.
+command at once with ``reply_not_json``. An order the daemon has something to
+undo for is released at that same moment.
 """
 from __future__ import annotations
 
+import copy
 import json
 import socket
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
 from unittest import mock
 
-from dayz_mcp import game_json, loopback, result_prune
+from dayz_mcp import game_json, loopback, result_prune, server
 from dayz_mcp.bridge_errors import _bridge_error
+from dayz_mcp.core import EXPECTED_BRIDGE_VERSION
+from dayz_mcp.session_coordination import ClientIdentity, SessionCoordinator
 from tests._tiers import slow_test
-from tests.fence_helpers import INST_CLIENT, INST_SERVER, bind_both_peers
+from tests.fence_helpers import (
+    INST_CLIENT,
+    INST_SERVER,
+    bind_both_peers,
+    poll_census_query,
+)
+from tests.lease_helpers import SequentialIds
+from tests.xai_helpers import _base_commands, wire_caps, xai_wire
 
 KEY = "test-key"
 
@@ -355,7 +367,8 @@ class UnreadableReplyTest(_ReplyHttpCase):
             if line.startswith(f"RESULT id={command_id} ") and "reply_not_json=1" in line
         ]
         self.assertEqual(
-            refusal, [f"RESULT id={command_id} reply_not_json=1 non_finite=0"]
+            refusal,
+            [f"RESULT id={command_id} reply_not_json=1 non_finite=0 http=200"],
         )
         self.assertNotIn("speedo", "".join(self.log))
 
@@ -396,11 +409,19 @@ class UnreadableReplyTest(_ReplyHttpCase):
             if line.startswith(f"RESULT id={command_id} ") and "reply_not_json=1" in line
         ]
         self.assertEqual(
-            refusal, [f"RESULT id={command_id} reply_not_json=1 non_finite=2"]
+            refusal, [f"RESULT id={command_id} reply_not_json=1 non_finite=2 http=200"]
         )
         self.assertTrue(str(result.get("detail")).startswith(f"position {len(raw)}: "), result)
+        # The command already has its answer: another unreadable reply is a
+        # duplicate and leaves that answer as it was.
+        self.assertEqual(
+            self.post_result(raw, inst=INST_SERVER),
+            (200, {"ok": True, "duplicate": True}),
+        )
+        self.assertEqual(self.await_result(command_id), result)
         # The position still points into the text the game sent after tokens of
         # another length were replaced.
+        command_id = self.delivered()
         raw = (
             '{"id": %d, "ok": 1, "telemetry": {"speedo": 1.#IND00, "agl": Infinity, '
             '"wheels": [{"x": 1.0, "y": }]}}'
@@ -544,6 +565,539 @@ class OtherRoutesAndSizeTest(_ReplyHttpCase):
         self.assertEqual(
             result["non_finite_fields"], [f"telemetry.wheels[{index}]" for index in range(20)]
         )
+
+
+HOLD_SESSION = "session-unreadable"
+HOLD_OWNER = {
+    "platform": "unknown",
+    "pid": 4343,
+    "ppid": 10,
+    "started_at_utc": "2026-07-14T20:00:01Z",
+    "session_id": HOLD_SESSION,
+    "task_label": "unreadable",
+}
+HOLD_ARGS = {"action": "ActionDeployObject", "selector": "world", "hold_timeout_s": 1.0}
+CAMERA_KEYS = [
+    {"t": t, "cam_pos": [t, 2.0, 0.0], "cam_orientation": [0.0, 0.0, 0.0]}
+    for t in (0, 3.0, 6.0)
+]
+SPAWN_WIRE = {
+    "faction": "West",
+    "count": 2,
+    "pos": [1.0, 2.0, 3.0],
+    "loadout": "",
+    "formation": "Vee",
+    "behaviour": "HOLD",
+    "waypoints": [],
+    "spawn_token": "b" * 32,
+}
+# Wire arguments each RELEASE_REGISTRY source needs to be admitted. A new
+# registry entry without them fails the walk.
+RELEASE_WIRES = {
+    "player_look_at": ("client", {"pos": [0.0, 1.0, 10.0], "timeout_s": 4.0}),
+    "action_hold": ("client", HOLD_ARGS),
+    "survivor_drive": (
+        "server",
+        {"object_id": 7, "heading": 90.0, "heading_set": True, "speed": 1.0, "speed_set": True},
+    ),
+    "camera_path_play": (
+        "client",
+        {"mode": "play", "keys": CAMERA_KEYS, "easing": "linear", "path_id": "unreadable"},
+    ),
+    "ai_group_spawn": ("server", SPAWN_WIRE),
+}
+
+
+class _AuditSink(list):
+    """Audit writer that keeps every event written to it, in order."""
+
+    def write(self, event: dict) -> bool:
+        self.append(event)
+        return True
+
+
+class UnreadableReplyReleaseTest(_ReplyHttpCase):
+    """An unreadable reply ends its order and publishes its release at once."""
+
+    def _poll_commands(self, peer: str, *, expansion: bool = False) -> list[dict]:
+        query: dict[str, str] = {
+            "peer": peer,
+            "inst": INST_SERVER if peer == "server" else INST_CLIENT,
+            "ver": f"{EXPECTED_BRIDGE_VERSION}~1.29",
+        }
+        if expansion and peer == "server":
+            commands = list(
+                dict.fromkeys(
+                    [*_base_commands(), "ai_group_spawn", "ai_group_release", "lease_close"]
+                )
+            )
+            query["caps"] = ",".join(wire_caps(commands))
+            query["ach"] = server.EXPECTED_SERVER_ARG_CONTRACT_HASH
+            query["xai"] = xai_wire(commands)
+        else:
+            query.update(poll_census_query(peer))
+        status, body = self.request("GET", "/poll", None, **query)
+        self.assertEqual(status, 200, body)
+        return list(body["commands"])
+
+    def _owned(self, cleanup=None) -> tuple[SessionCoordinator, str]:
+        state = self.state
+        state.daemon_generation = "gen-unreadable"
+        state.retail_probe = lambda: {"known": True, "processes": []}
+        coordinator = SessionCoordinator(
+            token_fn=SequentialIds("unreadable-token"),
+            id_fn=SequentialIds("unreadable-lease"),
+            audit=lambda _event: True,
+            cleanup=cleanup or state.cleanup_owner,
+        )
+        state.coordination = coordinator
+        self._poll_commands("client")
+        status, active = coordinator.acquire(
+            ClientIdentity.from_payload(HOLD_OWNER), "unreadable"
+        )
+        self.assertEqual(status, 200, active)
+        return coordinator, str(active["lease_token"])
+
+    def _armed_hold(self, token: str, *, timeout_s: float = 0.0) -> tuple[int, str]:
+        # /enqueue stores 0.0 when the order names no time limit.
+        status, queued = self.state.enqueue_command(
+            "action_hold",
+            copy.deepcopy(HOLD_ARGS),
+            peer="client",
+            identity_payload=HOLD_OWNER,
+            lease_token=token,
+            operation_timeout_s=timeout_s,
+        )
+        self.assertEqual(status, 200, queued)
+        command_id = int(queued["id"])
+        hold_id = str(queued["hold_id"])
+        delivered = self._poll_commands("client")
+        self.assertIn(command_id, [item["id"] for item in delivered])
+        self.assertIs(self.state._holds[hold_id]["delivered"], True)
+        return command_id, hold_id
+
+    def _abandon(self, command_id: int, token: str) -> tuple[int, dict]:
+        body = json.dumps(
+            {
+                "identity": HOLD_OWNER,
+                "generation": self.state.daemon_generation,
+                "id": command_id,
+                "reason": "cancelled",
+                "lease_token": token,
+            }
+        ).encode("utf-8")
+        return self.request("POST", "/abandon", body)
+
+    def _cut(self, command_id: int, hold_id: str) -> str:
+        return (
+            '{"id": %d, "ok": 1, "hold_protocol": 1, "hold_id": "%s", '
+            '"telemetry": {"speedo": ' % (command_id, hold_id)
+        )
+
+    def _result_lines(self, before: int, command_id: int) -> list[str]:
+        return [
+            line
+            for line in self.log[before:]
+            if line.startswith(f"RESULT id={command_id} ")
+        ]
+
+    def test_an_unreadable_hold_reply_ends_it_and_releases_the_hold_at_once(self) -> None:
+        audits = _AuditSink()
+        self.state.audit_writer = audits
+        _coordinator, token = self._owned()
+        command_id, hold_id = self._armed_hold(token)
+        before = len(self.log)
+        self.assertEqual(
+            self.post_result(self._cut(command_id, hold_id), inst=INST_CLIENT),
+            (200, {"ok": True}),
+        )
+        result = self.await_result(command_id)
+        self.assertEqual(
+            (result.get("id"), result.get("ok"), result.get("error")),
+            (command_id, 0, "reply_not_json"),
+        )
+        self.assertIn("position ", str(result.get("detail")))
+        self.assertEqual(
+            self._result_lines(before, command_id),
+            [
+                f"RESULT id={command_id} reply_not_json=1 non_finite=0 http=200 "
+                "release=release_queued"
+            ],
+        )
+        released = [event for event in audits if event.get("event") == "abandon_release"]
+        self.assertEqual(
+            [
+                (event.get("command_id"), event.get("reason"), event.get("decision"))
+                for event in released
+            ],
+            [(command_id, "reply_not_json", "release_queued")],
+        )
+        delivered = self._poll_commands("client")
+        self.assertEqual(
+            [(item["cmd"], item["args"]) for item in delivered],
+            [("action_hold_cancel", {"hold_id": hold_id})],
+        )
+        status, again = self.state.enqueue_command(
+            "action_hold",
+            copy.deepcopy(HOLD_ARGS),
+            peer="client",
+            identity_payload=HOLD_OWNER,
+            lease_token=token,
+        )
+        self.assertEqual((status, again.get("error")), (409, "hold_unreconciled"))
+        self.assertEqual(self._abandon(command_id, token), (200, {"status": "noop"}))
+        self.assertEqual(self._poll_commands("client"), [])
+
+    def test_the_addons_retry_of_an_unreadable_reply_is_a_duplicate_with_one_release(
+        self,
+    ) -> None:
+        _coordinator, token = self._owned()
+        command_id, hold_id = self._armed_hold(token)
+        raw = self._cut(command_id, hold_id)
+        before = len(self.log)
+        self.assertEqual(self.post_result(raw, inst=INST_CLIENT), (200, {"ok": True}))
+        self.assertEqual(
+            self.post_result(raw, inst=INST_CLIENT, retry=True),
+            (200, {"ok": True, "duplicate": True}),
+        )
+        self.assertEqual(
+            self._result_lines(before, command_id),
+            [
+                f"RESULT id={command_id} reply_not_json=1 non_finite=0 http=200 "
+                "release=release_queued",
+                f"RESULT id={command_id} reply_not_json=1 non_finite=0 http=200 "
+                "retry=1 duplicate=1",
+            ],
+        )
+        result = self.await_result(command_id)
+        self.assertEqual(result.get("error"), "reply_not_json")
+        cancels = [
+            item
+            for item in self._poll_commands("client")
+            if item["cmd"] == "action_hold_cancel"
+        ]
+        self.assertEqual([item["args"] for item in cancels], [{"hold_id": hold_id}])
+
+    def test_an_unreadable_reply_from_another_instance_is_discarded_and_audited(
+        self,
+    ) -> None:
+        audits = _AuditSink()
+        self.state.audit_writer = audits
+        _coordinator, token = self._owned()
+        command_id, hold_id = self._armed_hold(token, timeout_s=30.0)
+        self.assertEqual(
+            self.post_result(self._cut(command_id, hold_id), inst=INST_SERVER),
+            (200, {"ok": True, "discarded": True}),
+        )
+        fenced = [event for event in audits if event.get("event") == "late_result_fenced"]
+        self.assertEqual(len(fenced), 1, audits)
+        self.assertEqual(
+            (
+                fenced[0].get("command_id"),
+                fenced[0].get("reason"),
+                fenced[0].get("decision"),
+            ),
+            (command_id, "instance_mismatch", "discarded"),
+        )
+        self.assertEqual(
+            [event for event in audits if event.get("event") == "abandon_release"], []
+        )
+        self.assertNotIn(command_id, self.state._results)
+        self.assertIn(command_id, self.state._broker_rows)
+        self.assertEqual(self._poll_commands("client"), [])
+        record = self.state._holds[hold_id]
+        self.assertIs(record["closed"], False)
+        self.assertIs(record["needs_fence"], False)
+
+        good = json.dumps(
+            {
+                "id": command_id,
+                "ok": 1,
+                "hold_protocol": 1,
+                "hold_id": hold_id,
+                "cleanup_complete": 1,
+            }
+        )
+        self.assertEqual(self.post_result(good, inst=INST_CLIENT), (200, {"ok": True}))
+        self.assertEqual(self.await_result(command_id)["ok"], 1)
+        record = self.state._holds[hold_id]
+        self.assertIs(record["closed"], True)
+        self.assertIs(record["needs_fence"], False)
+        self.assertNotIn(command_id, self.state._broker_rows)
+
+    def test_another_instance_cannot_touch_the_error_of_a_released_order(self) -> None:
+        audits = _AuditSink()
+        self.state.audit_writer = audits
+        _coordinator, token = self._owned()
+        command_id, hold_id = self._armed_hold(token, timeout_s=30.0)
+        self.assertEqual(
+            self.post_result(self._cut(command_id, hold_id), inst=INST_CLIENT),
+            (200, {"ok": True}),
+        )
+        self.assertEqual(
+            self.post_result(json.dumps({"id": command_id, "ok": 1}), inst=INST_SERVER),
+            (200, {"ok": True, "discarded": True}),
+        )
+        fenced = [event for event in audits if event.get("event") == "late_result_fenced"]
+        self.assertEqual([event.get("command_id") for event in fenced], [command_id], audits)
+        self.assertEqual(self.await_result(command_id)["error"], "reply_not_json")
+
+    def test_an_unreadable_copy_of_a_stored_spawn_answer_changes_nothing(self) -> None:
+        _coordinator, token = self._owned()
+        self._poll_commands("server", expansion=True)
+        status, queued = self.state.enqueue_command(
+            "ai_group_spawn",
+            copy.deepcopy(SPAWN_WIRE),
+            peer="server",
+            identity_payload=HOLD_OWNER,
+            lease_token=token,
+            operation_timeout_s=30.0,
+        )
+        self.assertEqual(status, 200, queued)
+        command_id = int(queued["id"])
+        delivered = self._poll_commands("server", expansion=True)
+        self.assertIn(command_id, [item["id"] for item in delivered])
+        good = json.dumps({"id": command_id, "ok": 1, "spawned": 2})
+        self.assertEqual(self.post_result(good, inst=INST_SERVER), (200, {"ok": True}))
+        self.assertIs(self.state._broker_rows[command_id]["answered"], True)
+        raw = '{"id": %d, "ok": 1, "spawned": 2, "telemetry": {"speedo": ' % command_id
+        self.assertEqual(
+            self.post_result(raw, inst=INST_SERVER),
+            (200, {"ok": True, "duplicate": True}),
+        )
+        result = self.await_result(command_id)
+        self.assertEqual((result.get("ok"), result.get("spawned")), (1, 2))
+        self.assertEqual(self._poll_commands("server", expansion=True), [])
+        self.assertEqual(
+            [item["cmd"] for item in self.state._bound_queues[INST_SERVER]], []
+        )
+
+    def test_an_unreadable_reply_past_the_deadline_is_discarded_and_releases(self) -> None:
+        now = [time.monotonic()]
+        self.state._time_fn = lambda: now[0]
+        _coordinator, token = self._owned()
+        command_id, hold_id = self._armed_hold(token, timeout_s=5.0)
+        now[0] += 6.0
+        before = len(self.log)
+        self.assertEqual(
+            self.post_result(self._cut(command_id, hold_id), inst=INST_CLIENT),
+            (200, {"ok": True, "discarded": True}),
+        )
+        self.assertNotIn(command_id, self.state._results)
+        self.assertEqual(
+            self._result_lines(before, command_id),
+            [
+                f"RESULT id={command_id} reply_not_json=1 non_finite=0 http=200 "
+                "discarded=1 release=release_queued"
+            ],
+        )
+        cancels = [
+            item
+            for item in self._poll_commands("client")
+            if item["cmd"] == "action_hold_cancel"
+        ]
+        self.assertEqual([item["args"] for item in cancels], [{"hold_id": hold_id}])
+
+    def test_the_lease_operation_is_finished_once_and_its_release_does_not_wait(
+        self,
+    ) -> None:
+        coordinator, token = self._owned()
+        status, queued = self.state.enqueue_command(
+            "player_look_at",
+            copy.deepcopy(RELEASE_WIRES["player_look_at"][1]),
+            peer="client",
+            identity_payload=HOLD_OWNER,
+            lease_token=token,
+            operation_timeout_s=30.0,
+        )
+        self.assertEqual(status, 200, queued)
+        command_id = int(queued["id"])
+        self.assertIn(command_id, [item["id"] for item in self._poll_commands("client")])
+        self.assertEqual(self.state.pending_for_owner(HOLD_SESSION), 1)
+        finished = mock.patch.object(
+            coordinator,
+            "finish_operation_exact",
+            wraps=coordinator.finish_operation_exact,
+        )
+        spy = finished.start()
+        self.addCleanup(finished.stop)
+        raw = '{"id": %d, "ok": 1, "telemetry": {"speedo": ' % command_id
+        self.assertEqual(self.post_result(raw, inst=INST_CLIENT), (200, {"ok": True}))
+        self.assertNotIn(command_id, self.state._command_owner)
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(spy.call_args.args[2], command_id)
+        self.assertIs(spy.call_args.kwargs.get("command_succeeded"), False)
+        releases = [
+            item
+            for item in self._poll_commands("client")
+            if item["cmd"] == "player_look_at_release"
+        ]
+        self.assertEqual([item["args"] for item in releases], [{"command_id": command_id}])
+        client = ClientIdentity.from_payload(HOLD_OWNER)
+        status, released = coordinator.release(client, token, "owner_release")
+        self.assertEqual((status, released.get("released")), (200, True), released)
+        self.assertEqual(spy.call_count, 1)
+
+    def test_a_quarantined_retail_release_is_degraded_and_the_answer_arrives(self) -> None:
+        _coordinator, token = self._owned()
+        command_id, hold_id = self._armed_hold(token)
+        self.state.retail_probe = lambda: {
+            "known": True,
+            "processes": [{"name": "DayZ_x64.exe"}],
+        }
+        before = len(self.log)
+        self.assertEqual(
+            self.post_result(self._cut(command_id, hold_id), inst=INST_CLIENT),
+            (200, {"ok": True}),
+        )
+        result = self.await_result(command_id)
+        self.assertEqual(
+            (result.get("id"), result.get("error")), (command_id, "reply_not_json")
+        )
+        self.assertEqual(
+            self._result_lines(before, command_id),
+            [
+                f"RESULT id={command_id} reply_not_json=1 non_finite=0 http=200 "
+                "release=cleanup_degraded"
+            ],
+        )
+        self.assertEqual(
+            [item["cmd"] for item in self.state._bound_queues[INST_CLIENT]], []
+        )
+        self.assertIn("test-run", self.state._hold_blocked_runs)
+
+    def test_a_readable_hold_reply_with_a_lost_number_still_closes_the_hold(self) -> None:
+        _coordinator, token = self._owned()
+        command_id, hold_id = self._armed_hold(token)
+        raw = (
+            '{"id": %d, "ok": 1, "hold_protocol": 1, "hold_id": "%s", '
+            '"cleanup_complete": 1, "duration_s": nan}'
+        ) % (command_id, hold_id)
+        self.assertEqual(self.post_result(raw, inst=INST_CLIENT), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(result["ok"], 1)
+        self.assertIsNone(result["duration_s"])
+        self.assertEqual(result["non_finite_fields"], ["duration_s"])
+        record = self.state._holds[hold_id]
+        self.assertIs(record["closed"], True)
+        self.assertIs(record["needs_fence"], False)
+        self.assertNotIn("test-run", self.state._hold_blocked_runs)
+
+    def test_an_unreadable_lease_close_reply_is_rejected_and_never_clean(self) -> None:
+        state = self.state
+        client = ClientIdentity.from_payload(HOLD_OWNER)
+
+        def cleanup(session_id: str, lease_id: str, reason: str, vehicle_active: bool):
+            result = state.cleanup_owner(session_id, lease_id, reason, vehicle_active)
+            state.fence_runs(["test-run"])
+            return result
+
+        coordinator, token = self._owned(cleanup)
+        status, queued = state.enqueue_command(
+            "camera_path_play",
+            copy.deepcopy(RELEASE_WIRES["camera_path_play"][1]),
+            peer="client",
+            identity_payload=HOLD_OWNER,
+            lease_token=token,
+            operation_timeout_s=30.0,
+        )
+        self.assertEqual(status, 200, queued)
+        play_id = int(queued["id"])
+        self.assertIn(play_id, [item["id"] for item in self._poll_commands("client")])
+        self.assertEqual(
+            self.post_result('{"id": %d, "ok": 1}' % play_id, inst=INST_CLIENT),
+            (200, {"ok": True}),
+        )
+        status, released = coordinator.release(client, token, "owner_release")
+        self.assertEqual(status, 200, released)
+        self.assertEqual(released["cleanup"].get("lease_close_enqueued"), 1, released)
+        closes = [
+            item for item in self._poll_commands("client") if item["cmd"] == "lease_close_client"
+        ]
+        self.assertEqual(len(closes), 1, closes)
+        close_id = int(closes[0]["id"])
+        raw = '{"id": %d, "ok": 1, "lease_close_client": {"state": "clean"' % close_id
+        self.assertEqual(self.post_result(raw, inst=INST_CLIENT), (200, {"ok": True}))
+        row = coordinator._lease_end_rows[("test-run", "client")]
+        self.assertEqual(row.state, "owed")
+        self.assertEqual(row.reasons, ["close_rejected:reply_not_json"])
+        round_ = coordinator._lease_end_round
+        self.assertIsNotNone(round_)
+        assert round_ is not None
+        self.assertEqual(
+            [item for item in round_.settled if item.get("peer") == "client"], []
+        )
+
+    def test_an_unreadable_cancel_reply_is_discarded_and_clears_no_fence(self) -> None:
+        _coordinator, token = self._owned()
+        command_id, hold_id = self._armed_hold(token)
+        abandoned = self.state.abandon_command(command_id, "cancelled")
+        self.assertEqual(abandoned.get("status"), "release_queued", abandoned)
+        cancel_id = int(abandoned["release_id"])
+        delivered = self._poll_commands("client")
+        self.assertIn(
+            cancel_id,
+            [item["id"] for item in delivered if item["cmd"] == "action_hold_cancel"],
+        )
+        self.assertIn("test-run", self.state._hold_blocked_runs)
+        raw = (
+            '{"id": %d, "ok": 1, "hold_protocol": 1, "hold_id": "%s", "note": "'
+            % (cancel_id, hold_id)
+        )
+        self.assertEqual(
+            self.post_result(raw, inst=INST_CLIENT), (200, {"ok": True})
+        )
+        self.assertNotIn(cancel_id, self.state._results)
+        self.assertIsNone(self.state.take_result(cancel_id))
+        self.assertNotIn(cancel_id, self.state._fire_and_forget_ids)
+        self.assertIn("test-run", self.state._hold_blocked_runs)
+        self.assertIs(self.state._holds[hold_id]["closed"], False)
+        self.assertIs(self.state._holds[hold_id]["needs_fence"], True)
+
+    def test_a_duplicated_key_leaves_no_empty_non_finite_fields(self) -> None:
+        command_id = self.delivered()
+        raw = '{"id": %d, "ok": 1, "a": nan, "a": 1.0}' % command_id
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(self.without_meta(result), {"id": command_id, "ok": 1, "a": 1.0})
+
+    def test_every_release_source_releases_on_its_unreadable_reply(self) -> None:
+        registry = loopback.RELEASE_REGISTRY
+        self.assertTrue(registry)
+        for index, (source, release, _builder) in enumerate(registry):
+            with self.subTest(source=source):
+                if index:
+                    self.tearDown()
+                    self.setUp()
+                self._registry_entry_releases_once(source, release)
+
+    def _registry_entry_releases_once(self, source: str, release: str) -> None:
+        self.assertIn(source, RELEASE_WIRES, f"no wire arguments for {source}")
+        peer, wire = RELEASE_WIRES[source]
+        _coordinator, token = self._owned()
+        if peer == "server":
+            self._poll_commands("server", expansion=True)
+        status, queued = self.state.enqueue_command(
+            source,
+            copy.deepcopy(wire),
+            peer=peer,
+            identity_payload=HOLD_OWNER,
+            lease_token=token,
+        )
+        self.assertEqual(status, 200, queued)
+        command_id = int(queued["id"])
+        delivered = self._poll_commands(peer, expansion=peer == "server")
+        self.assertIn(command_id, [item["id"] for item in delivered])
+        instance = INST_SERVER if peer == "server" else INST_CLIENT
+        raw = '{"id": %d, "ok": 1, "telemetry": {"speedo": ' % command_id
+        self.assertEqual(self.post_result(raw, inst=instance), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(
+            (result.get("id"), result.get("ok"), result.get("error")),
+            (command_id, 0, "reply_not_json"),
+        )
+        after = self._poll_commands(peer, expansion=peer == "server")
+        self.assertEqual([item["cmd"] for item in after], [release], after)
 
 
 if __name__ == "__main__":
