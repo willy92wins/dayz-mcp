@@ -585,7 +585,10 @@ and the same two policy documents, installed under
   policy names (`default_source`, `dev_root`, `mod_roots`, `mission_roots`):
   the first one not on disk answers
   `python_launcher_folder_missing`, with a remedy naming the project, the
-  folder and the policy file. A policy that names a missing `DayZDiag_x64.exe`
+  folder and the policy file. A folder whose parent this Windows user cannot
+  open is not called missing: the installer then answers
+  `identity_open_failed:<path>` and its remedy names the folder. A policy
+  that names a missing `DayZDiag_x64.exe`
   answers `python_launcher_game_missing`, as before. An installed bundle with a
   file open in another program answers `python_launcher_bundle_in_use`, with a
   remedy to close the games (`dayz_test_stop`) and the MCP clients that use it,

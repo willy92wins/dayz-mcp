@@ -926,85 +926,97 @@ class DaemonStartupElectionProcessTest(HangGuardedTestCase):
     @slow_test
     def test_real_run_daemon_crash_boundaries_recover_in_second_wave(self) -> None:
         stages = ("migration", "bind", "activation", "status")
-        for stage in stages:
-            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temporary:
-                base = Path(temporary)
-                localappdata = base / "local"
-                runtime = localappdata / "DayZ_MCP"
-                runtime.mkdir(parents=True)
-                source = b'{"runs":[],"version":1}\n'
-                (runtime / "runs.json").write_bytes(source)
-                migration = base / "migration"
-                signal = base / "crashed"
-                port = unused_port()
-                keyfile = base / "fixture.key"
-                keyfile.write_text("fixture-key", encoding="ascii")
-                keyfile.chmod(0o600)
-                cwd = fixture_daemon_cwd()
-                base_environment = os.environ.copy()
-                base_environment["LOCALAPPDATA"] = str(localappdata)
-                first_environment = fixture_environment(
-                    base_environment,
-                    mode=stage,
-                    signal=signal,
-                    migration=migration,
-                )
-
-                first = run_owned_fixture(
-                    fixture_daemon_argv(port, keyfile),
-                    cwd=cwd,
-                    env=first_environment,
-                    timeout=12.0,
-                )
-                self.assertEqual(first.returncode, 91, first.stderr)
-                self.assertEqual(signal.read_text(encoding="ascii"), stage)
-
-                second_environment = fixture_environment(
-                    base_environment,
-                    mode="none",
-                    signal=base / "unused-signal",
-                    migration=migration,
-                )
-                second = subprocess.Popen(
-                    fixture_daemon_argv(port, keyfile),
-                    cwd=cwd,
-                    env=second_environment,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                deadline = time.monotonic() + DAEMON_STARTUP_BUDGET_S
-                payload: dict[str, object] | None = None
-                while (
-                    payload is None
-                    and second.poll() is None
-                    and time.monotonic() < deadline
-                ):
-                    url = (
-                        f"http://127.0.0.1:{port}/status?key="
-                        + urllib.parse.quote("fixture-key", safe="")
+        source = b'{"runs":[],"version":1}\n'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            second_wave: dict[str, subprocess.Popen[str]] = {}
+            payloads: dict[str, dict[str, object] | None] = {}
+            # A second daemon leaves by itself after some idle seconds. The next
+            # case runs meanwhile, and the second loop collects all of them.
+            for stage in stages:
+                with self.subTest(stage=stage):
+                    base = root / stage
+                    base.mkdir()
+                    localappdata = base / "local"
+                    runtime = localappdata / "DayZ_MCP"
+                    runtime.mkdir(parents=True)
+                    (runtime / "runs.json").write_bytes(source)
+                    migration = base / "migration"
+                    signal = base / "crashed"
+                    port = unused_port()
+                    keyfile = base / "fixture.key"
+                    keyfile.write_text("fixture-key", encoding="ascii")
+                    keyfile.chmod(0o600)
+                    cwd = fixture_daemon_cwd()
+                    base_environment = os.environ.copy()
+                    base_environment["LOCALAPPDATA"] = str(localappdata)
+                    first_environment = fixture_environment(
+                        base_environment,
+                        mode=stage,
+                        signal=signal,
+                        migration=migration,
                     )
-                    try:
-                        with urllib.request.urlopen(url, timeout=0.2) as response:
-                            payload = json.loads(response.read().decode("utf-8"))
-                    except Exception:
-                        time.sleep(0.02)
-                _stdout, stderr = communicate_owned_fixture(
-                    second, FIXTURE_DAEMON_EXIT_BUDGET_S
-                )
-                self.assertIsNotNone(payload, stderr)
-                self.assertEqual(second.returncode, 0, stderr)
-                self.assertIsInstance(payload.get("daemon_generation"), str)
-                self.assertEqual((migration / "runs.pre-v2.json").read_bytes(), source)
-                receipt = json.loads(
-                    (migration / "runs-backup-receipt.json").read_text(
-                        encoding="utf-8"
+                    first = run_owned_fixture(
+                        fixture_daemon_argv(port, keyfile),
+                        cwd=cwd,
+                        env=first_environment,
+                        timeout=12.0,
                     )
-                )
-                self.assertEqual(receipt["source"], receipt["backup"])
-                self.assertFalse(
-                    (migration / "runs-backup-transaction.json").exists()
-                )
+                    self.assertEqual(first.returncode, 91, first.stderr)
+                    self.assertEqual(signal.read_text(encoding="ascii"), stage)
+                    second_environment = fixture_environment(
+                        base_environment,
+                        mode="none",
+                        signal=base / "unused-signal",
+                        migration=migration,
+                    )
+                    # Its errors go to a file: nobody would read a pipe meanwhile.
+                    with (base / "stderr").open("wb") as errors:
+                        second = subprocess.Popen(
+                            fixture_daemon_argv(port, keyfile),
+                            cwd=cwd,
+                            env=second_environment,
+                            stdout=subprocess.DEVNULL,
+                            stderr=errors,
+                            text=True,
+                        )
+                    second_wave[stage] = second
+                    deadline = time.monotonic() + DAEMON_STARTUP_BUDGET_S
+                    payload: dict[str, object] | None = None
+                    while (
+                        payload is None
+                        and second.poll() is None
+                        and time.monotonic() < deadline
+                    ):
+                        url = (
+                            f"http://127.0.0.1:{port}/status?key="
+                            + urllib.parse.quote("fixture-key", safe="")
+                        )
+                        try:
+                            with urllib.request.urlopen(url, timeout=0.2) as response:
+                                payload = json.loads(response.read().decode("utf-8"))
+                        except Exception:
+                            time.sleep(0.02)
+                    payloads[stage] = payload
+            for stage, second in second_wave.items():
+                with self.subTest(stage=stage):
+                    migration = root / stage / "migration"
+                    communicate_owned_fixture(second, FIXTURE_DAEMON_EXIT_BUDGET_S)
+                    stderr = (root / stage / "stderr").read_text(errors="replace")
+                    payload = payloads[stage]
+                    self.assertIsNotNone(payload, stderr)
+                    self.assertEqual(second.returncode, 0, stderr)
+                    self.assertIsInstance(payload.get("daemon_generation"), str)
+                    self.assertEqual((migration / "runs.pre-v2.json").read_bytes(), source)
+                    receipt = json.loads(
+                        (migration / "runs-backup-receipt.json").read_text(
+                            encoding="utf-8"
+                        )
+                    )
+                    self.assertEqual(receipt["source"], receipt["backup"])
+                    self.assertFalse(
+                        (migration / "runs-backup-transaction.json").exists()
+                    )
 
     @slow_test
     def test_run_daemon_candidate_wave_and_cross_port_publish_one_generation(self) -> None:
