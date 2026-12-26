@@ -35,13 +35,18 @@ _BEFORE_VALUE = frozenset(":[,")
 _WHITESPACE = frozenset(" \t\r\n")
 # The first field of a reply is "id" (MCPResult, MCPMessages.c:1813).
 _FIRST_ID = re.compile(r'\s*\{\s*"id"\s*:\s*([1-9][0-9]*)\s*[,}]')
-_MARKER = "\x00n\x00"
+# Written in place of each token: json.loads turns a bare NaN into _Lost() by
+# itself (parse_constant), so no marker string is needed.
+_LOST_LITERAL = "NaN"
 
 
 class _Lost:
     """Stands for a number json.loads accepted as NaN or Infinity."""
 
     __slots__ = ()
+
+
+_LOST = _Lost()
 
 
 @dataclass(frozen=True)
@@ -71,53 +76,39 @@ class ReplyRead:
 def read_reply(text: str) -> ReplyRead:
     """Read one game reply: its JSON value, or why it is not one."""
     original = text or "{}"
-    constants: list[str] = []
+    constants = 0
 
-    def placeholder(name: str) -> _Lost:
-        constants.append(name)
-        return _Lost()
-
-    def is_lost(value: object) -> bool:
-        return type(value) is _Lost
+    def placeholder(_name: str) -> _Lost:
+        nonlocal constants
+        constants += 1
+        return _LOST
 
     try:
         body = json.loads(original, parse_constant=placeholder)
     except (ValueError, RecursionError) as error:
-        marker = _marker_for(original)
-        literal = json.dumps(marker)
-        repaired, replaced = _replace_tokens(original, literal)
+        repaired, replaced = _replace_tokens(original)
         if not replaced:
             return _unreadable(original, _position(error, len(original)), 0)
-        seen = len(constants)
+        # Count only the constants of the parse that is read: the failed one
+        # may already have seen some.
+        constants = 0
         try:
             body = json.loads(repaired, parse_constant=placeholder)
         except (ValueError, RecursionError) as again:
             position = _position(again, len(repaired))
             return _unreadable(
                 original,
-                _original_position(replaced, len(literal), position),
+                _original_position(replaced, len(_LOST_LITERAL), position),
                 len(replaced),
             )
 
-        def is_marked(value: object) -> bool:
-            return type(value) is _Lost or (type(value) is str and value == marker)
-
-        paths = _clear_placeholders(body, is_marked)
-        return ReplyRead(
-            body=body,
-            read=True,
-            non_finite_fields=tuple(paths),
-            non_finite_values=len(replaced) + len(constants) - seen,
-        )
-
-    if type(body) is _Lost:
-        body = None
-    paths = _clear_placeholders(body, is_lost)
+    body = None if body is _LOST else body
+    paths = _clear_placeholders(body) if constants else []
     return ReplyRead(
         body=body,
         read=True,
         non_finite_fields=tuple(paths),
-        non_finite_values=len(constants),
+        non_finite_values=constants,
     )
 
 
@@ -159,14 +150,6 @@ def _first_command_id(text: str) -> int | None:
         return None
 
 
-def _marker_for(text: str) -> str:
-    """A string neither spelled raw nor escaped in text, for replaced values."""
-    marker = _MARKER
-    while marker in text or json.dumps(marker) in text:
-        marker += "\x00"
-    return marker
-
-
 def _string_end(text: str, start: int) -> int:
     """Index just past the JSON string opening at start; len(text) if unterminated."""
     index = start + 1
@@ -184,8 +167,8 @@ def _string_end(text: str, start: int) -> int:
         index = quote + 1
 
 
-def _replace_tokens(text: str, literal: str) -> tuple[str, list[tuple[int, int]]]:
-    """Every non-finite token where a value can start becomes ``literal``.
+def _replace_tokens(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Every non-finite token where a value can start becomes ``NaN``.
 
     Strings are skipped whole, so a word inside one never changes. Returns the
     new text and the (start, end) of each token replaced. One pass, no
@@ -209,7 +192,7 @@ def _replace_tokens(text: str, literal: str) -> tuple[str, list[tuple[int, int]]
                 end = match.end()
                 if end == length or text[end] in _AFTER_VALUE:
                     pieces.append(text[copied:index])
-                    pieces.append(literal)
+                    pieces.append(_LOST_LITERAL)
                     replaced.append((index, end))
                     copied = end
                     index = end
@@ -239,8 +222,8 @@ def _original_position(
     return position - shift
 
 
-def _clear_placeholders(root: Any, is_placeholder) -> list[str]:
-    """Turn every placeholder value into None in place; returns its path, in order."""
+def _clear_placeholders(root: Any) -> list[str]:
+    """Turn every _Lost value into None in place; returns its path, in order."""
     paths: list[str] = []
     if type(root) not in (dict, list):
         return paths
@@ -261,7 +244,7 @@ def _clear_placeholders(root: Any, is_placeholder) -> list[str]:
         except StopIteration:
             frames.pop()
             continue
-        if is_placeholder(value):
+        if type(value) is _Lost:
             node[key] = None
             if len(paths) < NON_FINITE_FIELDS_MAX:
                 paths.append(child_path)

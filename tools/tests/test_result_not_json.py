@@ -16,8 +16,9 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from unittest import mock
 
-from dayz_mcp import loopback, result_prune
+from dayz_mcp import game_json, loopback, result_prune
 from dayz_mcp.bridge_errors import _bridge_error
 from tests._tiers import slow_test
 from tests.fence_helpers import INST_CLIENT, INST_SERVER, bind_both_peers
@@ -254,6 +255,50 @@ class ResultTokenTest(_ReplyHttpCase):
             {"id": command_id, "ok": 1, "note": "nan inf"},
         )
 
+    def test_a_string_spelled_with_escapes_is_not_a_lost_value(self) -> None:
+        command_id = self.delivered()
+        # The old placeholder text, written with unicode escapes, next to a real
+        # token: the escaped string must arrive unchanged and only the token is
+        # lost.
+        raw = (
+            '{"id": %d, "ok": 1, "note": "\\u0000\\u006e\\u0000", '
+            '"telemetry": {"speedo": nan}}'
+        ) % command_id
+        self.assertIn('"note": "\\u0000\\u006e\\u0000"', raw)
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(
+            self.without_meta(result),
+            {
+                "id": command_id,
+                "ok": 1,
+                "note": "\x00n\x00",
+                "telemetry": {"speedo": None},
+                "non_finite_fields": ["telemetry.speedo"],
+            },
+        )
+
+    def test_a_reply_without_lost_values_is_not_walked(self) -> None:
+        command_id = self.delivered()
+        original = game_json._clear_placeholders
+        calls: list[tuple] = []
+
+        def spy(*args, **kwargs):
+            calls.append(args)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(game_json, "_clear_placeholders", side_effect=spy):
+            status, body = self.post_result(
+                '{"id": %d, "ok": 1, "telemetry": {"speedo": 1.5}}' % command_id,
+                inst=INST_SERVER,
+            )
+        self.assertEqual((status, body), (200, {"ok": True}))
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            self.without_meta(self.await_result(command_id)),
+            {"id": command_id, "ok": 1, "telemetry": {"speedo": 1.5}},
+        )
+
     def test_a_repaired_reply_logs_the_id_and_the_count_never_the_body(self) -> None:
         command_id = self.delivered()
         before = len(self.log)
@@ -353,6 +398,20 @@ class UnreadableReplyTest(_ReplyHttpCase):
         self.assertEqual(
             refusal, [f"RESULT id={command_id} reply_not_json=1 non_finite=2"]
         )
+        self.assertTrue(str(result.get("detail")).startswith(f"position {len(raw)}: "), result)
+        # The position still points into the text the game sent after tokens of
+        # another length were replaced.
+        raw = (
+            '{"id": %d, "ok": 1, "telemetry": {"speedo": 1.#IND00, "agl": Infinity, '
+            '"wheels": [{"x": 1.0, "y": }]}}'
+        ) % command_id
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(result.get("error"), "reply_not_json")
+        expected = raw.index('"y": }') + len('"y": ')
+        self.assertTrue(
+            str(result.get("detail")).startswith(f"position {expected}: "), result
+        )
 
     def test_without_a_readable_id_the_answer_stays_bad_json_and_closes(self) -> None:
         command_id = self.delivered()
@@ -374,6 +433,16 @@ class UnreadableReplyTest(_ReplyHttpCase):
                 self.assertEqual(json.loads(payload.decode("utf-8")), {"error": "bad_json"})
                 self.assertNotIn("connection", headers)
         self.assertNotIn(command_id, self.state._results)
+
+    def test_a_bare_token_as_a_key_is_reply_not_json(self) -> None:
+        command_id = self.delivered()
+        raw = '{"id": %d, "ok": 1, nan : 2}' % command_id
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(result.get("id"), command_id)
+        self.assertFalse(result.get("ok"))
+        self.assertEqual(result.get("error"), "reply_not_json")
+        self.assertTrue(str(result.get("detail")).startswith("position "), result)
 
     def test_a_reply_for_another_instance_or_an_answered_one_follows_valid_rules(
         self,
