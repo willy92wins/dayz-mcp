@@ -986,6 +986,140 @@ class WaitForOutOfTimeTest(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertGreater(clock.now, 1.01)
 
+    async def test_status_precheck_error_that_leaves_a_few_ms_keeps_its_error(
+        self,
+    ) -> None:
+        # The three failures above, with 5 ms left: /enqueue is sent, and they
+        # are too few for its answer.
+        failures = (
+            (
+                "daemon_reaccreditation_failed_open_new_session",
+                lambda cost: (
+                    "raise",
+                    cost,
+                    "daemon_identity_unverified",
+                    "pre_request",
+                    0,
+                    ConnectionError("daemon_identity_unverified"),
+                ),
+            ),
+            (
+                _DAEMON_RESPONSE_AMBIGUOUS,
+                lambda cost: (
+                    "raise",
+                    cost,
+                    "daemon_transport_failure",
+                    "post_request",
+                    1,
+                    ConnectionResetError("connection reset by peer"),
+                ),
+            ),
+            (
+                "stale_client_credential_refresh_failed",
+                lambda cost: ("respond", cost, 401, {"error": "unauthorized"}),
+            ),
+        )
+        for expected, failure in failures:
+            for condition in _CONDITIONS:
+                for on_timeout in ("error", "return"):
+                    with self.subTest(
+                        expected=expected, condition=condition, on_timeout=on_timeout
+                    ):
+                        daemon = self._new_daemon(condition)
+                        daemon.costs["/enqueue"] = (
+                            lambda now: 0.02 if now >= 1.0 else 0.0
+                        )
+                        daemon.hook = (
+                            lambda _daemon, path, now, left, failure=failure: failure(
+                                left - 0.005
+                            )
+                            if path == "/status" and now >= 1.0
+                            else None
+                        )
+                        outcome, _, _, _ = await self._execute(
+                            daemon,
+                            condition=condition,
+                            timeout_s=1.05,
+                            poll_interval_s=0.5,
+                            on_timeout=on_timeout,
+                        )
+                        kind, text = outcome
+                        self.assertEqual(kind, "error", text)
+                        self.assertIn(expected, str(text))
+                        last = daemon.requests[-1]
+                        self.assertEqual(last["path"], "/enqueue")
+                        self.assertAlmostEqual(last["left"], 0.005)
+
+    async def test_daemon_that_dies_during_the_status_precheck_keeps_its_error(
+        self,
+    ) -> None:
+        # That /status breaks because the daemon died. Nobody listens on the
+        # port, so the error is the one of a daemon that is gone.
+        for left_s, expected in ((0.005, _AUTOSPAWN_DISABLED), (0.0, "daemon_unavailable")):
+            for condition in _CONDITIONS:
+                with self.subTest(left_s=left_s, condition=condition):
+                    daemon = self._new_daemon(condition)
+                    daemon.state_at = lambda now: "dead" if now > 1.0 else "alive"
+                    daemon.hook = lambda _daemon, path, now, left, left_s=left_s: (
+                        (
+                            "raise",
+                            left - left_s,
+                            "daemon_transport_failure",
+                            "post_request",
+                            1,
+                            ConnectionResetError("connection reset by peer"),
+                        )
+                        if path == "/status" and now == 1.0
+                        else None
+                    )
+                    outcome, _, _, _ = await self._execute(
+                        daemon,
+                        condition=condition,
+                        timeout_s=1.05,
+                        poll_interval_s=0.5,
+                    )
+                    self._assert_exact_error(outcome, expected)
+
+    async def test_last_status_that_fails_for_another_reason_is_the_error(
+        self,
+    ) -> None:
+        # /enqueue had 2.5 s and no answer, so the wait asks the daemon once
+        # more. What fails then is its identity or its key, not the time.
+        failures = (
+            (
+                "daemon_reaccreditation_failed_open_new_session",
+                (
+                    "raise",
+                    0.0,
+                    "daemon_identity_unverified",
+                    "pre_request",
+                    0,
+                    ConnectionError("daemon_identity_unverified"),
+                ),
+            ),
+            (
+                "stale_client_credential_refresh_failed",
+                ("respond", 0.0, 401, {"error": "unauthorized"}),
+            ),
+        )
+        for expected, failure in failures:
+            for condition in _CONDITIONS:
+                with self.subTest(expected=expected, condition=condition):
+                    daemon = self._new_daemon(condition)
+                    daemon.costs["/enqueue"] = 60.0
+                    daemon.hook = lambda _daemon, path, now, _left, failure=failure: (
+                        failure if path == "/status" and now >= 2.5 else None
+                    )
+                    outcome, _, _, _ = await self._execute(
+                        daemon,
+                        condition=condition,
+                        timeout_s=2.5,
+                        poll_interval_s=5.0,
+                    )
+                    kind, text = outcome
+                    self.assertEqual(kind, "error", text)
+                    self.assertIn(expected, str(text))
+
     async def test_late_owner_or_version_refusal_keeps_its_error(self) -> None:
         # The last /enqueue answers lease_required (423) or version_blocked
         # (409) only after the deadline passed. The error does not change.

@@ -1959,7 +1959,8 @@ class _CallOutOfTime(ToolError):
     It reads what that request reads when the daemon is missing or breaks the
     connection. Two callers tell it apart: /await, where it is the timeout of
     the call, and wait_for, whose last probe may have had too little time to be
-    answered (``_only_time_ran_out``).
+    answered (``_only_time_ran_out``). Its cause is the error of the /status
+    that call_bridge sends first, when that one was not about time.
     """
 
 
@@ -3551,6 +3552,7 @@ class ClientRuntime:
         expected_fence: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         deadline = self._time_fn() + timeout_s
+        status_error: ToolError | None = None
         if cmd in _BRIDGE_WORLD_READ_COMMANDS:
             # BUG-037: the liveness probe must not outlive the caller's deadline.
             probe_budget = min(
@@ -3566,15 +3568,10 @@ class ClientRuntime:
                     # A precheck that ran out of time belongs to the caller's
                     # request, which reports it below.
                     snapshot = None
-                except ToolError:
-                    # With time left the caller's /enqueue reports for itself.
-                    # Once the precheck used the probe's whole budget, its
-                    # identity, credential or broken-connection error is the
-                    # only answer there is; keep it instead of reporting a
-                    # daemon that never got to answer.
-                    if deadline - self._time_fn() <= 0.0:
-                        raise
-                    snapshot = None
+                except ToolError as error:
+                    # That request finds out for itself, unless this error left
+                    # it too little time. Then wait_for reports this one.
+                    snapshot, status_error = None, error
                 except Exception:
                     snapshot = None
             if _has_ready_snapshot_shape(snapshot):
@@ -3598,13 +3595,16 @@ class ClientRuntime:
         self._allow_stale_policy = not command_requires_lease(cmd)
         command_id: int | None = None
         try:
-            status, payload = await _enqueue_through_cancellation(
-                self,
-                lambda: self._call(
-                    "POST", "/enqueue", request_payload, None, timeout_s, deadline
-                ),
-                lease_token,
-            )
+            try:
+                status, payload = await _enqueue_through_cancellation(
+                    self,
+                    lambda: self._call(
+                        "POST", "/enqueue", request_payload, None, timeout_s, deadline
+                    ),
+                    lease_token,
+                )
+            except _CallOutOfTime as error:
+                raise error from status_error
             if status == 200:
                 if "id" not in payload:
                     raise ToolError("daemon_bad_enqueue_response")
@@ -6994,6 +6994,9 @@ async def execute_wait_for(
             or not await asyncio.to_thread(runtime.daemon_port_open)
         ):
             return False
+        # The /status of call_bridge failed and left this request too little time.
+        if error.__cause__ is not None:
+            raise error.__cause__
         # The precheck of call_bridge belongs to the probe: what counts is the
         # budget the probe started with, not what its /status left behind.
         if probe_budget_s < LIVENESS_STATUS_TIMEOUT_S:
