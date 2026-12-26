@@ -796,6 +796,41 @@ class WaitForOutOfTimeTest(unittest.IsolatedAsyncioTestCase):
                     )
                     self._assert_exact_error(outcome, _DAEMON_RESPONSE_AMBIGUOUS)
 
+    async def test_hung_daemon_whose_probe_budget_went_to_its_status(self) -> None:
+        # The last probe starts with a full second or more, but its /status
+        # precheck spends what is left of the probe with no answer. The daemon
+        # had time to answer and does not answer a /status now either, so the
+        # wait ends with daemon_response_ambiguous, not a timeout.
+        variants = (
+            ("one probe, 1.5 s", 0.0, 1.5, 2.0),
+            ("last probe, 1.2 s left", 2.0, 3.2, 1.0),
+            ("exactly 1.0 s", 0.0, 1.0, 2.0),
+        )
+        for label, hung_from, timeout_s, poll_interval_s in variants:
+            for condition in _CONDITIONS:
+                for on_timeout in ("error", "return"):
+                    with self.subTest(
+                        hung=label,
+                        condition=condition,
+                        on_timeout=on_timeout,
+                    ):
+                        daemon = self._new_daemon(condition)
+                        daemon.state_at = (
+                            lambda now, hung_from=hung_from: "hung"
+                            if now >= hung_from
+                            else "alive"
+                        )
+                        outcome, _, _, _ = await self._execute(
+                            daemon,
+                            condition=condition,
+                            timeout_s=timeout_s,
+                            poll_interval_s=poll_interval_s,
+                            on_timeout=on_timeout,
+                        )
+                        self._assert_exact_error(
+                            outcome, _DAEMON_RESPONSE_AMBIGUOUS
+                        )
+
     async def test_broken_enqueue_connection_keeps_daemon_response_ambiguous(
         self,
     ) -> None:
@@ -856,6 +891,100 @@ class WaitForOutOfTimeTest(unittest.IsolatedAsyncioTestCase):
                 kind, text = outcome
                 self.assertEqual(kind, "error", text)
                 self.assertIn("reaccreditation_stage=replay_deadline", str(text))
+
+    async def test_identity_error_in_the_status_precheck_keeps_its_error(
+        self,
+    ) -> None:
+        # The last probe's /status precheck fails the identity check and spends
+        # the rest of the probe's budget. The error must surface, not become a
+        # timeout because the /enqueue never got time to start.
+        for condition in _CONDITIONS:
+            for on_timeout in ("error", "return"):
+                with self.subTest(condition=condition, on_timeout=on_timeout):
+                    daemon = self._new_daemon(condition)
+                    daemon.hook = lambda _daemon, path, now, left: (
+                        (
+                            "raise",
+                            left + 0.01,
+                            "daemon_identity_unverified",
+                            "pre_request",
+                            0,
+                            ConnectionError("daemon_identity_unverified"),
+                        )
+                        if path == "/status" and now >= 1.0
+                        else None
+                    )
+                    outcome, clock, _, _ = await self._execute(
+                        daemon,
+                        condition=condition,
+                        timeout_s=1.01,
+                        poll_interval_s=0.5,
+                        on_timeout=on_timeout,
+                    )
+                    kind, text = outcome
+                    self.assertEqual(kind, "error", text)
+                    self.assertIn("reaccreditation_stage=replay_deadline", str(text))
+                    self.assertGreater(clock.now, 1.01)
+
+    async def test_broken_status_precheck_keeps_daemon_response_ambiguous(
+        self,
+    ) -> None:
+        # The last probe's /status precheck breaks after sending bytes and
+        # spends the rest of the budget. A broken connection is ambiguous,
+        # never the wait's timeout.
+        for condition in _CONDITIONS:
+            for on_timeout in ("error", "return"):
+                with self.subTest(condition=condition, on_timeout=on_timeout):
+                    daemon = self._new_daemon(condition)
+                    daemon.hook = lambda _daemon, path, now, left: (
+                        (
+                            "raise",
+                            left + 0.01,
+                            "daemon_transport_failure",
+                            "post_request",
+                            1,
+                            ConnectionResetError("connection reset by peer"),
+                        )
+                        if path == "/status" and now >= 1.0
+                        else None
+                    )
+                    outcome, clock, _, _ = await self._execute(
+                        daemon,
+                        condition=condition,
+                        timeout_s=1.01,
+                        poll_interval_s=0.5,
+                        on_timeout=on_timeout,
+                    )
+                    self._assert_exact_error(
+                        outcome, _DAEMON_RESPONSE_AMBIGUOUS
+                    )
+                    self.assertGreater(clock.now, 1.01)
+
+    async def test_credential_error_in_the_status_precheck_keeps_its_error(
+        self,
+    ) -> None:
+        # The last probe's /status precheck is refused with 401 and spends the
+        # rest of the budget. The credential error surfaces as its public text.
+        for condition in _CONDITIONS:
+            for on_timeout in ("error", "return"):
+                with self.subTest(condition=condition, on_timeout=on_timeout):
+                    daemon = self._new_daemon(condition)
+                    daemon.hook = lambda _daemon, path, now, left: (
+                        ("respond", left + 0.01, 401, {"error": "unauthorized"})
+                        if path == "/status" and now >= 1.0
+                        else None
+                    )
+                    outcome, clock, _, _ = await self._execute(
+                        daemon,
+                        condition=condition,
+                        timeout_s=1.01,
+                        poll_interval_s=0.5,
+                        on_timeout=on_timeout,
+                    )
+                    self._assert_exact_error(
+                        outcome, "stale_client_credential_refresh_failed"
+                    )
+                    self.assertGreater(clock.now, 1.01)
 
     async def test_late_owner_or_version_refusal_keeps_its_error(self) -> None:
         # The last /enqueue answers lease_required (423) or version_blocked
