@@ -9,12 +9,14 @@ from __future__ import annotations
 import builtins
 import copy
 import hashlib
+import itertools
 import json
 import os
 import stat
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from tests._tiers import slow_test
 
@@ -97,17 +99,29 @@ class _Handle:
         self._pos = 0
         self._closed = False
 
+    def _written(self, accepted: bytes) -> tuple[bytes, int, str]:
+        """Bytes, next position and spelling of this file after writing `accepted`."""
+        node = self._fs.nodes.get(self._path)
+        current = bytearray(node[1]) if node and node[0] == "file" else bytearray()
+        current[self._pos : self._pos + len(accepted)] = accepted
+        spelling = node[2] if node is not None and len(node) >= 3 else os.path.basename(self._path)
+        return bytes(current), self._pos + len(accepted), spelling
+
     def write(self, data: object) -> int:
         if self._closed or "r" in self._mode:
             raise OSError("write")
         payload = bytes(data)  # type: ignore[arg-type]
         accepted = self._fs.accept_write(self._path, payload)
-        node = self._fs.nodes.get(self._path)
-        current = bytearray(node[1]) if node and node[0] == "file" else bytearray()
-        current[self._pos : self._pos + len(accepted)] = accepted
-        spelling = node[2] if node is not None and len(node) >= 3 else os.path.basename(self._path)
-        self._fs.nodes[self._path] = ("file", bytes(current), spelling)
-        self._pos += len(accepted)
+        if self._fs.states is not None:
+            index = self._fs.index - 1
+            for keep in range(len(payload)):
+                blob, _position, spelling = self._written(payload[:keep])
+                state = self._fs.clone_nodes()
+                state[self._path] = ("file", blob, spelling)
+                self._fs.states[(index, "prefix", keep)] = state
+        blob, position, spelling = self._written(accepted)
+        self._fs.nodes[self._path] = ("file", blob, spelling)
+        self._pos = position
         if self._fs.prefix_pending:
             self._fs.prefix_pending = False
             self._fs._freeze()
@@ -181,6 +195,7 @@ class MemFS:
         self.read_sizes: list[int] = []
         self.bytes_consumed = 0
         self.consumed_by_path: dict[str, int] = {}
+        self.states: dict[tuple, dict] | None = None
 
     def clone_nodes(self) -> dict:
         # Values are immutable tuples of bytes. A shallow copy is a snapshot.
@@ -206,6 +221,8 @@ class MemFS:
 
     def touch(self, kind: str, size: int = 0) -> str:
         current = self.index
+        if self.states is not None:
+            self.states[(current, "before", None)] = self.clone_nodes()
         self.index += 1
         if self.cut is None and self.short_at is None:
             self.trace.append((kind, size))
@@ -225,6 +242,8 @@ class MemFS:
         return "ok"
 
     def _after(self, decision: str) -> None:
+        if self.states is not None:
+            self.states[(self.index - 1, "after", None)] = self.clone_nodes()
         if decision == "after":
             self._freeze()
             raise _Abandoned()
@@ -702,6 +721,25 @@ def _run(
     return fs.clone_nodes(), result
 
 
+def _run_every_cut(
+    fs: MemFS, seal: str, txid: str, nodes: dict | None
+) -> tuple[dict, storage.RotationResult | None, list[dict]]:
+    """`_run`, and the state every cut of `_cuts` would leave, in that order.
+
+    A cut only freezes the files where they are, so one whole pass goes through
+    all those states. test_a_recorded_cut_is_the_state_a_real_cut_leaves compares
+    them with real cuts.
+    """
+    fs.states = {}
+    try:
+        final, result = _run(fs, seal, txid, nodes, None, None)
+        states = fs.states
+        cuts = _cuts(fs.trace)
+    finally:
+        fs.states = None
+    return final, result, [states[cut] for cut in cuts]
+
+
 _ROWS = frozenset({"S0", "S1", "S2", "S3", "S6", "S7", "S8", "SA", "SJ"})
 
 
@@ -837,9 +875,10 @@ def _cuts(trace: list[tuple[str, int]]) -> list:
 
 
 class RotationModelTest(unittest.TestCase):
-    # The full producer/cut/recovery enumeration takes ~40 s, far over the 0.2 s
-    # slow-tier line in tests/_tiers.py. The gate's required-module passes and the
-    # whole suite run it; only the fast-tier edit loop leaves it out.
+    # The full producer/cut/recovery enumeration takes about a minute on a CI
+    # runner, far over the 0.2 s slow-tier line in tests/_tiers.py. The gate's
+    # required-module passes and the whole suite run it; only the fast-tier
+    # edit loop leaves it out.
     @slow_test
     def test_depth_two_fixed_point_preserves_world_and_marker(self) -> None:
         originals: list[bytes | None] = [
@@ -858,7 +897,7 @@ class RotationModelTest(unittest.TestCase):
         for marker in originals:
             seed = _seed_nodes(marker)
             fs = MemFS()
-            clean, produced = _run(fs, SEAL_A, TXID, seed, None, None)
+            clean, produced, cuts = _run_every_cut(fs, SEAL_A, TXID, seed)
             self.assertIsNotNone(produced)
             assert produced is not None
             self.assertTrue(produced.launch_allowed, produced)
@@ -866,9 +905,7 @@ class RotationModelTest(unittest.TestCase):
             trace = list(fs.trace)
             layer: dict[tuple, dict] = {_auth_key(clean): clean}
             self._note(clean, rows, edges, None)
-            for cut in _cuts(trace):
-                snap, crashed = _run(fs, SEAL_A, TXID, seed, cut, None)
-                self.assertIsNone(crashed)
+            for snap in cuts:
                 self._check(snap, original_world, marker, None)
                 partial_temps += _partial_temps(snap)
                 layer.setdefault(_auth_key(snap), snap)
@@ -887,7 +924,7 @@ class RotationModelTest(unittest.TestCase):
                 nxt: dict[tuple, dict] = {}
                 for state in list(reachable.values()):
                     probe = MemFS()
-                    recovered, result = _run(probe, seal, txid, state, None, None)
+                    recovered, result, cuts = _run_every_cut(probe, seal, txid, state)
                     self.assertIsNotNone(result)
                     assert result is not None
                     self.assertTrue(result.launch_allowed, result)
@@ -897,9 +934,7 @@ class RotationModelTest(unittest.TestCase):
                     parent = _row_of(state)
                     self._note(recovered, rows, edges, parent)
                     nxt[_auth_key(recovered)] = recovered
-                    for cut in _cuts(probe.trace):
-                        snap, crashed = _run(probe, seal, txid, state, cut, None)
-                        self.assertIsNone(crashed)
+                    for snap in cuts:
                         self._check(snap, original_world, marker, None)
                         partial_temps += _partial_temps(snap)
                         nxt[_auth_key(snap)] = snap
@@ -920,7 +955,7 @@ class RotationModelTest(unittest.TestCase):
                     continue
                 seen_closure.add(state_key)
                 probe = MemFS()
-                recovered, result = _run(probe, SEAL_Y, "4" * 32, state, None, None)
+                recovered, result, cuts = _run_every_cut(probe, SEAL_Y, "4" * 32, state)
                 self.assertIsNotNone(result)
                 assert result is not None
                 self.assertTrue(result.launch_allowed, result)
@@ -928,9 +963,7 @@ class RotationModelTest(unittest.TestCase):
                 self.assertIsNone(_active_journal(recovered))
                 self._check(recovered, original_world, marker, SEAL_Y)
                 shapes.add(_closure_key(recovered))
-                for cut in _cuts(probe.trace):
-                    snap, crashed = _run(probe, SEAL_Y, "4" * 32, state, cut, None)
-                    self.assertIsNone(crashed)
+                for snap in cuts:
                     self._check(snap, original_world, marker, None)
                     partial_temps += _partial_temps(snap)
                     shapes.add(_closure_key(snap))
@@ -951,6 +984,36 @@ class RotationModelTest(unittest.TestCase):
         self.assertIn("S0", rows)
         self.assertTrue(edges)
         self.assertTrue(rows.keys() <= _ROWS)
+
+    @slow_test
+    def test_a_recorded_cut_is_the_state_a_real_cut_leaves(self) -> None:
+        """The enumeration above reads its states from whole passes: check them here."""
+        self._recorded_cuts_are_real(SEAL_A, TXID, _seed_nodes(None))
+        states = self._recorded_cuts_are_real(
+            SEAL_A, TXID, _seed_nodes(_canonical_marker(SEAL_OTHER))
+        )
+        # And in a recovery, from a death right after the storage moved.
+        home = os.path.join(MISSION, storage.STORAGE_NAME)
+        moved = next(state for state in states if not _tree(state, home))
+        self.assertIsNotNone(_active_journal(moved))
+        self._recorded_cuts_are_real(SEAL_X, "2" * 32, moved)
+
+    def _recorded_cuts_are_real(self, seal: str, txid: str, nodes: dict) -> list[dict]:
+        def start_over(run, *args):
+            # A temporary's name carries this counter: equal starts, equal names.
+            with patch.object(storage, "_TEMPORARY_SEQUENCE", itertools.count()):
+                return run(*args)
+
+        fs = MemFS()
+        _final, result, states = start_over(_run_every_cut, fs, seal, txid, nodes)
+        self.assertIsNotNone(result)
+        cuts = _cuts(fs.trace)
+        self.assertIn("prefix", {phase for _index, phase, _keep in cuts})
+        for cut, recorded in zip(cuts, states, strict=True):
+            real, crashed = start_over(_run, MemFS(), seal, txid, nodes, cut, None)
+            self.assertIsNone(crashed)
+            self.assertEqual(recorded, real, cut)
+        return states
 
     def _assert_measured_replay(self, nodes: dict) -> None:
         """Lifecycle replay, read from the completed record, not from the marker alone.

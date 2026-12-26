@@ -1109,6 +1109,13 @@ class WindowsRelayTest(unittest.TestCase):
                 task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await task
+                # Check here, not after asyncio.run: that waits for the relay thread,
+                # so the cleanup would always have finished by then.
+                self.assertEqual(
+                    [path.name for path in self.private_parent.glob("dayz-mcp-native-*")],
+                    [],
+                    "the call returned before its cleanup",
+                )
 
             asyncio.run(asyncio.wait_for(scenario(), 30.0))
         [worker] = self._observations("worker")
@@ -1853,7 +1860,9 @@ class WindowsRelayTest(unittest.TestCase):
         self.assertIn("--project-mod Test", text)
         self.assert_no_leftovers()
 
-    def _hold_pbo_open(self, path: Path, share_mode: int) -> None:
+    def _hold_pbo_open(
+        self, path: Path, share_mode: int, access: int = 0x80000000
+    ) -> None:
         import ctypes
         from ctypes import wintypes
 
@@ -1870,10 +1879,34 @@ class WindowsRelayTest(unittest.TestCase):
         kernel32.CreateFileW.restype = wintypes.HANDLE
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         handle = kernel32.CreateFileW(
-            str(path), 0x80000000, share_mode, None, 3, 0x80, None
+            str(path), access, share_mode, None, 3, 0x80, None
         )
         self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
         self.addCleanup(kernel32.CloseHandle, handle)
+
+    def test_a_pbo_held_with_delete_access_is_reported_as_locked(self) -> None:
+        from dayz_mcp import build_report
+
+        self.prepare_addon_build(behavior={"pbo": "create"})
+        pbo = self.target / "Test.pbo"
+        pbo.write_bytes(b"EXISTING-PBO")
+        self._hold_pbo_open(pbo, 7, access=0x00010000)
+        code, outputs, responses = self._launch_addon_with_output(
+            terminal_body={"ok": False}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(responses[0]), {"error": "broker_child_failed", "ok": False}
+        )
+        self.assertEqual(self._addon_observations(), [])
+        rest, report = build_report.decode(self._stderr_of(outputs))
+        self.assertEqual(rest, b"")
+        assert report is not None
+        self.assertEqual(report.cause, build_report.CAUSE_PBO_COPY_LOCKED)
+        self.assertEqual(report.pbo, str(pbo))
+        self.assertIn("Windows error 32", report.errors[0])
+        self.assertIn("dayz_test_stop", build_report.remediation(report))
+        self.assert_no_leftovers()
 
     def test_a_pbo_held_without_sharing_is_reported_as_locked(self) -> None:
         from dayz_mcp import build_report
@@ -2411,7 +2444,9 @@ class WindowsRelayTest(unittest.TestCase):
         self.reset_observations()
 
         async def start_cancel(cancel: asyncio.Event) -> None:
-            while not list(self.build_temp.glob("addon-started-*.json")):
+            # The last file the builder writes: "addon-started" comes before the
+            # grandchild, which a cancel at that moment can keep from starting.
+            while not list(self.build_temp.glob("grandchild-*.json")):
                 await asyncio.sleep(0.01)
             cancel.set()
 

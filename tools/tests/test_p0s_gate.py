@@ -30,6 +30,7 @@ from p0s_gate import (
     main,
 )
 from dayz_mcp.runtime_state import RuntimePaths
+from tests._ports import free_port
 from tests._tiers import slow_test
 
 
@@ -330,10 +331,7 @@ class RunsBackupCliGateTest(unittest.TestCase):
     def test_an_unreadable_python_warning_in_the_log_does_not_fail_the_gate(self) -> None:
         import install_mcp
 
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-        probe.close()
+        port = free_port()
         with TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             local = root / "LocalAppData"

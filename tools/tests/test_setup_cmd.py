@@ -1759,6 +1759,54 @@ class FindNativeCliTest(unittest.TestCase):
         self.assertIsNone(found)
 
 
+class PolicyMissingFolderTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name).resolve()
+        self.folder = self.base / "MissingMod"
+        self.policy_path = self.base / "launcher-policy.json"
+        self.policy_path.write_text(
+            json.dumps(
+                {
+                    "projects": [
+                        {
+                            "mod": "ExampleMod",
+                            "dev_root": {"path": str(self.folder)},
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.policy = {"path": str(self.policy_path)}
+
+    def test_a_missing_folder_is_still_reported(self) -> None:
+        self.assertEqual(
+            setup_cmd._policy_missing_folder(self.policy),
+            ("ExampleMod", str(self.folder)),
+        )
+
+    def test_a_permission_error_does_not_make_the_folder_missing(self) -> None:
+        with mock.patch.object(
+            setup_cmd.os, "stat", side_effect=PermissionError(13, "denied")
+        ):
+            self.assertIsNone(setup_cmd._policy_missing_folder(self.policy))
+        with mock.patch.object(
+            setup_cmd.os.path, "exists", side_effect=PermissionError(13, "denied")
+        ):
+            self.assertIsNone(setup_cmd._policy_missing_folder(self.policy))
+
+    def test_another_error_still_reports_the_folder_as_missing(self) -> None:
+        with mock.patch.object(
+            setup_cmd.os, "stat", side_effect=OSError(5, "other")
+        ):
+            self.assertEqual(
+                setup_cmd._policy_missing_folder(self.policy),
+                ("ExampleMod", str(self.folder)),
+            )
+
+
 class RegistrationProbeFailedRemedyTest(unittest.TestCase):
     """The probe remedy names both causes and the exact commands install_mcp runs."""
 

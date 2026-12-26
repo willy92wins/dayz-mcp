@@ -1,5 +1,6 @@
 # Runs the Python unit suite (tools/tests) on every pull request and on main.
-# The jobs use no secrets. The suite runs from tools/.venv-mcp, the venv that
+# The jobs use no secrets. The `repeated` job reads the API with the run's own
+# read-only token. The suite runs from tools/.venv-mcp, the venv that
 # install-mcp.ps1 creates: the daemon only starts under that interpreter
 # (dayz_mcp/daemon.py, _ensure_identity_migration). Two interpreters: 3.14,
 # what the owner's venv runs, and 3.11, the floor pyproject.toml declares.
@@ -7,9 +8,11 @@
 # argv[0], fixed in #112) that a 3.14-only CI could not see.
 #
 # The whole suite runs on every pull request, also when it changes only
-# Markdown: slow-tier tests read the docs (test_docs_truth). On main it runs on
-# every push, and the concurrency group folds merges that land close together
-# into one run.
+# Markdown: slow-tier tests read the docs (test_docs_truth). On main it runs
+# again only when the merge left something the pull request had not tested:
+# the `repeated` job skips it when a pull request run on the same tree is
+# green and its branch already contained the main this push builds on. The
+# concurrency group folds merges that land close together into one run.
 #
 # The whole suite is twelve shards per interpreter (tools/tests/_shard.py), on
 # four machines, three at the same time on each
@@ -40,8 +43,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  repeated:
+    name: did its pull request already test this
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tested: ${{ steps.look.outputs.tested }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: look
+        name: Look for the pull request's run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+          BEFORE: ${{ github.event.before }}
+        run: python3 tools/tests/_already_tested.py
+
   full:
     name: unittest, whole suite shard ${{ matrix.shard }}/4 (windows, Python ${{ matrix.python }})
+    needs: repeated
+    # On a pull request `repeated` is skipped and gives no output. !cancelled()
+    # runs this job then too, and also when `repeated` fails.
+    if: ${{ !cancelled() && needs.repeated.outputs.tested != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
@@ -105,6 +135,8 @@ jobs:
   # it runs the POSIX side of the audit log's writer (OFD byte locks, O_NOFOLLOW).
   linux:
     name: unittest, Linux port (ubuntu, Python ${{ matrix.python }})
+    needs: repeated
+    if: ${{ !cancelled() && needs.repeated.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
