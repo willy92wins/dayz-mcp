@@ -117,7 +117,10 @@ class BrokerFixture:
         argv = list(runtime._daemon_argv)
         cwd = runtime._daemon_cwd
         hashes = identity_hashes(executable, argv)
-        observed: dict[str, object] = {}
+        # One (server end, client end) pair per connection made, as
+        # psutil.net_connections would list them. A single "last socket" slot
+        # let one request be checked against another request's connection.
+        established: list[tuple[object, object]] = []
 
         class Guard:
             def snapshot(self, pid: int) -> dict:
@@ -136,22 +139,20 @@ class BrokerFixture:
 
             def connect_and_note() -> None:
                 connect()
-                observed["sock"] = connection.sock
+                established.append((connection.sock.getpeername(), connection.sock.getsockname()))
 
             connection.connect = connect_and_note  # type: ignore[method-assign]
             return connection
 
         def connections_fn():
-            sock = observed.get("sock")
-            if sock is None:
-                return []
             return [
                 SimpleNamespace(
                     status=psutil.CONN_ESTABLISHED,
-                    laddr=sock.getpeername(),
-                    raddr=sock.getsockname(),
+                    laddr=server_end,
+                    raddr=client_end,
                     pid=os.getpid(),
                 )
+                for server_end, client_end in list(established)
             ]
 
         def wrapped(**kwargs):
