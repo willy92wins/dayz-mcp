@@ -1869,6 +1869,53 @@ class FirstRunAndRemovalDocsTest(unittest.TestCase):
             f"the removal section must name {instance_name!r} for --instance installations",
         )
 
+    def test_removing_it_leaves_the_user_base_when_another_installation_stays(
+        self,
+    ) -> None:
+        section = self._removal_section()
+        paragraphs = [
+            " ".join(line.split())
+            for line in section.splitlines()
+            if "`%USERPROFILE%\\DayZ_MCP`" in line
+        ]
+        self.assertTrue(
+            paragraphs,
+            "the removal section no longer names %USERPROFILE%\\DayZ_MCP "
+            "(with an underscore)",
+        )
+        self.assertEqual(
+            len(paragraphs),
+            1,
+            "step 6 of '## Removing it' must be the one paragraph that names "
+            "%USERPROFILE%\\DayZ_MCP",
+        )
+        paragraph = paragraphs[0].casefold()
+        self.assertRegex(
+            paragraph,
+            r"\bonly (?:when|if)\b[^.]*(?:no other|only) installation",
+            "step 6 must delete %USERPROFILE%\\DayZ_MCP only when no other "
+            "installation remains on the PC",
+        )
+        self.assertIn(
+            "another installation stays",
+            paragraph,
+            "step 6 must say that %USERPROFILE%\\DayZ_MCP is left when another "
+            "installation stays on the PC",
+        )
+        self.assertRegex(
+            paragraph,
+            r"\bleav(?:e|es|ing)\b",
+            "step 6 must say to leave %USERPROFILE%\\DayZ_MCP when another "
+            "installation stays on the PC",
+        )
+        self.assertIn(
+            "launcher-policy.json",
+            paragraph,
+            "step 6 must name the launcher policy that still points at the "
+            "projects and packed mods of %USERPROFILE%\\DayZ_MCP",
+        )
+        self.assertIn("`projects`", paragraph)
+
     def test_removing_it_names_no_folder_the_code_does_not_create(self) -> None:
         from dayz_mcp.server_cli import state_root_name
 
