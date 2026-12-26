@@ -10068,10 +10068,8 @@ class ProcessLifecycle:
                             "granted": None,
                             "held_s": 0.0,
                         }
-                    granted, last_error, idle_before = (
-                        window_foreground.set_foreground_with_last_error(
-                            hwnd, player.pid, windows=windows, fns=fns
-                        )
+                    granted, last_error = window_foreground.set_foreground_with_last_error(
+                        hwnd, player.pid, windows=windows, fns=fns
                     )
                     if granted is None:
                         return self._error("window_not_found", 404)
@@ -10092,28 +10090,27 @@ class ProcessLifecycle:
                         api = window_foreground.real_win32()
                     except Exception:
                         api = None
-
-                def read_or_none(read: Callable[[], object] | None) -> object:
+                for key, read in (
+                    (
+                        "foreground_lock_timeout_ms",
+                        api.foreground_lock_timeout_ms if api is not None else None,
+                    ),
+                    ("input_idle_s", api.input_idle_s if api is not None else None),
+                ):
                     if read is None:
-                        return None
+                        answer[key] = None
+                    else:
+                        try:
+                            answer[key] = read()
+                        except Exception:
+                            answer[key] = None
+                if api is None:
+                    answer["minimized"] = None
+                else:
                     try:
-                        return read()
+                        answer["minimized"] = bool(api.is_iconic(hwnd))
                     except Exception:
-                        return None
-
-                answer["foreground_lock_timeout_ms"] = read_or_none(
-                    api.foreground_lock_timeout_ms if api is not None else None
-                )
-                # The empty mouse event is our own input: report the idle time
-                # read before it, not one the event has just reset.
-                answer["input_idle_s"] = (
-                    idle_before
-                    if idle_before is not None
-                    else read_or_none(api.input_idle_s if api is not None else None)
-                )
-                answer["minimized"] = read_or_none(
-                    (lambda: bool(api.is_iconic(hwnd))) if api is not None else None
-                )
+                        answer["minimized"] = None
             return answer
         except Exception:
             # Same collection as close_run: abort before commit; after commit

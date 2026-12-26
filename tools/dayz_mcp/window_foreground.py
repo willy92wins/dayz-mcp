@@ -11,18 +11,22 @@ window came to the front and whether it was there at each read after that.
 
 Windows grants that call to a background process only in the cases Microsoft
 documents. The foreground lock time-out, once expired after the person's last
-input, is one of them, but on Windows 11 SPI_GETFOREGROUNDLOCKTIMEOUT reads
-2147483647 ms, it never expires, and the answer was denied every time.
-Another case is that the calling process received the last input event: so,
-when the layer has the event (send_input), one mouse event with every field
-at zero (INPUT_MOUSE: it moves nothing and presses nothing) is sent with
-SendInput right before the ask, and only when the idle time read first
-(input_idle_s) is at least MIN_IDLE_FOR_EVENT_S: with less, the refusal
-protects a person typing or clicking in another window. The event counts as
-input, so the idle time is read before it. An event that fails changes
-nothing. A refusal is the answer, and nothing here asks again: after a
-denial it is worth trying again once nobody has touched the PC for
-MIN_IDLE_FOR_EVENT_S seconds, or having the person click the DayZ window.
+input, is one of them, but measured on two Windows 11 PCs (23H2 and 26H2)
+SPI_GETFOREGROUNDLOCKTIMEOUT read 2147483647 ms, so it never expired and the
+answer was denied every time. Another case is that the calling process
+received the last input event: so, when the layer has the event (send_input),
+one mouse event with every field at zero (INPUT_MOUSE: it moves nothing and
+presses nothing) is sent with SendInput right before the ask, and only when
+the idle time read first (input_idle_s) is at least MIN_IDLE_FOR_EVENT_S:
+with less, the refusal protects a person typing or clicking in another
+window. GetLastInputInfo records the event as the last input, so this module
+remembers the event it sent that went in and person_input_tick() gives back
+the tick of the person's last input for the ticks it left; the three readers
+of that tick (this module's input_idle_s, input_activity and launch_focus)
+pass it through it, and the event never reads as input of a person. An event
+that fails changes nothing. A refusal is the answer, and nothing here asks
+again: after a denial it is worth trying again once nobody has touched the PC
+for MIN_IDLE_FOR_EVENT_S seconds, or having the person click the DayZ window.
 A minimized window is not asked for: bringing it back takes SW_RESTORE. The
 windows of a process are the ones window_close lists. Win32 callables are
 injectable so tests never touch the desktop.
@@ -48,6 +52,11 @@ SETTLE_S = 0.5
 # The empty mouse event counts as the last input: send it only once the person
 # has been away this long, so a refusal still protects someone at the PC.
 MIN_IDLE_FOR_EVENT_S = 10.0
+# GetTickCount moves in steps of 15.625 ms, so the tick GetLastInputInfo gives
+# for the empty mouse event can land one step after the read made right after
+# SendInput.
+EVENT_TICK_SLACK_MS = 16
+_TICK_MASK = 0xFFFFFFFF
 
 
 @dataclass(frozen=True)
@@ -64,6 +73,31 @@ class Win32ForegroundFns:
 
 
 _REAL: Win32ForegroundFns | None = None
+
+# The last empty mouse event that went in: the GetTickCount read right before
+# SendInput, the one read right after it, and the tick of the last input by a
+# person before it (translated, if an earlier event of ours left that tick).
+_LAST_EMPTY_EVENT: tuple[int, int, int] | None = None
+
+
+def person_input_tick(tick: int) -> int:
+    """The tick GetLastInputInfo would give if only a person touched the PC.
+
+    GetLastInputInfo records the empty mouse event this module sends as
+    input. A tick between the two GetTickCount reads taken around SendInput,
+    with EVENT_TICK_SLACK_MS at the end, is that event: the tick of the
+    person's last input before it is returned instead. Any other tick is
+    returned as given. Subtractions are modulo 2**32, as GetTickCount wraps
+    there every 49.7 days.
+    """
+
+    event = _LAST_EMPTY_EVENT
+    if event is None:
+        return tick
+    before, after, person = event
+    elapsed = (tick - before) & _TICK_MASK
+    span = ((after - before) & _TICK_MASK) + EVENT_TICK_SLACK_MS
+    return person if elapsed <= span else tick
 
 
 class _LastInputInfo(ctypes.Structure):
@@ -144,23 +178,35 @@ def bind_real_win32() -> Win32ForegroundFns:
             raise OSError("SystemParametersInfoW failed")
         return int(value.value)
 
-    def input_idle_s() -> float:
+    def tick_count() -> int:
         nonlocal kernel32
         if kernel32 is None:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.GetTickCount.argtypes = []
             kernel32.GetTickCount.restype = wintypes.DWORD
+        return int(kernel32.GetTickCount())
+
+    def last_input_tick() -> int:
         info = _LastInputInfo()
         info.cbSize = ctypes.sizeof(info)
         if not user32.GetLastInputInfo(ctypes.byref(info)):
             raise OSError("GetLastInputInfo failed")
-        tick = int(kernel32.GetTickCount())
-        return ((tick - int(info.dwTime)) & 0xFFFFFFFF) / 1000.0
+        return int(info.dwTime)
+
+    def input_idle_s() -> float:
+        person = person_input_tick(last_input_tick())
+        return ((tick_count() - person) & _TICK_MASK) / 1000.0
 
     def send_empty_mouse_input() -> bool:
+        global _LAST_EMPTY_EVENT
         event = _Input()
         event.type = 0  # INPUT_MOUSE: no movement, no button, every field zero
-        return bool(user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(event)))
+        before = tick_count()
+        person = person_input_tick(last_input_tick())
+        if not user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(event)):
+            return False
+        _LAST_EMPTY_EVENT = (before, tick_count(), person)
+        return True
 
     return Win32ForegroundFns(
         class_name=class_name,
@@ -208,27 +254,26 @@ def is_minimized(hwnd: int, *, fns: Win32ForegroundFns | None = None) -> bool:
     return bool(api.is_iconic(hwnd))
 
 
-def _send_empty_mouse_event(api: Win32ForegroundFns) -> float | None:
+def _send_empty_mouse_event(api: Win32ForegroundFns) -> None:
     """Send the empty mouse event when the layer has it and the PC is idle.
 
-    Read input_idle_s first: the event counts as the last input, so only
-    MIN_IDLE_FOR_EVENT_S of it or more sends it. Returns the idle time read
-    before the event was sent, or None when no event went in.
+    Read input_idle_s first: the event counts as the last input for
+    GetLastInputInfo, so only MIN_IDLE_FOR_EVENT_S of it or more sends it.
+    An event that fails changes nothing.
     """
 
     if api.send_input is None or api.input_idle_s is None:
-        return None
+        return
     try:
         idle_s = float(api.input_idle_s())
     except Exception:
-        return None
+        return
     if idle_s < MIN_IDLE_FOR_EVENT_S:
-        return None
+        return
     try:
-        sent = bool(api.send_input())
+        api.send_input()
     except Exception:
-        return None
-    return idle_s if sent else None
+        pass
 
 
 def set_foreground(
@@ -259,29 +304,27 @@ def set_foreground_with_last_error(
     *,
     windows: window_close.Win32WindowFns | None = None,
     fns: Win32ForegroundFns | None = None,
-) -> tuple[bool | None, int | None, float | None]:
+) -> tuple[bool | None, int | None]:
     """Call SetForegroundWindow once, as set_foreground does, and read the
     last error right after the call, before any other call on the layer.
 
     The granted value is what set_foreground returns, and None for it means
     the window was not asked. The last error is None when the layer has no
-    such read or that read fails. The third value is the idle time read
-    before the empty mouse event was sent, or None when none was sent: a
-    denied answer reports it, because the event is input of our own.
+    such read or that read fails.
     """
 
     listing = windows if windows is not None else window_close.real_win32()
     api = fns if fns is not None else real_win32()
     if int(listing.window_pid(hwnd)) != int(pid):
-        return None, None, None
-    idle_s = _send_empty_mouse_event(api)
+        return None, None
+    _send_empty_mouse_event(api)
     granted = bool(api.set_foreground(hwnd))
     if api.last_error is None:
-        return granted, None, idle_s
+        return granted, None
     try:
-        return granted, int(api.last_error()), idle_s
+        return granted, int(api.last_error())
     except Exception:
-        return granted, None, idle_s
+        return granted, None
 
 
 def read_limit(hold_s: float) -> int:
