@@ -353,6 +353,24 @@ class PlayerTeleportAppToolTest(unittest.IsolatedAsyncioTestCase):
         awaited = [item.args[0] for item in call.await_args_list]
         self.assertEqual(awaited, ["vehicle_telemetry", "surface_query", "scene_raycast"])
 
+    async def test_a_null_ray_hit_height_refuses_instead_of_raising(self) -> None:
+        # A non-finite value of the ray reply arrives as null: the clearance
+        # probe must answer clearance_unverified, not raise on float(None).
+        app, runtime = await self._build()
+        responses = [
+            ON_FOOT,
+            {"ok": 1, "y": 10.0},
+            {"ok": 1, "raycast": {"hit": True, "pos": [7500.0, None, 7500.0]}},
+        ]
+        with patch.object(runtime, "call_bridge", new=AsyncMock(side_effect=responses)) as call:
+            result = await app.call_tool(
+                COMMAND, {"uid": "player-1", "pos": [7500.0, 0.0, 7500.0], "timeout_s": 1.0}
+            )
+        awaited = [item.args[0] for item in call.await_args_list]
+        self.assertEqual(awaited, ["vehicle_telemetry", "surface_query", "scene_raycast"])
+        payload = _content_json(result)
+        self.assertEqual(payload["error"], "clearance_unverified")
+
     @slow_test
     async def test_a_refused_clearance_ray_names_its_cause(self) -> None:
         # #519 P2-3: a uid that is not connected (or a ray out of recasts, or a

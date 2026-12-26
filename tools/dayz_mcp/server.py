@@ -11787,7 +11787,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 "surface_y": surface_y,
             }
         hit_pos = raycast.get("pos")
-        if not (raycast.get("hit") and isinstance(hit_pos, list) and len(hit_pos) == 3):
+        if not (
+            raycast.get("hit")
+            and isinstance(hit_pos, list)
+            and len(hit_pos) == 3
+            and isinstance(hit_pos[1], (int, float))
+            and not isinstance(hit_pos[1], bool)
+        ):
             return {
                 "ok": False,
                 "error": "clearance_unverified",

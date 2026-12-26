@@ -1,0 +1,550 @@
+"""fb-20261226-035635-6ff6: a game reply with numbers that JSON cannot spell.
+
+The addon serialises its reply with the engine's JsonSerializer, which writes
+a NaN or an infinite float as text json.loads refuses (``nan``, ``inf``,
+``nan(ind)``, ``1.#IND`` ...). POST /result reads such a reply anyway: the
+tokens become null outside strings, the lost paths travel back in
+``non_finite_fields``, and a reply that still does not read finishes its
+command at once with ``reply_not_json``.
+"""
+from __future__ import annotations
+
+import json
+import socket
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from unittest import mock
+
+from dayz_mcp import game_json, loopback, result_prune
+from dayz_mcp.bridge_errors import _bridge_error
+from tests._tiers import slow_test
+from tests.fence_helpers import INST_CLIENT, INST_SERVER, bind_both_peers
+
+KEY = "test-key"
+
+# The spellings of SPEC point 2: the engine's words with an optional sign and
+# the old Microsoft runtime forms with the digits it appends.
+TOKENS = (
+    "nan",
+    "NaN",
+    "+nan",
+    "-nan",
+    "nan(ind)",
+    "NaN(IND)",
+    "-nan(snan)",
+    "nan(snan)",
+    "inf",
+    "Inf",
+    "+inf",
+    "-inf",
+    "infinity",
+    "Infinity",
+    "+Infinity",
+    "-Infinity",
+    "1.#QNAN",
+    "1.#qnan",
+    "-1.#SNAN",
+    "1.#IND",
+    "-1.#IND00",
+    "+1.#INF",
+    "1.#INF0",
+)
+
+
+class _ReplyHttpCase(unittest.TestCase):
+    """The real loopback HTTP server, as test_loopback and test_d67f drive it."""
+
+    def setUp(self) -> None:
+        self.state = loopback.ServerState(KEY)
+        bind_both_peers(self.state)
+        self.log: list[str] = []
+        self.httpd = loopback.create_http_server(0, self.state, log_sink=self.log.append)
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        self.thread.start()
+        address = self.httpd.server_address
+        self.base = f"http://{address[0]}:{address[1]}"
+
+    def tearDown(self) -> None:
+        self.httpd.shutdown()
+        self.thread.join(timeout=2.0)
+        self.httpd.server_close()
+
+    def request(self, method: str, path: str, data: bytes | None = None, **query: str):
+        query["key"] = KEY
+        request = urllib.request.Request(
+            self.base + path + "?" + urllib.parse.urlencode(query),
+            data=data,
+            headers={"Content-Type": "application/json"} if data is not None else {},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10.0) as response:
+                return int(response.status), json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                return int(exc.code), json.loads(exc.read().decode("utf-8"))
+            finally:
+                exc.close()
+
+    def post_result(self, text: str | bytes, *, inst: str | None = None, retry: bool = False):
+        data = text.encode("utf-8") if isinstance(text, str) else text
+        query: dict[str, str] = {}
+        if inst is not None:
+            query["inst"] = inst
+        if retry:
+            query["retry"] = "1"
+        return self.request("POST", "/result", data, **query)
+
+    def delivered(self) -> int:
+        body = json.dumps({"cmd": "query_player_state", "args": {}}).encode("utf-8")
+        status, enqueued = self.request("POST", "/enqueue", body)
+        self.assertEqual(status, 200, enqueued)
+        command_id = int(enqueued["id"])
+        status, poll = self.request("GET", "/poll", inst=INST_SERVER)
+        self.assertEqual(status, 200, poll)
+        self.assertEqual([item["id"] for item in poll["commands"]], [command_id])
+        return command_id
+
+    def await_result(self, command_id: int) -> dict:
+        status, body = self.request("GET", "/await", id=str(command_id))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body.get("status"), "done", body)
+        return body["result"]
+
+    @staticmethod
+    def without_meta(result: dict) -> dict:
+        return {key: value for key, value in result.items() if key != "_server"}
+
+    def raw_result_post(self, body: bytes) -> tuple[int, dict[str, str], bytes]:
+        parsed = urllib.parse.urlparse(self.base)
+        host = parsed.hostname or "127.0.0.1"
+        port = int(parsed.port or 80)
+        head = (
+            f"POST /result?key={KEY}&inst={INST_SERVER} HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Connection: keep-alive\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "\r\n"
+        ).encode("ascii")
+        sock = socket.create_connection((host, port), timeout=10.0)
+        try:
+            sock.sendall(head + body)
+            chunks: list[bytes] = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            sock.close()
+        raw = b"".join(chunks)
+        header, _separator, payload = raw.partition(b"\r\n\r\n")
+        lines = header.decode("latin-1").split("\r\n")
+        status = int(lines[0].split()[1])
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        return status, headers, payload
+
+
+class ResultTokenTest(_ReplyHttpCase):
+    @slow_test
+    def test_each_token_reads_as_null_and_names_its_path(self) -> None:
+        command_id = self.delivered()
+        for token in TOKENS:
+            with self.subTest(token=token):
+                raw = (
+                    '{"id": %d, "ok": 1, "telemetry": '
+                    '{"speedo": %s, "fuel_fraction": 0.25, '
+                    '"wheels": [{"x": 1.5}, {"x": %s, "y": 2.0}], "found": 1}}'
+                ) % (command_id, token, token)
+                self.assertEqual(
+                    self.post_result(raw, inst=INST_SERVER), (200, {"ok": True})
+                )
+                result = self.await_result(command_id)
+                self.assertEqual(
+                    self.without_meta(result),
+                    {
+                        "id": command_id,
+                        "ok": 1,
+                        "telemetry": {
+                            "speedo": None,
+                            "fuel_fraction": 0.25,
+                            "wheels": [{"x": 1.5}, {"x": None, "y": 2.0}],
+                            "found": 1,
+                        },
+                        "non_finite_fields": [
+                            "telemetry.speedo",
+                            "telemetry.wheels[1].x",
+                        ],
+                    },
+                )
+
+    def test_nan_and_infinity_python_accepts_become_null_too(self) -> None:
+        command_id = self.delivered()
+        raw = json.dumps(
+            {
+                "id": command_id,
+                "ok": 1,
+                "telemetry": {
+                    "speedo": float("nan"),
+                    "agl": float("inf"),
+                    "z": float("-inf"),
+                },
+            }
+        )
+        self.assertIn("NaN", raw)
+        self.assertIn("Infinity", raw)
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(
+            self.without_meta(result),
+            {
+                "id": command_id,
+                "ok": 1,
+                "telemetry": {"speedo": None, "agl": None, "z": None},
+                "non_finite_fields": ["telemetry.speedo", "telemetry.agl", "telemetry.z"],
+            },
+        )
+
+    def test_the_words_inside_strings_stay_as_they_are(self) -> None:
+        command_id = self.delivered()
+        note = 'say "nan" and \\nan and -inf and 1.#IND, "Infinity"'
+        label = 'NaN \\"inf\\" 1.#QNAN'
+        original = {
+            "id": command_id,
+            "ok": 1,
+            "note": note,
+            "telemetry": {"label": label, "speedo": 1.25},
+        }
+        text = json.dumps(original)
+        self.assertIn('\\"nan\\"', text)
+        self.assertIn("\\\\nan", text)
+        self.assertEqual(self.post_result(text, inst=INST_SERVER), (200, {"ok": True}))
+        self.assertEqual(self.without_meta(self.await_result(command_id)), original)
+
+        # The same strings beside a real token: only the token changes.
+        mixed = text.replace('"speedo": 1.25', '"speedo": nan')
+        self.assertIn('"speedo": nan', mixed)
+        self.assertEqual(self.post_result(mixed, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(
+            self.without_meta(result),
+            {
+                "id": command_id,
+                "ok": 1,
+                "note": note,
+                "telemetry": {"label": label, "speedo": None},
+                "non_finite_fields": ["telemetry.speedo"],
+            },
+        )
+        # A string with no token at all carries no non_finite_fields.
+        status, body = self.post_result(
+            json.dumps({"id": command_id, "ok": 1, "note": "nan inf"}), inst=INST_SERVER
+        )
+        self.assertEqual((status, body), (200, {"ok": True}))
+        self.assertEqual(
+            self.without_meta(self.await_result(command_id)),
+            {"id": command_id, "ok": 1, "note": "nan inf"},
+        )
+
+    def test_a_string_spelled_with_escapes_is_not_a_lost_value(self) -> None:
+        command_id = self.delivered()
+        # A string of the reply is never taken for a lost number, however it is
+        # spelled: this one, in unicode escapes, stands next to a real token and
+        # must arrive unchanged.
+        raw = (
+            '{"id": %d, "ok": 1, "note": "\\u0000\\u006e\\u0000", '
+            '"telemetry": {"speedo": nan}}'
+        ) % command_id
+        self.assertIn('"note": "\\u0000\\u006e\\u0000"', raw)
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(
+            self.without_meta(result),
+            {
+                "id": command_id,
+                "ok": 1,
+                "note": "\x00n\x00",
+                "telemetry": {"speedo": None},
+                "non_finite_fields": ["telemetry.speedo"],
+            },
+        )
+
+    def test_a_reply_without_lost_values_is_not_walked(self) -> None:
+        command_id = self.delivered()
+        original = game_json._clear_placeholders
+        calls: list[tuple] = []
+
+        def spy(*args, **kwargs):
+            calls.append(args)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(game_json, "_clear_placeholders", side_effect=spy):
+            status, body = self.post_result(
+                '{"id": %d, "ok": 1, "telemetry": {"speedo": 1.5}}' % command_id,
+                inst=INST_SERVER,
+            )
+        self.assertEqual((status, body), (200, {"ok": True}))
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            self.without_meta(self.await_result(command_id)),
+            {"id": command_id, "ok": 1, "telemetry": {"speedo": 1.5}},
+        )
+
+    def test_a_repaired_reply_logs_the_id_and_the_count_never_the_body(self) -> None:
+        command_id = self.delivered()
+        before = len(self.log)
+        raw = (
+            '{"id": %d, "ok": 1, "secret_marker": "body-text-marker", '
+            '"telemetry": {"speedo": nan, "agl": -inf}}'
+        ) % command_id
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        lines = [
+            line
+            for line in self.log[before:]
+            if line.startswith(f"RESULT id={command_id} ") and "non_finite=" in line
+        ]
+        self.assertEqual(lines, [f"RESULT id={command_id} ok=1 non_finite=2"])
+        self.assertNotIn("body-text-marker", "".join(self.log))
+
+    def test_non_finite_fields_survives_result_prune(self) -> None:
+        command_id = self.delivered()
+        raw = (
+            '{"id": %d, "ok": 1, "telemetry": {"speedo": nan, "fuel_fraction": 0.5}, '
+            '"camera": {}}'
+        ) % command_id
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        pruned = result_prune.prune_unfilled_fields("telemetry_read", result)
+        self.assertEqual(pruned["non_finite_fields"], ["telemetry.speedo"])
+        self.assertIsNone(pruned["telemetry"]["speedo"])
+
+
+class UnreadableReplyTest(_ReplyHttpCase):
+    def test_a_cut_reply_with_a_readable_id_finishes_the_command_at_once(self) -> None:
+        command_id = self.delivered()
+        raw = (
+            '{"id": %d, "ok": 1, "telemetry": {"speedo": 3.5, "wheels": [{"x": 1.0'
+        ) % command_id
+        before = len(self.log)
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(result.get("id"), command_id)
+        self.assertFalse(result.get("ok"))
+        self.assertEqual(result.get("error"), "reply_not_json")
+        detail = result.get("detail")
+        if not isinstance(detail, str):
+            self.fail(f"a refused reply carries a string detail: {detail!r}")
+        self.assertTrue(detail.startswith("position "), detail)
+        head, _separator, excerpt = detail.partition(": ")
+        position = int(head[len("position "):])
+        self.assertGreaterEqual(position, 0)
+        self.assertLessEqual(position, len(raw))
+        self.assertTrue(0 < len(excerpt) <= 80, detail)
+        refusal = [
+            line
+            for line in self.log[before:]
+            if line.startswith(f"RESULT id={command_id} ") and "reply_not_json=1" in line
+        ]
+        self.assertEqual(
+            refusal, [f"RESULT id={command_id} reply_not_json=1 non_finite=0"]
+        )
+        self.assertNotIn("speedo", "".join(self.log))
+
+        # The caller is told the game answered, the reply did not read, and a
+        # command that changes something may already have run.
+        message = str(_bridge_error(result, "telemetry_read"))
+        self.assertTrue(message.startswith("reply_not_json; "), message)
+        self.assertIn("the game answered", message)
+        self.assertIn("could not be read", message)
+        self.assertIn("before repeating", message)
+        self.assertIn(detail, message)
+
+        # The bridge's second post of the same reply changes nothing.
+        row = self.state._results[command_id]
+        self.assertEqual(
+            self.post_result(raw, inst=INST_SERVER, retry=True),
+            (200, {"ok": True, "duplicate": True}),
+        )
+        self.assertIs(self.state._results[command_id], row)
+        again = self.await_result(command_id)
+        self.assertEqual(
+            (again.get("error"), again.get("detail")), ("reply_not_json", detail)
+        )
+
+    def test_a_cut_reply_that_lost_values_reports_how_many(self) -> None:
+        command_id = self.delivered()
+        raw = (
+            '{"id": %d, "ok": 1, "telemetry": {"speedo": nan, "agl": inf, '
+            '"wheels": [{"x": 1.0'
+        ) % command_id
+        before = len(self.log)
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(result.get("error"), "reply_not_json")
+        refusal = [
+            line
+            for line in self.log[before:]
+            if line.startswith(f"RESULT id={command_id} ") and "reply_not_json=1" in line
+        ]
+        self.assertEqual(
+            refusal, [f"RESULT id={command_id} reply_not_json=1 non_finite=2"]
+        )
+        self.assertTrue(str(result.get("detail")).startswith(f"position {len(raw)}: "), result)
+        # The position still points into the text the game sent after tokens of
+        # another length were replaced.
+        raw = (
+            '{"id": %d, "ok": 1, "telemetry": {"speedo": 1.#IND00, "agl": Infinity, '
+            '"wheels": [{"x": 1.0, "y": }]}}'
+        ) % command_id
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(result.get("error"), "reply_not_json")
+        expected = raw.index('"y": }') + len('"y": ')
+        self.assertTrue(
+            str(result.get("detail")).startswith(f"position {expected}: "), result
+        )
+
+    def test_without_a_readable_id_the_answer_stays_bad_json_and_closes(self) -> None:
+        command_id = self.delivered()
+        cases = (
+            b'{"ok": 1, "telemetry": {"speedo": nan',
+            b'{"ok": 1, "telemetry": {"speedo": ',
+            b'{"id": "7", "ok": 1, "x": ',
+            b'{"id": 0, "ok": 1, "x": ',
+            b'{"id": -5, "ok": 1, "x": ',
+            b'{"ok": 1, "id": 7, "x": ',
+            b'{"id": 7',
+            b'{"id":7',
+            b"not json at all",
+        )
+        for body in cases:
+            with self.subTest(body=body[:40]):
+                status, headers, payload = self.raw_result_post(body)
+                self.assertEqual(status, 400, payload)
+                self.assertEqual(json.loads(payload.decode("utf-8")), {"error": "bad_json"})
+                self.assertNotIn("connection", headers)
+        self.assertNotIn(command_id, self.state._results)
+
+    def test_a_bare_token_as_a_key_is_reply_not_json(self) -> None:
+        command_id = self.delivered()
+        raw = '{"id": %d, "ok": 1, nan : 2}' % command_id
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(result.get("id"), command_id)
+        self.assertFalse(result.get("ok"))
+        self.assertEqual(result.get("error"), "reply_not_json")
+        self.assertTrue(str(result.get("detail")).startswith("position "), result)
+
+    def test_a_reply_for_another_instance_or_an_answered_one_follows_valid_rules(
+        self,
+    ) -> None:
+        command_id = self.delivered()
+        repaired = '{"id": %d, "ok": 1, "telemetry": {"speedo": nan}}' % command_id
+        cut = '{"id": %d, "ok": 1, "telemetry": {"speedo": ' % command_id
+
+        # Another instance: discarded, 200, nothing stored, repaired or not.
+        for raw in (repaired, cut):
+            with self.subTest(instance_mismatch=raw[-12:]):
+                self.assertEqual(
+                    self.post_result(raw, inst=INST_CLIENT),
+                    (200, {"ok": True, "discarded": True}),
+                )
+                self.assertNotIn(command_id, self.state._results)
+
+        # The right instance stores the repaired reply, as it does a valid one.
+        self.assertEqual(self.post_result(repaired, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertIsNone(result["telemetry"]["speedo"])
+        self.assertEqual(result["non_finite_fields"], ["telemetry.speedo"])
+
+        # Already answered: a copy with retry=1 is a duplicate and changes nothing.
+        row = self.state._results[command_id]
+        for raw in (repaired, cut):
+            with self.subTest(retry_duplicate=raw[-12:]):
+                self.assertEqual(
+                    self.post_result(raw, inst=INST_SERVER, retry=True),
+                    (200, {"ok": True, "duplicate": True}),
+                )
+                self.assertIs(self.state._results[command_id], row)
+                self.assertEqual(self.await_result(command_id), result)
+
+        # Without retry a second post for an answered command is stored again,
+        # as a valid one is.
+        second = '{"id": %d, "ok": 1, "telemetry": {"wheels": [nan]}}' % command_id
+        self.assertEqual(self.post_result(second, inst=INST_SERVER), (200, {"ok": True}))
+        self.assertEqual(
+            self.without_meta(self.await_result(command_id)),
+            {
+                "id": command_id,
+                "ok": 1,
+                "telemetry": {"wheels": [None]},
+                "non_finite_fields": ["telemetry.wheels[0]"],
+            },
+        )
+
+
+class OtherRoutesAndSizeTest(_ReplyHttpCase):
+    def test_enqueue_with_nan_or_broken_json_answers_as_before(self) -> None:
+        status, body = self.request(
+            "POST",
+            "/enqueue",
+            b'{"cmd":"query_player_state","args":{},"x":NaN}',
+        )
+        self.assertEqual(status, 200, body)
+        self.assertIn("id", body)
+        status, body = self.request(
+            "POST", "/enqueue", b'{"cmd":"query_player_state","args":{"x":nan}}'
+        )
+        self.assertEqual((status, body), (400, {"error": "bad_json"}))
+        status, body = self.request("POST", "/enqueue", b'{"cmd":')
+        self.assertEqual((status, body), (400, {"error": "bad_json"}))
+
+    def test_a_megabyte_of_quotes_reads_promptly(self) -> None:
+        command_id = self.delivered()
+        quoted = '"' * 499_000
+        raw = (
+            '{"id": %d, "ok": 1, "note": "' % command_id
+            + '\\"' * 499_000
+            + '", "telemetry": {"speedo": nan}}'
+        )
+        self.assertLessEqual(len(raw.encode("utf-8")), loopback.MAX_BODY_BYTES)
+        self.assertGreater(len(raw.encode("utf-8")), 990_000)
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        self.assertEqual(len(result["note"]), len(quoted))
+        self.assertIsNone(result["telemetry"]["speedo"])
+        self.assertEqual(result["non_finite_fields"], ["telemetry.speedo"])
+
+    @slow_test
+    def test_a_megabyte_of_tokens_reads_promptly(self) -> None:
+        command_id = self.delivered()
+        count = 230_000
+        raw = (
+            '{"id": %d, "ok": 1, "telemetry": {"wheels": [' % command_id
+            + ",".join(["nan"] * count)
+            + "]}}"
+        )
+        self.assertLessEqual(len(raw.encode("utf-8")), loopback.MAX_BODY_BYTES)
+        self.assertGreater(len(raw.encode("utf-8")), 900_000)
+        self.assertEqual(self.post_result(raw, inst=INST_SERVER), (200, {"ok": True}))
+        result = self.await_result(command_id)
+        wheels = result["telemetry"]["wheels"]
+        self.assertEqual(len(wheels), count)
+        self.assertIsNone(wheels[0])
+        self.assertIsNone(wheels[-1])
+        self.assertEqual(
+            result["non_finite_fields"], [f"telemetry.wheels[{index}]" for index in range(20)]
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
