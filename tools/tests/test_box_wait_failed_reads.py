@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from collections.abc import Awaitable, Callable
+from unittest.mock import patch
 
 from dayz_mcp import server
 from tests._tiers import slow_test
@@ -557,6 +559,86 @@ class ACancelledCall(unittest.TestCase):
                 box.fails(BACK, request="touch", times=1)
                 self.cancelled(box, clean_up_ends_after=turns)
                 self.assertEqual((box.queue(), box.client._box_places), ([], set()))
+
+    def cancelled_without_answers(
+        self,
+        box: Box,
+        drive: Callable[[_Loop, asyncio.Task[dict[str, object]]], Awaitable[None]],
+        *,
+        leave_reaches_the_daemon: bool,
+    ) -> list[dict[str, object]]:
+        """The call cancelled while the daemon gives no answer, and what it sent.
+
+        The join reaches the daemon, so its turn is in the queue, but its answer never comes.
+        ``drive`` moves the loop's clock until the call ends. With ``leave_reaches_the_daemon``,
+        the leave is on its way for 1 s before it reaches the daemon; without it, the leave
+        gets no answer either.
+        """
+        sent: list[dict[str, object]] = []
+        request = box.client._control_with_lazy_spawn
+        loop = _Loop()
+        self.addCleanup(loop.close)
+
+        async def call() -> None:
+            task = asyncio.ensure_future(box._wait(box.client, 60.0))
+
+            async def control(_call: object, *arguments: object) -> dict[str, object]:
+                first = not sent
+                sent.append(dict(arguments[1]))  # type: ignore[call-overload]
+                if first:
+                    await request(_call, *arguments)  # its turn is in the queue
+                elif leave_reaches_the_daemon:
+                    await asyncio.sleep(0)  # the leave is on its way
+                    loop.now += 1.0  # and the daemon takes 1 s to attend it
+                    await asyncio.sleep(0)  # it has not reached the daemon yet
+                    return await request(_call, *arguments)
+                await asyncio.Event().wait()  # the answer never comes
+                raise AssertionError("the answer never comes")
+
+            box.client._control_with_lazy_spawn = control  # type: ignore[method-assign]
+            while not sent:
+                await asyncio.sleep(0)
+            task.cancel()
+            await drive(loop, task)
+            self.assertTrue(task.done(), "the call does not end")
+            self.assertTrue(task.cancelled(), "the call does not end as a cancelled one")
+
+        # A clean-up that measures its time with time.monotonic reads the loop's clock too.
+        with patch.object(server.time, "monotonic", loop.time):
+            loop.run_until_complete(call())
+        return sent
+
+    def test_it_leaves_in_time_of_its_own_when_that_request_used_up_the_clean_up(self) -> None:
+        box = Box(self)
+        box.opens()
+
+        async def drive(loop: _Loop, task: asyncio.Task[dict[str, object]]) -> None:
+            await asyncio.sleep(0)  # the clean-up starts and waits for that request
+            loop.now += 5.0  # the wait for that request ends here
+            for _turn in range(200):
+                if task.done():
+                    break
+                await asyncio.sleep(0)
+
+        sent = self.cancelled_without_answers(box, drive, leave_reaches_the_daemon=True)
+        self.assertEqual(sent, [{"box_wait": True}, {"box_wait_done": True}])
+        self.assertEqual((box.queue(), box.client._box_places), ([], set()))
+
+    def test_it_ends_even_if_the_daemon_never_answers(self) -> None:
+        box = Box(self)
+        box.opens()
+
+        async def drive(loop: _Loop, task: asyncio.Task[dict[str, object]]) -> None:
+            for _step in range(50):
+                for _turn in range(6):
+                    await asyncio.sleep(0)
+                if task.done():
+                    break
+                loop.now += 0.5
+            self.assertLessEqual(loop.now, 10.0)
+
+        sent = self.cancelled_without_answers(box, drive, leave_reaches_the_daemon=False)
+        self.assertEqual(sent, [{"box_wait": True}, {"box_wait_done": True}])
 
 
 class TheCall(unittest.TestCase):

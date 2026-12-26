@@ -1947,6 +1947,26 @@ class _CallBudgetExpired(Exception):
     """``ClientRuntime._call`` had no time left to start this HTTP hop."""
 
 
+class _ProbeOutOfTime(ToolError):
+    """The /status of a daemon probe was sent and got no answer in its time.
+
+    It reads ``daemon_response_ambiguous``, like any other answer that is
+    lost. Only /await tells it apart: there it is the timeout of the call.
+    """
+
+
+def _socket_ran_out_of_time(error: AccreditedTransportError) -> bool:
+    """Whether the socket of this request waited for all the time it had.
+
+    A request gives its socket what is left until the deadline, so after that
+    wait nothing is left, whatever the clock says. The clock can say that a
+    few ms are left: a wait may end a little early, and on Windows the clock
+    of Python 3.11 and 3.12 moves in steps of 15.6 ms.
+    """
+
+    return isinstance(error.__cause__, TimeoutError)
+
+
 def _status_confirms_lease(status: object, lease_id: object) -> bool:
     """Whether a /session/status reply names this lease as the active one.
 
@@ -3240,6 +3260,8 @@ class ClientRuntime:
                 and error.http_bytes_sent == 0
             ):
                 return False
+            if _socket_ran_out_of_time(error):
+                raise _ProbeOutOfTime("daemon_response_ambiguous") from None
             raise ToolError("daemon_response_ambiguous") from None
         except daemon_credential.CredentialRefreshError as error:
             raise ToolError(daemon_credential.public_refresh_error(error)) from None
@@ -3410,13 +3432,16 @@ class ClientRuntime:
                 raise ToolError("daemon_unavailable")
             return remaining
 
-        def raise_ambiguous() -> None:
+        def raise_ambiguous(error: AccreditedTransportError) -> None:
             # The sealed transport turns a socket that dies after the request
             # into an ambiguous failure. Once this /await's own deadline is
             # already spent, that failure is the caller's timeout and the
             # tool_timeout cleanup must run. A real transport error while
             # budget remains stays ambiguous.
-            if path == "/await" and call_deadline - self._time_fn() <= 0.0:
+            if path == "/await" and (
+                _socket_ran_out_of_time(error)
+                or call_deadline - self._time_fn() <= 0.0
+            ):
                 raise _CallBudgetExpired()
             raise ToolError("daemon_response_ambiguous")
 
@@ -3434,12 +3459,17 @@ class ClientRuntime:
                 and error.http_bytes_sent == 0
             )
             if not retryable:
-                raise_ambiguous()
+                raise_ambiguous(error)
             try:
                 daemon_ready = self._ensure_daemon(call_deadline)
             except (ConnectionError, OSError):
                 # A deadline that expires inside the discovery probe raises a bare
                 # TimeoutError there; it is the same expired budget as above.
+                daemon_ready = False
+            except _ProbeOutOfTime:
+                # And so it is when it expires once the probe sent its /status.
+                if path != "/await":
+                    raise
                 daemon_ready = False
             if not daemon_ready:
                 if path == "/await":
@@ -3467,7 +3497,7 @@ class ClientRuntime:
                     and retry_error.http_bytes_sent == 0
                 )
                 if not retry_safe:
-                    raise_ambiguous()
+                    raise_ambiguous(retry_error)
                 if path == "/await":
                     raise _CallBudgetExpired() from None
                 raise ToolError("daemon_unavailable") from None
@@ -8283,7 +8313,6 @@ async def execute_wait_for_box(
             await sleeper(min(poll, remaining))
     except BaseException:
         with anyio.CancelScope(shield=True):
-            started = time.monotonic()
             with anyio.move_on_after(5):
                 if join_task is not None and (
                     ticket is None or join_task.done()
@@ -8319,12 +8348,11 @@ async def execute_wait_for_box(
             # this wait has not seen; otherwise there is nothing of its own
             # to sweep.
             if ticket is not None or unseen:
-                leftover = 5.0 - (time.monotonic() - started)
-                with anyio.move_on_after(leftover if leftover > 0.0 else 0.05):
-                    try:
-                        await client.session_box_status(done=True, ticket=ticket)
-                    except Exception:
-                        pass
+                # In its own time, not in what that request left of its 5 s:
+                # one that never ends leaves none, and a turn that stays
+                # behind holds up everybody else until it expires. With a
+                # daemon that answers nothing, both waits end in 10 s.
+                await _release_box_wait_ticket(client, ticket)
             if join_task is not None and not join_task.done():
                 join_task.cancel()
         raise
