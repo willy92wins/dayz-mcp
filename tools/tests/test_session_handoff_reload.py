@@ -56,7 +56,13 @@ from tests._tiers import slow_test
 from tests.client_helpers import _fixture_client_runtime
 from tests.daemon_helpers import _attach_control_transport
 from tests.hang_guard_helpers import HANG_GUARD_S
-from tests.supervisor_helpers import FakeWorker, _HostStream, result_text
+from tests.supervisor_helpers import (
+    FakeWorker,
+    _HostStream,
+    _RefusingThreading,
+    _wait_for_the_reload_to_end,
+    result_text,
+)
 
 
 # --- helpers from test_session_handoff.py ---
@@ -1688,11 +1694,21 @@ class ReloadRenewsTheLeaseTest(unittest.TestCase):
         broken.stdout.close()  # the edited sources do not import
         with patch.object(self.supervisor, "_spawn", lambda: self.workers.append(broken) or broken):
             self.assertEqual(self._call("server_reload")["error"], "initialize_replay_failed")
-        with self.supervisor._state:
-            over = self.supervisor._state.wait_for(
-                lambda: not self.supervisor._draining, HANG_GUARD_S
-            )
-        self.assertTrue(over)
+        self._check_that_the_next_reload_renews(token)
+
+    @slow_test
+    def test_a_reload_refused_a_thread_leaves_the_lease_to_the_next_worker(self) -> None:
+        # A worker takes the lease over as it starts. One that nobody could read took it
+        # away when it was ended, and the next reload said "no_lease" of a live lease.
+        self._start()
+        token = self._acquire()
+        with patch.object(mcp_supervisor, "threading", _RefusingThreading("dayz-mcp-pump-2")):
+            self.assertEqual(self._call("server_reload")["error"], "worker_start_failed")
+            _wait_for_the_reload_to_end()
+        self._check_that_the_next_reload_renews(token)
+
+    def _check_that_the_next_reload_renews(self, token: str) -> None:
+        _wait_for_the_reload_to_end()
         self.clock += SESSION_TTL_S / 2
         self.assertEqual(
             self._reload(), {"lease_ttl_s": SESSION_TTL_S, "lease_heartbeat": "renewed"}

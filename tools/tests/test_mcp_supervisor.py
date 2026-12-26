@@ -38,6 +38,8 @@ from tests.supervisor_helpers import (
     _BlockingLines,
     _CapturingStdin,
     _HostStream,
+    _RefusingThreading,
+    _wait_for_the_reload_to_end,
     reload_call,
     result_text,
 )
@@ -45,13 +47,6 @@ from tests.supervisor_helpers import (
 
 def _is_beat(message: dict) -> bool:
     return message.get("params", {}).get("name") == LEASE_RENEW_TOOL
-
-
-def _wait_for_the_reload_to_end() -> None:
-    """Its answer goes out a little before the end."""
-    for thread in threading.enumerate():
-        if thread.name == "dayz-mcp-recycle":
-            thread.join(DEADLINE_S)
 
 
 class SupervisorTestBase(unittest.TestCase):
@@ -656,10 +651,10 @@ class WorkerDeathTest(SupervisorTestBase):
         self.assertEqual(
             result_text(message), {"error": "worker_start_failed", "os_error": errno.EAGAIN}
         )
-        self.assertTrue(self.workers[1].stdin_closed.is_set())
+        self.assertEqual(len(self.workers), 1)
         self.supervisor.handle_host_line(self._call(8))
-        self.assertEqual(len(self.workers), 3)
-        self.workers[2].wait_for_sent(lambda m: m.get("id") == 8)
+        self.assertEqual(len(self.workers), 2)
+        self.workers[1].wait_for_sent(lambda m: m.get("id") == 8)
 
     def test_a_reserved_failure_keeps_itself_off_the_host_wire(self) -> None:
         # A heartbeat whose write fails is the supervisor's own request: its failure
@@ -803,26 +798,6 @@ class _LateRecycleThreading:
             target(*args)
 
         return threading.Thread(target=late, daemon=daemon, name=name)
-
-
-class _RefusingThreading:
-    """threading as mcp_supervisor sees it, where the thread of that name cannot start."""
-
-    def __init__(self, refused: str) -> None:
-        self._refused = refused
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(threading, name)
-
-    def Thread(self, *, target, args=(), daemon=None, name=None) -> threading.Thread:  # noqa: N802
-        thread = threading.Thread(target=target, args=args, daemon=daemon, name=name)
-        if name == self._refused:
-
-            def refuse() -> None:
-                raise RuntimeError("can't start new thread")
-
-            thread.start = refuse  # type: ignore[method-assign]
-        return thread
 
 
 class _WatchedLock:
@@ -1091,6 +1066,8 @@ class IdleRetirementTest(SupervisorTestBase):
         self.assertTrue(self.supervisor.park_if_idle())
 
     def test_a_worker_that_cannot_start_answers_the_line_and_the_next_one_tries_again(self) -> None:
+        from unittest.mock import patch
+
         self.start()
         self._handshake()
         self.ahead_s += 60.0
@@ -1100,7 +1077,14 @@ class IdleRetirementTest(SupervisorTestBase):
             raise OSError("no interpreter")
 
         self.supervisor._spawn = no_spawn  # type: ignore[method-assign]
-        self.supervisor.handle_host_line(self._call(9))
+        before = set(threading.enumerate())
+        with patch.object(threading, "excepthook") as raised:
+            self.supervisor.handle_host_line(self._call(9))
+            # The thread that was to read it ends too, and quietly.
+            for thread in set(threading.enumerate()) - before:
+                thread.join(DEADLINE_S)
+                self.assertFalse(thread.is_alive(), thread.name)
+        raised.assert_not_called()
         self.assertEqual(result_text(self.host.wait_for(lambda m: m.get("id") == 9))["error"], "worker_died")
         self.assertTrue(any("no worker could be started" in line for line in self.logs), self.logs)
 
@@ -1122,10 +1106,10 @@ class IdleRetirementTest(SupervisorTestBase):
         with patch.object(module, "threading", _RefusingThreading("dayz-mcp-pump-2")):
             self.supervisor.handle_host_line(self._call(9))
         self.assertEqual(result_text(self.host.wait_for(lambda m: m.get("id") == 9))["error"], "worker_died")
-        self.assertTrue(self.workers[1].stdin_closed.is_set())
+        self.assertEqual(len(self.workers), 1)
         self.supervisor.handle_host_line(self._call(10))
-        self.assertEqual(len(self.workers), 3)
-        self.workers[2].wait_for_sent(lambda m: m.get("id") == 10)
+        self.assertEqual(len(self.workers), 2)
+        self.workers[1].wait_for_sent(lambda m: m.get("id") == 10)
 
     def test_a_request_of_the_workers_keeps_it_until_the_host_answers(self) -> None:
         # Review F2 of #255: the answer has to reach the worker that asked.

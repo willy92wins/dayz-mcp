@@ -216,8 +216,8 @@ def terminate_tree(process: WorkerProcess, *, log: Callable[[str], None]) -> Non
     pid = process.pid
     if sys.platform == "win32":
         try:
-            # Its output goes nowhere rather than to pipes: reading those takes threads,
-            # and a worker may be ended because the system had no room for one.
+            # Its output goes nowhere rather than to pipes: reading those takes two threads,
+            # and a system short of memory refuses them.
             subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(pid)],
                 stdout=subprocess.DEVNULL,
@@ -388,19 +388,25 @@ class Supervisor:
     # -- worker lifecycle ------------------------------------------------------
 
     def start_worker(self) -> _Generation:
-        process = self._spawn()
-        self._generation += 1
-        generation = _Generation(process=process, number=self._generation)
-        generation.pump = threading.Thread(
-            target=self._pump_worker, args=(generation,), daemon=True,
-            name=f"dayz-mcp-pump-{generation.number}",
-        )
+        number = self._generation + 1
+        generation: _Generation | None = None
+        spawned = threading.Event()
+
+        def pump() -> None:
+            spawned.wait()
+            if generation is not None:
+                self._pump_worker(generation)
+
+        reader = threading.Thread(target=pump, daemon=True, name=f"dayz-mcp-pump-{number}")
+        # The thread goes first. Refused once the process runs, it would leave a worker that
+        # nobody reads, and that takes the session's lease away with it.
+        _start_thread(reader)
         try:
-            _start_thread(generation.pump)
-        except OSError:
-            # Nobody would read what it answers, so it has not started either.
-            self._retire(generation)
-            raise
+            process = self._spawn()
+            generation = _Generation(process=process, number=number, pump=reader)
+        finally:
+            spawned.set()
+        self._generation = number
         with self._state:
             self._current = generation
             # A worker runs again, whoever started it: the next host line must not
@@ -553,8 +559,8 @@ class Supervisor:
             try:
                 replacement = self.start_worker()
             except OSError as exc:
-                # A PC short of memory refuses new processes. Parked as after a failed
-                # wake, so the next host line tries again.
+                # A PC short of memory refuses new processes and threads. Parked as after a
+                # failed wake, so the next host line tries again.
                 self._park_after_failed_wake(generation)
                 self._answer_start_failed(request_id, exc)
                 return
