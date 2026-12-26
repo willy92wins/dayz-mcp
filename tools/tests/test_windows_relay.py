@@ -1883,7 +1883,7 @@ class WindowsRelayTest(unittest.TestCase):
         self.prepare_addon_build(behavior={"pbo": "create"})
         pbo = self.target / "Test.pbo"
         pbo.write_bytes(b"EXISTING-PBO")
-        self._hold_pbo_open(pbo, 3, access=0x80010000)
+        self._hold_pbo_open(pbo, 7, access=0x00010000)
         code, outputs, responses = self._launch_addon_with_output(
             terminal_body={"ok": False}
         )
