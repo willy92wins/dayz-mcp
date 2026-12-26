@@ -931,6 +931,30 @@ PLAYER_ALIVE_CONSCIOUS_TEXT = (
 )
 
 
+# A reply the game sent that POST /result could not read as JSON
+# (fb-20261226-035635-6ff6): the caller must know the game answered, the reply
+# did not read, and a command that changes something may already have run.
+REPLY_NOT_JSON_TEXT = (
+    "the game answered, but its reply could not be read as JSON; an order that "
+    "changes something may already have been done, so check the state before "
+    "repeating it"
+)
+# "position ", a decimal and ": " plus the excerpt's 80 characters at most.
+_REPLY_NOT_JSON_DETAIL_MAX_CHARS = 128
+
+
+def _reply_not_json_detail(result: dict[str, Any]) -> str:
+    detail = result.get("detail")
+    if (
+        isinstance(detail, str)
+        and detail
+        and detail.isprintable()
+        and len(detail) <= _REPLY_NOT_JSON_DETAIL_MAX_CHARS
+    ):
+        return f"{REPLY_NOT_JSON_TEXT}; {detail}"
+    return REPLY_NOT_JSON_TEXT
+
+
 def _bridge_error_detail(result: dict[str, Any], cmd: str | None) -> str:
     """Diagnostics the bridge filled BEFORE deciding the error, as message text.
 
@@ -1032,6 +1056,10 @@ def _bridge_error_detail(result: dict[str, Any], cmd: str | None) -> str:
         # result (loopback._mark_discarded); any verb can carry it.
         expansion_detail = _expansion_unavailable_detail(result)
         return f"detail={expansion_detail}" if expansion_detail is not None else ""
+    if str(result.get("error") or "") == "reply_not_json":
+        # The daemon stored this for any verb whose reply did not read: the
+        # game answered and the reply, with the position it broke at, is gone.
+        return _reply_not_json_detail(result)
     if cmd == "ai_group_spawn":
         return _ai_group_spawn_detail(result)
     if cmd == "ai_group_order":
