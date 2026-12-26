@@ -1615,15 +1615,41 @@ class ModernSessionTest(SupervisorTestBase):
         self.supervisor._spawn = spawn  # type: ignore[method-assign]
         payload = result_text(self._reload_answer(1))
         self.assertGreaterEqual(payload.pop("elapsed_s"), 3.0)
+        # What is said of the lease is this worker's word: the fake answers {"ok": true}.
+        self.workers[1].wait_for_sent(_is_beat)
         self.assertEqual(
             payload,
             {"status": "recycled", "generation": 2, "launcher_pid": self.workers[1].pid,
-             "supervisor_pid": os.getpid(), "lease_heartbeat": "no_lease"},
+             "supervisor_pid": os.getpid(), "lease_heartbeat": "not_renewed",
+             "lease_heartbeat_reason": "unknown_answer"},
         )
         self._assert_asked_as_the_host(self.workers[1])
         self._call(2)
         self._served_by(self.workers[1], 2)
         self.assertEqual(len(self.workers), 2)
+
+    def test_a_reload_whose_woken_worker_dies_at_once_starts_another(self) -> None:
+        class GoneAtTheBeat(FakeWorker):
+            def record(self, raw: bytes) -> None:
+                if _is_beat(json.loads(raw)):
+                    self.stdout.close()
+                    return
+                super().record(raw)
+
+        self._discover()
+        self._park()
+
+        def spawn() -> FakeWorker:
+            if len(self.workers) > 1:
+                return self._spawn()
+            self.workers.append(GoneAtTheBeat(1001))
+            return self.workers[-1]
+
+        self.supervisor._spawn = spawn  # type: ignore[method-assign]
+        payload = result_text(self._reload_answer(1))
+        self.assertEqual((payload.get("status"), payload.get("generation")), ("recycled", 3), payload)
+        self._call(2)
+        self._served_by(self.workers[2], 2)
 
     def test_a_request_in_a_version_the_worker_refuses_changes_nothing_here(self) -> None:
         # Kept as the session's, that version would bring no new worker up. A reload in it

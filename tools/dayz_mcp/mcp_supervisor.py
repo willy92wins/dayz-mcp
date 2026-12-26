@@ -558,20 +558,24 @@ class Supervisor:
             with self._state:
                 self._draining = False
 
-        elapsed = self._monotonic() - started
+        self._answer_recycled(request_id, replacement, beat, started)
+        self._announce_catalogue()
+
+    def _answer_recycled(
+        self, request_id: object, generation: _Generation, beat: dict[str, str], started: float
+    ) -> None:
         self._reply(
             request_id,
             {
                 "status": "recycled",
-                "generation": replacement.number,
-                "launcher_pid": replacement.process.pid,
+                "generation": generation.number,
+                "launcher_pid": generation.process.pid,
                 "supervisor_pid": os.getpid(),
                 **beat,
-                "elapsed_s": round(elapsed, 3),
+                "elapsed_s": round(self._monotonic() - started, 3),
             },
             is_error=False,
         )
-        self._announce_catalogue()
 
     def _drain(self, generation: _Generation) -> tuple[bool, list[object]]:
         deadline = self._monotonic() + self._drain_timeout_s
@@ -1003,21 +1007,13 @@ class Supervisor:
             and not refused
         ):
             if woken_at is not None:
-                # The worker that this call has just woken serves the sources on disk now.
-                # There was no lease to renew: it ran out before the last one was retired.
-                self._reply(
-                    ident,
-                    {
-                        "status": "recycled",
-                        "generation": generation.number,
-                        "launcher_pid": generation.process.pid,
-                        "supervisor_pid": os.getpid(),
-                        "lease_heartbeat": "no_lease",
-                        "elapsed_s": round(self._monotonic() - woken_at, 3),
-                    },
-                    is_error=False,
-                )
-                return
+                # The worker that this call has just woken serves the sources on disk now, so
+                # it is the answer, unless it is gone already. It can hold a lease: a reload
+                # that failed renews it and leaves no worker, and the next one takes it over.
+                beat = self._heartbeat(generation)
+                if beat["lease_heartbeat"] != "worker_died":
+                    self._answer_recycled(ident, generation, beat, woken_at)
+                    return
             if self._reserve_recycle(ident):
                 try:
                     threading.Thread(

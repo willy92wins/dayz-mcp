@@ -56,7 +56,7 @@ from tests._tiers import slow_test
 from tests.client_helpers import _fixture_client_runtime
 from tests.daemon_helpers import _attach_control_transport
 from tests.hang_guard_helpers import HANG_GUARD_S
-from tests.supervisor_helpers import _HostStream, result_text
+from tests.supervisor_helpers import FakeWorker, _HostStream, result_text
 
 
 # --- helpers from test_session_handoff.py ---
@@ -1676,6 +1676,27 @@ class ReloadRenewsTheLeaseTest(unittest.TestCase):
             self.assertEqual(
                 self._reload(), {"lease_ttl_s": SESSION_TTL_S, "lease_heartbeat": "renewed"}
             )
+        self._assert_the_token_stayed_in_the_workers(token)
+
+    @slow_test
+    def test_a_reload_asked_for_again_renews_the_lease_that_a_failed_one_left(self) -> None:
+        # The second call finds no worker, and the one that it wakes takes the lease over.
+        self._start()
+        token = self._acquire()
+        broken = FakeWorker(1000 + len(self.workers), auto_answer=False)
+        broken.said = []  # type: ignore[attr-defined]
+        broken.stdout.close()  # the edited sources do not import
+        with patch.object(self.supervisor, "_spawn", lambda: self.workers.append(broken) or broken):
+            self.assertEqual(self._call("server_reload")["error"], "initialize_replay_failed")
+        with self.supervisor._state:
+            over = self.supervisor._state.wait_for(
+                lambda: not self.supervisor._draining, HANG_GUARD_S
+            )
+        self.assertTrue(over)
+        self.clock += SESSION_TTL_S / 2
+        self.assertEqual(
+            self._reload(), {"lease_ttl_s": SESSION_TTL_S, "lease_heartbeat": "renewed"}
+        )
         self._assert_the_token_stayed_in_the_workers(token)
 
 
