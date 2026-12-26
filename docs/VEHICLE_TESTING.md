@@ -48,8 +48,8 @@ seat or revoking ownership (`OnPollFail` in
 `addon/scripts/5_Mission/MCPClientBridge.c`).
 No poll is not proof of an empty seat, even outside live.
 
-Deletion uses `occupant_client_seated_strict`
-(`occupant_client_seated_strict` in `tools/dayz_mcp/occupant_seat.py`);
+Deletion uses `occupant_client_seated_strict` in
+`tools/dayz_mcp/occupant_seat.py`;
 `player_teleport` retains its existing
 permissive predicate and probe policy. Missing/unreadable `is_authority_owner`
 **does** block when `seated=true`; `seated=false` permits deletion even if
