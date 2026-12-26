@@ -103,10 +103,11 @@ peer polling; try `query_all_players`, then `logs_since`, to show something.
 Starting the game by hand with the `-mod=` and `-profiles=` arguments that `setup`
 returns (quote the whole argument if the path has spaces:
 `"-mod=C:\Program Files (x86)\Steam\steamapps\workshop\content\221100\3846741037"`)
-is only good for looking: it is not bound to a run, so `bridge_status` reports
-`ready.ready` false with `reason` `legacy_unbound`, read-only calls answer, and
-mutating calls are refused with `legacy_unbound`. That is expected — relaunch it
-through `dayz_test_run`.
+is only good for looking at it yourself. It is not bound to a run, so `bridge_status`
+reports `ready.ready` false with `reason` `legacy_unbound`, calls that read the game
+(such as `query_all_players`) answer `not_ready`, `logs_since` only reads the logs of a
+run, and calls that change something are refused with `legacy_unbound`. That is
+expected — relaunch it through `dayz_test_run`.
 Other reasons are `no_run` (no server seen), `server_poll_stale` (mod loaded but not
 polling — check `dayz_mcp.json` landed in the profiles folder the server
 actually uses) and `version_mismatch` (the Workshop item and the wheel are

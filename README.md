@@ -131,7 +131,8 @@ cause: `no_run` (no server seen), `server_poll_stale` (mod loaded but not pollin
 check `dayz_mcp.json` landed in the profiles folder the server actually uses),
 `legacy_unbound` (a game launched by hand with the `-mod=` and `-profiles=`
 arguments that `dayz-mcp setup --json` prints: its poll has no `inst=`, so it is not
-bound to a run and mutations are refused; start it with `dayz_test_run` instead), or
+bound to a run, and calls that read or change the game are refused; start it with
+`dayz_test_run` instead), or
 `version_mismatch` (the game loaded another version of the mod than the wheel expects:
 run `dayz-mcp setup --json` again and follow its `remedy`, then start the run with
 `dayz_test_run`).

@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [2.0] - 2026-12-27
+## [2.0] - 2026-12-26
 
 Verified on DayZ 1.30.164484: `dayz_test_run` starts the server and the client with this release's PBO, the bridge (version 13) passes its handshake, and `dayz_test_close` closes both in order. A server with `verifySignatures = 2` lets in a client that loads the signed PBO, and turns it away when the server does not have `Keys\DayZ_MCP.bikey`. This is the first version on the Steam Workshop (item 3846741037): the mod comes from Steam, the Python half is the wheel of this release, and a normal install clones and compiles nothing (`llms-install.md`). 26 tools of 1.6 are gone, with no aliases, and 8 are new, 104 in all: "Removed (breaking)" below names what replaces each one. For a clone that runs the native launcher, this release changes Python modules sealed in it: build the launcher again and register it (`tools/README-mcp.md`).
 

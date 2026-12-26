@@ -8,14 +8,14 @@ already-built PBO and stages five verifiable release assets.
 
 Set the release version in
 [`version` in `tools/pyproject.toml`](../tools/pyproject.toml). Use the same value, without
-the leading `v`, throughout this runbook. The v1.6 release already carries the wheel and `dayz-mcp-requirements.txt`. `llms-install.md` pins the same value there (`venv-X.Y.Z` and the release URL); bump both files together. `tools/tests/test_llms_install.py` does a real GET of every concrete `releases/download/...` asset the docs mention.
+the leading `v`, throughout this runbook. The v1.6 release already carries the wheel and `dayz-mcp-requirements.txt`. `llms-install.md` pins the same value there (`venv-X.Y.Z` and the release URL); bump both files together. Close the changelog in the same commit: the entries under `## [Unreleased]` go to `## [X.Y.Z] - <date>`, and an empty `## [Unreleased]` stays above, because a test reads from that heading. `tools/tests/test_llms_install.py` does a real GET of every concrete `releases/download/...` asset the docs mention.
 
 [EXACT]
 
 ```powershell
 $Version = "X.Y.Z"
-git diff -- tools/pyproject.toml llms-install.md
-git add tools/pyproject.toml llms-install.md
+git diff -- tools/pyproject.toml llms-install.md CHANGELOG.md
+git add tools/pyproject.toml llms-install.md CHANGELOG.md
 git commit -m "Bump version to $Version"
 if (git status --porcelain) { throw "Release worktree is not clean" }
 ```
