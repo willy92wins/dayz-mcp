@@ -1121,6 +1121,166 @@ class SetupCmdTest(unittest.TestCase):
                 ],
             )
 
+    def _path_with_only(self, executable: Path, name: str) -> Path:
+        directory = self.base / f"path-{name}"
+        directory.mkdir()
+        write_fake_x64_pe(directory / executable.name)
+        return directory
+
+    def test_guide_setup_registers_codex_alone_from_the_path(self) -> None:
+        # llms-install.md: "Either one is enough: dayz-mcp setup registers
+        # every client it finds" and "setup looks for both on the PATH".
+        path_dir = self._path_with_only(self.codex_exe, "codex-only")
+        with mock.patch.dict(os.environ, {"PATH": str(path_dir)}):
+            code, payload, _text = self.run_setup(["--json"])
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["registered"], ["codex"])
+        self.assertEqual(payload["missing"], [])
+        manifest = install_mcp.load_installer_cli_manifest(
+            install_mcp.installer_cli_manifest_path()
+        )
+        self.assertEqual(set(manifest.entries), {"CODEX"})
+        self.assertEqual(
+            manifest.entries["CODEX"].path, (path_dir / "codex.exe").resolve()
+        )
+        desired = self.register_calls[0]["desired"]
+        assert isinstance(desired, dict)
+        self.assertEqual(set(desired), {"CODEX"})
+
+    def test_guide_setup_finds_an_npm_codex_alone_on_the_path(self) -> None:
+        # llms-install.md: "a Codex installed with npm needs nothing more: it
+        # finds the codex.exe inside that package".
+        npm_dir = self.base / "npm-only"
+        npm_dir.mkdir()
+        (npm_dir / "codex.cmd").write_text(
+            "@echo off\n"
+            'node "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\n',
+            encoding="utf-8",
+        )
+        codex_exe = (
+            npm_dir
+            / "node_modules"
+            / "@openai"
+            / "codex"
+            / "codex-win32-x64"
+            / "vendor"
+            / "x86_64-pc-windows-msvc"
+            / "bin"
+            / "codex.exe"
+        )
+        codex_exe.parent.mkdir(parents=True)
+        write_fake_x64_pe(codex_exe)
+        with mock.patch.dict(os.environ, {"PATH": str(npm_dir)}):
+            code, payload, _text = self.run_setup(["--json"])
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["registered"], ["codex"])
+        manifest = install_mcp.load_installer_cli_manifest(
+            install_mcp.installer_cli_manifest_path()
+        )
+        self.assertEqual(set(manifest.entries), {"CODEX"})
+        self.assertEqual(manifest.entries["CODEX"].path, codex_exe.resolve())
+
+    def test_guide_clients_option_chooses_claude_only(self) -> None:
+        # llms-install.md: "--clients claude", "--clients codex" or
+        # "--clients claude,codex" chooses explicitly.
+        code, payload, _text = self.run_setup(
+            self.good_args() + ["--clients", "claude"]
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["registered"], ["claude"])
+        desired = self.register_calls[0]["desired"]
+        assert isinstance(desired, dict)
+        self.assertEqual(set(desired), {"CLAUDE"})
+
+    def test_guide_clients_option_chooses_codex_only(self) -> None:
+        code, payload, _text = self.run_setup(
+            self.good_args() + ["--clients", "codex"]
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["registered"], ["codex"])
+        desired = self.register_calls[0]["desired"]
+        assert isinstance(desired, dict)
+        self.assertEqual(set(desired), {"CODEX"})
+
+    def test_guide_clients_option_chooses_both(self) -> None:
+        code, payload, _text = self.run_setup(
+            self.good_args() + ["--clients", "claude,codex"]
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["registered"], ["claude", "codex"])
+        desired = self.register_calls[0]["desired"]
+        assert isinstance(desired, dict)
+        self.assertEqual(set(desired), {"CLAUDE", "CODEX"})
+
+    def test_guide_invalid_clients_value_is_rejected(self) -> None:
+        self.assert_rejected(
+            self.good_args() + ["--clients", "bogus"],
+            [
+                {
+                    "code": "invalid_clients",
+                    "remedy": setup_cmd._PHASE_TWO_REMEDIES["invalid_clients"],
+                }
+            ],
+        )
+
+    def test_guide_chosen_client_without_native_exe_names_its_role(self) -> None:
+        # llms-install.md: "A chosen client with no native executable stops
+        # with installer_cli_missing for its role; --claude-exe and
+        # --codex-exe pass the executable path."
+        cases = (
+            ("codex", "claude", "codex"),
+            ("claude", "codex", "claude"),
+        )
+        for clients, present_role, missing_role in cases:
+            with self.subTest(clients=clients):
+                path_dir = self._path_with_only(
+                    self.claude_exe if present_role == "claude" else self.codex_exe,
+                    f"{present_role}-for-{clients}",
+                )
+                with mock.patch.dict(os.environ, {"PATH": str(path_dir)}):
+                    code, payload, _text = self.run_setup(
+                        ["--json", "--clients", clients]
+                    )
+                self.assertEqual(code, 2)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(
+                    payload["missing"],
+                    [
+                        {
+                            "code": "installer_cli_missing",
+                            "remedy": (
+                                f"install the native {missing_role} CLI, or pass "
+                                f"--{missing_role}-exe PATH"
+                            ),
+                            "role": missing_role,
+                        }
+                    ],
+                )
+        self.assert_no_state_writes()
+        self.assertEqual(self.register_calls, [])
+
+    def test_guide_neither_client_installed_reports_the_claude_role(self) -> None:
+        # llms-install.md: "with neither Claude Code nor Codex installed it
+        # stops with installer_cli_missing for the claude role".
+        empty = self.base / "nothing-on-path"
+        empty.mkdir()
+        with mock.patch.dict(os.environ, {"PATH": str(empty)}):
+            self.assert_rejected(
+                ["--json"],
+                [
+                    {
+                        "code": "installer_cli_missing",
+                        "remedy": "install the native claude CLI, or pass --claude-exe PATH",
+                        "role": "claude",
+                    }
+                ],
+            )
+
     def test_multiple_problems_keep_the_fixed_order(self) -> None:
         (self.dayz / "DayZ_x64.exe").unlink()
         missing_client = self.base / "no-client-profiles"

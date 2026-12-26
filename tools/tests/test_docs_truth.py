@@ -48,13 +48,14 @@ Out of scope, on purpose (an honest watchdog beats a pretend-complete one):
 from __future__ import annotations
 
 import ast
-import hashlib
 import importlib.util
 import os
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from tests._tiers import slow_test
 
 REPO = Path(
@@ -867,7 +868,7 @@ class BinarizedBuildContentDocsTest(unittest.TestCase):
 
 
 _SERVERMOD_DOC = "docs/SERVERMOD.md"
-_SERVERMOD_HEADING = "## Qué tools dejan de funcionar"
+_SERVERMOD_HEADING = "## Which tools stop working"
 # The one list form the reader accepts: "- Label: `tool_a`, `tool_b`", with a
 # plain-text label (so the item cannot be read as a link reference definition,
 # a nested list, a heading or a quote).
@@ -1056,144 +1057,354 @@ class ServerModClientToolsDocsTest(unittest.TestCase):
             listed,
             expected,
             f"docs/SERVERMOD.md omits {sorted(expected - listed)} from "
-            f"'Qué tools dejan de funcionar' and lists "
+            f"'{_SERVERMOD_HEADING}' and lists "
             f"{sorted(listed - expected)} which do not send a client bridge "
             f"command",
         )
 
 
-
 # PX9 P2 (#343): since bridge v13 a lease-end round's aggregated close replaces
-# the per-lease vehicle_release (cleanup_owner, plan section 2.14), so
-# docs/SERVERMOD.md must tie that release to a lease end without a round.
+# the per-lease vehicle_release (cleanup_owner, plan section 2.14). The guide
+# no longer carries that internal description (the code and its tests are its
+# place), so only the code gate stays pinned here; the behaviour itself is
+# pinned by test_session_e2e test_lease_close_cleanup_is_enqueued_exactly_once
+# (a round: 0 enqueued) and test_session_http_contract
+# test_release_enqueues_internal_vehicle_release_without_wire_owner_metadata
+# (no round: 1 enqueued).
 _SERVERMOD_ROUND_GATE = "if vehicle_active and not has_round:"
 
 
-def _servermod_release_paragraphs(text: str) -> list[str]:
-    """The paragraphs of docs/SERVERMOD.md on the internal vehicle_release."""
-    return [
-        block
-        for block in text.split("\n\n")
-        if "`vehicle_release`" in block and "interno" in block
-    ]
-
-
-# PX9 b, c and d: three readers of Spanish negation in turn let a wrong
-# wording through or turned a true one away ("lo encola", "nunca encola", "no
-# siempre lo encola", "no obstante"), so the check no longer reads the prose.
-# It pins each paragraph as reviewed in PX9 to PX9 d, with whitespace folded
-# and the line numbers of its path:line citations set to 0 (#386's citations
-# move with every change to the files they cite). The path and the colon stay
-# pinned, so a citation that loses its line numbers fails (PX9 e). A change of
-# wording, true or false, fails here and goes back to review; the code side is
-# pinned by test_code_gates_the_release_on_no_round.
-_SERVERMOD_LINE_CITE = re.compile(r"(`[\w./-]+\.(?:py|c|md|toml)):\d+(?:-\d+)?(?=`)")
-_SERVERMOD_RELEASE_SHA256 = (
-    # The explicit session_release paragraph.
-    "9a6a7f2c1f6059559bcae2898e79f8982fdfc064479eb9d215cd8291488a15ff",
-    # The expired-lease paragraph.
-    "0f6a66eed9db545b2d8df4e69c7c1ef14e40158048affcf2e67f5a428809c20f",
-)
-
-
-def _servermod_release_text(paragraph: str) -> str:
-    """The paragraph as pinned: whitespace folded, citation line numbers 0."""
-    return _SERVERMOD_LINE_CITE.sub(r"\1:0", " ".join(paragraph.split()))
-
-
-def _servermod_release_digest(paragraph: str) -> str:
-    return hashlib.sha256(_servermod_release_text(paragraph).encode("utf-8")).hexdigest()
-
-
 class ServerModVehicleReleaseRoundDocsTest(unittest.TestCase):
-    """docs/SERVERMOD.md's two paragraphs on the internal vehicle_release (an
-    explicit session_release and an expired lease) must say it is enqueued only
-    without a lease-end round, as cleanup_owner does since v13 (PX9 P2), in
-    the wording _SERVERMOD_RELEASE_SHA256 pins (PX9 d). The
-    behaviour itself is pinned by test_session_e2e
-    test_lease_close_cleanup_is_enqueued_exactly_once (a round: 0 enqueued) and
-    test_session_http_contract
-    test_release_enqueues_internal_vehicle_release_without_wire_owner_metadata
-    (no round: 1 enqueued)."""
+    """The internal vehicle_release is enqueued only without a lease-end round,
+    as cleanup_owner does since v13 (PX9 P2); the code gate stays pinned."""
 
     def test_code_gates_the_release_on_no_round(self) -> None:
         self.assertEqual(
             _module_text("dayz_mcp/loopback.py").count(_SERVERMOD_ROUND_GATE), 1
         )
 
-    def _release_paragraphs(self) -> list[str]:
-        paragraphs = _servermod_release_paragraphs(_doc(_SERVERMOD_DOC))
-        self.assertEqual(len(paragraphs), 2, [p[:80] for p in paragraphs])
-        return paragraphs
 
-    def test_both_paragraphs_read_as_reviewed(self) -> None:
-        for paragraph, digest in zip(self._release_paragraphs(), _SERVERMOD_RELEASE_SHA256):
-            with self.subTest(digest=digest[:12]):
-                self.assertEqual(
-                    _servermod_release_digest(paragraph),
-                    digest,
-                    "a paragraph of docs/SERVERMOD.md on the internal vehicle_release "
-                    "changed: check that it still says the release is enqueued only "
-                    f"without a lease-end round ({_SERVERMOD_ROUND_GATE!r} in loopback.py), "
-                    "then pin the digest of: " + _servermod_release_text(paragraph),
-                )
+def _servermod_sections() -> dict[str, str]:
+    """docs/SERVERMOD.md body by level-2 heading, heading line excluded."""
+    sections: dict[str, list[str]] = {}
+    current = ""
+    for line in _doc(_SERVERMOD_DOC).splitlines():
+        if line.startswith("## "):
+            current = line.strip()
+            sections.setdefault(current, [])
+        elif line.startswith("# "):
+            current = ""
+        elif current:
+            sections[current].append(line)
+    return {heading: "\n".join(lines) for heading, lines in sections.items()}
 
-    def test_a_moved_line_number_keeps_the_pin(self) -> None:
-        explicit = self._release_paragraphs()[0]
-        moved = explicit.replace("loopback.py:8384-8393", "loopback.py:9378-9390")
-        self.assertNotEqual(moved, explicit)
-        self.assertEqual(_servermod_release_digest(moved), _SERVERMOD_RELEASE_SHA256[0])
 
-    def test_neg_a_changed_wording_fails(self) -> None:
-        paragraphs = [" ".join(p.split()) for p in self._release_paragraphs()]
-        without = "Sin ronda, `cleanup_owner` encola"
-        mutants = (
-            # PX9: an enqueue at every lease end.
-            (0, without + " `vehicle_release`", "`cleanup_owner` encola `vehicle_release`"),
-            # PX9 b: the round case enqueues the release.
-            (0, "`cleanup_owner` no lo encola", "`cleanup_owner` lo encola"),
-            # PX9 b: enqueued with and without a round.
-            (
-                1,
-                "interno solo se encola sin ronda de cierre",
-                "interno se encola con y sin ronda de cierre",
-            ),
-            # PX9 c: the case without a round denies the release.
-            (0, without, "Sin ronda, `cleanup_owner` nunca encola"),
-            # PX9 d: a partial negation added for the round case.
-            (0, without, "Con ronda, `cleanup_owner` no siempre lo encola. " + without),
-            # PX9 d: a true rewording fails too, and goes back to review.
-            (0, without, "Sin ronda, no obstante, `cleanup_owner` encola"),
-            # The release left queued with a round.
-            (1, "Sin ronda, el release queda", "Con ronda, el release queda"),
-            # A citation's path stays pinned; only its line numbers move.
-            (0, "`tools/dayz_mcp/loopback.py:3263`", "`tools/dayz_mcp/server.py:3257`"),
-            # PX9 e: a citation that loses its line numbers, in each paragraph.
-            (0, "`tools/dayz_mcp/loopback.py:3263`", "`tools/dayz_mcp/loopback.py`"),
-            (
-                1,
-                "`tools/dayz_mcp/session_coordination.py:2366-2368`",
-                "`tools/dayz_mcp/session_coordination.py`",
-            ),
+def _servermod_answer_rows() -> list[tuple[str, str, str]]:
+    """(call, answer, meaning) cells of the answers table, header excluded."""
+    section = _servermod_sections()["## What each one answers"]
+    rows: list[tuple[str, str, str]] = []
+    for line in section.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|") or not stripped.endswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) != 3 or cells[0] == "What you call":
+            continue
+        if set(cells[0]) <= {"-", " ", ":"}:
+            continue
+        rows.append((cells[0], cells[1], cells[2]))
+    return rows
+
+
+def _addon_text(*parts: str) -> str:
+    return (REPO / "addon" / "scripts" / Path(*parts)).read_text(encoding="utf-8")
+
+
+class ServerModBindingScopeDocsTest(unittest.TestCase):
+    """The answers in docs/SERVERMOD.md assume the run they were measured in.
+
+    A server started by hand polls without inst= (LEGACY_UNBOUND) and a run
+    with no client binding has ready.reason client_not_polling; neither sees
+    the rows as written unless the page says so.
+    """
+
+    def _status(self, server: dict, client: dict) -> dict:
+        return {"server_peer": server, "client_peer": client}
+
+    def test_readiness_reasons_the_page_must_name(self) -> None:
+        from dayz_mcp import bridge_readiness
+
+        legacy = {
+            "binding_state": "LEGACY_UNBOUND",
+            "last_poll_age_s": 1.0,
+            "version_state": "ok",
+            "bound_last_poll_age_s": None,
+        }
+        never = {
+            "binding_state": "LEGACY_UNBOUND",
+            "last_poll_age_s": None,
+            "version_state": "never_polled_this_generation",
+            "bound_last_poll_age_s": None,
+        }
+        bound_server = {
+            "binding_state": "BOUND",
+            "last_poll_age_s": 1.0,
+            "version_state": "ok",
+            "bound_last_poll_age_s": 1.0,
+            "capabilities": {"state": "match"},
+        }
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(self._status(legacy, never)),
+            {"ready": False, "reason": "legacy_unbound"},
         )
-        for index, old, new in mutants:
-            with self.subTest(new=new):
-                paragraph = paragraphs[index]
-                self.assertEqual(paragraph.count(old), 1, old)
-                self.assertNotEqual(
-                    _servermod_release_digest(paragraph.replace(old, new)),
-                    _SERVERMOD_RELEASE_SHA256[index],
-                )
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(self._status(bound_server, never)),
+            {"ready": False, "reason": "client_not_polling"},
+        )
+        early = bridge_readiness._world_read_not_ready(
+            None, "query_all_players", self._status(legacy, never), peer="server"
+        )
+        self.assertEqual(
+            early,
+            {
+                "ok": False,
+                "error": "game_not_ready:reason=legacy_unbound",
+                "code": "not_ready",
+                "reason": "legacy_unbound",
+                "next_step": {"tool": "bridge_status", "args": {}},
+            },
+        )
 
-    def test_neg_citations_without_line_numbers_fail(self) -> None:
-        # PX9 e: every citation of a paragraph loses its line numbers.
-        for index, paragraph in enumerate(self._release_paragraphs()):
-            with self.subTest(index=index):
-                bare, count = _SERVERMOD_LINE_CITE.subn(r"\1", paragraph)
-                self.assertGreater(count, 0)
-                self.assertNotEqual(
-                    _servermod_release_digest(bare), _SERVERMOD_RELEASE_SHA256[index]
-                )
+    def test_how_to_tell_names_the_run_and_the_other_bindings(self) -> None:
+        tell = _servermod_sections()["## How to tell that this is what you have"]
+        for token in ("dayz_test_run", 'mode="all"', "server_only_mods", "BOUND"):
+            self.assertIn(token, tell)
+        for token in ("LEGACY_UNBOUND", "legacy_unbound", "client_not_polling"):
+            self.assertIn(token, tell)
+        self.assertIn("broker_infrastructure_missing", tell)
+
+    def test_answers_state_the_binding_they_assume(self) -> None:
+        answers = _servermod_sections()["## What each one answers"]
+        self.assertIn("dayz_test_run", answers)
+        self.assertIn('mode="all"', answers)
+
+    def test_by_hand_bullet_says_a_hand_launched_server_is_not_bound(self) -> None:
+        from dayz_mcp.instance_fence import FENCE_HINTS
+
+        self.assertIn(
+            "Do not mutate a hand-launched game.", FENCE_HINTS["legacy_unbound"]
+        )
+        intro = _servermod_sections()["## What it is for and how to ask for it"]
+        self.assertIn("legacy_unbound", intro)
+        self.assertIn("hand-launched", intro)
+
+
+class ServerModServerPeerToolsDocsTest(unittest.TestCase):
+    """Server tools that still need the client addon say so.
+
+    In the mode="all" run the bound client never announces the lease close, so
+    the Expansion adapter's new mutations are refused with
+    expansion_unavailable; detail=lease_close_not_supported, and the server
+    bridge sends inventory_move and player_set_stance to the client addon over
+    an RPC only @DayZ_MCP on the client handles.
+    """
+
+    def test_answers_name_the_expansion_refusal_and_its_binding(self) -> None:
+        from dayz_mcp import loopback
+
+        self.assertEqual(
+            loopback._EXPANSION_NEW_MUTATION_COMMANDS,
+            frozenset({"ai_group_spawn", "ai_group_order", "ai_emote"}),
+        )
+        self.assertIn(
+            '"expansion_unavailable:lease_close_not_supported"',
+            _module_text("dayz_mcp/loopback.py"),
+        )
+        answers = _servermod_sections()["## What each one answers"]
+        for token in (
+            "ai_group_spawn",
+            "ai_group_order",
+            "actor_emote",
+            "lease_close_not_supported",
+            'mode="server"',
+        ):
+            self.assertIn(token, answers)
+
+    def test_answers_name_inventory_move_and_player_set_stance_as_needing_the_client(self) -> None:
+        bridge = _addon_text("5_Mission", "MCPBridge.c")
+        for marker in (
+            "DispatchInventoryMove",
+            "DispatchHandsAttach",
+            "DispatchPlayerSetStance",
+        ):
+            self.assertTrue(marker in bridge, f"{marker} not in MCPBridge.c")
+        inventory = _addon_text("4_World", "MCP_InventoryMove.c")
+        self.assertIn("const int MCP_RPC_INVENTORY_MOVE =", inventory)
+        self.assertIn("override void OnRPC(", inventory)
+        weapon = _addon_text("4_World", "MCP_Weapon.c")
+        self.assertIn("const int MCP_RPC_HANDS_ATTACH =", weapon)
+        self.assertIn("if (rpc_type == MCP_RPC_HANDS_ATTACH)", weapon)
+        stance = _addon_text("4_World", "MCP_PlayerStance.c")
+        self.assertIn("const int MCP_RPC_PLAYER_STANCE =", stance)
+        self.assertIn("const float MCP_STANCE_TIMEOUT_S = 5.0;", stance)
+        server = _module_text("dayz_mcp/server.py")
+        self.assertTrue(
+            'authority: StrictStr = "client"' in server,
+            "inventory_move no longer defaults to authority=client",
+        )
+        self.assertTrue(
+            '"hands_attach", hands_args, "server"' in server,
+            "item_object_id=0 no longer goes to the server as hands_attach",
+        )
+        self.assertTrue(
+            'runtime.call_bridge("player_set_stance", args, "server"' in server,
+            "player_set_stance no longer goes to the server peer",
+        )
+        answers = _servermod_sections()["## What each one answers"]
+        for token in (
+            "`inventory_move`",
+            'authority="server"',
+            "item_object_id=0",
+            "accepted: true",
+            "confirmed: false",
+            "`player_set_stance`",
+            "5 s",
+        ):
+            self.assertIn(token, answers)
+
+    def test_what_still_works_names_the_exceptions(self) -> None:
+        section = _servermod_sections()["## What still works"]
+        for token in (
+            "ai_group_spawn",
+            "ai_group_order",
+            "actor_emote",
+            "inventory_move",
+            "player_set_stance",
+            "`lease_close_not_supported`",
+            'authority="server"',
+        ):
+            self.assertIn(token, section)
+        self.assertNotRegex(
+            section,
+            r"and the other\s+server verbs\.",
+            "the unconditional claim no longer holds: name the exceptions",
+        )
+
+
+class ServerModPlayerLookAtDocsTest(unittest.TestCase):
+    """player_look_at answers locally, not like the daemon-enqueued row.
+
+    execute_player_look_at raises lease_required without a lease (bare, no
+    next_step recipe), broker_infrastructure_missing with no client binding,
+    and bridge_capability_missing before reaching /enqueue, so
+    --require-version does not change it.
+    """
+
+    def test_look_at_answers_come_before_the_daemon(self) -> None:
+        from dayz_mcp.look_at_control import admit_player_look_at
+
+        self.assertEqual(
+            admit_player_look_at(lease_token=None, run_id="run"), "lease_required"
+        )
+        source = _module_text("dayz_mcp/look_at_control.py")
+        self.assertTrue("raise ToolError(refusal)" in source, "no bare refusal raise")
+        self.assertTrue(
+            'raise ToolError("broker_infrastructure_missing")' in source,
+            "no broker_infrastructure_missing raise",
+        )
+        self.assertTrue(
+            '_client_peer_announces_command(status, "player_look_at")' in source,
+            "no local client announcement check for player_look_at",
+        )
+
+    def test_look_at_is_not_in_the_daemon_capability_row(self) -> None:
+        rows = _servermod_answer_rows()
+        capped = [row for row in rows if "`bridge_capability_missing` at once" in row[1]]
+        self.assertTrue(capped, "no row answers bridge_capability_missing at once")
+        for call, _answer, _meaning in capped:
+            self.assertNotIn("`player_look_at`", call)
+        look = [
+            row
+            for row in rows
+            if "`player_look_at`" in row[0]
+            and "`broker_infrastructure_missing`" in row[1]
+        ]
+        self.assertEqual(
+            len(look),
+            1,
+            [row[0] for row in rows if "`player_look_at`" in row[0]],
+        )
+        _call, answer, meaning = look[0]
+        self.assertIn("`lease_required`", answer)
+        self.assertIn("`bridge_capability_missing`", answer)
+        self.assertIn("`--require-version`", answer + meaning)
+
+    def test_require_version_paragraph_says_which_rows_reach_the_daemon(self) -> None:
+        section = _servermod_sections()["## What each one answers"]
+        paragraphs = [
+            block.strip()
+            for block in section.split("\n\n")
+            if "`--require-version`" in block and not block.lstrip().startswith("|")
+        ]
+        self.assertEqual(len(paragraphs), 1, paragraphs)
+        paragraph = paragraphs[0]
+        self.assertIn("`player_look_at`", paragraph)
+        self.assertIn("`bridge_capability_missing`", paragraph)
+        self.assertIn("timeout row", paragraph)
+        for tool in (
+            "actor_emote",
+            "camera_path_play",
+            "camera_set",
+            "dev_free_camera_set",
+            "hud_set",
+            "player_view_set",
+            "player_respawn",
+            "ui_menu_set",
+        ):
+            self.assertIn(f"`{tool}`", paragraph)
+
+
+class ServerModAnswerDetailsDocsTest(unittest.TestCase):
+    """Details of three answers the page used to state without qualification."""
+
+    def test_timeout_row_names_longer_waits_and_client_process_gone(self) -> None:
+        from dayz_mcp import player_move, tool_args, ui_dialog
+
+        self.assertEqual(ui_dialog.BRIDGE_SLACK_S, 10.0)
+        self.assertEqual(tool_args.INPUT_TRIGGER_HOLD_SLACK_S, 5.0)
+        self.assertEqual(player_move.HOLD_SLACK_S, 5.0)
+        answers = _servermod_sections()["## What each one answers"]
+        self.assertIn("`timeout_s` + 10 s", answers)
+        self.assertIn("`hold_s` + 5 s", answers)
+        self.assertIn("`client_process_gone`", answers)
+        self.assertIn("`ui_dialog`", answers)
+
+    def test_player_teleport_names_non_car_transports(self) -> None:
+        bridge = _addon_text("5_Mission", "MCPBridge.c")
+        self.assertTrue(
+            "if (!car || !car.IsAuthorityOwner())" in bridge,
+            "player_teleport no longer refuses a non-CarScript transport",
+        )
+        rows = [
+            row for row in _servermod_answer_rows() if "`player_teleport`" in row[0]
+        ]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("`occupant_client_seated`", rows[0][1])
+        self.assertIn("not a car", rows[0][1] + rows[0][2])
+
+    def test_session_release_names_the_lease_end_round(self) -> None:
+        self.assertTrue(
+            'return False, "close_support_unknown"'
+            in _module_text("dayz_mcp/loopback.py"),
+            "close_support_unknown is no longer a close destination cause",
+        )
+        rows = [
+            row for row in _servermod_answer_rows() if "`session_release`" in row[0]
+        ]
+        self.assertEqual(len(rows), 1)
+        text = rows[0][1] + rows[0][2]
+        self.assertIn("`lease_end.unconfirmed`", text)
+        self.assertIn("`close_support_unknown`", text)
 
 
 # PX9 c P2 (#343): with a lease-end round, a reachable peer whose fresh census
@@ -1315,6 +1526,236 @@ class WorkingCopyCleanSentenceDocsTest(unittest.TestCase):
         self.assertIn("`build_errors`", text)
         self.assertIn("`build_failed`", text)
         self.assertIn("when no build report block came", text)
+
+
+class GuideNameReferencesDocsTest(unittest.TestCase):
+    """The five 2.0 guides cite repo files by name, not by line number.
+
+    Line numbers move under active code; a symbol or a document heading does
+    not. The only line cites kept are those a test reads from the guide and
+    compares with the code, each listed with the test that watches it.
+    """
+
+    GUIDES = (
+        "tools/README-mcp.md",
+        "docs/VEHICLE_TESTING.md",
+        "docs/LIMITS.md",
+        "docs/RELEASE.md",
+        "docs/SERVERMOD.md",
+    )
+    LINE_CITE = re.compile(
+        r"([A-Za-z0-9_./\\-]+\.(?:py|cpp|hpp|h|c|md|toml|ps1|json|ya?ml|txt)):(\d+(?:-\d+)?)"
+    )
+    LOOSE_LINE_CITE = re.compile(r"`:\d+(?:-\d+)?`")
+    LINE_ANCHOR = re.compile(r"#L\d+(?:-L\d+)?")
+    SYMBOL_REF = re.compile(
+        r"`([A-Za-z_][A-Za-z0-9_.]*)`\s+in\s+`([^`\n]+)`"
+    )
+    # (guide, citation) -> (test module, test method that watches it).
+    PINNED_LINE_CITES = {
+        ("docs/VEHICLE_TESTING.md", "MCPClientBridge.c:3519-3525"):
+            ("test_vehicle_testing_doc.py",
+             "test_cited_release_lines_match_the_bridge"),
+        ("docs/RELEASE.md", "tools/pack-addon.ps1:2-10"):
+            ("test_pack_addon_staging.py",
+             "test_fb_63c9_r2_runbooks_pack_from_git"),
+        ("docs/RELEASE.md", "tools/pack-addon.ps1:649-649"):
+            ("test_pack_addon_staging.py",
+             "test_fb_63c9_r2_runbooks_pack_from_git"),
+    }
+
+    @staticmethod
+    def _repo_files_by_name() -> dict[str, list[Path]]:
+        by_name: dict[str, list[Path]] = {}
+        for root, dirs, files in os.walk(REPO):
+            root_path = Path(root)
+            dirs[:] = sorted(
+                dirname for dirname in dirs
+                if not dirname.startswith(".venv")
+                and dirname not in {".git", "__pycache__", "node_modules"}
+                and not (root_path == REPO
+                         and dirname in {"reviews", "plans", "reports"})
+            )
+            for filename in sorted(files):
+                path = root_path / filename
+                if path.is_file():
+                    by_name.setdefault(filename, []).append(path)
+        return by_name
+
+    def _resolve(self, cited: str, by_name: dict[str, list[Path]]) -> Path | None:
+        for candidate in (REPO / cited, _TOOLS / cited):
+            if candidate.is_file():
+                return candidate
+        if "/" in cited or "\\" in cited:
+            return None
+        hits = by_name.get(cited, [])
+        return hits[0] if hits else None
+
+    @classmethod
+    def _pinned_anchors(cls, rel: str) -> set[tuple[str, str]]:
+        anchors: set[tuple[str, str]] = set()
+        for guide, cite in cls.PINNED_LINE_CITES:
+            path, _, lines = cite.rpartition(":")
+            if guide == rel and path and lines:
+                anchors.add((path, "#L" + lines.replace("-", "-L")))
+        return anchors
+
+    def test_guides_cite_repo_files_without_line_numbers(self) -> None:
+        by_name = self._repo_files_by_name()
+        offenders: list[str] = []
+        for rel in self.GUIDES:
+            pinned_anchors = self._pinned_anchors(rel)
+            for lineno, line in enumerate(_doc(rel).splitlines(), 1):
+                for m in self.LINE_CITE.finditer(line):
+                    resolved = self._resolve(m.group(1), by_name)
+                    if resolved is None:
+                        continue  # vanilla script or artifact outside the repo
+                    if (rel, m.group(0)) in self.PINNED_LINE_CITES:
+                        continue
+                    offenders.append(
+                        f"{rel}:{lineno}: {m.group(0)} -> "
+                        f"{resolved.relative_to(REPO).as_posix()}"
+                    )
+                for m in self.LOOSE_LINE_CITE.finditer(line):
+                    offenders.append(f"{rel}:{lineno}: loose cite {m.group(0)}")
+                for m in self.LINE_ANCHOR.finditer(line):
+                    prefix = re.search(r"[A-Za-z0-9_./\\-]+$", line[:m.start()])
+                    target = os.path.normpath(
+                        os.path.join(os.path.dirname(rel),
+                                     prefix.group(0) if prefix else "")
+                    ).replace("\\", "/")
+                    if (target, m.group(0)) in pinned_anchors:
+                        continue
+                    offenders.append(f"{rel}:{lineno}: line anchor {m.group(0)}")
+        self.assertEqual(
+            offenders, [],
+            "these guides still cite this repository's files by line number; "
+            "replace the number with the symbol or heading that holds it, or "
+            "list the citation in PINNED_LINE_CITES with the test that reads "
+            f"it: {offenders}",
+        )
+
+    def test_pinned_line_citations_are_present_and_watched(self) -> None:
+        for (rel, cite), (module, method) in self.PINNED_LINE_CITES.items():
+            with self.subTest(cite=cite):
+                self.assertIn(
+                    cite, _doc(rel),
+                    f"{rel} no longer carries the pinned citation {cite}; "
+                    "drop the entry from PINNED_LINE_CITES",
+                )
+                source = (REPO / "tools" / "tests" / module).read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn(
+                    f"def {method}(", source,
+                    f"{rel} pins {cite} to {module}::{method}, but that test "
+                    "does not exist",
+                )
+
+    def test_named_references_exist_in_their_files(self) -> None:
+        by_name = self._repo_files_by_name()
+        offenders: list[str] = []
+        checked = 0
+        for rel in self.GUIDES:
+            for m in self.SYMBOL_REF.finditer(_doc(rel)):
+                name, cited = m.group(1), m.group(2)
+                target = self._resolve(cited, by_name)
+                if target is None:
+                    continue  # prose, registry file or release artifact
+                checked += 1
+                body = target.read_text(encoding="utf-8", errors="replace")
+                whole = rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])"
+                if not re.search(whole, body):
+                    offenders.append(
+                        f"{rel}: `{name}` in `{cited}`: name not found in "
+                        f"{target.relative_to(REPO).as_posix()}"
+                    )
+        self.assertGreater(checked, 0, "no `Name` in `path` reference was found")
+        self.assertEqual(
+            offenders, [],
+            f"references name a symbol that is not in the cited file: {offenders}",
+        )
+
+    def test_repo_file_index_skips_archival_trees(self) -> None:
+        by_name = self._repo_files_by_name()
+        for hits in by_name.values():
+            for hit in hits:
+                top = hit.relative_to(REPO).parts[0]
+                self.assertNotIn(top, {"reviews", "plans", "reports"})
+
+    def test_repo_file_index_skips_virtualenvs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / "tools" / "core.py"
+            hidden = root / "tools" / ".venv-mcp" / "core.py"
+            (root / "tools").mkdir()
+            hidden.parent.mkdir()
+            live.write_text("", encoding="utf-8")
+            hidden.write_text("", encoding="utf-8")
+            with mock.patch.object(sys.modules[__name__], "REPO", root):
+                by_name = self._repo_files_by_name()
+        self.assertEqual(by_name.get("core.py"), [live])
+
+    def test_bare_name_resolves_to_live_source_not_backup(self) -> None:
+        by_name = self._repo_files_by_name()
+        self.assertEqual(
+            self._resolve("MCPBridge.c", by_name),
+            REPO / "addon" / "scripts" / "5_Mission" / "MCPBridge.c",
+        )
+
+    def test_named_reference_check_uses_live_source_not_backup(self) -> None:
+        for name, in_live in (
+            ("CaptureDriveProbeOwnership", False),
+            ("ApplySpawnLifetime", True),
+        ):
+            with self.subTest(name=name):
+                line = f"`{name}` in `MCPBridge.c`"
+                with mock.patch.object(
+                    sys.modules[__name__], "_doc", return_value=line
+                ):
+                    if in_live:
+                        self.test_named_references_exist_in_their_files()
+                    else:
+                        with self.assertRaises(AssertionError):
+                            self.test_named_references_exist_in_their_files()
+
+    def test_path_with_separator_does_not_fall_back_to_basename(self) -> None:
+        by_name = self._repo_files_by_name()
+        self.assertIsNone(self._resolve("tools/typo/core.py", by_name))
+
+    def test_named_reference_matches_whole_identifiers_only(self) -> None:
+        line = "`occupant_client` in `tools/dayz_mcp/occupant_seat.py`"
+        with mock.patch.object(sys.modules[__name__], "_doc", return_value=line):
+            with self.assertRaises(AssertionError):
+                self.test_named_references_exist_in_their_files()
+
+    def test_line_cite_recognizes_other_repo_source_extensions(self) -> None:
+        for cite in (
+            "addon/config.cpp:10",
+            "tools/tests/fixtures/fb_222d/addon_roots.h:3",
+        ):
+            with self.subTest(cite=cite):
+                self.assertIsNotNone(self.LINE_CITE.search(cite))
+
+    def test_unpinned_line_anchors_are_offenders(self) -> None:
+        cases = (
+            ("docs/RELEASE.md",
+             "([pack-addon.ps1](../tools/pack-addon.ps1#L3-L10))",
+             "#L3-L10"),
+            ("docs/LIMITS.md",
+             "([pack-addon.ps1](../tools/pack-addon.ps1#L2-L10))",
+             "#L2-L10"),
+        )
+        for rel, line, anchor in cases:
+            with self.subTest(rel=rel, anchor=anchor):
+                with mock.patch.object(
+                    sys.modules[__name__], "_doc",
+                    side_effect=lambda name, _rel=rel, _line=line:
+                        _line if name == _rel else "",
+                ):
+                    with self.assertRaises(AssertionError) as caught:
+                        self.test_guides_cite_repo_files_without_line_numbers()
+                self.assertIn(f"line anchor {anchor}", str(caught.exception))
 
 
 if __name__ == "__main__":

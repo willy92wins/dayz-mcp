@@ -92,6 +92,129 @@ def summarize_release_asset_gets(
     return successes, failures, offline
 
 
+def release_tag_from_asset_url(url: str) -> str | None:
+    """Return the release tag of a documented asset URL, or None."""
+    marker = "/releases/download/"
+    if marker not in url:
+        return None
+    rest = url.split(marker, 1)[1]
+    tag, _sep, asset = rest.partition("/")
+    if not tag or not asset:
+        return None
+    return tag
+
+
+def classify_release_tag_page(status: int | None, error: BaseException | None) -> str:
+    """Classify the GET of a release tag page.
+
+    ``missing`` means GitHub has no release for that tag yet (HTTP 404), so
+    its assets cannot exist; ``published`` is HTTP 200. Only a network or
+    timeout error is ``offline``. Anything else is ``unknown`` and leaves the
+    asset check as a failure.
+    """
+    if error is not None:
+        if is_offline_get_error(error):
+            return "offline"
+        if getattr(error, "code", None) == 404:
+            return "missing"
+        return "unknown"
+    if status == 200:
+        return "published"
+    if status == 404:
+        return "missing"
+    return "unknown"
+
+
+def partition_urls_by_tag_status(
+    found: list[tuple[str, str]],
+    tag_statuses: dict[str, str],
+    *,
+    expected_unpublished_tag: str,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Split documented URLs into those to GET now and the pending tag.
+
+    Only the release tag of the version in tools/pyproject.toml may be
+    ``missing``: GitHub has no release for it yet because it is the next one
+    being prepared. A 404 release page for any other tag is an errata in the
+    guides, so its URLs stay in the check and their GET reports the 404 as a
+    failure instead of skipping silently.
+    """
+    unpublished = [
+        tag
+        for tag, verdict in tag_statuses.items()
+        if verdict == "missing" and tag == expected_unpublished_tag
+    ]
+    pending = set(unpublished)
+    to_check = [
+        (rel, url)
+        for rel, url in found
+        if release_tag_from_asset_url(url) not in pending
+    ]
+    return to_check, unpublished
+
+
+def decide_release_asset_check(
+    *,
+    failures: list[str],
+    offline: list[str],
+    unpublished: list[str],
+) -> tuple[str, str] | None:
+    """Classify the documented release asset check.
+
+    Returns ``("fail", message)``, ``("skip", reason)`` or None when every
+    checked asset answered HTTP 200. A transient failure of a release tag
+    page adds no skip of its own: its assets stayed in the check, so the
+    asset GETs decide (all 200 passes, 403/404 fails, all offline skips).
+    """
+    if failures:
+        return (
+            "fail",
+            "documented release asset URL(s) did not return HTTP 200:\n"
+            + "\n".join(failures),
+        )
+    if offline:
+        return (
+            "skip",
+            "offline: cannot GET GitHub to verify release assets: "
+            + "; ".join(offline),
+        )
+    if unpublished:
+        return (
+            "skip",
+            "release tag(s) not published yet: "
+            + ", ".join(unpublished)
+            + "; their documented asset URLs are checked once the release "
+            "is published",
+        )
+    return None
+
+
+def fetch_url_status(
+    url: str, *, timeout: float = 30
+) -> tuple[int | None, Exception | None]:
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": "dayz-mcp-docs-asset-check"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", None) or response.getcode()
+            response.read(64)
+    except urllib.error.HTTPError as error:
+        try:
+            error.close()
+        except Exception:
+            pass
+        return None, error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        return None, error
+    return status, None
+
+
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _H2_RE = re.compile(r"^##[ \t]+")
 _WORKSHOP_LINK_RE = re.compile(
@@ -101,6 +224,55 @@ _WORKSHOP_LINK_RE = re.compile(
 
 def _read(rel: str) -> str:
     return (REPO / rel).read_text(encoding="utf-8")
+
+
+_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_MD_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+
+
+def _heading_anchors(rel: str) -> set[str]:
+    """GitHub-style anchors of the headings in a document."""
+    anchors: set[str] = set()
+    seen: dict[str, int] = {}
+    fence_char: str | None = None
+    fence_len = 0
+    for line in _read(rel).splitlines():
+        if fence_char is not None:
+            if _is_closing_fence(line, fence_char, fence_len):
+                fence_char = None
+                fence_len = 0
+            continue
+        fence = _FENCE_OPEN_RE.match(line)
+        if fence:
+            fence_char = fence.group(1)[0]
+            fence_len = len(fence.group(1))
+            continue
+        match = _HEADING_RE.match(line)
+        if not match:
+            continue
+        text = re.sub(r"`([^`]*)`", r"\1", match.group(2)).strip().lower()
+        slug = re.sub(r"[^\w\- ]", "", text).replace(" ", "-")
+        count = seen.get(slug, 0)
+        seen[slug] = count + 1
+        anchors.add(slug if count == 0 else f"{slug}-{count}")
+    return anchors
+
+
+def _relative_links(rel: str) -> list[tuple[str, str]]:
+    """(repo-relative target path, anchor) of every relative Markdown link."""
+    document = (REPO / rel).resolve()
+    links: list[tuple[str, str]] = []
+    for target in _MD_LINK_RE.findall(_read(rel)):
+        if "://" in target or target.startswith("mailto:"):
+            continue
+        path, _sep, anchor = target.partition("#")
+        resolved = (document.parent / path).resolve() if path else document
+        try:
+            repo_rel = resolved.relative_to(REPO.resolve())
+        except ValueError:
+            continue
+        links.append((repo_rel.as_posix(), anchor))
+    return links
 
 
 def _module_string_constant(rel: str, name: str) -> str:
@@ -134,8 +306,20 @@ def _module_string_constant(rel: str, name: str) -> str:
     return values[0]
 
 
+def _string_literals(rel: str) -> set[str]:
+    """Every plain string literal of a module, read with ast and never imported."""
+    tree = ast.parse(_read(rel), filename=rel)
+    return {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+
+
 def _project_version() -> str:
-    data = tomllib.loads(_read("tools/pyproject.toml"))
+    data = tomllib.loads(
+        (REPO / "tools/pyproject.toml").read_text(encoding="utf-8")
+    )
     project = data.get("project")
     version = project.get("version") if isinstance(project, dict) else None
     if not isinstance(version, str) or not version:
@@ -432,19 +616,28 @@ class LlmsInstallDocsTest(unittest.TestCase):
             "the public Quickstart must not promise live game-state reads",
         )
         self.assertIn(
-            "**5 — Check the installation and connectivity.**",
+            "**4 — Check the installation.**",
             public,
-            "Quickstart step 5 must be presented as an installation and "
-            "connectivity check",
+            "Quickstart step 4 must be the installation check (session_status "
+            "and doctor), before any game is started",
+        )
+        self.assertIn(
+            "**5 — Start the game and check it.**",
+            public,
+            "Quickstart step 5 must be the first game, started by the agent "
+            "with dayz_test_run",
         )
         self.assertNotIn("**5 — Check it.**", public)
+        step4 = public[public.index("**4 —") : public.index("**5 —")]
         step5 = public[public.index("**5 —") :]
+        for token in ("session_status", "doctor --daemon-policy normal --json"):
+            self.assertIn(token, step4)
+        self.assertRegex(step4, r"(?i)does not read live game")
         # A hand-launched game stays legacy_unbound; a run started by
         # dayz_test_run is ready once the bridge polls.
         for token in ("list_projects", "dayz_test_run", "bridge_status", "`ready.ready` true"):
             self.assertIn(token, step5)
         self.assertIn("legacy_unbound", step5)
-        self.assertRegex(step5, r"(?i)does not read live game")
         self.assertIn(
             "TrimEnd('\\')",
             body,
@@ -514,10 +707,16 @@ class LlmsInstallDocsTest(unittest.TestCase):
         self.assertNotIn("sin clonar", lowered)
         self.assertIn(
             "https://github.com/willy92wins/dayz-mcp/releases/download/"
-            "v1.6/dayz-mcp-requirements.txt",
+            "v2.0/dayz-mcp-requirements.txt",
             body,
-            "llms-install.md must point at the published v1.6 requirements "
+            "llms-install.md must point at the published v2.0 requirements "
             "asset that the wheel install consumes",
+        )
+        self.assertNotIn(
+            "v1.6",
+            body,
+            "llms-install.md still names the v1.6 release that the wheel "
+            "install of this branch does not use",
         )
         for phrase in STALE_CLONE_ONLY_PHRASES:
             self.assertNotIn(
@@ -535,18 +734,57 @@ class LlmsInstallDocsTest(unittest.TestCase):
                         f"{doc_name} still carries the stale phrase {phrase!r}",
                     )
 
-    def test_setup_requires_python_311_and_native_claude_code(self) -> None:
-        body = _read("llms-install.md")
+    def _assert_wheel_path_takes_either_client(self, body: str, label: str) -> None:
         lowered = body.casefold()
-        self.assertNotIn("codex is optional", lowered)
-        self.assertIn("Python 3.11", body)
-        self.assertIn("Claude Code", body)
-        self.assertIn("Codex", body)
-        self.assertIn("native", lowered)
-        self.assertIn("claude.exe", body)
-        self.assertIn("requires Claude Code", body)
-        self.assertIn("Codex-only", body)
-        self.assertIn("installer_cli_missing", body)
+        self.assertNotIn("codex is optional", lowered, label)
+        self.assertIn("Python 3.11", body, label)
+        self.assertIn("Claude Code", body, label)
+        self.assertIn("Codex", body, label)
+        self.assertIn("native", lowered, label)
+        self.assertIn("claude.exe", body, label)
+        self.assertIn("codex.exe", body, label)
+        self.assertIn("installer_cli_missing", body, label)
+        self.assertIn("--clients", body, label)
+        self.assertRegex(
+            body,
+            r"Claude Code or Codex",
+            f"{label}: the release install must name Claude Code and Codex as "
+            "alternative clients",
+        )
+        self.assertRegex(
+            body,
+            r"(?i)either (?:one|client)(?: of the two| of them)? is enough",
+            f"{label}: the release install must say that either client is enough",
+        )
+        for old in ("requires claude code", "codex-only support"):
+            self.assertNotIn(
+                old,
+                lowered,
+                f"{label}: the guide still says that a Codex-only host is not "
+                f"supported yet ({old!r})",
+            )
+
+    def test_setup_accepts_python_311_and_native_claude_code_or_codex(self) -> None:
+        body = _read("llms-install.md")
+        self._assert_wheel_path_takes_either_client(body, "llms-install.md")
+
+    def test_wheel_guide_going_back_to_claude_code_only_turns_red(self) -> None:
+        body = _read("llms-install.md")
+        old_sentence = (
+            " `dayz-mcp setup` requires Claude Code today: a Codex-only host "
+            "stops with `installer_cli_missing` for the claude role, and "
+            "Codex-only support comes later.\n"
+        )
+        with self.assertRaises(AssertionError):
+            self._assert_wheel_path_takes_either_client(
+                body + old_sentence, "llms-install.md + old sentence"
+            )
+        claude_only = body.replace("Claude Code or Codex", "Claude Code")
+        self.assertNotEqual(claude_only, body)
+        with self.assertRaises(AssertionError):
+            self._assert_wheel_path_takes_either_client(
+                claude_only, "llms-install.md without Codex as a choice"
+            )
 
     def test_guide_documents_workshop_mod_and_client_profiles(self) -> None:
         body = _read("llms-install.md")
@@ -584,6 +822,37 @@ class LlmsInstallDocsTest(unittest.TestCase):
             "llms-install.md must not invoke `python -m dayz_mcp doctor` "
             "(that hits server.run and requires --keyfile)",
         )
+
+    def test_doctor_remedy_is_not_promised_for_every_finding(self) -> None:
+        body = _read("llms-install.md")
+        self.assertNotIn(
+            "each finding carries a `remedy`",
+            body,
+            "llms-install.md promises a remedy on findings that carry none; "
+            "say to follow it only when the finding has one",
+        )
+        self.assertGreaterEqual(
+            body.count("follow its `remedy` when it has one"),
+            2,
+            "both doctor passages of llms-install.md must say to follow the "
+            "remedy only when the finding has one",
+        )
+
+    def test_requirements_docs_do_not_carry_a_stale_verified_version(self) -> None:
+        current = f"v{_project_version()}"
+        for doc_name in ("README.md", "docs/INSTALL.md"):
+            body = _read(doc_name)
+            with self.subTest(doc=doc_name):
+                self.assertRegex(body, r"DayZ 1\.30")
+                self.assertIn("1.30.164484", body)
+                named = re.findall(r"\bv(\d+(?:\.\d+)+)\s+is verified\b", body)
+                stale = [tag for tag in named if f"v{tag}" != current]
+                self.assertEqual(
+                    stale,
+                    [],
+                    f"{doc_name} still says v{stale[0] if stale else ''} is "
+                    f"verified while tools/pyproject.toml is {current}",
+                )
 
     def test_changelog_1_6_does_not_promise_no_clone_install(self) -> None:
         changelog = _read("CHANGELOG.md")
@@ -784,11 +1053,15 @@ class LlmsInstallDocsTest(unittest.TestCase):
 
         The no-clone install path advertised a requirements file that returned
         404. The test fails if the guides name no asset to check. HTTP 403/404
-        are failures; only a network or timeout error is treated as offline.
+        are failures once the release tag is published; only a network or
+        timeout error is treated as offline. Only the release tag of the
+        version in tools/pyproject.toml may be unpublished (its release page
+        answers 404 while preparing the next release), so its assets are not
+        required to exist and the test skips while naming that tag; a 404 on
+        any other tag's page is an errata and its assets stay in the check.
+        An offline release tag page adds no skip of its own: its assets stay
+        in the check and their GET decides.
         """
-        import urllib.error
-        import urllib.request
-
         doc_texts = {name: _read(name) for name in USER_GUIDE_DOCS}
         found = collect_documented_release_asset_urls(doc_texts)
         self.assertGreater(
@@ -798,37 +1071,39 @@ class LlmsInstallDocsTest(unittest.TestCase):
             "must fail when it finds 0 URLs",
         )
 
-        outcomes: list[tuple[str, str, int | None, Exception | None]] = []
-        for rel, url in found:
-            request = urllib.request.Request(
-                url,
-                method="GET",
-                headers={"User-Agent": "dayz-mcp-docs-asset-check"},
+        tags: list[str] = []
+        for _rel, url in found:
+            tag = release_tag_from_asset_url(url)
+            if tag is not None and tag not in tags:
+                tags.append(tag)
+        tag_statuses: dict[str, str] = {}
+        for tag in tags:
+            status, error = fetch_url_status(
+                f"https://github.com/willy92wins/dayz-mcp/releases/tag/{tag}"
             )
-            try:
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    status = getattr(response, "status", None) or response.getcode()
-                    response.read(64)
-            except urllib.error.HTTPError as error:
-                outcomes.append((rel, url, None, error))
-                continue
-            except (urllib.error.URLError, TimeoutError, OSError) as error:
-                outcomes.append((rel, url, None, error))
-                continue
-            outcomes.append((rel, url, status, None))
+            tag_statuses[tag] = classify_release_tag_page(status, error)
+        expected_unpublished_tag = f"v{_project_version()}"
+        to_check, unpublished = partition_urls_by_tag_status(
+            found,
+            tag_statuses,
+            expected_unpublished_tag=expected_unpublished_tag,
+        )
 
-        successes, failures, offline = summarize_release_asset_gets(outcomes)
-        if failures:
-            self.fail(
-                "documented release asset URL(s) did not return HTTP 200:\n"
-                + "\n".join(failures)
-            )
-        if offline:
-            # Only when every GET failed with a network or timeout error.
-            self.skipTest(
-                "offline: cannot GET GitHub to verify release assets: "
-                + "; ".join(offline)
-            )
+        outcomes: list[tuple[str, str, int | None, Exception | None]] = []
+        for rel, url in to_check:
+            status, error = fetch_url_status(url)
+            outcomes.append((rel, url, status, error))
+
+        _successes, failures, offline = summarize_release_asset_gets(outcomes)
+        outcome = decide_release_asset_check(
+            failures=failures, offline=offline, unpublished=unpublished
+        )
+        if outcome is None:
+            return
+        verdict, message = outcome
+        if verdict == "fail":
+            self.fail(message)
+        self.skipTest(message)
 
 
 class DocumentedReleaseAssetGetHelpersTest(unittest.TestCase):
@@ -917,6 +1192,950 @@ class DocumentedReleaseAssetGetHelpersTest(unittest.TestCase):
         self.assertEqual(failures, [])
         self.assertEqual(len(offline), 1)
 
+    def test_release_tag_from_asset_url(self) -> None:
+        cases = (
+            (
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v2.0/VERSION.json",
+                "v2.0",
+            ),
+            (
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v1.5/DayZ_MCP-v1.5-addon.zip",
+                "v1.5",
+            ),
+            (
+                "https://github.com/willy92wins/dayz-mcp/releases/tag/v2.0",
+                None,
+            ),
+            (
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v2.0/",
+                None,
+            ),
+        )
+        for url, expected in cases:
+            with self.subTest(url=url):
+                self.assertEqual(release_tag_from_asset_url(url), expected)
+
+    def test_classify_release_tag_page(self) -> None:
+        import urllib.error
+
+        def http_error(code: int) -> urllib.error.HTTPError:
+            return urllib.error.HTTPError(
+                url="https://example.invalid/tag", code=code, msg="x", hdrs=None, fp=None
+            )
+
+        cases = (
+            (200, None, "published"),
+            (404, None, "missing"),
+            (None, http_error(404), "missing"),
+            (None, http_error(403), "unknown"),
+            (None, urllib.error.URLError("name or service not known"), "offline"),
+            (503, None, "unknown"),
+        )
+        for status, error, expected in cases:
+            with self.subTest(status=status, error=error):
+                self.assertEqual(classify_release_tag_page(status, error), expected)
+                if isinstance(error, urllib.error.HTTPError):
+                    error.close()
+
+    def test_unpublished_tag_does_not_hide_a_failure_of_a_published_tag(self) -> None:
+        found = [
+            (
+                "llms-install.md",
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v2.0/VERSION.json",
+            ),
+            (
+                "QUICKSTART.md",
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v1.6/VERSION.json",
+            ),
+        ]
+        to_check, unpublished = partition_urls_by_tag_status(
+            found,
+            {"v2.0": "missing", "v1.6": "published"},
+            expected_unpublished_tag="v2.0",
+        )
+        self.assertEqual(unpublished, ["v2.0"])
+        self.assertEqual(to_check, [found[1]])
+        _successes, failures, _offline = summarize_release_asset_gets(
+            [("QUICKSTART.md", found[1][1], 404, None)]
+        )
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(unpublished, ["v2.0"])
+
+    def test_a_404_page_for_any_other_tag_stays_in_the_check(self) -> None:
+        found = [
+            (
+                "README.md",
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v1.99/VERSION.json",
+            )
+        ]
+        to_check, unpublished = partition_urls_by_tag_status(
+            found,
+            {"v1.99": "missing"},
+            expected_unpublished_tag="v2.0",
+        )
+        self.assertEqual(unpublished, [])
+        self.assertEqual(to_check, found)
+
+    def test_unknown_tag_status_keeps_its_assets_in_the_check(self) -> None:
+        found = [
+            (
+                "llms-install.md",
+                "https://github.com/willy92wins/dayz-mcp/releases/download/"
+                "v2.0/VERSION.json",
+            )
+        ]
+        to_check, unpublished = partition_urls_by_tag_status(
+            found,
+            {"v2.0": "unknown"},
+            expected_unpublished_tag="v2.0",
+        )
+        self.assertEqual(unpublished, [])
+        self.assertEqual(to_check, found)
+
+    def test_a_typo_tag_404_fails_the_documented_asset_check(self) -> None:
+        """The review repro: a 404 page for v1.99 must not skip as pending."""
+        import sys
+        from unittest import mock
+
+        test_module = sys.modules[__name__]
+        original_read = _read
+        docs = {
+            "llms-install.md": "https://github.com/willy92wins/dayz-mcp/"
+            "releases/download/v1.5/VERSION.json",
+            "README.md": "https://github.com/willy92wins/dayz-mcp/"
+            "releases/download/v1.99/VERSION.json",
+            "QUICKSTART.md": "",
+        }
+        case = LlmsInstallDocsTest(
+            "test_documented_release_assets_return_http_200"
+        )
+        with mock.patch.object(
+            test_module,
+            "_read",
+            side_effect=lambda rel: docs[rel] if rel in docs else original_read(rel),
+        ), mock.patch.object(
+            test_module,
+            "fetch_url_status",
+            side_effect=lambda url, timeout=30: (200, None)
+            if "/v1.5" in url
+            else (404, None),
+        ):
+            with self.assertRaises(AssertionError) as caught:
+                case.test_documented_release_assets_return_http_200()
+        self.assertIn("v1.99/VERSION.json", str(caught.exception))
+
+    def test_an_offline_tag_page_with_every_asset_at_200_does_not_skip(self) -> None:
+        """The review repro: a transient tag-page failure must not skip a pass."""
+        import sys
+        import urllib.error
+        from unittest import mock
+
+        test_module = sys.modules[__name__]
+        original_read = _read
+        pending = f"v{_project_version()}"
+        docs = {
+            "llms-install.md": "https://github.com/willy92wins/dayz-mcp/"
+            f"releases/download/{pending}/VERSION.json",
+            "README.md": "",
+            "QUICKSTART.md": "",
+        }
+        case = LlmsInstallDocsTest(
+            "test_documented_release_assets_return_http_200"
+        )
+        calls: list[str] = []
+
+        def fetch(url: str, timeout: float = 30) -> tuple[int | None, Exception | None]:
+            calls.append(url)
+            if "/releases/tag/" in url:
+                return None, urllib.error.URLError("name or service not known")
+            return 200, None
+
+        with mock.patch.object(
+            test_module,
+            "_read",
+            side_effect=lambda rel: docs[rel] if rel in docs else original_read(rel),
+        ), mock.patch.object(test_module, "fetch_url_status", side_effect=fetch):
+            case.test_documented_release_assets_return_http_200()
+        self.assertEqual(
+            len(calls),
+            2,
+            "the tag page and the asset were both requested",
+        )
+
+
+class StorageRotationDocsTest(unittest.TestCase):
+    """docs/LIMITS.md and llms-install.md describe storage_1 as the code does."""
+
+    LIMITS_MARKER = "**A test run sets aside the saved world of the mission.**"
+
+    def _limits_section(self) -> str:
+        text = _read("docs/LIMITS.md")
+        self.assertIn(
+            self.LIMITS_MARKER,
+            text,
+            "docs/LIMITS.md lost its storage_1 section",
+        )
+        start = text.index(self.LIMITS_MARKER)
+        end = text.find("\n**", start + len(self.LIMITS_MARKER))
+        return text[start:] if end == -1 else text[start:end]
+
+    def test_limits_and_install_guide_name_the_documented_storage_fields(self) -> None:
+        limits = " ".join(self._limits_section().split())
+        for token in (
+            "storage_1",
+            "storage_1.modset-<date>-<seal>",
+            "storage_rotated",
+            "storage_backup",
+            "storage_reset_notice",
+            'storage_policy="keep"',
+            ".marker.json",
+            "storage_1.modset.json",
+            "Nothing is deleted",
+        ):
+            with self.subTest(doc="docs/LIMITS.md", token=token):
+                self.assertIn(
+                    token,
+                    limits,
+                    f"docs/LIMITS.md storage_1 section no longer names {token!r}",
+                )
+        install = _read("llms-install.md")
+        with self.subTest(doc="llms-install.md", token="storage_1"):
+            self.assertIn("storage_1", install)
+        with self.subTest(doc="llms-install.md", token="nothing is deleted"):
+            self.assertIn("nothing is deleted", install.casefold())
+        with self.subTest(doc="llms-install.md", token="docs/LIMITS.md"):
+            self.assertIn("docs/LIMITS.md", install)
+
+    def test_code_carries_the_names_the_docs_promise(self) -> None:
+        storage_source = _read("tools/dayz_mcp/dayz_test_storage.py")
+        for literal in (
+            'STORAGE_NAME = "storage_1"',
+            'MARKER_NAME = "storage_1.modset.json"',
+            'RESET_NOTICE = "mission_world_and_character_reset"',
+            'KEEP_NOTICE = "storage_kept_by_policy"',
+            'backup = f"{STORAGE_NAME}.modset-{_backup_stamp(now)}-{old_seal8}"',
+            'marker_backup = f"{backup}.marker.json"',
+        ):
+            with self.subTest(literal=literal):
+                self.assertIn(
+                    literal,
+                    storage_source,
+                    f"dayz_test_storage.py no longer carries {literal!r}",
+                )
+        tool_source = _read("tools/dayz_mcp/dayz_test_tool.py")
+        for field_name in (
+            "storage_rotated",
+            "storage_backup",
+            "storage_reset_notice",
+            "storage_policy",
+        ):
+            with self.subTest(field=field_name):
+                self.assertIn(
+                    field_name,
+                    tool_source,
+                    f"dayz_test_tool.py no longer carries {field_name}",
+                )
+        request_source = _read("tools/dayz_mcp/dayz_test_request.py")
+        self.assertRegex(
+            request_source,
+            r'storage_policy\s+not\s+in\s+\{"rotate",\s*"keep"\}',
+            "dayz_test_request.py no longer accepts exactly rotate and keep",
+        )
+
+    def test_rotate_and_keep_behave_as_the_limits_page_says(self) -> None:
+        import json
+        from tempfile import TemporaryDirectory
+
+        from dayz_mcp import dayz_test_storage as storage
+
+        def make_mission(root: Path, seal: str) -> Path:
+            mission = root / "dayzOffline.chernarusplus"
+            tree = mission / storage.STORAGE_NAME
+            (tree / "players").mkdir(parents=True)
+            (tree / "players" / "p1.bin").write_bytes(b"world-and-characters")
+            marker = {
+                "schema_version": storage.MARKER_SCHEMA_VERSION,
+                "algorithm": storage.MARKER_ALGORITHM,
+                "seal": seal,
+                "project": "DayZ_MCP",
+            }
+            (mission / storage.MARKER_NAME).write_text(
+                json.dumps(marker), encoding="utf-8"
+            )
+            return mission
+
+        old_seal = "a" * 64
+        new_seal = "b" * 64
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            # Another mod set wrote the world: it is renamed, not deleted.
+            mission = make_mission(root / "rotate", old_seal)
+            result = storage.prepare_storage(
+                str(mission),
+                seal=new_seal,
+                project="DayZ_MCP",
+                now=1_756_000_000.0,
+                txid="0" * 32,
+                policy="rotate",
+            )
+            self.assertTrue(result.launch_allowed)
+            self.assertTrue(result.storage_rotated)
+            self.assertEqual(result.storage_reset_notice, storage.RESET_NOTICE)
+            backup = result.storage_backup
+            self.assertIsNotNone(backup)
+            self.assertRegex(
+                str(backup),
+                r"^storage_1\.modset-\d{8}-\d{6}-" + old_seal[:8] + r"$",
+            )
+            self.assertTrue((mission / str(backup) / "players" / "p1.bin").is_file())
+            self.assertTrue((mission / (str(backup) + ".marker.json")).is_file())
+            self.assertFalse((mission / storage.STORAGE_NAME).exists())
+
+            # storage_policy="keep": the world stays in place for the test.
+            mission = make_mission(root / "keep", old_seal)
+            result = storage.prepare_storage(
+                str(mission),
+                seal=new_seal,
+                project="DayZ_MCP",
+                now=1_756_000_000.0,
+                txid="1" * 32,
+                policy="keep",
+            )
+            self.assertTrue(result.launch_allowed)
+            self.assertFalse(result.storage_rotated)
+            self.assertIsNone(result.storage_backup)
+            self.assertEqual(result.storage_reset_notice, storage.KEEP_NOTICE)
+            self.assertTrue(
+                (mission / storage.STORAGE_NAME / "players" / "p1.bin").is_file()
+            )
+            backups = [
+                entry.name
+                for entry in mission.iterdir()
+                if entry.name.startswith(storage.STORAGE_NAME + ".modset-")
+            ]
+            self.assertEqual(
+                backups,
+                [],
+                "keep must not set the world aside",
+            )
+
+
+class UpdatingFromEarlierVersionDocsTest(unittest.TestCase):
+    """A guide says how to update from an earlier version, within its limits."""
+
+    LLMS_HEADING = "## Updating from an earlier version"
+    INSTALL_HEADING = "## Updating"
+    LLMS_MAX_LINES = 35
+    INSTALL_MAX_LINES = 25
+
+    def _llms_section(self) -> str:
+        body = _extract_h2_section(
+            _read("llms-install.md"), self.LLMS_HEADING, doc_name="llms-install.md"
+        )
+        return "\n".join([self.LLMS_HEADING, *body])
+
+    def _install_section(self) -> str:
+        body = _extract_h2_section(
+            _read("docs/INSTALL.md"), self.INSTALL_HEADING, doc_name="docs/INSTALL.md"
+        )
+        return "\n".join([self.INSTALL_HEADING, *body])
+
+    def test_sections_exist_and_respect_their_line_limits(self) -> None:
+        for label, section, limit in (
+            ("llms-install.md '## Updating from an earlier version'", self._llms_section(), self.LLMS_MAX_LINES),
+            ("docs/INSTALL.md '## Updating'", self._install_section(), self.INSTALL_MAX_LINES),
+        ):
+            with self.subTest(section=label):
+                lines = section.splitlines()
+                self.assertLessEqual(
+                    len(lines),
+                    limit,
+                    f"{label} has {len(lines)} lines; limit is {limit}",
+                )
+
+    def test_llms_section_follows_checking_the_installation_later(self) -> None:
+        headings = [
+            line.strip()
+            for line in _read("llms-install.md").splitlines()
+            if line.startswith("## ")
+        ]
+        self.assertIn(
+            "## Checking the installation later",
+            headings,
+            "llms-install.md lost '## Checking the installation later'",
+        )
+        index = headings.index("## Checking the installation later")
+        self.assertLess(index + 1, len(headings))
+        self.assertEqual(
+            headings[index + 1],
+            self.LLMS_HEADING,
+            "the updating section must come right after "
+            "'## Checking the installation later'",
+        )
+
+    def test_install_section_comes_before_tests(self) -> None:
+        headings = [
+            line.strip()
+            for line in _read("docs/INSTALL.md").splitlines()
+            if line.startswith("## ")
+        ]
+        self.assertIn(self.INSTALL_HEADING, headings)
+        self.assertIn("## Tests", headings)
+        self.assertLess(
+            headings.index(self.INSTALL_HEADING),
+            headings.index("## Tests"),
+            "docs/INSTALL.md '## Updating' must come before '## Tests'",
+        )
+
+    def test_llms_section_closes_clients_before_running_block_2(self) -> None:
+        section = self._llms_section().casefold()
+        close_pos = section.find("close dayz")
+        run_pos = section.find("run block 2")
+        self.assertNotEqual(
+            close_pos, -1, "the updating section does not tell to close DayZ"
+        )
+        self.assertNotEqual(
+            run_pos, -1, "the updating section does not tell to run block 2"
+        )
+        self.assertLess(
+            close_pos,
+            run_pos,
+            "closing the clients and waiting for the daemon must come before "
+            "running block 2",
+        )
+
+    def test_llms_section_names_setup_error_codes(self) -> None:
+        section = self._llms_section()
+        setup_source = _read("tools/dayz_mcp/setup_cmd.py")
+        for code in ("runs_backup_gate_failed", "halves_mismatch"):
+            with self.subTest(code=code):
+                self.assertIn(
+                    code,
+                    section,
+                    f"llms-install.md updating section does not name {code}",
+                )
+                self.assertIn(
+                    code,
+                    setup_source,
+                    f"setup_cmd.py no longer knows the error code {code}",
+                )
+
+    def test_llms_section_daemon_listing_prints_the_command_line_it_matches(self) -> None:
+        section = self._llms_section()
+        contract = _read("tools/dayz_mcp/daemon_contract.py")
+        argv = contract[contract.index("def build_daemon_argv") :]
+        positions = [
+            argv.index(token) for token in ('"-m"', '"dayz_mcp"', '"--daemon"')
+        ]
+        self.assertEqual(
+            positions,
+            sorted(positions),
+            "the daemon argv contract no longer passes -m dayz_mcp --daemon in order",
+        )
+        listings = [line for line in section.splitlines() if "Get-CimInstance" in line]
+        self.assertEqual(
+            len(listings),
+            1,
+            "the updating section must have one process-listing command",
+        )
+        command = listings[0]
+        self.assertIn(
+            "-m dayz_mcp --daemon",
+            command,
+            "the listing must match the contiguous daemon argv",
+        )
+        self.assertNotIn(
+            "dayz_mcp.*--daemon",
+            section,
+            "the loose 'dayz_mcp.*--daemon' regex also matches unrelated python "
+            "processes and other --client commands",
+        )
+        self.assertRegex(
+            command,
+            r"\|\s*(Format-List|Select-Object)[^|]*\bCommandLine\b",
+            "the listing must print CommandLine so the reader can see which "
+            "process and --instance each row is",
+        )
+        self.assertIn(
+            "command line",
+            section.casefold(),
+            "the section must tell the reader to read each command line before "
+            "stopping it",
+        )
+
+    def test_install_updating_launcher_errors_are_the_ones_the_loader_raises(self) -> None:
+        section = self._install_section()
+        loader = _read("tools/dayz_mcp/native_bundle.py")
+        tool = _read("tools/dayz_mcp/dayz_test_tool.py")
+        self.assertIn(
+            '_EXTERNAL_DRIFT = "invalid_native_launcher_bundle__external_drift"', tool
+        )
+        self.assertIn("invalid_native_launcher_bundle__{first['key']}", loader)
+        for name in ("src/app_main.py", "src/launcher.cpp"):
+            self.assertIn(name, loader)
+        for token in (
+            "invalid_native_launcher_bundle__external_drift",
+            "launcher_renew",
+            "invalid_native_launcher_bundle__<pin_key>",
+            "invalid_native_launcher_bundle",
+            "src/app_main.py",
+            "src/launcher.cpp",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(
+                    token,
+                    section,
+                    f"docs/INSTALL.md '## Updating' does not name {token}",
+                )
+        for module in (
+            "dayz_test_readiness.py",
+            "dayz_test_request.py",
+            "dayz_test_worker.py",
+            "native_broker_protocol.py",
+        ):
+            with self.subTest(module=module):
+                self.assertIn(module, loader)
+                self.assertIn(
+                    module,
+                    section,
+                    "docs/INSTALL.md '## Updating' does not name the pinned "
+                    f"module {module}",
+                )
+        refused = [
+            line for line in section.splitlines() if "launcher_renewal_refused" in line
+        ]
+        self.assertTrue(
+            refused,
+            "docs/INSTALL.md '## Updating' does not mention "
+            "launcher_renewal_refused_<reason>",
+        )
+        for line in refused:
+            self.assertIn(
+                "external",
+                line.casefold(),
+                "launcher_renewal_refused_<reason> is only the answer when a "
+                "sealed external drifted: state that on the same line",
+            )
+
+    def test_llms_section_links_removed_tools_to_the_changelog(self) -> None:
+        section = self._llms_section()
+        self.assertIn("CHANGELOG.md#removed-breaking", section)
+        self.assertIn(
+            "removed-breaking",
+            _heading_anchors("CHANGELOG.md"),
+            "CHANGELOG.md lost the 'Removed (breaking)' heading",
+        )
+
+    def test_readme_and_install_links_to_the_updating_section_resolve(self) -> None:
+        anchor = "updating-from-an-earlier-version"
+        self.assertIn(anchor, _heading_anchors("llms-install.md"))
+        for doc_name in ("README.md", "QUICKSTART.md", "docs/INSTALL.md"):
+            with self.subTest(doc=doc_name):
+                self.assertIn(
+                    f"llms-install.md#{anchor}",
+                    _read(doc_name),
+                    f"{doc_name} does not link to the updating section of "
+                    "llms-install.md",
+                )
+                checked = 0
+                for path, link_anchor in _relative_links(doc_name):
+                    if path != "llms-install.md" or not link_anchor:
+                        continue
+                    checked += 1
+                    self.assertIn(
+                        link_anchor,
+                        _heading_anchors("llms-install.md"),
+                        f"{doc_name} links to llms-install.md#{link_anchor}, "
+                        "which is not a heading of llms-install.md",
+                    )
+                self.assertGreaterEqual(checked, 1)
+
+
+class FirstRunAndRemovalDocsTest(unittest.TestCase):
+    """The 2.0 guides: first run in the right order, removal, bug form."""
+
+    REMOVAL_HEADING = "## Removing it"
+    REMOVAL_MAX_LINES = 32
+    REPORT_HEADING = "## Report a problem"
+    CLONE_DOCTOR = (
+        ".venv-mcp\\Scripts\\python.exe -m dayz_mcp.doctor --daemon-policy normal --json"
+    )
+
+    def _removal_section(self) -> str:
+        body = _extract_h2_section(
+            _read("llms-install.md"), self.REMOVAL_HEADING, doc_name="llms-install.md"
+        )
+        return "\n".join([self.REMOVAL_HEADING, *body])
+
+    def _first_run_text(self) -> dict[str, str]:
+        quickstart = _read("QUICKSTART.md").partition(
+            "## Development install from a clone"
+        )[0]
+        return {
+            "QUICKSTART.md": quickstart[quickstart.index("**4 —") :],
+            "README.md": "\n".join(
+                _extract_h2_section(_read("README.md"), "## First run", doc_name="README.md")
+            ),
+        }
+
+    def _busy_texts(self) -> dict[str, str]:
+        """Every place of the guides that says what happens with another DayZ open."""
+        llms = _read("llms-install.md")
+        texts = dict(self._first_run_text())
+        for heading in ("## What the person does", "## Finish and verify"):
+            texts[f"llms-install.md {heading.removeprefix('## ')}"] = "\n".join(
+                _extract_h2_section(llms, heading, doc_name="llms-install.md")
+            )
+        return texts
+
+    def test_removing_it_section_exists_after_updating_and_respects_its_limit(self) -> None:
+        headings = [
+            line.strip()
+            for line in _read("llms-install.md").splitlines()
+            if line.startswith("## ")
+        ]
+        self.assertIn(
+            self.REMOVAL_HEADING,
+            headings,
+            "llms-install.md has no '## Removing it' section",
+        )
+        index = headings.index(self.REMOVAL_HEADING)
+        self.assertGreater(index, 0)
+        self.assertEqual(
+            headings[index - 1],
+            "## Updating from an earlier version",
+            "'## Removing it' must come right after '## Updating from an earlier version'",
+        )
+        lines = self._removal_section().splitlines()
+        self.assertLessEqual(
+            len(lines),
+            self.REMOVAL_MAX_LINES,
+            f"llms-install.md '## Removing it' has {len(lines)} lines; "
+            f"limit is {self.REMOVAL_MAX_LINES}",
+        )
+
+    def test_removing_it_closes_the_clients_before_taking_the_entries_out(self) -> None:
+        from dayz_mcp.server_cli import registration_name
+
+        section = self._removal_section()
+        folded = section.casefold()
+        close_pos = folded.find("close dayz")
+        wait_pos = folded.find("daemon has ended")
+        entry_pos = folded.find("mcp remove")
+        for label, pos in (
+            ("close DayZ and its clients", close_pos),
+            ("wait until the daemon has ended", wait_pos),
+            ("remove the client entries", entry_pos),
+        ):
+            self.assertNotEqual(pos, -1, f"the removal section does not say to {label}")
+        self.assertLess(
+            close_pos,
+            entry_pos,
+            "closing DayZ and its clients must come before taking the entries out",
+        )
+        self.assertLess(
+            wait_pos,
+            entry_pos,
+            "waiting for the daemon to end must come before taking the entries out",
+        )
+        self.assertIn(
+            "updating-from-an-earlier-version",
+            section,
+            "the removal section must link to that step of 'Updating from an "
+            "earlier version' instead of repeating it",
+        )
+        self.assertNotIn(
+            "Get-CimInstance",
+            section,
+            "the removal section repeats the daemon listing of 'Updating from an "
+            "earlier version'",
+        )
+        default_name = registration_name(None)
+        for command in (
+            f"claude mcp remove -s user {default_name}",
+            f"codex mcp remove {default_name}",
+        ):
+            self.assertIn(command, section)
+        instance_name = registration_name("token").replace("token", "<token>")
+        self.assertIn(
+            instance_name,
+            section,
+            f"the removal section must name {instance_name!r} for --instance installations",
+        )
+
+    def test_removing_it_names_no_folder_the_code_does_not_create(self) -> None:
+        from dayz_mcp.server_cli import state_root_name
+
+        section = self._removal_section()
+        code: set[str] = set()
+        for rel in (
+            "tools/dayz_mcp/setup_cmd.py",
+            "tools/dayz_mcp/windows_launcher.py",
+            "tools/dayz_mcp/runtime_state.py",
+            "tools/dayz_mcp/server_cli.py",
+            "tools/dayz_mcp/starter_project.py",
+            "tools/dayz_mcp/install_layout.py",
+            "tools/install_mcp.py",
+        ):
+            code |= _string_literals(rel)
+        base = _module_string_constant("tools/dayz_mcp/setup_cmd.py", "_USER_BASE_DIR")
+        guide_leaves = set(
+            re.findall(
+                r"\$env:USERPROFILE\\dayz-mcp\\([A-Za-z0-9._-]+)", _read("llms-install.md")
+            )
+        )
+        self.assertTrue(
+            guide_leaves,
+            "block 2 of llms-install.md no longer creates anything under "
+            "%USERPROFILE%\\dayz-mcp; update this test",
+        )
+        user_root = f"%userprofile%\\{base}".casefold()
+        guide_root = re.search(
+            r"\$env:USERPROFILE\\([A-Za-z0-9._-]+)\\release", _read("llms-install.md")
+        )
+        self.assertIsNotNone(
+            guide_root,
+            "block 2 of llms-install.md no longer downloads into "
+            "%USERPROFILE%\\<folder>\\release; update this test",
+        )
+        assert guide_root is not None
+        user_roots = {user_root, f"%userprofile%\\{guide_root.group(1)}".casefold()}
+        local_root = f"%localappdata%\\{state_root_name(None)}".casefold()
+        instance_prefix = (
+            f"%localappdata%\\{state_root_name('tag')[: -len('tag')]}".casefold()
+        )
+        shared_names = [
+            name
+            for name in _string_literals("tools/dayz_mcp/server_cli.py")
+            if re.fullmatch(r"DayZ_MCP_[a-z]+", name)
+        ]
+        self.assertEqual(
+            len(shared_names), 1, "server_cli.shared_root() changed; update this test"
+        )
+        shared_root = f"%LOCALAPPDATA%\\{shared_names[0]}"
+        self.assertIn(
+            f"`{shared_root}`",
+            section,
+            "the removal section must name the folder every installation shares",
+        )
+        roots: list[str] = []
+        leaves: list[str] = []
+        for line in section.splitlines():
+            for token in re.findall(r"`([^`]+)`", line):
+                if token.startswith("%"):
+                    roots.append(token)
+                elif "%" in line:
+                    leaves.append(token)
+        self.assertTrue(
+            roots, "the removal section names no %USERPROFILE% or %LOCALAPPDATA% folder"
+        )
+        for root in roots:
+            with self.subTest(root=root):
+                folded = root.casefold()
+                if folded in user_roots or folded in (local_root, shared_root.casefold()):
+                    continue
+                self.assertTrue(
+                    folded.startswith(instance_prefix),
+                    f"the removal section names {root!r}, which is neither the user "
+                    "base nor the state root the code creates",
+                )
+                self.assertEqual(root[len(instance_prefix) :], "<token>")
+        for leaf in leaves:
+            if any(ch in leaf for ch in " /<>") or leaf.startswith("-") or "." in leaf:
+                continue
+            if not re.fullmatch(r"[A-Za-z@_][A-Za-z0-9_*-]*", leaf):
+                continue
+            with self.subTest(leaf=leaf):
+                found = leaf in code or leaf in guide_leaves
+                if not found and leaf.endswith("*"):
+                    found = any(name.startswith(leaf[:-1]) for name in guide_leaves)
+                self.assertTrue(
+                    found,
+                    f"the removal section names {leaf!r}, a folder neither the code "
+                    "nor block 2 of llms-install.md creates",
+                )
+
+    def test_first_run_names_dayz_test_run_before_any_start_by_hand(self) -> None:
+        for label, text in self._first_run_text().items():
+            with self.subTest(doc=label):
+                self.assertIn("dayz_test_run", text)
+                self.assertIn("MyFirstMod", text)
+                self.assertIn(
+                    "-mod=",
+                    text,
+                    f"{label} must keep the game started by hand as a note",
+                )
+                self.assertLess(
+                    text.index("dayz_test_run"),
+                    text.index("-mod="),
+                    f"{label} gives the hand-started game before it names dayz_test_run",
+                )
+
+    def test_links_to_the_new_sections_point_to_headings_that_exist(self) -> None:
+        self.assertIn(
+            "removing-it",
+            _heading_anchors("llms-install.md"),
+            "llms-install.md lost the '## Removing it' heading; links to "
+            "llms-install.md#removing-it point nowhere",
+        )
+        self.assertIn(
+            "report-a-problem",
+            _heading_anchors("README.md"),
+            "README.md lost the '## Report a problem' heading; links to "
+            "README.md#report-a-problem point nowhere",
+        )
+        for doc_name in ("QUICKSTART.md", "docs/INSTALL.md"):
+            with self.subTest(doc=doc_name):
+                anchors = [
+                    anchor
+                    for path, anchor in _relative_links(doc_name)
+                    if path == "llms-install.md"
+                ]
+                self.assertIn(
+                    "removing-it",
+                    anchors,
+                    f"{doc_name} does not link to llms-install.md#removing-it",
+                )
+        anchors = [
+            anchor
+            for path, anchor in _relative_links("llms-install.md")
+            if path == "README.md"
+        ]
+        self.assertIn(
+            "report-a-problem",
+            anchors,
+            "llms-install.md does not link to README.md#report-a-problem",
+        )
+
+    def test_bug_report_form_asks_for_both_doctors_and_not_execution_mode(self) -> None:
+        form = _read(".github/ISSUE_TEMPLATE/bug_report.md")
+        self.assertIn("dayz-mcp.exe doctor --daemon-policy normal --json", form)
+        self.assertIn(
+            self.CLONE_DOCTOR,
+            form,
+            "the bug report form must carry the doctor command of a clone too",
+        )
+        self.assertNotIn(
+            "execution mode",
+            form.casefold(),
+            "the bug report form still asks for 'Execution mode', which nobody who "
+            "installs dayz-mcp can answer",
+        )
+        self.assertNotIn("from the `tools` directory", form)
+        for token in (
+            "VERSION.json",
+            "Workshop",
+            "addon zip",
+            "Claude Code",
+            "Codex",
+            "with its arguments",
+            "whole answer",
+            "Steam IDs",
+            "user name",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, form)
+        self.assertLess(
+            form.index("user name"),
+            form.index("dayz-mcp.exe doctor"),
+            "the warning about folder names and the Windows user name must come "
+            "before the doctor commands",
+        )
+
+    def test_bug_report_form_warns_before_the_call_and_its_answer_section(self) -> None:
+        form = _read(".github/ISSUE_TEMPLATE/bug_report.md")
+        heading = "## The call and its answer"
+        self.assertIn(heading, form, "the bug report form lost its first paste section")
+        first_paste = form.index(heading)
+        for token in ("API keys", "lease tokens", "Steam IDs", "user name"):
+            with self.subTest(token=token):
+                position = form.find(token)
+                self.assertNotEqual(
+                    position, -1, f"the bug report form does not warn about {token}"
+                )
+                self.assertLess(
+                    position,
+                    first_paste,
+                    "the warning about API keys, lease tokens, Steam IDs, folder "
+                    "names and the Windows user name must come before "
+                    f"'{heading}', the first section that asks for pasted output",
+                )
+        doctor_start = form.index("## Doctor output")
+        doctor_end = form.index("```powershell", doctor_start)
+        doctor_warning = form[doctor_start:doctor_end]
+        doctor_source = _read("tools/dayz_mcp/doctor.py")
+        for field in (
+            "path",
+            "manifest_path",
+            "pack_dir",
+            "renewal_policy.path",
+            "remedy",
+            "command",
+        ):
+            with self.subTest(field=field):
+                self.assertIn(
+                    f"`{field}`",
+                    doctor_warning,
+                    "the doctor warning must name the fields that carry the "
+                    f"Windows user name; {field} is missing",
+                )
+                self.assertIn(field.split(".")[0], doctor_source)
+
+    def test_guides_name_the_refusals_that_another_open_dayz_produces(self) -> None:
+        retail = _module_string_constant(
+            "tools/dayz_mcp/dayz_test_tool.py", "_RETAIL_QUARANTINE"
+        )
+        takeover = _module_string_constant(
+            "tools/dayz_mcp/box_occupancy.py", "TAKEOVER_REQUIRED"
+        )
+        literals = _string_literals("tools/dayz_mcp/box_occupancy.py")
+        self.assertEqual(retail, "retail_quarantine")
+        self.assertEqual(takeover, "takeover_required")
+        self.assertIn("run_protected", literals)
+        for label, text in self._busy_texts().items():
+            with self.subTest(doc=label):
+                flat = " ".join(text.split())
+                sentences = [
+                    sentence
+                    for sentence in re.split(r"(?<=[.!?]) ", flat)
+                    if "another DayZ" in sentence or "another session" in sentence
+                ]
+                self.assertTrue(
+                    sentences,
+                    f"{label} no longer says what happens while another DayZ is open",
+                )
+                for sentence in sentences:
+                    self.assertIn(retail, sentence)
+                    self.assertIn(takeover, sentence)
+                    self.assertIn("run_protected", sentence)
+                    self.assertNotIn(
+                        "active_run_exists",
+                        sentence,
+                        f"{label} still says another open DayZ answers "
+                        "active_run_exists",
+                    )
+                self.assertIn('on_busy="queue"', text)
+
+    def test_addon_zip_sentence_shows_the_optional_setup_line(self) -> None:
+        body = _read("llms-install.md")
+        self.assertIn('--item "<that folder>" --port <free port>', body)
+        self.assertIn("$ServerProfiles --client-profiles $ClientProfiles", body)
+        default_port = re.search(
+            r'"--port",\s*type=int,\s*default=(\d+)', _read("tools/dayz_mcp/setup_cmd.py")
+        )
+        self.assertIsNotNone(default_port, "the --port default moved in setup_cmd.py")
+        assert default_port is not None
+        self.assertIn(
+            default_port.group(1),
+            body,
+            "llms-install.md must name the port setup uses when --port is left out",
+        )
 
 
 if __name__ == "__main__":
