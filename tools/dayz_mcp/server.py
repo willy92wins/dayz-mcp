@@ -839,7 +839,9 @@ LIVENESS_STATUS_TIMEOUT_S = 1.0
 # just renewed share it, so a burst does not fsync once per call.
 _CARRIER_REFRESH_S = 5.0
 POLL_INTERVAL_S = 0.05
-# player_teleport: the longest climb measured lasts 2.3 s (DayZ 1.30.164484).
+# player_teleport: the longest climb measured lasts 2.3 s (DayZ 1.30.164484), so
+# ask again for up to this long after the first refusal; the whole call never
+# outlasts timeout_s.
 PLAYER_CLIMB_RETRY_WINDOW_S = 3.0
 # A quarter second between asks: a climb of 0.72 m lasts 1.1 s.
 PLAYER_CLIMB_RETRY_DELAY_S = 0.25
@@ -11808,10 +11810,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "an untextured scene, for minutes on an unfocused client "
             "(reported; not a measured duration). A player who is climbing or "
             "vaulting is moved when the climb ends, because until then the "
-            "engine would put them back; the tool asks again while the climb "
-            "lasts (a quarter of a second between asks, 3 s at most, never "
-            "longer than timeout_s). player_climbing means that nobody was "
-            "moved, and the call can be repeated."
+            "engine would put them back; the tool asks again until 3 s have "
+            "passed since the first refusal (a quarter of a second between "
+            "asks) and the call never lasts longer than timeout_s. "
+            "player_climbing means that nobody was moved, and the call can be "
+            "repeated."
         )
     )
     async def player_teleport(
@@ -11857,8 +11860,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 if refusal is not None:
                     return refusal
             budget_s = _timeout(timeout_s)
-            # The first ask gets the whole budget, as before; the retries get what
-            # is left of the climb window, which never reaches past timeout_s.
+            # The climb window decides whether another ask goes out; each ask
+            # gets what is left of timeout_s.
             tool_deadline = time.monotonic() + budget_s
             climb_deadline: float | None = None
             refusal: ToolError | None = None
@@ -11867,11 +11870,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 "still climbing: repeat the call when the climb ends"
             )
             while True:
-                remaining = budget_s
-                if climb_deadline is not None:
-                    remaining = climb_deadline - time.monotonic()
-                if remaining <= 0.0:
-                    raise ToolError(climb_error) from refusal
+                if climb_deadline is None:
+                    remaining = budget_s
+                else:
+                    now = time.monotonic()
+                    if now >= climb_deadline:
+                        raise ToolError(climb_error) from refusal
+                    remaining = tool_deadline - now
                 try:
                     return await runtime.call_bridge(
                         "player_teleport", args, "server", remaining
