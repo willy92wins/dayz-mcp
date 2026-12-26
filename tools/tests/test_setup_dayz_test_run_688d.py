@@ -1282,6 +1282,40 @@ class SetupDayzTestRunTest(unittest.TestCase):
         self.assertTrue(setup_cmd._is_junction(mods / "@DayZ_MCP"))
         self.assertEqual(Path(mods / "@DayZ_MCP").resolve(), self.item.resolve())
 
+    def test_store_bridge_junction_without_mods_is_reused(self) -> None:
+        self.install_prerequisites()
+        self.state.mkdir(parents=True, exist_ok=True)
+        store = self.state / "mods-store"
+        store.mkdir()
+        stored_bridge = store / "@DayZ_MCP"
+        self.assertTrue(setup_cmd._create_directory_link(stored_bridge, self.item))
+        code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        obj = payload["dayz_test_run"]
+        self.assertEqual(obj["policy"]["state"], "written")
+        mods = self.state / "mods"
+        self.assertTrue(setup_cmd._is_junction(mods))
+        self.assertEqual(Path(mods).resolve(), store.resolve())
+        self.assertTrue(setup_cmd._is_junction(stored_bridge))
+        self.assertEqual(Path(stored_bridge).resolve(), self.item.resolve())
+        self.assertTrue(obj["ready"])
+
+    def test_a_real_folder_at_the_store_bridge_blocks_a_new_compiled_policy(self) -> None:
+        self.install_prerequisites()
+        stored_bridge = self.state / "mods-store" / "@DayZ_MCP"
+        stored_bridge.mkdir(parents=True)
+        sentinel = stored_bridge / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        code, payload, _text = self.run_setup(self.policy_args(), launcher_probe=True)
+        self.assertEqual(code, 0, payload)
+        policy = payload["dayz_test_run"]["policy"]
+        self.assertEqual(policy["state"], "blocked")
+        self.assertEqual(policy["missing"], ["mods_bridge_junction"])
+        self.assertEqual(policy["blocked_path"], str(stored_bridge))
+        self.assertFalse(os.path.lexists(str(self.state / "mods")))
+        self.assertFalse(self.policy_path().exists())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+
     @slow_test
     def test_compiled_launcher_answers_as_before_when_the_item_moves(self) -> None:
         self.install_prerequisites()

@@ -2834,9 +2834,10 @@ def _plan_compiled_launcher_policy(
     # resulting physical path (not inside source/item, nor containing them)
     # are checked before the first mkdir (review R3).
     protected = (Path(source_text), Path(item_text))
+    bridge_for_write = _bridge_path(mods_dir)
     allowed = {
         mods_dir: local_base / _MODS_STORE_DIR,
-        mods_dir / _BRIDGE_MOD_DIR: Path(item_text),
+        bridge_for_write: Path(item_text),
     }
     for destination, key, directory in _policy_write_destinations(
         dev_path, mods_dir, temp_dir, policy_path, project_mod
