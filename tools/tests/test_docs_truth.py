@@ -48,7 +48,6 @@ Out of scope, on purpose (an honest watchdog beats a pretend-complete one):
 from __future__ import annotations
 
 import ast
-import hashlib
 import importlib.util
 import os
 import re
@@ -869,7 +868,7 @@ class BinarizedBuildContentDocsTest(unittest.TestCase):
 
 
 _SERVERMOD_DOC = "docs/SERVERMOD.md"
-_SERVERMOD_HEADING = "## Qué tools dejan de funcionar"
+_SERVERMOD_HEADING = "## Which tools stop working"
 # The one list form the reader accepts: "- Label: `tool_a`, `tool_b`", with a
 # plain-text label (so the item cannot be read as a link reference definition,
 # a nested list, a heading or a quote).
@@ -1058,144 +1057,31 @@ class ServerModClientToolsDocsTest(unittest.TestCase):
             listed,
             expected,
             f"docs/SERVERMOD.md omits {sorted(expected - listed)} from "
-            f"'Qué tools dejan de funcionar' and lists "
+            f"'{_SERVERMOD_HEADING}' and lists "
             f"{sorted(listed - expected)} which do not send a client bridge "
             f"command",
         )
 
 
-
 # PX9 P2 (#343): since bridge v13 a lease-end round's aggregated close replaces
-# the per-lease vehicle_release (cleanup_owner, plan section 2.14), so
-# docs/SERVERMOD.md must tie that release to a lease end without a round.
+# the per-lease vehicle_release (cleanup_owner, plan section 2.14). The guide
+# no longer carries that internal description (the code and its tests are its
+# place), so only the code gate stays pinned here; the behaviour itself is
+# pinned by test_session_e2e test_lease_close_cleanup_is_enqueued_exactly_once
+# (a round: 0 enqueued) and test_session_http_contract
+# test_release_enqueues_internal_vehicle_release_without_wire_owner_metadata
+# (no round: 1 enqueued).
 _SERVERMOD_ROUND_GATE = "if vehicle_active and not has_round:"
 
 
-def _servermod_release_paragraphs(text: str) -> list[str]:
-    """The paragraphs of docs/SERVERMOD.md on the internal vehicle_release."""
-    return [
-        block
-        for block in text.split("\n\n")
-        if "`vehicle_release`" in block and "interno" in block
-    ]
-
-
-# PX9 b, c and d: three readers of Spanish negation in turn let a wrong
-# wording through or turned a true one away ("lo encola", "nunca encola", "no
-# siempre lo encola", "no obstante"), so the check no longer reads the prose.
-# It pins each paragraph as reviewed in PX9 to PX9 d, with whitespace folded
-# and the line numbers of its path:line citations set to 0 (#386's citations
-# move with every change to the files they cite). The path and the colon stay
-# pinned, so a citation that loses its line numbers fails (PX9 e). A change of
-# wording, true or false, fails here and goes back to review; the code side is
-# pinned by test_code_gates_the_release_on_no_round.
-_SERVERMOD_LINE_CITE = re.compile(r"(`[\w./-]+\.(?:py|c|md|toml)):\d+(?:-\d+)?(?=`)")
-_SERVERMOD_RELEASE_SHA256 = (
-    # The explicit session_release paragraph.
-    "9a6a7f2c1f6059559bcae2898e79f8982fdfc064479eb9d215cd8291488a15ff",
-    # The expired-lease paragraph.
-    "0f6a66eed9db545b2d8df4e69c7c1ef14e40158048affcf2e67f5a428809c20f",
-)
-
-
-def _servermod_release_text(paragraph: str) -> str:
-    """The paragraph as pinned: whitespace folded, citation line numbers 0."""
-    return _SERVERMOD_LINE_CITE.sub(r"\1:0", " ".join(paragraph.split()))
-
-
-def _servermod_release_digest(paragraph: str) -> str:
-    return hashlib.sha256(_servermod_release_text(paragraph).encode("utf-8")).hexdigest()
-
-
 class ServerModVehicleReleaseRoundDocsTest(unittest.TestCase):
-    """docs/SERVERMOD.md's two paragraphs on the internal vehicle_release (an
-    explicit session_release and an expired lease) must say it is enqueued only
-    without a lease-end round, as cleanup_owner does since v13 (PX9 P2), in
-    the wording _SERVERMOD_RELEASE_SHA256 pins (PX9 d). The
-    behaviour itself is pinned by test_session_e2e
-    test_lease_close_cleanup_is_enqueued_exactly_once (a round: 0 enqueued) and
-    test_session_http_contract
-    test_release_enqueues_internal_vehicle_release_without_wire_owner_metadata
-    (no round: 1 enqueued)."""
+    """The internal vehicle_release is enqueued only without a lease-end round,
+    as cleanup_owner does since v13 (PX9 P2); the code gate stays pinned."""
 
     def test_code_gates_the_release_on_no_round(self) -> None:
         self.assertEqual(
             _module_text("dayz_mcp/loopback.py").count(_SERVERMOD_ROUND_GATE), 1
         )
-
-    def _release_paragraphs(self) -> list[str]:
-        paragraphs = _servermod_release_paragraphs(_doc(_SERVERMOD_DOC))
-        self.assertEqual(len(paragraphs), 2, [p[:80] for p in paragraphs])
-        return paragraphs
-
-    def test_both_paragraphs_read_as_reviewed(self) -> None:
-        for paragraph, digest in zip(self._release_paragraphs(), _SERVERMOD_RELEASE_SHA256):
-            with self.subTest(digest=digest[:12]):
-                self.assertEqual(
-                    _servermod_release_digest(paragraph),
-                    digest,
-                    "a paragraph of docs/SERVERMOD.md on the internal vehicle_release "
-                    "changed: check that it still says the release is enqueued only "
-                    f"without a lease-end round ({_SERVERMOD_ROUND_GATE!r} in loopback.py), "
-                    "then pin the digest of: " + _servermod_release_text(paragraph),
-                )
-
-    def test_a_moved_line_number_keeps_the_pin(self) -> None:
-        explicit = self._release_paragraphs()[0]
-        moved = explicit.replace("loopback.py:8384-8393", "loopback.py:9378-9390")
-        self.assertNotEqual(moved, explicit)
-        self.assertEqual(_servermod_release_digest(moved), _SERVERMOD_RELEASE_SHA256[0])
-
-    def test_neg_a_changed_wording_fails(self) -> None:
-        paragraphs = [" ".join(p.split()) for p in self._release_paragraphs()]
-        without = "Sin ronda, `cleanup_owner` encola"
-        mutants = (
-            # PX9: an enqueue at every lease end.
-            (0, without + " `vehicle_release`", "`cleanup_owner` encola `vehicle_release`"),
-            # PX9 b: the round case enqueues the release.
-            (0, "`cleanup_owner` no lo encola", "`cleanup_owner` lo encola"),
-            # PX9 b: enqueued with and without a round.
-            (
-                1,
-                "interno solo se encola sin ronda de cierre",
-                "interno se encola con y sin ronda de cierre",
-            ),
-            # PX9 c: the case without a round denies the release.
-            (0, without, "Sin ronda, `cleanup_owner` nunca encola"),
-            # PX9 d: a partial negation added for the round case.
-            (0, without, "Con ronda, `cleanup_owner` no siempre lo encola. " + without),
-            # PX9 d: a true rewording fails too, and goes back to review.
-            (0, without, "Sin ronda, no obstante, `cleanup_owner` encola"),
-            # The release left queued with a round.
-            (1, "Sin ronda, el release queda", "Con ronda, el release queda"),
-            # A citation's path stays pinned; only its line numbers move.
-            (0, "`tools/dayz_mcp/loopback.py:3263`", "`tools/dayz_mcp/server.py:3257`"),
-            # PX9 e: a citation that loses its line numbers, in each paragraph.
-            (0, "`tools/dayz_mcp/loopback.py:3263`", "`tools/dayz_mcp/loopback.py`"),
-            (
-                1,
-                "`tools/dayz_mcp/session_coordination.py:2366-2368`",
-                "`tools/dayz_mcp/session_coordination.py`",
-            ),
-        )
-        for index, old, new in mutants:
-            with self.subTest(new=new):
-                paragraph = paragraphs[index]
-                self.assertEqual(paragraph.count(old), 1, old)
-                self.assertNotEqual(
-                    _servermod_release_digest(paragraph.replace(old, new)),
-                    _SERVERMOD_RELEASE_SHA256[index],
-                )
-
-    def test_neg_citations_without_line_numbers_fail(self) -> None:
-        # PX9 e: every citation of a paragraph loses its line numbers.
-        for index, paragraph in enumerate(self._release_paragraphs()):
-            with self.subTest(index=index):
-                bare, count = _SERVERMOD_LINE_CITE.subn(r"\1", paragraph)
-                self.assertGreater(count, 0)
-                self.assertNotEqual(
-                    _servermod_release_digest(bare), _SERVERMOD_RELEASE_SHA256[index]
-                )
 
 
 # PX9 c P2 (#343): with a lease-end round, a reachable peer whose fresh census
@@ -1320,7 +1206,7 @@ class WorkingCopyCleanSentenceDocsTest(unittest.TestCase):
 
 
 class GuideNameReferencesDocsTest(unittest.TestCase):
-    """The four 2.0 guides cite repo files by name, not by line number.
+    """The five 2.0 guides cite repo files by name, not by line number.
 
     Line numbers move under active code; a symbol or a document heading does
     not. The only line cites kept are those a test reads from the guide and
@@ -1332,6 +1218,7 @@ class GuideNameReferencesDocsTest(unittest.TestCase):
         "docs/VEHICLE_TESTING.md",
         "docs/LIMITS.md",
         "docs/RELEASE.md",
+        "docs/SERVERMOD.md",
     )
     LINE_CITE = re.compile(
         r"([A-Za-z0-9_./\\-]+\.(?:py|cpp|hpp|h|c|md|toml|ps1|json|ya?ml|txt)):(\d+(?:-\d+)?)"
