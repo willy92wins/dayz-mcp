@@ -842,19 +842,6 @@ class IdleRetirementTest(SupervisorTestBase):
         self.assertTrue(self.supervisor.park_if_idle())
         self.assertTrue(second.stdin_closed.is_set())
 
-    def test_a_modern_reload_does_not_wake_a_parked_worker(self) -> None:
-        self.start()
-        self._handshake()
-        self.ahead_s += 60.0
-        self.assertTrue(self.supervisor.park_if_idle())
-        self.supervisor.handle_host_line(_reload(11, {_VERSION_KEY: "2026-07-28"}))
-        message = self.host.wait_for(lambda m: m.get("id") == 11)
-        self.assertEqual(result_text(message)["error"], "modern_protocol_unsupported")
-        self.assertEqual(len(self.workers), 1, "refusing must not start a worker")
-        # still parked: the next ordinary line is what starts one
-        self.supervisor.handle_host_line(self._call(12))
-        self.assertEqual(len(self.workers), 2)
-
     def test_a_call_in_flight_keeps_the_worker_and_idle_counts_from_its_answer(self) -> None:
         worker = self.start()
         self._handshake()
@@ -1219,7 +1206,7 @@ class IdleRetirementTest(SupervisorTestBase):
         self._handshake()
         self.ahead_s += 60.0
         self.assertTrue(self.supervisor.park_if_idle())
-        self.supervisor._replay_timeout_s = 0.05
+        self.supervisor._wake_timeout_s = 0.05
 
         silent = [True]
 
@@ -1247,6 +1234,56 @@ class IdleRetirementTest(SupervisorTestBase):
         second.wait_for_sent(lambda m: m.get("id") == 10)
         second.answer(10, {"ok": True})
         self.assertEqual(self.host.wait_for(lambda m: m.get("id") == 10)["result"], {"ok": True})
+
+    def _new_worker_silent_for_40_s(self) -> FakeWorker:
+        """The next worker, once the wait for its answer has seen 40 s go by."""
+        deadline = time.monotonic() + DEADLINE_S
+        while len(self.workers) < 2:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+        slow = self.workers[1]
+        slow.wait_for_sent(lambda m: m.get("id") == REPLAY_ID)
+        looked = threading.Event()
+
+        def clock() -> float:
+            looked.set()
+            return self._clock()
+
+        self.ahead_s += 40.0
+        self.supervisor._monotonic = clock
+        with self.supervisor._state:
+            self.supervisor._state.notify_all()
+        self.assertTrue(looked.wait(DEADLINE_S))
+        return slow
+
+    def test_a_wake_waits_for_a_start_that_takes_40_s(self) -> None:
+        # Of 367 starts on a busy machine 13 took over 15 s, up to 38 s. No lease is
+        # running out here, and the call that woke the worker must not fail for it.
+        self.supervisor._replay_timeout_s = 15.0
+        self.start()
+        self._handshake()
+        self.ahead_s += 60.0
+        self.assertTrue(self.supervisor.park_if_idle())
+        self.auto_answer = False
+        line = threading.Thread(target=self.supervisor.handle_host_line, args=(self._call(9),))
+        line.start()
+        slow = self._new_worker_silent_for_40_s()
+        slow.answer(REPLAY_ID, {"ok": True})
+        line.join(DEADLINE_S)
+        self.assertFalse(line.is_alive())
+        slow.wait_for_sent(lambda m: m.get("id") == 9)
+
+    def test_a_reload_does_not_wait_for_a_start_that_takes_40_s(self) -> None:
+        # The lease runs out while nobody renews it: the reload gives up, and says so.
+        self.supervisor._replay_timeout_s = 15.0
+        self.start()
+        self._handshake()
+        self.auto_answer = False
+        self.supervisor.handle_host_line(reload_call(7))
+        slow = self._new_worker_silent_for_40_s()
+        answer = result_text(self.host.wait_for(lambda m: m.get("id") == 7))
+        self.assertEqual(answer["error"], "initialize_replay_failed")
+        self.assertTrue(slow.stdin_closed.is_set())
 
     @slow_test
     def test_run_watches_for_idleness_only_with_a_timeout(self) -> None:
@@ -1323,6 +1360,12 @@ class SupervisedEntryTest(unittest.TestCase):
 
 
 _VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+# What Claude Code 2.1.358 sends with every request of a 2026-07-28 session.
+_MODERN_META = {
+    _VERSION_KEY: "2026-07-28",
+    "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "2.1.358"},
+    "io.modelcontextprotocol/clientCapabilities": {"roots": {"listChanged": True}},
+}
 
 
 def _reload(ident: object, meta: dict | None) -> bytes:
@@ -1334,47 +1377,239 @@ def _reload(ident: object, meta: dict | None) -> bytes:
     ).encode("utf-8")
 
 
-class ModernReloadTest(SupervisorTestBase):
-    def _assert_refused_and_untouched(self, ident: int) -> None:
-        message = self.host.wait_for(lambda m: m.get("id") == ident)
-        self.assertTrue(message["result"]["isError"])
-        self.assertEqual(result_text(message)["error"], "modern_protocol_unsupported")
-        self.assertEqual(len(self.workers), 1, "no replacement worker may be started")
-        first = self.workers[0]
-        self.assertFalse(first.killed)
-        self.assertFalse(first.stdin_closed.is_set(), "the serving worker must not be retired")
-        # nothing is draining: the next ordinary call still reaches the same worker
-        self.supervisor.handle_host_line(
-            b'{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"ping"}}\n'
-        )
-        first.wait_for_sent(lambda m: m.get("id") == 12)
+def _modern(ident: object, method: str, **params: object) -> bytes:
+    # A call also carries keys that are its own, not the session's.
+    meta = {**_MODERN_META, "progressToken": ident} if method == "tools/call" else _MODERN_META
+    return (
+        json.dumps({"jsonrpc": "2.0", "id": ident, "method": method,
+                    "params": {**params, "_meta": meta}}) + "\n"
+    ).encode("utf-8")
 
-    def test_a_modern_reload_after_a_legacy_handshake_is_refused_before_draining(self) -> None:
+
+class ReloadEraTest(SupervisorTestBase):
+    """server_reload whatever the request carries: the handshake decides, when there is one."""
+
+    def _assert_recycled(self, ident: int) -> dict:
+        message = self.host.wait_for(lambda m: m.get("id") == ident)
+        self.assertFalse(message["result"]["isError"], message)
+        self.assertEqual(result_text(message)["status"], "recycled")
+        self.assertEqual(len(self.workers), 2)
+        self.assertTrue(self.workers[0].stdin_closed.is_set())
+        return message
+
+    def test_a_modern_reload_after_a_legacy_handshake_replays_that_handshake(self) -> None:
         self.start()
         self.handshake()
-        self.supervisor.handle_host_line(_reload(11, {_VERSION_KEY: "2026-07-28"}))
-        self._assert_refused_and_untouched(11)
+        self.supervisor.handle_host_line(_reload(11, _MODERN_META))
+        self._assert_recycled(11)
+        self.assertEqual(
+            [(m.get("id"), m.get("method")) for m in self.workers[1].sent][:2],
+            [(REPLAY_ID, "initialize"), (None, "notifications/initialized")],
+        )
 
-    def test_a_modern_reload_with_no_handshake_at_all_is_refused_the_same_way(self) -> None:
+    def test_a_modern_reload_with_no_line_before_it_recycles(self) -> None:
+        # Its own _meta is all the new worker needs.
         self.start()
-        self.supervisor.handle_host_line(_reload(11, {_VERSION_KEY: "2026-07-28"}))
-        self._assert_refused_and_untouched(11)
+        self.supervisor.handle_host_line(_reload(11, _MODERN_META))
+        self._assert_recycled(11)
 
     def test_a_legacy_reload_still_recycles_even_with_unrelated_meta(self) -> None:
         self.start()
         self.handshake()
         self.supervisor.handle_host_line(_reload(7, {"progressToken": "t"}))
-        message = self.host.wait_for(lambda m: m.get("id") == 7)
-        self.assertFalse(message["result"]["isError"])
-        self.assertEqual(result_text(message)["status"], "recycled")
-        self.assertEqual(len(self.workers), 2)
+        message = self._assert_recycled(7)
+        self.assertNotIn("resultType", message["result"])
 
     def test_a_plain_legacy_reload_still_recycles(self) -> None:
         self.start()
         self.handshake()
         self.supervisor.handle_host_line(reload_call(8))
-        message = self.host.wait_for(lambda m: m.get("id") == 8)
-        self.assertEqual(result_text(message)["status"], "recycled")
+        self._assert_recycled(8)
+
+
+class ModernSessionTest(SupervisorTestBase):
+    """A 2026-07-28 host sends no initialize; its worker is retired and renewed all the same.
+
+    The lines are those of Claude Code 2.1.358: a server/discover probe, then requests
+    that carry their version, client and capabilities in params._meta.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ahead_s = 0.0
+        self.supervisor = Supervisor(
+            spawn=self._spawn,
+            out_stream=self.host,
+            log=self.logs.append,
+            # Whole 1/1024 s: see IdleRetirementTest._clock.
+            monotonic=lambda: math.floor(time.monotonic() * 1024) / 1024 + self.ahead_s,
+            drain_timeout_s=0.5,
+            stdin_close_grace_s=0.5,
+            replay_timeout_s=1.0,
+            heartbeat_timeout_s=0.5,
+            idle_timeout_s=60.0,
+        )
+
+    def _discover(self) -> FakeWorker:
+        worker = self.start()
+        self.supervisor.handle_host_line(_modern("server-discover-probe-1", "server/discover"))
+        worker.wait_for_sent(lambda m: m.get("method") == "server/discover")
+        worker.answer("server-discover-probe-1", {"supportedVersions": ["2026-07-28"]})
+        self.host.wait_for(lambda m: m.get("id") == "server-discover-probe-1")
+        return worker
+
+    def _call(self, ident: int) -> None:
+        self.supervisor.handle_host_line(_modern(ident, "tools/call", name="ping", arguments={}))
+
+    def _served_by(self, worker: FakeWorker, ident: int) -> None:
+        worker.wait_for_sent(lambda m: m.get("id") == ident)
+        worker.answer(ident, {"by": worker.pid})
+        answer = self.host.wait_for(lambda m: m.get("id") == ident)
+        self.assertEqual(answer["result"], {"by": worker.pid})
+
+    def _park(self) -> None:
+        self.ahead_s += 60.0
+        self.assertTrue(self.supervisor.park_if_idle())
+
+    def _reload_answer(self, ident: int) -> dict:
+        self.supervisor.handle_host_line(_reload(ident, _MODERN_META))
+        answer = self.host.wait_for(lambda m: m.get("id") == ident)
+        # What it sends after its answer is out too.
+        for thread in threading.enumerate():
+            if thread.name == "dayz-mcp-recycle":
+                thread.join(DEADLINE_S)
+        return answer
+
+    def _assert_asked_as_the_host(self, worker: FakeWorker) -> None:
+        """The first thing a new worker is asked, and what the host sees of it: nothing."""
+        self.assertEqual(
+            worker.sent[0],
+            {"jsonrpc": "2.0", "id": REPLAY_ID, "method": "server/discover",
+             "params": {"_meta": _MODERN_META}},
+        )
+        self.assertNotIn(REPLAY_ID, [m.get("id") for m in self.host.messages()])
+        # The spec has no unrequested notification of a changed catalogue.
+        self.assertEqual([m["method"] for m in self.host.messages() if "method" in m], [])
+
+    def test_an_idle_worker_is_retired_and_a_new_one_answers_the_next_request(self) -> None:
+        first = self._discover()
+        self._call(0)
+        self._served_by(first, 0)
+
+        self.ahead_s += 59.0
+        self.assertFalse(self.supervisor.park_if_idle())
+        self.assertFalse(first.stdin_closed.is_set())
+        self.ahead_s += 1.0
+        self.assertTrue(self.supervisor.park_if_idle())
+        self.assertTrue(first.stdin_closed.is_set())
+        self.assertEqual(len(self.workers), 1)
+
+        self._call(1)
+        self.assertEqual(len(self.workers), 2)
+        self._served_by(self.workers[1], 1)
+        self._assert_asked_as_the_host(self.workers[1])
+        self.assertEqual([m["id"] for m in self.workers[1].sent], [REPLAY_ID, 1])
+        self.assertNotIn(1, [m.get("id") for m in first.sent])
+        self._park()
+        self.assertTrue(self.workers[1].stdin_closed.is_set())
+
+    def test_server_reload_renews_the_worker(self) -> None:
+        first = self._discover()
+        answer = self._reload_answer(1)
+        payload = result_text(answer)
+        self.assertEqual((payload.get("status"), payload.get("generation")), ("recycled", 2), payload)
+        # The supervisor writes this result itself; a 2026-07-28 one has a type.
+        self.assertEqual(answer["result"]["resultType"], "complete")
+        self.assertTrue(first.stdin_closed.is_set())
+        self._assert_asked_as_the_host(self.workers[1])
+        self._call(2)
+        self._served_by(self.workers[1], 2)
+
+    def test_server_reload_of_a_parked_session_renews_it(self) -> None:
+        self._discover()
+        self._park()
+        self.assertEqual(result_text(self._reload_answer(1))["status"], "recycled")
+        self._call(2)
+        self._served_by(self.workers[-1], 2)
+        self.assertEqual(
+            [w.pid for w in self.workers if not w.stdin_closed.is_set()], [self.workers[-1].pid]
+        )
+
+    def test_a_call_in_flight_holds_the_retirement_and_the_reload(self) -> None:
+        worker = self._discover()
+        self._call(1)
+        worker.wait_for_sent(lambda m: m.get("id") == 1)
+        self.ahead_s += 3600.0
+        self.assertFalse(self.supervisor.park_if_idle())
+
+        self.supervisor._drain_timeout_s = 0.05
+        refused = result_text(self._reload_answer(2))
+        self.assertEqual(refused, {"error": "drain_timeout", "still_in_flight": ["1"]})
+        self.assertFalse(worker.stdin_closed.is_set())
+
+        self.supervisor._drain_timeout_s = DEADLINE_S
+        self.supervisor.handle_host_line(_reload(3, _MODERN_META))
+        self._served_by(worker, 1)
+        self.assertEqual(
+            result_text(self.host.wait_for(lambda m: m.get("id") == 3))["status"], "recycled"
+        )
+
+    def test_the_supervisors_own_calls_are_2026_07_28_ones(self) -> None:
+        # A new worker serves its first call only if that call carries the _meta: the
+        # lease read of a reload's answer comes before any of the host's.
+        first = self._discover()
+        self._reload_answer(1)
+        own = [m for w in (first, self.workers[1]) for m in w.sent
+               if m["method"] == "tools/call"]
+        self.assertGreaterEqual(len(own), 2)
+        self.assertEqual([m["params"].get("_meta") for m in own], [_MODERN_META] * len(own))
+
+    def test_a_worker_that_refuses_to_start_says_why_and_the_next_request_tries_again(self) -> None:
+        self._discover()
+        self._park()
+        refusing = [True, True]
+
+        def spawn() -> FakeWorker:
+            if not refusing:
+                return self._spawn()
+            refusing.pop()
+            self.workers.append(_ReplayRefusingWorker(2000 + len(self.workers)))
+            return self.workers[-1]
+
+        self.supervisor._spawn = spawn  # type: ignore[method-assign]
+        self._call(1)
+        answer = self.host.wait_for(lambda m: m.get("id") == 1)
+        self.assertEqual(result_text(answer)["error"], "worker_died")
+        self.assertEqual(result_text(answer)["start_refused"], "daemon_provenance_conflict")
+        self.assertEqual(answer["result"]["resultType"], "complete")
+        self.assertTrue(self.workers[1].stdin_closed.is_set())
+
+        refusing.pop()
+        self._call(2)
+        self._served_by(self.workers[2], 2)
+        refusing.append(True)
+        self.assertEqual(
+            result_text(self._reload_answer(3)),
+            {"error": "initialize_replay_failed", "replacement_exit_code": None,
+             "reason": "daemon_provenance_conflict"},
+        )
+        self._call(4)
+        self._served_by(self.workers[4], 4)
+
+    def test_a_host_that_falls_back_to_initialize_is_replayed_its_initialize(self) -> None:
+        # A probe answered too late: Claude Code sends initialize after it.
+        self._discover()
+        self.handshake()
+        self.host.wait_for(lambda m: m.get("id") == 1)
+        self._park()
+        self.supervisor.handle_host_line(reload_call(2))
+        self.assertNotIn("resultType", self.host.wait_for(lambda m: m.get("id") == 2)["result"])
+        for worker in self.workers[1:]:
+            self.assertEqual(
+                [(m.get("id"), m.get("method")) for m in worker.sent][:2],
+                [(REPLAY_ID, "initialize"), (None, "notifications/initialized")],
+            )
+        self.host.wait_for(lambda m: m.get("method") == "notifications/tools/list_changed")
 
 
 class InvalidIdAnswerTest(SupervisorTestBase):
@@ -1841,6 +2076,113 @@ class StartRefusalRealWorkerTest(unittest.TestCase):
             ),
             host.messages(),
         )
+
+
+_MODERN_WORKER_PROGRAM = textwrap.dedent(
+    """
+    import os
+    import anyio
+    from mcp.server.fastmcp import Context, FastMCP
+    from dayz_mcp import dual_era
+    from dayz_mcp.lease_result_ttl import LEASE_LOCAL_TOOL, LEASE_TTL_OBSERVE_TOOL
+
+    app = FastMCP("worker")
+
+    @app.tool()
+    async def who(ctx: Context, takes_s: float = 0.0) -> dict:
+        await anyio.sleep(takes_s)
+        return {"pid": os.getpid(), "client": ctx.session.client_params.clientInfo.name}
+
+    @app.tool(name=LEASE_LOCAL_TOOL)
+    def local() -> dict:
+        return {"local_lease_id": "lease-1"}
+
+    @app.tool(name=LEASE_TTL_OBSERVE_TOOL)
+    def status() -> dict:
+        return {"self": {"state": "active", "lease_id": "lease-1"},
+                "owner": {"state": "active", "lease_id": "lease-1", "expires_in_s": 33.0}}
+
+    anyio.run(dual_era.run_stdio, app)
+    """
+)
+
+
+class ModernWorkerProcessTest(unittest.TestCase):
+    """The same session against real worker processes serving 2026-07-28."""
+
+    @slow_test
+    def test_three_real_workers_serve_one_session(self) -> None:
+        host = _HostStream()
+        ahead = [0.0]
+        spawned: list[subprocess.Popen] = []
+
+        def spawn() -> subprocess.Popen:
+            spawned.append(subprocess.Popen(
+                [sys.executable, "-B", "-c", _MODERN_WORKER_PROGRAM],
+                cwd=str(_TOOLS_DIR),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ))
+            return spawned[-1]
+
+        def cleanup() -> None:
+            for process in spawned:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+                process.stdin.close()
+                process.stdout.close()
+
+        self.addCleanup(cleanup)
+        supervisor = Supervisor(
+            spawn=spawn,
+            out_stream=host,
+            log=lambda _line: None,
+            monotonic=lambda: time.monotonic() + ahead[0],
+            replay_timeout_s=60.0,
+            lease_status_timeout_s=30.0,
+            idle_timeout_s=300.0,
+        )
+        supervisor.start_worker()
+
+        def answer(ident: int) -> dict:
+            return host.wait_for(lambda m: m.get("id") == ident, timeout=60.0)
+
+        def ask(ident: int, method: str, **params: object) -> dict:
+            supervisor.handle_host_line(_modern(ident, method, **params))
+            return answer(ident)
+
+        def who(ident: int) -> dict:
+            return result_text(ask(ident, "tools/call", name="who", arguments={}))
+
+        self.assertIn("2026-07-28", ask(1, "server/discover")["result"]["supportedVersions"])
+        first = who(2)
+        # Refused at once: a listen stream would hold the worker for as long as it is open.
+        self.assertIn("error", ask(3, "subscriptions/listen", notifications={}))
+        ahead[0] += 300.0
+        self.assertTrue(supervisor.park_if_idle())
+        self.assertEqual(spawned[0].poll(), 0, "it ends by itself when its stdin closes")
+
+        second = who(4)
+        # A call that is still running holds both: the retirement, and then the reload.
+        supervisor.handle_host_line(
+            _modern(5, "tools/call", name="who", arguments={"takes_s": 1.0})
+        )
+        ahead[0] += 300.0
+        self.assertFalse(supervisor.park_if_idle())
+        supervisor.handle_host_line(_reload(6, _MODERN_META))
+        self.assertEqual(result_text(answer(5)), second)
+        reloaded = answer(6)
+        self.assertEqual(result_text(reloaded)["status"], "recycled")
+        # Read from the new worker before the host has sent it anything.
+        self.assertEqual(reloaded["result"]["_meta"], {"lease_ttl_s": 33.0})
+        third = who(7)
+        self.assertEqual(len({first["pid"], second["pid"], third["pid"]}), 3)
+        self.assertEqual(
+            [first["client"], second["client"], third["client"]], ["claude-code"] * 3
+        )
+        self.assertEqual([m["id"] for m in host.messages()], [1, 2, 3, 4, 5, 6, 7])
 
 
 if __name__ == "__main__":

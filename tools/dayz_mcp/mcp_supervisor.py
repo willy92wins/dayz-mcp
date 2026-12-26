@@ -47,10 +47,13 @@ recycle. The lease does not have to: only a call renews it (SESSION_TTL_S), and
 run_supervisor sets no idle timeout shorter than it lasts after the last one
 (server.MIN_IDLE_RETIREMENT_S), so it has run out before the worker is retired.
 
-A 2026-07-28 (modern stateless) client never sends ``initialize``, so a recycle cannot
-replay a handshake into a replacement worker; ``server_reload`` calls carrying
-``params._meta["io.modelcontextprotocol/protocolVersion"]`` are therefore refused with
-``modern_protocol_unsupported`` before any reservation, drain, retirement, or spawn.
+A 2026-07-28 (modern stateless) client never sends ``initialize``. Each of its requests
+says in ``params._meta`` which version it speaks and who it is, so a new worker can serve
+it with nothing replayed. What takes the place of the replay is the request such a client
+starts with, ``server/discover``, sent with the ``_meta`` the host last used: its answer
+says that the worker is up, and an error, a dead transport or silence is a handshake that
+failed. A host that sent ``initialize``, also after a ``server/discover`` that took too
+long, gets the replay.
 """
 
 from __future__ import annotations
@@ -82,6 +85,13 @@ def _is_observe_id(ident: object) -> bool:
 
 RELOAD_TOOL_NAME = "server_reload"
 _MODERN_PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+# The part of a 2026-07-28 _meta that is the same in every request of a session. The
+# rest is one request's own: its progressToken, for one, must not be used again.
+_MODERN_SESSION_KEYS = (
+    _MODERN_PROTOCOL_VERSION_KEY,
+    "io.modelcontextprotocol/clientInfo",
+    "io.modelcontextprotocol/clientCapabilities",
+)
 RELOAD_TOOL = {
     "name": RELOAD_TOOL_NAME,
     "description": (
@@ -102,6 +112,11 @@ TERMINATE_TREE_TIMEOUT_S = 10.0
 # Worst case of Supervisor._retire: close stdin, wait, end the tree, wait again.
 RETIRE_TIMEOUT_S = 2 * STDIN_CLOSE_GRACE_S + TERMINATE_TREE_TIMEOUT_S
 REPLAY_TIMEOUT_S = 15.0
+# The same wait after an idle retirement, when no lease is running out. On a machine
+# short of memory 13 of 367 starts took over 15 s, and one 38 s: a call that finds its
+# worker retired must not fail for that. It has an end because the thread that reads
+# the host is the one waiting, and a worker hung at its start would hold it for good.
+WAKE_TIMEOUT_S = 120.0
 HEARTBEAT_TIMEOUT_S = 5.0
 # Bound for the session_status the supervisor reads before it annotates a
 # result it synthesized. A heartbeat receipt is not a TTL.
@@ -215,6 +230,7 @@ class Supervisor:
         drain_timeout_s: float = DRAIN_TIMEOUT_S,
         stdin_close_grace_s: float = STDIN_CLOSE_GRACE_S,
         replay_timeout_s: float = REPLAY_TIMEOUT_S,
+        wake_timeout_s: float = WAKE_TIMEOUT_S,
         heartbeat_timeout_s: float = HEARTBEAT_TIMEOUT_S,
         lease_status_timeout_s: float = LEASE_STATUS_TIMEOUT_S,
         idle_timeout_s: float = 0.0,
@@ -226,6 +242,7 @@ class Supervisor:
         self._drain_timeout_s = drain_timeout_s
         self._stdin_close_grace_s = stdin_close_grace_s
         self._replay_timeout_s = replay_timeout_s
+        self._wake_timeout_s = wake_timeout_s
         self._heartbeat_timeout_s = heartbeat_timeout_s
         self._lease_status_timeout_s = lease_status_timeout_s
         # 0 keeps the worker for the life of the host, as before.
@@ -240,6 +257,8 @@ class Supervisor:
         # believes its server is in without the host being told to do it again.
         self._initialize_line: bytes | None = None
         self._initialized_line: bytes | None = None
+        # What a 2026-07-28 host says of its session, from the last request that did.
+        self._modern_meta: dict | None = None
         self._last_activity_s = self._monotonic()
         # parked: the worker was retired for idleness and none runs. parking: that
         # retirement is under way, and a host line waits for it before starting one.
@@ -504,7 +523,7 @@ class Supervisor:
 
             self._retire(generation)
             replacement = self.start_worker()
-            replayed = self._replay_handshake(replacement)
+            replayed = self._replay_handshake(replacement, self._replay_timeout_s)
             if not replayed:
                 # The replacement's exit code when the reload gave up on it, or
                 # None if it had not exited by then. It does not say whether the
@@ -540,7 +559,7 @@ class Supervisor:
             },
             is_error=False,
         )
-        self._send_host({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        self._announce_catalogue()
 
     def _drain(self, generation: _Generation) -> tuple[bool, list[object]]:
         deadline = self._monotonic() + self._drain_timeout_s
@@ -559,17 +578,11 @@ class Supervisor:
         a recycle: there is simply nothing to preserve. The answer is reported so a
         failed refresh is visible rather than assumed.
         """
-        request = {
-            "jsonrpc": "2.0",
-            "id": HEARTBEAT_ID,
-            "method": "tools/call",
-            "params": {"name": "session_heartbeat", "arguments": {}},
-        }
         with self._state:
             if generation.failed:
                 return "worker_died"
             generation.inflight[HEARTBEAT_ID] = "tools/call"
-        if not self._send_worker(generation, (json.dumps(request) + "\n").encode("utf-8")):
+        if not self._send_worker(generation, self._own_call(HEARTBEAT_ID, "session_heartbeat")):
             # The failed write marked the generation dead, which detached the heartbeat.
             return "worker_died"
         deadline = self._monotonic() + self._heartbeat_timeout_s
@@ -608,35 +621,50 @@ class Supervisor:
         except subprocess.TimeoutExpired:
             self._log(f"worker generation={generation.number} did not die after kill")
 
-    def _replay_handshake(self, generation: _Generation) -> bool:
-        if self._initialize_line is None:
+    def _session_meta(self) -> dict | None:
+        """The _meta of a 2026-07-28 session, or None when the host sent initialize."""
+        return self._modern_meta if self._initialize_line is None else None
+
+    def _replay_handshake(self, generation: _Generation, timeout_s: float) -> bool:
+        """Bring a new worker to where the host believes its server is."""
+        meta = self._session_meta()
+        if self._initialize_line is not None:
+            try:
+                replay = json.loads(self._initialize_line)
+            except ValueError:
+                return False
+            replay["id"] = REPLAY_ID
+        elif meta is not None:
+            replay = {
+                "jsonrpc": "2.0",
+                "id": REPLAY_ID,
+                "method": "server/discover",
+                "params": {"_meta": meta},
+            }
+        else:
             self._log("no initialize recorded; cannot bring the replacement up")
             return False
-        try:
-            replay = json.loads(self._initialize_line)
-        except ValueError:
-            return False
-        replay["id"] = REPLAY_ID
+        method = replay["method"]
         with self._state:
             if generation.failed:
                 return False
-            generation.inflight[REPLAY_ID] = "initialize"
+            generation.inflight[REPLAY_ID] = method
         if not self._send_worker(generation, (json.dumps(replay) + "\n").encode("utf-8")):
             return False
-        deadline = self._monotonic() + self._replay_timeout_s
+        deadline = self._monotonic() + timeout_s
         with self._state:
             while True:
                 if REPLAY_ID in generation.detached:
                     # The replacement's transport died mid-replay: a failure to report,
                     # never a success to build on.
-                    self._log("initialize replay lost to a dead worker transport")
+                    self._log(f"{method} replay lost to a dead worker transport")
                     return False
                 if REPLAY_ID not in generation.inflight:
                     break
                 remaining = deadline - self._monotonic()
                 if remaining <= 0:
                     generation.inflight.pop(REPLAY_ID, None)
-                    self._log("initialize replay timed out")
+                    self._log(f"{method} replay timed out")
                     return False
                 self._state.wait(timeout=min(remaining, 0.5))
         with self._state:
@@ -646,7 +674,7 @@ class Supervisor:
             # is not the handshake the host believes its server already has.
             with self._state:
                 generation.replay_error_reason = _answer_error_reason(answer)
-            self._log("initialize replay was answered with an error")
+            self._log(f"{method} replay was answered with an error")
             return False
         if self._initialized_line is not None:
             if not self._send_worker(generation, self._initialized_line):
@@ -657,7 +685,7 @@ class Supervisor:
         # announced as a success the very next call would contradict.
         with self._state:
             if generation.failed:
-                self._log("initialize replay lost to a dead worker transport")
+                self._log(f"{method} replay lost to a dead worker transport")
                 return False
         return True
 
@@ -672,8 +700,8 @@ class Supervisor:
                 or self._parked
                 or self._draining
                 or self._routing
-                # Without a handshake to replay, a new worker could not be brought up.
-                or self._initialize_line is None
+                # A new worker could not be brought up for a host that has said nothing.
+                or (self._initialize_line is None and self._modern_meta is None)
                 or generation.failed
                 or generation.retired
                 or generation.inflight
@@ -709,7 +737,7 @@ class Supervisor:
         except OSError as exc:
             self._log(f"no worker could be started after the idle retirement: {exc}")
             return
-        if not self._replay_handshake(replacement):
+        if not self._replay_handshake(replacement, self._wake_timeout_s):
             if replacement.replay_error_reason is not None:
                 with self._state:
                     replacement.start_refused = replacement.replay_error_reason
@@ -717,7 +745,16 @@ class Supervisor:
             self._park_after_failed_wake(replacement)
             return
         # It serves the sources on disk now, as a recycle does.
-        self._send_host({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        self._announce_catalogue()
+
+    def _announce_catalogue(self) -> None:
+        """Tell the host its tools may have changed, unless it speaks 2026-07-28.
+
+        That version has no such notification for a client that did not ask for it with
+        subscriptions/listen, which the worker refuses.
+        """
+        if self._session_meta() is None:
+            self._send_host({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
 
     def _park_after_failed_wake(self, generation: _Generation) -> None:
         """Give up on a replacement that did not take the handshake, and park again.
@@ -758,21 +795,28 @@ class Supervisor:
             return None
         return {"lease_ttl_s": None, "lease_ttl_status": "unknown"}
 
+    def _own_call(self, ident: str, tool_name: str) -> bytes:
+        """A tools/call of the supervisor's, in the form the host's own ones have.
+
+        A worker that has served no request of a 2026-07-28 session yet refuses a call
+        without its _meta.
+        """
+        params: dict[str, object] = {"name": tool_name, "arguments": {}}
+        meta = self._session_meta()
+        if meta is not None:
+            params["_meta"] = meta
+        request = {"jsonrpc": "2.0", "id": ident, "method": "tools/call", "params": params}
+        return (json.dumps(request) + "\n").encode("utf-8")
+
     def _ask_worker(self, generation: _Generation, tool_name: str, deadline: float) -> dict | None:
         """One correlated tools/call. A late body for an expired id is ignored."""
 
         ident = self._observe_seq()
-        request = {
-            "jsonrpc": "2.0",
-            "id": ident,
-            "method": "tools/call",
-            "params": {"name": tool_name, "arguments": {}},
-        }
         with self._state:
             if generation.failed or generation.retired:
                 return None
             generation.inflight[ident] = "tools/call"
-        if not self._send_worker(generation, (json.dumps(request) + "\n").encode("utf-8")):
+        if not self._send_worker(generation, self._own_call(ident, tool_name)):
             with self._state:
                 generation.inflight.pop(ident, None)
                 generation.expired_observe_ids.add(ident)
@@ -864,15 +908,10 @@ class Supervisor:
             and not generation.retired
         ):
             annotation = self._observe_lease_ttl(generation)
-        self._send_host(
-            {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": render_supervisor_result(
-                    payload, annotation, is_error=is_error
-                ),
-            }
-        )
+        result = render_supervisor_result(payload, annotation, is_error=is_error)
+        if self._session_meta() is not None:
+            result["resultType"] = "complete"
+        self._send_host({"jsonrpc": "2.0", "id": request_id, "result": result})
 
     # -- host side -------------------------------------------------------------
 
@@ -893,48 +932,11 @@ class Supervisor:
             self._routing += 1
         try:
             if parked:
-                # A modern reload is refused whatever the worker's state: do not start
-                # one only to refuse it.
-                if self._refused_modern_reload(raw):
-                    return
                 self._wake()
             self._route_host_line(raw)
         finally:
             with self._state:
                 self._routing -= 1
-
-    @staticmethod
-    def _is_modern_reload(message: dict) -> bool:
-        params = message.get("params")
-        if message.get("method") != "tools/call" or not isinstance(params, dict):
-            return False
-        if params.get("name") != RELOAD_TOOL_NAME:
-            return False
-        meta = params.get("_meta")
-        return isinstance(meta, dict) and _MODERN_PROTOCOL_VERSION_KEY in meta
-
-    def _reply_modern_reload_unsupported(self, ident: object) -> None:
-        self._reply(
-            ident,
-            {
-                "error": "modern_protocol_unsupported",
-                "hint": (
-                    "server_reload needs a client that sent initialize; "
-                    "restart the server process instead."
-                ),
-            },
-            is_error=True,
-        )
-
-    def _refused_modern_reload(self, raw: bytes) -> bool:
-        try:
-            message = json.loads(raw)
-        except ValueError:
-            return False
-        if not isinstance(message, dict) or not self._is_modern_reload(message):
-            return False
-        self._reply_modern_reload_unsupported(message.get("id"))
-        return True
 
     def _route_host_line(self, raw: bytes) -> None:
         with self._state:
@@ -960,10 +962,14 @@ class Supervisor:
             self._send_worker(generation, raw)
             return
 
+        params = message.get("params")
+        meta = params.get("_meta") if isinstance(params, dict) else None
         if method == "initialize":
             self._initialize_line = raw
         elif method == "notifications/initialized":
             self._initialized_line = raw
+        elif isinstance(meta, dict) and _MODERN_PROTOCOL_VERSION_KEY in meta:
+            self._modern_meta = {key: meta[key] for key in _MODERN_SESSION_KEYS if key in meta}
 
         if ident in _RESERVED_IDS:
             # A host that used one of these would collide with the supervisor's own
@@ -971,15 +977,11 @@ class Supervisor:
             self._reply(ident, {"error": "reserved_request_id"}, is_error=True)
             return
 
-        params = message.get("params")
         if (
             method == "tools/call"
             and isinstance(params, dict)
             and params.get("name") == RELOAD_TOOL_NAME
         ):
-            if self._is_modern_reload(message):
-                self._reply_modern_reload_unsupported(ident)
-                return
             if self._reserve_recycle(ident):
                 try:
                     threading.Thread(
