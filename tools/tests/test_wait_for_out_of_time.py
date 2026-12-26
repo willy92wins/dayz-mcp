@@ -1073,7 +1073,8 @@ class WaitForOutOfTimeTest(unittest.IsolatedAsyncioTestCase):
         )
         failures = {
             # The daemon passes the check when it is repeated, and then the
-            # time of its answer ends. This is what a busy PC does.
+            # time of its answer ends. A daemon that took the place of another
+            # one during the wait looks like this.
             "reaccreditation_stage=replay_response": (
                 unverified,
                 (
