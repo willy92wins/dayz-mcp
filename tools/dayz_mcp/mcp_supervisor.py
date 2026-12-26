@@ -59,6 +59,7 @@ that took too long, gets the replay.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -195,6 +196,14 @@ def _answer_error_reason(message: dict) -> str | None:
     # A start refusal reason travels only when it is shaped like a code; free
     # text never does. One shape, shared with server and doctor.
     return host_config_code(data.get("reason"))
+
+
+def _start_thread(thread: threading.Thread) -> None:
+    """Start it, or raise OSError as a refused process does: both mean that there is no room."""
+    try:
+        thread.start()
+    except RuntimeError as exc:
+        raise OSError(errno.EAGAIN, str(exc)) from exc
 
 
 def terminate_tree(process: WorkerProcess, *, log: Callable[[str], None]) -> None:
@@ -379,6 +388,16 @@ class Supervisor:
         process = self._spawn()
         self._generation += 1
         generation = _Generation(process=process, number=self._generation)
+        generation.pump = threading.Thread(
+            target=self._pump_worker, args=(generation,), daemon=True,
+            name=f"dayz-mcp-pump-{generation.number}",
+        )
+        try:
+            _start_thread(generation.pump)
+        except OSError:
+            # Nobody would read what it answers, so it has not started either.
+            self._retire(generation)
+            raise
         with self._state:
             self._current = generation
             # A worker runs again, whoever started it: the next host line must not
@@ -388,12 +407,6 @@ class Supervisor:
             f"worker generation={generation.number} launcher_pid={process.pid} "
             "(launcher, not necessarily the serving interpreter)"
         )
-        pump = threading.Thread(
-            target=self._pump_worker, args=(generation,), daemon=True,
-            name=f"dayz-mcp-pump-{generation.number}",
-        )
-        generation.pump = pump
-        pump.start()
         return generation
 
     def _pump_worker(self, generation: _Generation) -> None:
@@ -539,14 +552,8 @@ class Supervisor:
             except OSError as exc:
                 # A PC short of memory refuses new processes. Parked as after a failed
                 # wake, so the next host line tries again.
-                self._log(f"no worker could be started for the reload: {exc}")
                 self._park_after_failed_wake(generation)
-                refusal = getattr(exc, "winerror", None) or exc.errno
-                self._reply(
-                    request_id,
-                    {"error": "worker_start_failed", "os_error": refusal},
-                    is_error=True,
-                )
+                self._answer_start_failed(request_id, exc)
                 return
             replayed = self._replay_handshake(replacement, self._replay_timeout_s)
             if not replayed:
@@ -573,6 +580,13 @@ class Supervisor:
 
         self._answer_recycled(request_id, replacement, beat, started)
         self._announce_catalogue()
+
+    def _answer_start_failed(self, request_id: object, exc: OSError) -> None:
+        self._log(f"no worker could be started for the reload: {exc}")
+        refusal = getattr(exc, "winerror", None) or exc.errno
+        self._reply(
+            request_id, {"error": "worker_start_failed", "os_error": refusal}, is_error=True
+        )
 
     def _answer_recycled(
         self, request_id: object, generation: _Generation, beat: dict[str, str], started: float
@@ -1029,15 +1043,16 @@ class Supervisor:
                     return
             if self._reserve_recycle(ident):
                 try:
-                    threading.Thread(
+                    _start_thread(threading.Thread(
                         target=self._recycle_reserved, args=(ident,), daemon=True,
                         name="dayz-mcp-recycle",
-                    ).start()
-                except BaseException:
+                    ))
+                except OSError as exc:
                     # No thread runs the recycle to end its reservation (review F9 of #255).
+                    # The worker has not been touched, and goes on serving.
                     with self._state:
                         self._draining = False
-                    raise
+                    self._answer_start_failed(ident, exc)
             return
 
         if ident is not None and method is not None:

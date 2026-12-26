@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -627,6 +628,24 @@ class WorkerDeathTest(SupervisorTestBase):
         self.assertEqual(len(self.workers), 2)
         self.workers[1].wait_for_sent(lambda m: m.get("id") == 8)
 
+    def test_a_reload_whose_worker_no_thread_can_read_says_so_too(self) -> None:
+        import dayz_mcp.mcp_supervisor as module
+        from unittest.mock import patch
+
+        self.start()
+        self.handshake()
+        with patch.object(module, "threading", _RefusingThreading("dayz-mcp-pump-2")):
+            self.supervisor.handle_host_line(reload_call(7))
+            message = self.host.wait_for(lambda m: m.get("id") == 7)
+            _wait_for_the_reload_to_end()
+        self.assertEqual(
+            result_text(message), {"error": "worker_start_failed", "os_error": errno.EAGAIN}
+        )
+        self.assertTrue(self.workers[1].stdin_closed.is_set())
+        self.supervisor.handle_host_line(self._call(8))
+        self.assertEqual(len(self.workers), 3)
+        self.workers[2].wait_for_sent(lambda m: m.get("id") == 8)
+
     def test_a_reserved_failure_keeps_itself_off_the_host_wire(self) -> None:
         # A heartbeat whose write fails is the supervisor's own request: its failure
         # is observed by the reload that issued it and must never be answered to the
@@ -771,15 +790,18 @@ class _LateRecycleThreading:
         return threading.Thread(target=late, daemon=daemon, name=name)
 
 
-class _NoRecycleThreading:
-    """threading as mcp_supervisor sees it, where the recycle's thread cannot start."""
+class _RefusingThreading:
+    """threading as mcp_supervisor sees it, where the thread of that name cannot start."""
+
+    def __init__(self, refused: str) -> None:
+        self._refused = refused
 
     def __getattr__(self, name: str) -> object:
         return getattr(threading, name)
 
     def Thread(self, *, target, args=(), daemon=None, name=None) -> threading.Thread:  # noqa: N802
         thread = threading.Thread(target=target, args=args, daemon=daemon, name=name)
-        if name == "dayz-mcp-recycle":
+        if name == self._refused:
 
             def refuse() -> None:
                 raise RuntimeError("can't start new thread")
@@ -1072,6 +1094,24 @@ class IdleRetirementTest(SupervisorTestBase):
         self.assertEqual(len(self.workers), 2)
         self.workers[1].wait_for_sent(lambda m: m.get("id") == 10)
 
+    def test_a_worker_that_no_thread_can_read_is_one_that_cannot_start(self) -> None:
+        # Short of memory, the system can allow the process and refuse the thread. That
+        # ended the supervisor, and with it the session's server.
+        import dayz_mcp.mcp_supervisor as module
+        from unittest.mock import patch
+
+        self.start()
+        self._handshake()
+        self.ahead_s += 60.0
+        self.assertTrue(self.supervisor.park_if_idle())
+        with patch.object(module, "threading", _RefusingThreading("dayz-mcp-pump-2")):
+            self.supervisor.handle_host_line(self._call(9))
+        self.assertEqual(result_text(self.host.wait_for(lambda m: m.get("id") == 9))["error"], "worker_died")
+        self.assertTrue(self.workers[1].stdin_closed.is_set())
+        self.supervisor.handle_host_line(self._call(10))
+        self.assertEqual(len(self.workers), 3)
+        self.workers[2].wait_for_sent(lambda m: m.get("id") == 10)
+
     def test_a_request_of_the_workers_keeps_it_until_the_host_answers(self) -> None:
         # Review F2 of #255: the answer has to reach the worker that asked.
         worker = self.start()
@@ -1168,9 +1208,13 @@ class IdleRetirementTest(SupervisorTestBase):
 
         worker = self.start()
         self._handshake()
-        with patch.object(module, "threading", _NoRecycleThreading()):
-            with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
-                self.supervisor.handle_host_line(reload_call(7))
+        with patch.object(module, "threading", _RefusingThreading("dayz-mcp-recycle")):
+            self.supervisor.handle_host_line(reload_call(7))
+        # The exception used to go on and end the supervisor.
+        self.assertEqual(
+            result_text(self.host.wait_for(lambda m: m.get("id") == 7)),
+            {"error": "worker_start_failed", "os_error": errno.EAGAIN},
+        )
         self.supervisor.handle_host_line(self._call(9))
         worker.wait_for_sent(lambda m: m.get("id") == 9)
         worker.answer(9, {"ok": True})
