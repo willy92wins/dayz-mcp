@@ -9951,10 +9951,12 @@ class ProcessLifecycle:
         Authorizes like close_run: the caller holds the lease and owns the
         RUNNING run. The window is the largest visible DayZ window of the
         run's client process. Right before the one SetForegroundWindow the
-        process identity and the window's pid are read again. Nothing
-        restores, raises or attaches input, and a minimized window is not
-        asked for. The foreground is then read for ``hold_s`` seconds,
-        outside the operation lock.
+        process identity and the window's pid are read again, and one empty
+        mouse event is sent when nobody has used the PC for at least
+        window_foreground.MIN_IDLE_FOR_EVENT_S: it moves nothing and presses
+        nothing. Nothing restores, raises or attaches input, and a minimized
+        window is not asked for. The foreground is then read for ``hold_s``
+        seconds, outside the operation lock.
         """
         if (
             isinstance(hold_s, bool)
@@ -10066,8 +10068,10 @@ class ProcessLifecycle:
                             "granted": None,
                             "held_s": 0.0,
                         }
-                    granted, last_error = window_foreground.set_foreground_with_last_error(
-                        hwnd, player.pid, windows=windows, fns=fns
+                    granted, last_error, idle_before = (
+                        window_foreground.set_foreground_with_last_error(
+                            hwnd, player.pid, windows=windows, fns=fns
+                        )
                     )
                     if granted is None:
                         return self._error("window_not_found", 404)
@@ -10088,27 +10092,28 @@ class ProcessLifecycle:
                         api = window_foreground.real_win32()
                     except Exception:
                         api = None
-                for key, read in (
-                    (
-                        "foreground_lock_timeout_ms",
-                        api.foreground_lock_timeout_ms if api is not None else None,
-                    ),
-                    ("input_idle_s", api.input_idle_s if api is not None else None),
-                ):
+
+                def read_or_none(read: Callable[[], object] | None) -> object:
                     if read is None:
-                        answer[key] = None
-                    else:
-                        try:
-                            answer[key] = read()
-                        except Exception:
-                            answer[key] = None
-                if api is None:
-                    answer["minimized"] = None
-                else:
+                        return None
                     try:
-                        answer["minimized"] = bool(api.is_iconic(hwnd))
+                        return read()
                     except Exception:
-                        answer["minimized"] = None
+                        return None
+
+                answer["foreground_lock_timeout_ms"] = read_or_none(
+                    api.foreground_lock_timeout_ms if api is not None else None
+                )
+                # The empty mouse event is our own input: report the idle time
+                # read before it, not one the event has just reset.
+                answer["input_idle_s"] = (
+                    idle_before
+                    if idle_before is not None
+                    else read_or_none(api.input_idle_s if api is not None else None)
+                )
+                answer["minimized"] = read_or_none(
+                    (lambda: bool(api.is_iconic(hwnd))) if api is not None else None
+                )
             return answer
         except Exception:
             # Same collection as close_run: abort before commit; after commit

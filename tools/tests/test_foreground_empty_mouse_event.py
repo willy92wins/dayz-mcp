@@ -1,0 +1,421 @@
+"""dayz_test_foreground sends one empty mouse event right before the ask (8b1c).
+
+On Windows 11 SPI_GETFOREGROUNDLOCKTIMEOUT reads 2147483647 ms, so the foreground
+lock time-out never lets the background daemon take the foreground and the verb
+answered denied every time. Measured in the game: one SendInput mouse event with
+every field at zero right before SetForegroundWindow makes the calling process the
+one that received the last input event, another case Microsoft documents, and the
+window came to the front at the first try.
+
+Contract pinned here, through the real foreground_run path with a fake Win32 layer:
+- the empty mouse event is sent once, right before the single ask, and only when
+  the input_idle_s read first is at least window_foreground.MIN_IDLE_FOR_EVENT_S (10 s);
+- a shorter idle time, an idle read that fails, or a layer without that read or
+  without the event sends no event and asks once, as before;
+- an event that answers 0 or raises changes nothing: one ask, same answer;
+- a window of another pid, a minimized window and a window that is gone are not
+  asked for, so no event is sent;
+- a denied answer after the event reports the idle time read before it, not one
+  that the tool's own event reset;
+- on Windows bind_real_win32 binds SendInput with its argument types, the INPUT
+  structure is 40 bytes in 64 bits and 28 in 32, and the event it passes has type
+  0 and every field at zero.
+
+The module builds its own lifecycle and fake desktop from the shared helper
+modules: the suite does not let one test module import another (test_suite_structure).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import dataclasses
+import sys
+import unittest
+from ctypes import wintypes
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Callable
+from unittest import mock
+
+from dayz_mcp import window_close, window_foreground
+from dayz_mcp.process_lifecycle import ProcessLifecycle, RunManifestStore, RunRecord
+from dayz_mcp.runtime_state import RuntimePaths
+from dayz_mcp.session_coordination import SessionCoordinator
+from tests.process_lifecycle_helpers import (
+    IDENTITY_A,
+    AuditSink,
+    FakeGuard,
+    FakeLauncher,
+    process,
+    snapshot,
+)
+from tests.steam_helpers import FakeSteamGate
+from tests._tiers import slow_test
+
+RUN_ID = "run-front"
+OTHER = 7
+CLIENT_WINDOW = 420
+# sizeof(INPUT) of this process: DWORD type, padding and MOUSEINPUT.
+INPUT_SIZE = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+
+
+class _Desktop:
+    """Top-level windows, the foreground window and every call the verb makes on the layer, in order."""
+
+    def __init__(self) -> None:
+        self.windows = {
+            410: {"pid": 41, "cls": "DayZ", "area": 99999, "iconic": False},
+            CLIENT_WINDOW: {"pid": 42, "cls": "DayZ", "area": 5000, "iconic": False},
+            421: {"pid": 42, "cls": "ConsoleWindowClass", "area": 9000, "iconic": False},
+        }
+        self.front = OTHER
+        self.grant = True
+        self.shows = True
+        # Idle times the layer answers in turn; self.idle once they run out.
+        self.idles: list[float] = []
+        self.idle = 3545.0
+        self.idle_fails = False
+        # What the empty mouse event answers; false is SendInput's 0.
+        self.sends = True
+        self.send_fails = False
+        # A pid the window passes to between the listing and the ask.
+        self.passes_to: int | None = None
+        self.calls: list[str] = []
+        self.asks: list[int] = []
+
+    def window_fns(self) -> window_close.Win32WindowFns:
+        def enum_windows(callback) -> bool:
+            for hwnd in list(self.windows):
+                if not callback(hwnd):
+                    return False
+            return True
+
+        def post_message(*_args) -> bool:
+            raise AssertionError("the verb posted a window message")
+
+        return window_close.Win32WindowFns(
+            enum_windows=enum_windows,
+            window_pid=lambda hwnd: int(self.windows.get(hwnd, {}).get("pid", 0)),
+            is_visible=lambda hwnd: hwnd in self.windows,
+            post_message=post_message,
+        )
+
+    def foreground_fns(
+        self, *, with_read: bool = True, with_event: bool = True
+    ) -> window_foreground.Win32ForegroundFns:
+        def is_iconic(hwnd: int) -> bool:
+            self.calls.append("iconic")
+            if self.passes_to is not None:
+                self.windows[hwnd]["pid"] = self.passes_to
+            return bool(self.windows[hwnd]["iconic"])
+
+        def set_foreground(hwnd: int) -> bool:
+            self.calls.append("ask")
+            self.asks.append(hwnd)
+            if self.shows:
+                self.front = hwnd
+            return self.grant
+
+        def foreground() -> int:
+            self.calls.append("front")
+            return self.front
+
+        def input_idle_s() -> float:
+            self.calls.append("idle")
+            if self.idle_fails:
+                raise OSError("GetLastInputInfo failed")
+            if self.idles:
+                return self.idles.pop(0)
+            return self.idle
+
+        def send_input() -> bool:
+            self.calls.append("send")
+            if self.send_fails:
+                raise OSError("SendInput failed")
+            return self.sends
+
+        base = window_foreground.Win32ForegroundFns(
+            class_name=lambda hwnd: str(self.windows[hwnd]["cls"]),
+            area=lambda hwnd: int(self.windows[hwnd]["area"]),
+            is_iconic=is_iconic,
+            set_foreground=set_foreground,
+            foreground=foreground,
+        )
+        return dataclasses.replace(
+            base,
+            input_idle_s=input_idle_s if with_read else None,
+            send_input=send_input if with_event else None,
+        )
+
+
+class EmptyMouseEventTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        game = root / "DayZ"
+        game.mkdir()
+        for name in ("DayZDiag_x64.exe", "DayZ_BE.exe", "DayZ_x64.exe", "DayZServer_x64.exe"):
+            (game / name).write_bytes(b"")
+        paths = RuntimePaths(root / "runtime", root / "runtime" / "audit", root / "runtime" / "coordination.json",
+                             root / "runtime" / "runs.json")
+        audit = AuditSink()
+        self.coordinator = SessionCoordinator(token_fn=lambda: "token-A", id_fn=lambda: "lease-A", audit=audit)
+        status, acquired = self.coordinator.acquire(IDENTITY_A, "lifecycle")
+        self.assertEqual(status, 200)
+        self.token = acquired["lease_token"]
+        store = RunManifestStore(paths)
+        guard = FakeGuard()
+        self.lifecycle = ProcessLifecycle(
+            steam_gate=FakeSteamGate(),
+            coordinator=self.coordinator,
+            manifest=store,
+            audit=audit,
+            guard=guard,
+            retail_probe=lambda: {"known": True, "processes": []},
+            diag_probe=lambda: {"known": True, "processes": []},
+            game_path=game,
+            launcher=FakeLauncher(),
+            id_fn=lambda: "run-1",
+        )
+        self.desktop = _Desktop()
+        self.lifecycle.window_fns = self.desktop.window_fns()
+        self.lifecycle.foreground_fns = self.desktop.foreground_fns()
+        records = (process(41, role="server"), process(42))
+        for record in records:
+            guard.snapshots[record.pid] = snapshot(record)
+        store.add(RunRecord(RUN_ID, "A", "lease-A", "RUNNING", "same", "@SameMod", "profiles", "mission",
+                            list(records)))
+
+    def foreground(self, hold_s: float = 0.0) -> dict[str, object]:
+        return self.lifecycle.foreground_run(IDENTITY_A, self.token, RUN_ID, hold_s)
+
+    def deny(self) -> None:
+        self.desktop.grant = False
+        self.desktop.shows = False
+
+    def test_the_event_goes_right_before_the_ask_once_the_pc_has_been_idle_10_s(self) -> None:
+        self.assertEqual(window_foreground.MIN_IDLE_FOR_EVENT_S, 10.0)
+        result = self.foreground()
+        self.assertEqual(result, {"run_id": RUN_ID, "state": "foreground", "granted": True, "held_s": 0.0})
+        self.assertEqual(self.desktop.calls, ["iconic", "idle", "send", "ask", "front"])
+        self.assertEqual(self.desktop.asks, [CLIENT_WINDOW])
+
+    def test_exactly_10_s_of_idle_still_sends_the_event(self) -> None:
+        self.desktop.idle = window_foreground.MIN_IDLE_FOR_EVENT_S
+        self.foreground()
+        self.assertEqual(self.desktop.calls, ["iconic", "idle", "send", "ask", "front"])
+
+    def test_a_person_at_the_pc_keeps_the_event_away(self) -> None:
+        for idle in (3.0, window_foreground.MIN_IDLE_FOR_EVENT_S - 0.001):
+            with self.subTest(idle=idle):
+                self.desktop = _Desktop()
+                self.desktop.idle = idle
+                self.lifecycle.window_fns = self.desktop.window_fns()
+                self.lifecycle.foreground_fns = self.desktop.foreground_fns()
+                result = self.foreground()
+                self.assertEqual(result["state"], "foreground")
+                self.assertEqual(self.desktop.calls, ["iconic", "idle", "ask", "front"])
+                self.assertEqual(self.desktop.asks, [CLIENT_WINDOW])
+
+    def test_an_idle_time_that_cannot_be_read_asks_without_the_event(self) -> None:
+        self.desktop.idle_fails = True
+        result = self.foreground()
+        self.assertEqual(result, {"run_id": RUN_ID, "state": "foreground", "granted": True, "held_s": 0.0})
+        self.assertEqual(self.desktop.calls, ["iconic", "idle", "ask", "front"])
+        self.assertEqual(self.desktop.asks, [CLIENT_WINDOW])
+
+    @slow_test
+    def test_denied_without_a_readable_idle_time_is_the_same_as_before(self) -> None:
+        self.desktop.idle_fails = True
+        self.deny()
+        self.assertEqual(
+            self.foreground(),
+            {
+                "run_id": RUN_ID,
+                "state": "denied",
+                "granted": False,
+                "held_s": 0.0,
+                "last_error": None,
+                "foreground_lock_timeout_ms": None,
+                "input_idle_s": None,
+                "minimized": False,
+            },
+        )
+        self.assertEqual(self.desktop.calls.count("send"), 0)
+        self.assertEqual(self.desktop.asks, [CLIENT_WINDOW])
+
+    def test_a_layer_without_the_read_or_without_the_event_is_as_before(self) -> None:
+        for label, read, event, calls in (
+            ("no idle read", False, True, ["iconic", "ask", "front"]),
+            ("no event", True, False, ["iconic", "ask", "front"]),
+        ):
+            with self.subTest(layer=label):
+                self.desktop = _Desktop()
+                self.lifecycle.window_fns = self.desktop.window_fns()
+                self.lifecycle.foreground_fns = self.desktop.foreground_fns(
+                    with_read=read, with_event=event
+                )
+                result = self.foreground()
+                self.assertEqual(
+                    result, {"run_id": RUN_ID, "state": "foreground", "granted": True, "held_s": 0.0}
+                )
+                self.assertEqual(self.desktop.calls, calls)
+                self.assertEqual(self.desktop.asks, [CLIENT_WINDOW])
+
+    def test_an_event_that_answers_zero_or_raises_changes_nothing(self) -> None:
+        for label, fails, answer, calls in (
+            ("zero", False, False, ["iconic", "idle", "send", "ask", "front"]),
+            ("raises", True, True, ["iconic", "idle", "send", "ask", "front"]),
+        ):
+            with self.subTest(event=label):
+                self.desktop = _Desktop()
+                self.desktop.send_fails = fails
+                self.desktop.sends = answer
+                self.lifecycle.window_fns = self.desktop.window_fns()
+                self.lifecycle.foreground_fns = self.desktop.foreground_fns()
+                result = self.foreground()
+                self.assertEqual(
+                    result, {"run_id": RUN_ID, "state": "foreground", "granted": True, "held_s": 0.0}
+                )
+                self.assertEqual(self.desktop.calls, calls)
+                self.assertEqual(self.desktop.asks, [CLIENT_WINDOW])
+
+    @slow_test
+    def test_a_denied_answer_after_a_failed_event_is_the_same_as_before(self) -> None:
+        for label, fails, answer in (("zero", False, False), ("raises", True, True)):
+            with self.subTest(event=label):
+                self.desktop = _Desktop()
+                self.desktop.send_fails = fails
+                self.desktop.sends = answer
+                self.desktop.idles = [3545.0]
+                self.lifecycle.window_fns = self.desktop.window_fns()
+                self.lifecycle.foreground_fns = self.desktop.foreground_fns()
+                self.deny()
+                result = self.foreground()
+                self.assertEqual(
+                    result,
+                    {
+                        "run_id": RUN_ID,
+                        "state": "denied",
+                        "granted": False,
+                        "held_s": 0.0,
+                        "last_error": None,
+                        "foreground_lock_timeout_ms": None,
+                        "input_idle_s": 3545.0,
+                        "minimized": False,
+                    },
+                )
+                self.assertEqual(self.desktop.asks, [CLIENT_WINDOW])
+
+    def test_a_window_that_is_not_the_clients_gets_no_event(self) -> None:
+        self.desktop.passes_to = 43
+        result = self.foreground()
+        self.assertEqual((result.get("error"), result.get("_http_status")), ("window_not_found", 404))
+        self.assertEqual(self.desktop.calls, ["iconic"])
+        self.assertEqual(self.desktop.asks, [])
+
+    def test_a_minimized_window_gets_no_event(self) -> None:
+        self.desktop.windows[CLIENT_WINDOW]["iconic"] = True
+        result = self.foreground()
+        self.assertEqual(result, {"run_id": RUN_ID, "state": "minimized", "granted": None, "held_s": 0.0})
+        self.assertEqual(self.desktop.calls, ["iconic"])
+        self.assertEqual(self.desktop.asks, [])
+
+    def test_a_window_that_is_gone_gets_no_event(self) -> None:
+        del self.desktop.windows[CLIENT_WINDOW]
+        result = self.foreground()
+        self.assertEqual((result.get("error"), result.get("_http_status")), ("window_not_found", 404))
+        self.assertEqual(self.desktop.calls, [])
+        self.assertEqual(self.desktop.asks, [])
+
+    @slow_test
+    def test_a_denied_answer_carries_the_idle_time_read_before_the_event(self) -> None:
+        # The second read would see what our own event left: the answer must
+        # carry the person's idle time, read before the event.
+        self.desktop.idles = [3545.0, 0.4]
+        self.deny()
+        result = self.foreground()
+        self.assertEqual(
+            result,
+            {
+                "run_id": RUN_ID,
+                "state": "denied",
+                "granted": False,
+                "held_s": 0.0,
+                "last_error": None,
+                "foreground_lock_timeout_ms": None,
+                "input_idle_s": 3545.0,
+                "minimized": False,
+            },
+        )
+        self.assertEqual(self.desktop.calls.count("idle"), 1)
+        self.assertEqual(self.desktop.calls.count("send"), 1)
+        self.assertEqual(self.desktop.asks, [CLIENT_WINDOW])
+
+
+class _Function:
+    """A user32 function of the fake DLL: callable, and argtypes and restype can be set on it."""
+
+    def __init__(self, body: Callable[..., int] | None = None) -> None:
+        self.body = body
+
+    def __call__(self, *args: object) -> int:
+        return 0 if self.body is None else self.body(*args)
+
+
+class _FakeUser32:
+    """user32 with SendInput as given; every other function returns 0."""
+
+    def __init__(self, send: Callable[..., int]) -> None:
+        self.SendInput = _Function(send)
+
+    def __getattr__(self, name: str) -> _Function:
+        function = _Function()
+        setattr(self, name, function)
+        return function
+
+
+@unittest.skipUnless(sys.platform == "win32", "binds user32")
+class RealBindingTest(unittest.TestCase):
+    def test_the_input_structure_is_40_bytes_in_64_bits_and_28_in_32(self) -> None:
+        pointer_bytes = ctypes.sizeof(ctypes.c_void_p)
+        expected = 40 if pointer_bytes == 8 else 28
+        self.assertEqual(ctypes.sizeof(window_foreground._Input), expected)
+
+    def test_send_input_is_bound_and_passes_type_0_with_every_field_at_zero(self) -> None:
+        sent: list[tuple[int, bytes, int]] = []
+
+        def send(count: int, events: Any, size: int) -> int:
+            sent.append((count, ctypes.string_at(events, size), size))
+            return 1
+
+        fake = _FakeUser32(send)
+        with mock.patch.object(ctypes, "WinDLL", lambda *args, **kwargs: fake):
+            bound = window_foreground.bind_real_win32()
+        self.assertEqual(
+            (fake.SendInput.argtypes, fake.SendInput.restype),
+            (
+                [wintypes.UINT, ctypes.POINTER(window_foreground._Input), ctypes.c_int],
+                wintypes.UINT,
+            ),
+        )
+        self.assertIsNotNone(bound.send_input)
+        send_event = bound.send_input
+        if send_event is None:
+            self.fail("bind_real_win32 bound no send_input")
+        self.assertIs(send_event(), True)
+        self.assertEqual(sent, [(1, bytes(INPUT_SIZE), INPUT_SIZE)])
+
+    def test_send_input_answering_zero_is_false(self) -> None:
+        fake = _FakeUser32(lambda count, events, size: 0)
+        with mock.patch.object(ctypes, "WinDLL", lambda *args, **kwargs: fake):
+            bound = window_foreground.bind_real_win32()
+        send_event = bound.send_input
+        if send_event is None:
+            self.fail("bind_real_win32 bound no send_input")
+        self.assertIs(send_event(), False)
+
+
+if __name__ == "__main__":
+    unittest.main()
