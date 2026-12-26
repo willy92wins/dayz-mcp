@@ -34,6 +34,7 @@ from dayz_mcp import (
     box_reservation,
     camera_path,
     daemon_credential,
+    game_json,
     loadout,
     loot_los_cone,
     mod_adapters,
@@ -10470,12 +10471,39 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def _read_json(self) -> dict | None:
+        text = self._read_json_text()
+        if text is None:
+            return None
+        return self._json_object(text)
+
+    def _read_reply_json(self) -> game_json.ReplyRead | None:
+        """POST /result reads with game_json after the same framing as _read_json."""
+        text = self._read_json_text()
+        if text is None:
+            return None
+        return game_json.read_reply(text)
+
+    def _json_object(self, text: str) -> dict | None:
+        try:
+            body = json.loads(text or "{}")
+        except json.JSONDecodeError:
+            self._reject_unread_body(400, "bad_json")
+            return None
+
+        if not isinstance(body, dict):
+            self._reject_unread_body(400, "bad_json_type")
+            return None
+
+        return body
+
+    def _read_json_text(self) -> str | None:
+        """The body as UTF-8 text, or None after answering a framing fault."""
         if self._header_parse_incomplete():
             # handle_one_request already forced the close. A defective
             # header block keeps the 626aad2 reading and its answers
             # (first Content-Length, 413 before 400), never the keep-alive
             # framing rules (F12).
-            return self._read_json_legacy()
+            return self._read_json_legacy_text()
         length = self._unambiguous_body_length()
         if length is None:
             # Do not read a default of 0. That marked chunked and
@@ -10500,25 +10528,13 @@ class Handler(BaseHTTPRequestHandler):
             self._body_fully_consumed = True
 
         try:
-            text = raw.decode("utf-8")
+            return raw.decode("utf-8")
         except UnicodeDecodeError:
             self._reject_unread_body(400, "bad_json")
             return None
 
-        try:
-            body = json.loads(text or "{}")
-        except json.JSONDecodeError:
-            self._reject_unread_body(400, "bad_json")
-            return None
-
-        if not isinstance(body, dict):
-            self._reject_unread_body(400, "bad_json_type")
-            return None
-
-        return body
-
-    def _read_json_legacy(self) -> dict | None:
-        """The 626aad2 body read, answer for answer; every reply closes."""
+    def _read_json_legacy_text(self) -> str | None:
+        """The 626aad2 body read up to its text; every reply closes."""
         self._force_close = True
         raw_length = self.headers.get("Content-Length", "0")
         try:
@@ -10539,22 +10555,10 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
         try:
-            text = raw.decode("utf-8")
+            return raw.decode("utf-8")
         except UnicodeDecodeError:
             self._reject_unread_body(400, "bad_json")
             return None
-
-        try:
-            body = json.loads(text or "{}")
-        except json.JSONDecodeError:
-            self._reject_unread_body(400, "bad_json")
-            return None
-
-        if not isinstance(body, dict):
-            self._reject_unread_body(400, "bad_json_type")
-            return None
-
-        return body
 
     def _reject_unread_body(self, code: int, error: str) -> None:
         """Close. The body is missing, short, or not the JSON object we asked for."""
@@ -11780,8 +11784,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"commands": commands})
 
     def _handle_result(self, qs: dict[str, list[str]] | None = None) -> None:
-        body = self._read_json()
-        if body is None:
+        reply = self._read_reply_json()
+        if reply is None:
             return
 
         inst_raw = ""
@@ -11790,19 +11794,50 @@ class Handler(BaseHTTPRequestHandler):
             inst_raw = qs.get("inst", [""])[0]
             retry = qs.get("retry", [""])[0] == "1"
         instance = inst_raw if inst_raw else None
+
+        refused = not reply.read
+        if refused:
+            if reply.command_id is None:
+                self._reject_unread_body(400, "bad_json")
+                return
+            # The game answered; finish its command at once (200) so the addon
+            # does not post the same unreadable reply again.
+            body: dict = {
+                "id": reply.command_id,
+                "ok": 0,
+                "error": "reply_not_json",
+                "detail": reply.detail(),
+            }
+        else:
+            if not isinstance(reply.body, dict):
+                self._reject_unread_body(400, "bad_json_type")
+                return
+            body = reply.body
+            if reply.non_finite_values:
+                body["non_finite_fields"] = list(reply.non_finite_fields)
+
         status, payload = self.state.store_result(
             body, instance=instance, retry=retry
         )
+        if status == 200 or refused:
+            if refused:
+                line = (
+                    f"RESULT id={reply.command_id} reply_not_json=1 "
+                    f"non_finite={reply.non_finite_values}"
+                )
+            else:
+                line = f"RESULT id={payload['id']} ok={payload.get('ok_value')}"
+                if reply.non_finite_values:
+                    line += f" non_finite={reply.non_finite_values}"
+            if retry:
+                line += " retry=1"
+            if payload.get("duplicate"):
+                line += " duplicate=1"
+            self._log(line)
         if status != 200:
             self._json(status, payload)
             return
 
-        line = f"RESULT id={payload['id']} ok={payload.get('ok_value')}"
-        if retry:
-            line += " retry=1"
-        if payload.get("duplicate"):
-            line += " duplicate=1"
-        self._log(line)
         response: dict[str, object] = {"ok": True}
         if payload.get("discarded"):
             response["discarded"] = True
