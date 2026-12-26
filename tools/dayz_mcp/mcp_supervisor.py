@@ -216,9 +216,12 @@ def terminate_tree(process: WorkerProcess, *, log: Callable[[str], None]) -> Non
     pid = process.pid
     if sys.platform == "win32":
         try:
+            # Its output goes nowhere rather than to pipes: reading those takes threads,
+            # and a worker may be ended because the system had no room for one.
             subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(pid)],
-                capture_output=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 check=False,
                 timeout=TERMINATE_TREE_TIMEOUT_S,
             )

@@ -358,6 +358,21 @@ class RetirementTest(SupervisorTestBase):
         self.assertEqual(killed, [9999])
         self.assertTrue(any("killing tree" in line for line in self.logs))
 
+    def test_a_worker_is_ended_when_the_system_refuses_every_thread(self) -> None:
+        # On Windows, reading what taskkill says took two threads. Refused, they ended
+        # the supervisor and left the worker running.
+        import dayz_mcp.mcp_supervisor as module
+        from unittest.mock import patch
+
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        refusal = RuntimeError("can't start new thread")
+        with patch.object(threading.Thread, "start", side_effect=refusal):
+            module.terminate_tree(process, log=self.logs.append)
+        process.wait(DEADLINE_S)
+        self.assertEqual(self.logs, [])
+
 def _broken_write(raw: bytes) -> None:
     raise OSError("pipe broken")
 
