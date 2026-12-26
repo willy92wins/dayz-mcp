@@ -12,7 +12,7 @@ below is the development install. To remove dayz-mcp from the PC, see
 
 - Windows, with DayZ, DayZ Tools and DayZ Server installed from Steam (the server talks to
   `DayZDiag_x64`; a run loads the vanilla missions of DayZ Server, a free tool in the Steam library)
-- DayZ 1.30 (1.30.164289)
+- DayZ 1.30 (1.30.164484)
 - Python **3.11 or newer**
 - **Claude Code or Codex** installed as a native Windows executable — either
   one is enough, or both. The installed wheel path (`dayz-mcp setup`) registers
