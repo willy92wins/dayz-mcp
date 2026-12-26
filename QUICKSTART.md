@@ -90,6 +90,9 @@ state.
 **5 — Start the game and check it.** Call `list_projects` to see the policy's
 projects (`MyFirstMod` on a fresh install), then `dayz_test_run` with one of them and
 `mode="all"`. The game opens on the person's screen, so ask before the first start.
+The first game on a PC can also bring up a Windows question about letting
+`DayZDiag_x64.exe` use the network: the person answers it, because until then that
+window keeps DayZ from coming to the front and captures can be black.
 With another DayZ open the call refuses at once: `retail_quarantine` for a retail
 DayZ, `takeover_required` for another session's run (or `run_protected` when no
 session owns it). `on_busy="queue"` waits in the shared queue for the box to be free
