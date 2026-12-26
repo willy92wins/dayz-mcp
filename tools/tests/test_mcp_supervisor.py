@@ -5,6 +5,7 @@ import math
 import queue
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -2089,8 +2090,9 @@ _MODERN_WORKER_PROGRAM = textwrap.dedent(
     app = FastMCP("worker")
 
     @app.tool()
-    async def who(ctx: Context, takes_s: float = 0.0) -> dict:
-        await anyio.sleep(takes_s)
+    async def who(ctx: Context, until: str = "") -> dict:
+        while until and not os.path.exists(until):
+            await anyio.sleep(0.02)
         return {"pid": os.getpid(), "client": ctx.session.client_params.clientInfo.name}
 
     @app.tool(name=LEASE_LOCAL_TOOL)
@@ -2139,7 +2141,10 @@ class ModernWorkerProcessTest(unittest.TestCase):
             spawn=spawn,
             out_stream=host,
             log=lambda _line: None,
-            monotonic=lambda: time.monotonic() + ahead[0],
+            # Whole 1/1024 s: see IdleRetirementTest._clock.
+            monotonic=lambda: math.floor(time.monotonic() * 1024) / 1024 + ahead[0],
+            drain_timeout_s=60.0,
+            stdin_close_grace_s=60.0,
             replay_timeout_s=60.0,
             lease_status_timeout_s=30.0,
             idle_timeout_s=300.0,
@@ -2166,12 +2171,18 @@ class ModernWorkerProcessTest(unittest.TestCase):
 
         second = who(4)
         # A call that is still running holds both: the retirement, and then the reload.
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        finish = Path(folder.name) / "finish"
         supervisor.handle_host_line(
-            _modern(5, "tools/call", name="who", arguments={"takes_s": 1.0})
+            _modern(5, "tools/call", name="who", arguments={"until": str(finish)})
         )
         ahead[0] += 300.0
         self.assertFalse(supervisor.park_if_idle())
         supervisor.handle_host_line(_reload(6, _MODERN_META))
+        time.sleep(1.0)  # a reload that did not wait would have let go of the worker by now
+        self.assertFalse(spawned[1].stdin.closed)
+        finish.touch()
         self.assertEqual(result_text(answer(5)), second)
         reloaded = answer(6)
         self.assertEqual(result_text(reloaded)["status"], "recycled")
