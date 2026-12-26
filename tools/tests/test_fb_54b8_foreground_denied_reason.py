@@ -12,7 +12,8 @@ Contract pinned here, through the real foreground_run path with a fake Win32 lay
   (a GetForegroundWindow call in between would overwrite the thread's last error);
 - a denied answer adds last_error, foreground_lock_timeout_ms, input_idle_s and minimized (IsIconic on the window);
   a read that fails, or that the layer does not have, gives None and the answer still comes;
-- a foreground or lost answer is unchanged, and the lock and idle reads are not made on it;
+- a foreground or lost answer is unchanged, and the lock and idle reads are not made on it; a layer that also has
+  the empty mouse event reads input_idle_s before the ask (test_foreground_empty_mouse_event);
 - bind_real_win32 binds the three reads on Windows, and its ask clears the thread's last error right before
   SetForegroundWindow, so 0 means the call left no code (with use_last_error=True a refusal that sets nothing would
   read what an earlier call of the thread left);

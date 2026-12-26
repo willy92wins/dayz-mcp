@@ -9951,10 +9951,12 @@ class ProcessLifecycle:
         Authorizes like close_run: the caller holds the lease and owns the
         RUNNING run. The window is the largest visible DayZ window of the
         run's client process. Right before the one SetForegroundWindow the
-        process identity and the window's pid are read again. Nothing
-        restores, raises or attaches input, and a minimized window is not
-        asked for. The foreground is then read for ``hold_s`` seconds,
-        outside the operation lock.
+        process identity and the window's pid are read again, and one empty
+        mouse event is sent when nobody has used the PC for at least
+        window_foreground.MIN_IDLE_FOR_EVENT_S: it moves nothing and presses
+        nothing. Nothing restores, raises or attaches input, and a minimized
+        window is not asked for. The foreground is then read for ``hold_s``
+        seconds, outside the operation lock.
         """
         if (
             isinstance(hold_s, bool)

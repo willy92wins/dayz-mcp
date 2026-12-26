@@ -14,6 +14,7 @@ import time
 import unittest
 import uuid
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from dayz_mcp import core, loopback, server
 from dayz_mcp.accredited_daemon_transport import AccreditedTransportError
@@ -354,6 +355,102 @@ class BrokerBindingAbandonTest(unittest.IsolatedAsyncioTestCase):
             runtime._call("POST", "/enqueue", {}, None, 1.0)
 
     @slow_test
+    async def test_an_await_whose_socket_uses_up_its_time_is_a_timeout(self) -> None:
+        fixture = self._open()
+        fixture.bind(INST_SERVER, "server", PID_SERVER)
+        command_id = await fixture.runtime.enqueue_bridge(
+            "player_heal", {"full": True, "uid": "76561198000000001"}, "server", 5.0
+        )
+        silent = threading.Event()
+
+        def no_answer(_handler: object, _qs: object, _holder: object = None) -> None:
+            silent.wait(timeout=10)
+
+        # The clock of the client moves in steps of 1 s, so it still says that time is left
+        # when the socket gives up.
+        begin = time.monotonic()
+        fixture.runtime._time_fn = lambda: begin + float(int(time.monotonic() - begin))
+        with patch.object(loopback.Handler, "_handle_await", no_answer):
+            try:
+                with self.assertRaises(ToolError) as timed:
+                    await fixture.runtime.await_enqueued("player_heal", command_id, "server", 0.2)
+            finally:
+                silent.set()
+        self.assertIn("timeout waiting", str(timed.exception))
+        self.assertEqual(fixture.state._bound_queues[INST_SERVER], [])
+
+    def test_only_time_that_ran_out_is_the_timeout_of_an_await(self) -> None:
+        runtime = self._open().runtime
+        request_once = runtime._request_once
+        ensure_daemon = runtime._ensure_daemon
+        await_query = {"id": "1", "remove": "1"}
+
+        def ran_out_of_time() -> AccreditedTransportError:
+            return AccreditedTransportError(
+                "daemon_transport_failure", request_stage="post_request", http_bytes_sent=1
+            )
+
+        def no_answer(*_args: object, **_kwargs: object) -> tuple[int, dict[str, object]]:
+            raise ran_out_of_time() from TimeoutError("timed out")
+
+        with self.subTest("the first /await gets no answer in its time"):
+            runtime._request_once = no_answer
+            with self.assertRaises(server._CallBudgetExpired):
+                runtime._call("GET", "/await", None, await_query, 5.0)
+
+        with self.subTest("the retry of /await gets no answer in its time"):
+            attempts: list[int] = []
+
+            def fails_before_sending_then_no_answer(*_args: object, **_kwargs: object) -> None:
+                attempts.append(1)
+                if len(attempts) == 1:
+                    raise AccreditedTransportError(
+                        "daemon_unreachable", request_stage="pre_request", http_bytes_sent=0
+                    )
+                raise ran_out_of_time() from TimeoutError("timed out")
+
+            runtime._request_once = fails_before_sending_then_no_answer
+            runtime._ensure_daemon = lambda _deadline=None: True
+            with self.assertRaises(server._CallBudgetExpired):
+                runtime._call("GET", "/await", None, await_query, 5.0)
+            self.assertEqual(len(attempts), 2)
+
+        def provider(*, path: str, **_kwargs: object) -> tuple[int, bytes]:
+            # The request never goes out; the /status of the probe does and gets no answer.
+            if path == "/status":
+                raise ran_out_of_time() from TimeoutError("timed out")
+            raise AccreditedTransportError(
+                "daemon_unreachable", request_stage="pre_request", http_bytes_sent=0
+            )
+
+        with self.subTest("the probe's /status gets no answer in its time"):
+            runtime._request_once = request_once
+            runtime._ensure_daemon = ensure_daemon
+            runtime._credential_provider = SimpleNamespace(request_with_refresh=provider)
+            with self.assertRaises(server._CallBudgetExpired):
+                runtime._call("GET", "/await", None, await_query, 5.0)
+
+        with self.subTest("and an /enqueue over that probe is still an ambiguous answer"):
+            with self.assertRaises(ToolError) as refused:
+                runtime._call("POST", "/enqueue", {}, None, 5.0)
+            self.assertEqual(str(refused.exception), "daemon_response_ambiguous")
+
+        with self.subTest("an /await whose connection breaks is an ambiguous answer"):
+            def reset(*_args: object, **_kwargs: object) -> None:
+                raise ran_out_of_time() from ConnectionResetError("reset")
+
+            runtime._request_once = reset
+            with self.assertRaises(ToolError) as broken:
+                runtime._call("GET", "/await", None, await_query, 5.0)
+            self.assertEqual(str(broken.exception), "daemon_response_ambiguous")
+
+        with self.subTest("an /enqueue without an answer in its time is an ambiguous answer"):
+            runtime._request_once = no_answer
+            with self.assertRaises(ToolError) as unanswered:
+                runtime._call("POST", "/enqueue", {}, None, 5.0)
+            self.assertEqual(str(unanswered.exception), "daemon_response_ambiguous")
+
+    @slow_test
     async def test_cancel_while_enqueue_in_flight(self) -> None:
         fixture = self._open()
         fixture.bind(INST_SERVER, "server", PID_SERVER)
@@ -450,8 +547,10 @@ class BrokerBindingAbandonTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.reap_expired_commands(), 0)
         separate = self._open()
         separate.bind(INST_SERVER, "server", PID_SERVER)
+        # 2 s were not enough for the enqueue on a very busy machine. It ends when
+        # it is answered, so more time costs nothing.
         command_id = await separate.runtime.enqueue_bridge(
-            "player_heal", {"full": True, "uid": "76561198000000001"}, "server", 2.0
+            "player_heal", {"full": True, "uid": "76561198000000001"}, "server", 30.0
         )
         with self.assertRaises(ToolError) as waited:
             await separate.runtime.await_enqueued(

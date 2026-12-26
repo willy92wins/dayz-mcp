@@ -839,6 +839,12 @@ LIVENESS_STATUS_TIMEOUT_S = 1.0
 # just renewed share it, so a burst does not fsync once per call.
 _CARRIER_REFRESH_S = 5.0
 POLL_INTERVAL_S = 0.05
+# player_teleport: the longest climb measured lasts 2.3 s (DayZ 1.30.164484), so
+# ask again for up to this long after the first refusal; the whole call never
+# outlasts timeout_s.
+PLAYER_CLIMB_RETRY_WINDOW_S = 3.0
+# A quarter second between asks: a climb of 0.72 m lasts 1.1 s.
+PLAYER_CLIMB_RETRY_DELAY_S = 0.25
 # Do not long-poll in the last stretch of the caller's budget. wait_ms is
 # chosen on the worker thread from that deadline at the instant the request
 # is about to be sent, so time already queued on the default executor is
@@ -1945,6 +1951,26 @@ class Runtime:
 
 class _CallBudgetExpired(Exception):
     """``ClientRuntime._call`` had no time left to start this HTTP hop."""
+
+
+class _ProbeOutOfTime(ToolError):
+    """The /status of a daemon probe was sent and got no answer in its time.
+
+    It reads ``daemon_response_ambiguous``, like any other answer that is
+    lost. Only /await tells it apart: there it is the timeout of the call.
+    """
+
+
+def _socket_ran_out_of_time(error: AccreditedTransportError) -> bool:
+    """Whether the socket of this request waited for all the time it had.
+
+    A request gives its socket what is left until the deadline, so after that
+    wait nothing is left, whatever the clock says. The clock can say that a
+    few ms are left: a wait may end a little early, and on Windows the clock
+    of Python 3.11 and 3.12 moves in steps of 15.6 ms.
+    """
+
+    return isinstance(error.__cause__, TimeoutError)
 
 
 def _status_confirms_lease(status: object, lease_id: object) -> bool:
@@ -3240,6 +3266,8 @@ class ClientRuntime:
                 and error.http_bytes_sent == 0
             ):
                 return False
+            if _socket_ran_out_of_time(error):
+                raise _ProbeOutOfTime("daemon_response_ambiguous") from None
             raise ToolError("daemon_response_ambiguous") from None
         except daemon_credential.CredentialRefreshError as error:
             raise ToolError(daemon_credential.public_refresh_error(error)) from None
@@ -3410,13 +3438,16 @@ class ClientRuntime:
                 raise ToolError("daemon_unavailable")
             return remaining
 
-        def raise_ambiguous() -> None:
+        def raise_ambiguous(error: AccreditedTransportError) -> None:
             # The sealed transport turns a socket that dies after the request
             # into an ambiguous failure. Once this /await's own deadline is
             # already spent, that failure is the caller's timeout and the
             # tool_timeout cleanup must run. A real transport error while
             # budget remains stays ambiguous.
-            if path == "/await" and call_deadline - self._time_fn() <= 0.0:
+            if path == "/await" and (
+                _socket_ran_out_of_time(error)
+                or call_deadline - self._time_fn() <= 0.0
+            ):
                 raise _CallBudgetExpired()
             raise ToolError("daemon_response_ambiguous")
 
@@ -3434,12 +3465,17 @@ class ClientRuntime:
                 and error.http_bytes_sent == 0
             )
             if not retryable:
-                raise_ambiguous()
+                raise_ambiguous(error)
             try:
                 daemon_ready = self._ensure_daemon(call_deadline)
             except (ConnectionError, OSError):
                 # A deadline that expires inside the discovery probe raises a bare
                 # TimeoutError there; it is the same expired budget as above.
+                daemon_ready = False
+            except _ProbeOutOfTime:
+                # And so it is when it expires once the probe sent its /status.
+                if path != "/await":
+                    raise
                 daemon_ready = False
             if not daemon_ready:
                 if path == "/await":
@@ -3467,7 +3503,7 @@ class ClientRuntime:
                     and retry_error.http_bytes_sent == 0
                 )
                 if not retry_safe:
-                    raise_ambiguous()
+                    raise_ambiguous(retry_error)
                 if path == "/await":
                     raise _CallBudgetExpired() from None
                 raise ToolError("daemon_unavailable") from None
@@ -8283,7 +8319,6 @@ async def execute_wait_for_box(
             await sleeper(min(poll, remaining))
     except BaseException:
         with anyio.CancelScope(shield=True):
-            started = time.monotonic()
             with anyio.move_on_after(5):
                 if join_task is not None and (
                     ticket is None or join_task.done()
@@ -8319,12 +8354,11 @@ async def execute_wait_for_box(
             # this wait has not seen; otherwise there is nothing of its own
             # to sweep.
             if ticket is not None or unseen:
-                leftover = 5.0 - (time.monotonic() - started)
-                with anyio.move_on_after(leftover if leftover > 0.0 else 0.05):
-                    try:
-                        await client.session_box_status(done=True, ticket=ticket)
-                    except Exception:
-                        pass
+                # In its own time, not in what that request left of its 5 s:
+                # one that never ends leaves none, and a turn that stays
+                # behind holds up everybody else until it expires. With a
+                # daemon that answers nothing, both waits end in 10 s.
+                await _release_box_wait_ticket(client, ticket)
             if join_task is not None and not join_task.done():
                 join_task.cancel()
         raise
@@ -10231,8 +10265,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     @app.tool(
         description=(
             f"{LEASE_TOOL_LINE} For the session that owns the run. Asks "
-            "Windows once, with SetForegroundWindow and nothing else, to bring "
-            "the window of the run's own DayZ client to the front, then reads "
+            "Windows once to bring the window of the run's own DayZ client to "
+            "the front (SetForegroundWindow), then reads "
             f"the foreground window every {window_foreground.SAMPLE_INTERVAL_S:g} s, "
             "later when the thread wakes late, until a read made hold_s seconds "
             f"(0 to {window_foreground.MAX_HOLD_S:g}) or more after the first that "
@@ -10241,15 +10275,23 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "not come to the front. held_s is the time from the first to the last "
             "read that showed the window; a change between two reads is not seen. "
             "granted is what SetForegroundWindow returned. "
+            "Right before the call, and only when nobody has touched the PC for "
+            f"at least {window_foreground.MIN_IDLE_FOR_EVENT_S:g} s, it sends one "
+            "empty mouse event (SendInput, every field zero: it does not move "
+            "the pointer or press anything), another case in which Windows "
+            "grants the call; with less idle time, or when the idle time "
+            "cannot be read, it asks without the event. "
             "Windows refuses the call while another application holds the "
             "front under the foreground lock, or after recent input from a "
             "person. A denied answer adds last_error (GetLastError after "
             "the call), foreground_lock_timeout_ms (the foreground lock "
             "time-out), input_idle_s (seconds since the last keyboard or "
-            "mouse input on the PC) and minimized, each null when it could "
-            "not be read. After a denial, retry once nobody has used the PC "
-            "for a while, or have the person click the DayZ window; the tool "
-            "never asks twice. A minimized window is not asked for (state "
+            "mouse input by a person on the PC; the tool's own empty mouse "
+            "event does not count) and minimized, each null when it could "
+            "not be read. After a denial, retry once nobody has touched the "
+            f"PC for {window_foreground.MIN_IDLE_FOR_EVENT_S:g} s, or have the "
+            "person click the DayZ window; the tool never asks twice. "
+            "A minimized window is not asked for (state "
             "minimized, granted null): the tool restores, moves and closes "
             "nothing. client_process_gone means the run's client process is "
             "gone, and window_not_found that it shows no DayZ window. "
@@ -11802,7 +11844,13 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "no zero-speed hold exists. After a long teleport the client "
             "streams the new area; a capture taken right after it can show "
             "an untextured scene, for minutes on an unfocused client "
-            "(reported; not a measured duration)."
+            "(reported; not a measured duration). A player who is climbing or "
+            "vaulting is moved when the climb ends, because until then the "
+            "engine would put them back; the tool asks again until 3 s have "
+            "passed since the first refusal (a quarter of a second between "
+            "asks) and the call never lasts longer than timeout_s. "
+            "player_climbing means that nobody was moved, and the call can be "
+            "repeated."
         )
     )
     async def player_teleport(
@@ -11847,7 +11895,42 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 refusal = await _surface_clearance(args["pos"], _timeout(timeout_s), uid)
                 if refusal is not None:
                     return refusal
-            return await runtime.call_bridge("player_teleport", args, "server", _timeout(timeout_s))
+            budget_s = _timeout(timeout_s)
+            # The climb window decides whether another ask goes out; each ask
+            # gets what is left of timeout_s.
+            tool_deadline = time.monotonic() + budget_s
+            climb_deadline: float | None = None
+            refusal: ToolError | None = None
+            climb_error = (
+                "player_climbing; nobody was moved and the player was "
+                "still climbing: repeat the call when the climb ends"
+            )
+            while True:
+                if climb_deadline is None:
+                    remaining = budget_s
+                else:
+                    now = time.monotonic()
+                    if now >= climb_deadline:
+                        raise ToolError(climb_error) from refusal
+                    remaining = tool_deadline - now
+                try:
+                    return await runtime.call_bridge(
+                        "player_teleport", args, "server", remaining
+                    )
+                except ToolError as exc:
+                    if str(exc) != "player_climbing":
+                        raise
+                    now = time.monotonic()
+                    if climb_deadline is None:
+                        climb_deadline = min(
+                            tool_deadline, now + PLAYER_CLIMB_RETRY_WINDOW_S
+                        )
+                    if now >= climb_deadline:
+                        raise ToolError(climb_error) from exc
+                    refusal = exc
+                    await asyncio.sleep(
+                        min(PLAYER_CLIMB_RETRY_DELAY_S, climb_deadline - now)
+                    )
 
     # inbox bef7: after two 9 m falls left the player at health 0.03, the only
     # remedy was player_respawn, which killed the character and moved it.

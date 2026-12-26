@@ -932,7 +932,9 @@ class ForegroundToolTest(unittest.IsolatedAsyncioTestCase):
         description = tools["dayz_test_foreground"].description or ""
         self.assertTrue(description.startswith(LEASE_TOOL_LINE), description[:80])
         for words in (
-            "SetForegroundWindow and nothing else",
+            "empty mouse event",
+            "SendInput, every field zero: it does not move the pointer or press anything",
+            "at least 10 s",
             "(0 to 10)",
             "every 0.25 s",
             "later when the thread wakes late",
