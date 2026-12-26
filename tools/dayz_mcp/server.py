@@ -3298,6 +3298,15 @@ class ClientRuntime:
 
         return orphan_guard._native_listener_pid_for_port(self.port) is not None
 
+    def daemon_answers(self, timeout_s: float = 5.0) -> bool:
+        """Whether the daemon that is there answers one /status.
+
+        False when it does not take the connection. ``_call`` would then look
+        for another daemon, and start one.
+        """
+
+        return self._daemon_healthy(self._time_fn() + timeout_s)
+
     def _daemon_missing_error(self) -> str:
         if not self._auto_spawn_daemon:
             return DAEMON_AUTOSPAWN_DISABLED
@@ -7004,15 +7013,11 @@ async def execute_wait_for(
         # this answer decides the result, and a daemon that is only short of
         # CPU has needed 2 s to give it.
         try:
-            await runtime.bridge_status_payload()
-        except _CallOutOfTime:
-            raise (
-                precheck_error or ToolError("daemon_response_ambiguous")
-            ) from None
-        except ToolError:
-            raise
-        except Exception:
-            return False
+            answers = await asyncio.to_thread(runtime.daemon_answers)
+        except (_CallOutOfTime, OSError):
+            answers, error = False, ToolError("daemon_response_ambiguous")
+        if not answers:
+            raise (precheck_error or error) from None
         return True
 
     if condition == "log_matches":

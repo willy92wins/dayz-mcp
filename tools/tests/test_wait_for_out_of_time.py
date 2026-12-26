@@ -119,6 +119,7 @@ class _FakeDaemon:
         self.costs: dict[str, object] = {"/status": 0.0, "/enqueue": 0.0, "/await": 0.0}
         self.state_at = lambda now: "alive"
         self.hook = None
+        self.spawned = False
         self._next_id = 1
         self._commands: dict[int, object] = {}
 
@@ -303,11 +304,15 @@ class WaitForOutOfTimeTest(unittest.IsolatedAsyncioTestCase):
             clock.sleeps.append(delay)
             clock.now += delay
 
+        def spawn() -> None:
+            spawn_calls.append(1)
+            daemon.spawned = True
+
         runtime._time_fn = clock
         runtime._sleep_fn = sync_sleep
         runtime._auto_spawn_daemon = auto_spawn
         runtime._spawn_attempted_at = None
-        runtime._spawn_fn = lambda: spawn_calls.append(1)
+        runtime._spawn_fn = spawn
         runtime._credential_provider._request_fn = daemon.request
         extra: dict[str, object] = {}
         if condition == "entity_state":
@@ -1200,6 +1205,62 @@ class WaitForOutOfTimeTest(unittest.IsolatedAsyncioTestCase):
                     kind, text = outcome
                     self.assertEqual(kind, "error", text)
                     self.assertIn(expected, str(text))
+
+    async def test_last_status_never_starts_another_daemon(self) -> None:
+        # The daemon dies after the wait has seen its port open and before the
+        # /status that asks it again. A daemon started then would answer, and
+        # the wait would say that only its time ran out. The first error stays.
+        refused = (
+            "raise",
+            0.0,
+            "daemon_transport_failure",
+            "pre_request",
+            0,
+            ConnectionRefusedError("connection refused"),
+        )
+        unauthorized = ("respond", 1.0, 401, {"error": "unauthorized"})
+        first_errors = (
+            # /enqueue had 1.5 s and got no answer.
+            (_DAEMON_RESPONSE_AMBIGUOUS, None),
+            # The check's own /status failed and left /enqueue too little.
+            ("stale_client_credential_refresh_failed", unauthorized),
+        )
+        for expected, precheck in first_errors:
+            for auto_spawn in (False, True):
+                for condition in _CONDITIONS:
+                    with self.subTest(
+                        expected=expected, auto_spawn=auto_spawn, condition=condition
+                    ):
+                        daemon = self._new_daemon(condition)
+                        daemon.costs["/enqueue"] = (
+                            lambda now: 60.0 if now >= 2.5 else 0.0
+                        )
+                        port_seen_open = []
+
+                        def listener_pid(port, seen=port_seen_open):
+                            seen.append(port)
+                            return 4321
+
+                        def hook(
+                            daemon, path, now, _left, seen=port_seen_open, first=precheck
+                        ):
+                            if seen:
+                                return None if daemon.spawned else refused
+                            return first if path == "/status" and now >= 2.5 else None
+
+                        daemon.listener_pid = listener_pid
+                        daemon.hook = hook
+                        outcome, _, _, spawn_calls = await self._execute(
+                            daemon,
+                            condition=condition,
+                            timeout_s=4.0,
+                            poll_interval_s=2.5,
+                            on_timeout="return",
+                            auto_spawn=auto_spawn,
+                        )
+                        self._assert_exact_error(outcome, expected)
+                        self.assertEqual(spawn_calls, [])
+                        self.assertEqual(len(port_seen_open), 1)
 
     async def test_late_owner_or_version_refusal_keeps_its_error(self) -> None:
         # The last /enqueue answers lease_required (423) or version_blocked
