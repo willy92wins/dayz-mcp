@@ -18,13 +18,16 @@ _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
+from dayz_mcp.lease_result_ttl import LEASE_RENEW_TOOL  # noqa: E402
 from dayz_mcp.mcp_supervisor import (  # noqa: E402
-    HEARTBEAT_ID,
     LEASE_STATUS_TIMEOUT_S,
     RELOAD_TOOL_NAME,
     REPLAY_ID,
+    REPLAY_TIMEOUT_S,
+    RETIRE_TIMEOUT_S,
     Supervisor,
 )
+from dayz_mcp.session_coordination import SESSION_TTL_S  # noqa: E402
 from tests._tiers import slow_test
 
 
@@ -37,6 +40,10 @@ from tests.supervisor_helpers import (
     reload_call,
     result_text,
 )
+
+
+def _is_beat(message: dict) -> bool:
+    return message.get("params", {}).get("name") == LEASE_RENEW_TOOL
 
 
 class SupervisorTestBase(unittest.TestCase):
@@ -167,24 +174,60 @@ class RecycleTest(SupervisorTestBase):
         self.handshake()
         self.supervisor.handle_host_line(reload_call(9))
         message = self.host.wait_for(lambda m: m.get("id") == 9)
-        beat = first.wait_for_sent(
-            lambda m: m.get("params", {}).get("name") == "session_heartbeat"
-        )
-        self.assertEqual(beat["id"], HEARTBEAT_ID)
-        self.assertEqual(result_text(message)["lease_heartbeat"], "answered")
+        first.wait_for_sent(_is_beat)
+        # The fake answers {"ok": true}, which is an answer and not a renewal.
+        payload = result_text(message)
+        self.assertEqual(payload["lease_heartbeat"], "not_renewed")
+        self.assertEqual(payload["lease_heartbeat_reason"], "unknown_answer")
         # And it went to the worker that still held the lease, not the replacement.
-        self.assertFalse(
-            any(m.get("params", {}).get("name") == "session_heartbeat"
-                for m in self.workers[-1].sent)
+        self.assertFalse(any(map(_is_beat, self.workers[-1].sent)))
+
+    def test_the_beat_is_reported_as_the_worker_told_it(self) -> None:
+        def told(renewal: dict) -> dict:
+            return {"content": [{"type": "text", "text": json.dumps(renewal)}], "isError": False}
+
+        unknown = {"lease_heartbeat": "not_renewed", "lease_heartbeat_reason": "unknown_answer"}
+        cases = (
+            (told({"renewal": "renewed"}), {"lease_heartbeat": "renewed"}),
+            (told({"renewal": "no_lease"}), {"lease_heartbeat": "no_lease"}),
+            (
+                told({"renewal": "not_renewed", "reason": "work_idle"}),
+                {"lease_heartbeat": "not_renewed", "lease_heartbeat_reason": "work_idle"},
+            ),
+            # Only a code travels: free text could carry anything.
+            (told({"renewal": "not_renewed", "reason": "Token tk-1 was refused"}), unknown),
+            # A worker started from sources older than this supervisor's.
+            (
+                {
+                    "content": [{"type": "text", "text": f"Unknown tool: {LEASE_RENEW_TOOL}"}],
+                    "isError": True,
+                },
+                unknown,
+            ),
         )
+        self.supervisor._heartbeat_timeout_s = DEADLINE_S
+        for answer, reported in cases:
+            with self.subTest(reported=reported):
+                worker = self.start()
+                record = worker.record
+
+                def answer_the_beat(raw: bytes) -> None:
+                    message = json.loads(raw)
+                    if _is_beat(message):
+                        worker.answer(message["id"], answer)
+                    else:
+                        record(raw)
+
+                worker.record = answer_the_beat  # type: ignore[method-assign]
+                self.assertEqual(self.supervisor._heartbeat(self.supervisor._current), reported)
 
     @slow_test
-    def test_a_worker_holding_no_lease_does_not_abort_the_recycle(self) -> None:
+    def test_a_worker_that_does_not_answer_the_beat_does_not_abort_the_recycle(self) -> None:
         self.auto_answer = False
         first = self.start()
         self.handshake()
         self.supervisor.handle_host_line(reload_call(10))
-        first.wait_for_sent(lambda m: m.get("id") == HEARTBEAT_ID)
+        first.wait_for_sent(_is_beat)
         # No answer: the heartbeat times out, which is not a reason to keep stale code.
         # The replacement still has to be brought up, so answer its replay by hand.
         deadline = time.monotonic() + DEADLINE_S
@@ -567,7 +610,7 @@ class WorkerDeathTest(SupervisorTestBase):
         self.assertEqual(payload["lease_heartbeat"], "worker_died")
         self.assertEqual(payload["status"], "recycled")
         self.assertFalse(any(
-            m.get("id") in (HEARTBEAT_ID, REPLAY_ID) for m in self.host.messages()
+            str(m.get("id")).startswith("__dayz_mcp_supervisor_") for m in self.host.messages()
         ))
 
     @slow_test
@@ -600,7 +643,7 @@ class WorkerDeathTest(SupervisorTestBase):
         # request the host never made.
         time.sleep(0.1)
         self.assertFalse(any(
-            m.get("id") in (HEARTBEAT_ID, REPLAY_ID) for m in self.host.messages()
+            str(m.get("id")).startswith("__dayz_mcp_supervisor_") for m in self.host.messages()
         ))
 
     def test_reload_does_not_announce_success_when_the_replacement_dies_mid_replay(self) -> None:
@@ -1238,8 +1281,8 @@ class IdleRetirementTest(SupervisorTestBase):
         second.answer(10, {"ok": True})
         self.assertEqual(self.host.wait_for(lambda m: m.get("id") == 10)["result"], {"ok": True})
 
-    def _new_worker_silent_for_40_s(self) -> FakeWorker:
-        """The next worker, once the wait for its answer has seen 40 s go by."""
+    def _new_worker_silent_for(self, seconds: float) -> FakeWorker:
+        """The next worker, once the wait for its answer has seen that time go by."""
         deadline = time.monotonic() + DEADLINE_S
         while len(self.workers) < 2:
             self.assertLess(time.monotonic(), deadline)
@@ -1252,7 +1295,7 @@ class IdleRetirementTest(SupervisorTestBase):
             looked.set()
             return self._clock()
 
-        self.ahead_s += 40.0
+        self.ahead_s += seconds
         self.supervisor._monotonic = clock
         with self.supervisor._state:
             self.supervisor._state.notify_all()
@@ -1270,23 +1313,55 @@ class IdleRetirementTest(SupervisorTestBase):
         self.auto_answer = False
         line = threading.Thread(target=self.supervisor.handle_host_line, args=(self._call(9),))
         line.start()
-        slow = self._new_worker_silent_for_40_s()
+        slow = self._new_worker_silent_for(40.0)
         slow.answer(REPLAY_ID, {"ok": True})
         line.join(DEADLINE_S)
         self.assertFalse(line.is_alive())
         slow.wait_for_sent(lambda m: m.get("id") == 9)
 
-    def test_a_reload_does_not_wait_for_a_start_that_takes_40_s(self) -> None:
-        # The lease runs out while nobody renews it: the reload gives up, and says so.
-        self.supervisor._replay_timeout_s = 15.0
+    def test_a_reload_after_a_wake_that_failed_has_no_worker_to_renew_with(self) -> None:
+        self.start()
+        self._handshake()
+        self.ahead_s += 60.0
+        self.assertTrue(self.supervisor.park_if_idle())
+        self.supervisor._wake_timeout_s = 0.05
+        self.supervisor._replay_timeout_s = DEADLINE_S
+        # The one that is woken says nothing; the reload's own is fine.
+        answers = iter((False, True))
+
+        def spawn() -> FakeWorker:
+            self.auto_answer = next(answers)
+            return self._spawn()
+
+        self.supervisor._spawn = spawn  # type: ignore[method-assign]
+        self.supervisor.handle_host_line(reload_call(7))
+        answer = result_text(self.host.wait_for(lambda m: m.get("id") == 7))
+        self.assertEqual((answer["status"], answer["generation"]), ("recycled", 3))
+        self.assertEqual(answer["lease_heartbeat"], "worker_died")
+
+    def _reload_a_start_that_takes(self, seconds: float) -> FakeWorker:
+        self.supervisor._replay_timeout_s = REPLAY_TIMEOUT_S
         self.start()
         self._handshake()
         self.auto_answer = False
         self.supervisor.handle_host_line(reload_call(7))
-        slow = self._new_worker_silent_for_40_s()
+        return self._new_worker_silent_for(seconds)
+
+    def test_a_reload_waits_for_a_start_that_takes_40_s(self) -> None:
+        # Longer than any of those 367. The lease was renewed right before it.
+        slow = self._reload_a_start_that_takes(40.0)
+        slow._auto_answer = True
+        slow.answer(REPLAY_ID, {"ok": True})
+        answer = result_text(self.host.wait_for(lambda m: m.get("id") == 7))
+        self.assertEqual(answer["status"], "recycled")
+
+    def test_a_reload_gives_up_on_a_start_while_the_lease_has_time_left(self) -> None:
+        slow = self._reload_a_start_that_takes(REPLAY_TIMEOUT_S)
         answer = result_text(self.host.wait_for(lambda m: m.get("id") == 7))
         self.assertEqual(answer["error"], "initialize_replay_failed")
         self.assertTrue(slow.stdin_closed.is_set())
+        # Since the beat: the longest retirement, and then this wait.
+        self.assertGreaterEqual(SESSION_TTL_S - RETIRE_TIMEOUT_S - REPLAY_TIMEOUT_S, 40.0)
 
     @slow_test
     def test_run_watches_for_idleness_only_with_a_timeout(self) -> None:
