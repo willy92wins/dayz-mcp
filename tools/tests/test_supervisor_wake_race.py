@@ -47,6 +47,7 @@ class WakeDuringRecycleTest(unittest.TestCase):
             monotonic=lambda: time.monotonic() + ahead[0],
             idle_timeout_s=300.0,
             replay_timeout_s=0.2,
+            wake_timeout_s=0.2,
         )
         original_retire = sup._retire
 
