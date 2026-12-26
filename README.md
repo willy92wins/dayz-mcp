@@ -106,11 +106,8 @@ registration carries unless `--allow-option-removal` is passed.
 `-ReplaceExistingRegistration` is the other way — it lets the script remove and
 replace the current registration.
 
-The installer registers every client with `--supervised`, so the lease survives a
-worker recycle and `server_reload` picks up edited sources without a reconnect,
-except for the clients that
-[the install reference](docs/INSTALL.md#the-supervisor) names. The installer's
-`--pin-clis` selection and
+The installer registers every client with `--supervised`, so `server_reload` and
+the lease survive a worker recycle. The installer's `--pin-clis` selection and
 the full host setup — server config, profiles, storage
 ([docs/STORAGE_RECOVERY.md](docs/STORAGE_RECOVERY.md)), the Steam and app-shell
 traps — are in [the install reference](docs/INSTALL.md). The clone quickstart is
