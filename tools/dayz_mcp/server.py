@@ -11857,23 +11857,36 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 if refusal is not None:
                     return refusal
             budget_s = _timeout(timeout_s)
+            # The first ask gets the whole budget, as before; the retries get what
+            # is left of the climb window, which never reaches past timeout_s.
+            tool_deadline = time.monotonic() + budget_s
             climb_deadline: float | None = None
+            refusal: ToolError | None = None
+            climb_error = (
+                "player_climbing; nobody was moved and the player was "
+                "still climbing: repeat the call when the climb ends"
+            )
             while True:
+                remaining = budget_s
+                if climb_deadline is not None:
+                    remaining = climb_deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise ToolError(climb_error) from refusal
                 try:
                     return await runtime.call_bridge(
-                        "player_teleport", args, "server", budget_s
+                        "player_teleport", args, "server", remaining
                     )
                 except ToolError as exc:
                     if str(exc) != "player_climbing":
                         raise
                     now = time.monotonic()
                     if climb_deadline is None:
-                        climb_deadline = now + min(PLAYER_CLIMB_RETRY_WINDOW_S, budget_s)
+                        climb_deadline = min(
+                            tool_deadline, now + PLAYER_CLIMB_RETRY_WINDOW_S
+                        )
                     if now >= climb_deadline:
-                        raise ToolError(
-                            "player_climbing; nobody was moved and the player was "
-                            "still climbing: repeat the call when the climb ends"
-                        ) from exc
+                        raise ToolError(climb_error) from exc
+                    refusal = exc
                     await asyncio.sleep(
                         min(PLAYER_CLIMB_RETRY_DELAY_S, climb_deadline - now)
                     )

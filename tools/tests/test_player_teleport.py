@@ -579,7 +579,8 @@ class PlayerTeleportClimbRetryTest(unittest.IsolatedAsyncioTestCase):
         first, second = call.await_args_list
         expected = (COMMAND, {"uid": "player-1", "pos": [7500.0, 0.0, 7500.0]}, "server", 2.0)
         self.assertEqual(first.args, expected)
-        self.assertEqual(second.args, first.args)
+        self.assertEqual(second.args[:3], first.args[:3])
+        self.assertEqual(second.args[3], 1.75)
         self.assertEqual(clock.sleeps, [0.25])
         self.assertEqual(clock.now, 0.25)
 
@@ -601,6 +602,9 @@ class PlayerTeleportClimbRetryTest(unittest.IsolatedAsyncioTestCase):
             result = _content_json(await self._call(app, clock))
         self.assertEqual(result, answer)
         self.assertEqual(call.await_count, 3)
+        self.assertEqual(
+            [item.args[3] for item in call.await_args_list], [2.0, 1.75, 1.5]
+        )
         self.assertEqual(clock.sleeps, [0.25, 0.25])
         self.assertEqual(clock.now, 0.5)
 
@@ -612,7 +616,7 @@ class PlayerTeleportClimbRetryTest(unittest.IsolatedAsyncioTestCase):
         ) as call:
             with self.assertRaises(ToolError) as caught:
                 await self._call(app, clock, timeout_s=15.0)
-        self.assertEqual(call.await_count, 13)
+        self.assertEqual(call.await_count, 12)
         self.assertEqual(clock.sleeps, [0.25] * 12)
         self.assertEqual(clock.now, 3.0)
         text = _error_message(caught.exception)
@@ -621,7 +625,7 @@ class PlayerTeleportClimbRetryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("repeat the call", text)
 
     async def test_a_shorter_timeout_s_bounds_the_wait(self) -> None:
-        for timeout_s, expected_asks, expected_now in ((1.0, 5, 1.0), (0.6, 4, 0.6)):
+        for timeout_s, expected_asks, expected_now in ((1.0, 4, 1.0), (0.6, 3, 0.6)):
             with self.subTest(timeout_s=timeout_s):
                 app, runtime = await self._build()
                 clock = _FakeClock()
@@ -636,6 +640,9 @@ class PlayerTeleportClimbRetryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(clock.now, expected_now)
                 self.assertLessEqual(clock.now, timeout_s)
                 self.assertEqual(sum(clock.sleeps), expected_now)
+                budgets = [item.args[3] for item in call.await_args_list]
+                self.assertEqual(budgets[0], timeout_s)
+                self.assertTrue(all(0.0 < budget <= timeout_s for budget in budgets))
                 self.assertTrue(_error_message(caught.exception).startswith("player_climbing; "))
 
     async def test_other_failures_are_asked_once_and_keep_their_error(self) -> None:
@@ -697,6 +704,94 @@ class PlayerTeleportClimbRetryTest(unittest.IsolatedAsyncioTestCase):
             ["vehicle_telemetry", "surface_query", "scene_raycast", COMMAND, COMMAND],
         )
         self.assertEqual(clock.sleeps, [0.25])
+
+    def _timed_asks(self, clock: _FakeClock, *outcomes: tuple[float, object]):
+        """call_bridge side effect: each ask holds the clock for its duration, then answers or refuses."""
+        pending = list(outcomes)
+
+        async def ask(*_args, **_kwargs):
+            seconds, outcome = pending.pop(0)
+            clock.now += seconds
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        return ask
+
+    async def test_a_slow_first_ask_is_bounded_by_timeout_s(self) -> None:
+        # The first ask's own 0.8 s counts against timeout_s=1.0: 0.2 s left.
+        app, runtime = await self._build()
+        clock = _FakeClock()
+        answer = {"ok": 1, "pos_real": [7500.0, 10.0, 7500.0]}
+        ask = self._timed_asks(
+            clock,
+            (0.8, ToolError("player_climbing")),
+            (0.7, ToolError("player_climbing")),
+            (0.8, answer),
+        )
+        with patch.object(runtime, "call_bridge", new=AsyncMock(side_effect=ask)) as call:
+            with self.assertRaises(ToolError) as caught:
+                await self._call(app, clock, timeout_s=1.0)
+        self.assertEqual(call.await_count, 1)
+        self.assertEqual(len(clock.sleeps), 1)
+        self.assertAlmostEqual(sum(clock.sleeps), 0.2, places=9)
+        self.assertLessEqual(clock.now, 1.0)
+        self.assertAlmostEqual(clock.now, 1.0, places=9)
+        self.assertTrue(_error_message(caught.exception).startswith("player_climbing; "))
+
+    async def test_a_slow_retry_ask_is_bounded_by_the_retry_window(self) -> None:
+        # A slow retry ask counts against the 3 s window; no ask is sent at its edge.
+        app, runtime = await self._build()
+        clock = _FakeClock()
+        answer = {"ok": 1, "pos_real": [7500.0, 10.0, 7500.0]}
+        ask = self._timed_asks(
+            clock,
+            (0.0, ToolError("player_climbing")),
+            (2.7, ToolError("player_climbing")),
+            (5.0, answer),
+        )
+        with patch.object(runtime, "call_bridge", new=AsyncMock(side_effect=ask)) as call:
+            with self.assertRaises(ToolError) as caught:
+                await self._call(app, clock, timeout_s=15.0)
+        self.assertEqual(call.await_count, 2)
+        self.assertEqual(call.await_args_list[1].args[3], 2.75)
+        self.assertLessEqual(clock.now, 3.0)
+        self.assertAlmostEqual(clock.now, 3.0, places=9)
+        self.assertTrue(_error_message(caught.exception).startswith("player_climbing; "))
+
+    async def test_no_ask_is_sent_once_the_deadline_is_reached(self) -> None:
+        # timeout_s=0.6: the loop stops at 0.6 s instead of asking again at the deadline.
+        app, runtime = await self._build()
+        clock = _FakeClock()
+        answer = {"ok": 1, "pos_real": [7500.0, 10.0, 7500.0]}
+        ask = self._timed_asks(
+            clock,
+            (0.0, ToolError("player_climbing")),
+            (0.0, ToolError("player_climbing")),
+            (0.0, ToolError("player_climbing")),
+            (0.5, answer),
+        )
+        with patch.object(runtime, "call_bridge", new=AsyncMock(side_effect=ask)) as call:
+            with self.assertRaises(ToolError) as caught:
+                await self._call(app, clock, timeout_s=0.6)
+        self.assertEqual(call.await_count, 3)
+        self.assertLessEqual(clock.now, 0.6)
+        self.assertAlmostEqual(clock.now, 0.6, places=9)
+        self.assertTrue(_error_message(caught.exception).startswith("player_climbing; "))
+
+    async def test_every_ask_gets_only_the_budget_left(self) -> None:
+        # Retries get what is left of the 3 s window, not the full timeout_s.
+        app, runtime = await self._build()
+        clock = _FakeClock()
+        with patch.object(
+            runtime, "call_bridge", new=AsyncMock(side_effect=self._always_climbing)
+        ) as call:
+            with self.assertRaises(ToolError):
+                await self._call(app, clock, timeout_s=15.0)
+        budgets = [item.args[3] for item in call.await_args_list]
+        self.assertEqual(budgets[0], 15.0)
+        self.assertEqual(budgets[1:], [2.75 - 0.25 * index for index in range(11)])
+        self.assertTrue(all(0.0 < budget <= 15.0 for budget in budgets))
 
 
 class OccupantClientSeatedPredicateTest(unittest.TestCase):
