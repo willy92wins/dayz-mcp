@@ -1109,6 +1109,13 @@ class WindowsRelayTest(unittest.TestCase):
                 task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await task
+                # Check here, not after asyncio.run: that waits for the relay thread,
+                # so the cleanup would always have finished by then.
+                self.assertEqual(
+                    [path.name for path in self.private_parent.glob("dayz-mcp-native-*")],
+                    [],
+                    "the call returned before its cleanup",
+                )
 
             asyncio.run(asyncio.wait_for(scenario(), 30.0))
         [worker] = self._observations("worker")
@@ -2437,7 +2444,9 @@ class WindowsRelayTest(unittest.TestCase):
         self.reset_observations()
 
         async def start_cancel(cancel: asyncio.Event) -> None:
-            while not list(self.build_temp.glob("addon-started-*.json")):
+            # The last file the builder writes: "addon-started" comes before the
+            # grandchild, which a cancel at that moment can keep from starting.
+            while not list(self.build_temp.glob("grandchild-*.json")):
                 await asyncio.sleep(0.01)
             cancel.set()
 
