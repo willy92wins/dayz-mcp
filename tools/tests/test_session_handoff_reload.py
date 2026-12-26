@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,11 +20,23 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import anyio
+from mcp.server.stdio import stdio_server
+
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
-from dayz_mcp import control_client, dayz_test_tool, server, session_handoff
+from dayz_mcp import (
+    control_client,
+    dayz_test_tool,
+    dual_era,
+    mcp_supervisor,
+    server,
+    session_coordination,
+    session_handoff,
+    skills_catalog,
+)
 from dayz_mcp.session_coordination import (
     ClientIdentity,
     SESSION_TTL_S,
@@ -40,7 +53,10 @@ from dayz_mcp.session_handoff import (
 )
 from tests.test_control_client import _clean_session_status, _policy
 from tests._tiers import slow_test
+from tests.client_helpers import _fixture_client_runtime
+from tests.daemon_helpers import _attach_control_transport
 from tests.hang_guard_helpers import HANG_GUARD_S
+from tests.supervisor_helpers import _HostStream, result_text
 
 
 # --- helpers from test_session_handoff.py ---
@@ -849,6 +865,33 @@ class CarrierFollowsLeaseRenewalTests(unittest.IsolatedAsyncioTestCase):
         self.advance(30.0)
         self.assertTrue(self.recycle_keeps_the_lease())
 
+    async def test_a_lease_the_daemon_will_not_extend_is_still_handed_on(self):
+        runtime = await self.worker()
+        self.advance(60.0)
+        # As in a worker that inherited the lease: the carrier it came in is gone.
+        self.assertIsNotNone(session_handoff.consume_handoff(self.carrier))
+        self.coordinator._idle_hold_probe = lambda *_: True
+        with (
+            patch.object(session_coordination, "LEASE_WORK_IDLE_S", 50.0),
+            patch.object(runtime._control, "_session_call", side_effect=self.daemon),
+        ):
+            outcome = await runtime.renew_held_lease()
+        self.assertEqual(outcome, {"renewal": "not_renewed", "reason": "work_idle"})
+        self.assertTrue(self.recycle_keeps_the_lease())
+
+    async def test_renewing_the_held_lease_starts_no_daemon(self):
+        runtime = await self.worker()
+        runtime._auto_spawn_daemon = True
+        runtime._spawn_fn = Mock()
+        down = control_client.ControlClientError(
+            "daemon_unavailable", request_stage="pre_request", http_bytes_sent=0
+        )
+        with patch.object(runtime._control, "_session_call", side_effect=down):
+            outcome = await runtime.renew_held_lease()
+        self.assertEqual(outcome, {"renewal": "not_renewed", "reason": "daemon_unavailable"})
+        runtime._spawn_fn.assert_not_called()
+        self.assertEqual(runtime.active_lease_token, self.token)
+
     async def test_an_accepted_read_with_a_dead_token_does_not_reseal_the_carrier(self):
         # Review R1 of #119, F1: past the TTL the lease is gone, yet the daemon
         # still accepts a read that carries the dead token. That must not stamp
@@ -1395,6 +1438,245 @@ class CarrierFollowsLeaseRenewalTests(unittest.IsolatedAsyncioTestCase):
                     generation=1,
                 )
             self.assertIsNone(session_handoff.consume_handoff(self.carrier))
+
+
+# --- a reload renews the lease it hands on ---
+
+
+class _ThreadWorker:
+    """A worker on a thread: it serves two pipes as a worker process serves its stdio."""
+
+    def __init__(self, app: object, pid: int) -> None:
+        self.pid = pid
+        worker_in, host_out = os.pipe()
+        host_in, worker_out = os.pipe()
+        self.stdin = os.fdopen(host_out, "wb")
+        self.stdout = self
+        self._answers = os.fdopen(host_in, "rb")
+        # Everything that has left this worker, also what the supervisor keeps to itself.
+        self.said: list[bytes] = []
+        self._thread = threading.Thread(
+            target=anyio.run, args=(self._serve, app, worker_in, worker_out), daemon=True
+        )
+        self._thread.start()
+
+    async def _serve(self, app: object, worker_in: int, worker_out: int) -> None:
+        with (
+            os.fdopen(worker_in, encoding="utf-8") as lines,
+            os.fdopen(worker_out, "w", encoding="utf-8") as answers,
+        ):
+            async with stdio_server(anyio.wrap_file(lines), anyio.wrap_file(answers)) as wire:
+                await dual_era.serve(app, *wire, getattr(app, skills_catalog.APP_CATALOG_ATTR))
+
+    def readline(self) -> bytes:
+        self.said.append(self._answers.readline())
+        return self.said[-1]
+
+    def poll(self) -> int | None:
+        return None if self._thread.is_alive() else 0
+
+    def wait(self, timeout: float | None = None) -> int:
+        self._thread.join(timeout)
+        if self._thread.is_alive():
+            raise subprocess.TimeoutExpired("worker", timeout or 0.0)
+        return 0
+
+
+_MODERN_META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
+
+
+class ReloadRenewsTheLeaseTest(unittest.TestCase):
+    """server_reload hands the next worker a lease with its whole TTL ahead of it.
+
+    The beat before the change-over named no token, so it renewed nothing, and the
+    answer said "answered": 119.8 s of lease were 115.3 s after it (2026-12-26).
+
+    The supervisor, the workers' stdio loop and tools, the carrier and the coordinator
+    are the real ones. A worker is a thread instead of a process, its calls reach the
+    coordinator without HTTP, and the lease runs on a clock that only the test moves.
+    """
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.carrier = Path(folder.name) / "handoff.json"
+        self.clock = 0.0
+        self.coordinator = SessionCoordinator(
+            time_fn=lambda: self.clock, audit=lambda _: None, cleanup=lambda *_: {}
+        )
+        self.daemon_calls: list[str] = []
+        # Set, a status read lasts until the next beat and 25 s more of the lease's clock.
+        self.slow_read = False
+        self.beat = threading.Event()
+        self.logs: list[str] = []
+        self.workers: list[_ThreadWorker] = []
+        self.host = _HostStream()
+        self.meta: dict | None = None
+        self._last_id = 0
+        # A thread's pid here can be a real process's: nothing may kill its tree.
+        refuse = patch.object(
+            mcp_supervisor, "terminate_tree", side_effect=AssertionError("terminate_tree")
+        )
+        refuse.start()
+        self.addCleanup(refuse.stop)
+        self.supervisor = mcp_supervisor.Supervisor(
+            spawn=self._spawn,
+            out_stream=self.host,
+            log=self.logs.append,
+            stdin_close_grace_s=HANG_GUARD_S,
+            heartbeat_timeout_s=HANG_GUARD_S,
+            replay_timeout_s=HANG_GUARD_S,
+            lease_status_timeout_s=HANG_GUARD_S,
+        )
+        self.supervisor.start_worker()
+        self.addCleanup(lambda: self.supervisor._retire(self.supervisor._current))
+
+    def _spawn(self) -> _ThreadWorker:
+        config = server.ServerConfig(
+            mode="client", key="k", port=12345, client_platform="claude",
+            auto_spawn_daemon=False, log_sink=self.logs.append,
+        )
+        with patch.dict(os.environ, {HANDOFF_ENV: str(self.carrier)}):
+            runtime = _fixture_client_runtime(config, time_fn=lambda: self.clock)
+        _attach_control_transport(runtime, self._daemon)
+        with patch.object(server, "ClientRuntime", return_value=runtime):
+            app, _ = server.build_app(config)
+        self.workers.append(_ThreadWorker(app, 1000 + len(self.workers)))
+        return self.workers[-1]
+
+    def _daemon(self, _method, path, payload, _query, _timeout_s):
+        self.daemon_calls.append(path)
+        client = ClientIdentity.from_payload(payload["identity"])
+        if path == "/session/enqueue":
+            return self.coordinator.enqueue(client, payload["purpose"], payload["operation_id"])
+        if path == "/session/wait":
+            return self.coordinator.wait(client, payload["ticket"], payload["timeout_s"])
+        if path == "/session/heartbeat":
+            answer = self.coordinator.heartbeat(client, payload["lease_token"])
+            self.beat.set()
+            return answer
+        if path == "/session/status":
+            if self.slow_read:
+                self.slow_read = False
+                self.beat.wait(HANG_GUARD_S)
+                self.clock += 25.0
+            return 200, self.coordinator.status(client)
+        raise AssertionError(f"unexpected daemon call: {path}")
+
+    def _say(self, message: dict) -> None:
+        self.supervisor.handle_host_line((json.dumps(message) + "\n").encode("utf-8"))
+
+    def _send(self, method: str, **params: object) -> int:
+        self._last_id += 1
+        if self.meta is not None:
+            params["_meta"] = self.meta
+        self._say({"jsonrpc": "2.0", "id": self._last_id, "method": method, "params": params})
+        return self._last_id
+
+    def _ask(self, method: str, **params: object) -> dict:
+        ident = self._send(method, **params)
+        return self.host.wait_for(lambda m: m.get("id") == ident, timeout=HANG_GUARD_S)
+
+    def _call(self, tool: str, **arguments: object) -> dict:
+        return result_text(self._ask("tools/call", name=tool, arguments=arguments))
+
+    def _start(self, *, modern: bool = False) -> None:
+        if modern:
+            self.meta = _MODERN_META
+            self._ask("server/discover")
+            return
+        self._ask(
+            "initialize", protocolVersion="2025-11-25", capabilities={},
+            clientInfo={"name": "test", "version": "1"},
+        )
+        self._say({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def _acquire(self) -> str:
+        return self._call("session_acquire_wait", purpose="edit, then reload")["lease_token"]
+
+    def _reload(self) -> dict:
+        """What the answer says of the lease, once it has said that the reload went well."""
+        answer = self._call("server_reload")
+        self.assertEqual(answer.get("status"), "recycled", answer)
+        self.assertEqual(answer["generation"], len(self.workers))
+        return {key: value for key, value in answer.items() if key.startswith("lease_")}
+
+    def _assert_the_token_stayed_in_the_workers(self, token: str) -> None:
+        said = [line for worker in self.workers for line in worker.said if token.encode() in line]
+        self.assertEqual(len(said), 1, "only the answer to the acquire carries it")
+        self.assertIn(b"client_identity_json", said[0])
+        self.assertNotIn(token, "\n".join(self.logs))
+
+    def _check_a_half_spent_lease(self) -> None:
+        token = self._acquire()
+        self.clock += SESSION_TTL_S / 2
+        self.assertEqual(
+            self._reload(), {"lease_ttl_s": SESSION_TTL_S, "lease_heartbeat": "renewed"}
+        )
+        self._assert_the_token_stayed_in_the_workers(token)
+        # The new worker holds that same lease.
+        self.assertEqual(self._call("session_heartbeat", lease_token=token)["status"], "active")
+
+    @slow_test
+    def test_a_half_spent_lease_leaves_the_reload_with_its_whole_ttl(self) -> None:
+        self._start()
+        self._check_a_half_spent_lease()
+
+    @slow_test
+    def test_a_2026_07_28_session_gets_it_too(self) -> None:
+        self._start(modern=True)
+        self._check_a_half_spent_lease()
+
+    @slow_test
+    def test_a_session_without_a_lease_is_reloaded_and_told_so(self) -> None:
+        self._start()
+        self.assertEqual(self._reload(), {"lease_heartbeat": "no_lease"})
+        self.assertNotIn("/session/heartbeat", self.daemon_calls)
+
+    @slow_test
+    def test_a_lease_that_ran_out_is_not_called_renewed_and_the_reload_goes_on(self) -> None:
+        self._start()
+        token = self._acquire()
+        self.clock += SESSION_TTL_S
+        # Also with a call in flight, whose drain is followed by a second beat: by then the
+        # worker has forgotten the lease, and "no_lease" would hide that it was lost.
+        self.slow_read = True
+        self._send("tools/call", name="session_status", arguments={})
+        self.assertEqual(
+            self._reload(),
+            {"lease_heartbeat": "not_renewed", "lease_heartbeat_reason": "lease_expired"},
+        )
+        self._assert_the_token_stayed_in_the_workers(token)
+        self.assertEqual(self._reload(), {"lease_heartbeat": "no_lease"})
+
+    @slow_test
+    def test_a_lease_about_to_run_out_survives_the_wait_for_a_call_in_flight(self) -> None:
+        self._start()
+        self._acquire()
+        self.clock += SESSION_TTL_S - 20.0
+        self.slow_read = True
+        self._send("tools/call", name="session_status", arguments={})
+        self.assertEqual(
+            self._reload(), {"lease_ttl_s": SESSION_TTL_S, "lease_heartbeat": "renewed"}
+        )
+        self.assertEqual(self.clock, SESSION_TTL_S + 5.0)
+
+    @slow_test
+    def test_the_lease_crosses_two_reloads_in_a_row(self) -> None:
+        # The second worker consumed the carrier: unless its beat writes another, the third
+        # one starts without the token, and the lease is alive with nobody holding it.
+        self._start()
+        token = self._acquire()
+        for _ in range(2):
+            self.clock += SESSION_TTL_S / 2
+            self.assertEqual(
+                self._reload(), {"lease_ttl_s": SESSION_TTL_S, "lease_heartbeat": "renewed"}
+            )
+        self._assert_the_token_stayed_in_the_workers(token)
 
 
 if __name__ == "__main__":
