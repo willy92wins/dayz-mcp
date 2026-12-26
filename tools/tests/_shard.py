@@ -58,23 +58,67 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
-# Seconds on a CI runner, measured on 25 Dec 2026 in four whole passes, two per
-# interpreter (run 51700597680), and test_desktop_door by itself (51780863591).
-# MODULE_SECONDS lists the modules of 30 s or more, with their class and module
-# fixtures. Any other module is estimated: TEST_SECONDS per test and
-# SLOW_TEST_SECONDS per @slow_test decorator, about what the tests of those
-# modules took. Without the list the heaviest of the twelve shards is about 90 %
-# above the mean; with it, 30 %: the two longest modules take as long as a whole
-# shard. Listing the 49 modules of 10 s or more would save some 10 s of a pass.
-# If one shard keeps taking much longer than the rest, a module has probably
-# passed 30 s: measure it on CI and list it here.
+# Seconds on a CI runner, measured on 26 Dec 2026 in two passes per interpreter,
+# three shards at once as CI runs them (runs 51873016563 and 51871673766, the
+# second without shard 6). MODULE_SECONDS lists the modules of 10 s or more, with
+# their class and module fixtures. Any other module is estimated: TEST_SECONDS per
+# test and SLOW_TEST_SECONDS per @slow_test decorator, about what the tests of
+# those modules took. The heaviest of the twelve shards is then some 15 % above
+# the mean, and listing every module would only save a few seconds more. If one
+# shard keeps taking much longer than the rest, a module has probably passed 10 s:
+# measure it on CI and list it here.
 MODULE_SECONDS = {
-    "tests.test_storage_rotation_model": 153,
-    "tests.test_bug046_startup_deadlock": 140,
-    "tests.test_desktop_door": 49,
-    "tests.test_client_credential_rotation_e2e": 39,
+    "tests.test_bug046_startup_deadlock": 114,
+    "tests.test_storage_rotation_model": 59,
+    "tests.test_desktop_door": 44,
+    "tests.test_client_credential_rotation_e2e": 42,
+    "tests.test_windows_launcher_end_to_end": 39,
     "tests.test_await_long_poll": 32,
-    "tests.test_mutation_sweep": 30,
+    "tests.test_mutation_sweep": 31,
+    "tests.test_box_turn_f3": 30,
+    "tests.test_setup_dayz_test_run_688d": 30,
+    "tests.test_a1_load_counters": 29,
+    "tests.test_fb_222d_build_content": 27,
+    "tests.test_windows_launcher": 27,
+    "tests.test_box_wait_failed_reads": 26,
+    "tests.test_native_launcher_backend": 23,
+    "tests.test_b1p2_profile_not_persisted": 20,
+    "tests.test_capture_frame_state_isolation": 20,
+    "tests.test_security_runtime_audit": 19,
+    "tests.test_client_dumps_cross_process": 18,
+    "tests.test_pack_addon_staging": 18,
+    "tests.test_poll_long_poll": 17,
+    "tests.test_ui_menu": 17,
+    "tests.test_action_use": 16,
+    "tests.test_box_turn_failed_reads": 16,
+    "tests.test_fb_8604_orderly_close": 16,
+    "tests.test_g5_r9_locks": 16,
+    "tests.test_lease_ttl_and_file_wait": 16,
+    "tests.test_install_mcp": 15,
+    "tests.test_install_ps1_delegate": 15,
+    "tests.test_suite_structure": 15,
+    "tests.test_windows_relay": 15,
+    "tests.test_box_turn_udp_stale": 14,
+    "tests.test_launch_contract_c561_31d2_2837": 14,
+    "tests.test_broker_binding_abandon": 13,
+    "tests.test_lease_release_races": 13,
+    "tests.test_nt_compile_error": 13,
+    "tests.test_player_view_set": 13,
+    "tests.test_starting_cancel_direct_route": 13,
+    "tests.test_wait_for": 13,
+    "tests.test_arg_contract_hash": 12,
+    "tests.test_fb_2223_box_queue_offer": 12,
+    "tests.test_fb_56db_stderr_exit": 12,
+    "tests.test_fb_d270_retail_quarantine": 12,
+    "tests.test_fb_f078_http_capture": 12,
+    "tests.test_bridge_client_capabilities": 11,
+    "tests.test_mcp_tools": 11,
+    "tests.test_owned_scalar_census": 11,
+    "tests.test_ui_pause": 11,
+    "tests.test_wait_for_log_resolution": 11,
+    "tests.test_b2_script_callers_uid": 10,
+    "tests.test_camera_path_focus_hud": 10,
+    "tests.test_swap_pbo": 10,
 }
 # Modules that use one thing of the whole machine, so they must not run at the
 # same time: both of these mount the drive P:. CI runs several shards on one
@@ -82,8 +126,8 @@ MODULE_SECONDS = {
 SAME_SHARD = (
     ("tests.test_pack_addon_temp", "tests.test_pack_addon_tools_directory"),
 )
-TEST_SECONDS = 0.015
-SLOW_TEST_SECONDS = 0.5
+TEST_SECONDS = 0.02
+SLOW_TEST_SECONDS = 0.3
 
 _SPEC = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
 _USAGE = "usage: python -B -m tests._shard [--list] <i>/<N>"
