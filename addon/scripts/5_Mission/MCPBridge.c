@@ -4344,6 +4344,15 @@ class MCPBridge : Managed
 		}
 		else
 		{
+			// A climb or a vault puts the character back on its path up to 1.4 s
+			// after SetPosition, on the server too (fb-20261222-232808-9006).
+			// Refuse until the climb ends and let the caller ask again.
+			if (player.GetCurrentCommandID() == DayZPlayerConstants.COMMANDID_CLIMB)
+			{
+				result.ok = false;
+				result.error = "player_climbing";
+				return true;
+			}
 			player.SetPosition(position);
 			applied = player.GetPosition();
 		}

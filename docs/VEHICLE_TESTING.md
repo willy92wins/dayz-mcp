@@ -122,7 +122,7 @@ Surface limits that shape site choice:
   outside it ([`tools/dayz_mcp/server.py:7733-7734`](../tools/dayz_mcp/server.py)); a car
   stopped against an obstacle cannot be recovered by driving.
 - `world_spawn`'s `rotation` argument is **`RF_*` flags, not a heading**
-  (`MCPBridge.c:7212`); spawn heading is inherited from the terrain and there
+  (`MCPBridge.c:7221`); spawn heading is inherited from the terrain and there
   is no orientation setter in the tool surface.
 - `scene_raycast` with `intersect="view"` does **not** detect the statics
   that stop a car (measured 8/8 false CLEAR over a line with a proven
@@ -207,7 +207,7 @@ with `deleted=0` for every ID, without requesting `vehicle_telemetry` or
 sending the delete. The same refusal applies when the serving daemon's
 profile cannot be verified. Live forbids the client seat read
 (`tools/dayz_mcp/loopback.py:215-240`); the server-only `in_vehicle=false`
-cannot exclude a client-owned seat (`MCPBridge.c:8128-8156`), and missing
+cannot exclude a client-owned seat (`MCPBridge.c:8137-8165`), and missing
 or stale polls do not prove an empty seat. Thus even an on-foot live client
 cannot currently use this deletion tool. Stop on this refusal; a permitted
 seat-verification channel is needed to support live deletion safely.
@@ -309,12 +309,12 @@ server replica is.
    replica moved. Server side: `entities_query` around the last
    server-known position, or `object_inspect(object_id=<fixture id>,
    want=["inventory"])` and its `telemetry.pos`, the world position
-   (`GetPosition`, `MCPBridge.c:7011`). `bounding_center` is model-local
+   (`GetPosition`, `MCPBridge.c:7020`). `bounding_center` is model-local
    (`MCPMessages.c:479`) and is not a position to compare. Client
    side: `vehicle_telemetry` `pos_real` and the `vehicle_trace` samples.
    This step checks position agreement only, not the server crew:
    `query_all_players` reports the server `in_vehicle` (`IsInTransport`,
-   `MCPBridge.c:8151`), which shows a player in a transport but neither the
+   `MCPBridge.c:8160`), which shows a player in a transport but neither the
    driver seat nor a settled seat.
    Record both tracks with the run id and the bridge/game version, the way
    every measurement in this file is labeled. A divergence is a result about
