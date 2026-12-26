@@ -132,6 +132,8 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, cast
 
+from dayz_mcp import window_foreground
+
 FOCUS_MODES = ("keep", "take")
 DEFAULT_FOCUS = "keep"
 WATCH_S = 300.0
@@ -336,7 +338,9 @@ def bind_real_win32() -> FocusFns:
         info.cbSize = ctypes.sizeof(LASTINPUTINFO)
         if not user32.GetLastInputInfo(ctypes.byref(info)):
             return 0.0
-        return ((int(kernel32.GetTickCount()) - int(info.dwTime)) & 0xFFFFFFFF) / 1000.0
+        # The empty mouse event of dayz_test_foreground is not a person.
+        person = window_foreground.person_input_tick(int(info.dwTime))
+        return ((int(kernel32.GetTickCount()) - person) & 0xFFFFFFFF) / 1000.0
 
     def keys_down(vks: tuple[int, ...]) -> bool:
         down = False

@@ -9,6 +9,11 @@ the run's registered processes was in the foreground at that sample or at the
 previous one. Counting too much only delays a cut; counting too little could
 cut a run a person is playing, so a doubt counts.
 
+A tick that the empty mouse event of dayz_test_foreground left is not input
+of a person: last_input_tick passes the tick through
+window_foreground.person_input_tick, which gives back the tick of the
+person's last input before it.
+
 ``GetLastInputInfo`` records the keyboard and the mouse, and not a pad, so
 someone playing with only a pad would move no tick and read as idle while the
 idle warden is watching (ficha 56f8). The packet number is XInput's own
@@ -41,6 +46,8 @@ import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
+
+from dayz_mcp import window_foreground
 
 
 SAMPLE_INTERVAL_S = 0.25
@@ -144,7 +151,7 @@ def bind_real_win32() -> Win32InputFns:
         info.cbSize = ctypes.sizeof(info)
         if not user32.GetLastInputInfo(ctypes.byref(info)):
             return None
-        return int(info.dwTime)
+        return window_foreground.person_input_tick(int(info.dwTime))
 
     def tick_count() -> int:
         return int(kernel32.GetTickCount())

@@ -5,21 +5,38 @@ forced, with AttachThreadInput, ShowWindow and SetForegroundWindow as
 fb-20260904-025027-8f76 records it, the live client kept running and
 responding but showed no window and stopped polling, and no one call was
 found to cause it. A client left behind other windows can keep its
-terrain grey until someone brings it forward (8b1c). So this asks Windows once,
-with SetForegroundWindow and nothing else, and reads GetForegroundWindow to say
-whether the window came to the front and whether it was there at each read
-after that. Windows grants that call only in the cases Microsoft documents for
-it, one of them once the foreground lock time-out after the user's last input
-has expired; a refusal is the answer, and nothing here asks again. A minimized
-window is not asked for: bringing it back takes SW_RESTORE. The windows of a
-process are the ones window_close lists. Win32 callables are injectable so
-tests never touch the desktop.
+terrain grey until someone brings it forward (8b1c). So this asks Windows once
+with SetForegroundWindow, and reads GetForegroundWindow to say whether the
+window came to the front and whether it was there at each read after that.
+
+Windows grants that call to a background process only in the cases Microsoft
+documents. The foreground lock time-out, once expired after the person's last
+input, is one of them, but measured on two Windows 11 PCs (23H2 and 26H2)
+SPI_GETFOREGROUNDLOCKTIMEOUT read 2147483647 ms, so it never expired and the
+answer was denied every time. Another case is that the calling process
+received the last input event: so, when the layer has the event (send_input),
+one mouse event with every field at zero (INPUT_MOUSE: it moves nothing and
+presses nothing) is sent with SendInput right before the ask, and only when
+the idle time read first (input_idle_s) is at least MIN_IDLE_FOR_EVENT_S:
+with less, the refusal protects a person typing or clicking in another
+window. GetLastInputInfo records the event as the last input, so this module
+keeps the ticks the event may have left and person_input_tick() gives back
+the tick of the person's last input for them; the three readers of that
+tick (this module's input_idle_s, input_activity and launch_focus) pass it
+through it, and the event never reads as input of a person. An event that
+fails changes nothing. A refusal is the answer, and nothing here asks again:
+after a denial it is worth trying again once nobody has touched the PC for
+MIN_IDLE_FOR_EVENT_S seconds, or having the person click the DayZ window.
+A minimized window is not asked for: bringing it back takes SW_RESTORE. The
+windows of a process are the ones window_close lists. Win32 callables are
+injectable so tests never touch the desktop.
 """
 
 from __future__ import annotations
 
 import ctypes
 import math
+import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -33,6 +50,16 @@ MAX_HOLD_S = 10.0
 SAMPLE_INTERVAL_S = 0.25
 # How long the answer may take to show in GetForegroundWindow.
 SETTLE_S = 0.5
+# The empty mouse event counts as the last input: send it only once the person
+# has been away this long, so a refusal still protects someone at the PC.
+MIN_IDLE_FOR_EVENT_S = 10.0
+# GetTickCount moves in steps of 15.625 ms, so the tick GetLastInputInfo gives
+# for the empty mouse event can land one step after the read made right after
+# SendInput.
+EVENT_TICK_SLACK_MS = 16
+_TICK_MASK = 0xFFFFFFFF
+# GetTickCount wraps every 49.7 days: half a turn behind is a turn ahead.
+_TICK_HALF = 0x80000000
 
 
 @dataclass(frozen=True)
@@ -45,13 +72,73 @@ class Win32ForegroundFns:
     last_error: Callable[[], int] | None = None
     foreground_lock_timeout_ms: Callable[[], int] | None = None
     input_idle_s: Callable[[], float] | None = None
+    send_input: Callable[[], bool] | None = None
 
 
 _REAL: Win32ForegroundFns | None = None
 
+# The empty mouse events that went in, newest first: each window is the
+# GetTickCount read right before SendInput, the one read right after it and
+# the tick of the last input by a person before the event. after is None while
+# SendInput runs: from before on, a tick is that event's. At most two windows:
+# the new one and the one holding the tick read before the send, the only one
+# Windows can still give back.
+_EMPTY_EVENT_WINDOWS: tuple[tuple[int, int | None, int], ...] = ()
+# One SendInput at a time: the in-flight window is not another sender's to
+# overwrite or restore.
+_SEND_LOCK = threading.Lock()
+
+
+def _window_has(window: tuple[int, int | None, int], tick: int) -> bool:
+    """True when ``tick`` is one the event of ``window`` can have left."""
+
+    before, after, _person = window
+    elapsed = (tick - before) & _TICK_MASK
+    if after is None:
+        return elapsed < _TICK_HALF
+    return elapsed <= ((after - before) & _TICK_MASK) + EVENT_TICK_SLACK_MS
+
+
+def person_input_tick(tick: int) -> int:
+    """The tick GetLastInputInfo would give if only a person touched the PC.
+
+    GetLastInputInfo records the empty mouse event this module sends as
+    input. A tick in one of the remembered windows of that event (between the
+    two GetTickCount reads taken around SendInput, with EVENT_TICK_SLACK_MS
+    at the end; while SendInput runs, from the first read on) is that event:
+    the tick of the person's last input before it is returned instead. Any
+    other tick is returned as given. Subtractions are modulo 2**32, as
+    GetTickCount wraps there every 49.7 days.
+    """
+
+    for window in _EMPTY_EVENT_WINDOWS:
+        if _window_has(window, tick):
+            return window[2]
+    return tick
+
 
 class _LastInputInfo(ctypes.Structure):
     _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", wintypes.DWORD)]
+
+
+class _MouseInput(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _Input(ctypes.Structure):
+    # The union of INPUT with its largest member, MOUSEINPUT: 40 bytes in 64
+    # bits and 28 in 32, as SendInput expects.
+    class _InputUnion(ctypes.Union):
+        _fields_ = [("mi", _MouseInput)]
+
+    _fields_ = [("type", wintypes.DWORD), ("u", _InputUnion)]
 
 
 def bind_real_win32() -> Win32ForegroundFns:
@@ -79,6 +166,10 @@ def bind_real_win32() -> Win32ForegroundFns:
     if get_last_input_info is not None:
         get_last_input_info.argtypes = [ctypes.POINTER(_LastInputInfo)]
         get_last_input_info.restype = wintypes.BOOL
+    send_input = getattr(user32, "SendInput", None)
+    if send_input is not None:
+        send_input.argtypes = [wintypes.UINT, ctypes.POINTER(_Input), ctypes.c_int]
+        send_input.restype = wintypes.UINT
     kernel32: ctypes.WinDLL | None = None
 
     def class_name(hwnd: int) -> str:
@@ -104,18 +195,52 @@ def bind_real_win32() -> Win32ForegroundFns:
             raise OSError("SystemParametersInfoW failed")
         return int(value.value)
 
-    def input_idle_s() -> float:
+    def tick_count() -> int:
         nonlocal kernel32
         if kernel32 is None:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.GetTickCount.argtypes = []
             kernel32.GetTickCount.restype = wintypes.DWORD
+        return int(kernel32.GetTickCount())
+
+    def last_input_tick() -> int:
         info = _LastInputInfo()
         info.cbSize = ctypes.sizeof(info)
         if not user32.GetLastInputInfo(ctypes.byref(info)):
             raise OSError("GetLastInputInfo failed")
-        tick = int(kernel32.GetTickCount())
-        return ((tick - int(info.dwTime)) & 0xFFFFFFFF) / 1000.0
+        return int(info.dwTime)
+
+    def input_idle_s() -> float:
+        person = person_input_tick(last_input_tick())
+        return ((tick_count() - person) & _TICK_MASK) / 1000.0
+
+    def send_empty_mouse_input() -> bool:
+        global _EMPTY_EVENT_WINDOWS
+        event = _Input()
+        event.type = 0  # INPUT_MOUSE: no movement, no button, every field zero
+        with _SEND_LOCK:
+            latest = last_input_tick()
+            person = person_input_tick(latest)
+            before = tick_count()
+            saved = _EMPTY_EVENT_WINDOWS
+            # Only the window holding the tick Windows last gave can be read
+            # again: the new event replaces it or, if Windows discards the
+            # event, that tick stays.
+            held = next((w for w in saved if _window_has(w, latest)), None)
+            kept = () if held is None else (held,)
+            _EMPTY_EVENT_WINDOWS = ((before, None, person), *kept)
+            try:
+                sent = user32.SendInput(
+                    1, ctypes.byref(event), ctypes.sizeof(event)
+                )
+            except BaseException:
+                _EMPTY_EVENT_WINDOWS = saved
+                raise
+            if not sent:
+                _EMPTY_EVENT_WINDOWS = saved
+                return False
+            _EMPTY_EVENT_WINDOWS = ((before, tick_count(), person), *kept)
+            return True
 
     return Win32ForegroundFns(
         class_name=class_name,
@@ -126,6 +251,7 @@ def bind_real_win32() -> Win32ForegroundFns:
         last_error=lambda: int(ctypes.get_last_error()),
         foreground_lock_timeout_ms=foreground_lock_timeout_ms,
         input_idle_s=input_idle_s,
+        send_input=send_empty_mouse_input if send_input is not None else None,
     )
 
 
@@ -162,6 +288,28 @@ def is_minimized(hwnd: int, *, fns: Win32ForegroundFns | None = None) -> bool:
     return bool(api.is_iconic(hwnd))
 
 
+def _send_empty_mouse_event(api: Win32ForegroundFns) -> None:
+    """Send the empty mouse event when the layer has it and the PC is idle.
+
+    Read input_idle_s first: the event counts as the last input for
+    GetLastInputInfo, so only MIN_IDLE_FOR_EVENT_S of it or more sends it.
+    An event that fails changes nothing.
+    """
+
+    if api.send_input is None or api.input_idle_s is None:
+        return
+    try:
+        idle_s = float(api.input_idle_s())
+    except Exception:
+        return
+    if not (idle_s >= MIN_IDLE_FOR_EVENT_S):
+        return
+    try:
+        api.send_input()
+    except Exception:
+        pass
+
+
 def set_foreground(
     hwnd: int,
     pid: int,
@@ -171,7 +319,8 @@ def set_foreground(
 ) -> bool | None:
     """Call SetForegroundWindow once while ``hwnd`` still belongs to ``pid``.
 
-    The window's pid is read right before the call. None means it was not
+    The window's pid is read right before the call, and the empty mouse event
+    goes right before it (see _send_empty_mouse_event). None means it was not
     asked: the window is gone or belongs to another process now.
     """
 
@@ -179,6 +328,7 @@ def set_foreground(
     api = fns if fns is not None else real_win32()
     if int(listing.window_pid(hwnd)) != int(pid):
         return None
+    _send_empty_mouse_event(api)
     return bool(api.set_foreground(hwnd))
 
 
@@ -201,6 +351,7 @@ def set_foreground_with_last_error(
     api = fns if fns is not None else real_win32()
     if int(listing.window_pid(hwnd)) != int(pid):
         return None, None
+    _send_empty_mouse_event(api)
     granted = bool(api.set_foreground(hwnd))
     if api.last_error is None:
         return granted, None
