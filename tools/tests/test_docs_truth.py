@@ -1084,6 +1084,329 @@ class ServerModVehicleReleaseRoundDocsTest(unittest.TestCase):
         )
 
 
+def _servermod_sections() -> dict[str, str]:
+    """docs/SERVERMOD.md body by level-2 heading, heading line excluded."""
+    sections: dict[str, list[str]] = {}
+    current = ""
+    for line in _doc(_SERVERMOD_DOC).splitlines():
+        if line.startswith("## "):
+            current = line.strip()
+            sections.setdefault(current, [])
+        elif line.startswith("# "):
+            current = ""
+        elif current:
+            sections[current].append(line)
+    return {heading: "\n".join(lines) for heading, lines in sections.items()}
+
+
+def _servermod_answer_rows() -> list[tuple[str, str, str]]:
+    """(call, answer, meaning) cells of the answers table, header excluded."""
+    section = _servermod_sections()["## What each one answers"]
+    rows: list[tuple[str, str, str]] = []
+    for line in section.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|") or not stripped.endswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) != 3 or cells[0] == "What you call":
+            continue
+        if set(cells[0]) <= {"-", " ", ":"}:
+            continue
+        rows.append((cells[0], cells[1], cells[2]))
+    return rows
+
+
+def _addon_text(*parts: str) -> str:
+    return (REPO / "addon" / "scripts" / Path(*parts)).read_text(encoding="utf-8")
+
+
+class ServerModBindingScopeDocsTest(unittest.TestCase):
+    """The answers in docs/SERVERMOD.md assume the run they were measured in.
+
+    A server started by hand polls without inst= (LEGACY_UNBOUND) and a run
+    with no client binding has ready.reason client_not_polling; neither sees
+    the rows as written unless the page says so.
+    """
+
+    def _status(self, server: dict, client: dict) -> dict:
+        return {"server_peer": server, "client_peer": client}
+
+    def test_readiness_reasons_the_page_must_name(self) -> None:
+        from dayz_mcp import bridge_readiness
+
+        legacy = {
+            "binding_state": "LEGACY_UNBOUND",
+            "last_poll_age_s": 1.0,
+            "version_state": "ok",
+            "bound_last_poll_age_s": None,
+        }
+        never = {
+            "binding_state": "LEGACY_UNBOUND",
+            "last_poll_age_s": None,
+            "version_state": "never_polled_this_generation",
+            "bound_last_poll_age_s": None,
+        }
+        bound_server = {
+            "binding_state": "BOUND",
+            "last_poll_age_s": 1.0,
+            "version_state": "ok",
+            "bound_last_poll_age_s": 1.0,
+            "capabilities": {"state": "match"},
+        }
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(self._status(legacy, never)),
+            {"ready": False, "reason": "legacy_unbound"},
+        )
+        self.assertEqual(
+            bridge_readiness.compute_bridge_ready(self._status(bound_server, never)),
+            {"ready": False, "reason": "client_not_polling"},
+        )
+        early = bridge_readiness._world_read_not_ready(
+            None, "query_all_players", self._status(legacy, never), peer="server"
+        )
+        self.assertEqual(
+            early,
+            {
+                "ok": False,
+                "error": "game_not_ready:reason=legacy_unbound",
+                "code": "not_ready",
+                "reason": "legacy_unbound",
+                "next_step": {"tool": "bridge_status", "args": {}},
+            },
+        )
+
+    def test_how_to_tell_names_the_run_and_the_other_bindings(self) -> None:
+        tell = _servermod_sections()["## How to tell that this is what you have"]
+        for token in ("dayz_test_run", 'mode="all"', "server_only_mods", "BOUND"):
+            self.assertIn(token, tell)
+        for token in ("LEGACY_UNBOUND", "legacy_unbound", "client_not_polling"):
+            self.assertIn(token, tell)
+        self.assertIn("broker_infrastructure_missing", tell)
+
+    def test_answers_state_the_binding_they_assume(self) -> None:
+        answers = _servermod_sections()["## What each one answers"]
+        self.assertIn("dayz_test_run", answers)
+        self.assertIn('mode="all"', answers)
+
+    def test_by_hand_bullet_says_a_hand_launched_server_is_not_bound(self) -> None:
+        from dayz_mcp.instance_fence import FENCE_HINTS
+
+        self.assertIn(
+            "Do not mutate a hand-launched game.", FENCE_HINTS["legacy_unbound"]
+        )
+        intro = _servermod_sections()["## What it is for and how to ask for it"]
+        self.assertIn("legacy_unbound", intro)
+        self.assertIn("hand-launched", intro)
+
+
+class ServerModServerPeerToolsDocsTest(unittest.TestCase):
+    """Server tools that still need the client addon say so.
+
+    In the mode="all" run the bound client never announces the lease close, so
+    the Expansion adapter's new mutations are refused with
+    expansion_unavailable; detail=lease_close_not_supported, and the server
+    bridge sends inventory_move and player_set_stance to the client addon over
+    an RPC only @DayZ_MCP on the client handles.
+    """
+
+    def test_answers_name_the_expansion_refusal_and_its_binding(self) -> None:
+        from dayz_mcp import loopback
+
+        self.assertEqual(
+            loopback._EXPANSION_NEW_MUTATION_COMMANDS,
+            frozenset({"ai_group_spawn", "ai_group_order", "ai_emote"}),
+        )
+        self.assertIn(
+            '"expansion_unavailable:lease_close_not_supported"',
+            _module_text("dayz_mcp/loopback.py"),
+        )
+        answers = _servermod_sections()["## What each one answers"]
+        for token in (
+            "ai_group_spawn",
+            "ai_group_order",
+            "actor_emote",
+            "lease_close_not_supported",
+            'mode="server"',
+        ):
+            self.assertIn(token, answers)
+
+    def test_answers_name_inventory_move_and_player_set_stance_as_needing_the_client(self) -> None:
+        bridge = _addon_text("5_Mission", "MCPBridge.c")
+        for marker in (
+            "DispatchInventoryMove",
+            "DispatchHandsAttach",
+            "DispatchPlayerSetStance",
+        ):
+            self.assertTrue(marker in bridge, f"{marker} not in MCPBridge.c")
+        inventory = _addon_text("4_World", "MCP_InventoryMove.c")
+        self.assertIn("const int MCP_RPC_INVENTORY_MOVE =", inventory)
+        self.assertIn("override void OnRPC(", inventory)
+        weapon = _addon_text("4_World", "MCP_Weapon.c")
+        self.assertIn("const int MCP_RPC_HANDS_ATTACH =", weapon)
+        self.assertIn("if (rpc_type == MCP_RPC_HANDS_ATTACH)", weapon)
+        stance = _addon_text("4_World", "MCP_PlayerStance.c")
+        self.assertIn("const int MCP_RPC_PLAYER_STANCE =", stance)
+        self.assertIn("const float MCP_STANCE_TIMEOUT_S = 5.0;", stance)
+        server = _module_text("dayz_mcp/server.py")
+        self.assertTrue(
+            'authority: StrictStr = "client"' in server,
+            "inventory_move no longer defaults to authority=client",
+        )
+        self.assertTrue(
+            '"hands_attach", hands_args, "server"' in server,
+            "item_object_id=0 no longer goes to the server as hands_attach",
+        )
+        self.assertTrue(
+            'runtime.call_bridge("player_set_stance", args, "server"' in server,
+            "player_set_stance no longer goes to the server peer",
+        )
+        answers = _servermod_sections()["## What each one answers"]
+        for token in (
+            "`inventory_move`",
+            'authority="server"',
+            "item_object_id=0",
+            "accepted: true",
+            "confirmed: false",
+            "`player_set_stance`",
+            "5 s",
+        ):
+            self.assertIn(token, answers)
+
+    def test_what_still_works_names_the_exceptions(self) -> None:
+        section = _servermod_sections()["## What still works"]
+        for token in (
+            "ai_group_spawn",
+            "ai_group_order",
+            "actor_emote",
+            "inventory_move",
+            "player_set_stance",
+            "`lease_close_not_supported`",
+            'authority="server"',
+        ):
+            self.assertIn(token, section)
+        self.assertNotRegex(
+            section,
+            r"and the other\s+server verbs\.",
+            "the unconditional claim no longer holds: name the exceptions",
+        )
+
+
+class ServerModPlayerLookAtDocsTest(unittest.TestCase):
+    """player_look_at answers locally, not like the daemon-enqueued row.
+
+    execute_player_look_at raises lease_required without a lease (bare, no
+    next_step recipe), broker_infrastructure_missing with no client binding,
+    and bridge_capability_missing before reaching /enqueue, so
+    --require-version does not change it.
+    """
+
+    def test_look_at_answers_come_before_the_daemon(self) -> None:
+        from dayz_mcp.look_at_control import admit_player_look_at
+
+        self.assertEqual(
+            admit_player_look_at(lease_token=None, run_id="run"), "lease_required"
+        )
+        source = _module_text("dayz_mcp/look_at_control.py")
+        self.assertTrue("raise ToolError(refusal)" in source, "no bare refusal raise")
+        self.assertTrue(
+            'raise ToolError("broker_infrastructure_missing")' in source,
+            "no broker_infrastructure_missing raise",
+        )
+        self.assertTrue(
+            '_client_peer_announces_command(status, "player_look_at")' in source,
+            "no local client announcement check for player_look_at",
+        )
+
+    def test_look_at_is_not_in_the_daemon_capability_row(self) -> None:
+        rows = _servermod_answer_rows()
+        capped = [row for row in rows if "`bridge_capability_missing` at once" in row[1]]
+        self.assertTrue(capped, "no row answers bridge_capability_missing at once")
+        for call, _answer, _meaning in capped:
+            self.assertNotIn("`player_look_at`", call)
+        look = [
+            row
+            for row in rows
+            if "`player_look_at`" in row[0]
+            and "`broker_infrastructure_missing`" in row[1]
+        ]
+        self.assertEqual(
+            len(look),
+            1,
+            [row[0] for row in rows if "`player_look_at`" in row[0]],
+        )
+        _call, answer, meaning = look[0]
+        self.assertIn("`lease_required`", answer)
+        self.assertIn("`bridge_capability_missing`", answer)
+        self.assertIn("`--require-version`", answer + meaning)
+
+    def test_require_version_paragraph_says_which_rows_reach_the_daemon(self) -> None:
+        section = _servermod_sections()["## What each one answers"]
+        paragraphs = [
+            block.strip()
+            for block in section.split("\n\n")
+            if "`--require-version`" in block and not block.lstrip().startswith("|")
+        ]
+        self.assertEqual(len(paragraphs), 1, paragraphs)
+        paragraph = paragraphs[0]
+        self.assertIn("`player_look_at`", paragraph)
+        self.assertIn("`bridge_capability_missing`", paragraph)
+        self.assertIn("timeout row", paragraph)
+        for tool in (
+            "actor_emote",
+            "camera_path_play",
+            "camera_set",
+            "dev_free_camera_set",
+            "hud_set",
+            "player_view_set",
+            "player_respawn",
+            "ui_menu_set",
+        ):
+            self.assertIn(f"`{tool}`", paragraph)
+
+
+class ServerModAnswerDetailsDocsTest(unittest.TestCase):
+    """Details of three answers the page used to state without qualification."""
+
+    def test_timeout_row_names_longer_waits_and_client_process_gone(self) -> None:
+        from dayz_mcp import player_move, tool_args, ui_dialog
+
+        self.assertEqual(ui_dialog.BRIDGE_SLACK_S, 10.0)
+        self.assertEqual(tool_args.INPUT_TRIGGER_HOLD_SLACK_S, 5.0)
+        self.assertEqual(player_move.HOLD_SLACK_S, 5.0)
+        answers = _servermod_sections()["## What each one answers"]
+        self.assertIn("`timeout_s` + 10 s", answers)
+        self.assertIn("`hold_s` + 5 s", answers)
+        self.assertIn("`client_process_gone`", answers)
+        self.assertIn("`ui_dialog`", answers)
+
+    def test_player_teleport_names_non_car_transports(self) -> None:
+        bridge = _addon_text("5_Mission", "MCPBridge.c")
+        self.assertTrue(
+            "if (!car || !car.IsAuthorityOwner())" in bridge,
+            "player_teleport no longer refuses a non-CarScript transport",
+        )
+        rows = [
+            row for row in _servermod_answer_rows() if "`player_teleport`" in row[0]
+        ]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("`occupant_client_seated`", rows[0][1])
+        self.assertIn("not a car", rows[0][1] + rows[0][2])
+
+    def test_session_release_names_the_lease_end_round(self) -> None:
+        self.assertTrue(
+            'return False, "close_support_unknown"'
+            in _module_text("dayz_mcp/loopback.py"),
+            "close_support_unknown is no longer a close destination cause",
+        )
+        rows = [
+            row for row in _servermod_answer_rows() if "`session_release`" in row[0]
+        ]
+        self.assertEqual(len(rows), 1)
+        text = rows[0][1] + rows[0][2]
+        self.assertIn("`lease_end.unconfirmed`", text)
+        self.assertIn("`close_support_unknown`", text)
+
+
 # PX9 c P2 (#343): with a lease-end round, a reachable peer whose fresh census
 # does not announce the close gets neither a close nor a debt
 # (close_not_supported, the bridge 12 exemption of the plan's section 2.4), so
