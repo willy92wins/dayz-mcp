@@ -534,7 +534,20 @@ class Supervisor:
                 beat = self._heartbeat(generation)
 
             self._retire(generation)
-            replacement = self.start_worker()
+            try:
+                replacement = self.start_worker()
+            except OSError as exc:
+                # A PC short of memory refuses new processes. Parked as after a failed
+                # wake, so the next host line tries again.
+                self._log(f"no worker could be started for the reload: {exc}")
+                self._park_after_failed_wake(generation)
+                refusal = getattr(exc, "winerror", None) or exc.errno
+                self._reply(
+                    request_id,
+                    {"error": "worker_start_failed", "os_error": refusal},
+                    is_error=True,
+                )
+                return
             replayed = self._replay_handshake(replacement, self._replay_timeout_s)
             if not replayed:
                 # The replacement's exit code when the reload gave up on it, or

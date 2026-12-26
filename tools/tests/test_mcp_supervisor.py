@@ -46,6 +46,13 @@ def _is_beat(message: dict) -> bool:
     return message.get("params", {}).get("name") == LEASE_RENEW_TOOL
 
 
+def _wait_for_the_reload_to_end() -> None:
+    """Its answer goes out a little before the end."""
+    for thread in threading.enumerate():
+        if thread.name == "dayz-mcp-recycle":
+            thread.join(DEADLINE_S)
+
+
 class SupervisorTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self.host = _HostStream()
@@ -596,6 +603,29 @@ class WorkerDeathTest(SupervisorTestBase):
             self.host.wait_for(lambda m: m.get("id") == 8)["result"], {"ok": True}
         )
         self.assertFalse(any(m.get("id") == 8 for m in dead.sent))
+
+    def test_a_reload_that_can_start_no_worker_says_so_and_the_next_call_starts_one(self) -> None:
+        first = self.start()
+        self.handshake()
+        refusals = [OSError(1455, "The paging file is too small")]
+
+        def spawn() -> FakeWorker:
+            if refusals:
+                raise refusals.pop()
+            return self._spawn()
+
+        self.supervisor._spawn = spawn  # type: ignore[method-assign]
+        self.supervisor.handle_host_line(reload_call(7))
+        message = self.host.wait_for(lambda m: m.get("id") == 7)
+        self.assertTrue(message["result"]["isError"])
+        self.assertEqual(
+            result_text(message), {"error": "worker_start_failed", "os_error": 1455}
+        )
+        self.assertTrue(first.stdin_closed.is_set())
+        _wait_for_the_reload_to_end()
+        self.supervisor.handle_host_line(self._call(8))
+        self.assertEqual(len(self.workers), 2)
+        self.workers[1].wait_for_sent(lambda m: m.get("id") == 8)
 
     def test_a_reserved_failure_keeps_itself_off_the_host_wire(self) -> None:
         # A heartbeat whose write fails is the supervisor's own request: its failure
@@ -1552,10 +1582,7 @@ class ModernSessionTest(SupervisorTestBase):
     def _reload_answer(self, ident: int) -> dict:
         self.supervisor.handle_host_line(_reload(ident, _MODERN_META))
         answer = self.host.wait_for(lambda m: m.get("id") == ident)
-        # What it sends after its answer is out too.
-        for thread in threading.enumerate():
-            if thread.name == "dayz-mcp-recycle":
-                thread.join(DEADLINE_S)
+        _wait_for_the_reload_to_end()
         return answer
 
     def _assert_asked_as_the_host(self, worker: FakeWorker) -> None:
