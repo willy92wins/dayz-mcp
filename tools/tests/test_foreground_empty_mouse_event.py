@@ -16,18 +16,20 @@ Contract pinned here, through the real foreground_run path with a fake Win32 lay
 - an event that answers 0 or raises changes nothing: one ask, same answer;
 - a window of another pid, a minimized window and a window that is gone are not
   asked for, so no event is sent;
-- the event counts as input for GetLastInputInfo, so window_foreground remembers
-  the event it sent that went in (the two GetTickCount reads around SendInput and
-  the person's tick before it) and person_input_tick gives that tick back for the
-  ticks the event left, with EVENT_TICK_SLACK_MS at the end, modulo 2**32; a
-  person's later input, a tick outside the event and an event that did not go in
-  are not translated;
-- a reader that runs while SendInput has not returned yet already gets the
-  person's tick: the event's window is published before SendInput, and the
-  memory is put back as it was when SendInput answers 0 or raises;
-- a second event whose SendInput answers 1 without Windows recording it (UIPI)
-  or whose tick lands after SendInput returns keeps the earlier event's window,
-  so the earlier event's tick still reads as the person's in every reader;
+- the event counts as input for GetLastInputInfo, so window_foreground keeps one
+  tuple of event windows (the two GetTickCount reads around SendInput and the
+  person's tick before it) and person_input_tick gives that tick back for the
+  ticks a window holds, with EVENT_TICK_SLACK_MS at the end, modulo 2**32; a
+  person's later input, a tick outside every window and an event that did not go
+  in are not translated;
+- the new window is in the tuple before SendInput runs, open at the end (after
+  is None: any tick from its first read on is ours until SendInput returns) and
+  the memory is put back as it was when SendInput answers 0 or raises; the
+  tuple never holds more than two windows, the new one and the one holding the
+  tick read just before the send, so a second event whose SendInput answers 1
+  without Windows recording it (UIPI) or whose tick lands after SendInput
+  returns, and a reader that held the first event's tick, still read the
+  person's tick;
 - the three readers of the last-input tick (window_foreground's input_idle_s,
   input_activity's last_input_tick and launch_focus's idle_s) pass it through
   person_input_tick: a denied answer carries the person's idle time, a second
@@ -172,22 +174,15 @@ class _EventMemoryCase(unittest.TestCase):
     """Starts each test with no remembered event and leaves the module as it was."""
 
     def setUp(self) -> None:
-        saved: tuple[tuple[int, int, int] | None, tuple[tuple[int, int, int], ...]] = (
-            getattr(window_foreground, "_LAST_EMPTY_EVENT", None),
-            getattr(window_foreground, "_EARLIER_EMPTY_EVENTS", ()),
+        saved: tuple[tuple[int, int | None, int], ...] = getattr(
+            window_foreground, "_EMPTY_EVENT_WINDOWS", ()
         )
-        window_foreground._LAST_EMPTY_EVENT = None
-        window_foreground._EARLIER_EMPTY_EVENTS = ()
+        window_foreground._EMPTY_EVENT_WINDOWS = ()
         self.addCleanup(self._restore_event_memory, saved)
 
     @staticmethod
-    def _restore_event_memory(
-        saved: tuple[tuple[int, int, int] | None, tuple[tuple[int, int, int], ...]],
-    ) -> None:
-        (
-            window_foreground._LAST_EMPTY_EVENT,
-            window_foreground._EARLIER_EMPTY_EVENTS,
-        ) = saved
+    def _restore_event_memory(saved: tuple[tuple[int, int | None, int], ...]) -> None:
+        window_foreground._EMPTY_EVENT_WINDOWS = saved
 
 
 class _LifecycleCase(_EventMemoryCase):
@@ -529,7 +524,7 @@ class PersonInputTickTest(_EventMemoryCase):
         return window_foreground.bind_real_win32()
 
     def test_with_no_event_the_tick_is_returned_as_given(self) -> None:
-        self.assertIsNone(window_foreground._LAST_EMPTY_EVENT)
+        self.assertEqual(window_foreground._EMPTY_EVENT_WINDOWS, ())
         for value in (0, 500, 5_000_000, 0xFFFFFFFF):
             with self.subTest(tick=value):
                 self.assertEqual(window_foreground.person_input_tick(value), value)
@@ -568,14 +563,13 @@ class PersonInputTickTest(_EventMemoryCase):
         tick = _Tick(tick=5_000_000, person_idle_ms=3_545_000)
         fns = self.bind(tick)
         self.assertIs(fns.send_input(), True)
-        first = window_foreground._LAST_EMPTY_EVENT
-        assert first is not None
+        first = window_foreground._EMPTY_EVENT_WINDOWS
+        self.assertEqual(first, ((5_000_000, 5_000_000, 1_455_000),))
         tick.advance(500)
         self.assertIs(fns.send_input(), True)
-        second = window_foreground._LAST_EMPTY_EVENT
-        assert second is not None
-        self.assertEqual(second[2], first[2])
-        self.assertEqual(window_foreground.person_input_tick(5_000_500), first[2])
+        second = window_foreground._EMPTY_EVENT_WINDOWS
+        self.assertEqual(second, ((5_000_500, 5_000_500, 1_455_000), first[0]))
+        self.assertEqual(window_foreground.person_input_tick(5_000_500), 1_455_000)
         self.assertEqual(fns.input_idle_s(), 3545.5)
 
     def test_a_person_between_two_events_is_the_tick_kept(self) -> None:
@@ -587,6 +581,9 @@ class PersonInputTickTest(_EventMemoryCase):
         typed = tick.tick
         tick.advance(300)
         self.assertIs(fns.send_input(), True)
+        self.assertEqual(
+            window_foreground._EMPTY_EVENT_WINDOWS, ((5_000_500, 5_000_500, typed),)
+        )
         self.assertEqual(window_foreground.person_input_tick(tick.tick), typed)
 
     def test_the_ticks_wrap_modulo_2_to_32(self) -> None:
@@ -614,7 +611,7 @@ class PersonInputTickTest(_EventMemoryCase):
                         fns.send_input()
                 else:
                     self.assertIs(fns.send_input(), False)
-                self.assertIsNone(window_foreground._LAST_EMPTY_EVENT)
+                self.assertEqual(window_foreground._EMPTY_EVENT_WINDOWS, ())
                 self.assertEqual(window_foreground.person_input_tick(5_000_000), 5_000_000)
 
     def test_a_reader_during_send_input_reads_the_persons_tick(self) -> None:
@@ -628,12 +625,29 @@ class PersonInputTickTest(_EventMemoryCase):
             while_sending.append(
                 (window_foreground.person_input_tick(tick.last_input), fns.input_idle_s())
             )
+            newest = window_foreground._EMPTY_EVENT_WINDOWS[0]
+            self.assertIsNone(newest[1])
 
         tick.during_send = read_while_sending
         self.assertIs(fns.send_input(), True)
         self.assertEqual(while_sending, [(1_455_000, 3545.0)])
         self.assertEqual(window_foreground.person_input_tick(5_000_000), 1_455_000)
         self.assertEqual(fns.input_idle_s(), 3545.0)
+
+    def test_a_reader_holding_the_first_events_tick_still_finds_it_after_the_second_is_recorded(self) -> None:
+        # take_sample reads the tick first and translates it afterwards.
+        tick = _Tick(tick=5_000_000, person_idle_ms=3_545_000)
+        fns = self.bind(tick)
+        self.assertIs(fns.send_input(), True)
+        held = tick.last_input
+        self.assertEqual(held, 5_000_000)
+        tick.advance(2_000)
+        self.assertIs(fns.send_input(), True)
+        self.assertEqual(tick.last_input, 5_002_000)
+        self.assertEqual(window_foreground.person_input_tick(held), 1_455_000)
+        self.assertEqual(len(window_foreground._EMPTY_EVENT_WINDOWS), 2)
+        self.assertEqual(window_foreground.person_input_tick(5_002_000), 1_455_000)
+        self.assertEqual(fns.input_idle_s(), 3547.0)
 
     def test_a_second_event_windows_does_not_record_keeps_the_first_events_window(self) -> None:
         # As under UIPI: SendInput answers 1 and discards the event, so
@@ -671,11 +685,11 @@ class PersonInputTickTest(_EventMemoryCase):
         tick = _Tick(tick=5_000_000, person_idle_ms=3_545_000)
         fns = self.bind(tick)
         self.assertIs(fns.send_input(), True)
-        saved = window_foreground._LAST_EMPTY_EVENT
+        saved = window_foreground._EMPTY_EVENT_WINDOWS
         tick.advance(500)
         tick.send = 0
         self.assertIs(fns.send_input(), False)
-        self.assertEqual(window_foreground._LAST_EMPTY_EVENT, saved)
+        self.assertEqual(window_foreground._EMPTY_EVENT_WINDOWS, saved)
 
 
 class LaunchFocusIdleTest(_EventMemoryCase):
@@ -766,19 +780,21 @@ class HumanInputTest(_LifecycleCase):
             self.assertEqual(self.lifecycle._human_input_at.get(key), typed.last_input_epoch)
             self.assertAlmostEqual(self.lifecycle._human_input_at[key], 100.5)
 
-    def _bind_real_idle_and_event(self, tick: _Tick) -> input_activity.Win32InputFns:
+    def _bind_real_layers(
+        self, tick: _Tick
+    ) -> tuple[window_foreground.Win32ForegroundFns, input_activity.Win32InputFns]:
         foreground = window_foreground.bind_real_win32()
         self.lifecycle.foreground_fns = dataclasses.replace(
             self.desktop.foreground_fns(),
             input_idle_s=foreground.input_idle_s,
             send_input=foreground.send_input,
         )
-        return input_activity.bind_real_win32()
+        return foreground, input_activity.bind_real_win32()
 
     def test_a_sample_taken_while_the_event_is_sent_is_not_human_input(self) -> None:
         tick = _Tick(tick=5_000_000, person_idle_ms=3_545_000)
         with mock.patch.object(ctypes, "WinDLL", _fake_windll(tick), create=True):
-            input_fns = self._bind_real_idle_and_event(tick)
+            _foreground, input_fns = self._bind_real_layers(tick)
             before = input_activity.take_sample(input_fns, 100.0)
             self.assertEqual(before.last_input_tick, 1_455_000)
             self.assertEqual(self.lifecycle.record_input_sample(before), [])
@@ -803,7 +819,7 @@ class HumanInputTest(_LifecycleCase):
     def test_a_second_event_that_windows_does_not_record_is_not_human_input(self) -> None:
         tick = _Tick(tick=5_000_000, person_idle_ms=3_545_000)
         with mock.patch.object(ctypes, "WinDLL", _fake_windll(tick), create=True):
-            input_fns = self._bind_real_idle_and_event(tick)
+            _foreground, input_fns = self._bind_real_layers(tick)
             before = input_activity.take_sample(input_fns, 100.0)
             self.assertEqual(before.last_input_tick, 1_455_000)
             self.assertEqual(self.lifecycle.record_input_sample(before), [])
@@ -819,6 +835,95 @@ class HumanInputTest(_LifecycleCase):
             key = self.lifecycle._activity_key(RUN_ID)
             self.assertEqual(self.lifecycle._human_input_count.get(key, 0), 0)
             self.assertNotIn(key, self.lifecycle._human_input_at)
+
+    def test_an_event_recorded_40_ms_after_before_reads_as_the_person_in_all_three_readers(self) -> None:
+        tick = _Tick(tick=5_000_000, person_idle_ms=3_545_000)
+        with mock.patch.object(ctypes, "WinDLL", _fake_windll(tick), create=True):
+            foreground, input_fns = self._bind_real_layers(tick)
+            focus = launch_focus.bind_real_win32()
+            before = input_activity.take_sample(input_fns, 100.0)
+            self.assertEqual(before.last_input_tick, 1_455_000)
+            self.assertEqual(self.lifecycle.record_input_sample(before), [])
+            tick.during_send_ms = 40
+            while_sending: list[tuple[int, int, float, float, input_activity.InputSample]] = []
+
+            def read_while_sending() -> None:
+                while_sending.append(
+                    (
+                        tick.last_input,
+                        window_foreground.person_input_tick(tick.last_input),
+                        foreground.input_idle_s(),
+                        focus.idle_s(),
+                        input_activity.take_sample(input_fns, 100.25),
+                    )
+                )
+                self.assertIsNone(window_foreground._EMPTY_EVENT_WINDOWS[0][1])
+
+            tick.during_send = read_while_sending
+            self.assertEqual(
+                self.foreground(),
+                {"run_id": RUN_ID, "state": "foreground", "granted": True, "held_s": 0.0},
+            )
+            self.assertEqual(len(while_sending), 1)
+            recorded, person, fg_idle, focus_idle, sample = while_sending[0]
+            self.assertEqual(recorded, 5_000_040)
+            self.assertEqual(person, 1_455_000)
+            self.assertEqual(fg_idle, 3545.04)
+            self.assertEqual(focus_idle, 3545.04)
+            self.assertTrue(sample.ok)
+            self.assertEqual(sample.last_input_tick, 1_455_000)
+            self.assertEqual(sample.idle_ms, 3_545_040)
+            self.assertEqual(self.lifecycle.record_input_sample(sample), [])
+            key = self.lifecycle._activity_key(RUN_ID)
+            self.assertEqual(self.lifecycle._human_input_count.get(key, 0), 0)
+            self.assertEqual(
+                window_foreground._EMPTY_EVENT_WINDOWS,
+                ((5_000_000, 5_000_040, 1_455_000),),
+            )
+            self.assertEqual(foreground.input_idle_s(), 3545.04)
+            self.assertEqual(focus.idle_s(), 3545.04)
+            self.assertEqual(input_fns.last_input_tick(), 1_455_000)
+
+    def test_twenty_events_windows_does_not_record_keep_two_windows_and_read_as_the_person(self) -> None:
+        tick = _Tick(tick=5_000_000, person_idle_ms=3_545_000)
+        with mock.patch.object(ctypes, "WinDLL", _fake_windll(tick), create=True):
+            _foreground, input_fns = self._bind_real_layers(tick)
+            focus = launch_focus.bind_real_win32()
+            before = input_activity.take_sample(input_fns, 100.0)
+            self.assertEqual(before.last_input_tick, 1_455_000)
+            self.assertEqual(self.lifecycle.record_input_sample(before), [])
+            self.assertEqual(self.foreground()["state"], "foreground")
+            self.assertEqual(
+                window_foreground._EMPTY_EVENT_WINDOWS,
+                ((5_000_000, 5_000_000, 1_455_000),),
+            )
+            tick.record = False
+            at = 100.0
+            for _ in range(20):
+                tick.advance(500)
+                self.assertEqual(self.foreground()["state"], "foreground")
+                windows = window_foreground._EMPTY_EVENT_WINDOWS
+                self.assertEqual(len(windows), 2)
+                self.assertEqual(windows[1], (5_000_000, 5_000_000, 1_455_000))
+                person = 1_455_000
+                self.assertEqual(window_foreground.person_input_tick(tick.last_input), person)
+                self.assertEqual(input_fns.last_input_tick(), person)
+                self.assertEqual(focus.idle_s(), (tick.tick - person) / 1000.0)
+                at += 0.25
+                sample = input_activity.take_sample(input_fns, at)
+                self.assertEqual(sample.last_input_tick, person)
+                self.assertEqual(self.lifecycle.record_input_sample(sample), [])
+            key = self.lifecycle._activity_key(RUN_ID)
+            self.assertEqual(self.lifecycle._human_input_count.get(key, 0), 0)
+            # A person at the keyboard afterwards is human input, as always.
+            tick.advance(250)
+            tick.person_types()
+            typed = input_activity.take_sample(input_fns, at + 0.25)
+            self.assertEqual(typed.last_input_tick, tick.last_input)
+            self.assertEqual(window_foreground.person_input_tick(tick.last_input), tick.last_input)
+            self.assertEqual(focus.idle_s(), 0.0)
+            self.assertEqual(self.lifecycle.record_input_sample(typed), [RUN_ID])
+            self.assertEqual(self.lifecycle._human_input_count.get(key, 0), 1)
 
 
 class _FakeUser32:

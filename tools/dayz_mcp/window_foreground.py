@@ -20,17 +20,13 @@ presses nothing) is sent with SendInput right before the ask, and only when
 the idle time read first (input_idle_s) is at least MIN_IDLE_FOR_EVENT_S:
 with less, the refusal protects a person typing or clicking in another
 window. GetLastInputInfo records the event as the last input, so this module
-remembers the event it sent that went in (written before SendInput runs, so a
-reader that sees the tick while the call has not returned still gets the
-person's, and the windows of earlier events of the same person tick are kept
-until one is seen recorded or the person's tick moves) and
-person_input_tick() gives back the tick of the person's last input for the
-ticks it left; the three readers of that tick (this module's input_idle_s,
-input_activity and launch_focus) pass it through it, and the event never
-reads as input of a person. An event that fails changes nothing. A refusal
-is the answer, and nothing here asks again: after a denial it is worth
-trying again once nobody has touched the PC for MIN_IDLE_FOR_EVENT_S
-seconds, or having the person click the DayZ window.
+keeps the ticks the event may have left and person_input_tick() gives back
+the tick of the person's last input for them; the three readers of that
+tick (this module's input_idle_s, input_activity and launch_focus) pass it
+through it, and the event never reads as input of a person. An event that
+fails changes nothing. A refusal is the answer, and nothing here asks again:
+after a denial it is worth trying again once nobody has touched the PC for
+MIN_IDLE_FOR_EVENT_S seconds, or having the person click the DayZ window.
 A minimized window is not asked for: bringing it back takes SW_RESTORE. The
 windows of a process are the ones window_close lists. Win32 callables are
 injectable so tests never touch the desktop.
@@ -62,6 +58,8 @@ MIN_IDLE_FOR_EVENT_S = 10.0
 # SendInput.
 EVENT_TICK_SLACK_MS = 16
 _TICK_MASK = 0xFFFFFFFF
+# GetTickCount wraps every 49.7 days: half a turn behind is a turn ahead.
+_TICK_HALF = 0x80000000
 
 
 @dataclass(frozen=True)
@@ -79,40 +77,43 @@ class Win32ForegroundFns:
 
 _REAL: Win32ForegroundFns | None = None
 
-# The last empty mouse event that went in: the GetTickCount read right before
-# SendInput, the one read right after it, and the tick of the last input by a
-# person before it (translated, if an earlier event of ours left that tick).
-# While SendInput runs it holds (before, before, person).
-_LAST_EMPTY_EVENT: tuple[int, int, int] | None = None
-# Events of the same person tick sent before the last one. SendInput can
-# answer 1 without Windows recording the event (UIPI discards it, or the tick
-# lands late), and the tick of the earlier event is still the last input then.
-_EARLIER_EMPTY_EVENTS: tuple[tuple[int, int, int], ...] = ()
-# One SendInput at a time: the in-flight entry is not another sender's to
+# The empty mouse events that went in, newest first: each window is the
+# GetTickCount read right before SendInput, the one read right after it and
+# the tick of the last input by a person before the event. after is None while
+# SendInput runs: from before on, a tick is that event's. At most two windows:
+# the new one and the one holding the tick read before the send, the only one
+# Windows can still give back.
+_EMPTY_EVENT_WINDOWS: tuple[tuple[int, int | None, int], ...] = ()
+# One SendInput at a time: the in-flight window is not another sender's to
 # overwrite or restore.
 _SEND_LOCK = threading.Lock()
+
+
+def _window_has(window: tuple[int, int | None, int], tick: int) -> bool:
+    """True when ``tick`` is one the event of ``window`` can have left."""
+
+    before, after, _person = window
+    elapsed = (tick - before) & _TICK_MASK
+    if after is None:
+        return elapsed < _TICK_HALF
+    return elapsed <= ((after - before) & _TICK_MASK) + EVENT_TICK_SLACK_MS
 
 
 def person_input_tick(tick: int) -> int:
     """The tick GetLastInputInfo would give if only a person touched the PC.
 
     GetLastInputInfo records the empty mouse event this module sends as
-    input. A tick between the two GetTickCount reads taken around SendInput,
-    with EVENT_TICK_SLACK_MS at the end, is that event: the tick of the
-    person's last input before it is returned instead. Events of the same
-    person tick sent before it keep their windows too. Any other tick is
-    returned as given. Subtractions are modulo 2**32, as GetTickCount wraps
-    there every 49.7 days.
+    input. A tick in one of the remembered windows of that event (between the
+    two GetTickCount reads taken around SendInput, with EVENT_TICK_SLACK_MS
+    at the end; while SendInput runs, from the first read on) is that event:
+    the tick of the person's last input before it is returned instead. Any
+    other tick is returned as given. Subtractions are modulo 2**32, as
+    GetTickCount wraps there every 49.7 days.
     """
 
-    event = _LAST_EMPTY_EVENT
-    if event is None:
-        return tick
-    for before, after, person in (event, *_EARLIER_EMPTY_EVENTS):
-        elapsed = (tick - before) & _TICK_MASK
-        span = ((after - before) & _TICK_MASK) + EVENT_TICK_SLACK_MS
-        if elapsed <= span:
-            return person
+    for window in _EMPTY_EVENT_WINDOWS:
+        if _window_has(window, tick):
+            return window[2]
     return tick
 
 
@@ -214,43 +215,31 @@ def bind_real_win32() -> Win32ForegroundFns:
         return ((tick_count() - person) & _TICK_MASK) / 1000.0
 
     def send_empty_mouse_input() -> bool:
-        global _LAST_EMPTY_EVENT, _EARLIER_EMPTY_EVENTS
+        global _EMPTY_EVENT_WINDOWS
         event = _Input()
         event.type = 0  # INPUT_MOUSE: no movement, no button, every field zero
         with _SEND_LOCK:
-            person = person_input_tick(last_input_tick())
+            latest = last_input_tick()
+            person = person_input_tick(latest)
             before = tick_count()
-            prior = _LAST_EMPTY_EVENT
-            saved = (_LAST_EMPTY_EVENT, _EARLIER_EMPTY_EVENTS)
-            earlier = (
-                (prior, *_EARLIER_EMPTY_EVENTS)
-                if prior is not None and prior[2] == person
-                else ()
-            )
-            # In flight: SendInput sets the tick before it returns, so a
-            # reader in between must already find this window.
-            _EARLIER_EMPTY_EVENTS = earlier
-            _LAST_EMPTY_EVENT = (before, before, person)
+            saved = _EMPTY_EVENT_WINDOWS
+            # Only the window holding the tick Windows last gave can be read
+            # again: the new event replaces it or, if Windows discards the
+            # event, that tick stays.
+            held = next((w for w in saved if _window_has(w, latest)), None)
+            kept = () if held is None else (held,)
+            _EMPTY_EVENT_WINDOWS = ((before, None, person), *kept)
             try:
-                sent = user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(event))
+                sent = user32.SendInput(
+                    1, ctypes.byref(event), ctypes.sizeof(event)
+                )
             except BaseException:
-                _LAST_EMPTY_EVENT, _EARLIER_EMPTY_EVENTS = saved
+                _EMPTY_EVENT_WINDOWS = saved
                 raise
             if not sent:
-                _LAST_EMPTY_EVENT, _EARLIER_EMPTY_EVENTS = saved
+                _EMPTY_EVENT_WINDOWS = saved
                 return False
-            after = tick_count()
-            _LAST_EMPTY_EVENT = (before, after, person)
-            try:
-                recorded = last_input_tick()
-            except Exception:
-                return True
-            if ((recorded - before) & _TICK_MASK) <= (
-                ((after - before) & _TICK_MASK) + EVENT_TICK_SLACK_MS
-            ):
-                # Windows recorded this event: the earlier windows are out of
-                # reach until the tick wraps.
-                _EARLIER_EMPTY_EVENTS = ()
+            _EMPTY_EVENT_WINDOWS = ((before, tick_count(), person), *kept)
             return True
 
     return Win32ForegroundFns(
