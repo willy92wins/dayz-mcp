@@ -84,7 +84,7 @@ _ADDON_BUILDER_MISSING = (
 )
 _ADDON_LOG_NAME = "addonbuilder.log"
 _GENERIC_READ = 0x80000000
-_FILE_SHARE_ALL = 0x00000007
+_FILE_SHARE_READ_WRITE = 0x00000003
 _OPEN_EXISTING = 3
 _FILE_ATTRIBUTE_NORMAL = 0x80
 _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
@@ -684,7 +684,7 @@ def _pbo_open_winerror(path: Path) -> int | None:
     handle = _kernel32.CreateFileW(
         str(path),
         _GENERIC_READ,
-        _FILE_SHARE_ALL,
+        _FILE_SHARE_READ_WRITE,
         None,
         _OPEN_EXISTING,
         _FILE_ATTRIBUTE_NORMAL,
