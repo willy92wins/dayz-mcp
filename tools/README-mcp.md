@@ -774,7 +774,7 @@ Every reply from a tool that goes through the game bridge (the game verbs, such 
 In one measured run, 264 of 264 `surface_query` replies and 1489 of 1489 `scene_raycast` replies came with an empty `error`, `ok` 1 and valid data.
 A failure shows as `ok` 0 with a named error, or as an error of the tool call itself (`Error executing tool ...`).
 A reply whose JSON carried a number with no JSON form (`NaN`, `Infinity`, `1.#IND`, ...) arrives with those values as `null` and every lost path named in `non_finite_fields` (twenty at most, in reply order), so a `null` there is a number the game could not serialise and not a measured zero.
-When the reply still does not read as JSON, the tool fails with `reply_not_json` and the position of the break: the game did answer, so an order that changes something may already have run and has to be checked before it is repeated.
+When the reply still does not read as JSON, the tool fails with `reply_not_json` and the position of the break: the game did answer, so an order that changes something may already have run and has to be checked before it is repeated. When the daemon has something to undo for that order (a hold, a look, a drive, a camera path, an AI group), it undoes it at that moment.
 Where a tool has its own result field, that field decides; `wait_for` no longer answers a plain result when its budget runs out (see below), so `satisfied` is the field that decides a wait that did answer.
 The lifecycle and session tools that the daemon answers itself (`dayz_test_run`, `dayz_test_close`, `session_*`, `bridge_status`) have their own shapes; `dayz_test_close` has no `ok` at all.
 
