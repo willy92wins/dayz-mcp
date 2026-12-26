@@ -415,15 +415,15 @@ A mutation without a lease returns `lease_required`. Call `session_acquire_wait`
 
 | Propósito | Valor | Fuente |
 |---|---:|---|
-| Heartbeat de lease durante trabajo exclusivo | 45 s | `tools/dayz_mcp/lease_supervisor.py:12` `HEARTBEAT_INTERVAL_S` |
-| TTL de lease y waiter de sesión | 120 s | `tools/dayz_mcp/session_coordination.py:15` `SESSION_TTL_S`; contrato H4 `product-spec.md:139` |
-| Gracia post-TTL (0ab2) | 90 s | `tools/dayz_mcp/session_coordination.py:16` `LEASE_GRACE_S` |
-| Heartbeat del claim de caja durante launch | 30 s | `tools/dayz_mcp/server.py:110` `BOX_CLAIM_HEARTBEAT_S` |
-| TTL del claim de caja ya concedido | 600 s | `tools/dayz_mcp/session_coordination.py:18` `BOX_CLAIM_TTL_S` |
-| Presupuesto máximo wait_for / wait_for_box | 600 s | `tools/dayz_mcp/server.py:106` `WAIT_FOR_MAX_TIMEOUT_S` y `:107` `BOX_WAIT_MAX_S` |
-| Poll interno genérico / mínimo wait_for / poll box | 0,05 / 0,5 / 1 s | `tools/dayz_mcp/server.py:105` `POLL_INTERVAL_S` / `:111` `WAIT_FOR_MIN_POLL_INTERVAL_S` / `:108` `BOX_WAIT_POLL_S` |
-| Pin máximo de una operación | 300 s | `tools/dayz_mcp/session_coordination.py:42` `MAX_OPERATION_PIN_S` |
-| Timeout sondeo netstat TCP / UDP | 10 / 3 s | `tools/dayz_mcp/orphan_guard.py:380` y `:473`; no son TTL |
+| Heartbeat de lease durante trabajo exclusivo | 45 s | `tools/dayz_mcp/lease_supervisor.py` `HEARTBEAT_INTERVAL_S` |
+| TTL de lease y waiter de sesión | 120 s | `tools/dayz_mcp/session_coordination.py` `SESSION_TTL_S`; contrato H4 `product-spec.md`, «H — Coordinación segura de sesiones de agentes» |
+| Gracia post-TTL (0ab2) | 90 s | `tools/dayz_mcp/session_coordination.py` `LEASE_GRACE_S` |
+| Heartbeat del claim de caja durante launch | 30 s | `tools/dayz_mcp/server.py` `BOX_CLAIM_HEARTBEAT_S` |
+| TTL del claim de caja ya concedido | 600 s | `tools/dayz_mcp/session_coordination.py` `BOX_CLAIM_TTL_S` |
+| Presupuesto máximo wait_for / wait_for_box | 600 s | `tools/dayz_mcp/server.py` `WAIT_FOR_MAX_TIMEOUT_S` y `BOX_WAIT_MAX_S` |
+| Poll interno genérico / mínimo wait_for / poll box | 0,05 / 0,5 / 1 s | `tools/dayz_mcp/server.py` `POLL_INTERVAL_S` / `WAIT_FOR_MIN_POLL_INTERVAL_S` / `BOX_WAIT_POLL_S` |
+| Pin máximo de una operación | 300 s | `tools/dayz_mcp/session_coordination.py` `MAX_OPERATION_PIN_S` |
+| Timeout sondeo netstat TCP / UDP | 10 / 3 s | `tools/dayz_mcp/orphan_guard.py` `listener_pid_for_port` / `_udp_holders_via_netstat`; no son TTL |
 
 Nota: el heartbeat de 45 s es cadencia de refresco, NO un TTL. 120 s es el TTL. La gracia de 90 s (`LEASE_GRACE_S`) es posterior al TTL y no persiste tras un restart del host. No se requiere heartbeat manual durante `dayz_test_run` ni `dayz_test_stop` (el launcher gestiona su propio lease internamente; el supervisor de 45 s corre en ambos). En una sesión interactiva, una pausa mayor de 120 s sin llamada que renueve requiere `session_heartbeat`; `session_status` no renueva. `session_release` deja un run adoptado vivo como `RUNNING_IDLE` sin dueño; para pararlo usar `dayz_test_stop`.
 
@@ -774,7 +774,7 @@ Every reply from a tool that goes through the game bridge (the game verbs, such 
 In one measured run, 264 of 264 `surface_query` replies and 1489 of 1489 `scene_raycast` replies came with an empty `error`, `ok` 1 and valid data.
 A failure shows as `ok` 0 with a named error, or as an error of the tool call itself (`Error executing tool ...`).
 A reply whose JSON carried a number with no JSON form (`NaN`, `Infinity`, `1.#IND`, ...) arrives with those values as `null` and every lost path named in `non_finite_fields` (twenty at most, in reply order), so a `null` there is a number the game could not serialise and not a measured zero.
-When the reply still does not read as JSON, the tool fails with `reply_not_json` and the position of the break: the game did answer, so an order that changes something may already have run and has to be checked before it is repeated. When the daemon has something to undo for that order (a hold, a look, a drive, a camera path, an AI group), it undoes it at that moment.
+When the reply still does not read as JSON, the tool fails with `reply_not_json` and the position of the break: the game did answer, so an order that changes something may already have run and has to be checked before it is repeated. When the daemon has something to undo for that order (a hold, a look, a drive, a camera path, an AI group), it sends the release at that moment; with a full command queue it cannot, and the answer does not say so.
 Where a tool has its own result field, that field decides; `wait_for` no longer answers a plain result when its budget runs out (see below), so `satisfied` is the field that decides a wait that did answer.
 The lifecycle and session tools that the daemon answers itself (`dayz_test_run`, `dayz_test_close`, `session_*`, `bridge_status`) have their own shapes; `dayz_test_close` has no `ok` at all.
 

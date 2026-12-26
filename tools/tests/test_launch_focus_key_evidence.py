@@ -922,17 +922,14 @@ class ShapeTest(_Case):
 
 
 class DocsTest(unittest.TestCase):
-    def test_the_changelog_names_the_new_fields_under_unreleased(self) -> None:
-        lines = (REPO / "CHANGELOG.md").read_text(encoding="utf-8").splitlines()
-        rest = lines[lines.index("## [Unreleased]") + 1 :]
-        end = next(
-            (index for index, line in enumerate(rest) if line.startswith("## [")),
-            len(rest),
-        )
-        unreleased = " ".join(rest[:end])
+    def test_the_changelog_names_the_new_fields_after_1_6(self) -> None:
+        changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
+        after_1_6 = changelog[
+            changelog.index("## [Unreleased]") : changelog.index("## [1.6]")
+        ]
         for name in sorted(NEW_KEYS):
-            self.assertIn("`%s`" % name, unreleased, name)
-        self.assertIn("5fe3", unreleased)
+            self.assertIn("`%s`" % name, after_1_6, name)
+        self.assertIn("5fe3", after_1_6)
 
 
 if __name__ == "__main__":

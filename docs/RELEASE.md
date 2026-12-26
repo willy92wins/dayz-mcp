@@ -7,15 +7,15 @@ already-built PBO and stages five verifiable release assets.
 ## 1. Bump and commit the release version
 
 Set the release version in
-[`tools/pyproject.toml:7`](../tools/pyproject.toml#L7). Use the same value, without
-the leading `v`, throughout this runbook. The v1.6 release already carries the wheel and `dayz-mcp-requirements.txt`. `llms-install.md` pins the same value there (`venv-X.Y.Z` and the release URL); bump both files together. `tools/tests/test_llms_install.py` does a real GET of every concrete `releases/download/...` asset the docs mention.
+[`version` in `tools/pyproject.toml`](../tools/pyproject.toml). Use the same value, without
+the leading `v`, throughout this runbook. The v1.6 release already carries the wheel and `dayz-mcp-requirements.txt`. `llms-install.md` pins the same value there (`venv-X.Y.Z` and the release URL); bump both files together. Close the changelog in the same commit: the entries under `## [Unreleased]` go to `## [X.Y.Z] - <date>`, and an empty `## [Unreleased]` stays above, because a test reads from that heading. `tools/tests/test_llms_install.py` does a real GET of every concrete `releases/download/...` asset the docs mention.
 
 [EXACT]
 
 ```powershell
 $Version = "X.Y.Z"
-git diff -- tools/pyproject.toml llms-install.md
-git add tools/pyproject.toml llms-install.md
+git diff -- tools/pyproject.toml llms-install.md CHANGELOG.md
+git add tools/pyproject.toml llms-install.md CHANGELOG.md
 git commit -m "Bump version to $Version"
 if (git status --porcelain) { throw "Release worktree is not clean" }
 ```
@@ -128,7 +128,7 @@ The command creates exactly these publishable assets:
 
 `VERSION.json` records `version`, `bridge_version`, `git_sha`, `pbo_sha256`, and
 `built_utc`. The bridge value comes from
-[`addon/scripts/5_Mission/MCPMessages.c:1`](../addon/scripts/5_Mission/MCPMessages.c#L1).
+[`MCP_BRIDGE_VERSION` in `addon/scripts/5_Mission/MCPMessages.c`](../addon/scripts/5_Mission/MCPMessages.c).
 
 ## 4. Recompute and verify every checksum
 
@@ -286,7 +286,7 @@ DayZ build. Without `-filePatching` the game reads the mod's files from the PBO
 only. Adopt the run with `session_acquire_wait`, since `dayz_test_close` needs the
 lease, and call `bridge_status`. The lease lapses 120 s after the last call that
 renews it
-([`tools/dayz_mcp/session_coordination.py:15`](../tools/dayz_mcp/session_coordination.py#L15)),
+([`SESSION_TTL_S` in `tools/dayz_mcp/session_coordination.py`](../tools/dayz_mcp/session_coordination.py)),
 and `session_status` does not renew it: call `session_heartbeat` before then, and
 adopt the run again if it lapsed. While the run is up, check which game and which
 PBO run with its profile folders and port. Set `$Profiles` to the `artifacts_paths`
@@ -295,7 +295,7 @@ default). The block reads only the `DayZDiag_x64.exe` processes that run with on
 of those profile folders and that port, and stops unless they are one server and
 one client. Both started after the swap: right before it moves the PBO in,
 `swap_pbo.ps1` checks that no DayZ process runs
-([`tools/dev/swap_pbo.ps1:318-323`](../tools/dev/swap_pbo.ps1#L318-L323)). The
+([`tools/dev/swap_pbo.ps1`](../tools/dev/swap_pbo.ps1)). The
 block cannot tell them from the processes of another run of the same project and
 instance that another session starts on that port after the swap: the profile
 folders do not carry the run's id.
@@ -356,7 +356,7 @@ evidence before the tag:
   with the game version the CHANGELOG names, `version_state` `ok`, capabilities
   `match`, and one `run_id`. The poll handshake compares the game version only when
   `expected_game_version` is set
-  ([`tools/dayz_mcp/core.py:69-70`](../tools/dayz_mcp/core.py#L69-L70)), so `ok`
+  ([`version_state_for` in `tools/dayz_mcp/core.py`](../tools/dayz_mcp/core.py)), so `ok`
   alone does not prove the build.
 - The JSON above: for each of the two processes the block read, the process id
   and start time, the role, the executable and its version, and the `@DayZ_MCP`
@@ -465,7 +465,7 @@ Matching checksums tie the published PBO to step 5's check: the `@DayZ_MCP` of
 both processes it read, the server and the client with the run's profile folders
 and port, held a PBO with the same `pbo_sha256` when the check ran. Finally, run
 the read-only doctor documented in
-[`tools/README-mcp.md:37-44`](../tools/README-mcp.md#L37-L44).
+[`tools/README-mcp.md`](../tools/README-mcp.md), «Startup and health».
 
 [EXACT]
 
@@ -479,7 +479,7 @@ the read-only doctor documented in
 Python and the bridge are version-gated by the poll handshake: the server expects
 a bridge version and classifies `<bridge_version>~<game_version>` as accepted or
 `version_mismatch`
-([`tools/dayz_mcp/core.py:17-47`](../tools/dayz_mcp/core.py#L17-L47)). The
+([`version_state_for` in `tools/dayz_mcp/core.py`](../tools/dayz_mcp/core.py)). The
 `bridge_version` in `VERSION.json` gives doctor and release diagnostics the
 release-side value needed to name a PBO/server mismatch instead of reporting an
 opaque failure. The live handshake result remains authoritative.
@@ -540,7 +540,7 @@ python tools/release/cleanroom.py `
 `--clients` takes `claude,codex`, `claude`, `codex` or `none`; `--claude-exe`
 and `--codex-exe` are passed to `setup` only for the clients requested.
 `--assets` is either a folder holding the five release assets (use it before
-publishing) or a tag such as `v1.6` (use it after publishing), which
+publishing) or a tag such as `v2.0` (use it after publishing), which
 downloads them from the GitHub release.
 
 With a folder, the wheel line of `dayz-mcp-requirements.txt` is checked

@@ -2,24 +2,26 @@
 
 DayZ-MCP runs on Windows, next to the game it drives. This page is the
 reference: the steps, what the installer does, and the host problems that fail
-closed. The user install — Workshop item plus the v1.6 release wheel, finished
+closed. The user install — Workshop item plus the v2.0 release wheel, finished
 with `dayz-mcp setup --json` — is [llms-install.md](../llms-install.md); the
 short version is [QUICKSTART.md](../QUICKSTART.md). The clone path described
-below is the development install.
+below is the development install. To remove dayz-mcp from the PC, see
+[Removing it](../llms-install.md#removing-it).
 
 ## What you need
 
 - Windows, with DayZ, DayZ Tools and DayZ Server installed from Steam (the server talks to
   `DayZDiag_x64`; a run loads the vanilla missions of DayZ Server, a free tool in the Steam library)
-- DayZ 1.30: v1.6 is verified on 1.30.164289
+- DayZ 1.30 (1.30.164484)
 - Python **3.11 or newer**
-- **Claude Code or Codex** installed as a native Windows executable — the
-  installer registers whichever you have. A host with only Codex registers and
-  then stops at startup: the daemon's provenance check still requires a Claude
-  Code registration (see "Partial registrations and the provenance gate" below).
-  The installed wheel path (`dayz-mcp setup`) requires Claude Code today and
-  does not support a Codex-only host yet; see
-  [llms-install.md](../llms-install.md).
+- **Claude Code or Codex** installed as a native Windows executable — either
+  one is enough, or both. The installed wheel path (`dayz-mcp setup`) registers
+  the clients it finds, and `--clients claude`, `--clients codex` or
+  `--clients claude,codex` chooses; see [llms-install.md](../llms-install.md).
+  The clone installer registers whichever client it finds too, but it writes no
+  daemon authority record: a Codex-only clone install registers and then stops
+  at startup, because the daemon's provenance check still requires a Claude Code
+  registration (see "Partial registrations and the provenance gate" below).
 - A DayZ server you are allowed to run mods on. The daemon binds `127.0.0.1`
   only and sits on the same machine as the game it drives — there is no remote
   mode and no multi-user mode, by design. The reference deployment is a local
@@ -116,13 +118,16 @@ to its JSON result, and `install-mcp.ps1` prints it as
 `dayz-mcp` entry warns the same way. The warning is computed from the host
 files (`~/.claude.json`, `~/.codex/config.toml`), not from the pinned manifest.
 
-The daemon's provenance check is sealed into the native launcher and needs a
-Claude Code registration; when `~/.codex/config.toml` exists it also needs the
-Codex registration. A Codex-only host registers and then stops at client
-startup with `daemon_provenance_incomplete`, and so does a Claude-only install
-on a machine whose Codex config exists without the entry. Register both clients
-(or, for the second case, remove/rename that Codex file) until the gate is
-relaxed; opening it needs a launcher rebuild and the owner's approval.
+The clone installer writes no daemon authority record, so this gate is what its
+daemon applies: the provenance check is sealed into the native launcher and
+needs a Claude Code registration; when `~/.codex/config.toml` exists it also
+needs the Codex registration. A Codex-only clone host registers and then stops
+at client startup with `daemon_provenance_incomplete`, and so does a
+Claude-only clone install on a machine whose Codex config exists without the
+entry. Register both clients (or, for the second case, remove/rename that Codex
+file) until the gate is relaxed; opening it needs a launcher rebuild and the
+owner's approval. With a record from `dayz-mcp setup`, the daemon asks only for
+the clients that were chosen.
 
 `--pin-clis` keeps the other client's pinned entry when its executable is still
 there and unchanged, so pinning one client does not break `dayz-mcp doctor` or
@@ -403,6 +408,30 @@ wins. The Python launcher does not approve each program that a child loads.
    .\.venv-mcp\Scripts\python.exe -m dayz_mcp.launcher_registry_update bootstrap
    .\.venv-mcp\Scripts\python.exe -m dayz_mcp.launcher_registry_update install-dayz-test-v1 --expected-sha256 <sha printed by bootstrap>
    ```
+
+## Updating
+
+The wheel install: follow "Updating from an earlier version" in
+[llms-install.md](../llms-install.md#updating-from-an-earlier-version).
+
+The clone: after `git pull`, do these again:
+
+- **`tools\.venv-mcp`.** From `tools`, `.\install-mcp.ps1` reuses the existing venv, reinstalls the pinned `requirements-mcp.txt` and the package
+  (`pip install -e`) and keeps the keyfile. It runs the knowledge pack (`git pull --ff-only` on an existing folder; `--sync` for `~/.agents/skills` only
+  with `-Register` and no `-Instance`) unless `-SkipKnowledgePack`. With `-Register`, an existing registration stops it: re-register with `python tools/install_mcp.py --register`
+  from the repository root, or pass `-ReplaceExistingRegistration`.
+- **The addon.** `.\pack-addon.ps1 -ModName DayZ_MCP` packs the git-tracked `addon/` of `-Ref` (default `HEAD`) again.
+- **The built launcher.** `dayz_test_run` renews by itself only when Steam drifted a sealed external (`invalid_native_launcher_bundle__external_drift`):
+  if `launcher_renew` then refuses that external drift, it answers `launcher_renewal_refused_<reason>`. A changed pinned module (`dayz_test_readiness.py`,
+  `dayz_test_request.py`, `dayz_test_worker.py`, `native_broker_protocol.py`) fails as `invalid_native_launcher_bundle__<pin_key>`, and a changed `src/app_main.py`
+  or `src/launcher.cpp` as `invalid_native_launcher_bundle`; the other packaged modules, `build_native_launcher.py` and `dependency-lock.json` are
+  not compared on load, so the old bundle keeps running until you rebuild and replace it. From `tools`, rebuild with
+  `.\.venv-mcp\Scripts\python.exe relock_toolchain.py` first if `dependency-lock.json` changed (drop `--offline` once if the pinned CPython did), then
+  `.\.venv-mcp\Scripts\python.exe build_native_launcher.py --offline --verify-reproducible`, then
+  `.\.venv-mcp\Scripts\python.exe -m dayz_mcp.launcher_registry_update replace-dayz-test-v1 --expected-sha256 <sha256 of tools/approved-launchers.json>`.
+- **The client session.** Reopen it: a live session keeps the tool code it started with, and a running `--daemon` keeps the pre-pull daemon code
+  until its idle timeout or until you stop it; while it runs, registering an entry that changes with `python tools/install_mcp.py --register` fails
+  with `runs_backup_gate_failed` (an entry that is already right is left as it is).
 
 ## Tests
 

@@ -18,7 +18,8 @@ service.
 (`proto.c:142`). Without `-autotest` it writes nothing, on DayZDiag as well as
 retail ([T165276](https://feedback.bistudio.com/T165276)). Probe 2026-06-06:
 `MakeScreenshot("$profile:mcpshot.dds")` twice, zero `.dds` anywhere
-(`dayz-mcp-architecture.md:17-24`). Probe 2026-11-03 on DayZDiag 1.30.164.200:
+(`dayz-mcp-architecture.md`, «Resultado del probe in-game (2026-06-06)»).
+Probe 2026-11-03 on DayZDiag 1.30.164.200:
 with `-autotest` on the client's command line it writes a 24-bit BMP of the
 composed frame, and the file is already there at the next script update after
 the call, also with the window minimized. A bare `-autotest` is enough, and
@@ -27,30 +28,58 @@ of about 2.5 and 3 minutes against a server configured with `BattlEye = 1` and
 no signature checks, with no kick. Client-side BattlEye was confirmed;
 server-side BattlEye was only configured. Without `-noPause` an unfocused
 retail client stops rendering, and the capture waits for the next rendered
-frame (`dayz-mcp-architecture.md:295-359`). dayz-mcp does not launch clients
+frame (`dayz-mcp-architecture.md`, «11. Probe in-game 2026-11-03»). dayz-mcp
+does not launch clients
 with `-autotest` yet. `RenderTargetWidget` is display-only — no readback to
-file or bytes (`dayz-mcp-architecture.md:28-32`). Frames come from an external
+file or bytes
+(`dayz-mcp-architecture.md`, «Resultado del probe in-game (2026-06-06)»).
+Frames come from an external
 window-grab of the rendered client (`Graphics.CopyFromScreen`; first probe
-meanB 65, nbRatio 0.999 — `dayz-mcp-architecture.md:41-42`). That grab is the
+meanB 65, nbRatio 0.999 — `dayz-mcp-architecture.md`,
+«Resultado del probe in-game (2026-06-06)»). That grab is the
 only non-native piece in the stack. A headless server returns data, not pixels
-(`dayz-mcp-architecture.md:62-64`; `product-spec.md:172-173`).
+(`dayz-mcp-architecture.md`, «1. El modelo mental correcto: 3 actores (no 1)»;
+`product-spec.md`, «Fuera de alcance (explícito)»).
 
 **The API key cannot go in an HTTP header.** `RestContext.SetHeader(string)`
-sets Content-Type only (`restapi.c:135-141`; `tools/README-mcp.md:7`). The key
-travels as `?key=` (`addon/scripts/5_Mission/MCPBridge.c:231`). The listener
+sets Content-Type only (`restapi.c:135-141`; `tools/README-mcp.md`,
+«Requirements»). The key
+travels as `?key=` (`StartPoll` in `addon/scripts/5_Mission/MCPBridge.c`). The
+listener
 binds `127.0.0.1`; there is no `0.0.0.0` mode and no remote mode
-(`product-spec.md:168`). A game on another machine needs its own dayz-mcp
+(`product-spec.md`, «Fuera de alcance (explícito)»). A game on another machine
+needs its own dayz-mcp
 there, which one session can reach over SSH: `tools/README-mcp.md`,
 "A second machine".
 
+**A test run sets aside the saved world of the mission.** The policy that
+`setup` writes points at the missions of the `DayZServer` on this machine
+(`steamapps\common\DayZServer\mpmissions`), and DayZ keeps the world of a
+mission inside its folder, in `storage_1`. When another set of mods wrote that
+world, or it is not known which one did, `dayz_test_run` renames it to
+`storage_1.modset-<date>-<seal>` before the server starts, and the answer says
+so (`storage_rotated`, `storage_backup`, `storage_reset_notice`). Nothing is
+deleted. To get a world back, with DayZ closed: give the `storage_1` of the
+test another name, rename the backup to `storage_1`, and put the backup's
+`.marker.json` in the place of `storage_1.modset.json`, or delete
+`storage_1.modset.json` when the backup has none. With that file left as it is,
+the next test would load that world as its own.
+`dayz_test_run(storage_policy="keep")` does not set the world aside: it loads
+it with the mods of the test.
+
+Nothing removes these copies, and every change of mods leaves another one
+(about 10 MB each for short tests on Chernarus). With DayZ closed, delete the
+`storage_1.modset-*` folders that you do not need, each with its
+`.marker.json`.
+
 **`SetTimeMultiplier(0)` freezes the entire simulation**, animations included
-(`world.c:14`; `dayz-mcp-architecture.md:185-187`). Condition lighting and
-weather after seating and animations have finished, not before a pending
-get-in.
+(`world.c:14`; `dayz-mcp-architecture.md`, «6. Pipeline visual»). Condition
+lighting and weather after seating and animations have finished, not before a
+pending get-in.
 
 **`npc_drive` `speed` is not metres per second.** `speed=3` measured
-**0.91 m/s** (`tools/tests/test_task9_spawn_phase_markers.py:105`). The scale
-is uncalibrated.
+**0.91 m/s** (header comment of `tools/tests/test_task9_spawn_phase_markers.py`).
+The scale is uncalibrated.
 
 **PHYSICS cars do not move from the server.** See the B3 probe below.
 `vehicle_control` is the client-owner path.
@@ -58,9 +87,10 @@ is uncalibrated.
 **`exec_enforce` does not execute on a headless diag server.**
 `ExecuteEnforceScript` is marked Developer-only (`game.c:776`) and returned
 `false` under `NO_GUI`, including with the vanilla script-console wrapper
-(`product-spec.md:171-177`). Allowlist gating and JSONL audit are verified
+(`product-spec.md`, «Fuera de alcance (explícito)»). Allowlist gating and JSONL
+audit are verified
 in-game; script effect is not a contract. The tool is opt-in breakglass, not a
-general interpreter (`product-spec.md:167`).
+general interpreter (`product-spec.md`, «Fuera de alcance (explícito)»).
 
 **`wait_for` and `logs_since` read script logs, `.RPT` and a profile `.ADM`
 only when the launch time is known.** Player chat is not in the script log or
@@ -71,8 +101,10 @@ another run on the same profile stays out. `.RPT` and script selection is
 unchanged. (`tools/README-mcp.md`). A `wait_for` that runs out its budget is
 a `wait_for_timeout` tool error carrying `satisfied: false` and the same facts
 as before; pass `on_timeout="return"` for the old unsatisfied answer
-(`tools/README-mcp.md:124`). Its `pattern` is a plain substring, never a regex:
-`[DayZ-MCP]`, not `\[DayZ-MCP\]` (`tools/README-mcp.md:126`). For a line
+(`tools/README-mcp.md`, «Wait for a player»). Its `pattern` is a plain
+substring, never a regex:
+`[DayZ-MCP]`, not `\[DayZ-MCP\]` (`tools/README-mcp.md`, «Wait for a player»).
+For a line
 printed at mission start, pass `lookback_from="launch"`; `lookback_lines`
 cannot reach that far back.
 
@@ -93,30 +125,37 @@ thread-blocking operation (`restapi.c:125-128`). The bridge uses callback
 
 **No OS keystrokes, no OCR, no second game process.** Control is
 `CreateObjectEx` / `StartCommand_Vehicle`
-(`dayz-mcp-architecture.md:79`, `dayz-mcp-architecture.md:84`) /
-`MissionServer` reads. No OS input (`product-spec.md:160-161`). Several agent
+(`dayz-mcp-architecture.md`,
+«2. Cimientos verificados (Claude leyó el source esta sesión)») /
+`MissionServer` reads. No OS input (`product-spec.md`,
+«B — Control (fase 1)»). Several agent
 sessions share one running instance through one daemon
-(`product-spec.md:164-166`).
+(`product-spec.md`, «H — Coordinación segura de sesiones de agentes»).
 
 ## In-game numbers
 
 **A1.** `query_player_state` against an independent mission marker
-(`target=marker`): **0.0313 m**, pass line < 0.5 m (`product-spec.md:42`).
+(`target=marker`): **0.0313 m**, pass line < 0.5 m (`product-spec.md`,
+«A — Transporte & readiness (POC fase 0)»).
 
 **A2.** Python held `/poll` for 600 ms; `ticks_in_flight` = **4741**
-(run_045213). Pass line ≥ 5 (`product-spec.md:43`).
+(run_045213). Pass line ≥ 5 (`product-spec.md`,
+«A — Transporte & readiness (POC fase 0)»).
 
 **Infected heading.** `npc_drive(type=...)` on an infected at 90°:
 authoritative heading **92.1°** (error 2.1°). Run
 `1a1cb6e1-7230-43c4-9164-41ab3b0be936`
-(`tools/tests/test_task9_spawn_phase_markers.py:101-105`). Same run: 76.6 m
+(header comment of `tools/tests/test_task9_spawn_phase_markers.py`). Same run:
+76.6 m
 away from a player at 0.95 m; 270° measured **270.1°**, 41.7 m in 46 s, 0.02 m
 lateral; `mode="release"` returns vanilla AI (171.7°, 0.25 m/s).
 
 **B3.** Fixture ready, throttle 1.0, PHYSICS: `engine_on_server=1`,
-`speedo≈0`, `pos_delta≈0` (`product-spec.md:56`). `ActionStartEngine` returns
+`speedo≈0`, `pos_delta≈0` (`product-spec.md`, «B — Control (fase 1)»).
+`ActionStartEngine` returns
 on `INSTANCETYPE_SERVER` when PHYSICS (`actionstartengine.c:51-58`). Cars are
-not driven from `MissionServer` (`product-spec.md:325`). Cars move from the
+not driven from `MissionServer` (`product-spec.md`, «B — Control (fase 1)»).
+Cars move from the
 owning client (`vehicle_control`).
 
 **Measured in game on 2026-11-11** (DayZDiag 1.30.164289, v1.5; runs

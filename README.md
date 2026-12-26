@@ -48,15 +48,16 @@ to read.
 
 - Windows, with DayZ, DayZ Tools and DayZ Server installed from Steam (the server talks to
   `DayZDiag_x64`; a run loads the vanilla missions of DayZ Server, a free tool in the Steam library).
-- DayZ 1.30 (v1.6 is verified on 1.30.164289).
+- DayZ 1.30 (1.30.164484).
 - Python **3.11 or newer**.
-- **Claude Code**, installed as a native Windows executable (`claude.exe`).
-  The Workshop + release install (`dayz-mcp setup`) requires it today: a
-  Codex-only host stops with `installer_cli_missing` for the claude role, and
-  Codex-only support comes later. When a native `codex.exe` is present,
-  `setup` registers Codex as well. The clone installer described below
-  registers whichever client it finds; a Codex-only clone registration still
-  needs a Claude Code registration for the daemon's provenance check (see
+- **Claude Code or Codex**, installed as a native Windows executable
+  (`claude.exe`, `codex.exe`). The Workshop + release install (`dayz-mcp setup`)
+  registers whichever of the two it finds: either one is enough, or both. The
+  `--clients claude`, `--clients codex` and `--clients claude,codex` options
+  choose explicitly. The clone installer described below registers whichever
+  client it finds too, but it writes no daemon authority record: there the
+  daemon still requires a Claude Code registration, and also the Codex one when
+  `~/.codex/config.toml` exists (see
   [the provenance note](docs/INSTALL.md#partial-registrations-and-the-provenance-gate)).
 - A DayZ server you are allowed to run mods on. The daemon binds `127.0.0.1` only,
   on the same machine as the game it drives: there is no remote mode.
@@ -64,11 +65,12 @@ to read.
 ## Install
 
 Subscribe to the [DayZ-MCP Workshop item](https://steamcommunity.com/sharedfiles/filedetails/?id=3846741037)
-for the mod; the Python half comes from the v1.6 GitHub release as a wheel
+for the mod; the Python half comes from the v2.0 GitHub release as a wheel
 installed with `uv` into a persistent venv outside any clone, finished with
 `dayz-mcp.exe setup --json`. [llms-install.md](llms-install.md) has the exact
 commands for a person or an AI agent, and [QUICKSTART.md](QUICKSTART.md) is the
-short form.
+short form. To update an installed copy from an earlier version, see
+[Updating from an earlier version](llms-install.md#updating-from-an-earlier-version).
 
 ### Development install from a clone
 
@@ -113,16 +115,34 @@ in [QUICKSTART.md](QUICKSTART.md).
 
 ## First run
 
-Once your server is running with the PBO loaded, ask the agent for
-`bridge_status`. `ready: true` with `server_peer.last_poll_age_s` under a second or
-two means the tools are live — try `query_all_players`, then `logs_since`. If it is
-not ready, `reason` names the cause: `no_run` (no server seen), `server_poll_stale`
-(mod loaded but not polling — check `dayz_mcp.json` landed in the profiles folder the
-server actually uses), `legacy_unbound` (a game launched by hand: its poll has no
-`inst=`, so it is not bound to a run and mutations are refused), or
-`version_mismatch` (the game loaded a different PBO than the wheel: close the game
-and start it again with the `-mod=` and `-profiles=` arguments that
-`dayz-mcp setup --json` prints).
+With the release wheel installed and the client restarted, the agent starts the game
+itself. It calls `list_projects` for the projects the launcher policy holds
+(`MyFirstMod` on a fresh install), then `dayz_test_run` with one of them and
+`mode="all"`; while that run is up, `bridge_status` answers `ready.ready` true with
+`server_peer.last_poll_age_s` under a second or two, and then `query_all_players` and
+`logs_since` show something. Ask before the first start: the game opens on the
+person's screen, and with another DayZ open `dayz_test_run` refuses at once, with
+`retail_quarantine` for a retail DayZ and `takeover_required` (or `run_protected`)
+for another session's run; with `on_busy="queue"` it waits in the shared queue for the
+box to be free instead.
+
+`bridge_status` is the check. When `ready.ready` is false, `ready.reason` names the
+cause: `no_run` (no server seen), `server_poll_stale` (mod loaded but not polling —
+check `dayz_mcp.json` landed in the profiles folder the server actually uses),
+`legacy_unbound` (a game launched by hand with the `-mod=` and `-profiles=`
+arguments that `dayz-mcp setup --json` prints: its poll has no `inst=`, so it is not
+bound to a run, and calls that read or change the game are refused; start it with
+`dayz_test_run` instead), or
+`version_mismatch` (the game loaded another version of the mod than the wheel expects:
+run `dayz-mcp setup --json` again and follow its `remedy`, then start the run with
+`dayz_test_run`).
+
+## Report a problem
+
+Bugs go to [the issue tracker](https://github.com/willy92wins/dayz-mcp/issues); the
+bug report form lists what to attach. Bring the output of `doctor` and, for a call
+that failed, the tool with its arguments and the whole answer. `pipeline_feedback`
+only writes in the inbox of that PC: nothing of it is sent to anybody.
 
 ## Where everything lives
 
