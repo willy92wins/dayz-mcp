@@ -203,7 +203,7 @@ def _start_thread(thread: threading.Thread) -> None:
     """Start it, or raise OSError as a refused process does: both mean that there is no room."""
     try:
         thread.start()
-    except RuntimeError as exc:
+    except (RuntimeError, MemoryError) as exc:
         raise OSError(errno.EAGAIN, str(exc)) from exc
 
 
@@ -405,6 +405,9 @@ class Supervisor:
         try:
             process = self._spawn()
             generation = _Generation(process=process, number=number, pump=reader)
+        except MemoryError as exc:
+            # Popen takes the buffers of the pipes before it creates the process.
+            raise OSError(errno.ENOMEM, "no memory for the worker's pipes") from exc
         finally:
             spawned.set()
         self._generation = number
