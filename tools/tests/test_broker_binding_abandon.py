@@ -478,13 +478,23 @@ class BrokerBindingAbandonTest(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertEqual(fixture.state._bound_queues[INST_SERVER], [])
 
-    @slow_test
     async def test_abandon_transport_stops_at_the_budget(self) -> None:
         runtime = self._open().runtime
+        loop = asyncio.get_running_loop()
         attempts: list[float] = []
+        # The loop and the client share a clock that only this test moves. With real
+        # time, a busy machine can use up a short budget before the thread of the
+        # request starts.
+        clock = {"now": 0.0}
+
+        def now() -> float:
+            return clock["now"]
+
+        def pass_time(seconds: float) -> None:
+            clock["now"] += seconds
 
         def refused(*_args, **_kwargs):
-            attempts.append(time.monotonic())
+            attempts.append(now())
             raise AccreditedTransportError(
                 "daemon_unreachable",
                 request_stage="pre_request",
@@ -492,12 +502,15 @@ class BrokerBindingAbandonTest(unittest.IsolatedAsyncioTestCase):
             )
 
         def slow_discovery(_deadline=None):
-            time.sleep(0.3)
+            # Always 0.3 s, not until the deadline it is given: that would hide a
+            # program that gives it a longer one, or none.
+            pass_time(0.3)
             return True
 
         runtime._request_once = refused
         runtime._ensure_daemon = slow_discovery
-        loop = asyncio.get_running_loop()
+        runtime._time_fn = now
+        self.enterContext(patch.object(loop, "time", now))
         with self.assertRaises(ToolError):
             await runtime.abandon_bridge(7, "cancelled", budget_deadline=loop.time() + 0.2)
         # The discovery outlived the budget: no second /abandon is sent.
@@ -509,10 +522,24 @@ class BrokerBindingAbandonTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(attempts), 1)
         # A cleanup whose abandon starts only after its deadline (the event loop
         # was blocked in between) sends nothing.
-        loop.call_soon(time.sleep, 0.3)
-        await server._shielded_broker_cleanup(
-            runtime, 7, "cancelled", budget_deadline=loop.time() + 0.2
+        loop.call_soon(pass_time, 0.3)
+        self.assertEqual(
+            await server._shielded_broker_cleanup(
+                runtime, 7, "cancelled", budget_deadline=loop.time() + 0.2
+            ),
+            {"status": "cleanup_degraded", "cause": "budget_exhausted"},
         )
+        self.assertEqual(len(attempts), 1)
+        # A request whose thread starts only after the deadline is not sent.
+        call = runtime._call
+
+        def late_thread(*args, **kwargs):
+            pass_time(0.3)
+            return call(*args, **kwargs)
+
+        runtime._call = late_thread
+        with self.assertRaises(ToolError):
+            await runtime.abandon_bridge(7, "cancelled", budget_deadline=loop.time() + 0.2)
         self.assertEqual(len(attempts), 1)
 
     @slow_test
