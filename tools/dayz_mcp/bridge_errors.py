@@ -1156,8 +1156,8 @@ def _bridge_error(result: dict[str, Any], cmd: str | None = None) -> ToolError:
     # vehicle_prepare_fixture/fixture_not_ready, which carries the
     # observed= telemetry allowlist the bridge already filled,
     # vehicle_door/door_missing, which carries the empty slot,
-    # input_trigger and input_override, whose refusals carry observed=
-    # (released_by= and name= respectively),
+    # input_trigger, input_override and input_override_server, whose refusals
+    # carry observed= (released_by= and name=),
     # player_move, whose not_held and aborted carry observed=released_by=,
     # player_view_set, whose view_not_applied carries observed= with its read-back,
     # scene_clear/scene_shared, which carries the pair that blocked it,
