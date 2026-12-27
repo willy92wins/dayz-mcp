@@ -19,6 +19,7 @@ class CfgMods
 		hideName = 1;
 		hidePicture = 1;
 		dependencies[] = {"World", "Mission"};
+		defines[] = {"DAYZ_MCP_HELD_INPUT"};
 		class defs
 		{
 			class worldScriptModule

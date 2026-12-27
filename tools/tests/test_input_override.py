@@ -39,6 +39,7 @@ TOOL = "input_trigger"
 SCRIPTS = addon_root() / "scripts"
 CLIENT_PATH = SCRIPTS / "5_Mission" / "MCPClientBridge.c"
 OVERRIDE_PATH = SCRIPTS / "5_Mission" / "MCP_InputOverride.c"
+HELD_PATH = SCRIPTS / "4_World" / "MCP_HeldInput.c"
 WEAPON_PATH = SCRIPTS / "4_World" / "MCP_Weapon.c"
 MESSAGES_PATH = SCRIPTS / "5_Mission" / "MCPMessages.c"
 CENSUS_FIXTURE = (
@@ -62,6 +63,9 @@ APPLY = "static string Apply(PlayerBase player, string edge, float dueS, array<s
 RELEASE_ALL = "static void ReleaseAll(string why)"
 TAKE_READINGS = "static void TakeReadings()"
 MAINTAIN = "static void MaintainFromTick()"
+GET_HELD = "static bool Get(Man player, string action, out float value)"
+HOLD_HELD = "static void Hold(Man player, array<string> names, array<float> values)"
+CLEAR_HELD = "static void Clear()"
 WEAPON_COMMAND = "override void CommandHandler(float pDt, int pCurrentCommandID, bool pCurrentCommandFinished)"
 COUNT_HANDLER = "static void CountHandlerTick()"
 HANDLER_TICK = "static int HandlerTick()"
@@ -714,6 +718,165 @@ class OverrideSourceContractTest(unittest.TestCase):
         self.assertIn("input_trigger", result_prune.PRUNABLE_FIELDS)
 
 
+class HeldInputSourceContractTest(unittest.TestCase):
+    """MCPHeldInput: the table a mod asks, since an override is invisible to it."""
+
+    def setUp(self) -> None:
+        self.source = HELD_PATH.read_text(encoding="utf-8")
+        self.code = _without_comments(self.source)
+        self.override = _without_comments(OVERRIDE_PATH.read_text(encoding="utf-8"))
+
+    def test_the_mod_facing_class_has_the_exact_signatures(self) -> None:
+        self.assertEqual(HELD_PATH.parent.name, "4_World")
+        body = _block_after(
+            _without_comments(self.source), self.source.index("class MCPHeldInput")
+        )
+        fields = [
+            line.strip()
+            for line in body.splitlines()
+            if line.startswith("\t") and not line.startswith("\t\t") and line.strip().endswith(";")
+        ]
+        self.assertEqual(
+            fields,
+            ["protected static Man s_Player;", "protected static ref map<string, float> s_Values;"],
+        )
+        self.assertEqual(self.source.count(GET_HELD), 1)
+        self.assertIn(
+            "//! True while dayz-mcp holds this action for this player on this side; "
+            "value is then the held value.",
+            self.source,
+        )
+        self.assertEqual(self.source.count(HOLD_HELD), 1)
+        self.assertEqual(self.source.count(CLEAR_HELD), 1)
+        # The header says what the class is for and that Get is all a mod needs.
+        header = self.source[: self.source.index("class MCPHeldInput")]
+        self.assertIn("MCPHeldInput.Get", header)
+
+    def test_get_only_reads_the_table_and_never_touches_the_engine(self) -> None:
+        body = _method_body(self.source, GET_HELD)
+        self.assertIn("s_Values.Contains(action)", body)
+        self.assertIn("s_Values.Get(action)", body)
+        for symbol in (
+            "Synced",
+            "LocalValue",
+            "GetInputInterface",
+            "UAInput",
+            "GetUApi",
+            "GetGame",
+            "IsAppActive",
+            "ForceEnable",
+        ):
+            with self.subTest(symbol=symbol):
+                self.assertNotIn(symbol, self.code)
+
+    def test_hold_and_clear_are_called_only_by_the_override_control(self) -> None:
+        callers = []
+        for path in sorted(SCRIPTS.rglob("*.c")):
+            text = _without_comments(path.read_text(encoding="utf-8"))
+            if "MCPHeldInput." in text:
+                callers.append(path.name)
+        self.assertEqual(callers, ["MCP_InputOverride.c"])
+        self.assertEqual(self.override.count("MCPHeldInput.Hold("), 1)
+        self.assertEqual(self.override.count("MCPHeldInput.Clear("), 1)
+
+    def test_apply_holds_the_table_once_the_whole_map_is_applied(self) -> None:
+        apply = _method_body(self.override, APPLY)
+        self.assertEqual(apply.count("MCPHeldInput.Hold("), 1)
+        _in_order(
+            self,
+            apply,
+            "s_Held = true;",
+            "MCPHeldInput.Hold(player, s_Names, s_Values);",
+            'return "";',
+        )
+        self.assertNotIn("MCPHeldInput.", _if_body(apply, 'refused != ""'))
+        release = _method_body(self.override, RELEASE_ALL)
+        self.assertEqual(release.count("MCPHeldInput.Clear();"), 1)
+        _in_order(self, release, "s_Held = false;", "MCPHeldInput.Clear();")
+
+    def test_config_declares_the_define_a_mod_guards_its_call_with(self) -> None:
+        config = (addon_root() / "config.cpp").read_text(encoding="utf-8")
+        clean = _without_comments(config)
+        mods = _block_after(clean, clean.index("class CfgMods"))
+        dayz = mods[mods.index("class DayZ_MCP") :]
+        body = _block_after(dayz, 0)
+        self.assertIn('defines[] = {"DAYZ_MCP_HELD_INPUT"};', body)
+
+
+class _HeldTable:
+    """map<string, float> with the methods MCPHeldInput calls."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, float] = {}
+
+    def Set(self, key: EnforceString, value: float) -> None:
+        self.entries[key.text] = float(value)
+
+    def Contains(self, key: EnforceString) -> bool:
+        return key.text in self.entries
+
+    def Get(self, key: EnforceString) -> float:
+        return self.entries.get(key.text, 0.0)
+
+
+class _HeldRuntime:
+    """The real Get, Hold and Clear of MCP_HeldInput.c as Python."""
+
+    def __init__(self) -> None:
+        self.namespace: dict[str, typing.Any] = {
+            "array": EnforceArray,
+            "map": _HeldTable,
+            "s_Player": None,
+            "s_Values": None,
+        }
+        source = HELD_PATH.read_text(encoding="utf-8")
+        for signature in (GET_HELD, HOLD_HELD, CLEAR_HELD):
+            translate(source, signature, self.namespace, members=("s_Player", "s_Values"))
+
+    def Get(self, player: object, action: str) -> tuple[bool, float]:
+        found, value = self.namespace["Get"](player, _s(action))
+        return bool(found), float(value)
+
+    def Hold(self, player: object, names: list[str], values: list[float]) -> None:
+        self.namespace["Hold"](
+            player,
+            _arr(_s(name) for name in names),
+            _arr(float(value) for value in values),
+        )
+
+    def Clear(self) -> None:
+        self.namespace["Clear"]()
+
+
+class HeldInputRuntimeTest(unittest.TestCase):
+    """A mod asks Get; only that player and only the held actions answer."""
+
+    def setUp(self) -> None:
+        self.runtime = _HeldRuntime()
+        self.player = object()
+        self.other = object()
+
+    def test_get_is_false_with_player_null_and_with_nothing_held(self) -> None:
+        self.assertEqual(self.runtime.Get(None, "UAA"), (False, 0.0))
+        self.assertEqual(self.runtime.Get(self.player, "UAA"), (False, 0.0))
+
+    def test_get_answers_the_held_value_for_that_player_and_that_action(self) -> None:
+        self.runtime.Hold(self.player, ["UAA", "UAB"], [1.0, 0.5])
+        self.assertEqual(self.runtime.Get(self.player, "UAA"), (True, 1.0))
+        self.assertEqual(self.runtime.Get(self.player, "UAB"), (True, 0.5))
+        self.assertEqual(self.runtime.Get(self.player, "UAC"), (False, 0.0))
+        self.assertEqual(self.runtime.Get(self.other, "UAA"), (False, 0.0))
+        self.assertEqual(self.runtime.Get(None, "UAA"), (False, 0.0))
+
+    def test_hold_replaces_the_whole_table_and_clear_empties_it(self) -> None:
+        self.runtime.Hold(self.player, ["UAA", "UAB"], [1.0, 0.5])
+        self.runtime.Hold(self.player, ["UAB"], [2.0])
+        self.assertEqual(self.runtime.Get(self.player, "UAA"), (False, 0.0))
+        self.assertEqual(self.runtime.Get(self.player, "UAB"), (True, 2.0))
+        self.runtime.Clear()
+        self.assertEqual(self.runtime.Get(self.player, "UAB"), (False, 0.0))
+
+
 _OVERRIDE_MEMBERS = (
     "s_Tick",
     "s_Held",
@@ -775,15 +938,37 @@ class _FakePlayer:
         return self.iface
 
 
+class _FakeHeldInput:
+    """Stands for MCPHeldInput: Hold replaces the whole table, Clear empties it."""
+
+    def __init__(self) -> None:
+        self.holds: list[tuple[object, list[str], list[float]]] = []
+        self.clears = 0
+        self.player: object = None
+        self.values: dict[str, float] = {}
+
+    def Hold(self, player: object, names: EnforceArray, values: EnforceArray) -> None:
+        self.holds.append((player, [name.text for name in names], list(values)))
+        self.player = player
+        self.values = {name.text: float(value) for name, value in zip(names, values)}
+
+    def Clear(self) -> None:
+        self.clears += 1
+        self.player = None
+        self.values = {}
+
+
 class _OverrideRuntime:
     """The real Apply, ApplyOne, RemoveOne, HeldIndex and ReleaseAll as Python."""
 
     def __init__(self) -> None:
+        self.held_input = _FakeHeldInput()
         namespace: dict[str, object] = {
             "array": EnforceArray,
             "OverrideInputType": SimpleNamespace(HOLD="HOLD"),
             "MCPWeaponControl": SimpleNamespace(HandlerTick=lambda: 0),
             "MCPInputOverrideReading": type("MCPInputOverrideReading", (), {}),
+            "MCPHeldInput": self.held_input,
             "s_Tick": 0,
             "s_Held": False,
             "s_Edge": _s(""),
@@ -845,15 +1030,21 @@ class OverrideRuntimeTest(unittest.TestCase):
         player = _FakePlayer(refuses=("UABad",))
         self.assertEqual(runtime.Apply(player, "click", -1.0, ["UAA"], [1.0], [10]), "")
         self.assertEqual(player.iface.values, {"UAA": 1.0})
+        self.assertEqual(runtime.held_input.values, {"UAA": 1.0})
         runtime.ReleaseAll("restore")
         self.assertEqual(player.iface.values, {})
         self.assertFalse(runtime.held())
+        self.assertEqual(runtime.held_input.values, {})
         refused = runtime.Apply(player, "click", -1.0, ["UAA", "UABad"], [0.5, 1.0], [10, 11])
         self.assertEqual(refused, "UABad")
         self.assertEqual(player.iface.values, {})
         self.assertFalse(runtime.held())
+        # A refusal holds nothing in MCPHeldInput: the table stays empty.
+        self.assertEqual(runtime.held_input.values, {})
+        self.assertEqual(len(runtime.held_input.holds), 1)
         runtime.ReleaseAll("shutdown")
         self.assertEqual(player.iface.values, {})
+        self.assertEqual(runtime.held_input.values, {})
 
     def test_a_refusal_on_a_new_player_rolls_back_that_player_and_releases_the_old_one(self) -> None:
         runtime = _OverrideRuntime()
@@ -864,11 +1055,14 @@ class OverrideRuntimeTest(unittest.TestCase):
             "",
         )
         self.assertEqual(old_player.iface.values, {"UAA": 1.0, "UAB": 0.5})
+        self.assertEqual(runtime.held_input.values, {"UAA": 1.0, "UAB": 0.5})
         refused = runtime.Apply(new_player, "press", 20.0, ["UAA", "UABad"], [0.5, 1.0], [1, 3])
         self.assertEqual(refused, "UABad")
         self.assertEqual(new_player.iface.values, {})
         self.assertEqual(old_player.iface.values, {})
         self.assertFalse(runtime.held())
+        self.assertEqual(runtime.held_input.values, {})
+        self.assertEqual(runtime.held_input.player, None)
 
     def test_a_new_map_on_a_new_player_releases_the_old_player_first(self) -> None:
         runtime = _OverrideRuntime()
@@ -887,6 +1081,8 @@ class OverrideRuntimeTest(unittest.TestCase):
         self.assertEqual(new_player.iface.values, {"UAA": 0.2, "UAC": 0.8})
         self.assertTrue(runtime.held())
         self.assertIs(runtime.namespace["s_Player"], new_player)
+        self.assertEqual(runtime.held_input.player, new_player)
+        self.assertEqual(runtime.held_input.values, {"UAA": 0.2, "UAC": 0.8})
         self.assertEqual(runtime.namespace["s_Gen"], old_gen + 1)
         self.assertEqual(runtime.namespace["s_ReleasedGen"], old_gen)
         self.assertEqual(runtime.namespace["s_ReleasedBy"].text, "player_changed")

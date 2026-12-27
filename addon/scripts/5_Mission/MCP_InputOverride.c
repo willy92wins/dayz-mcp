@@ -263,6 +263,7 @@ class MCPInputOverrideControl
 			s_Ids.Insert(ids.Get(i));
 			i = i + 1;
 		}
+		MCPHeldInput.Hold(player, s_Names, s_Values);
 		s_Readings = new array<ref MCPInputOverrideReading>();
 		s_ReadingsGen = 0;
 		s_ReadingsWindow = false;
@@ -342,6 +343,7 @@ class MCPInputOverrideControl
 		s_ReleasedGen = s_Gen;
 		s_ReleasedBy = why;
 		s_ReleaseTick = s_Tick;
+		MCPHeldInput.Clear();
 		if (owner)
 		{
 			i = 0;
