@@ -351,6 +351,27 @@ _TOOL_CALLS: tuple[tuple[str, dict[str, Any], str], ...] = (
         {"kind": "input", "inputs": {"UAMyCollectiveUp": 1.0, "UAMyCyclicForward": 0.3, "UAMyPedal": -1.0, "UAMyBoost": 2.0}},
         "input_override",
     ),
+    # authority="server": the server half, only press with ttl_s and release.
+    (
+        "input_trigger",
+        {"kind": "input", "inputs": {"UAMyCollectiveUp": 1.0, "UAMyCyclicForward": 0.3}, "phase": "press", "ttl_s": 5, "authority": "server"},
+        "input_override_server",
+    ),
+    (
+        "input_trigger",
+        {"kind": "input", "name": "UAMyFire", "phase": "press", "ttl_s": 30.0, "authority": "server", "uid": "76561198000000000"},
+        "input_override_server",
+    ),
+    (
+        "input_trigger",
+        {"kind": "input", "phase": "release", "authority": "server"},
+        "input_override_server",
+    ),
+    (
+        "input_trigger",
+        {"kind": "input", "phase": "release", "authority": "server", "uid": "76561198000000000"},
+        "input_override_server",
+    ),
     # Every phase x direction player_move emits, and the edges of its bounds (c1cb).
     ("player_move", {"hold_s": 5.0}, "player_move"),
     ("player_move", {"hold_s": 30, "angle_deg": -180.0, "speed": "sprint"}, "player_move"),

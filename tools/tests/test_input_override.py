@@ -1634,6 +1634,208 @@ class OverrideToolTest(unittest.IsolatedAsyncioTestCase):
                         await self.app.call_tool(TOOL, {**arguments, "timeout_s": 1.0})
                 call.assert_not_awaited()
 
+    async def test_each_authority_goes_to_its_side_with_its_args(self) -> None:
+        cases = (
+            (
+                {"kind": "input", "inputs": {"UAMyAction": 1.0}},
+                "input_override",
+                {"trigger_edge": "click", "input_names": ["UAMyAction"], "input_values": [1.0]},
+                "client",
+            ),
+            (
+                {"kind": "input", "name": "UAMyAction", "authority": "client", "uid": ""},
+                "input_override",
+                {"trigger_edge": "click", "input_names": ["UAMyAction"], "input_values": [1.0]},
+                "client",
+            ),
+            (
+                {
+                    "kind": "input",
+                    "inputs": {"UAMyCollectiveUp": 1.0, "UAMyCyclicForward": 0.3},
+                    "phase": "press",
+                    "ttl_s": 5.0,
+                    "authority": "server",
+                },
+                SERVER_COMMAND,
+                {
+                    "trigger_edge": "press",
+                    "input_names": ["UAMyCollectiveUp", "UAMyCyclicForward"],
+                    "input_values": [1.0, 0.3],
+                    "hold_ttl_s": 5.0,
+                    "uid": "",
+                },
+                "server",
+            ),
+            (
+                {
+                    "kind": "input",
+                    "name": "UAMyFire",
+                    "phase": "press",
+                    "ttl_s": 2.0,
+                    "authority": "server",
+                    "uid": "76561198000000000",
+                },
+                SERVER_COMMAND,
+                {
+                    "trigger_edge": "press",
+                    "input_names": ["UAMyFire"],
+                    "input_values": [1.0],
+                    "hold_ttl_s": 2.0,
+                    "uid": "76561198000000000",
+                },
+                "server",
+            ),
+            (
+                {"kind": "input", "phase": "release", "authority": "server"},
+                SERVER_COMMAND,
+                {"trigger_edge": "release", "uid": ""},
+                "server",
+            ),
+            (
+                {
+                    "kind": "input",
+                    "phase": "release",
+                    "authority": "server",
+                    "uid": "76561198000000000",
+                },
+                SERVER_COMMAND,
+                {"trigger_edge": "release", "uid": "76561198000000000"},
+                "server",
+            ),
+        )
+        for arguments, command, wire, peer in cases:
+            with self.subTest(arguments=arguments):
+                call = AsyncMock(return_value={"ok": 1, TOOL: {"kind": "input"}})
+                with patch.object(self.runtime, "call_bridge", new=call):
+                    await self.app.call_tool(TOOL, {**arguments, "timeout_s": 1.0})
+                call.assert_awaited_once_with(command, wire, peer, 1.0)
+                self.assertEqual(loopback.validate_command_args(command, wire), (True, None))
+        # kind=key is still the client's alone.
+        call = AsyncMock(return_value={"ok": 1, TOOL: {"kind": "key"}})
+        with patch.object(self.runtime, "call_bridge", new=call):
+            await self.app.call_tool(
+                TOOL, {"kind": "key", "dik": 1, "authority": "client", "uid": "", "timeout_s": 1.0}
+            )
+        call.assert_awaited_once_with(
+            TOOL,
+            {"trigger_kind": "key", "trigger_edge": "click", "trigger_entry": "game", "dik": 1},
+            "client",
+            1.0,
+        )
+
+    async def test_authority_uid_and_server_phases_refuse_what_the_contract_refuses(self) -> None:
+        cases = (
+            (
+                {"kind": "input", "inputs": {"UAMyAction": 1.0}, "authority": "both"},
+                "bad_args: authority",
+            ),
+            ({"kind": "key", "dik": 1, "authority": "server"}, "bad_args: authority"),
+            (
+                {"kind": "key", "dik": 1, "authority": "server", "uid": "76561198000000000"},
+                "bad_args: authority",
+            ),
+            ({"kind": "input", "inputs": {"UAMyAction": 1.0}, "uid": "76561198000000000"}, "bad_args: uid"),
+            ({"kind": "key", "dik": 1, "uid": "76561198000000000"}, "bad_args: uid"),
+            (
+                {"kind": "input", "inputs": {"UAMyAction": 1.0}, "phase": "click", "authority": "server"},
+                "bad_args: phase",
+            ),
+            (
+                {
+                    "kind": "input",
+                    "inputs": {"UAMyAction": 1.0},
+                    "phase": "hold",
+                    "hold_s": 1.0,
+                    "authority": "server",
+                },
+                "bad_args: phase",
+            ),
+            (
+                {"kind": "input", "inputs": {"UAMyAction": 1.0}, "phase": "press", "authority": "server"},
+                "bad_args: ttl_s",
+            ),
+            (
+                {
+                    "kind": "input",
+                    "inputs": {"UAMyAction": 1.0},
+                    "phase": "press",
+                    "ttl_s": 30.5,
+                    "authority": "server",
+                },
+                "bad_args: ttl_s",
+            ),
+            (
+                {
+                    "kind": "input",
+                    "name": "UAMyAction",
+                    "phase": "release",
+                    "authority": "server",
+                },
+                "bad_args: name",
+            ),
+            (
+                {
+                    "kind": "input",
+                    "inputs": {"UAMyAction": 1.0},
+                    "phase": "release",
+                    "authority": "server",
+                },
+                "bad_args: inputs",
+            ),
+            (
+                {
+                    "kind": "input",
+                    "inputs": {"UAMyAction": 1.0},
+                    "phase": "press",
+                    "ttl_s": 5.0,
+                    "hold_s": 1.0,
+                    "authority": "server",
+                },
+                "bad_args: hold_s",
+            ),
+            (
+                {"kind": "input", "name": "UAMyAction", "dik": 1, "authority": "server", "phase": "press", "ttl_s": 1.0},
+                "bad_args: dik",
+            ),
+            (
+                {
+                    "kind": "input",
+                    "name": "UAMyAction",
+                    "entry": "game",
+                    "authority": "server",
+                    "phase": "release",
+                },
+                "bad_args: entry",
+            ),
+            ({"kind": "input", "authority": "server", "phase": "press", "ttl_s": 1.0}, "bad_args: name"),
+            (
+                {"kind": "input", "inputs": {}, "authority": "server", "phase": "press", "ttl_s": 1.0},
+                "bad_args: inputs",
+            ),
+        )
+        for arguments, prefix in cases:
+            with self.subTest(arguments=arguments):
+                call = AsyncMock(return_value={"ok": 1})
+                with patch.object(self.runtime, "call_bridge", new=call):
+                    with self.assertRaises(ToolError) as raised:
+                        await self.app.call_tool(TOOL, {**arguments, "timeout_s": 1.0})
+                text = _tool_error_text(raised.exception)
+                self.assertTrue(text.startswith(prefix), text)
+                call.assert_not_awaited()
+                if prefix == "bad_args: phase":
+                    for word in ("press", "release"):
+                        self.assertIn(word, text)
+        for arguments in (
+            {"kind": "input", "inputs": {"UAMyAction": 1.0}, "phase": "tap", "authority": "server"},
+            {"kind": "input", "inputs": {"UAMyAction": True}, "authority": "server", "phase": "press", "ttl_s": 1.0},
+        ):
+            with self.subTest(arguments=arguments):
+                call = AsyncMock(return_value={"ok": 1})
+                with patch.object(self.runtime, "call_bridge", new=call):
+                    with self.assertRaises(ToolError):
+                        await self.app.call_tool(TOOL, {**arguments, "timeout_s": 1.0})
+                call.assert_not_awaited()
+
     async def test_the_answer_reaches_the_caller_with_its_readings(self) -> None:
         wire = {"ok": 1, TOOL: _answer()}
         state = SimpleNamespace(take_result=lambda *_a, **_k: json.loads(json.dumps(wire)))
@@ -1735,6 +1937,16 @@ class OverrideToolTest(unittest.IsolatedAsyncioTestCase):
             "observed=name=",
             "inputs",
             "window_active",
+            "authority=client (default)",
+            "authority=server (uid: '' first player)",
+            "only press with ttl_s and release",
+            "click and hold are bad_args",
+            "no engine call",
+            "answers in the same tick",
+            "window_active false",
+            "no_players",
+            "player_not_found",
+            "lease close",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, description)

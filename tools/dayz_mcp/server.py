@@ -14947,17 +14947,24 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         "same entry and key (one release is remembered, not a history per "
         "key). A click or hold that something else released first is "
         "aborted, with observed=released_by=.... "
-        "kind=input drives a mod's UAInput actions; the view obeys it. Client: "
-        "UAInterface.SyncedOverride (DayZDiag 1.30; retail client: "
-        "input_override_unavailable). A mod reads only via MCPHeldInput.Get "
-        "(DAYZ_MCP_HELD_INPUT; VEHICLE_TESTING.md). click/hold/press: "
-        "name/inputs; release: none (not_held); press until "
-        "release/ttl_s/restore/player change/shutdown; hold hold_s; click one "
-        "tick; names: input_unknown/input_locked; rollback: "
-        "input_override_refused, observed=name=<action>. Answer: window_active, "
-        "inputs (name, input_id, value). "
+        "kind=input drives a mod's UAInput actions; the view obeys it. "
+        "authority=client (default): click/hold/press take name or inputs, "
+        "release takes neither (not_held); Client: UAInterface.SyncedOverride "
+        "(DayZDiag 1.30; retail client: input_override_unavailable). "
+        "authority=server (uid: '' first player): only press with ttl_s and "
+        "release; click and hold are bad_args. The server fills MCPHeldInput "
+        "only, no engine call, and answers in the same tick (window_active "
+        "false). A mod reads only via MCPHeldInput.Get (DAYZ_MCP_HELD_INPUT; "
+        "VEHICLE_TESTING.md). press stays held until release or ttl_s, and "
+        "also restore_gameplay, a death or change of the local player "
+        "(client), or a death, the player leaving, another press, the lease "
+        "close or shutdown (server); hold hold_s; click one tick; names: "
+        "input_unknown/input_locked (client); rollback: input_override_refused, "
+        "observed=name=<action>. Answer: inputs (name, input_id, value), "
+        "release_due_s, window_active. "
         "Errors: bad_args, client_not_in_game, no_mission, input_trigger_busy, "
-        "not_held, would_request_exit, aborted, input_api_unavailable."
+        "not_held, would_request_exit, aborted, input_api_unavailable, "
+        "no_players, player_not_found."
     ))
     async def input_trigger(
         kind: InputTriggerKind,
@@ -14969,12 +14976,15 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         hold_s: StrictFloat | None = None,
         ttl_s: StrictFloat | None = None,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
+        authority: StrictStr = "client",
+        uid: StrictStr = "",
     ) -> dict[str, Any]:
         command, args, timeout = _input_trigger_request(
-            kind, dik, name, inputs, entry, phase, hold_s, ttl_s, timeout_s
+            kind, dik, name, inputs, entry, phase, hold_s, ttl_s, timeout_s, authority, uid
         )
+        peer = "server" if command == "input_override_server" else "client"
         async with runtime.tool_lock:
-            return await runtime.call_bridge(command, args, "client", timeout)
+            return await runtime.call_bridge(command, args, peer, timeout)
 
     @app.tool(description=(
         f"{LEASE_TOOL_LINE} Walk, jog or sprint the local on-foot player with no "
