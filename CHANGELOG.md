@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - A PC so short of memory that there is none for a worker's pipes no longer ends the session's server. 2.0 answers when the system refuses the process or its thread, but not the `MemoryError` that comes just before the process is created: a call after an idle retirement ended the server, and a `server_reload` was never answered. Now that call fails and the next one tries again, and the reload answers `worker_start_failed`.
+- A launcher policy that `setup` refuses with `policy_source_schema` now names the project and the key that failed, in the answer's `detail` and at the end of its remedy.
 
 ## [2.0] - 2026-12-26
 

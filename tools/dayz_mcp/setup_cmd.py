@@ -1650,9 +1650,12 @@ def _load_policy_document(raw: bytes) -> object | None:
         return None
 
 
-def _policy_document_valid(document: object) -> bool | None:
+def _policy_document_valid(document: object) -> bool | ValueError | None:
     """True when the builder's own validation accepts this policy document.
 
+    The refusal the builder raised when it does not (its ``where`` names the
+    project and key when it is a PolicySourceSchemaError, and is read with
+    getattr so an older builder without it still answers policy_invalid), and
     None when build_native_launcher cannot be imported: the installation is
     incomplete and the caller leaves the policy untouched.
     """
@@ -1662,9 +1665,15 @@ def _policy_document_valid(document: object) -> bool | None:
         return None
     try:
         builder.validate_launcher_policy_source(document)
-    except ValueError:
-        return False
+    except ValueError as error:
+        return error
     return True
+
+
+def _policy_invalid_detail(failure: object) -> str | None:
+    """The ``where`` a builder refusal carries, or None when it carries none."""
+    where = getattr(failure, "where", None)
+    return where if isinstance(where, str) and where else None
 
 
 def _installed_policy_valid(path_text: str) -> bool:
@@ -2902,13 +2911,20 @@ def _python_policy_builder_missing(policy_path: Path) -> dict[str, object]:
     }
 
 
-def _python_policy_invalid(policy_path: Path) -> dict[str, object]:
-    return {
+def _python_policy_invalid(policy_path: Path, detail: str | None = None) -> dict[str, object]:
+    result: dict[str, object] = {
         "state": "blocked",
         "path": str(policy_path),
         "missing": ["policy_invalid"],
-        "remedy": _POLICY_INVALID_REMEDY,
+        "remedy": (
+            _POLICY_INVALID_REMEDY
+            if detail is None
+            else f"{_POLICY_INVALID_REMEDY}: {detail}"
+        ),
     }
+    if detail is not None:
+        result["detail"] = detail
+    return result
 
 
 def _reconcile_write_destinations(
@@ -2987,8 +3003,8 @@ def _plan_python_existing_policy_only(
     accepted = None if loaded is None else _policy_document_valid(loaded)
     if loaded is not None and accepted is None:
         return _python_policy_builder_missing(policy_path)
-    if not accepted:
-        return _python_policy_invalid(policy_path)
+    if accepted is not True:
+        return _python_policy_invalid(policy_path, _policy_invalid_detail(accepted))
     assert isinstance(loaded, dict)
     user_base = _user_dayz_base(environ)
     if item_root is None or user_base is None:
@@ -3035,8 +3051,8 @@ def _plan_python_existing_policy_only(
         accepted = _policy_document_valid(document)
         if accepted is None:
             return _python_policy_builder_missing(policy_path)
-        if not accepted:
-            return _python_policy_invalid(policy_path)
+        if accepted is not True:
+            return _python_policy_invalid(policy_path, _policy_invalid_detail(accepted))
         plan["encoded"] = (
             json.dumps(document, ensure_ascii=False, indent=2) + "\n"
         ).encode("utf-8")
@@ -3261,13 +3277,8 @@ def _plan_python_launcher_policy(
         accepted = None if loaded is None else _policy_document_valid(loaded)
         if loaded is not None and accepted is None:
             return builder_missing()
-        if not accepted:
-            return {
-                "state": "blocked",
-                "path": str(policy_path),
-                "missing": ["policy_invalid"],
-                "remedy": _POLICY_INVALID_REMEDY,
-            }
+        if accepted is not True:
+            return _python_policy_invalid(policy_path, _policy_invalid_detail(accepted))
         assert isinstance(loaded, dict)
         projects_value = loaded["projects"]
         assert isinstance(projects_value, list)
@@ -3408,13 +3419,8 @@ def _plan_python_launcher_policy(
         accepted = _policy_document_valid(updated)
         if accepted is None:
             return builder_missing()
-        if not accepted:
-            return {
-                "state": "blocked",
-                "path": str(policy_path),
-                "missing": ["policy_invalid"],
-                "remedy": _POLICY_INVALID_REMEDY,
-            }
+        if accepted is not True:
+            return _python_policy_invalid(policy_path, _policy_invalid_detail(accepted))
         encoded = (
             json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
         ).encode("utf-8")
@@ -3446,13 +3452,8 @@ def _plan_python_launcher_policy(
     accepted = _policy_document_valid(document)
     if accepted is None:
         return builder_missing()
-    if not accepted:
-        return {
-            "state": "blocked",
-            "path": str(policy_path),
-            "missing": ["policy_invalid"],
-            "remedy": _POLICY_INVALID_REMEDY,
-        }
+    if accepted is not True:
+        return _python_policy_invalid(policy_path, _policy_invalid_detail(accepted))
     encoded = (
         json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     ).encode("utf-8")
