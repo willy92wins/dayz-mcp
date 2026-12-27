@@ -470,6 +470,12 @@ death, the player leaving (`GetIdentity()` null), another press that drops an
 action or targets another player, the server's lease close and shutdown also
 release it, and `restore_gameplay` is not sent to the server.
 
+LFHeli's OH-1 was flown this way on DayZDiag 1.30.164484, in a test where the
+mod's reads went through the function above: it took off, kept its height,
+moved forward, turned, stopped and landed whole. Between readings of the height
+(`telemetry_read(mode="object_at", ...)`, about twice a second) the collective
+was pressed up or down for 0.1 to 0.8 seconds (`ttl_s`), never held.
+
 To **fire from a gunner's seat**, aim with the view actions above and hold the
 mod's trigger: `input_trigger(kind="input", name="UAMyFire", phase="hold",
 hold_s=1)`, or `phase="click"` for one shot, which holds it until the client's
