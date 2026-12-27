@@ -717,7 +717,7 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		// Returns before any engine call while no action is held. The local
 		// player is the one that must stay; a missing game or player releases.
 		overrideLive = null;
-		if (GetGame())
+		if (MCPInputOverrideControl.IsHeld() && GetGame())
 		{
 			overrideLive = PlayerBase.Cast(GetGame().GetPlayer());
 		}

@@ -405,8 +405,8 @@ seat; `authority` picks the side that holds them.
   or `input_override_refused`. Only `phase="press"` (with `ttl_s`, same bounds
   as the client's) and `phase="release"`; `click` and `hold` are `bad_args`.
   It answers in the same tick with `window_active` false (`IsAppActive` is the
-  client's) and needs a PBO that announces `input_override_server`; a PBO that
-  does not gets `bridge_capability_missing`.
+  client's) and needs this addon on the server too: the server of an older
+  release is refused with `arg_contract_mismatch`.
 
 If the mod reads the action on both sides, make one call per side: each side
 holds its own table and releases it on its own. `restore_gameplay` is a client
@@ -468,12 +468,13 @@ with `window_active` false. Repeat the `press` to move the stick and end with
 `input_trigger(kind="input", authority="server", phase="release")`; `ttl_s`, a
 death, the player leaving (`GetIdentity()` null), another press that drops an
 action or targets another player, the server's lease close and shutdown also
-release it, and `restore_gameplay` is not sent to the server. To **fire a
-mod's action from a passenger seat**, `input_trigger(kind="input",
-name="UAMyFire")` or `inputs={"UAMyFire": 1.0}` with `phase="press"`,
-`camera_get` before and after to see the view turn, then `phase="release"`;
-`phase="click"` holds it until the client's `CommandHandler` has run a full
-tick after the press.
+release it, and `restore_gameplay` is not sent to the server.
+
+To **fire from a gunner's seat**, aim with the view actions above and hold the
+mod's trigger: `input_trigger(kind="input", name="UAMyFire", phase="hold",
+hold_s=1)`, or `phase="click"` for one shot, which holds it until the client's
+`CommandHandler` has run a full tick after the press. A mod that reads its
+trigger on the server needs `authority="server"`, with `press` and `release`.
 
 ### What the answer carries
 

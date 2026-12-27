@@ -330,9 +330,10 @@ class MCPBridge : Managed
 		// Releases the input_override_server actions on their TTL, the death
 		// or the departure of the player that holds them, before the config
 		// check, so a bridge that loses its config lets go too. The holder
-		// keeps them while it still has an identity; null releases.
+		// keeps them while it still has an identity and is not logging out;
+		// null releases.
 		overrideLive = MCPInputOverrideControl.HeldPlayer();
-		if (overrideLive && !overrideLive.GetIdentity())
+		if (overrideLive && (!overrideLive.GetIdentity() || overrideLive.IsPlayerDisconnected()))
 		{
 			overrideLive = null;
 		}
