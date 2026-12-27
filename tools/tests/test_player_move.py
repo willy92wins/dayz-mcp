@@ -2490,6 +2490,7 @@ class _ConnGenWorld:
             "PlayerBase": SimpleNamespace(Cast=lambda player: player),
             "MCPWeaponControl": quiet,
             "MCPInputTriggerControl": quiet,
+            "MCPInputOverrideControl": quiet,
             "MCPPlayerMoveControl": quiet,
             "MCPAnimTimeline": quiet,
             "MCPPlayerTrace": quiet,

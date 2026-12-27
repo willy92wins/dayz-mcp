@@ -34,12 +34,34 @@ def _anim_args(*, drop: str = "", **overrides: object) -> dict[str, object]:
 def _trigger_args(
     kind: str = "key", edge: str = "click", *, drop: str = "", **overrides: object
 ) -> dict[str, object]:
-    """A valid input_trigger payload for kind and edge, `overrides` applied, `drop` removed."""
+    """A valid input_trigger (kind=key) payload for edge, `overrides` applied, `drop` removed.
+
+    kind="input" still builds the old name-shaped payload: input_trigger no
+    longer takes it, so every such case is a refusal.
+    """
     args: dict[str, object] = {"trigger_kind": kind, "trigger_edge": edge}
     if kind == "key":
         args.update(trigger_entry="game", dik=1)
     else:
         args["name"] = "UAGear"
+    if edge == "hold":
+        args["hold_s"] = 1.0
+    if edge == "press":
+        args["hold_ttl_s"] = 2.0
+    args.update(overrides)
+    if drop:
+        del args[drop]
+    return args
+
+
+def _override_args(
+    edge: str = "click", *, drop: str = "", **overrides: object
+) -> dict[str, object]:
+    """A valid input_override payload for edge, `overrides` applied, `drop` removed."""
+    args: dict[str, object] = {"trigger_edge": edge}
+    if edge != "release":
+        args["input_names"] = ["UAMyAction"]
+        args["input_values"] = [1.0]
     if edge == "hold":
         args["hold_s"] = 1.0
     if edge == "press":
@@ -304,16 +326,17 @@ _COMMAND_CASES: dict[str, tuple[_Case, ...]] = {
         ("valid_key_release", _trigger_args("key", "release"), (True, None)),
         ("valid_key_hold", _trigger_args("key", "hold"), (True, None)),
         ("valid_key_press", _trigger_args("key", "press"), (True, None)),
-        ("valid_input_click", _trigger_args("input", "click"), (True, None)),
-        ("valid_input_release", _trigger_args("input", "release"), (True, None)),
-        ("valid_input_hold", _trigger_args("input", "hold"), (True, None)),
-        ("valid_input_press", _trigger_args("input", "press"), (True, None)),
+        # kind=input left this verb: one route, input_override.
+        ("refused_input_click", _trigger_args("input", "click"), (False, "bad_args")),
+        ("refused_input_release", _trigger_args("input", "release"), (False, "bad_args")),
+        ("refused_input_hold", _trigger_args("input", "hold"), (False, "bad_args")),
+        ("refused_input_press", _trigger_args("input", "press"), (False, "bad_args")),
         ("valid_mission_entry", _trigger_args(trigger_entry="mission"), (True, None)),
         ("valid_dik_0", _trigger_args(dik=0), (True, None)),
         ("valid_dik_255", _trigger_args(dik=255), (True, None)),
         ("valid_hold_max", _trigger_args(edge="hold", hold_s=10.0), (True, None)),
         ("valid_ttl_max", _trigger_args(edge="press", hold_ttl_s=30), (True, None)),
-        ("valid_name_128", _trigger_args("input", name="a" * 128), (True, None)),
+        ("refused_name_128", _trigger_args("input", name="a" * 128), (False, "bad_args")),
         ("missing_kind", _trigger_args(drop="trigger_kind"), (False, "bad_args")),
         ("missing_edge", _trigger_args(drop="trigger_edge"), (False, "bad_args")),
         ("missing_entry", _trigger_args(drop="trigger_entry"), (False, "bad_args")),
@@ -353,6 +376,55 @@ _COMMAND_CASES: dict[str, tuple[_Case, ...]] = {
         ("input_with_dik", _trigger_args("input", dik=1), (False, "bad_args")),
         ("input_with_entry", _trigger_args("input", trigger_entry="game"), (False, "bad_args")),
         ("extra_key", _trigger_args(extra=None), (False, "bad_args")),
+    ),
+    "input_override": (
+        ("valid_click", _override_args("click"), (True, None)),
+        ("valid_release", _override_args("release"), (True, None)),
+        ("valid_hold", _override_args("hold"), (True, None)),
+        ("valid_press", _override_args("press"), (True, None)),
+        ("valid_two_actions", _override_args("click", input_names=["UAMyCollectiveUp", "UAMyCyclicForward"], input_values=[1.0, 0.3]), (True, None)),
+        ("valid_value_over_one", _override_args("click", input_values=[2.0]), (True, None)),
+        ("valid_value_negative", _override_args("click", input_values=[-0.5]), (True, None)),
+        ("valid_value_int", _override_args("click", input_values=[1]), (True, None)),
+        ("valid_name_128", _override_args("click", input_names=["a" * 128]), (True, None)),
+        ("valid_hold_max", _override_args("hold", hold_s=10.0), (True, None)),
+        ("valid_ttl_max", _override_args("press", hold_ttl_s=30), (True, None)),
+        ("missing_edge", _override_args(drop="trigger_edge"), (False, "bad_args")),
+        ("unknown_edge", _override_args("tap"), (False, "bad_args")),
+        ("unhashable_edge", _override_args(trigger_edge=["click"]), (False, "bad_args")),
+        ("click_missing_names", _override_args("click", drop="input_names"), (False, "bad_args")),
+        ("click_missing_values", _override_args("click", drop="input_values"), (False, "bad_args")),
+        ("release_with_names", _override_args("release", input_names=["UAMyAction"], input_values=[1.0]), (False, "bad_args")),
+        ("release_with_values", _override_args("release", input_values=[1.0]), (False, "bad_args")),
+        ("release_with_hold_s", _override_args("release", hold_s=1.0), (False, "bad_args")),
+        ("empty_names", _override_args("click", input_names=[], input_values=[]), (False, "bad_args")),
+        ("empty_values", _override_args("click", input_values=[]), (False, "bad_args")),
+        ("short_values", _override_args("click", input_names=["UAMyAction", "UAMyOther"], input_values=[1.0]), (False, "bad_args")),
+        ("long_values", _override_args("click", input_values=[1.0, 2.0]), (False, "bad_args")),
+        ("names_not_list", _override_args("click", input_names="UAMyAction"), (False, "bad_args")),
+        ("values_not_list", _override_args("click", input_values=1.0), (False, "bad_args")),
+        ("name_empty", _override_args("click", input_names=[""]), (False, "bad_args")),
+        ("name_129", _override_args("click", input_names=["a" * 129]), (False, "bad_args")),
+        ("name_newline", _override_args("click", input_names=["UA\n"]), (False, "bad_args")),
+        ("name_non_ascii", _override_args("click", input_names=["UA\u00f1"]), (False, "bad_args")),
+        ("value_bool", _override_args("click", input_values=[True]), (False, "bad_args")),
+        ("value_nan", _override_args("click", input_values=[float("nan")]), (False, "bad_args")),
+        ("value_inf", _override_args("click", input_values=[float("inf")]), (False, "bad_args")),
+        ("value_string", _override_args("click", input_values=["1.0"]), (False, "bad_args")),
+        ("hold_zero", _override_args("hold", hold_s=0.0), (False, "bad_args")),
+        ("hold_over_max", _override_args("hold", hold_s=10.5), (False, "bad_args")),
+        ("hold_bool", _override_args("hold", hold_s=True), (False, "bad_args")),
+        ("ttl_zero", _override_args("press", hold_ttl_s=0), (False, "bad_args")),
+        ("ttl_over_max", _override_args("press", hold_ttl_s=30.5), (False, "bad_args")),
+        ("click_with_hold_s", _override_args("click", hold_s=1.0), (False, "bad_args")),
+        ("click_with_ttl", _override_args("click", hold_ttl_s=1.0), (False, "bad_args")),
+        ("hold_with_ttl", _override_args("hold", hold_ttl_s=1.0), (False, "bad_args")),
+        ("press_with_hold_s", _override_args("press", hold_s=1.0), (False, "bad_args")),
+        ("trigger_kind_refused", _override_args("click", trigger_kind="key"), (False, "bad_args")),
+        ("trigger_entry_refused", _override_args("click", trigger_entry="game"), (False, "bad_args")),
+        ("dik_refused", _override_args("click", dik=1), (False, "bad_args")),
+        ("name_refused", _override_args("click", name="UAMyAction"), (False, "bad_args")),
+        ("extra_key", _override_args("click", extra=None), (False, "bad_args")),
     ),
     "player_move": (
         ("valid_release", {"mode": "release"}, (True, None)),

@@ -22,7 +22,7 @@ from dayz_mcp.bridge_readiness import (
     _target_peer_down,
     game_not_ready_error,
 )
-from dayz_mcp.loopback import is_scene_id
+from dayz_mcp.loopback import is_printable_input_name, is_scene_id
 from dayz_mcp.session_coordination import public_audit_stage
 
 
@@ -435,43 +435,59 @@ def _vehicle_door_missing_detail(result: dict[str, Any]) -> str:
     return " ".join(pairs)
 
 
-# input_trigger fills its reply before refusing (MCPClientBridge.c
-# DispatchInputTrigger). Only a reason token, a known released_by and 0/1
-# facts cross, and each code publishes only its own facts: the reply is one
-# flat class, so an unread fact still arrives as 0. name is caller input and
-# stays out.
-_INPUT_TRIGGER_REASON_RE = re.compile(r"[a-z_]{1,64}")
+# input_trigger and input_override fill their reply before refusing
+# (MCPClientBridge.c DispatchInputTrigger, DispatchInputOverride). Only a
+# known released_by and 0/1 facts cross, and each code publishes only its own
+# facts: the reply is one flat class, so an unread fact still arrives as 0.
+# input_unknown, input_locked and input_override_refused carry the action that
+# failed as observed=name=<name>, read from the single inputs[] entry the
+# bridge fills with it and kept only when it is a printable input name.
 _INPUT_TRIGGER_RELEASED_BY = frozenset(
     {"phase", "ttl", "restore", "player_changed", "shutdown"}
 )
+# No code of this module reads it since input_not_drivable and its reason
+# token went away; dayz_mcp.server still re-exports it and its facade test
+# pins every name the server module carried.
+_INPUT_TRIGGER_REASON_RE = re.compile(r"[a-z_]{1,64}")
 _INPUT_TRIGGER_OBSERVED_KEYS: dict[str, tuple[str, ...]] = {
-    "input_not_drivable": ("exists", "locked", "in_active_inputs"),
+    "input_unknown": ("name",),
+    "input_locked": ("name",),
+    "input_override_refused": ("name",),
     "not_held": ("released_by",),
     "aborted": ("released_by",),
 }
+_INPUT_OVERRIDE_UNAVAILABLE_TEXT = (
+    "this build has no UAInterface.SyncedOverride: DayZDiag 1.30 has it and "
+    "the retail client does not"
+)
 
 
 def _input_trigger_detail(result: dict[str, Any]) -> str:
     report = result.get("input_trigger")
     if not isinstance(report, dict):
         return ""
-    parts: list[str] = []
-    reason = report.get("reason")
-    if isinstance(reason, str) and _INPUT_TRIGGER_REASON_RE.fullmatch(reason):
-        parts.append(f"reason={reason}")
     pairs: list[str] = []
     code = str(result.get("error") or "")
+    observed: list[str] = []
     for key in _INPUT_TRIGGER_OBSERVED_KEYS.get(code, ()):
+        if key == "name":
+            entries = report.get("inputs")
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and is_printable_input_name(entry.get("name")):
+                        observed.append(f"name={entry['name']}")
+                        break
+            continue
         value = report.get(key)
         if key == "released_by":
             if isinstance(value, str) and value in _INPUT_TRIGGER_RELEASED_BY:
-                pairs.append(f"released_by={value}")
+                observed.append(f"released_by={value}")
         elif isinstance(value, int) and value in (0, 1):
             # Enforce sends a bool as 0 or 1; Python's bool is an int too.
-            pairs.append(f"{key}={int(value)}")
-    if pairs:
-        parts.append("observed=" + " ".join(pairs))
-    return "; ".join(parts)
+            observed.append(f"{key}={int(value)}")
+    if observed:
+        pairs.append("observed=" + " ".join(observed))
+    return "; ".join(pairs)
 
 
 # player_move fills its reply before refusing (MCPClientBridge.c
@@ -974,10 +990,12 @@ def _bridge_error_detail(result: dict[str, Any], cmd: str | None) -> str:
     empty crew-door slot, and the caller needs it to fill that slot
     (inventory_attach takes slot=). Only slot, state and phase cross.
 
-    input_trigger is the fourth: its refusals carry reason= (a token, e.g.
-    no_local_setter) and observed= with the facts of that code only
-    (exists/locked/in_active_inputs for input_not_drivable, released_by for
-    not_held and aborted). The name it resolved is caller input and stays out.
+    input_trigger and input_override are the fourth: their refusals carry
+    observed= with the facts of that code only: name=<action> for
+    input_unknown, input_locked and input_override_refused (the action the
+    bridge refused, kept only when it is a printable input name) and
+    released_by for not_held and aborted. input_override_unavailable carries
+    the fixed _INPUT_OVERRIDE_UNAVAILABLE_TEXT.
 
     player_move is the fifth: not_held and aborted carry observed=released_by=
     with a known release cause, and nothing else crosses.
@@ -1072,7 +1090,9 @@ def _bridge_error_detail(result: dict[str, Any], cmd: str | None) -> str:
         return _fixture_not_ready_detail(result)
     if cmd == "vehicle_door" and str(result.get("error") or "") == "door_missing":
         return _vehicle_door_missing_detail(result)
-    if cmd == "input_trigger":
+    if cmd in ("input_trigger", "input_override"):
+        if str(result.get("error") or "") == "input_override_unavailable":
+            return _INPUT_OVERRIDE_UNAVAILABLE_TEXT
         return _input_trigger_detail(result)
     if cmd == "player_move":
         return _player_move_detail(result)

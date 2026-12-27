@@ -76,6 +76,7 @@ class _Client:
             Log=lambda line: self.log.append(line.data.decode("ascii")),
             GetGame=lambda: game,
             MCPInputTriggerControl=Control(),
+            MCPInputOverrideControl=SimpleNamespace(ReleaseAll=lambda why: None),
             s_Injecting=False,
             s_InjectingDik=0,
             m_Configured=configured,

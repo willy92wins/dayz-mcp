@@ -699,6 +699,7 @@ CLIENT_CAPABILITY_BITS: tuple[str, ...] = (
     "player_respawn_survivor",
     "ui_menu_set",
     "ui_map_set",
+    "input_override",
 )
 CAPABILITY_MASK_TABLES: dict[str, dict[int, tuple[str, ...]]] = {
     "server": {CAPABILITY_MASK_EPOCH: SERVER_CAPABILITY_BITS},
@@ -872,6 +873,11 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
         "hud_set": "hud_set",
         "input_describe": "input_describe",
         "input_trigger": "input_trigger",
+        # Reached through input_trigger(kind="input"); the census comparator
+        # judges that tool by input_trigger alone, so an addon without this
+        # command still reads match and only kind=input is refused (its own
+        # gate is _CLIENT_ANNOUNCED_COMMANDS, like player_respawn_survivor).
+        "input_override": None,
         "key_press": None,  # no tool sends it since the key_press tool was removed
         "lease_close_client": None,  # internal: broker lease close, not a public tool
         "player_look_at": "player_look_at",

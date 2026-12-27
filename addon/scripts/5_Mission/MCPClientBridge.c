@@ -476,14 +476,14 @@ class MCPClientBridge extends MCPJobRunnerOwner
 	//! short literals joined with +, split at commas
 	//! (5_Mission\gui\chat\chatline.c:8): the longest single literal in
 	//! vanilla is 237 bytes and this census is longer than that.
-	protected const string CLIENT_POLL_CAPS = "action_cursor,action_hold,action_hold_cancel,action_use,action_use_component,action_use_door,action_use_target,actor_emote,anim_timeline,camera_get,camera_path_play,camera_path_release,camera_set," + "camera_set_focus,chat_read,dev_free_camera_set,engine_set,gameplay_state,hud_set,input_describe,input_trigger,key_press,lease_close_client,player_look_at,player_look_at_release,player_move," + "player_respawn,player_respawn_survivor,player_trace,player_view_set,restore_gameplay,ui_click,ui_dialog,ui_focus,ui_map_set,ui_menu_set,ui_pause,ui_reload_layout,ui_set_text,ui_tree," + "vehicle_control,vehicle_get_in_client,vehicle_release,vehicle_telemetry,vehicle_trace," + "weapon_aim,weapon_fire,weapon_raise,weapon_sights";
+	protected const string CLIENT_POLL_CAPS = "action_cursor,action_hold,action_hold_cancel,action_use,action_use_component,action_use_door,action_use_target,actor_emote,anim_timeline,camera_get,camera_path_play,camera_path_release,camera_set," + "camera_set_focus,chat_read,dev_free_camera_set,engine_set,gameplay_state,hud_set,input_describe,input_override,input_trigger," + "key_press,lease_close_client,player_look_at,player_look_at_release,player_move,player_respawn,player_respawn_survivor,player_trace," + "player_view_set,restore_gameplay,ui_click,ui_dialog,ui_focus,ui_map_set,ui_menu_set,ui_pause,ui_reload_layout,ui_set_text,ui_tree," + "vehicle_control,vehicle_get_in_client,vehicle_release,vehicle_telemetry,vehicle_trace," + "weapon_aim,weapon_fire,weapon_raise,weapon_sights";
 	//! Compact announcement sent on every poll as cm=<epoch>.<hex>: the census
 	//! above as a bitmask. Bit order is bridge_readiness.CLIENT_CAPABILITY_BITS
 	//! in tools/dayz_mcp/bridge_readiness.py (append only, never reorder);
 	//! bit i set means the census name at index i is dispatched. Precomputed:
 	//! no runtime code computes it, and the tests tie it bit for bit to
 	//! CLIENT_POLL_CAPS and to Dispatch().
-	protected const string CLIENT_POLL_CAPS_MASK = "1.1ffffffffffff";
+	protected const string CLIENT_POLL_CAPS_MASK = "1.3ffffffffffff";
 
 	protected static ref MCPClientBridge m_Instance;
 
@@ -711,6 +711,10 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		// player says so. Before the job runner, so a click or hold answers in
 		// the tick of its release. Returns before any engine call while no key is held.
 		MCPInputTriggerControl.MaintainFromTick();
+		// Releases the input_override actions on the same causes and reads them
+		// on the release tick. Before the job runner for the same reason.
+		// Returns before any engine call while no action is held.
+		MCPInputOverrideControl.MaintainFromTick();
 		// Ends the player_move when its hold_s or ttl_s, its arrival or the local
 		// player says so, and retries a server release the input channel did not
 		// take. Before the job runner, so a hold answers in the tick of its
@@ -1331,6 +1335,7 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		int blocking;
 		int weaponJobs;
 		int triggerJobs;
+		int overrideJobs;
 		int moveJobs;
 		int emoteJobs;
 		int uiMenuJobs;
@@ -1354,6 +1359,10 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		weaponJobs = m_JobRunner.CountOfKind("weapon_action");
 		triggerJobs = m_JobRunner.CountOfKind("input_trigger");
 		blocking = blocking - weaponJobs - triggerJobs;
+		// An input_override press, hold or click job only waits on its release
+		// or its first readings, like an input_trigger job.
+		overrideJobs = m_JobRunner.CountOfKind("input_override");
+		blocking = blocking - overrideJobs;
 		moveJobs = m_JobRunner.CountOfKind("player_move");
 		blocking = blocking - moveJobs;
 		emoteJobs = m_JobRunner.CountOfKind("actor_emote");
@@ -1569,6 +1578,10 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		else if (command.cmd == "input_trigger")
 		{
 			postNow = DispatchInputTrigger(command, result);
+		}
+		else if (command.cmd == "input_override")
+		{
+			postNow = DispatchInputOverride(command, result);
 		}
 		else if (command.cmd == "weapon_aim")
 		{
@@ -1838,8 +1851,8 @@ class MCPClientBridge extends MCPJobRunnerOwner
 	}
 
 	// input_trigger (e1ae part 2). kind key delivers one DIK code to a script
-	// key handler and releases it (MCPInputTriggerControl). kind input resolves
-	// a UAInput and refuses: 1.29 has no script setter for UAInput.Local*.
+	// key handler and releases it (MCPInputTriggerControl). kind input is not
+	// this verb: the tool sends it as input_override (DispatchInputOverride).
 	protected bool DispatchInputTrigger(MCPCommand command, MCPResult result)
 	{
 		MCPArgs args;
@@ -1883,10 +1896,6 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		if (args.trigger_kind == "key")
 		{
 			return DispatchInputTriggerKey(command, result, reply);
-		}
-		if (args.trigger_kind == "input")
-		{
-			return DispatchInputTriggerInput(command, result, reply);
 		}
 		result.ok = false;
 		result.error = "bad_args";
@@ -2078,25 +2087,111 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		reply.delivered_release = MCPInputTriggerControl.ReleaseDelivered();
 	}
 
-	// kind input: resolve the UAInput, publish what was read, then refuse.
-	// UAInput.Local* are getters (uainput.c:48-55) and no script setter feeds
-	// them in 1.29; ForceEnable (uainput.c:83) is unmeasured and not called.
-	protected bool DispatchInputTriggerInput(MCPCommand command, MCPResult result, MCPInputTrigger reply)
+	// input_override (fb-20261225-120009-4a2a): holds the named UAInput
+	// actions at the given values so a mod's inputs.xml action reads them
+	// (MCPInputOverrideControl). Every name is resolved before anything is
+	// applied; the control applies the whole map or nothing. click, hold and
+	// press answer from a job: press once its first readings exist, hold and
+	// click after their release. release removes everything this tool holds.
+	protected bool DispatchInputOverride(MCPCommand command, MCPResult result)
 	{
 		MCPArgs args;
+		MCPInputTrigger reply;
+		PlayerBase player;
 		UAInputAPI api;
 		UAInput input;
-		TIntArray activeIds;
+		MCPJob job;
+		string edge;
+		string refused;
+		string name;
+		int count;
+		int i;
 		int resolvedId;
-		args = command.args;
-		if (!IsPrintableInputName(args.name))
+		float dueS;
+		array<string> names;
+		array<float> values;
+		array<int> ids;
+		if (!m_JobRunner)
+		{
+			result.ok = false;
+			result.error = "client_not_in_game";
+			return true;
+		}
+		// Client only. The Dispatch gate already needs a local player.
+		if (GetGame().IsDedicatedServer())
+		{
+			result.ok = false;
+			result.error = "client_not_in_game";
+			return true;
+		}
+		if (!command.args)
 		{
 			result.ok = false;
 			result.error = "bad_args";
 			return true;
 		}
-		reply.name = args.name;
+		args = command.args;
+		reply = new MCPInputTrigger();
+		reply.kind = "input";
+		reply.phase = args.trigger_edge;
+		reply.tick_time_s = GetGame().GetTickTime();
 		result.input_trigger = reply;
+		edge = args.trigger_edge;
+		if (edge != "click" && edge != "hold" && edge != "press" && edge != "release")
+		{
+			result.ok = false;
+			result.error = "bad_args";
+			return true;
+		}
+		if (!InputTriggerTimesOk(args))
+		{
+			result.ok = false;
+			result.error = "bad_args";
+			return true;
+		}
+		if (!MCPInputOverrideControl.Available())
+		{
+			result.ok = false;
+			result.error = "input_override_unavailable";
+			return true;
+		}
+		if (edge == "release")
+		{
+			return ReleaseInputOverride(result, reply);
+		}
+		names = args.input_names;
+		values = args.input_values;
+		if (!names || !values)
+		{
+			result.ok = false;
+			result.error = "bad_args";
+			return true;
+		}
+		count = names.Count();
+		if (count < 1 || values.Count() != count)
+		{
+			result.ok = false;
+			result.error = "bad_args";
+			return true;
+		}
+		i = 0;
+		while (i < count)
+		{
+			name = names.Get(i);
+			if (!IsPrintableInputName(name) || !IsStrictFinite(values.Get(i)))
+			{
+				result.ok = false;
+				result.error = "bad_args";
+				return true;
+			}
+			i = i + 1;
+		}
+		if (MCPInputOverrideControl.HeldEdge() == "click" || MCPInputOverrideControl.HeldEdge() == "hold" || m_JobRunner.CountOfKind("input_override") > 0)
+		{
+			result.ok = false;
+			result.error = "input_trigger_busy";
+			return true;
+		}
 		api = GetUApi();
 		if (!api)
 		{
@@ -2104,71 +2199,178 @@ class MCPClientBridge extends MCPJobRunnerOwner
 			result.error = "input_api_unavailable";
 			return true;
 		}
-		input = api.GetInputByName(args.name);
-		if (!input)
+		// Resolve every name before anything is applied: null and ID() < 0
+		// (the shared unknown-name placeholder, ficha 4f50) are input_unknown,
+		// IsLocked is input_locked. The refused action is named in inputs.
+		ids = new array<int>();
+		i = 0;
+		while (i < count)
+		{
+			name = names.Get(i);
+			input = api.GetInputByName(name);
+			if (!input)
+			{
+				FillInputOverrideRefusal(reply, name, -1, values.Get(i));
+				result.ok = false;
+				result.error = "input_unknown";
+				return true;
+			}
+			resolvedId = input.ID();
+			if (resolvedId < 0)
+			{
+				FillInputOverrideRefusal(reply, name, resolvedId, values.Get(i));
+				result.ok = false;
+				result.error = "input_unknown";
+				return true;
+			}
+			if (input.IsLocked())
+			{
+				FillInputOverrideRefusal(reply, name, resolvedId, values.Get(i));
+				result.ok = false;
+				result.error = "input_locked";
+				return true;
+			}
+			ids.Insert(resolvedId);
+			i = i + 1;
+		}
+		player = PlayerBase.Cast(GetGame().GetPlayer());
+		if (!player)
 		{
 			result.ok = false;
-			result.error = "input_unknown";
+			result.error = "client_not_in_game";
 			return true;
 		}
-		// Index first: below 0 is the shared 1.29 placeholder (ficha 4f50).
-		resolvedId = input.ID();
-		reply.input_id = resolvedId;
-		if (resolvedId < 0)
+		dueS = -1.0;
+		if (edge == "hold")
+		{
+			dueS = reply.tick_time_s + args.hold_s;
+		}
+		if (edge == "press")
+		{
+			dueS = reply.tick_time_s + args.hold_ttl_s;
+		}
+		refused = MCPInputOverrideControl.Apply(player, edge, dueS, names, values, ids);
+		if (refused != "")
+		{
+			i = names.Find(refused);
+			if (i >= 0)
+			{
+				FillInputOverrideRefusal(reply, refused, ids.Get(i), values.Get(i));
+			}
+			else
+			{
+				FillInputOverrideRefusal(reply, refused, -1, 0.0);
+			}
+			result.ok = false;
+			result.error = "input_override_refused";
+			return true;
+		}
+		reply.press_tick = MCPInputOverrideControl.PressTick();
+		reply.release_due_s = dueS;
+		job = new MCPJob();
+		job.id = command.id;
+		job.kind = "input_override";
+		job.generation = MCPInputOverrideControl.Generation();
+		job.deadline_s = m_JobRunner.GetElapsedS() + INPUT_TRIGGER_JOB_SLACK_S;
+		if (edge == "hold")
+		{
+			job.deadline_s = job.deadline_s + args.hold_s;
+		}
+		if (edge == "press")
+		{
+			job.deadline_s = job.deadline_s + args.hold_ttl_s;
+		}
+		if (edge == "click")
+		{
+			// The click ends on a CommandHandler tick; WEAPON_READ_TIMEOUT_S
+			// fails closed when CommandHandler never runs (see its comment).
+			job.deadline_s = m_JobRunner.GetElapsedS() + WEAPON_READ_TIMEOUT_S;
+		}
+		job.tick_poll_sent = result.tick_poll_sent;
+		job.tick_poll_callback = result.tick_poll_callback;
+		job.tick_dispatch = result.tick_dispatch;
+		job.input_trigger = reply;
+		m_JobRunner.AddJob(job);
+		return false;
+	}
+
+	// release ends every action this tool holds. A click or hold owns its
+	// release: while one runs the answer is input_trigger_busy. With nothing
+	// held it is not_held, which carries the last release when there was one.
+	protected bool ReleaseInputOverride(MCPResult result, MCPInputTrigger reply)
+	{
+		string heldEdge;
+		heldEdge = MCPInputOverrideControl.HeldEdge();
+		if (heldEdge == "click" || heldEdge == "hold")
 		{
 			result.ok = false;
-			result.error = "input_unknown";
+			result.error = "input_trigger_busy";
 			return true;
 		}
-		reply.exists = true;
-		reply.locked = input.IsLocked();
-		activeIds = new TIntArray();
-		api.GetActiveInputs(activeIds);
-		if (activeIds.Find(resolvedId) >= 0)
+		if (heldEdge == "press")
 		{
-			reply.in_active_inputs = true;
-		}
-		if (reply.locked)
-		{
-			result.ok = false;
-			result.error = "input_locked";
+			MCPInputOverrideControl.ReleaseAll("phase");
+			FillInputOverrideRelease(reply);
+			result.ok = true;
 			return true;
 		}
-		if (IsVanillaForcedInput(api, resolvedId))
+		if (MCPInputOverrideControl.HasLastRelease())
 		{
-			result.ok = false;
-			result.error = "input_denied";
-			return true;
+			FillInputOverrideRelease(reply);
 		}
-		// The one place a route that drives UAInput.Local* goes once one is
-		// measured in game (the design's force_enable, after its Gate 0).
-		// This version has none: the answer is always input_not_drivable.
-		reply.reason = "no_local_setter";
 		result.ok = false;
-		result.error = "input_not_drivable";
+		result.error = "not_held";
 		return true;
 	}
 
-	// Inputs whose force vanilla manages: MissionGameplay forces UAWalkRunForced
-	// on and off with the inventory and the map (missiongameplay.c:949-957,
-	// :1008-1023) and PlayerBase suppresses UATempRaiseWeapon (playerbase.c:3019).
-	// No getter reads a forced state (uainput.c:23-93), so a forcing route must
-	// never touch them. Compared by input index, so the spelling cannot slip past.
-	protected bool IsVanillaForcedInput(UAInputAPI api, int inputId)
+	// The one inputs entry of a refusal: the action that failed, resolved when
+	// it was, and the value that was asked for it. bridge_errors publishes its
+	// name as observed=name=<name>.
+	protected void FillInputOverrideRefusal(MCPInputTrigger reply, string name, int inputId, float value)
 	{
-		UAInput walkRun;
-		UAInput tempRaise;
-		walkRun = api.GetInputByName("UAWalkRunForced");
-		if (walkRun && walkRun.ID() == inputId)
+		MCPInputOverrideReading reading;
+		if (!reply)
 		{
-			return true;
+			return;
 		}
-		tempRaise = api.GetInputByName("UATempRaiseWeapon");
-		if (tempRaise && tempRaise.ID() == inputId)
+		reading = new MCPInputOverrideReading();
+		reading.name = name;
+		reading.input_id = inputId;
+		reading.value = value;
+		reply.inputs.Insert(reading);
+	}
+
+	protected void FillInputOverrideRelease(MCPInputTrigger reply)
+	{
+		reply.released_by = MCPInputOverrideControl.ReleasedBy();
+		reply.release_tick = MCPInputOverrideControl.ReleaseTick();
+	}
+
+	// The readings of this job's generation, taken while the override was
+	// still held, into its reply. A reply without readings keeps its empty
+	// inputs and window_active false.
+	protected void CopyInputOverrideReadings(MCPInputTrigger reply)
+	{
+		MCPInputOverrideReading reading;
+		int i;
+		int count;
+		if (!reply)
 		{
-			return true;
+			return;
 		}
-		return false;
+		reply.inputs = new array<ref MCPInputOverrideReading>();
+		count = MCPInputOverrideControl.ReadingsCount();
+		i = 0;
+		while (i < count)
+		{
+			reading = MCPInputOverrideControl.ReadingAt(i);
+			if (reading)
+			{
+				reply.inputs.Insert(reading);
+			}
+			i = i + 1;
+		}
+		reply.window_active = MCPInputOverrideControl.WindowActive();
 	}
 
 	protected bool DispatchPlayerRespawn(MCPCommand command, MCPResult result)
@@ -6047,6 +6249,10 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		{
 			return ProcessInputTriggerJob(job);
 		}
+		else if (job.kind == "input_override")
+		{
+			return ProcessInputOverrideJob(job);
+		}
 		else if (job.kind == "player_move")
 		{
 			return ProcessPlayerMoveJob(job);
@@ -6212,6 +6418,45 @@ class MCPClientBridge extends MCPJobRunnerOwner
 			job.error = "aborted";
 		}
 		return true;
+	}
+
+	// A press answers once its first readings exist and stays held; a hold and
+	// a click answer once released, with the readings taken on the release
+	// tick before the release. A release by anything but the phase is aborted,
+	// and so is a press a later press replaced before it answered.
+	protected bool ProcessInputOverrideJob(MCPJob job)
+	{
+		string releasedBy;
+		if (!job.input_trigger)
+		{
+			job.error = "bad_args";
+			return true;
+		}
+		if (MCPInputOverrideControl.WasReleased(job.generation))
+		{
+			FillInputOverrideRelease(job.input_trigger);
+			if (MCPInputOverrideControl.ReadingsFor(job.generation))
+			{
+				CopyInputOverrideReadings(job.input_trigger);
+			}
+			releasedBy = job.input_trigger.released_by;
+			if (releasedBy != "phase")
+			{
+				job.error = "aborted";
+			}
+			return true;
+		}
+		if (job.generation != MCPInputOverrideControl.Generation())
+		{
+			job.error = "aborted";
+			return true;
+		}
+		if (job.input_trigger.phase == "press" && MCPInputOverrideControl.ReadingsFor(job.generation))
+		{
+			CopyInputOverrideReadings(job.input_trigger);
+			return true;
+		}
+		return false;
 	}
 
 	// Posted one command tick after the override, so the numbers are what
@@ -7233,6 +7478,11 @@ class MCPClientBridge extends MCPJobRunnerOwner
 			PostInputTriggerJob(job);
 		}
 
+		if (job.kind == "input_override")
+		{
+			PostInputOverrideJob(job);
+		}
+
 		if (job.kind == "player_move")
 		{
 			PostPlayerMoveJob(job);
@@ -7291,6 +7541,12 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		if (job && job.kind == "input_trigger")
 		{
 			PostInputTriggerJob(job);
+			return;
+		}
+
+		if (job && job.kind == "input_override")
+		{
+			PostInputOverrideJob(job);
 			return;
 		}
 
@@ -7389,6 +7645,12 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		if (job.kind == "input_trigger")
 		{
 			PostInputTriggerTimeout(job);
+			return;
+		}
+
+		if (job.kind == "input_override")
+		{
+			PostInputOverrideTimeout(job);
 			return;
 		}
 
@@ -10130,6 +10392,11 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		PostResult(result);
 	}
 
+	protected void PostInputOverrideJob(MCPJob job)
+	{
+		PostInputTriggerJob(job);
+	}
+
 	// The click or hold outlived its scheduled release by
 	// INPUT_TRIGGER_JOB_SLACK_S: release the key now if this job still holds
 	// it, then answer aborted with what released it.
@@ -10145,6 +10412,23 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		}
 		job.error = "aborted";
 		PostInputTriggerJob(job);
+	}
+
+	// The override outlived its deadline (a hold its hold_s plus the slack, a
+	// click WEAPON_READ_TIMEOUT_S, a press its TTL plus the slack): release
+	// what this job still holds, then answer aborted with what released it.
+	protected void PostInputOverrideTimeout(MCPJob job)
+	{
+		if (MCPInputOverrideControl.IsHeld() && MCPInputOverrideControl.Generation() == job.generation)
+		{
+			MCPInputOverrideControl.ReleaseAll("ttl");
+		}
+		if (job.input_trigger && MCPInputOverrideControl.WasReleased(job.generation))
+		{
+			FillInputOverrideRelease(job.input_trigger);
+		}
+		job.error = "aborted";
+		PostInputOverrideJob(job);
 	}
 
 	protected void PostPlayerMoveJob(MCPJob job)
@@ -10199,6 +10483,8 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		MCPLookAtControl.Release("restore");
 		// A held input_trigger key too. Shutdown releases first, as shutdown.
 		MCPInputTriggerControl.ReleaseAll("restore");
+		// And the input_override actions, the same way.
+		MCPInputOverrideControl.ReleaseAll("restore");
 		// And an active player_move, the same way.
 		MCPPlayerMoveControl.ReleaseAll("restore");
 		// Destructor cleanup can outlive CGame, whose destructor nulls g_Game.
@@ -10653,6 +10939,7 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		census.look_floor = MCPLookAtControl.CloseFloor();
 		AddCloseEntry(census, "vehicle_drive", MCPCarDrive.s_Active, "vehicle_drive");
 		AddCloseEntry(census, "input_trigger", MCPInputTriggerControl.IsHeld(), "input_trigger");
+		AddCloseEntry(census, "input_override", MCPInputOverrideControl.IsHeld(), "input_override");
 		bool moveActive = MCPPlayerMoveControl.IsActive();
 		if (MCPPlayerMoveControl.ServerReleasePending())
 		{
@@ -11094,6 +11381,7 @@ class MCPClientBridge extends MCPJobRunnerOwner
 
 		MCPCarDrive.Clear();
 		MCPInputTriggerControl.ReleaseAll("shutdown");
+		MCPInputOverrideControl.ReleaseAll("shutdown");
 		MCPPlayerMoveControl.ReleaseAll("shutdown");
 		// §4 #263: stop the playing camera path before gameplay and the
 		// camera are restored, as restore_gameplay does. The census below
@@ -11201,6 +11489,8 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		MCPCarDrive.Clear();
 		// Before RestoreGameplay, so the held key's release names shutdown.
 		MCPInputTriggerControl.ReleaseAll("shutdown");
+		// Likewise the held input_override actions.
+		MCPInputOverrideControl.ReleaseAll("shutdown");
 		// Likewise for an active player_move, with one last best-effort send of
 		// its server release before the mission goes.
 		MCPPlayerMoveControl.ShutdownRelease();

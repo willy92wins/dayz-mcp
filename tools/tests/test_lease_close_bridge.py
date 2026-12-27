@@ -685,6 +685,7 @@ class LeaseCloseCensusTests(unittest.TestCase):
             "MissionGameplay": type("MGC", (), {"Cast": staticmethod(lambda x: x)}),
             "MCPCarDrive": type("C", (), {"s_Active": flags["vehicle_drive"], "Clear": staticmethod(lambda: None)}),
             "MCPInputTriggerControl": type("I", (), {"IsHeld": staticmethod(lambda: flags["input_trigger"]), "ReleaseAll": staticmethod(lambda cause: None)}),
+            "MCPInputOverrideControl": type("IO", (), {"IsHeld": staticmethod(lambda: flags.get("input_override", False)), "ReleaseAll": staticmethod(lambda cause: None)}),
             "MCPPlayerMoveControl": type("M", (), {
                 "IsActive": staticmethod(lambda: flags["player_move"]),
                 "ServerReleasePending": staticmethod(lambda: False),
@@ -3151,6 +3152,7 @@ class LeaseCloseDeliverable5Tests(unittest.TestCase):
                 "ActionManagerClient": _NS(Cast=lambda x: x),
                 "MCPCarDrive": _NS(s_Active=False, Clear=lambda: None),
                 "MCPInputTriggerControl": _NS(IsHeld=lambda: False, ReleaseAll=lambda _c: None),
+                "MCPInputOverrideControl": _NS(IsHeld=lambda: False, ReleaseAll=lambda _c: None),
                 "MCPPlayerMoveControl": _NS(
                     IsActive=lambda: False,
                     ServerReleasePending=lambda: False,

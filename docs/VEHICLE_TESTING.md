@@ -243,7 +243,7 @@ seat-verification channel is needed to support live deletion safely.
    `condition_failed` (see "The exit reality"). Confirm the client exit via
    `vehicle_telemetry` (`seated=false`) before `object_delete` of the fixture.
    `vehicle_control(release=True)` only aborts the trace and clears drive-control state
-   (`MCPClientBridge.c:3519-3525`); it is not a get-out. Stop the ladder on a
+   (`MCPClientBridge.c:3721-3727`); it is not a get-out. Stop the ladder on a
    refused exit, `vehicle_seat_unverified`, `vehicle_client_seated` or
    `vehicle_eject_failed`, retaining the fixture id
    for retry. After a successful deletion verify continued client polling,
@@ -334,7 +334,7 @@ server replica is.
    the server side follows the client-owned car.
 7. Tear down as the client ladder does: confirm the client exit before
    `object_delete` of the registered fixture id. `vehicle_control(release=True)`
-   only clears trace/control (`MCPClientBridge.c:3519-3525`); server-visible
+   only clears trace/control (`MCPClientBridge.c:3721-3727`); server-visible
    occupants still go through the bridge's eject guard. Verify via telemetry
    (`seated=false`) and continued
    client polling, then `restore_gameplay` and the session release. Stop the
@@ -386,6 +386,38 @@ re-measured: the code citations are the 1.30.164289 vanilla scripts.
   tool's default radius was 100 m and the bridge refuses an `object_at` radius
   above 50 m (`TELEMETRY_OBJECT_AT_MAX_RADIUS`). The default is 50 now, and a
   larger radius is refused by the tool with the range in the message.
+
+## Fly or fire from a seat
+
+`weapon_aim` and `player_look_at` refuse a seated player (`player_in_vehicle`,
+`in_vehicle`). A mod that reads its own `inputs.xml` actions through
+`player.GetInputInterface().SyncedValue("UAMyAction")` can still be driven
+from the seat with `input_trigger(kind="input")`, which holds the actions with
+`UAInterface.SyncedOverride`. It requires DayZDiag 1.30 (the retail client and
+`DayZServer_x64.exe` do not compile `INPUT_OVERRIDE`; the answer there is
+`input_override_unavailable`) and a PBO that announces `input_override`.
+
+- **Fly a mod aircraft.** Seat the player, then `input_trigger(kind="input",
+  phase="press", inputs={"UAMyCollectiveUp": 1.0, "UAMyCyclicForward": 0.3},
+  ttl_s=5)` and repeat the `press` with new values to move the stick (a press
+  while a press is held releases the actions the new map drops, gives the rest
+  the new value and restarts `ttl_s`). End with `input_trigger(kind="input",
+  phase="release")`; `restore_gameplay`, a player change or death, shutdown
+  and the lease close also release them, and `ttl_s` releases them on its own.
+- **Fire a mod's action from a passenger seat.** `input_trigger(kind="input",
+  name="UAAimRight")` (value 1.0) or `inputs={"UAMyFire": 1.0}` with
+  `phase="press"`, `camera_get` before and after to see the view turn, then
+  `phase="release"`. `input_trigger(kind="input", inputs={"UAMyFire": 1.0},
+  phase="click")` holds it until the client's `CommandHandler` has run a full
+  tick after the press.
+
+Each answer's `inputs` carries, per action, `value` (what was asked), `synced`
+(`SyncedValue(name)`), `synced_any_focus` (`SyncedValue(name, false)`) and
+`local_value` (`UAInput.LocalValue()`), plus `window_active`
+(`GetGame().IsAppActive()`). Not measured, as of this change: whether an
+override reaches `UAInput.Local*`, whether it passes the focus check, and
+which override type `SyncedPress`/`SyncedClick` read. The next game run reads
+one of these answers to settle the first two.
 
 ## Session shape
 

@@ -85,7 +85,7 @@ RUNNER_METHODS = (
 )
 # The job kinds HasExclusiveJob leaves out; the tool description names them.
 NON_EXCLUSIVE_KINDS = (
-    "ui_dialog", "weapon_action", "input_trigger", "player_move",
+    "ui_dialog", "weapon_action", "input_trigger", "input_override", "player_move",
     "actor_emote", "ui_menu", "ui_map", "dev_free_camera_set",
 )
 EXCLUSION_CLAUSE = (

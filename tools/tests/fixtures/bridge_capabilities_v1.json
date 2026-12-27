@@ -88,6 +88,7 @@
       "hud_set": "hud_set",
       "input_describe": "input_describe",
       "input_trigger": "input_trigger",
+      "input_override": null,
       "key_press": null,
       "lease_close_client": null,
       "player_look_at": "player_look_at",

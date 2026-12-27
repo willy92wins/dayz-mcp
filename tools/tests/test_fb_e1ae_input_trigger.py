@@ -3,11 +3,11 @@
 kind=key presses a DIK code through DayZGame.OnKeyPress (entry=game) or
 Mission.OnKeyPress (entry=mission) and releases it through the matching
 OnKeyRelease: click on the next tick, hold after hold_s, press on phase=release,
-its TTL, restore_gameplay, a player change or death, or shutdown. kind=input
-resolves a UAInput and always refuses, because DayZ 1.29 has no script setter
-for UAInput.Local*. These tests pin the wire contract and the source shape the
-game will compile. They do not launch DayZ; the verb is tested in game after
-the promotion.
+its TTL, restore_gameplay, a player change or death, or shutdown. kind=input is
+no longer part of this wire command: input_trigger(kind="input") goes out on
+input_override and is covered by test_input_override. These tests pin the wire
+contract and the source shape the game will compile. They do not launch DayZ;
+the verb is tested in game after the promotion.
 """
 from __future__ import annotations
 
@@ -42,9 +42,9 @@ CENSUS_FIXTURE = (
     Path(__file__).resolve().parent / "fixtures" / "bridge_capabilities_v1.json"
 )
 
-# The eight wire shapes, written out here rather than derived from loopback.
+# The four wire shapes of kind=key, written out here rather than derived from
+# loopback. kind=input goes on input_override (test_input_override).
 KEY_BASE = {"trigger_kind": "key", "trigger_entry": "game", "dik": 1}
-INPUT_BASE = {"trigger_kind": "input", "name": "UAGear"}
 EDGE_EXTRA = {
     "click": {},
     "release": {},
@@ -55,9 +55,6 @@ EXPECTED_REQUIRED = {
     frozenset({"trigger_kind", "trigger_edge", "trigger_entry", "dik"}),
     frozenset({"trigger_kind", "trigger_edge", "trigger_entry", "dik", "hold_s"}),
     frozenset({"trigger_kind", "trigger_edge", "trigger_entry", "dik", "hold_ttl_s"}),
-    frozenset({"trigger_kind", "trigger_edge", "name"}),
-    frozenset({"trigger_kind", "trigger_edge", "name", "hold_s"}),
-    frozenset({"trigger_kind", "trigger_edge", "name", "hold_ttl_s"}),
 }
 
 EXPECTED_REPLY_MEMBERS = [
@@ -65,8 +62,6 @@ EXPECTED_REPLY_MEMBERS = [
     ("string", "entry"),
     ("string", "phase"),
     ("int", "dik"),
-    ("string", "name"),
-    ("int", "input_id"),
     ("bool", "delivered_press"),
     ("bool", "delivered_release"),
     ("int", "press_tick"),
@@ -75,10 +70,8 @@ EXPECTED_REPLY_MEMBERS = [
     ("float", "tick_time_s"),
     ("string", "released_by"),
     ("bool", "menu_open"),
-    ("bool", "exists"),
-    ("bool", "locked"),
-    ("bool", "in_active_inputs"),
-    ("string", "reason"),
+    ("bool", "window_active"),
+    ("ref array<ref MCPInputOverrideReading>", "inputs"),
 ]
 RELEASED_BY = ("phase", "ttl", "restore", "player_changed", "shutdown")
 
@@ -88,8 +81,6 @@ TIMES_OK = "protected bool InputTriggerTimesOk(MCPArgs args)"
 KEY = "protected bool DispatchInputTriggerKey("
 RELEASE = "protected bool ReleaseInputTriggerKey("
 FILL = "protected void FillInputTriggerRelease("
-INPUT = "protected bool DispatchInputTriggerInput("
-DENYLIST = "protected bool IsVanillaForcedInput("
 PROCESS = "protected bool ProcessInputTriggerJob("
 POST = "protected void PostInputTriggerJob("
 TIMEOUT = "protected void PostInputTriggerTimeout("
@@ -104,8 +95,6 @@ NEW_METHODS = (
     KEY,
     RELEASE,
     FILL,
-    INPUT,
-    DENYLIST,
     PROCESS,
     POST,
     TIMEOUT,
@@ -262,7 +251,8 @@ def _in_order(test: unittest.TestCase, body: str, *tokens: str) -> None:
 
 
 def _wire(kind: str, edge: str, **overrides: object) -> dict[str, object]:
-    args: dict[str, object] = dict(KEY_BASE if kind == "key" else INPUT_BASE)
+    assert kind == "key"
+    args: dict[str, object] = dict(KEY_BASE)
     args["trigger_edge"] = edge
     args.update(EDGE_EXTRA[edge])
     args.update(overrides)
@@ -275,31 +265,27 @@ def _tool_error_text(exc: BaseException) -> str:
     return message[len(wrapper) :] if message.startswith(wrapper) else message
 
 
-def _not_drivable_wire() -> dict[str, object]:
+def _key_report() -> dict[str, object]:
     return {
-        "ok": 0,
-        "error": "input_not_drivable",
-        "input_trigger": {
-            "kind": "input",
-            "entry": "",
-            "phase": "click",
-            "dik": -1,
-            "name": "UAGear",
-            "input_id": 187,
-            "delivered_press": 0,
-            "delivered_release": 0,
-            "press_tick": -1,
-            "release_tick": -1,
-            "release_due_s": -1.0,
-            "tick_time_s": 912.25,
-            "released_by": "",
-            "menu_open": 0,
-            "exists": 1,
-            "locked": 0,
-            "in_active_inputs": 1,
-            "reason": "no_local_setter",
-        },
+        "kind": "key",
+        "entry": "game",
+        "phase": "release",
+        "dik": 1,
+        "delivered_press": 0,
+        "delivered_release": 0,
+        "press_tick": -1,
+        "release_tick": -1,
+        "release_due_s": -1.0,
+        "tick_time_s": 912.25,
+        "released_by": "ttl",
+        "menu_open": 0,
+        "window_active": 0,
+        "inputs": [],
     }
+
+
+def _key_wire(code: str = "not_held", **overrides: object) -> dict[str, object]:
+    return {"ok": 0, "error": code, "input_trigger": {**_key_report(), **overrides}}
 
 
 class InputTriggerIngressTest(unittest.TestCase):
@@ -322,22 +308,21 @@ class InputTriggerIngressTest(unittest.TestCase):
             (400, {"error": "bad_peer"}),
         )
 
-    def test_eight_exact_variants_and_no_optional_key(self) -> None:
+    def test_four_exact_variants_and_no_optional_key(self) -> None:
         variants, delegated = loopback._COMMAND_ARG_SCHEMAS[COMMAND]
         self.assertIsNone(delegated)
-        self.assertEqual(len(variants), 8)
+        self.assertEqual(len(variants), 4)
         for required, optional, validators in variants:
             with self.subTest(required=sorted(required)):
                 self.assertEqual(optional, frozenset())
                 self.assertEqual(set(validators), set(required))
         self.assertEqual({required for required, _o, _v in variants}, EXPECTED_REQUIRED)
 
-    def test_each_kind_and_phase_enqueues_on_the_client(self) -> None:
-        for kind in ("key", "input"):
-            for edge in ("click", "release", "hold", "press"):
-                with self.subTest(kind=kind, edge=edge):
-                    status, body = self.state.enqueue_command(COMMAND, _wire(kind, edge))
-                    self.assertEqual((status, body["peer"]), (200, "client"))
+    def test_each_phase_enqueues_on_the_client(self) -> None:
+        for edge in ("click", "release", "hold", "press"):
+            with self.subTest(edge=edge):
+                status, body = self.state.enqueue_command(COMMAND, _wire("key", edge))
+                self.assertEqual((status, body["peer"]), (200, "client"))
 
     def test_no_number_travels_without_its_phase_and_zero_is_refused(self) -> None:
         # fb-20260930-065425-8779: an absent key reaches Enforce as 0, so each
@@ -345,13 +330,10 @@ class InputTriggerIngressTest(unittest.TestCase):
         refused = [
             {key: value for key, value in _wire("key", "hold").items() if key != "hold_s"},
             {key: value for key, value in _wire("key", "press").items() if key != "hold_ttl_s"},
-            {key: value for key, value in _wire("input", "hold").items() if key != "hold_s"},
-            {key: value for key, value in _wire("input", "press").items() if key != "hold_ttl_s"},
             _wire("key", "click", hold_s=1.0),
             _wire("key", "click", hold_ttl_s=1.0),
             _wire("key", "release", hold_s=1.0),
             _wire("key", "hold", hold_ttl_s=1.0),
-            _wire("input", "press", hold_s=1.0),
             _wire("key", "hold", hold_s=0),
             _wire("key", "press", hold_ttl_s=0.0),
             _wire("key", "hold", hold_s=10.001),
@@ -360,11 +342,11 @@ class InputTriggerIngressTest(unittest.TestCase):
             _wire("key", "click", dik=256),
             _wire("key", "click", trigger_entry="world"),
             _wire("key", "click", name="UAGear"),
-            _wire("input", "click", dik=1),
-            _wire("input", "click", trigger_entry="game"),
-            _wire("input", "click", name="UA\u00f1"),
             _wire("key", "click", trigger_edge="tap"),
             _wire("key", "click", trigger_kind="mouse"),
+            # kind=input is no longer this verb: one route, input_override.
+            {"trigger_kind": "input", "trigger_edge": "click", "name": "UAGear"},
+            {"trigger_kind": "input", "trigger_edge": "release"},
         ]
         for args in refused:
             with self.subTest(args=args):
@@ -549,8 +531,10 @@ class InputTriggerKeyContractTest(unittest.TestCase):
             "if (GetGame().IsDedicatedServer())",
             "if (!InputTriggerTimesOk(args))",
             'if (args.trigger_kind == "key")',
-            'if (args.trigger_kind == "input")',
         )
+        # One route: kind=input is not on this wire command any more.
+        self.assertNotIn('args.trigger_kind == "input"', dispatch)
+        self.assertNotIn("DispatchInputTriggerInput", self.source)
         times = _method_body(self.source, TIMES_OK)
         for edge, field, bound in (
             ("hold", "hold_s", "HOLD_MAX_S"),
@@ -712,84 +696,53 @@ class InputTriggerKeyContractTest(unittest.TestCase):
             _locals_declared_at_top("\t\tPlayerBase a;\n\t\tstring a;\n")
 
 
-class InputTriggerInputContractTest(unittest.TestCase):
+class InputTriggerOneRouteTest(unittest.TestCase):
+    """kind=input left this verb: one route, input_override (test_input_override)."""
+
     def setUp(self) -> None:
         self.source = CLIENT_PATH.read_text(encoding="utf-8")
-        self.body = _method_body(self.source, INPUT)
+        self.code = _without_comments(self.source)
 
-    def test_refusals_in_order_and_always_input_not_drivable(self) -> None:
-        _in_order(
-            self,
-            self.body,
-            "if (!IsPrintableInputName(args.name))",
-            "api = GetUApi();",
-            "input = api.GetInputByName(args.name);",
-            "if (!input)",
-            "resolvedId = input.ID();",
-            "if (resolvedId < 0)",
-            "reply.exists = true;",
-            "reply.locked = input.IsLocked();",
-            "api.GetActiveInputs(activeIds);",
-            "if (reply.locked)",
-            "if (IsVanillaForcedInput(api, resolvedId))",
-            'reply.reason = "no_local_setter";',
-            'result.error = "input_not_drivable";',
-        )
-        for condition, code in (
-            ("!input", "input_unknown"),
-            ("resolvedId < 0", "input_unknown"),
-            ("reply.locked", "input_locked"),
-            ("IsVanillaForcedInput(api, resolvedId)", "input_denied"),
+    def test_input_refusal_is_gone_from_the_bridge(self) -> None:
+        for gone in (
+            "DispatchInputTriggerInput",
+            "IsVanillaForcedInput",
+            "input_not_drivable",
+            "input_denied",
+            "no_local_setter",
+            "UAWalkRunForced",
+            "UATempRaiseWeapon",
+            "input_denied",
         ):
-            with self.subTest(condition=condition):
-                self.assertIn(f'result.error = "{code}";', _if_body(self.body, condition))
-        codes = set(re.findall(r'result\.error = "(\w+)"', self.body))
-        self.assertEqual(
-            codes,
-            {
-                "bad_args",
-                "input_api_unavailable",
-                "input_unknown",
-                "input_locked",
-                "input_denied",
-                "input_not_drivable",
-            },
-        )
-        # No success path: every return of the method is a refusal.
-        self.assertNotIn("result.ok = true", self.body)
-        self.assertEqual(self.body.count("result.ok = false;"), self.body.count("return true;"))
+            # The denylist names and input_denied lived only in the input path.
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, self.code)
+        dispatch = _method_body(self.source, DISPATCH)
+        self.assertNotIn('== "input"', dispatch)
+        codes = set(re.findall(r'result\.error = "(\w+)"', dispatch))
+        self.assertEqual(codes, {"bad_args", "client_not_in_game"})
 
-    def test_nothing_is_forced_overridden_or_locked(self) -> None:
-        # The design's guards for a later forcing route hold with no route at
-        # all: every ForceEnable(true) would need its ForceEnable(false), and a
-        # SyncedOverride would need #ifdef INPUT_OVERRIDE; neither is called.
-        code = _without_comments(self.source)
-        self.assertEqual(code.count("ForceEnable(true)"), code.count("ForceEnable(false)"))
+    def test_nothing_is_forced_overridden_or_locked_here(self) -> None:
+        # The override calls live only in MCP_InputOverride.c, under
+        # #ifdef INPUT_OVERRIDE (test_input_override); the bridge calls none.
+        self.assertEqual(self.code.count("ForceEnable(true)"), self.code.count("ForceEnable(false)"))
         for banned in (
             "ForceEnable(",
             "ForceDisable(",
             "SyncedOverride",
             "SyncedRemoveAllOverrides",
+            "SyncedValue",
+            "LocalValue(",
             "ActivateAction",
             "LocalPress(",
             "Supress(",
+            ".Lock()",
+            ".Unlock()",
+            "SelectAlternative",
+            "BindCombo",
         ):
             with self.subTest(banned=banned):
-                self.assertNotIn(banned, code)
-        for banned in (".Lock()", ".Unlock()", "SelectAlternative", "BindCombo"):
-            with self.subTest(banned=banned):
-                self.assertNotIn(banned, self.body)
-
-    def test_denylist_resolves_both_vanilla_forced_inputs_by_index(self) -> None:
-        denylist = _method_body(self.source, DENYLIST)
-        for local, name in (("walkRun", "UAWalkRunForced"), ("tempRaise", "UATempRaiseWeapon")):
-            with self.subTest(name=name):
-                self.assertIn(f'{local} = api.GetInputByName("{name}");', denylist)
-                self.assertEqual(
-                    _if_body(denylist, f"{local} && {local}.ID() == inputId").strip(),
-                    "return true;",
-                )
-        self.assertTrue(denylist.rstrip().endswith("return false;"))
+                self.assertNotIn(banned, self.code)
 
 
 class InputTriggerPayloadTest(unittest.TestCase):
@@ -806,6 +759,8 @@ class InputTriggerPayloadTest(unittest.TestCase):
             ("int", "dik"),
             ("string", "name"),
             ("float", "hold_ttl_s"),
+            ("ref array<string>", "input_names"),
+            ("ref array<float>", "input_values"),
         ):
             with self.subTest(member=member):
                 self.assertEqual(members.count(member), 1)
@@ -814,7 +769,7 @@ class InputTriggerPayloadTest(unittest.TestCase):
             with self.subTest(field=field):
                 self.assertIsNone(re.search(rf"\b{field}\s*=", constructor))
         self.assertIn(
-            "// input_describe, and input_trigger with trigger_kind input: UAInput name.",
+            "// input_describe: UAInput name. Empty on every other command.",
             self.messages,
         )
 
@@ -822,14 +777,17 @@ class InputTriggerPayloadTest(unittest.TestCase):
         members = _class_members(self.messages, "MCPInputTrigger")
         self.assertEqual(members, EXPECTED_REPLY_MEMBERS)
         for member_type, _name in members:
-            self.assertIn(member_type, ("string", "int", "float", "bool"))
+            self.assertIn(
+                member_type,
+                ("string", "int", "float", "bool", "ref array<ref MCPInputOverrideReading>"),
+            )
         constructor = " ".join(
             _method_body(_without_comments(self.messages), "void MCPInputTrigger()").split()
         )
         self.assertEqual(
             constructor,
-            "dik = -1; input_id = -1; press_tick = -1; release_tick = -1; "
-            "release_due_s = -1.0; tick_time_s = -1.0;",
+            "dik = -1; press_tick = -1; release_tick = -1; release_due_s = -1.0; "
+            "tick_time_s = -1.0; inputs = new array<ref MCPInputOverrideReading>();",
         )
         for owner in ("MCPResult", "MCPJob"):
             with self.subTest(owner=owner):
@@ -890,12 +848,9 @@ class InputTriggerToolTest(unittest.IsolatedAsyncioTestCase):
             "not_held; observed=released_by=... is added only when the most recent "
             "release this tool made was of that same entry and key (one release is "
             "remembered, not a history per key)",
-            "in DayZ 1.29 no script setter feeds UAInput.Local*, so mods that poll "
-            "UAInput (LocalPress, LocalValue and the like, Community Framework input "
-            "bindings included) cannot be driven by this tool",
-            "otherwise always input_not_drivable; reason=no_local_setter; "
-            "observed=exists=1 locked=0 in_active_inputs=0|1",
-            "input_denied (UAWalkRunForced and UATempRaiseWeapon",
+            "kind=input drives a mod's UAInput actions",
+            "input_override_unavailable",
+            "input_override_refused",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, description)
@@ -911,7 +866,7 @@ class InputTriggerToolTest(unittest.IsolatedAsyncioTestCase):
         # description names it.
         source = CLIENT_PATH.read_text(encoding="utf-8")
         codes: set[str] = {"client_not_in_game"}  # the Dispatch gate
-        for signature in (DISPATCH, KEY, RELEASE, INPUT, PROCESS, TIMEOUT):
+        for signature in (DISPATCH, KEY, RELEASE, PROCESS, TIMEOUT):
             body = _method_body(source, signature)
             codes |= set(re.findall(r'(?:result|job)\.error = "(\w+)"', body))
         self.assertEqual(
@@ -924,11 +879,6 @@ class InputTriggerToolTest(unittest.IsolatedAsyncioTestCase):
                 "not_held",
                 "would_request_exit",
                 "aborted",
-                "input_api_unavailable",
-                "input_unknown",
-                "input_locked",
-                "input_denied",
-                "input_not_drivable",
             },
         )
         description = await self._description()
@@ -939,40 +889,46 @@ class InputTriggerToolTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_tool_sends_exactly_its_variant_on_the_client(self) -> None:
         cases = (
-            ({"kind": "key", "dik": 1}, {"trigger_kind": "key", "trigger_edge": "click", "trigger_entry": "game", "dik": 1}, 1.0),
+            ({"kind": "key", "dik": 1}, COMMAND, {"trigger_kind": "key", "trigger_edge": "click", "trigger_entry": "game", "dik": 1}, 1.0),
             (
                 {"kind": "key", "dik": 0, "entry": "mission", "phase": "release"},
+                COMMAND,
                 {"trigger_kind": "key", "trigger_edge": "release", "trigger_entry": "mission", "dik": 0},
                 1.0,
             ),
             (
                 {"kind": "key", "dik": 17, "phase": "hold", "hold_s": 2.5},
+                COMMAND,
                 {"trigger_kind": "key", "trigger_edge": "hold", "trigger_entry": "game", "dik": 17, "hold_s": 2.5},
                 7.5,
             ),
             (
                 {"kind": "key", "dik": 42, "phase": "press", "ttl_s": 30},
+                COMMAND,
                 {"trigger_kind": "key", "trigger_edge": "press", "trigger_entry": "game", "dik": 42, "hold_ttl_s": 30.0},
                 1.0,
             ),
+            # kind=input goes out on input_override (test_input_override).
             (
                 {"kind": "input", "name": "UAGear"},
-                {"trigger_kind": "input", "trigger_edge": "click", "name": "UAGear"},
+                "input_override",
+                {"trigger_edge": "click", "input_names": ["UAGear"], "input_values": [1.0]},
                 1.0,
             ),
             (
                 {"kind": "input", "name": "UAGear", "phase": "hold", "hold_s": 10},
-                {"trigger_kind": "input", "trigger_edge": "hold", "name": "UAGear", "hold_s": 10.0},
+                "input_override",
+                {"trigger_edge": "hold", "input_names": ["UAGear"], "input_values": [1.0], "hold_s": 10.0},
                 15.0,
             ),
         )
-        for arguments, wire, timeout in cases:
+        for arguments, command, wire, timeout in cases:
             with self.subTest(arguments=arguments):
                 call = AsyncMock(return_value={"ok": 1, COMMAND: {"kind": arguments["kind"]}})
                 with patch.object(self.runtime, "call_bridge", new=call):
                     await self.app.call_tool(COMMAND, {**arguments, "timeout_s": 1.0})
-                call.assert_awaited_once_with(COMMAND, wire, "client", timeout)
-                self.assertEqual(loopback.validate_command_args(COMMAND, wire), (True, None))
+                call.assert_awaited_once_with(command, wire, "client", timeout)
+                self.assertEqual(loopback.validate_command_args(command, wire), (True, None))
         # A longer timeout than hold_s + 5 is kept.
         call = AsyncMock(return_value={"ok": 1})
         with patch.object(self.runtime, "call_bridge", new=call):
@@ -1054,61 +1010,41 @@ class InputTriggerToolTest(unittest.IsolatedAsyncioTestCase):
 
 
 class InputTriggerErrorDetailTest(unittest.IsolatedAsyncioTestCase):
-    def test_input_not_drivable_carries_the_reason_and_the_read_facts(self) -> None:
-        self.assertEqual(
-            str(server._bridge_error(_not_drivable_wire(), COMMAND)),
-            "input_not_drivable; reason=no_local_setter; "
-            "observed=exists=1 locked=0 in_active_inputs=1",
-        )
-
     def test_not_held_and_aborted_carry_released_by(self) -> None:
         for code, cause in (("not_held", "ttl"), ("not_held", "restore"), ("aborted", "player_changed")):
             with self.subTest(code=code, cause=cause):
-                wire = _not_drivable_wire()
-                wire["error"] = code
-                wire[COMMAND].update(reason="", released_by=cause)  # type: ignore[union-attr]
+                wire = _key_wire(code, released_by=cause)
                 self.assertEqual(
                     str(server._bridge_error(wire, COMMAND)), f"{code}; observed=released_by={cause}"
                 )
-        never_held = _not_drivable_wire()
-        never_held["error"] = "not_held"
-        never_held[COMMAND].update(reason="", released_by="")  # type: ignore[union-attr]
+        never_held = _key_wire("not_held", released_by="")
         self.assertEqual(str(server._bridge_error(never_held, COMMAND)), "not_held")
 
     def test_detail_is_gated_on_verb_and_code_and_leaks_nothing(self) -> None:
-        wire = _not_drivable_wire()
-        self.assertEqual(str(server._bridge_error(dict(wire), "input_describe")), "input_not_drivable")
-        self.assertEqual(str(server._bridge_error(dict(wire), None)), "input_not_drivable")
-        busy = _not_drivable_wire()
-        busy["error"] = "input_trigger_busy"
-        busy[COMMAND].update(reason="", released_by="ttl")  # type: ignore[union-attr]
+        wire = _key_wire()
+        self.assertEqual(str(server._bridge_error(dict(wire), "input_describe")), "not_held")
+        self.assertEqual(str(server._bridge_error(dict(wire), None)), "not_held")
+        busy = _key_wire("input_trigger_busy")
         self.assertEqual(str(server._bridge_error(busy, COMMAND)), "input_trigger_busy")
-        leaky = _not_drivable_wire()
-        leaky[COMMAND].update(  # type: ignore[union-attr]
-            name="caller-text-7f3a", reason="C:\\secret path", exists=2, locked="0", in_active_inputs=True
-        )
-        message = str(server._bridge_error(leaky, COMMAND))
-        self.assertEqual(message, "input_not_drivable; observed=in_active_inputs=1")
-        self.assertNotIn("caller-text-7f3a", message)
-        forged = _not_drivable_wire()
-        forged["error"] = "aborted"
-        forged[COMMAND].update(reason="", released_by="rm -rf")  # type: ignore[union-attr]
+        # A forged released_by that is not one of the five causes never crosses,
+        # and neither does a caller string in a place the whitelist does not read.
+        forged = _key_wire("aborted", released_by="rm -rf")
         self.assertEqual(str(server._bridge_error(forged, COMMAND)), "aborted")
+        leaky = _key_wire("not_held", released_by="C:\\secret path", name="caller-text-7f3a")
+        message = str(server._bridge_error(leaky, COMMAND))
+        self.assertEqual(message, "not_held")
+        self.assertNotIn("caller-text-7f3a", message)
         self.assertEqual(str(server._bridge_error({"ok": 0, "error": "not_held"}, COMMAND)), "not_held")
 
     @slow_test
     async def test_the_detail_reaches_the_caller_through_wait_for_result(self) -> None:
         _app, runtime = build_app(ServerConfig(key="test-key", port=0, log_sink=lambda _message: None))
-        wire = _not_drivable_wire()
+        wire = _key_wire()
         state = SimpleNamespace(take_result=lambda *_args, **_kwargs: json.loads(json.dumps(wire)))
         with patch.object(runtime, "loopback", SimpleNamespace(state=state)):
             with self.assertRaises(ToolError) as raised:
                 await runtime.wait_for_result(COMMAND, 1, "client", 1.0)
-        self.assertEqual(
-            str(raised.exception),
-            "input_not_drivable; reason=no_local_setter; "
-            "observed=exists=1 locked=0 in_active_inputs=1",
-        )
+        self.assertEqual(str(raised.exception), "not_held; observed=released_by=ttl")
 
 
 if __name__ == "__main__":

@@ -242,6 +242,7 @@ class ClientModel:
             "MCPPlayerTrace": SimpleNamespace(Abort=none),
             "MCPCarDrive": SimpleNamespace(Clear=none),
             "MCPInputTriggerControl": SimpleNamespace(ReleaseAll=none),
+            "MCPInputOverrideControl": SimpleNamespace(ReleaseAll=none),
             "MCPPlayerMoveControl": SimpleNamespace(ShutdownRelease=none),
             "StopCameraPath": none,
             "RestoreGameplay": none,

@@ -173,6 +173,7 @@ CLIENT_COMMANDS = {
     "key_press",
     "input_describe",
     "input_trigger",
+    "input_override",
     "player_move",
     "player_respawn",
     "player_respawn_survivor",
@@ -1529,24 +1530,19 @@ _SAFE_INPUT_TRIGGER_TTL = _reject_numeric_errors(
 )
 
 
-def _input_trigger_variant(kind: str, edge: str) -> _SchemaVariant:
-    # One exact shape per kind and edge, eight in all, and no optional key:
-    # hold_s travels only with the hold edge and hold_ttl_s only with the press
-    # edge, because the bridge reads an absent key as 0 and refuses that 0
-    # (fb-20260930-065425-8779). dik (key) and name (input) travel with every
-    # edge of their kind, release included.
-    required = ["trigger_kind", "trigger_edge"]
+def _input_trigger_variant(edge: str) -> _SchemaVariant:
+    # One exact shape per edge, four in all, and no optional key: hold_s
+    # travels only with the hold edge and hold_ttl_s only with the press edge,
+    # because the bridge reads an absent key as 0 and refuses that 0
+    # (fb-20260930-065425-8779). trigger_kind is always key: kind=input goes
+    # out on input_override (fb-20261225-120009-4a2a).
+    required = ["trigger_kind", "trigger_edge", "trigger_entry", "dik"]
     validators: dict[str, _FieldValidator] = {
-        "trigger_kind": _equal_to(kind),
+        "trigger_kind": _equal_to("key"),
         "trigger_edge": _equal_to(edge),
+        "trigger_entry": _one_of(*INPUT_TRIGGER_ENTRIES),
+        "dik": _integer_in_range(minimum=0, maximum=INPUT_TRIGGER_DIK_MAX),
     }
-    if kind == "key":
-        required += ["trigger_entry", "dik"]
-        validators["trigger_entry"] = _one_of(*INPUT_TRIGGER_ENTRIES)
-        validators["dik"] = _integer_in_range(minimum=0, maximum=INPUT_TRIGGER_DIK_MAX)
-    else:
-        required.append("name")
-        validators["name"] = is_printable_input_name
     if edge == "hold":
         required.append("hold_s")
         validators["hold_s"] = _SAFE_INPUT_TRIGGER_HOLD
@@ -1554,6 +1550,59 @@ def _input_trigger_variant(kind: str, edge: str) -> _SchemaVariant:
         required.append("hold_ttl_s")
         validators["hold_ttl_s"] = _SAFE_INPUT_TRIGGER_TTL
     return _schema_variant(required=tuple(required), validators=validators)
+
+
+def _is_input_override_names(value: object) -> bool:
+    # At least one UAInput action name, each the same printable ASCII as
+    # input_describe. No cap on how many actions one call names.
+    return (
+        isinstance(value, list)
+        and len(value) > 0
+        and all(is_printable_input_name(item) for item in value)
+    )
+
+
+def _is_input_override_values(value: object) -> bool:
+    # One finite number per action, never a bool; no cap on the value.
+    if not isinstance(value, list) or len(value) == 0:
+        return False
+    try:
+        return all(_is_real_number(item) for item in value)
+    except (OverflowError, ValueError):
+        return False
+
+
+def _input_override_variant(edge: str) -> _SchemaVariant:
+    # trigger_edge is click, hold, press or release; release names no action.
+    # hold_s travels only with the hold edge and hold_ttl_s only with the
+    # press edge (fb-20260930-065425-8779). input_names and input_values are
+    # parallel; their equal, non-zero length is checked by
+    # _input_override_rules after the variant matches.
+    required = ["trigger_edge"]
+    validators: dict[str, _FieldValidator] = {"trigger_edge": _equal_to(edge)}
+    if edge != "release":
+        required += ["input_names", "input_values"]
+        validators["input_names"] = _is_input_override_names
+        validators["input_values"] = _is_input_override_values
+    if edge == "hold":
+        required.append("hold_s")
+        validators["hold_s"] = _SAFE_INPUT_TRIGGER_HOLD
+    elif edge == "press":
+        required.append("hold_ttl_s")
+        validators["hold_ttl_s"] = _SAFE_INPUT_TRIGGER_TTL
+    return _schema_variant(required=tuple(required), validators=validators)
+
+
+def _input_override_rules(args: dict) -> tuple[bool, str | None]:
+    if args.get("trigger_edge") == "release":
+        return True, None
+    names = args.get("input_names")
+    values = args.get("input_values")
+    if not isinstance(names, list) or not isinstance(values, list):
+        return False, "bad_args"
+    if len(names) == 0 or len(names) != len(values):
+        return False, "bad_args"
+    return True, None
 
 
 # player_move bounds come from player_move.py, which mirrors MCPPlayerMoveControl
@@ -1783,6 +1832,8 @@ _CLIENT_ANNOUNCED_COMMANDS: dict[str, str] = {
     "chat_read": "bridge_capability_missing",
     "gameplay_state": "bridge_capability_missing",
     "hud_set": "bridge_capability_missing",
+    # input_trigger(kind="input") only: a 2.0 addon keeps kind=key.
+    "input_override": "bridge_capability_missing",
     "player_respawn_survivor": "bridge_capability_missing",
     "player_view_set": "bridge_capability_missing",
     "ui_map_set": "bridge_capability_missing",
@@ -1990,13 +2041,13 @@ _COMMAND_ARG_SCHEMAS: dict[str, _CommandSchema] = {
             validators={"name": is_printable_input_name},
         )
     ),
-    # {key, input} x {click, release, hold, press}: see _input_trigger_variant.
+    # key x {click, release, hold, press}: see _input_trigger_variant.
     "input_trigger": _command_schema(
-        *(
-            _input_trigger_variant(kind, edge)
-            for kind in INPUT_TRIGGER_KINDS
-            for edge in INPUT_TRIGGER_EDGES
-        )
+        *(_input_trigger_variant(edge) for edge in INPUT_TRIGGER_EDGES)
+    ),
+    # {click, hold, press, release}: see _input_override_variant.
+    "input_override": _command_schema(
+        *(_input_override_variant(edge) for edge in INPUT_TRIGGER_EDGES)
     ),
     "vehicle_trace": _command_schema(
         _schema_variant(
@@ -3333,6 +3384,8 @@ def validate_command_args(cmd: str, args: dict) -> tuple[bool, str | None]:
         if any(_matches_schema_variant(args, keys, variant) for variant in variants):
             if cmd == "inventory_move":
                 return _inventory_move_op_rules(args)
+            if cmd == "input_override":
+                return _input_override_rules(args)
             return True, None
         return False, "bad_args"
 
