@@ -204,8 +204,9 @@ class _World:
         for signature in (
             "static void Begin(vector destination)",
             "static bool Arrived(PlayerBase body)",
-            "static bool Held(PlayerBase body)",
+            "static bool Held(PlayerBase body, bool arrived, IEntity linked, IEntity floorEntity)",
             "static void MaintainFromTick(float timeslice)",
+            "static void Shutdown()",
         ):
             _translate(
                 source,
@@ -234,6 +235,11 @@ class _World:
 
     def tick(self, timeslice: float = 0.0625) -> None:
         self.ns["MaintainFromTick"](timeslice)
+
+    def shutdown(self) -> None:
+        if "Shutdown" not in self.ns:
+            raise AssertionError("MCPTeleportReleaseControl has no Shutdown")
+        self.ns["Shutdown"]()
 
 
 class TeleportReleaseWatchTest(unittest.TestCase):
@@ -467,6 +473,14 @@ class TeleportReleaseWatchTest(unittest.TestCase):
         target = self.world.ns["s_Target"]
         self.assertEqual([target[0], target[1], target[2]], [200.0, 20.0, 200.0])
 
+    def test_an_armed_tick_reads_each_physics_value_once(self) -> None:
+        dest = (100.0, 20.0, 100.0)
+        char = self.world.char(pos=dest, linked=self.vehicle, floor=None)
+        self.world.local = char
+        self.world.arm(dest)
+        self.world.tick()  # link, attempt 1: position, linked, floor, alive, parent, vehicle command
+        self.assertEqual(char.reads, 6)
+
     def test_idle_client_makes_no_engine_call(self) -> None:
         char = self.world.char(pos=(1.0, 2.0, 3.0), linked=self.vehicle, floor=self.vehicle)
         self.world.local = char
@@ -495,6 +509,67 @@ class TeleportReleaseWatchTest(unittest.TestCase):
         self.assertEqual(constants["RETRY_S"], 0.25)
         self.assertEqual(constants["SETTLED_S"], 1.0)
         self.assertEqual(constants["WATCH_S"], 5.0)
+
+
+class TeleportReleaseMissionEndTest(unittest.TestCase):
+    """Mission end between the link tick and the unlink tick (review P1)."""
+
+    def setUp(self) -> None:
+        self.source = RELEASE.read_text(encoding="utf-8")
+        self.world = _World(self.source)
+        self.vehicle = self.world.vehicle
+
+    def _linked_once(self, dest) -> _Char:
+        char = self.world.char(pos=dest, linked=self.vehicle, floor=None)
+        self.world.local = char
+        self.world.arm(dest)
+        self.world.tick()
+        self.assertEqual(self.world.events, [("link", char, self.vehicle)])
+        return char
+
+    def test_shutdown_unlinks_the_body_owed_an_unlink_and_clears_the_watch(self) -> None:
+        dest = (100.0, 20.0, 100.0)
+        char = self._linked_once(dest)
+        self.assertTrue(self.world.ns["s_PendingUnlink"])
+        self.assertIs(self.world.ns["s_Body"], char)
+        self.world.shutdown()
+        self.assertEqual(char.unlink_calls, 1)
+        self.assertEqual(
+            self.world.events,
+            [("link", char, self.vehicle), ("unlink", char, self.vehicle)],
+        )
+        self.assertFalse(self.world.ns["s_PendingUnlink"])
+        self.assertIsNone(self.world.ns["s_Body"])
+        self.assertFalse(self.world.ns["s_Armed"])
+
+    def test_the_next_mission_is_idle_after_shutdown(self) -> None:
+        dest = (100.0, 20.0, 100.0)
+        char = self._linked_once(dest)
+        self.world.shutdown()
+        next_char = self.world.char(pos=dest, linked=self.vehicle, floor=None)
+        self.world.local = next_char
+        game_reads = self.world.game_reads
+        char_reads = char.reads
+        self.world.tick(0.0)  # MissionGameplay.OnMissionStart calls OnTick(0.0)
+        self.world.tick()
+        self.assertEqual(self.world.game_reads, game_reads)
+        self.assertEqual(char.reads, char_reads)
+        self.assertEqual(next_char.reads, 0)
+        self.assertEqual(next_char.link_calls, [])
+        self.assertEqual(next_char.unlink_calls, 0)
+
+    def test_shutdown_with_nothing_armed_calls_no_engine_method(self) -> None:
+        char = self.world.char(pos=(1.0, 2.0, 3.0), linked=self.vehicle, floor=self.vehicle)
+        self.world.local = char
+        self.world.shutdown()
+        self.assertEqual(self.world.game_reads, 0)
+        self.assertEqual(char.reads, 0)
+        self.assertEqual(self.world.events, [])
+
+    def test_the_client_bridge_shutdown_shuts_the_watch_down(self) -> None:
+        client = CLIENT_BRIDGE.read_text(encoding="utf-8")
+        shutdown = method_body(client, "void Shutdown()")
+        self.assertEqual(shutdown.count("MCPTeleportReleaseControl.Shutdown();"), 1)
 
 
 class _ReadCtx:
@@ -697,7 +772,10 @@ class TeleportReleaseSourceTest(unittest.TestCase):
         tick = method_body(self.source, "static void MaintainFromTick(float timeslice)")
         self.assertEqual(tick.count("UnlinkFromLocalSpace()"), 1)
         self.assertIn("body.UnlinkFromLocalSpace();", tick)
-        self.assertEqual(self.source.count("UnlinkFromLocalSpace()"), 1)
+        shutdown = method_body(self.source, "static void Shutdown()")
+        self.assertEqual(shutdown.count("UnlinkFromLocalSpace()"), 1)
+        self.assertIn("body.UnlinkFromLocalSpace();", shutdown)
+        self.assertEqual(self.source.count("UnlinkFromLocalSpace()"), 2)
 
     def test_the_release_file_keeps_no_ref_and_names_whose_teleport_it_is(self) -> None:
         code = clean(self.source)

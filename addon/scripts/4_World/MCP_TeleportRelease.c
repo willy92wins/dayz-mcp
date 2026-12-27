@@ -24,6 +24,8 @@ const int MCP_RPC_TELEPORTED = 78541075;
 //! again. The watch ends after SETTLED_S arrived with a floor and not held, or
 //! WATCH_S after the message. Maintained from MCPClientBridge.OnTick, before
 //! the job runner; with nothing armed it returns before any engine call.
+//! MCPClientBridge.Shutdown calls Shutdown: the pending unlink has no next
+//! tick there, and these 4_World statics outlive the mission.
 //!
 //! Only dayz-mcp's own teleport is released: the message comes from
 //! DispatchPlayerTeleport and from nothing else. A teleport made by a mod or an
@@ -82,11 +84,9 @@ class MCPTeleportReleaseControl
 		return false;
 	}
 
-	static bool Held(PlayerBase body)
+	static bool Held(PlayerBase body, bool arrived, IEntity linked, IEntity floorEntity)
 	{
-		IEntity linked;
-		IEntity floorEntity;
-		if (!Arrived(body))
+		if (!arrived)
 		{
 			return false;
 		}
@@ -102,12 +102,10 @@ class MCPTeleportReleaseControl
 		{
 			return false;
 		}
-		linked = body.PhysicsGetLinkedEntity();
 		if (!linked)
 		{
 			return false;
 		}
-		floorEntity = body.PhysicsGetFloorEntity();
 		if (floorEntity == linked)
 		{
 			return false;
@@ -135,6 +133,7 @@ class MCPTeleportReleaseControl
 		PlayerBase body;
 		IEntity linked;
 		IEntity floorEntity;
+		bool arrived;
 		bool held;
 		if (!s_Armed && !s_PendingUnlink)
 		{
@@ -169,13 +168,16 @@ class MCPTeleportReleaseControl
 		{
 			live = PlayerBase.Cast(GetGame().GetPlayer());
 		}
-		held = Held(live);
+		linked = null;
 		floorEntity = null;
 		if (live)
 		{
+			linked = live.PhysicsGetLinkedEntity();
 			floorEntity = live.PhysicsGetFloorEntity();
 		}
-		if (Arrived(live) && floorEntity && !held)
+		arrived = Arrived(live);
+		held = Held(live, arrived, linked, floorEntity);
+		if (arrived && floorEntity && !held)
 		{
 			s_SettledS = s_SettledS + dt;
 		}
@@ -193,7 +195,6 @@ class MCPTeleportReleaseControl
 			s_Armed = false;
 			if (held)
 			{
-				linked = live.PhysicsGetLinkedEntity();
 				Print("[DayZ_MCP] player_teleport release watch ended held vehicle=" + linked.ClassName() + " attempts=" + s_Attempt.ToString());
 			}
 			return;
@@ -206,12 +207,29 @@ class MCPTeleportReleaseControl
 		{
 			return;
 		}
-		linked = live.PhysicsGetLinkedEntity();
 		s_Attempt = s_Attempt + 1;
 		s_Body = live;
 		s_PendingUnlink = true;
 		Print("[DayZ_MCP] player_teleport release attempt=" + s_Attempt.ToString() + " vehicle=" + linked.ClassName());
 		LinkTo(live, linked);
+	}
+
+	// Mission teardown: the pending unlink has no next tick, and the 4_World
+	// statics outlive the mission.
+	static void Shutdown()
+	{
+		PlayerBase body;
+		if (s_PendingUnlink)
+		{
+			s_PendingUnlink = false;
+			body = s_Body;
+			if (body)
+			{
+				body.UnlinkFromLocalSpace();
+			}
+		}
+		s_Body = null;
+		s_Armed = false;
 	}
 };
 

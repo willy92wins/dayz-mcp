@@ -11506,6 +11506,9 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		// Likewise for an active player_move, with one last best-effort send of
 		// its server release before the mission goes.
 		MCPPlayerMoveControl.ShutdownRelease();
+		// The watch of a player_teleport on foot: its pending unlink has no next
+		// tick here.
+		MCPTeleportReleaseControl.Shutdown();
 		// A playing camera_path_play ends with the mission (d026).
 		StopCameraPath();
 		RestoreGameplay();
