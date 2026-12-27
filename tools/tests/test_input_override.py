@@ -38,6 +38,7 @@ TOOL = "input_trigger"
 SCRIPTS = addon_root() / "scripts"
 CLIENT_PATH = SCRIPTS / "5_Mission" / "MCPClientBridge.c"
 OVERRIDE_PATH = SCRIPTS / "5_Mission" / "MCP_InputOverride.c"
+WEAPON_PATH = SCRIPTS / "4_World" / "MCP_Weapon.c"
 MESSAGES_PATH = SCRIPTS / "5_Mission" / "MCPMessages.c"
 CENSUS_FIXTURE = (
     Path(__file__).resolve().parent / "fixtures" / "bridge_capabilities_v1.json"
@@ -59,7 +60,9 @@ APPLY = "static string Apply(PlayerBase player, string edge, float dueS, array<s
 RELEASE_ALL = "static void ReleaseAll(string why)"
 TAKE_READINGS = "static void TakeReadings()"
 MAINTAIN = "static void MaintainFromTick()"
-ON_HANDLER = "static void OnCommandHandler(PlayerBase player)"
+WEAPON_COMMAND = "override void CommandHandler(float pDt, int pCurrentCommandID, bool pCurrentCommandFinished)"
+COUNT_HANDLER = "static void CountHandlerTick()"
+HANDLER_TICK = "static int HandlerTick()"
 NEW_METHODS = (
     DISPATCH,
     RELEASE,
@@ -76,7 +79,6 @@ NEW_METHODS = (
     RELEASE_ALL,
     TAKE_READINGS,
     MAINTAIN,
-    ON_HANDLER,
 )
 
 ENGINE_SYMBOLS = (
@@ -465,7 +467,7 @@ class OverrideSourceContractTest(unittest.TestCase):
             with self.subTest(guard=guard):
                 self.assertIn('ReleaseAll("player_changed");', _if_body(maintain, guard))
         click = _if_body(maintain, 's_Edge == "click"')
-        _in_order(self, click, "if (s_HandlerTick <= s_PressHandlerTick)", "TakeReadings();", 'ReleaseAll("phase");')
+        _in_order(self, click, "if (MCPWeaponControl.HandlerTick() <= s_PressHandlerTick)", "TakeReadings();", 'ReleaseAll("phase");')
         hold = _if_body(maintain, 's_Edge == "hold"')
         _in_order(self, hold, "TakeReadings();", 'ReleaseAll("phase");')
         _in_order(
@@ -584,22 +586,36 @@ class OverrideSourceContractTest(unittest.TestCase):
         self.assertIn('job.error = "aborted";', late)
 
     def test_the_click_waits_for_a_command_handler_tick_with_a_fail_closed_deadline(self) -> None:
-        # MCPWeaponControl.SimTick only advances while that control is busy
-        # (MCP_Weapon.c:1741-1755), so the click counts its own CommandHandler
-        # ticks through the modded PlayerBase in the new file.
-        self.assertIn("modded class PlayerBase", self.source)
-        hook = _method_body(self.source, "override void CommandHandler(float pDt, int pCurrentCommandID, bool pCurrentCommandFinished)")
+        # A modded class compiles only in the module that declares its class:
+        # PlayerBase lives in 4_World, so the click's CommandHandler counter
+        # belongs to MCPWeaponControl there. MCPWeaponControl.SimTick only
+        # advances while that control is busy (MCP_Weapon.c:1741-1755), so
+        # the counter is its own and counts every local CommandHandler tick.
+        self.assertNotIn("modded class", self.code)
+        self.assertNotIn("CommandHandler(", self.code)
+        self.assertNotIn("s_HandlerTick", self.source)
+        weapon = WEAPON_PATH.read_text(encoding="utf-8")
+        hook = _method_body(weapon, WEAPON_COMMAND)
+        local_tick = _if_body(hook, "this == live")
         _in_order(
             self,
             hook,
             "super.CommandHandler(pDt, pCurrentCommandID, pCurrentCommandFinished);",
-            "MCPInputOverrideControl.OnCommandHandler(this);",
+            "MCPWeaponControl.CountHandlerTick();",
+            "if (!MCPWeaponControl.IsBusy())",
         )
-        handler = _method_body(self.source, ON_HANDLER)
-        self.assertIn("s_HandlerTick = s_HandlerTick + 1;", handler)
+        self.assertIn("MCPWeaponControl.CountHandlerTick();", local_tick)
+        self.assertIn("MCPLookAtControl.OnCommandHandler(live, pDt);", local_tick)
+        counter = _method_body(weapon, COUNT_HANDLER)
+        self.assertEqual(counter.strip(), "s_HandlerTick = s_HandlerTick + 1;")
+        self.assertEqual(_method_body(weapon, HANDLER_TICK).strip(), "return s_HandlerTick;")
+        sim = _method_body(weapon, "static void OnCommandHandler(PlayerBase player)")
+        self.assertIn("s_SimTick = s_SimTick + 1;", sim)
+        apply = _method_body(self.source, APPLY)
+        self.assertIn("s_PressHandlerTick = MCPWeaponControl.HandlerTick();", apply)
         maintain = _method_body(self.source, MAINTAIN)
         click = _if_body(maintain, 's_Edge == "click"')
-        _in_order(self, click, "if (s_HandlerTick <= s_PressHandlerTick)", "TakeReadings();", 'ReleaseAll("phase");')
+        _in_order(self, click, "if (MCPWeaponControl.HandlerTick() <= s_PressHandlerTick)", "TakeReadings();", 'ReleaseAll("phase");')
         dispatch = _method_body(self.client, DISPATCH)
         click_deadline = _if_body(dispatch, 'edge == "click"')
         self.assertIn("job.deadline_s = m_JobRunner.GetElapsedS() + WEAPON_READ_TIMEOUT_S;", click_deadline)
@@ -624,7 +640,6 @@ class OverrideSourceContractTest(unittest.TestCase):
             RELEASE_ALL,
             TAKE_READINGS,
             MAINTAIN,
-            ON_HANDLER,
         ):
             client_methods = (DISPATCH, RELEASE, REFUSAL, FILL, COPY, PROCESS, POST, TIMEOUT)
             body = self.client if signature in client_methods else self.source

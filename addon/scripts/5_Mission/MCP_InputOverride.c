@@ -29,8 +29,7 @@ class MCPInputOverrideControl
 	static ref array<string> s_Names;
 	static ref array<float> s_Values;
 	static ref array<int> s_Ids;
-	// CommandHandler ticks of the local player, counted while a click is held.
-	static int s_HandlerTick;
+	// MCPWeaponControl.HandlerTick when the held map was applied.
 	static int s_PressHandlerTick;
 	// The last release, read by the job that waits on it and by not_held.
 	static int s_ReleasedGen;
@@ -247,7 +246,7 @@ class MCPInputOverrideControl
 		s_Edge = edge;
 		s_DueS = dueS;
 		s_PressTick = s_Tick;
-		s_PressHandlerTick = s_HandlerTick;
+		s_PressHandlerTick = MCPWeaponControl.HandlerTick();
 		s_Names = new array<string>();
 		s_Values = new array<float>();
 		s_Ids = new array<int>();
@@ -349,39 +348,6 @@ class MCPInputOverrideControl
 		}
 	}
 
-	// From the local player's CommandHandler (the modded PlayerBase at the end
-	// of this file). Counts only while a click is held, so a click stays held
-	// until the CommandHandler has run a full tick after the one of the press.
-	// MCPWeaponControl.SimTick counts CommandHandler ticks only while that
-	// control is busy (MCP_Weapon.c:1741-1755), so it cannot time a click made
-	// with no weapon action in flight.
-	static void OnCommandHandler(PlayerBase player)
-	{
-		PlayerBase live;
-		if (!s_Held)
-		{
-			return;
-		}
-		if (s_Edge != "click")
-		{
-			return;
-		}
-		if (!GetGame())
-		{
-			return;
-		}
-		live = PlayerBase.Cast(GetGame().GetPlayer());
-		if (player != live)
-		{
-			return;
-		}
-		if (player != s_Player)
-		{
-			return;
-		}
-		s_HandlerTick = s_HandlerTick + 1;
-	}
-
 	// Once per bridge OnTick, before the job runner, so a hold or a click
 	// answers in the tick of its release. Returns before any engine call
 	// while no action is held. A missing, changed or dead local player
@@ -423,7 +389,7 @@ class MCPInputOverrideControl
 		}
 		if (s_Edge == "click")
 		{
-			if (s_HandlerTick <= s_PressHandlerTick)
+			if (MCPWeaponControl.HandlerTick() <= s_PressHandlerTick)
 			{
 				return;
 			}
@@ -446,20 +412,5 @@ class MCPInputOverrideControl
 			return;
 		}
 		ReleaseAll("ttl");
-	}
-};
-
-// The CommandHandler of the local player, for the click phase only: see
-// MCPInputOverrideControl.OnCommandHandler. Other files mod PlayerBase the
-// same way (4_World/MCP_Weapon.c:1727) and call super first.
-modded class PlayerBase
-{
-	override void CommandHandler(float pDt, int pCurrentCommandID, bool pCurrentCommandFinished)
-	{
-		super.CommandHandler(pDt, pCurrentCommandID, pCurrentCommandFinished);
-		if (MCPInputOverrideControl.IsHeld() && MCPInputOverrideControl.HeldEdge() == "click")
-		{
-			MCPInputOverrideControl.OnCommandHandler(this);
-		}
 	}
 };
