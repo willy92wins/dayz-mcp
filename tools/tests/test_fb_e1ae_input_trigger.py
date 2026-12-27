@@ -375,17 +375,21 @@ class InputTriggerCensusTest(unittest.TestCase):
             'command.cmd == "ui_dialog"',
         )
 
-    def test_server_bridge_neither_implements_nor_announces_it(self) -> None:
-        self.assertNotIn(COMMAND, SERVER_BRIDGE_PATH.read_text(encoding="utf-8"))
+    def test_server_bridge_answers_only_the_server_half(self) -> None:
+        server_source = SERVER_BRIDGE_PATH.read_text(encoding="utf-8")
+        self.assertIn('command.cmd == "input_override_server"', server_source)
+        self.assertNotIn('command.cmd == "input_trigger"', server_source)
         self.assertNotIn(COMMAND, _BRIDGE_COMMAND_TOOLS["server"])
+        self.assertIsNone(_BRIDGE_COMMAND_TOOLS["server"]["input_override_server"])
         fixture = json.loads(CENSUS_FIXTURE.read_text(encoding="utf-8"))
         self.assertNotIn(COMMAND, fixture["peers"]["server"])
+        self.assertIsNone(fixture["peers"]["server"]["input_override_server"])
         self.assertEqual(fixture["peers"]["client"].get(COMMAND), COMMAND)
 
     def test_daemon_map_names_its_tool_and_the_version_and_hash_stay(self) -> None:
         self.assertEqual(_BRIDGE_COMMAND_TOOLS["client"].get(COMMAND), COMMAND)
         self.assertNotIn(COMMAND, server.SERVER_ARG_CONTRACT)
-        self.assertEqual(server.EXPECTED_SERVER_ARG_CONTRACT_HASH, "359ffbbe4f75e398")
+        self.assertEqual(server.EXPECTED_SERVER_ARG_CONTRACT_HASH, "934a5eee9ea6ef82")
         messages = MESSAGES_PATH.read_text(encoding="utf-8")
         self.assertIn('const string MCP_BRIDGE_VERSION = "13";', messages)
 

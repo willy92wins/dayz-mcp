@@ -72,6 +72,21 @@ def _override_args(
     return args
 
 
+def _override_server_args(
+    edge: str = "press", *, drop: str = "", **overrides: object
+) -> dict[str, object]:
+    """A valid input_override_server payload for edge, `overrides` applied, `drop` removed."""
+    args: dict[str, object] = {"trigger_edge": edge, "uid": ""}
+    if edge == "press":
+        args["input_names"] = ["UAMyAction"]
+        args["input_values"] = [1.0]
+        args["hold_ttl_s"] = 2.0
+    args.update(overrides)
+    if drop:
+        del args[drop]
+    return args
+
+
 def _move_args(
     phase: str = "hold", direction: str = "angle", *, drop: str = "", **overrides: object
 ) -> dict[str, object]:
@@ -425,6 +440,68 @@ _COMMAND_CASES: dict[str, tuple[_Case, ...]] = {
         ("dik_refused", _override_args("click", dik=1), (False, "bad_args")),
         ("name_refused", _override_args("click", name="UAMyAction"), (False, "bad_args")),
         ("extra_key", _override_args("click", extra=None), (False, "bad_args")),
+    ),
+    # The server half of input_trigger(kind="input"), fb-20261225-120009-4a2a:
+    # press with its TTL and the actions, release alone with uid.
+    "input_override_server": (
+        ("valid_press", _override_server_args("press"), (True, None)),
+        ("valid_press_uid", _override_server_args("press", uid="76561198000000000"), (True, None)),
+        ("valid_release", _override_server_args("release"), (True, None)),
+        ("valid_release_uid", _override_server_args("release", uid="76561198000000000"), (True, None)),
+        ("valid_two_actions", _override_server_args("press", input_names=["UAMyCollectiveUp", "UAMyCyclicForward"], input_values=[1.0, 0.3]), (True, None)),
+        ("valid_value_over_one", _override_server_args("press", input_values=[2.0]), (True, None)),
+        ("valid_value_negative", _override_server_args("press", input_values=[-0.5]), (True, None)),
+        ("valid_value_int", _override_server_args("press", input_values=[1]), (True, None)),
+        ("valid_name_128", _override_server_args("press", input_names=["a" * 128]), (True, None)),
+        ("valid_ttl_max", _override_server_args("press", hold_ttl_s=30), (True, None)),
+        ("missing_edge", _override_server_args("press", drop="trigger_edge"), (False, "bad_args")),
+        ("missing_uid_press", _override_server_args("press", drop="uid"), (False, "bad_args")),
+        ("missing_uid_release", _override_server_args("release", drop="uid"), (False, "bad_args")),
+        ("unknown_edge", _override_server_args("tap"), (False, "bad_args")),
+        ("unhashable_edge", _override_server_args(trigger_edge=["press"]), (False, "bad_args")),
+        (
+            "click_refused",
+            {"trigger_edge": "click", "input_names": ["UAMyAction"], "input_values": [1.0], "hold_ttl_s": 2.0, "uid": ""},
+            (False, "bad_args"),
+        ),
+        (
+            "hold_refused",
+            {"trigger_edge": "hold", "input_names": ["UAMyAction"], "input_values": [1.0], "hold_s": 1.0, "uid": ""},
+            (False, "bad_args"),
+        ),
+        ("press_missing_names", _override_server_args("press", drop="input_names"), (False, "bad_args")),
+        ("press_missing_values", _override_server_args("press", drop="input_values"), (False, "bad_args")),
+        ("press_missing_ttl", _override_server_args("press", drop="hold_ttl_s"), (False, "bad_args")),
+        ("release_with_names", _override_server_args("release", input_names=["UAMyAction"]), (False, "bad_args")),
+        ("release_with_values", _override_server_args("release", input_values=[1.0]), (False, "bad_args")),
+        ("release_with_ttl", _override_server_args("release", hold_ttl_s=1.0), (False, "bad_args")),
+        ("press_with_hold_s", _override_server_args("press", hold_s=1.0), (False, "bad_args")),
+        ("empty_names", _override_server_args("press", input_names=[], input_values=[]), (False, "bad_args")),
+        ("empty_values", _override_server_args("press", input_values=[]), (False, "bad_args")),
+        ("short_values", _override_server_args("press", input_names=["UAMyAction", "UAMyOther"], input_values=[1.0]), (False, "bad_args")),
+        ("long_values", _override_server_args("press", input_values=[1.0, 2.0]), (False, "bad_args")),
+        ("names_not_list", _override_server_args("press", input_names="UAMyAction"), (False, "bad_args")),
+        ("values_not_list", _override_server_args("press", input_values=1.0), (False, "bad_args")),
+        ("name_empty", _override_server_args("press", input_names=[""]), (False, "bad_args")),
+        ("name_129", _override_server_args("press", input_names=["a" * 129]), (False, "bad_args")),
+        ("name_newline", _override_server_args("press", input_names=["UA\n"]), (False, "bad_args")),
+        ("name_non_ascii", _override_server_args("press", input_names=["UA\u00f1"]), (False, "bad_args")),
+        ("value_bool", _override_server_args("press", input_values=[True]), (False, "bad_args")),
+        ("value_nan", _override_server_args("press", input_values=[float("nan")]), (False, "bad_args")),
+        ("value_inf", _override_server_args("press", input_values=[float("inf")]), (False, "bad_args")),
+        ("value_string", _override_server_args("press", input_values=["1.0"]), (False, "bad_args")),
+        ("ttl_zero", _override_server_args("press", hold_ttl_s=0), (False, "bad_args")),
+        ("ttl_negative", _override_server_args("press", hold_ttl_s=-1.0), (False, "bad_args")),
+        ("ttl_over_max", _override_server_args("press", hold_ttl_s=30.5), (False, "bad_args")),
+        ("ttl_bool", _override_server_args("press", hold_ttl_s=True), (False, "bad_args")),
+        ("ttl_nan", _override_server_args("press", hold_ttl_s=float("nan")), (False, "bad_args")),
+        ("uid_not_string", _override_server_args("press", uid=1), (False, "bad_args")),
+        ("uid_none", _override_server_args("release", uid=None), (False, "bad_args")),
+        ("trigger_kind_refused", _override_server_args("press", trigger_kind="input"), (False, "bad_args")),
+        ("hold_s_with_press", _override_server_args("release", hold_s=1.0), (False, "bad_args")),
+        ("name_refused", _override_server_args("press", name="UAMyAction"), (False, "bad_args")),
+        ("dik_refused", _override_server_args("press", dik=1), (False, "bad_args")),
+        ("extra_key", _override_server_args("press", extra=None), (False, "bad_args")),
     ),
     "player_move": (
         ("valid_release", {"mode": "release"}, (True, None)),

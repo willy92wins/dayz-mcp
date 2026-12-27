@@ -23,6 +23,8 @@ from unittest.mock import AsyncMock, patch
 from dayz_mcp import bridge_readiness, loopback, result_prune, server
 from dayz_mcp.bridge_readiness import (
     CLIENT_CAPABILITY_BITS,
+    EXPECTED_SERVER_ARG_CONTRACT_HASH,
+    SERVER_CAPABILITY_BITS,
     _BRIDGE_COMMAND_TOOLS,
     encode_capability_mask,
     parse_capability_mask,
@@ -32,12 +34,20 @@ from dayz_mcp.server import ServerConfig, ToolError, build_app
 from tests._addon_paths import addon_root
 from tests.bridge_client_capabilities_helpers import announced_caps, dispatch_census
 from tests.enforce_subset_helpers import EnforceArray, EnforceString, translate
-from tests.fence_helpers import INST_CLIENT, PID_CLIENT, bind_both_peers
+from tests.fence_helpers import (
+    INST_CLIENT,
+    INST_SERVER,
+    PID_CLIENT,
+    PID_SERVER,
+    bind_both_peers,
+)
 
 COMMAND = "input_override"
+SERVER_COMMAND = "input_override_server"
 TOOL = "input_trigger"
 SCRIPTS = addon_root() / "scripts"
 CLIENT_PATH = SCRIPTS / "5_Mission" / "MCPClientBridge.c"
+BRIDGE_PATH = SCRIPTS / "5_Mission" / "MCPBridge.c"
 OVERRIDE_PATH = SCRIPTS / "5_Mission" / "MCP_InputOverride.c"
 HELD_PATH = SCRIPTS / "4_World" / "MCP_HeldInput.c"
 WEAPON_PATH = SCRIPTS / "4_World" / "MCP_Weapon.c"
@@ -48,6 +58,9 @@ CENSUS_FIXTURE = (
 VERSION = f"{EXPECTED_BRIDGE_VERSION}~1.30"
 
 DISPATCH = "protected bool DispatchInputOverride(MCPCommand command, MCPResult result)"
+SERVER_DISPATCH = "protected bool DispatchInputOverrideServer(MCPCommand command, MCPResult result)"
+SERVER_RELEASE = "protected bool ReleaseInputOverrideServer(MCPResult result, MCPInputTrigger reply)"
+SERVER_ADD = "protected void AddServerInputOverrideInput(MCPInputTrigger reply, string name, int inputId, float value)"
 RELEASE = "protected bool ReleaseInputOverride(MCPResult result, MCPInputTrigger reply)"
 REFUSAL = "protected void FillInputOverrideRefusal(MCPInputTrigger reply, string name, int inputId, float value)"
 FILL = "protected void FillInputOverrideRelease(MCPInputTrigger reply)"
@@ -57,12 +70,14 @@ POST = "protected void PostInputOverrideJob(MCPJob job)"
 TIMEOUT = "protected void PostInputOverrideTimeout(MCPJob job)"
 AVAILABLE = "static bool Available()"
 HELD_INDEX = "static int HeldIndex(string name)"
+HELD_PLAYER = "static PlayerBase HeldPlayer()"
 APPLY_ONE = "static bool ApplyOne(PlayerBase player, string name, float value)"
 REMOVE_ONE = "static void RemoveOne(PlayerBase player, string name)"
-APPLY = "static string Apply(PlayerBase player, string edge, float dueS, array<string> names, array<float> values, array<int> ids)"
+REMOVE_ALL = "static void RemoveAll(PlayerBase player)"
+APPLY = "static string Apply(PlayerBase player, string edge, float dueS, array<string> names, array<float> values, array<int> ids, bool engine)"
 RELEASE_ALL = "static void ReleaseAll(string why)"
 TAKE_READINGS = "static void TakeReadings()"
-MAINTAIN = "static void MaintainFromTick()"
+MAINTAIN = "static void MaintainFromTick(PlayerBase live)"
 GET_HELD = "static bool Get(Man player, string action, out float value)"
 HOLD_HELD = "static void Hold(Man player, array<string> names, array<float> values)"
 CLEAR_HELD = "static void Clear()"
@@ -336,6 +351,105 @@ class IngressTest(unittest.TestCase):
         key = {"trigger_kind": "key", "trigger_edge": "click", "trigger_entry": "game", "dik": 1}
         self.assertEqual(self.state.enqueue_command(TOOL, key)[0], 200)
 
+    def test_the_server_command_takes_its_two_exact_variants(self) -> None:
+        self.assertIn(SERVER_COMMAND, loopback.SERVER_COMMANDS)
+        self.assertNotIn(SERVER_COMMAND, loopback.CLIENT_COMMANDS)
+        self.assertEqual(loopback.peer_for_command(SERVER_COMMAND), "server")
+        variants, delegated = loopback._COMMAND_ARG_SCHEMAS[SERVER_COMMAND]
+        self.assertIsNone(delegated)
+        self.assertEqual(len(variants), 2)
+        shapes = {frozenset(required) for required, _o, _v in variants}
+        self.assertEqual(
+            shapes,
+            {
+                frozenset({"trigger_edge", "input_names", "input_values", "hold_ttl_s", "uid"}),
+                frozenset({"trigger_edge", "uid"}),
+            },
+        )
+        for _required, optional, _validators in variants:
+            self.assertEqual(optional, frozenset())
+        press = {
+            "trigger_edge": "press",
+            "input_names": ["UAMyAction"],
+            "input_values": [1.0],
+            "hold_ttl_s": 2.0,
+            "uid": "",
+        }
+        release = {"trigger_edge": "release", "uid": "76561198000000000"}
+        self.assertEqual(loopback.validate_command_args(SERVER_COMMAND, press), (True, None))
+        self.assertEqual(loopback.validate_command_args(SERVER_COMMAND, release), (True, None))
+        refused = [
+            {"trigger_edge": "click", "input_names": ["UAMyAction"], "input_values": [1.0], "uid": ""},
+            {"trigger_edge": "hold", "input_names": ["UAMyAction"], "input_values": [1.0], "hold_s": 1.0, "uid": ""},
+            {key: value for key, value in press.items() if key != "hold_ttl_s"},
+            dict(press, hold_ttl_s=30.1),
+            dict(press, hold_ttl_s=0.0),
+            dict(press, hold_ttl_s=True),
+            dict(press, input_names=["UAMyAction", "UAMyOther"]),
+            dict(press, input_names=[], input_values=[]),
+            dict(press, input_values=[True]),
+            dict(press, input_values=[float("nan")]),
+            dict(press, input_values=[float("inf")]),
+            dict(press, input_values=["1.0"]),
+            dict(press, input_names=["UA\n"]),
+            dict(press, input_names=["a" * 129]),
+            dict(press, input_names="UAMyAction"),
+            dict(press, uid=1),
+            dict(press, hold_s=1.0),
+            dict(press, name="UAMyAction"),
+            dict(press, trigger_kind="input"),
+            {key: value for key, value in press.items() if key != "uid"},
+            {"trigger_edge": "release"},
+            dict(release, input_names=["UAMyAction"], input_values=[1.0]),
+            dict(release, input_values=[1.0]),
+            dict(release, hold_ttl_s=1.0),
+            dict(release, input_names=["UAMyAction"], input_values=[1.0], hold_ttl_s=1.0),
+            dict(release, name="UAMyAction"),
+            dict(release, extra=None),
+        ]
+        for args in refused:
+            with self.subTest(args=args):
+                self.assertEqual(
+                    loopback.validate_command_args(SERVER_COMMAND, args), (False, "bad_args")
+                )
+
+    def test_each_server_phase_enqueues_and_a_stale_server_census_is_refused(self) -> None:
+        full = list(SERVER_CAPABILITY_BITS)
+        older = [name for name in full if name != SERVER_COMMAND]
+        status, body = self.state.record_poll(
+            "server",
+            VERSION,
+            instance=INST_SERVER,
+            source_pid=PID_SERVER,
+            cm=encode_capability_mask("server", older),
+            ach=EXPECTED_SERVER_ARG_CONTRACT_HASH,
+        )
+        self.assertEqual(status, 200, body)
+        press = {
+            "trigger_edge": "press",
+            "input_names": ["UAMyAction"],
+            "input_values": [1.0],
+            "hold_ttl_s": 2.0,
+            "uid": "",
+        }
+        self.assertEqual(
+            self.state.enqueue_command(SERVER_COMMAND, press),
+            (409, {"error": "bridge_capability_missing"}),
+        )
+        status, body = self.state.record_poll(
+            "server",
+            VERSION,
+            instance=INST_SERVER,
+            source_pid=PID_SERVER,
+            cm=encode_capability_mask("server", full),
+            ach=EXPECTED_SERVER_ARG_CONTRACT_HASH,
+        )
+        self.assertEqual(status, 200, body)
+        for args in (press, {"trigger_edge": "release", "uid": ""}):
+            with self.subTest(args=args):
+                status, body = self.state.enqueue_command(SERVER_COMMAND, args)
+                self.assertEqual((status, body["peer"], body["cmd"]), (200, "server", SERVER_COMMAND))
+
     def test_the_input_trigger_wire_command_takes_key_only(self) -> None:
         variants, delegated = loopback._COMMAND_ARG_SCHEMAS[TOOL]
         self.assertIsNone(delegated)
@@ -445,7 +559,7 @@ class OverrideSourceContractTest(unittest.TestCase):
             "api.GetInputByName(name)",
             "if (resolvedId < 0)",
             'result.error = "input_locked";',
-            "MCPInputOverrideControl.Apply(player, edge, dueS, names, values, ids);",
+            "MCPInputOverrideControl.Apply(player, edge, dueS, names, values, ids, true);",
         )
         self.assertEqual(dispatch.count("MCPInputOverrideControl.Apply("), 1)
         self.assertEqual(self.client.count('"input_denied"'), 0)
@@ -506,7 +620,7 @@ class OverrideSourceContractTest(unittest.TestCase):
             "s_Held = false;",
             "s_Player = null;",
             "s_ReleasedBy = why;",
-            "RemoveOne(owner, s_Names.Get(i));",
+            "RemoveAll(owner);",
         )
         restore = _method_body(self.client, "protected void RestoreGameplay()")
         _in_order(self, restore, 'MCPInputOverrideControl.ReleaseAll("restore");', "if (!GetGame())")
@@ -588,7 +702,7 @@ class OverrideSourceContractTest(unittest.TestCase):
             self,
             on_tick,
             "MCPInputTriggerControl.MaintainFromTick();",
-            "MCPInputOverrideControl.MaintainFromTick();",
+            "MCPInputOverrideControl.MaintainFromTick(overrideLive);",
             "m_JobRunner.Tick(timeslice, this);",
         )
         process_job = _method_body(self.client, "override bool MCP_ProcessJob(MCPJob job)")
@@ -708,6 +822,132 @@ class OverrideSourceContractTest(unittest.TestCase):
         branch = _if_body(dispatch, f'command.cmd == "{COMMAND}"')
         self.assertEqual(branch.strip(), "postNow = DispatchInputOverride(command, result);")
         self.assertEqual(_method_body(self.client, DISPATCH).count('"input_override_unavailable"'), 1)
+
+    def test_the_server_dispatch_validates_everything_before_it_holds_anything(self) -> None:
+        bridge = BRIDGE_PATH.read_text(encoding="utf-8")
+        code = _without_comments(bridge)
+        # No engine call on the server, no engine-only refusal either.
+        for symbol in (
+            "SyncedOverride",
+            "SyncedRemoveOverride",
+            "GetInputInterface",
+            "OverrideInputType",
+            "input_override_refused",
+            "input_override_unavailable",
+        ):
+            with self.subTest(symbol=symbol):
+                self.assertNotIn(symbol, code)
+        dispatch = _method_body(bridge, SERVER_DISPATCH)
+        _in_order(
+            self,
+            dispatch,
+            'if (edge != "press" && edge != "release")',
+            "if (!IsPrintableInputName(name) || !IsFiniteFloat(values.Get(i)))",
+            "api = GetUApi();",
+            'result.error = "input_api_unavailable";',
+            "api.GetInputByName(name)",
+            'result.error = "input_unknown";',
+            "if (resolvedId < 0)",
+        )
+        press = dispatch[dispatch.index("api = GetUApi();") :]
+        _in_order(
+            self,
+            press,
+            "api = GetUApi();",
+            "api.GetInputByName(name)",
+            "if (resolvedId < 0)",
+            "ResolvePlayer(args, playerError)",
+            'if (playerError != "")',
+            "MCPInputOverrideControl.Apply(player, edge, dueS, names, values, ids, false);",
+            "reply.press_tick = MCPInputOverrideControl.PressTick();",
+            "reply.release_due_s = dueS;",
+            "result.ok = true;",
+        )
+        self.assertTrue(press.rstrip().endswith("return true;"), press[-120:])
+        # The release resolves its player before it lets go too.
+        self.assertIn(
+            "ResolvePlayer(args, playerError)",
+            _if_body(dispatch, 'edge == "release"'),
+        )
+        # IsLocked is the client UI lock and is not read on the server.
+        self.assertNotIn("IsLocked", dispatch)
+        self.assertEqual(dispatch.count("MCPInputOverrideControl.Apply("), 1)
+        self.assertEqual(dispatch.count('"input_unknown"'), 2)
+        # Answered in the tick of the command: no job waits for it.
+        self.assertNotIn("m_JobRunner", dispatch)
+        self.assertNotIn("MCPJob", dispatch)
+        self.assertNotIn("deadline_s", dispatch)
+        # The other two phases were refused before anything ran.
+        self.assertIn('reply.window_active = false;', dispatch)
+
+    def test_the_server_dispatch_is_a_branch_of_dispatch_and_its_release_lets_go(self) -> None:
+        bridge = BRIDGE_PATH.read_text(encoding="utf-8")
+        dispatch = _method_body(bridge, "protected void Dispatch(MCPCommand command)")
+        branch = _if_body(dispatch, f'command.cmd == "{SERVER_COMMAND}"')
+        self.assertEqual(branch.strip(), "postNow = DispatchInputOverrideServer(command, result);")
+        release = _method_body(bridge, SERVER_RELEASE)
+        busy = _if_body(release, 'heldEdge == "click" || heldEdge == "hold"')
+        self.assertIn('result.error = "input_trigger_busy";', busy)
+        press = _if_body(release, 'heldEdge == "press"')
+        _in_order(
+            self,
+            press,
+            'MCPInputOverrideControl.ReleaseAll("phase");',
+            "reply.released_by = MCPInputOverrideControl.ReleasedBy();",
+            "reply.release_tick = MCPInputOverrideControl.ReleaseTick();",
+            "result.ok = true;",
+        )
+        self.assertIn("if (MCPInputOverrideControl.HasLastRelease())", release)
+        self.assertIn('result.error = "not_held";', release)
+        add = _method_body(bridge, SERVER_ADD)
+        self.assertIn("reply.inputs.Insert(reading);", add)
+
+    def test_the_server_keeps_its_held_player_alive_from_its_own_tick(self) -> None:
+        bridge = BRIDGE_PATH.read_text(encoding="utf-8")
+        on_tick = _method_body(bridge, "void OnTick(float timeslice)")
+        _in_order(
+            self,
+            on_tick,
+            "overrideLive = MCPInputOverrideControl.HeldPlayer();",
+            "if (overrideLive && !overrideLive.GetIdentity())",
+            "MCPInputOverrideControl.MaintainFromTick(overrideLive);",
+            "if (!m_Configured)",
+        )
+        # The client still hands the local player to the same maintain.
+        client_tick = _method_body(self.client, "void OnTick(float timeslice)")
+        _in_order(
+            self,
+            client_tick,
+            "overrideLive = PlayerBase.Cast(GetGame().GetPlayer());",
+            "MCPInputOverrideControl.MaintainFromTick(overrideLive);",
+        )
+        maintain = _method_body(self.source, MAINTAIN)
+        self.assertNotIn("GetGame().GetPlayer()", maintain)
+        held_player = _method_body(self.source, HELD_PLAYER)
+        self.assertIn("if (!s_Held)", held_player)
+        self.assertIn("return s_Player;", held_player)
+
+    def test_the_server_releases_on_lease_close_and_shutdown(self) -> None:
+        bridge = BRIDGE_PATH.read_text(encoding="utf-8")
+        close = _method_body(bridge, "protected bool DispatchLeaseClose(MCPCommand command, MCPResult result)")
+        _in_order(
+            self,
+            close,
+            'MCPPlayersKinematics.Abort("lease_close");',
+            'MCPInputOverrideControl.ReleaseAll("restore");',
+        )
+        census = _method_body(bridge, "protected MCPLeaseCloseCensus BuildLeaseCloseCensus(MCPArgs closeArgs)")
+        self.assertIn(
+            'AddCloseEntry(census, "input_override", MCPInputOverrideControl.IsHeld(), "input_override");',
+            census,
+        )
+        shutdown = _method_body(bridge, "void Shutdown()")
+        _in_order(
+            self,
+            shutdown,
+            'MCPPlayersKinematics.Abort("shutdown");',
+            'MCPInputOverrideControl.ReleaseAll("shutdown");',
+        )
 
     def test_reply_class_drops_the_old_refusal_and_carries_the_readings(self) -> None:
         messages = MESSAGES_PATH.read_text(encoding="utf-8")
@@ -901,6 +1141,7 @@ class HeldInputRuntimeTest(unittest.TestCase):
 _OVERRIDE_MEMBERS = (
     "s_Tick",
     "s_Held",
+    "s_Engine",
     "s_Edge",
     "s_PressTick",
     "s_DueS",
@@ -940,6 +1181,7 @@ class _FakeInterface:
     def __init__(self, refuses: tuple[str, ...] = ()) -> None:
         self.values: dict[str, float] = {}
         self.refuses = set(refuses)
+        self.removes: list[str] = []
 
     def SyncedOverride(self, name: EnforceString, value: float, kind: object, one_time: bool) -> bool:
         if name.text in self.refuses:
@@ -948,15 +1190,20 @@ class _FakeInterface:
         return True
 
     def SyncedRemoveOverride(self, name: EnforceString) -> None:
+        self.removes.append(name.text)
         self.values.pop(name.text, None)
 
 
 class _FakePlayer:
-    def __init__(self, refuses: tuple[str, ...] = ()) -> None:
+    def __init__(self, refuses: tuple[str, ...] = (), alive: bool = True) -> None:
         self.iface = _FakeInterface(refuses)
+        self.alive = alive
 
     def GetInputInterface(self) -> _FakeInterface:
         return self.iface
+
+    def IsAlive(self) -> bool:
+        return self.alive
 
 
 class _FakeHeldInput:
@@ -992,6 +1239,7 @@ class _OverrideRuntime:
             "MCPHeldInput": self.held_input,
             "s_Tick": 0,
             "s_Held": False,
+            "s_Engine": False,
             "s_Edge": _s(""),
             "s_PressTick": 0,
             "s_DueS": -1.0,
@@ -1013,6 +1261,7 @@ class _OverrideRuntime:
             (HELD_INDEX, ()),
             (APPLY_ONE, ("UAInterface",)),
             (REMOVE_ONE, ("UAInterface",)),
+            (REMOVE_ALL, ("PlayerBase",)),
             (APPLY, ("array",)),
             (RELEASE_ALL, ("PlayerBase",)),
         ):
@@ -1024,8 +1273,37 @@ class _OverrideRuntime:
                 members=_OVERRIDE_MEMBERS,
             )
         self.namespace = namespace
+        self.now = 0.0
+        namespace["GetGame"] = lambda: SimpleNamespace(
+            IsAppActive=lambda: True,
+            GetTickTime=lambda: self.now,
+            GetPlayer=lambda: None,
+        )
+        for signature, class_types in (
+            (TAKE_READINGS, ("MCPInputOverrideReading",)),
+            (MAINTAIN, ("PlayerBase",)),
+        ):
+            translate(
+                source,
+                signature,
+                namespace,
+                class_types=class_types,
+                members=_OVERRIDE_MEMBERS,
+            )
 
-    def Apply(self, player: object, edge: str, due_s: float, names: list[str], values: list[float], ids: list[int]) -> str:
+    def Maintain(self, live: object) -> None:
+        self.namespace["MaintainFromTick"](live)
+
+    def Apply(
+        self,
+        player: object,
+        edge: str,
+        due_s: float,
+        names: list[str],
+        values: list[float],
+        ids: list[int],
+        engine: bool = True,
+    ) -> str:
         applied = self.namespace["Apply"](
             player,
             _s(edge),
@@ -1033,6 +1311,7 @@ class _OverrideRuntime:
             _arr(_s(name) for name in names),
             _arr(float(value) for value in values),
             _arr(int(item) for item in ids),
+            bool(engine),
         )
         return applied.text
 
@@ -1107,6 +1386,131 @@ class OverrideRuntimeTest(unittest.TestCase):
         self.assertEqual(runtime.namespace["s_Gen"], old_gen + 1)
         self.assertEqual(runtime.namespace["s_ReleasedGen"], old_gen)
         self.assertEqual(runtime.namespace["s_ReleasedBy"].text, "player_changed")
+
+    def test_a_server_only_apply_holds_the_table_and_leaves_the_engine_alone(self) -> None:
+        runtime = _OverrideRuntime()
+        player = _FakePlayer()
+        self.assertEqual(runtime.Apply(player, "press", 10.0, ["UAA"], [1.0], [10], False), "")
+        self.assertEqual(player.iface.values, {})
+        self.assertEqual(player.iface.removes, [])
+        self.assertEqual(runtime.held_input.values, {"UAA": 1.0})
+        self.assertTrue(runtime.held())
+        self.assertFalse(runtime.namespace["s_Engine"])
+        runtime.ReleaseAll("phase")
+        self.assertEqual(runtime.held_input.values, {})
+        self.assertEqual(player.iface.removes, [])
+        self.assertFalse(runtime.held())
+        self.assertFalse(runtime.namespace["s_Engine"])
+
+    def test_a_server_press_replaces_a_client_press_in_the_same_process(self) -> None:
+        runtime = _OverrideRuntime()
+        player = _FakePlayer()
+        self.assertEqual(
+            runtime.Apply(player, "press", 10.0, ["UAA", "UAB"], [1.0, 0.5], [1, 2], True), ""
+        )
+        self.assertEqual(player.iface.values, {"UAA": 1.0, "UAB": 0.5})
+        self.assertTrue(runtime.namespace["s_Engine"])
+        self.assertEqual(
+            runtime.Apply(player, "press", 20.0, ["UAB", "UAC"], [0.2, 0.8], [2, 3], False), ""
+        )
+        self.assertEqual(player.iface.values, {})
+        self.assertEqual(runtime.held_input.values, {"UAB": 0.2, "UAC": 0.8})
+        self.assertFalse(runtime.namespace["s_Engine"])
+        runtime.ReleaseAll("ttl")
+        self.assertEqual(player.iface.values, {})
+        self.assertEqual(runtime.held_input.values, {})
+        # The engine was let go when the server press replaced the client one.
+        self.assertEqual(player.iface.removes, ["UAA", "UAB"])
+
+    def test_a_client_press_after_a_server_press_puts_the_engine_back(self) -> None:
+        runtime = _OverrideRuntime()
+        player = _FakePlayer()
+        self.assertEqual(runtime.Apply(player, "press", 10.0, ["UAA"], [1.0], [1], False), "")
+        self.assertEqual(player.iface.values, {})
+        self.assertEqual(
+            runtime.Apply(player, "press", 20.0, ["UAA", "UAB"], [0.5, 0.25], [1, 2], True), ""
+        )
+        self.assertEqual(player.iface.values, {"UAA": 0.5, "UAB": 0.25})
+        self.assertEqual(runtime.held_input.values, {"UAA": 0.5, "UAB": 0.25})
+        self.assertTrue(runtime.namespace["s_Engine"])
+        runtime.ReleaseAll("phase")
+        self.assertEqual(player.iface.values, {})
+        self.assertEqual(player.iface.removes, ["UAA", "UAB"])
+        self.assertEqual(runtime.held_input.values, {})
+
+    def test_a_refused_client_press_after_a_server_press_removes_what_it_put_in_the_engine(self) -> None:
+        runtime = _OverrideRuntime()
+        player = _FakePlayer(refuses=("UABad",))
+        self.assertEqual(runtime.Apply(player, "press", 10.0, ["UAA"], [1.0], [1], False), "")
+        refused = runtime.Apply(player, "press", 20.0, ["UAA", "UABad"], [0.5, 1.0], [1, 2], True)
+        self.assertEqual(refused, "UABad")
+        self.assertEqual(player.iface.values, {})
+        self.assertEqual(player.iface.removes, ["UAA"])
+        self.assertEqual(runtime.held_input.values, {"UAA": 1.0})
+        self.assertTrue(runtime.held())
+        self.assertFalse(runtime.namespace["s_Engine"])
+
+    def test_a_refused_client_press_restores_the_value_the_engine_already_had(self) -> None:
+        runtime = _OverrideRuntime()
+        player = _FakePlayer(refuses=("UABad",))
+        self.assertEqual(runtime.Apply(player, "press", 10.0, ["UAA"], [1.0], [1], True), "")
+        refused = runtime.Apply(player, "press", 20.0, ["UAA", "UABad"], [0.5, 1.0], [1, 2], True)
+        self.assertEqual(refused, "UABad")
+        self.assertEqual(player.iface.values, {"UAA": 1.0})
+        self.assertEqual(runtime.held_input.values, {"UAA": 1.0})
+        self.assertTrue(runtime.namespace["s_Engine"])
+
+    def test_the_server_press_goes_when_its_player_leaves_dies_or_the_ttl_expires(self) -> None:
+        for cause in ("gone", "other", "dead", "ttl"):
+            with self.subTest(cause=cause):
+                runtime = _OverrideRuntime()
+                player = _FakePlayer()
+                self.assertEqual(
+                    runtime.Apply(player, "press", 5.0, ["UAA", "UAB"], [1.0, 0.5], [1, 2], False),
+                    "",
+                )
+                runtime.now = 1.0
+                if cause == "gone":
+                    runtime.Maintain(None)
+                elif cause == "other":
+                    runtime.Maintain(_FakePlayer())
+                elif cause == "dead":
+                    player.alive = False
+                    runtime.Maintain(player)
+                else:
+                    runtime.now = 6.0
+                    runtime.Maintain(player)
+                self.assertFalse(runtime.held())
+                self.assertEqual(runtime.held_input.values, {})
+                self.assertEqual(runtime.held_input.player, None)
+                if cause == "ttl":
+                    self.assertEqual(runtime.namespace["s_ReleasedBy"].text, "ttl")
+                else:
+                    self.assertEqual(runtime.namespace["s_ReleasedBy"].text, "player_changed")
+
+    def test_the_client_press_still_waits_for_its_ttl_and_lets_the_engine_go(self) -> None:
+        runtime = _OverrideRuntime()
+        player = _FakePlayer()
+        self.assertEqual(runtime.Apply(player, "press", 5.0, ["UAA"], [1.0], [1], True), "")
+        runtime.now = 1.0
+        runtime.Maintain(player)
+        self.assertTrue(runtime.held())
+        self.assertEqual(player.iface.values, {"UAA": 1.0})
+        runtime.now = 6.0
+        runtime.Maintain(player)
+        self.assertFalse(runtime.held())
+        self.assertEqual(player.iface.values, {})
+        self.assertEqual(player.iface.removes, ["UAA"])
+        self.assertEqual(runtime.held_input.values, {})
+        self.assertEqual(runtime.namespace["s_ReleasedBy"].text, "ttl")
+        # A press still held by the server is not released by a client tick
+        # that asks for the same player: both bridges pass the same player.
+        runtime2 = _OverrideRuntime()
+        other = _FakePlayer()
+        self.assertEqual(runtime2.Apply(other, "press", 5.0, ["UAA"], [1.0], [1], False), "")
+        runtime2.Maintain(other)
+        self.assertTrue(runtime2.held())
+        self.assertEqual(runtime2.held_input.values, {"UAA": 1.0})
 
 
 class OverrideToolTest(unittest.IsolatedAsyncioTestCase):
@@ -1287,6 +1691,33 @@ class OverrideToolTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ToolError) as raised:
                 await runtime.wait_for_result(COMMAND, 1, "client", 1.0)
         self.assertEqual(str(raised.exception), "input_unknown; observed=name=UAMissing")
+        # The server command publishes the same detail for its own refusals.
+        server_wire = {
+            "ok": 0,
+            "error": "input_unknown",
+            TOOL: _answer(
+                phase="press",
+                window_active=0,
+                inputs=[{"name": "UAMissing", "input_id": -1, "value": 1.0}],
+            ),
+        }
+        self.assertEqual(
+            str(server._bridge_error(server_wire, SERVER_COMMAND)),
+            "input_unknown; observed=name=UAMissing",
+        )
+        self.assertEqual(
+            str(
+                server._bridge_error(
+                    {**server_wire, "error": "not_held", TOOL: _answer(released_by="", window_active=0)},
+                    SERVER_COMMAND,
+                )
+            ),
+            "not_held",
+        )
+        self.assertEqual(
+            str(server._bridge_error({**server_wire, "error": "not_held"}, SERVER_COMMAND)),
+            "not_held; observed=released_by=phase",
+        )
 
     async def test_the_description_names_the_new_part_and_the_errors(self) -> None:
         description = await self._description()

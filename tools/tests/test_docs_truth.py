@@ -1553,7 +1553,7 @@ class GuideNameReferencesDocsTest(unittest.TestCase):
     )
     # (guide, citation) -> (test module, test method that watches it).
     PINNED_LINE_CITES = {
-        ("docs/VEHICLE_TESTING.md", "MCPClientBridge.c:3721-3727"):
+        ("docs/VEHICLE_TESTING.md", "MCPClientBridge.c:3729-3735"):
             ("test_vehicle_testing_doc.py",
              "test_cited_release_lines_match_the_bridge"),
         ("docs/RELEASE.md", "tools/pack-addon.ps1:2-10"):

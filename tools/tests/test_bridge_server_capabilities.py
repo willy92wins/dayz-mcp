@@ -88,6 +88,7 @@ EXPECTED_SERVER_CAPABILITIES = (
     "hands_attach",
     "hands_take",
     "infected_drive",
+    "input_override_server",
     "inventory_attach",
     "inventory_give",
     "inventory_move",

@@ -1396,6 +1396,11 @@ class _HandlerModel(_DriveModel):
             "MCPPlayersKinematics": SimpleNamespace(
                 Abort=lambda *_args: None,
             ),
+            "MCPInputOverrideControl": SimpleNamespace(
+                HeldPlayer=lambda: None,
+                MaintainFromTick=lambda _live: None,
+                ReleaseAll=lambda _why: None,
+            ),
         }
         for signature in (*HANDLER_METHODS, *HOOK_METHODS):
             body = method_body(bridge, signature)

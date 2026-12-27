@@ -8,23 +8,30 @@
 //! SyncedDbl and UAInput.Local* readers stay 0 on the client and on the
 //! server, so it asks MCPHeldInput.Get (MCP_HeldInput.c), whose table Apply
 //! fills and ReleaseAll clears. On the dedicated server SyncedOverride
-//! answers false. An override lives in the interface of the player it was
-//! applied to and is removed by name. ApplyOne and RemoveOne are the only
-//! callers of the engine override calls (UAInterface.SyncedOverride and
-//! SyncedRemoveOverride, 3_game/inputapi/uainput.c under INPUT_OVERRIDE);
-//! every use of them is inside #ifdef INPUT_OVERRIDE, because only DayZDiag
-//! 1.30 compiles that block. OverrideInputType.HOLD is what the game's own
-//! bots pass for analog and button actions
-//! (4_world/systems/bot/bot_attack.c:21,45,101). Nothing stays held without a
-//! scheduled release: the phase (click, hold), the press TTL, restore, death
-//! or a change of the local player, shutdown and the lease close census, all
-//! of them through ReleaseAll. Maintained from MCPClientBridge.OnTick on the
-//! MCPInputTriggerControl pattern.
+//! answers false: there Apply is called with engine false, only the table
+//! is filled and no engine call is made. An override lives in the interface
+//! of the player it was applied to and is removed by name. ApplyOne and
+//! RemoveOne are the only callers of the engine override calls
+//! (UAInterface.SyncedOverride and SyncedRemoveOverride,
+//! 3_game/inputapi/uainput.c under INPUT_OVERRIDE); every use of them is
+//! inside #ifdef INPUT_OVERRIDE, because only DayZDiag 1.30 compiles that
+//! block. OverrideInputType.HOLD is what the game's own bots pass for analog
+//! and button actions (4_world/systems/bot/bot_attack.c:21,45,101). Nothing
+//! stays held without a scheduled release: the phase (click, hold), the
+//! press TTL, restore, death or a change of the local player, shutdown and
+//! the lease close census, all of them through ReleaseAll. s_Engine records
+//! whether the held map is also in the engine (client) or only in the table
+//! (server), and ReleaseAll undoes what Apply did. Maintained from
+//! MCPClientBridge.OnTick (local player) and MCPBridge.OnTick (the holder
+//! while it has an identity) on the MCPInputTriggerControl pattern.
 class MCPInputOverrideControl
 {
 	// Counts MaintainFromTick calls, one per bridge OnTick.
 	static int s_Tick;
 	static bool s_Held;
+	// True while the held map is also in the engine (client); false when
+	// only MCPHeldInput holds it (server).
+	static bool s_Engine;
 	static string s_Edge;
 	static int s_PressTick;
 	static float s_DueS;
@@ -73,6 +80,18 @@ class MCPInputOverrideControl
 	static int Generation()
 	{
 		return s_Gen;
+	}
+
+	// The player the held map belongs to, or null when nothing is held. The
+	// server bridge passes it to MaintainFromTick while it still has an
+	// identity, so the tick of one bridge does not release the other's hold.
+	static PlayerBase HeldPlayer()
+	{
+		if (!s_Held)
+		{
+			return null;
+		}
+		return s_Player;
 	}
 
 	static int PressTick()
@@ -184,73 +203,110 @@ class MCPInputOverrideControl
 #endif
 	}
 
+	// Removes every held name from the interface of player. ReleaseAll calls
+	// it when the map was also in the engine; Apply calls it when the engine
+	// map is replaced by one held only in MCPHeldInput.
+	static void RemoveAll(PlayerBase player)
+	{
+		int i;
+		if (!s_Names)
+		{
+			return;
+		}
+		i = 0;
+		while (i < s_Names.Count())
+		{
+			RemoveOne(player, s_Names.Get(i));
+			i = i + 1;
+		}
+	}
+
 	// Applies the whole map or nothing. Every name was resolved by the
-	// caller. A held override belongs to another player: it is released
-	// first. A name already held takes its new value in place; a name the
-	// new map drops is removed once every new value went in. When the engine
-	// refuses one, what this call changed is rolled back (a new action is
-	// removed, an action already held gets its old value back), an earlier
-	// press stays as it was, and the refused action's name is returned. ""
-	// means the map is held and s_Gen is its new generation.
-	static string Apply(PlayerBase player, string edge, float dueS, array<string> names, array<float> values, array<int> ids)
+	// caller. engine true also puts each action in the engine
+	// (SyncedOverride), which is the client; engine false only fills
+	// MCPHeldInput, which is the server. A held override belongs to another
+	// player: it is released first. A map that was in the engine is removed
+	// from it when the new map is not. A name already held takes its new
+	// value in place; a name the new map drops is removed once every new
+	// value went in. When the engine refuses one, what this call changed is
+	// rolled back (a new action is removed, an action the engine already
+	// had gets its old value back), an earlier press stays as it was, and
+	// the refused action's name is returned. "" means the map is held and
+	// s_Gen is its new generation.
+	static string Apply(PlayerBase player, string edge, float dueS, array<string> names, array<float> values, array<int> ids, bool engine)
 	{
 		string refused;
 		string name;
 		int i;
 		int j;
+		bool restoreEngine;
 		array<string> appliedNames;
 		refused = "";
 		appliedNames = new array<string>();
+		restoreEngine = false;
+		if (s_Held && s_Player == player && s_Engine)
+		{
+			restoreEngine = true;
+		}
 		if (s_Held && s_Player != player)
 		{
 			ReleaseAll("player_changed");
 		}
-		i = 0;
-		while (i < names.Count())
+		if (s_Held && s_Engine && !engine)
 		{
-			name = names.Get(i);
-			if (!ApplyOne(player, name, values.Get(i)))
-			{
-				refused = name;
-				break;
-			}
-			appliedNames.Insert(name);
-			i = i + 1;
+			RemoveAll(player);
+			restoreEngine = false;
 		}
-		if (refused != "")
+		if (engine)
 		{
 			i = 0;
-			while (i < appliedNames.Count())
+			while (i < names.Count())
 			{
-				name = appliedNames.Get(i);
-				j = HeldIndex(name);
-				if (j < 0)
+				name = names.Get(i);
+				if (!ApplyOne(player, name, values.Get(i)))
 				{
-					RemoveOne(player, name);
+					refused = name;
+					break;
 				}
-				else
-				{
-					ApplyOne(player, name, s_Values.Get(j));
-				}
+				appliedNames.Insert(name);
 				i = i + 1;
 			}
-			return refused;
-		}
-		if (s_Held)
-		{
-			i = 0;
-			while (i < s_Names.Count())
+			if (refused != "")
 			{
-				name = s_Names.Get(i);
-				if (names.Find(name) < 0)
+				i = 0;
+				while (i < appliedNames.Count())
 				{
-					RemoveOne(player, name);
+					name = appliedNames.Get(i);
+					j = HeldIndex(name);
+					if (j < 0 || !restoreEngine)
+					{
+						RemoveOne(player, name);
+					}
+					else
+					{
+						ApplyOne(player, name, s_Values.Get(j));
+					}
+					i = i + 1;
 				}
-				i = i + 1;
+				return refused;
+			}
+			if (s_Held && s_Engine)
+			{
+				i = 0;
+				while (i < s_Names.Count())
+				{
+					name = s_Names.Get(i);
+					if (names.Find(name) < 0)
+					{
+						RemoveOne(player, name);
+					}
+					i = i + 1;
+				}
 			}
 		}
 		s_Gen = s_Gen + 1;
 		s_Held = true;
+		s_Engine = engine;
 		s_Player = player;
 		s_Edge = edge;
 		s_DueS = dueS;
@@ -304,54 +360,48 @@ class MCPInputOverrideControl
 	}
 
 	// Removes every held action from the interface of the player that holds
-	// it, when that player object still exists, and records why. The held
-	// state is cleared first, so a handler that reaches here again finds
-	// nothing to release.
+	// it, when that player object still exists and the map was also in the
+	// engine, and records why. The held state is cleared first, so a handler
+	// that reaches here again finds nothing to release.
 	static void ReleaseAll(string why)
 	{
 		PlayerBase owner;
-		int i;
+		bool engine;
 		if (!s_Held)
 		{
 			return;
 		}
 		owner = s_Player;
+		engine = s_Engine;
 		s_Held = false;
+		s_Engine = false;
 		s_Player = null;
 		s_ReleasedGen = s_Gen;
 		s_ReleasedBy = why;
 		s_ReleaseTick = s_Tick;
 		MCPHeldInput.Clear();
-		if (owner)
+		if (engine && owner)
 		{
-			i = 0;
-			while (i < s_Names.Count())
-			{
-				RemoveOne(owner, s_Names.Get(i));
-				i = i + 1;
-			}
+			RemoveAll(owner);
 		}
 	}
 
 	// Once per bridge OnTick, before the job runner, so a hold or a click
-	// answers in the tick of its release. Returns before any engine call
-	// while no action is held. A missing, changed or dead local player
-	// releases at once, from the interface of the player the override was
-	// applied to. A press takes its readings on the first tick after it was
-	// applied and stays held until its TTL; a hold and a click take theirs
-	// on the tick that releases them, before anything is removed.
-	static void MaintainFromTick()
+	// answers in the tick of its release. live is the player the caller
+	// says must still hold it: the local player on the client, the holder
+	// while it has an identity on the server, null when it has none.
+	// Returns before any engine call while no action is held. A null,
+	// changed or dead player releases at once, from the interface of the
+	// player the override was applied to. A press takes its readings on the
+	// first tick after it was applied and stays held until its TTL; a hold
+	// and a click take theirs on the tick that releases them, before
+	// anything is removed.
+	static void MaintainFromTick(PlayerBase live)
 	{
-		PlayerBase live;
 		s_Tick = s_Tick + 1;
 		if (!s_Held)
 		{
 			return;
-		}
-		live = null;
-		if (GetGame())
-		{
-			live = PlayerBase.Cast(GetGame().GetPlayer());
 		}
 		if (!live)
 		{

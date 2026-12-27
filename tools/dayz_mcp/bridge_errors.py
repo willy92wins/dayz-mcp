@@ -435,8 +435,9 @@ def _vehicle_door_missing_detail(result: dict[str, Any]) -> str:
     return " ".join(pairs)
 
 
-# input_trigger and input_override fill their reply before refusing
-# (MCPClientBridge.c DispatchInputTrigger, DispatchInputOverride). Only a
+# input_trigger, input_override and input_override_server fill their reply
+# before refusing (MCPClientBridge.c DispatchInputTrigger, DispatchInputOverride;
+# MCPBridge.c DispatchInputOverrideServer). Only a
 # known released_by and 0/1 facts cross, and each code publishes only its own
 # facts: the reply is one flat class, so an unread fact still arrives as 0.
 # input_unknown, input_locked and input_override_refused carry the action that
@@ -990,12 +991,12 @@ def _bridge_error_detail(result: dict[str, Any], cmd: str | None) -> str:
     empty crew-door slot, and the caller needs it to fill that slot
     (inventory_attach takes slot=). Only slot, state and phase cross.
 
-    input_trigger and input_override are the fourth: their refusals carry
-    observed= with the facts of that code only: name=<action> for
-    input_unknown, input_locked and input_override_refused (the action the
-    bridge refused, kept only when it is a printable input name) and
-    released_by for not_held and aborted. input_override_unavailable carries
-    the fixed _INPUT_OVERRIDE_UNAVAILABLE_TEXT.
+    input_trigger, input_override and input_override_server are the fourth:
+    their refusals carry observed= with the facts of that code only:
+    name=<action> for input_unknown, input_locked and input_override_refused
+    (the action the bridge refused, kept only when it is a printable input
+    name) and released_by for not_held and aborted.
+    input_override_unavailable carries the fixed _INPUT_OVERRIDE_UNAVAILABLE_TEXT.
 
     player_move is the fifth: not_held and aborted carry observed=released_by=
     with a known release cause, and nothing else crosses.
@@ -1090,7 +1091,7 @@ def _bridge_error_detail(result: dict[str, Any], cmd: str | None) -> str:
         return _fixture_not_ready_detail(result)
     if cmd == "vehicle_door" and str(result.get("error") or "") == "door_missing":
         return _vehicle_door_missing_detail(result)
-    if cmd in ("input_trigger", "input_override"):
+    if cmd in ("input_trigger", "input_override", "input_override_server"):
         if str(result.get("error") or "") == "input_override_unavailable":
             return _INPUT_OVERRIDE_UNAVAILABLE_TEXT
         return _input_trigger_detail(result)

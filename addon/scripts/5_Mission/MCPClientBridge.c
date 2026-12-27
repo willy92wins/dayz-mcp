@@ -703,6 +703,7 @@ class MCPClientBridge extends MCPJobRunnerOwner
 
 	void OnTick(float timeslice)
 	{
+		PlayerBase overrideLive;
 		m_Tick = m_Tick + 1;
 		m_SincePollS = m_SincePollS + timeslice;
 		// Returns before any engine call while no weapon override is armed.
@@ -713,8 +714,14 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		MCPInputTriggerControl.MaintainFromTick();
 		// Releases the input_override actions on the same causes and reads them
 		// on the release tick. Before the job runner for the same reason.
-		// Returns before any engine call while no action is held.
-		MCPInputOverrideControl.MaintainFromTick();
+		// Returns before any engine call while no action is held. The local
+		// player is the one that must stay; a missing game or player releases.
+		overrideLive = null;
+		if (GetGame())
+		{
+			overrideLive = PlayerBase.Cast(GetGame().GetPlayer());
+		}
+		MCPInputOverrideControl.MaintainFromTick(overrideLive);
 		// Ends the player_move when its hold_s or ttl_s, its arrival or the local
 		// player says so, and retries a server release the input channel did not
 		// take. Before the job runner, so a hold answers in the tick of its
@@ -2249,7 +2256,7 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		{
 			dueS = reply.tick_time_s + args.hold_ttl_s;
 		}
-		refused = MCPInputOverrideControl.Apply(player, edge, dueS, names, values, ids);
+		refused = MCPInputOverrideControl.Apply(player, edge, dueS, names, values, ids, true);
 		if (refused != "")
 		{
 			i = names.Find(refused);

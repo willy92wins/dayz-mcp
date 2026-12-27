@@ -130,6 +130,10 @@ SERVER_COMMANDS = {
     "object_set_health",
     "object_doors",
     "infected_drive",
+    # Server half of input_trigger(kind="input", authority="server"): holds
+    # the named UAInput actions in MCPHeldInput only, for a mod vehicle the
+    # server simulates (fb-20261130-144941-5f39).
+    "input_override_server",
     "survivor_drive",
     # Internal: the broker's release of one drive (c801), never a public tool.
     "survivor_drive_release",
@@ -1605,6 +1609,27 @@ def _input_override_rules(args: dict) -> tuple[bool, str | None]:
     return True, None
 
 
+# input_override_server is the server half of input_trigger(kind="input")
+# (fb-20261225-120009-4a2a, fb-20261130-144941-5f39). Only press and release:
+# press carries the actions and their TTL, release only names the player.
+# uid is the player ResolvePlayer names; empty is the first human.
+INPUT_OVERRIDE_SERVER_EDGES = ("press", "release")
+
+
+def _input_override_server_variant(edge: str) -> _SchemaVariant:
+    required = ["trigger_edge", "uid"]
+    validators: dict[str, _FieldValidator] = {
+        "trigger_edge": _equal_to(edge),
+        "uid": _is_string,
+    }
+    if edge == "press":
+        required += ["input_names", "input_values", "hold_ttl_s"]
+        validators["input_names"] = _is_input_override_names
+        validators["input_values"] = _is_input_override_values
+        validators["hold_ttl_s"] = _SAFE_INPUT_TRIGGER_TTL
+    return _schema_variant(required=tuple(required), validators=validators)
+
+
 # player_move bounds come from player_move.py, which mirrors MCPPlayerMoveControl
 # (addon/scripts/4_World/MCP_PlayerMove.c); a test keeps the copies equal.
 _SAFE_PLAYER_MOVE_HOLD = _reject_numeric_errors(
@@ -1781,6 +1806,10 @@ _CAPABILITY_ADMISSION_COMMANDS = frozenset({
     # weapon_load (#547): a new verb, so a stale PBO must be refused by its
     # census (bridge_capability_missing), not by unknown_command after an id.
     "weapon_load",
+    # input_override_server: the server half of input_trigger(kind="input")
+    # (fb-20261225-120009-4a2a); a server that does not announce it refuses
+    # it like any other unannounced server verb.
+    "input_override_server",
     "players_visibility",
     "world_spawn_batch",
     "scene_entities",
@@ -2048,6 +2077,10 @@ _COMMAND_ARG_SCHEMAS: dict[str, _CommandSchema] = {
     # {click, hold, press, release}: see _input_override_variant.
     "input_override": _command_schema(
         *(_input_override_variant(edge) for edge in INPUT_TRIGGER_EDGES)
+    ),
+    # {press, release} on the server: see _input_override_server_variant.
+    "input_override_server": _command_schema(
+        *(_input_override_server_variant(edge) for edge in INPUT_OVERRIDE_SERVER_EDGES)
     ),
     "vehicle_trace": _command_schema(
         _schema_variant(
@@ -3384,7 +3417,7 @@ def validate_command_args(cmd: str, args: dict) -> tuple[bool, str | None]:
         if any(_matches_schema_variant(args, keys, variant) for variant in variants):
             if cmd == "inventory_move":
                 return _inventory_move_op_rules(args)
-            if cmd == "input_override":
+            if cmd in ("input_override", "input_override_server"):
                 return _input_override_rules(args)
             return True, None
         return False, "bad_args"

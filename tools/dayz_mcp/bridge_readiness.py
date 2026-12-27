@@ -442,6 +442,9 @@ SERVER_ARG_CONTRACT: dict[str, tuple[str, ...]] = {
     # without ammo and creates an empty magazine; only this hash tells it
     # from this one.
     "inventory_give": ("ammo", "ammo_set", "classname", "dest", "uid"),
+    # input_override_server (fb-20261225-120009-4a2a): the server half of
+    # input_trigger(kind="input"), with uid.
+    "input_override_server": ("hold_ttl_s", "input_names", "input_values", "trigger_edge", "uid"),
     "loadout_apply": ("loadout_items", "object_id", "uid"),
     "loadout_clear": ("object_id", "uid"),
     "loadout_get": ("object_id", "uid"),
@@ -648,6 +651,8 @@ SERVER_CAPABILITY_BITS: tuple[str, ...] = (
     "loot_los_cone",
     # Issue #547: the server-side load and chamber. Appended, never reordered.
     "weapon_load",
+    # fb-20261225-120009-4a2a: the server half of input_trigger(kind="input").
+    "input_override_server",
 )
 CLIENT_CAPABILITY_BITS: tuple[str, ...] = (
     "action_cursor",
@@ -805,6 +810,12 @@ _BRIDGE_COMMAND_TOOLS: dict[str, dict[str, str | None]] = {
         "hands_attach": None,  # sent by inventory_move with item_object_id=0
         "hands_take": None,  # no tool sends it since the hands_take tool was removed
         "infected_drive": "npc_drive",
+        # Reached through input_trigger(kind="input", authority="server"); the
+        # census comparator judges that tool by the client's input_trigger
+        # alone, so a server without this command still reads match and only
+        # authority="server" is refused (its own gate is
+        # _CAPABILITY_ADMISSION_COMMANDS).
+        "input_override_server": None,
         "inventory_attach": None,  # sent by inventory_give dest=attachment or cargo
         "inventory_give": "inventory_give",
         "inventory_move": "inventory_move",

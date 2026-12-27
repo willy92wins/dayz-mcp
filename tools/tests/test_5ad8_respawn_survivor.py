@@ -90,6 +90,7 @@ SERVER_CONTRACT = {
     "bot_stop": ("object_id",),
     "hands_attach": ("object_id", "slot", "uid"),
     "inventory_give": ("ammo", "ammo_set", "classname", "dest", "uid"),
+    "input_override_server": ("hold_ttl_s", "input_names", "input_values", "trigger_edge", "uid"),
     "loadout_apply": ("loadout_items", "object_id", "uid"),
     "loadout_clear": ("object_id", "uid"),
     "loadout_get": ("object_id", "uid"),
@@ -359,7 +360,8 @@ class EnforceSourceTest(unittest.TestCase):
         self.assertEqual(CLIENT_CAPABILITY_BITS[47:], ("ui_menu_set", "ui_map_set", "input_override"))
         self.assertEqual(SERVER_CAPABILITY_BITS[:48], SERVER_BITS)
         # #547 appended weapon_load after the 5ad8 tail; append-only, so the
-        # earlier slots keep their index (and the mask its bits).
+        # earlier slots keep their index (and the mask its bits). The fourth
+        # step appended input_override_server after it.
         self.assertEqual(
             SERVER_CAPABILITY_BITS[48:],
             (
@@ -368,13 +370,14 @@ class EnforceSourceTest(unittest.TestCase):
                 "players_los_cone",
                 "loot_los_cone",
                 "weapon_load",
+                "input_override_server",
             ),
         )
         self.assertEqual(SERVER_ARG_CONTRACT, SERVER_CONTRACT)
-        self.assertEqual(server_arg_contract_hash(), "359ffbbe4f75e398")
-        self.assertEqual(bridge_readiness.EXPECTED_SERVER_ARG_CONTRACT_HASH, "359ffbbe4f75e398")
+        self.assertEqual(server_arg_contract_hash(), "934a5eee9ea6ef82")
+        self.assertEqual(bridge_readiness.EXPECTED_SERVER_ARG_CONTRACT_HASH, "934a5eee9ea6ef82")
         self.assertIn(
-            'SERVER_ARG_CONTRACT_HASH = "359ffbbe4f75e398"',
+            'SERVER_ARG_CONTRACT_HASH = "934a5eee9ea6ef82"',
             SERVER_BRIDGE_PATH.read_text(encoding="utf-8"),
         )
         self.assertIsNone(_BRIDGE_COMMAND_TOOLS["client"][COMMAND])
@@ -408,7 +411,7 @@ class CompatibilityTest(unittest.TestCase):
         state = _state()
         status, body = state.record_poll(
             "server", VERSION, instance=INST_SERVER, source_pid=PID_SERVER,
-            cm="1.ffffffffffff", ach="359ffbbe4f75e398",
+            cm="1.ffffffffffff", ach="934a5eee9ea6ef82",
         )
         self.assertEqual(status, 200, body)
         _poll_client(state, without_pinned)

@@ -690,8 +690,8 @@ class HealGodmodeCensusTest(unittest.TestCase):
         for command in COMMANDS:
             with self.subTest(command=command):
                 self.assertNotIn(command, server.SERVER_ARG_CONTRACT)
-        self.assertEqual(server.EXPECTED_SERVER_ARG_CONTRACT_HASH, "359ffbbe4f75e398")
-        self.assertIn('protected const string SERVER_ARG_CONTRACT_HASH = "359ffbbe4f75e398";', self.bridge)
+        self.assertEqual(server.EXPECTED_SERVER_ARG_CONTRACT_HASH, "934a5eee9ea6ef82")
+        self.assertIn('protected const string SERVER_ARG_CONTRACT_HASH = "934a5eee9ea6ef82";', self.bridge)
         self.assertIn('const string MCP_BRIDGE_VERSION = "13";', _source(MESSAGES_PATH))
 
 

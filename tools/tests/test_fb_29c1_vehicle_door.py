@@ -364,9 +364,9 @@ class VehicleDoorCensusTest(unittest.TestCase):
     def test_the_arg_contract_hash_does_not_cover_the_command(self) -> None:
         # vehicle_door is not in the server arg contract, so the hash does not cover it.
         self.assertNotIn(COMMAND, server.SERVER_ARG_CONTRACT)
-        self.assertEqual(server.EXPECTED_SERVER_ARG_CONTRACT_HASH, "359ffbbe4f75e398")
+        self.assertEqual(server.EXPECTED_SERVER_ARG_CONTRACT_HASH, "934a5eee9ea6ef82")
         self.assertIn(
-            'SERVER_ARG_CONTRACT_HASH = "359ffbbe4f75e398"',
+            'SERVER_ARG_CONTRACT_HASH = "934a5eee9ea6ef82"',
             BRIDGE_PATH.read_text(encoding="utf-8"),
         )
 

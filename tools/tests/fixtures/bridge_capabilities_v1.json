@@ -20,6 +20,7 @@
       "hands_attach": null,
       "hands_take": null,
       "infected_drive": "npc_drive",
+      "input_override_server": null,
       "inventory_attach": null,
       "inventory_give": "inventory_give",
       "inventory_move": "inventory_move",
