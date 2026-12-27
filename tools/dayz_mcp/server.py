@@ -14950,6 +14950,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         "key). A click or hold that something else released first is "
         "aborted, with observed=released_by=.... "
         "kind=input drives a mod's UAInput actions; the view obeys it. "
+        "Set authority to the side where the mod reads the action. "
         "authority=client (default): click/hold/press take name or inputs, "
         "release takes neither (not_held); Client: UAInterface.SyncedOverride "
         "(DayZDiag 1.30; retail client: input_override_unavailable). "

@@ -260,7 +260,7 @@ class FlyOrFireFromASeatDocsTest(unittest.TestCase):
         for fragment in (
             '`authority="client"` (the default)',
             '`authority="server"`',
-            "which is what a mod",
+            "Use the side where the mod",
             "holds them only in `MCPHeldInput` on the server",
             'Only `phase="press"`',
             '`click` and `hold` are `bad_args`',
