@@ -2483,7 +2483,9 @@ class _ConnGenWorld:
         unknown = [name for name in members if name not in defaults]
         if unknown:
             raise AssertionError(f"OnTick uses members this model does not set: {unknown}")
-        quiet = SimpleNamespace(Tick=lambda *_a: None, MaintainFromTick=lambda *_a: None)
+        quiet = SimpleNamespace(
+            Tick=lambda *_a: None, MaintainFromTick=lambda *_a: None, IsHeld=lambda: False
+        )
         ns: dict[str, object] = {
             "_S": _LogString,
             "GetGame": lambda: self.games["client"],

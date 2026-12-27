@@ -909,15 +909,18 @@ class OverrideSourceContractTest(unittest.TestCase):
             self,
             on_tick,
             "overrideLive = MCPInputOverrideControl.HeldPlayer();",
-            "if (overrideLive && !overrideLive.GetIdentity())",
+            "if (overrideLive && (!overrideLive.GetIdentity() || overrideLive.IsPlayerDisconnected()))",
+            "overrideLive = null;",
             "MCPInputOverrideControl.MaintainFromTick(overrideLive);",
             "if (!m_Configured)",
         )
-        # The client still hands the local player to the same maintain.
+        # The client hands the local player to the same maintain, and asks the
+        # engine for it only while something is held.
         client_tick = _method_body(self.client, "void OnTick(float timeslice)")
         _in_order(
             self,
             client_tick,
+            "if (MCPInputOverrideControl.IsHeld() && GetGame())",
             "overrideLive = PlayerBase.Cast(GetGame().GetPlayer());",
             "MCPInputOverrideControl.MaintainFromTick(overrideLive);",
         )
