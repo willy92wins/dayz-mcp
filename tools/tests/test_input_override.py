@@ -90,9 +90,22 @@ NEW_METHODS = (
 ENGINE_SYMBOLS = (
     "SyncedOverride(",
     "SyncedRemoveOverride(",
-    "SyncedValue(",
-    "LocalValue(",
     "OverrideInputType",
+)
+# Readers of an override that read 0 even when the action works: gone from the
+# answer (fb-20261225-120009-4a2a) and from the control.
+DROPPED_READERS = (
+    "SyncedValue",
+    "LocalValue",
+    "LocalPress",
+    "LocalHold",
+    "LocalClick",
+    "LocalRelease",
+    "SyncedPress",
+    "SyncedHold",
+    "SyncedClick",
+    "SyncedRelease",
+    "SyncedDbl",
 )
 
 _COMMENT_OR_STRING = re.compile(r'"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*[\s\S]*?\*/')
@@ -223,9 +236,6 @@ def _answer(**overrides: object) -> dict[str, object]:
                 "name": "UAMyAction",
                 "input_id": 187,
                 "value": 1.0,
-                "synced": 1.0,
-                "synced_any_focus": 1.0,
-                "local_value": 0.0,
             }
         ],
     }
@@ -401,8 +411,12 @@ class OverrideSourceContractTest(unittest.TestCase):
                 self.assertTrue(positions, f"{symbol} never used")
                 for position in positions:
                     self.assertTrue(flags[position], f"{symbol} outside #ifdef INPUT_OVERRIDE")
-        for symbol in ("ForceEnable", "ForceDisable", "SyncedRemoveAllOverrides", ".Lock(", ".Unlock(", "LocalPress", "Supress"):
+        for symbol in ("ForceEnable", "ForceDisable", "SyncedRemoveAllOverrides", ".Lock(", ".Unlock(", "Supress"):
             with self.subTest(forbidden=symbol):
+                self.assertNotIn(symbol, self.code)
+        # The readers that stay 0 are not called and not answered any more.
+        for symbol in DROPPED_READERS:
+            with self.subTest(reader=symbol):
                 self.assertNotIn(symbol, self.code)
 
     def test_apply_and_remove_are_the_only_callers(self) -> None:
@@ -527,11 +541,17 @@ class OverrideSourceContractTest(unittest.TestCase):
     def test_readings_are_taken_while_the_override_is_held(self) -> None:
         take = _method_body(self.source, TAKE_READINGS)
         self.assertIn("if (!s_Held)", take)
-        self.assertIn("SyncedValue(reading.name, true)", take)
-        self.assertIn("SyncedValue(reading.name, false)", take)
-        self.assertIn("input.LocalValue()", take)
         self.assertIn("GetGame().IsAppActive()", take)
         self.assertIn("s_ReadingsGen = s_Gen;", take)
+        # The readers read 0 even when the action works: their calls and the
+        # locals only they used are gone.
+        self.assertIsNone(
+            re.search(
+                r"\b(iface|api|input|UAInputAPI|UAInput|SyncedValue|LocalValue)\b",
+                _without_comments(take),
+            )
+        )
+        self.assertNotIn("#ifdef INPUT_OVERRIDE", take)
         maintain = _method_body(self.source, MAINTAIN)
         # A press takes its readings while held; hold and click before the release.
         self.assertIn(
@@ -705,11 +725,12 @@ class OverrideSourceContractTest(unittest.TestCase):
                 ("string", "name"),
                 ("int", "input_id"),
                 ("float", "value"),
-                ("float", "synced"),
-                ("float", "synced_any_focus"),
-                ("float", "local_value"),
             ],
         )
+        for dropped in ("synced", "synced_any_focus", "local_value"):
+            with self.subTest(dropped=dropped):
+                self.assertNotIn(dropped, [name for _type, name in readings])
+                self.assertNotIn(dropped, MESSAGES_PATH.read_text(encoding="utf-8"))
         for member_type, _name in readings:
             self.assertIn(member_type, ("string", "int", "float", "bool"))
         args = _class_members(messages, "MCPArgs")
@@ -1217,8 +1238,7 @@ class OverrideToolTest(unittest.IsolatedAsyncioTestCase):
         report = result[TOOL]
         self.assertEqual(report["window_active"], 1)
         self.assertEqual(report["inputs"][0]["name"], "UAMyAction")
-        for key in ("input_id", "value", "synced", "synced_any_focus", "local_value"):
-            self.assertIn(key, report["inputs"][0])
+        self.assertEqual(set(report["inputs"][0]), {"name", "input_id", "value"})
 
     async def test_the_refusal_names_the_action_that_failed(self) -> None:
         for code in ("input_unknown", "input_locked", "input_override_refused"):

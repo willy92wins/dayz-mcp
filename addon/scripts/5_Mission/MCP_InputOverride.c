@@ -271,15 +271,10 @@ class MCPInputOverrideControl
 	}
 
 	// One reading per held action, taken while the override is still applied:
-	// what the UAInput readers answer for each action and whether the game
-	// window was active. Whether an override moves any reader is not measured.
+	// the action as it was asked for and whether the game window was active.
 	static void TakeReadings()
 	{
-#ifdef INPUT_OVERRIDE
 		MCPInputOverrideReading reading;
-		UAInterface iface;
-		UAInputAPI api;
-		UAInput input;
 		int i;
 		if (!s_Held)
 		{
@@ -292,12 +287,6 @@ class MCPInputOverrideControl
 		{
 			s_ReadingsWindow = GetGame().IsAppActive();
 		}
-		iface = null;
-		if (s_Player)
-		{
-			iface = s_Player.GetInputInterface();
-		}
-		api = GetUApi();
 		i = 0;
 		while (i < s_Names.Count())
 		{
@@ -305,24 +294,9 @@ class MCPInputOverrideControl
 			reading.name = s_Names.Get(i);
 			reading.input_id = s_Ids.Get(i);
 			reading.value = s_Values.Get(i);
-			if (iface)
-			{
-				reading.synced = iface.SyncedValue(reading.name, true);
-				reading.synced_any_focus = iface.SyncedValue(reading.name, false);
-			}
-			input = null;
-			if (api)
-			{
-				input = api.GetInputByName(reading.name);
-			}
-			if (input)
-			{
-				reading.local_value = input.LocalValue();
-			}
 			s_Readings.Insert(reading);
 			i = i + 1;
 		}
-#endif
 	}
 
 	// Removes every held action from the interface of the player that holds

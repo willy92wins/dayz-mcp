@@ -1071,29 +1071,20 @@ class MCPInputTrigger
 };
 
 // One action of an input_override answer (fb-20261225-120009-4a2a). name and
-// input_id are the resolved UAInput; value is what the call asked for;
-// synced and synced_any_focus are UAInterface.SyncedValue(name) and
-// SyncedValue(name, false) (the default focus check, and none); local_value
-// is UAInput.LocalValue() (local alone is a reserved word in Enforce
-// Script). Whether an override reaches any of them is not measured. -1
-// marks an id or a reading not taken. Primitives only: no entity
-// reference.
+// input_id are the resolved UAInput; value is what the call asked for. -1
+// marks an id or a value not present. The UAInput readers stay 0 under an
+// override, so they are not answered: a mod asks MCPHeldInput.Get instead.
+// Primitives only: no entity reference.
 class MCPInputOverrideReading
 {
 	string name;
 	int input_id;
 	float value;
-	float synced;
-	float synced_any_focus;
-	float local_value;
 
 	void MCPInputOverrideReading()
 	{
 		input_id = -1;
 		value = -1.0;
-		synced = -1.0;
-		synced_any_focus = -1.0;
-		local_value = -1.0;
 	}
 };
 
