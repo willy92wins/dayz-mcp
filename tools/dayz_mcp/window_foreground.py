@@ -212,7 +212,11 @@ def bind_real_win32() -> Win32ForegroundFns:
 
     def input_idle_s() -> float:
         person = person_input_tick(last_input_tick())
-        return ((tick_count() - person) & _TICK_MASK) / 1000.0
+        elapsed_ms = (tick_count() - person) & _TICK_MASK
+        if elapsed_ms >= _TICK_HALF:
+            # A last input "in the future" is not a reading to trust.
+            return 0.0
+        return elapsed_ms / 1000.0
 
     def send_empty_mouse_input() -> bool:
         global _EMPTY_EVENT_WINDOWS
@@ -222,6 +226,10 @@ def bind_real_win32() -> Win32ForegroundFns:
             latest = last_input_tick()
             person = person_input_tick(latest)
             before = tick_count()
+            # The person may have touched the PC since the caller's own read.
+            person_idle_ms = (before - person) & _TICK_MASK
+            if person_idle_ms < MIN_IDLE_FOR_EVENT_S * 1000 or person_idle_ms >= _TICK_HALF:
+                return False
             saved = _EMPTY_EVENT_WINDOWS
             # Only the window holding the tick Windows last gave can be read
             # again: the new event replaces it or, if Windows discards the
@@ -239,7 +247,12 @@ def bind_real_win32() -> Win32ForegroundFns:
             if not sent:
                 _EMPTY_EVENT_WINDOWS = saved
                 return False
-            _EMPTY_EVENT_WINDOWS = ((before, tick_count(), person), *kept)
+            try:
+                after = tick_count()
+            except Exception:
+                # The event went out: close the window on a safe tick anyway.
+                after = before
+            _EMPTY_EVENT_WINDOWS = ((before, after, person), *kept)
             return True
 
     return Win32ForegroundFns(
