@@ -1292,26 +1292,45 @@ class OverrideToolTest(unittest.IsolatedAsyncioTestCase):
         description = await self._description()
         for fragment in (
             "kind=input drives a mod's UAInput actions",
-            "player.GetInputInterface().SyncedOverride",
+            "the view obeys it",
+            "Client: UAInterface.SyncedOverride",
             "DayZDiag 1.30",
             "retail client",
             "input_override_unavailable",
+            "A mod reads only via MCPHeldInput.Get",
+            "DAYZ_MCP_HELD_INPUT",
+            "VEHICLE_TESTING.md",
             "input_override_refused",
             "observed=name=",
             "inputs",
             "window_active",
-            "synced_any_focus",
-            "local_value",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, description)
-        self.assertNotIn("input_not_drivable", description)
-        self.assertNotIn("input_denied", description)
-        self.assertNotIn("no_local_setter", description)
-        # Never claims what nobody measured.
-        for claim in ("LocalValue rises", "the override sets LocalValue", "reaches UAInput.Local"):
-            with self.subTest(claim=claim):
-                self.assertNotIn(claim, description)
+        for gone in (
+            "input_not_drivable",
+            "input_denied",
+            "no_local_setter",
+            "synced_any_focus",
+            "local_value",
+            "LocalValue",
+            "unmeasured",
+            "not measured",
+        ):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, description)
+
+    async def test_the_seat_refusals_of_weapon_aim_and_player_look_at_name_this_route(self) -> None:
+        tools = {tool.name: tool for tool in await self.app.list_tools()}
+        for name in ("weapon_aim", "player_look_at"):
+            with self.subTest(tool=name):
+                description = tools[name].description or ""
+                self.assertIn(
+                    "from a seat the view turns with input_trigger(kind=\"input\") and "
+                    "UAAimLeft, UAAimRight, UAAimUp or UAAimDown.",
+                    description,
+                )
+                self.assertNotIn("drives a mod's own action", description)
 
 
 if __name__ == "__main__":

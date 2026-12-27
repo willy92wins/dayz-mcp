@@ -1,21 +1,25 @@
 //! input_override (fb-20261225-120009-4a2a, fb-20261130-144941-5f39): the
-//! UAInput actions this bridge holds at given values, so a mod's inputs.xml
-//! action reads them through player.GetInputInterface().SyncedValue(name).
-//! An override lives in the interface of the player it was applied to and is
-//! removed by name. ApplyOne and RemoveOne are the only callers of the
-//! engine override calls (UAInterface.SyncedOverride and
-//! SyncedRemoveOverride, 3_game/inputapi/uainput.c under INPUT_OVERRIDE) and
-//! TakeReadings the only caller of the readers (UAInterface.SyncedValue,
-//! UAInput.LocalValue); every use of them is inside #ifdef INPUT_OVERRIDE,
-//! because only DayZDiag 1.30 compiles that block. OverrideInputType.HOLD is
-//! what the game's own bots pass for analog and button actions
-//! (4_world/systems/bot/bot_attack.c:21,45,101). NOT measured: whether an
-//! override reaches UAInput.LocalValue, whether it passes SyncedValue's focus
-//! check, and which override type SyncedPress or SyncedClick read. Nothing
-//! stays held without a scheduled release: the phase (click, hold), the
-//! press TTL, restore, death or a change of the local player, shutdown and
-//! the lease close census, all of them through ReleaseAll. Maintained from
-//! MCPClientBridge.OnTick on the MCPInputTriggerControl pattern.
+//! UAInput actions this bridge holds at given values. On the client the
+//! engine's own view actions obey the override: UAAimLeft, UAAimRight,
+//! UAAimUp and UAAimDown turn the first-person view, on foot and seated,
+//! about 182 degrees per second per 1.0 and up to the seat's view limit;
+//! UAMoveForward and UAGetOver do not obey. A mod sees nothing of it: its
+//! SyncedValue, SyncedPress, SyncedHold, SyncedClick, SyncedRelease,
+//! SyncedDbl and UAInput.Local* readers stay 0 on the client and on the
+//! server, so it asks MCPHeldInput.Get (MCP_HeldInput.c), whose table Apply
+//! fills and ReleaseAll clears. On the dedicated server SyncedOverride
+//! answers false. An override lives in the interface of the player it was
+//! applied to and is removed by name. ApplyOne and RemoveOne are the only
+//! callers of the engine override calls (UAInterface.SyncedOverride and
+//! SyncedRemoveOverride, 3_game/inputapi/uainput.c under INPUT_OVERRIDE);
+//! every use of them is inside #ifdef INPUT_OVERRIDE, because only DayZDiag
+//! 1.30 compiles that block. OverrideInputType.HOLD is what the game's own
+//! bots pass for analog and button actions
+//! (4_world/systems/bot/bot_attack.c:21,45,101). Nothing stays held without a
+//! scheduled release: the phase (click, hold), the press TTL, restore, death
+//! or a change of the local player, shutdown and the lease close census, all
+//! of them through ReleaseAll. Maintained from MCPClientBridge.OnTick on the
+//! MCPInputTriggerControl pattern.
 class MCPInputOverrideControl
 {
 	// Counts MaintainFromTick calls, one per bridge OnTick.

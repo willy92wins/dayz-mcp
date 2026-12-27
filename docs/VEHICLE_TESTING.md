@@ -390,33 +390,68 @@ re-measured: the code citations are the 1.30.164289 vanilla scripts.
 ## Fly or fire from a seat
 
 `weapon_aim` and `player_look_at` refuse a seated player (`player_in_vehicle`,
-`in_vehicle`). A mod that reads its own `inputs.xml` actions through
-`player.GetInputInterface().SyncedValue("UAMyAction")` can still be driven
-from the seat with `input_trigger(kind="input")`, which holds the actions with
-`UAInterface.SyncedOverride`. It requires DayZDiag 1.30 (the retail client and
-`DayZServer_x64.exe` do not compile `INPUT_OVERRIDE`; the answer there is
-`input_override_unavailable`) and a PBO that announces `input_override`.
+`in_vehicle`). From a seat `input_trigger(kind="input")` holds a UAInput action
+at a value with `UAInterface.SyncedOverride`. It requires DayZDiag 1.30 (the
+retail client and `DayZServer_x64.exe` do not compile `INPUT_OVERRIDE`; the
+answer there is `input_override_unavailable`) and a PBO that announces
+`input_override`.
 
-- **Fly a mod aircraft.** Seat the player, then `input_trigger(kind="input",
-  phase="press", inputs={"UAMyCollectiveUp": 1.0, "UAMyCyclicForward": 0.3},
-  ttl_s=5)` and repeat the `press` with new values to move the stick (a press
-  while a press is held releases the actions the new map drops, gives the rest
-  the new value and restarts `ttl_s`). End with `input_trigger(kind="input",
-  phase="release")`; `restore_gameplay`, a player change or death, shutdown
-  and the lease close also release them, and `ttl_s` releases them on its own.
-- **Fire a mod's action from a passenger seat.** `input_trigger(kind="input",
-  name="UAAimRight")` (value 1.0) or `inputs={"UAMyFire": 1.0}` with
-  `phase="press"`, `camera_get` before and after to see the view turn, then
-  `phase="release"`. `input_trigger(kind="input", inputs={"UAMyFire": 1.0},
-  phase="click")` holds it until the client's `CommandHandler` has run a full
-  tick after the press.
+### Turn the view
 
-Each answer's `inputs` carries, per action, `value` (what was asked), `synced`
-(`SyncedValue(name)`), `synced_any_focus` (`SyncedValue(name, false)`) and
-`local_value` (`UAInput.LocalValue()`), plus `window_active`
-(`GetGame().IsAppActive()`). Not measured, as of this change: whether an
-override reaches `UAInput.Local*`, whether it passes the focus check, and
-which override type `SyncedPress`/`SyncedClick` read.
+The game's own view actions obey the override on the client, in first person,
+on foot and seated (driver or passenger of a `CivilianSedan`).
+`input_trigger(kind="input", phase="hold", inputs={"UAAimRight": 0.5},
+hold_s=1)` turns the view about 91 degrees in that second and stops at the
+seat's view limit. `UAAimLeft` turns the other way, `UAAimUp` and `UAAimDown`
+tilt up and down. On DayZDiag 1.30.164484 `UAAimRight` at 0.1, 0.5, 1.0 and 2.0
+turned the camera at 18, 91, 183 and 365 degrees per second, so about 182
+degrees per second per 1.0 on both axes; `UAAimUp` and `UAAimDown` at 0.3 gave
+55, and nothing stays after the release. This is the route when `weapon_aim`
+and `player_look_at` refuse a seated player: check `camera_get` before and
+after. `UAMoveForward` and `UAGetOver` do not obey, the player neither walks
+nor jumps; to move on foot there is `player_move`.
+
+### Drive a mod's own actions
+
+The engine does not show the override to the mod that owns the action: its
+`SyncedValue` (with and without the focus check), `SyncedPress`, `SyncedHold`,
+`SyncedClick`, `SyncedRelease`, `SyncedDbl` and `UAInput.Local*` readers stay
+at 0 on the client and on the server, with any of the five `OverrideInputType`
+values; a mod helicopter that read `SyncedValue` did not move. The mod has to
+ask, and the one it can ask on both sides is this addon:
+
+```c
+static float ReadAction(Man player, string action)
+{
+#ifdef DAYZ_MCP_HELD_INPUT
+    float held;
+    if (MCPHeldInput.Get(player, action, held))
+        return held;
+#endif
+    return player.GetInputInterface().SyncedValue(action);
+}
+```
+
+The mod calls it in place of reading the key directly, and without this addon
+loaded `DAYZ_MCP_HELD_INPUT` (a `defines[]` entry of the addon's `config.cpp`)
+is undefined and the mod stays as it was. Then **fly a mod aircraft**: seat the
+player, then `input_trigger(kind="input", phase="press",
+inputs={"UAMyCollectiveUp": 1.0, "UAMyCyclicForward": 0.3}, ttl_s=5)` and
+repeat the `press` with new values to move the stick (a press while a press is
+held releases the actions the new map drops, gives the rest the new value and
+restarts `ttl_s`). End with `input_trigger(kind="input", phase="release")`;
+`restore_gameplay`, a player change or death, shutdown and the lease close also
+release them, and `ttl_s` releases them on its own. To **fire a mod's action
+from a passenger seat**, `input_trigger(kind="input", name="UAMyFire")` or
+`inputs={"UAMyFire": 1.0}` with `phase="press"`, `camera_get` before and after
+to see the view turn, then `phase="release"`; `phase="click"` holds it until
+the client's `CommandHandler` has run a full tick after the press.
+
+### What the answer carries
+
+Each entry of `inputs` is `name`, `input_id` and `value` (what was asked),
+plus `window_active` (`GetGame().IsAppActive()`), read while the override is
+still held.
 
 ## Session shape
 

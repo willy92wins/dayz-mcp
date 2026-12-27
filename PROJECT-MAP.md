@@ -52,6 +52,7 @@ Censo de `scripts/**/*.c`; no se atraviesan ni se cuentan reparse points (inclui
 - `scripts/4_World/MCP_CarScript.c` - 20 KB
 - `scripts/4_World/MCP_DiagPlugins.c` - 3 KB
 - `scripts/4_World/MCP_Emote.c` - 2 KB
+- `scripts/4_World/MCP_HeldInput.c` - 1 KB
 - `scripts/4_World/MCP_InventoryMove.c` - 7 KB
 - `scripts/4_World/MCP_LookAt.c` - 34 KB
 - `scripts/4_World/MCP_PlayerCare.c` - 15 KB
