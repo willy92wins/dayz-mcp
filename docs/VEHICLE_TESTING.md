@@ -391,7 +391,10 @@ re-measured: the code citations are the 1.30.164289 vanilla scripts.
 
 `weapon_aim` and `player_look_at` refuse a seated player (`player_in_vehicle`,
 `in_vehicle`). `input_trigger(kind="input")` drives UAInput actions from a
-seat; `authority` picks the side that holds them.
+seat; `authority` picks the side that holds them. Use the side where the mod
+reads the action, which is not always the one that moves the vehicle: a mod
+whose vehicle the server simulates can read the keys on the pilot's client and
+send them to the server itself.
 
 - `authority="client"` (the default) holds them on the client with
   `UAInterface.SyncedOverride`, so the game's own view actions obey it, and
@@ -399,8 +402,8 @@ seat; `authority` picks the side that holds them.
   `DayZServer_x64.exe` do not compile `INPUT_OVERRIDE`; the answer there is
   `input_override_unavailable`) and a PBO that announces `input_override`.
 - `authority="server"` holds them only in `MCPHeldInput` on the server, for
-  the player `uid` names (empty is the first player), which is what a mod
-  vehicle that the server simulates reads. There is no engine call, so it also
+  the player `uid` names (empty is the first player), for a mod that reads
+  them there. There is no engine call, so it also
   works on `DayZServer_x64.exe` and never answers `input_override_unavailable`
   or `input_override_refused`. Only `phase="press"` (with `ttl_s`, same bounds
   as the client's) and `phase="release"`; `click` and `hold` are `bad_args`.
@@ -459,8 +462,8 @@ held releases the actions the new map drops, gives the rest the new value and
 restarts `ttl_s`). End with `input_trigger(kind="input", phase="release")`;
 `restore_gameplay`, a player change or death, shutdown and the lease close also
 release them, and `ttl_s` releases them on its own. The same call with
-`authority="server"` is the server half, for a mod vehicle the server
-simulates: `input_trigger(kind="input", authority="server", phase="press",
+`authority="server"` is the server half, for a mod that reads its actions
+there: `input_trigger(kind="input", authority="server", phase="press",
 inputs={"UAMyCollectiveUp": 1.0, "UAMyCyclicForward": 0.3}, ttl_s=5)` fills
 only `MCPHeldInput` for that player (`uid`, empty for the first), with no
 engine override and no `SyncedOverride` call, and answers in the same tick
@@ -470,11 +473,16 @@ death, the player leaving (`GetIdentity()` null), another press that drops an
 action or targets another player, the server's lease close and shutdown also
 release it, and `restore_gameplay` is not sent to the server.
 
-LFHeli's OH-1 was flown this way on DayZDiag 1.30.164484, in a test where the
-mod's reads went through the function above: it took off, kept its height,
-moved forward, turned, stopped and landed whole. Between readings of the height
-(`telemetry_read(mode="object_at", ...)`, about twice a second) the collective
-was pressed up or down for 0.1 to 0.8 seconds (`ttl_s`), never held.
+LFHeli's OH-1 was flown with `authority="server"` on DayZDiag 1.30.164484, in
+a test where the mod's reads went through the function above: it took off, kept
+its height, moved forward, turned, stopped and landed whole. Between readings
+of the height (`telemetry_read(mode="object_at", ...)`, about twice a second)
+the collective was pressed up or down for 0.1 to 0.8 seconds (`ttl_s`), never
+held. The helicopter's settings had `VerticalForceMode` and `AttitudeForceMode`
+at 0, and with both at 0 LFHeli reads its axes on the server. With either at 1,
+which most of its helicopters ship with since 2026-12-26, the pilot's client
+reads them and sends them to the server: hold them on the client, with no
+`authority`. That case was read in its code, not flown.
 
 To **fire from a gunner's seat**, aim with the view actions above and hold the
 mod's trigger: `input_trigger(kind="input", name="UAMyFire", phase="hold",
