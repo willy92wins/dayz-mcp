@@ -63,6 +63,9 @@ class MCPWeaponControl
 	static const float AIM_CHANGE_ABS_MAX = 3.141593;
 
 	static int s_SimTick;
+	// CommandHandler ticks of the local player, with or without a weapon
+	// action in flight. MCPInputOverrideControl times its click on this one.
+	static int s_HandlerTick;
 	// Lease-close weapon floor: every raise/fire request id the client wrote.
 	static int s_CloseRequestId;
 	static bool s_AwaitTick;
@@ -121,6 +124,16 @@ class MCPWeaponControl
 	static int SimTick()
 	{
 		return s_SimTick;
+	}
+
+	static int HandlerTick()
+	{
+		return s_HandlerTick;
+	}
+
+	static void CountHandlerTick()
+	{
+		s_HandlerTick = s_HandlerTick + 1;
 	}
 
 	static float RaiseDeadlineS()
@@ -1735,6 +1748,7 @@ modded class PlayerBase
 			live = PlayerBase.Cast(GetGame().GetPlayer());
 			if (this == live)
 			{
+				MCPWeaponControl.CountHandlerTick();
 				MCPLookAtControl.OnCommandHandler(live, pDt);
 			}
 		}

@@ -79,7 +79,7 @@ CENSUS_FIXTURE = (
 )
 TRACE_ID = "0123456789abcdef0123456789abcdef"
 PREVIOUS_ACH = "3b800b7c7ee0674c"
-NEW_ACH = "359ffbbe4f75e398"
+NEW_ACH = "934a5eee9ea6ef82"
 WIRE_KEYS = {"mode", "trace_id", "cursor", "limit", "sample_hz", "max_samples", "uids"}
 
 PREVIOUS_49_SERVER_BITS: tuple[str, ...] = (
@@ -581,17 +581,24 @@ class CensusAndContractHashTest(unittest.TestCase):
         )
 
         # Bit table append-only: prior 49 bits unchanged, bit 49 is
-        # players_kinematics, then players_los_cone, loot_los_cone and
-        # weapon_load (#547).
+        # players_kinematics, then players_los_cone, loot_los_cone,
+        # weapon_load (#547) and input_override_server
+        # (fb-20261225-120009-4a2a).
         self.assertEqual(SERVER_CAPABILITY_BITS[:49], PREVIOUS_49_SERVER_BITS)
         self.assertEqual(
             SERVER_CAPABILITY_BITS[49:],
-            (COMMAND, "players_los_cone", "loot_los_cone", "weapon_load"),
+            (
+                COMMAND,
+                "players_los_cone",
+                "loot_los_cone",
+                "weapon_load",
+                "input_override_server",
+            ),
         )
 
         mask_matches = re.findall(r'SERVER_CAPABILITIES_MASK\s*=\s*"([^"]+)"', server_src)
-        self.assertEqual(mask_matches, ["1.1fffffffffffff"])
-        self.assertEqual(encode_capability_mask("server", census), "1.1fffffffffffff")
+        self.assertEqual(mask_matches, ["1.3fffffffffffff"])
+        self.assertEqual(encode_capability_mask("server", census), "1.3fffffffffffff")
         decoded, reason = parse_capability_mask("server", mask_matches[0])
         self.assertEqual(reason, "ok")
         self.assertEqual(set(decoded or ()), set(census))

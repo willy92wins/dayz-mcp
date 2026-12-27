@@ -61,6 +61,9 @@ class MCPBridge : Managed
 	// holds is level 1). Mirrors MAX_ITEMS and MAX_DEPTH in tools/dayz_mcp/loadout.py.
 	protected const int LOADOUT_MAX_ITEMS = 64;
 	protected const int LOADOUT_MAX_DEPTH = 4;
+	// Printable UAInput action name, codes 32..126, 1..128 characters. Same
+	// rule as MCPClientBridge.INPUT_NAME_MAX and loopback.INPUT_NAME_MAX_CHARS.
+	protected const int INPUT_NAME_MAX = 128;
 	// server_perf window_s bounds in seconds, and nav_path_query's snap_radius
 	// and players_visibility's radius caps in metres. Mirrored by server.py and
 	// loopback.py; a test pins the values in all three and the comparisons here.
@@ -118,19 +121,19 @@ class MCPBridge : Managed
 	// sent on the poll: the poll sends SERVER_CAPABILITIES_MASK instead.
 	// Short literals joined by + (the vanilla form for a const string built from
 	// pieces); the longest single literal in the vanilla scripts is about 240 chars.
-	protected const string SERVER_CAPABILITIES = "action_cursor_ids,bot_start,bot_stop,entities_query,exec_enforce,hands_attach,hands_take,infected_drive,inventory_attach,inventory_give,inventory_move," + "lease_close,loadout_apply,loadout_clear,loadout_get,loot_los_cone,nav_path_query,notify_players,object_anim,object_delete,object_doors,object_inspect," + "object_resolve,object_set_health,player_godmode,player_heal,player_kill,player_set_stance,player_teleport," + "players_kinematics,players_los_cone,players_visibility,query_all_players,query_get_in_condition,query_player_state," + "scene_clear,scene_entities,scene_raycast,server_perf,surface_query,survivor_drive,survivor_drive_release," + "telemetry_read,vehicle_door,vehicle_enter,vehicle_prepare_fixture,weapon_load,weapon_state,world_spawn," + "world_spawn_batch,world_time_get,world_time_set,world_weather_set";
+	protected const string SERVER_CAPABILITIES = "action_cursor_ids,bot_start,bot_stop,entities_query,exec_enforce,hands_attach,hands_take,infected_drive,input_override_server,inventory_attach,inventory_give,inventory_move," + "lease_close,loadout_apply,loadout_clear,loadout_get,loot_los_cone,nav_path_query,notify_players,object_anim,object_delete,object_doors,object_inspect," + "object_resolve,object_set_health,player_godmode,player_heal,player_kill,player_set_stance,player_teleport," + "players_kinematics,players_los_cone,players_visibility,query_all_players,query_get_in_condition,query_player_state," + "scene_clear,scene_entities,scene_raycast,server_perf,surface_query,survivor_drive,survivor_drive_release," + "telemetry_read,vehicle_door,vehicle_enter,vehicle_prepare_fixture,weapon_load,weapon_state,world_spawn," + "world_spawn_batch,world_time_get,world_time_set,world_weather_set";
 	// Compact announcement sent on every poll as cm=<epoch>.<hex>: the census
 	// above as a bitmask. Bit order is bridge_readiness.SERVER_CAPABILITY_BITS
 	// in tools/dayz_mcp/bridge_readiness.py (append only, never reorder);
 	// bit i set means the census name at index i is dispatched. Precomputed:
 	// no runtime code computes it, and the tests tie it bit for bit to
 	// SERVER_CAPABILITIES and to Dispatch().
-	protected const string SERVER_CAPABILITIES_MASK = "1.1fffffffffffff";
+	protected const string SERVER_CAPABILITIES_MASK = "1.3fffffffffffff";
 	// Arg-contract hash (fb-20260924-235528-0878). 16-hex sha256 prefix of the
 	// canonical server arg contract; must equal EXPECTED_SERVER_ARG_CONTRACT_HASH
 	// in tools/dayz_mcp/server.py. Announced as poll ach= so a stale PBO that
 	// still lists the same command names fails the version/capability gate.
-	protected const string SERVER_ARG_CONTRACT_HASH = "359ffbbe4f75e398";
+	protected const string SERVER_ARG_CONTRACT_HASH = "934a5eee9ea6ef82";
 
 	// Extension hooks (expansion-ai-adapter plan 2.1): no Expansion types and
 	// no ifdef here, so the base PBO compiles and polls byte-identically
@@ -317,12 +320,24 @@ class MCPBridge : Managed
 
 	void OnTick(float timeslice)
 	{
+		PlayerBase overrideLive;
 		m_Tick = m_Tick + 1;
 		m_ElapsedS = m_ElapsedS + timeslice;
 		m_SincePollS = m_SincePollS + timeslice;
 		MCPBotControl.Tick(this, m_ElapsedS);
 		MCPSurvivorDrive.Tick(this);
 		MCPInfectedDrive.Tick();
+		// Releases the input_override_server actions on their TTL, the death
+		// or the departure of the player that holds them, before the config
+		// check, so a bridge that loses its config lets go too. The holder
+		// keeps them while it still has an identity and is not logging out;
+		// null releases.
+		overrideLive = MCPInputOverrideControl.HeldPlayer();
+		if (overrideLive && (!overrideLive.GetIdentity() || overrideLive.IsPlayerDisconnected()))
+		{
+			overrideLive = null;
+		}
+		MCPInputOverrideControl.MaintainFromTick(overrideLive);
 
 		if (!m_Configured)
 		{
@@ -987,6 +1002,10 @@ class MCPBridge : Managed
 		else if (command.cmd == "weapon_load")
 		{
 			postNow = DispatchWeaponLoad(command, result);
+		}
+		else if (command.cmd == "input_override_server")
+		{
+			postNow = DispatchInputOverrideServer(command, result);
 		}
 		else if (command.cmd == "action_cursor_ids")
 		{
@@ -9806,6 +9825,259 @@ class MCPBridge : Managed
 		return null;
 	}
 
+	// Printable ASCII (codes 32..126), 1..INPUT_NAME_MAX. Same rule as
+	// MCPClientBridge.IsPrintableInputName; the ingress applies it too.
+	protected bool IsPrintableInputName(string value)
+	{
+		int length;
+		int i;
+		int code;
+		string character;
+		if (value == "")
+		{
+			return false;
+		}
+
+		length = value.Length();
+		if (length > INPUT_NAME_MAX)
+		{
+			return false;
+		}
+
+		i = 0;
+		while (i < length)
+		{
+			character = value.Substring(i, 1);
+			code = character.ToAscii();
+			if (code < 32 || code > 126)
+			{
+				return false;
+			}
+
+			i = i + 1;
+		}
+
+		return true;
+	}
+
+	// One inputs entry of a server answer or refusal: the action resolved by
+	// the caller and the value asked for it. bridge_errors publishes its
+	// name as observed=name=<action>.
+	protected void AddServerInputOverrideInput(MCPInputTrigger reply, string name, int inputId, float value)
+	{
+		MCPInputOverrideReading reading;
+		if (!reply)
+		{
+			return;
+		}
+
+		reading = new MCPInputOverrideReading();
+		reading.name = name;
+		reading.input_id = inputId;
+		reading.value = value;
+		reply.inputs.Insert(reading);
+	}
+
+	// input_override_server (fb-20261225-120009-4a2a): the server half of
+	// input_trigger(kind="input", authority="server"). A dedicated server
+	// keeps no engine override (SyncedOverride answers false there): the
+	// actions are only held in MCPHeldInput for the player ResolvePlayer
+	// names, so a mod vehicle simulated here reads them. Only press (with
+	// its TTL, same bounds as the client's) and release. Every name and
+	// value is checked and every name resolved before anything is held, and
+	// the answer is posted in the tick of the command. No engine call, so
+	// this path does not depend on INPUT_OVERRIDE and never answers
+	// input_override_unavailable or input_override_refused; IsLocked is the
+	// client UI lock and is not read here.
+	protected bool DispatchInputOverrideServer(MCPCommand command, MCPResult result)
+	{
+		MCPArgs args;
+		MCPInputTrigger reply;
+		PlayerBase player;
+		UAInputAPI api;
+		UAInput input;
+		string edge;
+		string name;
+		string playerError;
+		int count;
+		int i;
+		int resolvedId;
+		float dueS;
+		array<string> names;
+		array<float> values;
+		array<int> ids;
+		if (!command.args)
+		{
+			result.ok = false;
+			result.error = "bad_args";
+			return true;
+		}
+
+		args = command.args;
+		reply = new MCPInputTrigger();
+		reply.kind = "input";
+		reply.phase = args.trigger_edge;
+		reply.tick_time_s = GetGame().GetTickTime();
+		reply.window_active = false;
+		result.input_trigger = reply;
+		edge = args.trigger_edge;
+		if (edge != "press" && edge != "release")
+		{
+			result.ok = false;
+			result.error = "bad_args";
+			return true;
+		}
+
+		if (edge == "release")
+		{
+			player = ResolvePlayer(args, playerError);
+			if (playerError != "")
+			{
+				result.ok = false;
+				result.error = playerError;
+				return true;
+			}
+
+			return ReleaseInputOverrideServer(result, reply);
+		}
+
+		if (!IsFiniteFloat(args.hold_ttl_s) || args.hold_ttl_s <= 0.0 || args.hold_ttl_s > MCPInputTriggerControl.PRESS_MAX_TTL_S)
+		{
+			result.ok = false;
+			result.error = "bad_args";
+			return true;
+		}
+
+		names = args.input_names;
+		values = args.input_values;
+		if (!names || !values)
+		{
+			result.ok = false;
+			result.error = "bad_args";
+			return true;
+		}
+
+		count = names.Count();
+		if (count < 1 || values.Count() != count)
+		{
+			result.ok = false;
+			result.error = "bad_args";
+			return true;
+		}
+
+		i = 0;
+		while (i < count)
+		{
+			name = names.Get(i);
+			if (!IsPrintableInputName(name) || !IsFiniteFloat(values.Get(i)))
+			{
+				result.ok = false;
+				result.error = "bad_args";
+				return true;
+			}
+
+			i = i + 1;
+		}
+
+		if (MCPInputOverrideControl.HeldEdge() == "click" || MCPInputOverrideControl.HeldEdge() == "hold")
+		{
+			result.ok = false;
+			result.error = "input_trigger_busy";
+			return true;
+		}
+
+		api = GetUApi();
+		if (!api)
+		{
+			result.ok = false;
+			result.error = "input_api_unavailable";
+			return true;
+		}
+
+		ids = new array<int>();
+		i = 0;
+		while (i < count)
+		{
+			name = names.Get(i);
+			input = api.GetInputByName(name);
+			if (!input)
+			{
+				AddServerInputOverrideInput(reply, name, -1, values.Get(i));
+				result.ok = false;
+				result.error = "input_unknown";
+				return true;
+			}
+
+			resolvedId = input.ID();
+			if (resolvedId < 0)
+			{
+				AddServerInputOverrideInput(reply, name, resolvedId, values.Get(i));
+				result.ok = false;
+				result.error = "input_unknown";
+				return true;
+			}
+
+			ids.Insert(resolvedId);
+			i = i + 1;
+		}
+
+		player = ResolvePlayer(args, playerError);
+		if (playerError != "")
+		{
+			result.ok = false;
+			result.error = playerError;
+			return true;
+		}
+
+		dueS = reply.tick_time_s + args.hold_ttl_s;
+		MCPInputOverrideControl.Apply(player, edge, dueS, names, values, ids, false);
+		reply.press_tick = MCPInputOverrideControl.PressTick();
+		reply.release_due_s = dueS;
+		i = 0;
+		while (i < count)
+		{
+			AddServerInputOverrideInput(reply, names.Get(i), ids.Get(i), values.Get(i));
+			i = i + 1;
+		}
+
+		result.ok = true;
+		return true;
+	}
+
+	// release lets go of every action the server holds. A click or hold of
+	// the client owns its release: busy. With nothing held it is not_held,
+	// which carries the last release when there was one.
+	protected bool ReleaseInputOverrideServer(MCPResult result, MCPInputTrigger reply)
+	{
+		string heldEdge;
+		heldEdge = MCPInputOverrideControl.HeldEdge();
+		if (heldEdge == "click" || heldEdge == "hold")
+		{
+			result.ok = false;
+			result.error = "input_trigger_busy";
+			return true;
+		}
+
+		if (heldEdge == "press")
+		{
+			MCPInputOverrideControl.ReleaseAll("phase");
+			reply.released_by = MCPInputOverrideControl.ReleasedBy();
+			reply.release_tick = MCPInputOverrideControl.ReleaseTick();
+			result.ok = true;
+			return true;
+		}
+
+		if (MCPInputOverrideControl.HasLastRelease())
+		{
+			reply.released_by = MCPInputOverrideControl.ReleasedBy();
+			reply.release_tick = MCPInputOverrideControl.ReleaseTick();
+		}
+
+		result.ok = false;
+		result.error = "not_held";
+		return true;
+	}
+
 	protected PlayerBase ResolvePlayer(MCPArgs args, out string error)
 	{
 		error = "";
@@ -10921,6 +11193,7 @@ class MCPBridge : Managed
 		}
 		AddCloseEntry(census, "deletion_pending", DeletionPendingActive(), "deletion_pending");
 		AddCloseEntry(census, "samplers", MCPPlayersKinematics.IsActive(), "samplers");
+		AddCloseEntry(census, "input_override", MCPInputOverrideControl.IsHeld(), "input_override");
 		LeaseCloseExtensionCensus(census);
 		if (LeaseCloseCensusClean(census))
 		{
@@ -10992,6 +11265,7 @@ class MCPBridge : Managed
 		// must empty it, with the three overrides set to false on each entry.
 		MCPInfectedDrive.ShutdownAll();
 		MCPPlayersKinematics.Abort("lease_close");
+		MCPInputOverrideControl.ReleaseAll("restore");
 		// §2.7 step 2: release every recorded infected with the same three
 		// calls. The registry and the debt stay: the native lifetime cannot
 		// be read back, so this is unverified until the process exits.
@@ -11399,6 +11673,7 @@ class MCPBridge : Managed
 		MCPSurvivorDrive.ShutdownAll(this);
 		MCPInfectedDrive.ShutdownAll();
 		MCPPlayersKinematics.Abort("shutdown");
+		MCPInputOverrideControl.ReleaseAll("shutdown");
 		// A completed cached callback is no longer in m_CallbackRefs.
 		if (m_PollCallback)
 		{

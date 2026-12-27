@@ -267,9 +267,13 @@ class MCPArgs
 	ref array<string> sources;
 	// Optional player identity (GetPlainId). Empty = first human / broadcast.
 	string uid;
-	// input_describe, and input_trigger with trigger_kind input: UAInput name.
-	// Empty on every other command.
+	// input_describe: UAInput name. Empty on every other command.
 	string name;
+	// input_override (fb-20261225-120009-4a2a): the actions and the value of
+	// each, parallel arrays of the same length, at least one entry. Read by
+	// DispatchInputOverride only; refused there when absent, short or mismatched.
+	ref array<string> input_names;
+	ref array<float> input_values;
 	// action_use: ActionBase typename (Type().ToString()), e.g. LFPG_ActionOpenBTCAtm.
 	string action;
 	// action_use_target: hands or self. action_use: empty or world.
@@ -307,11 +311,11 @@ class MCPArgs
 	// weapon_aim. Absolute value capped at MCPWeaponControl.AIM_CHANGE_ABS_MAX.
 	float dx;
 	float dy;
-	// input_trigger (e1ae). trigger_kind is key or input, trigger_edge is click,
-	// hold, press or release, trigger_entry is game or mission (key only). dik
-	// (key) and name (input) are reused. hold_s travels only with the hold edge
-	// and hold_ttl_s only with the press edge; an absent key reads 0, which the
-	// bridge refuses (see the class comment).
+	// input_trigger (e1ae). trigger_kind is key, trigger_edge is click, hold,
+	// press or release and trigger_entry is game or mission. dik is the key
+	// code. hold_s travels only with the hold edge and hold_ttl_s only with
+	// the press edge; an absent key reads 0, which the bridge refuses (see the
+	// class comment). kind=input goes out on input_override instead.
 	string trigger_kind;
 	string trigger_edge;
 	string trigger_entry;
@@ -454,6 +458,8 @@ class MCPArgs
 		look_at = new array<float>();
 		want = new array<string>();
 		sources = new array<string>();
+		input_names = new array<string>();
+		input_values = new array<float>();
 		uids = new array<string>();
 		fields = new array<ref MCPDialogField>();
 		loadout_items = new array<ref MCPLoadoutItem>();
@@ -1023,15 +1029,18 @@ class MCPVehicleDoor
 	}
 };
 
-// input_trigger payload (e1ae part 2). kind, entry, phase and dik or name echo
-// the request. delivered_press and delivered_release say the bridge called
-// OnKeyPress and OnKeyRelease; the handlers return nothing, so neither says a
-// handler consumed the key. press_tick and release_tick count client bridge
-// OnTick calls; release_due_s (the scheduled release of a hold or press) and
-// tick_time_s (the dispatch) are client GetTickTime seconds. released_by is
-// phase, ttl, restore, player_changed or shutdown. menu_open is UIManager.GetMenu
-// at dispatch. kind input fills input_id, exists, locked, in_active_inputs and
-// reason and delivers nothing. -1 marks an unset dik, id, tick or time.
+// input_trigger (kind key) and input_override replies (e1ae part 2,
+// fb-20261225-120009-4a2a). For the key: kind, entry, phase and dik echo
+// the request; delivered_press and delivered_release say the bridge called
+// OnKeyPress and OnKeyRelease; the handlers return nothing, so neither says
+// a handler consumed the key. press_tick and release_tick count client
+// bridge OnTick calls; release_due_s (the scheduled release of a hold or
+// press) and tick_time_s (the dispatch) are client GetTickTime seconds.
+// released_by is phase, ttl, restore, player_changed or shutdown. menu_open
+// is UIManager.GetMenu at dispatch. For an input override: kind is input,
+// entry stays empty, inputs holds one reading per action (see
+// MCPInputOverrideReading), and window_active is GetGame().IsAppActive when
+// the readings were taken. -1 marks an unset dik, id, tick or time.
 // Primitives only: no entity reference.
 class MCPInputTrigger
 {
@@ -1039,8 +1048,6 @@ class MCPInputTrigger
 	string entry;
 	string phase;
 	int dik;
-	string name;
-	int input_id;
 	bool delivered_press;
 	bool delivered_release;
 	int press_tick;
@@ -1049,19 +1056,35 @@ class MCPInputTrigger
 	float tick_time_s;
 	string released_by;
 	bool menu_open;
-	bool exists;
-	bool locked;
-	bool in_active_inputs;
-	string reason;
+	bool window_active;
+	ref array<ref MCPInputOverrideReading> inputs;
 
 	void MCPInputTrigger()
 	{
 		dik = -1;
-		input_id = -1;
 		press_tick = -1;
 		release_tick = -1;
 		release_due_s = -1.0;
 		tick_time_s = -1.0;
+		inputs = new array<ref MCPInputOverrideReading>();
+	}
+};
+
+// One action of an input_override answer (fb-20261225-120009-4a2a). name and
+// input_id are the resolved UAInput; value is what the call asked for. -1
+// marks an id or a value not present. The UAInput readers stay 0 under an
+// override, so they are not answered: a mod asks MCPHeldInput.Get instead.
+// Primitives only: no entity reference.
+class MCPInputOverrideReading
+{
+	string name;
+	int input_id;
+	float value;
+
+	void MCPInputOverrideReading()
+	{
+		input_id = -1;
+		value = -1.0;
 	}
 };
 

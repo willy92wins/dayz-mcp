@@ -234,21 +234,49 @@ def _input_trigger_seconds(field: str, value: object, maximum: float, when: str)
     return seconds
 
 
+def _input_override_inputs(inputs: object) -> tuple[list[str], list[float]]:
+    requirement = (
+        "be a non-empty object of printable ASCII action names (codes 32..126) "
+        "to finite numbers, not booleans"
+    )
+    error = _bad_args("inputs", inputs, requirement)
+    if not isinstance(inputs, dict) or not inputs:
+        raise ToolError(error)
+    names: list[str] = []
+    values: list[float] = []
+    for action, value in inputs.items():
+        if not is_printable_input_name(action):
+            raise ToolError(error)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ToolError(error)
+        names.append(action)
+        values.append(_finite_float(value, error))
+    return names, values
+
+
 def _input_trigger_request(
     kind: object,
     dik: object,
     name: object,
+    inputs: object,
     entry: object,
     phase: object,
     hold_s: object,
     ttl_s: object,
     timeout_s: object,
-) -> tuple[dict[str, Any], float]:
-    """The input_trigger wire args and wait budget, or ToolError bad_args.
+    authority: object = "client",
+    uid: object = "",
+) -> tuple[str, dict[str, Any], float]:
+    """The bridge command, wire args and wait budget, or ToolError bad_args.
 
-    Each kind and phase sends exactly the keys of its ingress variant
-    (loopback._input_trigger_variant). No number travels without its phase,
-    so an absent key never reaches Enforce as 0 (fb-20260930-065425-8779).
+    kind=key sends input_trigger, with exactly the keys of its ingress variant
+    (loopback._input_trigger_variant) and only with authority=client. kind=input
+    with authority=client sends input_override, the client command that drives
+    UAInput actions; release names no action. kind=input with authority=server
+    sends input_override_server: only press (with ttl_s) and release, and uid
+    names the player the server holds them for (empty is the first human, as
+    ResolvePlayer resolves it). No number travels without its phase, so an
+    absent key never reaches Enforce as 0 (fb-20260930-065425-8779).
     """
     if kind not in ("key", "input"):
         raise ToolError(_bad_args("kind", kind, "be 'key' or 'input'"))
@@ -256,8 +284,20 @@ def _input_trigger_request(
         raise ToolError(
             _bad_args("phase", phase, "be 'click', 'hold', 'press' or 'release'")
         )
+    if authority not in ("client", "server"):
+        raise ToolError(_bad_args("authority", authority, "be 'client' or 'server'"))
+    if authority == "client":
+        if uid != "":
+            raise ToolError(
+                _bad_args("uid", uid, "be omitted or empty with authority='client'")
+            )
+    elif not isinstance(uid, str):
+        raise ToolError(_bad_args("uid", uid, "be a string"))
     args: dict[str, Any] = {"trigger_kind": kind, "trigger_edge": phase}
+    command = "input_trigger"
     if kind == "key":
+        if authority == "server":
+            raise ToolError(_bad_args("authority", authority, "be 'client' with kind='key'"))
         if (
             isinstance(dik, bool)
             or not isinstance(dik, int)
@@ -271,26 +311,65 @@ def _input_trigger_request(
             )
         if name is not None:
             raise ToolError(_bad_args("name", name, "be omitted with kind='key'"))
+        if inputs is not None:
+            raise ToolError(_bad_args("inputs", inputs, "be omitted with kind='key'"))
         chosen_entry = "game" if entry is None else entry
         if chosen_entry not in ("game", "mission"):
             raise ToolError(_bad_args("entry", entry, "be 'game' or 'mission'"))
         args["trigger_entry"] = chosen_entry
         args["dik"] = dik
     else:
-        if not is_printable_input_name(name):
-            raise ToolError(
-                _bad_args(
-                    "name",
-                    name,
-                    f"be 1..{INPUT_NAME_MAX_CHARS} printable ASCII characters "
-                    "(codes 32..126) with kind='input'",
-                )
-            )
         if dik is not None:
             raise ToolError(_bad_args("dik", dik, "be omitted with kind='input'"))
         if entry is not None:
             raise ToolError(_bad_args("entry", entry, "be omitted with kind='input'"))
-        args["name"] = name
+        if authority == "server":
+            if phase not in ("press", "release"):
+                raise ToolError(
+                    _bad_args(
+                        "phase",
+                        phase,
+                        "be 'press' or 'release' with authority='server' "
+                        "(a press with ttl_s holds the action; release lets it go)",
+                    )
+                )
+            command = "input_override_server"
+        else:
+            command = "input_override"
+        del args["trigger_kind"]
+        if phase == "release":
+            if name is not None:
+                raise ToolError(_bad_args("name", name, "be omitted with phase='release'"))
+            if inputs is not None:
+                raise ToolError(_bad_args("inputs", inputs, "be omitted with phase='release'"))
+        elif name is not None and inputs is not None:
+            raise ToolError(_bad_args("inputs", inputs, "be omitted when name is given"))
+        elif name is not None:
+            if not is_printable_input_name(name):
+                raise ToolError(
+                    _bad_args(
+                        "name",
+                        name,
+                        f"be 1..{INPUT_NAME_MAX_CHARS} printable ASCII characters "
+                        "(codes 32..126) with kind='input'",
+                    )
+                )
+            names, values = [name], [1.0]
+            args["input_names"] = names
+            args["input_values"] = values
+        elif inputs is not None:
+            names, values = _input_override_inputs(inputs)
+            args["input_names"] = names
+            args["input_values"] = values
+        else:
+            raise ToolError(
+                _bad_args(
+                    "name",
+                    name,
+                    "be a UAInput action name, or pass inputs, with kind='input' "
+                    "and phase other than 'release'",
+                )
+            )
     if phase == "hold":
         args["hold_s"] = _input_trigger_seconds(
             "hold_s", hold_s, INPUT_TRIGGER_HOLD_MAX_S, "phase='hold'"
@@ -303,10 +382,12 @@ def _input_trigger_request(
         )
     elif ttl_s is not None:
         raise ToolError(_bad_args("ttl_s", ttl_s, "be omitted unless phase is 'press'"))
+    if kind == "input" and authority == "server":
+        args["uid"] = uid
     timeout = _timeout(timeout_s)
     if phase == "hold":
         timeout = max(timeout, args["hold_s"] + INPUT_TRIGGER_HOLD_SLACK_S)
-    return args, timeout
+    return command, args, timeout
 
 
 def _optional_finite_float(

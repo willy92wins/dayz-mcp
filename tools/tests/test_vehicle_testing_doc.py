@@ -252,5 +252,39 @@ class VehicleReleaseNotGetOutDocsTest(unittest.TestCase):
             "the shared cleanup stops on an unconfirmed exit")
 
 
+class FlyOrFireFromASeatDocsTest(unittest.TestCase):
+    """The seat section names both sides and the server recipe."""
+
+    def test_the_section_names_both_sides_and_the_server_holds(self) -> None:
+        section = _section(_doc(), "## Fly or fire from a seat")
+        for fragment in (
+            '`authority="client"` (the default)',
+            '`authority="server"`',
+            "which is what a mod",
+            "holds them only in `MCPHeldInput` on the server",
+            'Only `phase="press"`',
+            '`click` and `hold` are `bad_args`',
+            "`window_active` false",
+            "one call per side",
+            "`restore_gameplay` is a client",
+            "never answers `input_override_unavailable`",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, section)
+
+    def test_the_server_recipe_is_press_then_release(self) -> None:
+        section = _section(_doc(), "## Fly or fire from a seat")
+        for fragment in (
+            'input_trigger(kind="input", authority="server", phase="press",',
+            'input_trigger(kind="input", authority="server", phase="release")',
+            "the player leaving (`GetIdentity()` null)",
+            "lease close and shutdown",
+            "with `window_active` false",
+            "`restore_gameplay` is not sent to the server",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, section)
+
+
 if __name__ == "__main__":
     unittest.main()

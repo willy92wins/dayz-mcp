@@ -13286,7 +13286,10 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "no unit), and aim_change_0, aim_change_1 and aim_change_2 are the "
             "three components of GetAimChange (the proto calls that vector "
             "radians and does not name the components). The bridge forces "
-            "DISABLED on both axes after that tick."
+            "DISABLED on both axes after that tick. A player in a vehicle is "
+            "refused player_in_vehicle; from a seat the view turns with "
+            "input_trigger(kind=\"input\") and UAAimLeft, UAAimRight, "
+            "UAAimUp or UAAimDown."
         )
     )
     async def weapon_aim(
@@ -14588,6 +14591,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "players_visibility's heading_deg and in_fov follow the look. A "
             "full input channel, or a previous look's release that cannot be "
             "sent yet, is input_busy and turns neither side. A "
+            "player in a vehicle is refused in_vehicle; from a seat the view "
+            "turns with input_trigger(kind=\"input\") and UAAimLeft, "
+            "UAAimRight, UAAimUp or UAAimDown. A "
             "look that does not converge answers its termination with "
             "observed=error_final_deg=, ticks= and pulses= as the bridge "
             "measured them."
@@ -14623,7 +14629,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "script_camera while camera_set's camera is mounted "
             "(restore_gameplay first) and busy while an exclusive client job "
             "runs, such as camera_set or player_look_at (a ui_dialog, "
-            "weapon_action, input_trigger, player_move, actor_emote, ui_menu, "
+            "weapon_action, input_trigger, input_override, player_move, "
+            "actor_emote, ui_menu, "
             "ui_map or dev_free_camera_set job does not count). "
             "After the settle the view is already set, and no_player answers "
             "when the player is gone by then, script_camera when camera_set's "
@@ -14906,8 +14913,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
 
     @app.tool(description=(
         f"{LEASE_TOOL_LINE} Deliver a DIK key code to the client's script key "
-        "handlers, or report why a named UAInput cannot be driven. No OS input "
-        "and no focus. kind=key sends dik (0..255, ESC is 1) through "
+        "handlers, or drive a mod's UAInput actions. No OS input "
+        "and no OS focus change. kind=key sends dik (0..255, ESC is 1) through "
         "entry=game (default), DayZGame.OnKeyPress/OnKeyRelease, the CGame key "
         "callbacks, which set the Ctrl and Alt flags, feed the keyboard handler "
         "a menu registered, then call the mission; or through "
@@ -14941,35 +14948,45 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         "added only when the most recent release this tool made was of that "
         "same entry and key (one release is remembered, not a history per "
         "key). A click or hold that something else released first is "
-        "aborted, with observed=released_by=.... kind=input resolves name "
-        f"(1..{INPUT_NAME_MAX_CHARS} printable ASCII) with GetInputByName and "
-        "never drives it: in DayZ 1.29 no script setter feeds UAInput.Local*, "
-        "so mods that poll UAInput (LocalPress, LocalValue and the like, "
-        "Community Framework input bindings included) cannot be driven by "
-        "this tool. It answers input_unknown (null, or ID() < 0), "
-        "input_locked (IsLocked), input_denied (UAWalkRunForced and "
-        "UATempRaiseWeapon, whose force vanilla manages) and otherwise always "
-        "input_not_drivable; reason=no_local_setter; observed=exists=1 "
-        "locked=0 in_active_inputs=0|1. Errors: bad_args, client_not_in_game, "
-        "no_mission, input_trigger_busy, not_held, would_request_exit, aborted, "
-        "input_api_unavailable, input_unknown, input_locked, input_denied, "
-        "input_not_drivable."
+        "aborted, with observed=released_by=.... "
+        "kind=input drives a mod's UAInput actions; the view obeys it. "
+        "authority=client (default): click/hold/press take name or inputs, "
+        "release takes neither (not_held); Client: UAInterface.SyncedOverride "
+        "(DayZDiag 1.30; retail client: input_override_unavailable). "
+        "authority=server (uid: '' first player): only press with ttl_s and "
+        "release; click and hold are bad_args. The server fills MCPHeldInput "
+        "only, no engine call, and answers in the same tick (window_active "
+        "false). A mod reads only via MCPHeldInput.Get (DAYZ_MCP_HELD_INPUT; "
+        "VEHICLE_TESTING.md). press stays held until release or ttl_s, and "
+        "also restore_gameplay, a death or change of the local player "
+        "(client), or a death, the player leaving, another press, the lease "
+        "close or shutdown (server); hold hold_s; click one tick; names: "
+        "input_unknown/input_locked (client); rollback: input_override_refused, "
+        "observed=name=<action>. Answer: inputs (name, input_id, value), "
+        "release_due_s, window_active. "
+        "Errors: bad_args, client_not_in_game, no_mission, input_trigger_busy, "
+        "not_held, would_request_exit, aborted, input_api_unavailable, "
+        "no_players, player_not_found."
     ))
     async def input_trigger(
         kind: InputTriggerKind,
         dik: StrictInt | None = None,
         name: StrictStr | None = None,
+        inputs: dict[str, StrictFloat] | None = None,
         entry: InputTriggerEntry | None = None,
         phase: InputTriggerPhase = "click",
         hold_s: StrictFloat | None = None,
         ttl_s: StrictFloat | None = None,
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
+        authority: StrictStr = "client",
+        uid: StrictStr = "",
     ) -> dict[str, Any]:
-        args, timeout = _input_trigger_request(
-            kind, dik, name, entry, phase, hold_s, ttl_s, timeout_s
+        command, args, timeout = _input_trigger_request(
+            kind, dik, name, inputs, entry, phase, hold_s, ttl_s, timeout_s, authority, uid
         )
+        peer = "server" if command == "input_override_server" else "client"
         async with runtime.tool_lock:
-            return await runtime.call_bridge("input_trigger", args, "client", timeout)
+            return await runtime.call_bridge(command, args, peer, timeout)
 
     @app.tool(description=(
         f"{LEASE_TOOL_LINE} Walk, jog or sprint the local on-foot player with no "

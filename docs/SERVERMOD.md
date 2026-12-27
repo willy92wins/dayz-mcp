@@ -92,7 +92,7 @@ server) and the lease, unless the row says otherwise.
 | `action_cursor` | `bridge_capability_missing` at once | A read, so no lease is asked; the bound client never announced the command. Nothing was sent. |
 | `action_use` with `hold=true` | `hold_not_supported` at once | Refused before the lease; the bound client never announced `action_hold`. Nothing was sent. |
 | `action_use` with `door_index`, `component_index`, `target="hands"` or `"self"` | `door_not_supported`, `component_not_supported` or `target_not_supported` at once | Refused before the lease; the bound client never announced that command. Nothing was sent. |
-| `actor_emote` (no `object_id`), `camera_path_play`, `camera_set` with focus fields, `dev_free_camera_set`, `hud_set`, `player_view_set`, `player_respawn` with `survivor_type`, `ui_menu_set` | `bridge_capability_missing` at once | The bound client never announced that command. Nothing was sent. |
+| `actor_emote` (no `object_id`), `camera_path_play`, `camera_set` with focus fields, `dev_free_camera_set`, `hud_set`, `input_trigger` with `kind="input"` (default `authority="client"`), `player_view_set`, `player_respawn` with `survivor_type`, `ui_menu_set` | `bridge_capability_missing` at once | The bound client never announced that command (`input_trigger` with `kind="input"` and `authority="client"` sends `input_override`; `authority="server"` sends the server verb `input_override_server`, which works without the client addon; `kind="key"` stays in the timeout row). Nothing was sent. |
 | `player_look_at` | No lease: bare `lease_required`. With a lease: `bridge_capability_missing`. No client binding: `broker_infrastructure_missing`, checked before the lease. | It checks the client's announcement itself instead of reaching the daemon, so `--require-version` does not change this answer. Nothing was sent. |
 | `camera_set`, `action_use` on the world, `anim_timeline`, `engine_set`, `input_trigger`, `player_move`, `player_respawn`, `player_trace`, `restore_gameplay`, `ui_click`, `ui_dialog`, `ui_focus`, `ui_reload_layout`, `ui_set_text`, `vehicle_control`, `vehicle_trace`, `weapon_aim`, `weapon_fire`, `weapon_raise`, `weapon_sights` | The call waits, then `timeout waiting for <command> id=<n>; client peer …` at its own `timeout_s`, or `stale_discarded` when about 30 s pass first. `ui_dialog` waits `timeout_s` + 10 s; `input_trigger(phase="hold")` and `player_move(phase="hold")` wait at least `hold_s` + 5 s. If the bound client process exits, the call is refused at once with `client_process_gone`. | The command sits in a queue that nobody collects. Nothing ran. Do not wait longer than the tool's timeout. |
 | `object_delete` | At once: `ok: false`, `error: "vehicle_seat_unverified"`, `deleted: 0`, the target echoed and a `hint` | No lease is asked: it cannot query the client about a seated player, so it deletes nothing, with `object_id` or `scene_id`. |
@@ -107,10 +107,12 @@ server) and the lease, unless the row says otherwise.
 With `--require-version`, once the lease is held, a client tool that changes
 something and reaches the daemon is refused with
 `game_not_ready:reason=client_not_polling` instead of the answer of its row:
-the eight tools of the `bridge_capability_missing` row (`actor_emote` without
+the nine tools of the `bridge_capability_missing` row (`actor_emote` without
 `object_id`, `camera_path_play`, `camera_set` with focus fields,
-`dev_free_camera_set`, `hud_set`, `player_view_set`, `player_respawn` with
-`survivor_type`, `ui_menu_set`), the tools of the timeout row and
+`dev_free_camera_set`, `hud_set`, `input_trigger` with `kind="input"` and the
+default `authority="client"`, `player_view_set`, `player_respawn` with
+`survivor_type`, `ui_menu_set`), the
+tools of the timeout row and
 `vehicle_enter` with `authority="client"`. The rows refused before a client
 command is queued keep their answer: the six reads, the lease refusal,
 `action_cursor`, the `action_use` refusals, `player_look_at` (still

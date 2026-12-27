@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `input_trigger(kind="input")` drives the actions of a mod's own `inputs.xml`, several at once and each at its value: `inputs={"UAMyCollectiveUp": 1.0, "UAMyCyclicForward": 0.3}`, or `name="UAX"` for one at 1.0 (fb-20261225-120009-4a2a, fb-20261130-144941-5f39). `press` holds them until `release` or `ttl_s`, and another `press` replaces them; `hold` holds `hold_s` and `click` one tick. A death, a change of character, `restore_gameplay`, the end of the lease and a shutdown let them go too. Every name is looked up before anything is held, and a refusal names the action. `input_not_drivable` and `input_denied` are gone.
+- With it the view of a seated player turns, where `weapon_aim` and `player_look_at` refuse: `UAAimLeft`, `UAAimRight`, `UAAimUp` and `UAAimDown` obey `UAInterface.SyncedOverride` on the client, on foot and in a vehicle, about 182 degrees per second per 1.0 (DayZDiag 1.30.164484; the retail client has no override and answers `input_override_unavailable`).
+- `input_trigger(kind="input", authority="server", uid=...)` holds the actions on the server, for a vehicle that the server simulates. Only `press` and `release`.
+- A mod reads what dayz-mcp holds with `MCPHeldInput.Get(player, action, value)`, on either side. DayZ does not show an override to the script that reads the action (`SyncedValue`, `SyncedPress` and `UAInput.Local*` stay at 0) and refuses it on the server, so the mod asks the addon before it reads the key, inside `#ifdef DAYZ_MCP_HELD_INPUT`; without the addon the mod compiles and works as before. `docs/VEHICLE_TESTING.md` has the function to copy.
+- The addon of 2.0 does not have any of this: `kind="input"` answers `bridge_capability_missing` with it on the client, and a server that still has it is refused with `arg_contract_mismatch`. `kind="key"` works as before.
+
 ### Fixed
 
 - A PC so short of memory that there is none for a worker's pipes no longer ends the session's server. 2.0 answers when the system refuses the process or its thread, but not the `MemoryError` that comes just before the process is created: a call after an idle retirement ended the server, and a `server_reload` was never answered. Now that call fails and the next one tries again, and the reload answers `worker_start_failed`.

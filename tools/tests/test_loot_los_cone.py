@@ -85,7 +85,7 @@ CENSUS_FIXTURE = (
     Path(__file__).resolve().parent / "fixtures" / "bridge_capabilities_v1.json"
 )
 PREVIOUS_ACH = "d8a199f4d30470f1"
-NEW_ACH = "359ffbbe4f75e398"
+NEW_ACH = "934a5eee9ea6ef82"
 WIRE_KEYS = {"uids", "radius", "half_yaw_deg"}
 
 PREVIOUS_51_SERVER_BITS: tuple[str, ...] = (
@@ -759,13 +759,16 @@ class CensusAndContractHashTest(unittest.TestCase):
         )
 
         # Bit table append-only: prior 51 bits unchanged, bit 51 is
-        # loot_los_cone and bit 52 is weapon_load (#547).
+        # loot_los_cone, bit 52 weapon_load (#547) and bit 53
+        # input_override_server (fb-20261225-120009-4a2a).
         self.assertEqual(SERVER_CAPABILITY_BITS[:51], PREVIOUS_51_SERVER_BITS)
-        self.assertEqual(SERVER_CAPABILITY_BITS[51:], (COMMAND, "weapon_load"))
+        self.assertEqual(
+            SERVER_CAPABILITY_BITS[51:], (COMMAND, "weapon_load", "input_override_server")
+        )
 
         mask_matches = re.findall(r'SERVER_CAPABILITIES_MASK\s*=\s*"([^"]+)"', server_src)
-        self.assertEqual(mask_matches, ["1.1fffffffffffff"])
-        self.assertEqual(encode_capability_mask("server", census), "1.1fffffffffffff")
+        self.assertEqual(mask_matches, ["1.3fffffffffffff"])
+        self.assertEqual(encode_capability_mask("server", census), "1.3fffffffffffff")
         decoded, reason = parse_capability_mask("server", mask_matches[0])
         self.assertEqual(reason, "ok")
         self.assertEqual(set(decoded or ()), set(census))

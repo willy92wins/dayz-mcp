@@ -243,7 +243,7 @@ seat-verification channel is needed to support live deletion safely.
    `condition_failed` (see "The exit reality"). Confirm the client exit via
    `vehicle_telemetry` (`seated=false`) before `object_delete` of the fixture.
    `vehicle_control(release=True)` only aborts the trace and clears drive-control state
-   (`MCPClientBridge.c:3519-3525`); it is not a get-out. Stop the ladder on a
+   (`MCPClientBridge.c:3729-3735`); it is not a get-out. Stop the ladder on a
    refused exit, `vehicle_seat_unverified`, `vehicle_client_seated` or
    `vehicle_eject_failed`, retaining the fixture id
    for retry. After a successful deletion verify continued client polling,
@@ -334,7 +334,7 @@ server replica is.
    the server side follows the client-owned car.
 7. Tear down as the client ladder does: confirm the client exit before
    `object_delete` of the registered fixture id. `vehicle_control(release=True)`
-   only clears trace/control (`MCPClientBridge.c:3519-3525`); server-visible
+   only clears trace/control (`MCPClientBridge.c:3729-3735`); server-visible
    occupants still go through the bridge's eject guard. Verify via telemetry
    (`seated=false`) and continued
    client polling, then `restore_gameplay` and the session release. Stop the
@@ -386,6 +386,107 @@ re-measured: the code citations are the 1.30.164289 vanilla scripts.
   tool's default radius was 100 m and the bridge refuses an `object_at` radius
   above 50 m (`TELEMETRY_OBJECT_AT_MAX_RADIUS`). The default is 50 now, and a
   larger radius is refused by the tool with the range in the message.
+
+## Fly or fire from a seat
+
+`weapon_aim` and `player_look_at` refuse a seated player (`player_in_vehicle`,
+`in_vehicle`). `input_trigger(kind="input")` drives UAInput actions from a
+seat; `authority` picks the side that holds them.
+
+- `authority="client"` (the default) holds them on the client with
+  `UAInterface.SyncedOverride`, so the game's own view actions obey it, and
+  fills `MCPHeldInput` there. It requires DayZDiag 1.30 (the retail client and
+  `DayZServer_x64.exe` do not compile `INPUT_OVERRIDE`; the answer there is
+  `input_override_unavailable`) and a PBO that announces `input_override`.
+- `authority="server"` holds them only in `MCPHeldInput` on the server, for
+  the player `uid` names (empty is the first player), which is what a mod
+  vehicle that the server simulates reads. There is no engine call, so it also
+  works on `DayZServer_x64.exe` and never answers `input_override_unavailable`
+  or `input_override_refused`. Only `phase="press"` (with `ttl_s`, same bounds
+  as the client's) and `phase="release"`; `click` and `hold` are `bad_args`.
+  It answers in the same tick with `window_active` false (`IsAppActive` is the
+  client's) and needs this addon on the server too: the server of an older
+  release is refused with `arg_contract_mismatch`.
+
+If the mod reads the action on both sides, make one call per side: each side
+holds its own table and releases it on its own. `restore_gameplay` is a client
+command and does not reach the server's hold; on the server let `phase="release"`
+or `ttl_s` end it.
+
+### Turn the view
+
+The game's own view actions obey the override on the client, in first person,
+on foot and seated (driver or passenger of a `CivilianSedan`).
+`input_trigger(kind="input", phase="hold", inputs={"UAAimRight": 0.5},
+hold_s=1)` turns the view about 91 degrees in that second and stops at the
+seat's view limit. `UAAimLeft` turns the other way, `UAAimUp` and `UAAimDown`
+tilt up and down. On DayZDiag 1.30.164484 `UAAimRight` at 0.1, 0.5, 1.0 and 2.0
+turned the camera at 18, 91, 183 and 365 degrees per second, so about 182
+degrees per second per 1.0 on both axes; `UAAimUp` and `UAAimDown` at 0.3 gave
+55, and nothing stays after the release. This is the route when `weapon_aim`
+and `player_look_at` refuse a seated player: check `camera_get` before and
+after. `UAMoveForward` and `UAGetOver` do not obey, the player neither walks
+nor jumps; to move on foot there is `player_move`.
+
+### Drive a mod's own actions
+
+The engine does not show the override to the mod that owns the action: its
+`SyncedValue` (with and without the focus check), `SyncedPress`, `SyncedHold`,
+`SyncedClick`, `SyncedRelease`, `SyncedDbl` and `UAInput.Local*` readers stay
+at 0 on the client and on the server, with any of the five `OverrideInputType`
+values; a mod helicopter that read `SyncedValue` did not move. The mod has to
+ask, and the one it can ask on both sides is this addon:
+
+```c
+static float ReadAction(Man player, string action)
+{
+#ifdef DAYZ_MCP_HELD_INPUT
+    float held;
+    if (MCPHeldInput.Get(player, action, held))
+        return held;
+#endif
+    return player.GetInputInterface().SyncedValue(action);
+}
+```
+
+The mod calls it in place of reading the key directly, and without this addon
+loaded `DAYZ_MCP_HELD_INPUT` (a `defines[]` entry of the addon's `config.cpp`)
+is undefined and the mod stays as it was. Then **fly a mod aircraft**: seat the
+player, then `input_trigger(kind="input", phase="press",
+inputs={"UAMyCollectiveUp": 1.0, "UAMyCyclicForward": 0.3}, ttl_s=5)` and
+repeat the `press` with new values to move the stick (a press while a press is
+held releases the actions the new map drops, gives the rest the new value and
+restarts `ttl_s`). End with `input_trigger(kind="input", phase="release")`;
+`restore_gameplay`, a player change or death, shutdown and the lease close also
+release them, and `ttl_s` releases them on its own. The same call with
+`authority="server"` is the server half, for a mod vehicle the server
+simulates: `input_trigger(kind="input", authority="server", phase="press",
+inputs={"UAMyCollectiveUp": 1.0, "UAMyCyclicForward": 0.3}, ttl_s=5)` fills
+only `MCPHeldInput` for that player (`uid`, empty for the first), with no
+engine override and no `SyncedOverride` call, and answers in the same tick
+with `window_active` false. Repeat the `press` to move the stick and end with
+`input_trigger(kind="input", authority="server", phase="release")`; `ttl_s`, a
+death, the player leaving (`GetIdentity()` null), another press that drops an
+action or targets another player, the server's lease close and shutdown also
+release it, and `restore_gameplay` is not sent to the server.
+
+LFHeli's OH-1 was flown this way on DayZDiag 1.30.164484, in a test where the
+mod's reads went through the function above: it took off, kept its height,
+moved forward, turned, stopped and landed whole. Between readings of the height
+(`telemetry_read(mode="object_at", ...)`, about twice a second) the collective
+was pressed up or down for 0.1 to 0.8 seconds (`ttl_s`), never held.
+
+To **fire from a gunner's seat**, aim with the view actions above and hold the
+mod's trigger: `input_trigger(kind="input", name="UAMyFire", phase="hold",
+hold_s=1)`, or `phase="click"` for one shot, which holds it until the client's
+`CommandHandler` has run a full tick after the press. A mod that reads its
+trigger on the server needs `authority="server"`, with `press` and `release`.
+
+### What the answer carries
+
+Each entry of `inputs` is `name`, `input_id` and `value` (what was asked),
+plus `window_active` (`GetGame().IsAppActive()`), read while the override is
+still held on the client; the server answers it false.
 
 ## Session shape
 

@@ -685,6 +685,7 @@ class LeaseCloseCensusTests(unittest.TestCase):
             "MissionGameplay": type("MGC", (), {"Cast": staticmethod(lambda x: x)}),
             "MCPCarDrive": type("C", (), {"s_Active": flags["vehicle_drive"], "Clear": staticmethod(lambda: None)}),
             "MCPInputTriggerControl": type("I", (), {"IsHeld": staticmethod(lambda: flags["input_trigger"]), "ReleaseAll": staticmethod(lambda cause: None)}),
+            "MCPInputOverrideControl": type("IO", (), {"IsHeld": staticmethod(lambda: flags.get("input_override", False)), "ReleaseAll": staticmethod(lambda cause: None)}),
             "MCPPlayerMoveControl": type("M", (), {
                 "IsActive": staticmethod(lambda: flags["player_move"]),
                 "ServerReleasePending": staticmethod(lambda: False),
@@ -1018,7 +1019,8 @@ class LeaseCloseCensusTests(unittest.TestCase):
         source = _read(SERVER_PATH)
         body = method_body(source, "protected bool DispatchLeaseClose(MCPCommand command, MCPResult result)")
         for step in ("MCPBotControl.ShutdownAll(this)", "MCPSurvivorDrive.ShutdownAll(this)",
-                     'MCPPlayersKinematics.Abort("lease_close")', "MCPMoveCloseServer(carried.move_id, carried.conn_gen)",
+                     'MCPPlayersKinematics.Abort("lease_close")', 'MCPInputOverrideControl.ReleaseAll("restore")',
+                     "MCPMoveCloseServer(carried.move_id, carried.conn_gen)",
                      "MCPWeaponCloseServer(carried.weapon_id, carried.conn_gen)", "MCPLookCloseServer(carried.look_id, carried.conn_gen)",
                      "MCPStanceCloseServer(carried.conn_gen)", "PostJobTimeout(job)",
                      "LeaseCloseExtensionStop()", "BuildLeaseCloseCensus(command.args)"):
@@ -1028,7 +1030,7 @@ class LeaseCloseCensusTests(unittest.TestCase):
         self.assertIn('closeJob.kind = "lease_close";', body)
         self.assertIn("m_ElapsedS + 25.0", body)
         census = method_body(source, "protected MCPLeaseCloseCensus BuildLeaseCloseCensus(MCPArgs closeArgs)")
-        for name in ("bots", "survivor_drive", "infected_drive", "move_copy", "look_copy", "stance_copy", "weapon", "jobs", "rpc_in_flight", "deletion_pending", "samplers"):
+        for name in ("bots", "survivor_drive", "infected_drive", "move_copy", "look_copy", "stance_copy", "weapon", "jobs", "rpc_in_flight", "deletion_pending", "samplers", "input_override"):
             self.assertIn(f'"{name}"', census, name)
         self.assertIn("LeaseCloseExtensionCensus(census);", census)
         # H7: registration sits at the real send, not in Dispatch.
@@ -1364,6 +1366,10 @@ class LeaseCloseCensusTests(unittest.TestCase):
             "MCPPlayersKinematics": type("PK", (), {
                 "IsActive": staticmethod(lambda: bool(flags.get("samplers"))),
             }),
+            "MCPInputOverrideControl": type("IO", (), {
+                "IsHeld": staticmethod(lambda: bool(flags.get("input_override"))),
+                "ReleaseAll": staticmethod(lambda cause: None),
+            }),
             "MCPJob": _Job,
             "EntityAI": object,
             "MCPSceneEntry": type("SE", (), {}),
@@ -1419,6 +1425,7 @@ class LeaseCloseCensusTests(unittest.TestCase):
             ({"flags": {"survivor_drive": True}}, "survivor_drive", "residue"),
             ({"deletion": (object(),)}, "deletion_pending", "residue"),
             ({"flags": {"samplers": True}}, "samplers", "residue"),
+            ({"flags": {"input_override": True}}, "input_override", "residue"),
         ]
         for kwargs, name, want_state in cases:
             with self.subTest(entry=name):
@@ -3151,6 +3158,7 @@ class LeaseCloseDeliverable5Tests(unittest.TestCase):
                 "ActionManagerClient": _NS(Cast=lambda x: x),
                 "MCPCarDrive": _NS(s_Active=False, Clear=lambda: None),
                 "MCPInputTriggerControl": _NS(IsHeld=lambda: False, ReleaseAll=lambda _c: None),
+                "MCPInputOverrideControl": _NS(IsHeld=lambda: False, ReleaseAll=lambda _c: None),
                 "MCPPlayerMoveControl": _NS(
                     IsActive=lambda: False,
                     ServerReleasePending=lambda: False,
