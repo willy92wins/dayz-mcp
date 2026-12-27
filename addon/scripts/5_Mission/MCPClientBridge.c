@@ -727,6 +727,10 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		// take. Before the job runner, so a hold answers in the tick of its
 		// release. Returns before any engine call while no move is active.
 		MCPPlayerMoveControl.MaintainFromTick(m_Tick);
+		// Releases the vehicle deck a player_teleport left the local player
+		// linked to (MCP_TeleportRelease.c). Returns before any engine call
+		// while no teleport message is being watched.
+		MCPTeleportReleaseControl.MaintainFromTick(timeslice);
 		// anim_timeline samples here on every frame, never from a job: the edge
 		// sample belongs to the frame the action or callback state changed.
 		// Returns before any engine call while no timeline is active.

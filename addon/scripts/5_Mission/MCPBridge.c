@@ -4374,6 +4374,9 @@ class MCPBridge : Managed
 			}
 			player.SetPosition(position);
 			applied = player.GetPosition();
+			// The owner lets go of a vehicle deck the body stood on
+			// (MCP_TeleportRelease.c, fb-20261227-154228-0e14).
+			player.MCPSendTeleported(player.GetIdentity(), applied);
 		}
 
 		result.pos_real = new array<float>();

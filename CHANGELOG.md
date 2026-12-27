@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `player_teleport` now releases a player who was standing on the deck of a vehicle with the engine running: before, their own client kept the character linked to the vehicle and it fell below the terrain. This needs the addon on that client (fb-20261227-154228-0e14).
 - A PC so short of memory that there is none for a worker's pipes no longer ends the session's server. 2.0 answers when the system refuses the process or its thread, but not the `MemoryError` that comes just before the process is created: a call after an idle retirement ended the server, and a `server_reload` was never answered. Now that call fails and the next one tries again, and the reload answers `worker_start_failed`.
 - A launcher policy that `setup` refuses with `policy_source_schema` now names the project and the key that failed, in the answer's `detail` and at the end of its remedy.
 - The empty mouse event that `dayz_test_foreground` sends before asking for the foreground is no longer sent with a person at the PC: a last input in the future no longer reads as 49 days idle, and the idle time is read again inside the send lock; a failed closing tick read no longer leaves the event window open.
