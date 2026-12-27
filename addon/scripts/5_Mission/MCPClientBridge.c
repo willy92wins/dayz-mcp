@@ -2295,13 +2295,14 @@ class MCPClientBridge extends MCPJobRunnerOwner
 	}
 
 	// release ends every action this tool holds. A click or hold owns its
-	// release: while one runs the answer is input_trigger_busy. With nothing
-	// held it is not_held, which carries the last release when there was one.
+	// release, and a press job still waiting for its first readings is busy
+	// too. With nothing held it is not_held, which carries the last release
+	// when there was one.
 	protected bool ReleaseInputOverride(MCPResult result, MCPInputTrigger reply)
 	{
 		string heldEdge;
 		heldEdge = MCPInputOverrideControl.HeldEdge();
-		if (heldEdge == "click" || heldEdge == "hold")
+		if (heldEdge == "click" || heldEdge == "hold" || m_JobRunner.CountOfKind("input_override") > 0)
 		{
 			result.ok = false;
 			result.error = "input_trigger_busy";

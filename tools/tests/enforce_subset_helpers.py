@@ -1279,6 +1279,8 @@ def python_source(
     def render(chunk: str) -> str:
         if chunk == "else":
             return "else:"
+        if chunk == "break":
+            return "break"
         for keyword_name, python in (("else if", "elif"), ("if", "if"), ("while", "while")):
             if chunk.startswith(keyword_name + " (") or chunk.startswith(keyword_name + "("):
                 if not chunk.endswith(")"):

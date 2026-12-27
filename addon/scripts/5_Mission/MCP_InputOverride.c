@@ -135,7 +135,7 @@ class MCPInputOverrideControl
 	// Index of an action in the held map, -1 when the map does not hold it.
 	static int HeldIndex(string name)
 	{
-		if (!s_Names)
+		if (!s_Held || !s_Names)
 		{
 			return -1;
 		}
@@ -181,7 +181,8 @@ class MCPInputOverrideControl
 	}
 
 	// Applies the whole map or nothing. Every name was resolved by the
-	// caller. A name already held takes its new value in place; a name the
+	// caller. A held override belongs to another player: it is released
+	// first. A name already held takes its new value in place; a name the
 	// new map drops is removed once every new value went in. When the engine
 	// refuses one, what this call changed is rolled back (a new action is
 	// removed, an action already held gets its old value back), an earlier
@@ -196,6 +197,10 @@ class MCPInputOverrideControl
 		array<string> appliedNames;
 		refused = "";
 		appliedNames = new array<string>();
+		if (s_Held && s_Player != player)
+		{
+			ReleaseAll("player_changed");
+		}
 		i = 0;
 		while (i < names.Count())
 		{

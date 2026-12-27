@@ -826,7 +826,7 @@ class InputTriggerToolTest(unittest.IsolatedAsyncioTestCase):
         description = await self._description()
         self.assertTrue(description.startswith(LEASE_TOOL_LINE), description)
         for fragment in (
-            "No OS input and no focus.",
+            "No OS input and no OS focus change.",
             "kind=key sends dik (0..255, ESC is 1)",
             "entry=game (default), DayZGame.OnKeyPress/OnKeyRelease",
             "entry=mission, Mission.OnKeyPress/OnKeyRelease only, the mission handlers",

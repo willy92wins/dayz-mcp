@@ -31,6 +31,7 @@ from dayz_mcp.core import EXPECTED_BRIDGE_VERSION
 from dayz_mcp.server import ServerConfig, ToolError, build_app
 from tests._addon_paths import addon_root
 from tests.bridge_client_capabilities_helpers import announced_caps, dispatch_census
+from tests.enforce_subset_helpers import EnforceArray, EnforceString, translate
 from tests.fence_helpers import INST_CLIENT, PID_CLIENT, bind_both_peers
 
 COMMAND = "input_override"
@@ -54,6 +55,7 @@ PROCESS = "protected bool ProcessInputOverrideJob(MCPJob job)"
 POST = "protected void PostInputOverrideJob(MCPJob job)"
 TIMEOUT = "protected void PostInputOverrideTimeout(MCPJob job)"
 AVAILABLE = "static bool Available()"
+HELD_INDEX = "static int HeldIndex(string name)"
 APPLY_ONE = "static bool ApplyOne(PlayerBase player, string name, float value)"
 REMOVE_ONE = "static void RemoveOne(PlayerBase player, string name)"
 APPLY = "static string Apply(PlayerBase player, string edge, float dueS, array<string> names, array<float> values, array<int> ids)"
@@ -547,6 +549,15 @@ class OverrideSourceContractTest(unittest.TestCase):
         self.assertIn("s_Values.Get(i)", take)
         self.assertIn("s_Ids.Get(i)", take)
 
+    def test_release_is_busy_while_an_override_job_is_pending(self) -> None:
+        release = _method_body(self.client, RELEASE)
+        busy = _if_body(
+            release,
+            'heldEdge == "click" || heldEdge == "hold" || m_JobRunner.CountOfKind("input_override") > 0',
+        )
+        self.assertIn('result.error = "input_trigger_busy";', busy)
+        self.assertIn("if (heldEdge == \"press\")", release)
+
     def test_on_tick_and_the_job_hooks(self) -> None:
         on_tick = _method_body(self.client, "void OnTick(float timeslice)")
         _in_order(
@@ -701,6 +712,184 @@ class OverrideSourceContractTest(unittest.TestCase):
         self.assertEqual(args.count(("ref array<string>", "input_names")), 1)
         self.assertEqual(args.count(("ref array<float>", "input_values")), 1)
         self.assertIn("input_trigger", result_prune.PRUNABLE_FIELDS)
+
+
+_OVERRIDE_MEMBERS = (
+    "s_Tick",
+    "s_Held",
+    "s_Edge",
+    "s_PressTick",
+    "s_DueS",
+    "s_Player",
+    "s_Gen",
+    "s_Names",
+    "s_Values",
+    "s_Ids",
+    "s_PressHandlerTick",
+    "s_ReleasedGen",
+    "s_ReleasedBy",
+    "s_ReleaseTick",
+    "s_ReadingsGen",
+    "s_ReadingsWindow",
+    "s_Readings",
+)
+
+
+def _s(value: str) -> EnforceString:
+    return EnforceString.of(value)
+
+
+def _arr(values: typing.Iterable[object]) -> EnforceArray:
+    return EnforceArray(list(values))
+
+
+def _unconditional_source(source: str) -> str:
+    """The file with the INPUT_OVERRIDE guards removed, for the DayZDiag build."""
+    return "\n".join(
+        line
+        for line in source.splitlines()
+        if not line.strip().startswith(("#ifdef INPUT_OVERRIDE", "#endif"))
+    )
+
+
+class _FakeInterface:
+    def __init__(self, refuses: tuple[str, ...] = ()) -> None:
+        self.values: dict[str, float] = {}
+        self.refuses = set(refuses)
+
+    def SyncedOverride(self, name: EnforceString, value: float, kind: object, one_time: bool) -> bool:
+        if name.text in self.refuses:
+            return False
+        self.values[name.text] = float(value)
+        return True
+
+    def SyncedRemoveOverride(self, name: EnforceString) -> None:
+        self.values.pop(name.text, None)
+
+
+class _FakePlayer:
+    def __init__(self, refuses: tuple[str, ...] = ()) -> None:
+        self.iface = _FakeInterface(refuses)
+
+    def GetInputInterface(self) -> _FakeInterface:
+        return self.iface
+
+
+class _OverrideRuntime:
+    """The real Apply, ApplyOne, RemoveOne, HeldIndex and ReleaseAll as Python."""
+
+    def __init__(self) -> None:
+        namespace: dict[str, object] = {
+            "array": EnforceArray,
+            "OverrideInputType": SimpleNamespace(HOLD="HOLD"),
+            "MCPWeaponControl": SimpleNamespace(HandlerTick=lambda: 0),
+            "MCPInputOverrideReading": type("MCPInputOverrideReading", (), {}),
+            "s_Tick": 0,
+            "s_Held": False,
+            "s_Edge": _s(""),
+            "s_PressTick": 0,
+            "s_DueS": -1.0,
+            "s_Player": None,
+            "s_Gen": 0,
+            "s_Names": None,
+            "s_Values": None,
+            "s_Ids": None,
+            "s_PressHandlerTick": 0,
+            "s_ReleasedGen": 0,
+            "s_ReleasedBy": _s(""),
+            "s_ReleaseTick": 0,
+            "s_ReadingsGen": 0,
+            "s_ReadingsWindow": False,
+            "s_Readings": None,
+        }
+        source = _unconditional_source(OVERRIDE_PATH.read_text(encoding="utf-8"))
+        for signature, class_types in (
+            (HELD_INDEX, ()),
+            (APPLY_ONE, ("UAInterface",)),
+            (REMOVE_ONE, ("UAInterface",)),
+            (APPLY, ("array",)),
+            (RELEASE_ALL, ("PlayerBase",)),
+        ):
+            translate(
+                source,
+                signature,
+                namespace,
+                class_types=class_types,
+                members=_OVERRIDE_MEMBERS,
+            )
+        self.namespace = namespace
+
+    def Apply(self, player: object, edge: str, due_s: float, names: list[str], values: list[float], ids: list[int]) -> str:
+        applied = self.namespace["Apply"](
+            player,
+            _s(edge),
+            due_s,
+            _arr(_s(name) for name in names),
+            _arr(float(value) for value in values),
+            _arr(int(item) for item in ids),
+        )
+        return applied.text
+
+    def ReleaseAll(self, why: str) -> None:
+        self.namespace["ReleaseAll"](_s(why))
+
+    def held(self) -> bool:
+        return bool(self.namespace["s_Held"])
+
+
+class OverrideRuntimeTest(unittest.TestCase):
+    """The rollback and release paths run, not just their source contracts."""
+
+    def test_a_refused_map_after_a_release_removes_the_action_instead_of_restoring_it(self) -> None:
+        runtime = _OverrideRuntime()
+        player = _FakePlayer(refuses=("UABad",))
+        self.assertEqual(runtime.Apply(player, "click", -1.0, ["UAA"], [1.0], [10]), "")
+        self.assertEqual(player.iface.values, {"UAA": 1.0})
+        runtime.ReleaseAll("restore")
+        self.assertEqual(player.iface.values, {})
+        self.assertFalse(runtime.held())
+        refused = runtime.Apply(player, "click", -1.0, ["UAA", "UABad"], [0.5, 1.0], [10, 11])
+        self.assertEqual(refused, "UABad")
+        self.assertEqual(player.iface.values, {})
+        self.assertFalse(runtime.held())
+        runtime.ReleaseAll("shutdown")
+        self.assertEqual(player.iface.values, {})
+
+    def test_a_refusal_on_a_new_player_rolls_back_that_player_and_releases_the_old_one(self) -> None:
+        runtime = _OverrideRuntime()
+        old_player = _FakePlayer()
+        new_player = _FakePlayer(refuses=("UABad",))
+        self.assertEqual(
+            runtime.Apply(old_player, "press", 10.0, ["UAA", "UAB"], [1.0, 0.5], [1, 2]),
+            "",
+        )
+        self.assertEqual(old_player.iface.values, {"UAA": 1.0, "UAB": 0.5})
+        refused = runtime.Apply(new_player, "press", 20.0, ["UAA", "UABad"], [0.5, 1.0], [1, 3])
+        self.assertEqual(refused, "UABad")
+        self.assertEqual(new_player.iface.values, {})
+        self.assertEqual(old_player.iface.values, {})
+        self.assertFalse(runtime.held())
+
+    def test_a_new_map_on_a_new_player_releases_the_old_player_first(self) -> None:
+        runtime = _OverrideRuntime()
+        old_player = _FakePlayer()
+        new_player = _FakePlayer()
+        self.assertEqual(
+            runtime.Apply(old_player, "press", 10.0, ["UAA", "UAB"], [1.0, 0.5], [1, 2]),
+            "",
+        )
+        old_gen = runtime.namespace["s_Gen"]
+        self.assertEqual(
+            runtime.Apply(new_player, "press", 20.0, ["UAA", "UAC"], [0.2, 0.8], [1, 3]),
+            "",
+        )
+        self.assertEqual(old_player.iface.values, {})
+        self.assertEqual(new_player.iface.values, {"UAA": 0.2, "UAC": 0.8})
+        self.assertTrue(runtime.held())
+        self.assertIs(runtime.namespace["s_Player"], new_player)
+        self.assertEqual(runtime.namespace["s_Gen"], old_gen + 1)
+        self.assertEqual(runtime.namespace["s_ReleasedGen"], old_gen)
+        self.assertEqual(runtime.namespace["s_ReleasedBy"].text, "player_changed")
 
 
 class OverrideToolTest(unittest.IsolatedAsyncioTestCase):
