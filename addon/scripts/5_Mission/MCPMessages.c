@@ -1074,9 +1074,10 @@ class MCPInputTrigger
 // input_id are the resolved UAInput; value is what the call asked for;
 // synced and synced_any_focus are UAInterface.SyncedValue(name) and
 // SyncedValue(name, false) (the default focus check, and none); local_value
-// is UAInput.LocalValue() (local alone is a reserved word in Enforce Script). Whether an override reaches any of them is not
-// measured. -1 marks an id or a reading not taken. Primitives only: no
-// entity reference.
+// is UAInput.LocalValue() (local alone is a reserved word in Enforce
+// Script). Whether an override reaches any of them is not measured. -1
+// marks an id or a reading not taken. Primitives only: no entity
+// reference.
 class MCPInputOverrideReading
 {
 	string name;

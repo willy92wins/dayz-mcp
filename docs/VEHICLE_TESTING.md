@@ -416,8 +416,7 @@ Each answer's `inputs` carries, per action, `value` (what was asked), `synced`
 `local_value` (`UAInput.LocalValue()`), plus `window_active`
 (`GetGame().IsAppActive()`). Not measured, as of this change: whether an
 override reaches `UAInput.Local*`, whether it passes the focus check, and
-which override type `SyncedPress`/`SyncedClick` read. The next game run reads
-one of these answers to settle the first two.
+which override type `SyncedPress`/`SyncedClick` read.
 
 ## Session shape
 
