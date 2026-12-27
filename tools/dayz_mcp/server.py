@@ -12050,10 +12050,12 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         )
                     if now >= climb_deadline:
                         raise ToolError(climb_error) from exc
+                    if climb_deadline - now <= PLAYER_CLIMB_RETRY_DELAY_S:
+                        # Less than a whole delay left: another ask would have
+                        # almost no time, so the answer is the refusal now.
+                        raise ToolError(climb_error) from exc
                     refusal = exc
-                    await asyncio.sleep(
-                        min(PLAYER_CLIMB_RETRY_DELAY_S, climb_deadline - now)
-                    )
+                    await asyncio.sleep(PLAYER_CLIMB_RETRY_DELAY_S)
 
     # inbox bef7: after two 9 m falls left the player at health 0.03, the only
     # remedy was player_respawn, which killed the character and moved it.

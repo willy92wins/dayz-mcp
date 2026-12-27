@@ -280,7 +280,13 @@ class _Dll:
         return function
 
 
-def _fake_windll(tick: _Tick, *, hwnd: int = CLIENT_WINDOW, pid: int = 42):
+def _fake_windll(
+    tick: _Tick,
+    *,
+    hwnd: int = CLIENT_WINDOW,
+    pid: int = 42,
+    tick_count: Callable[[], int] | None = None,
+):
     """A fake ctypes.WinDLL over ``tick``: user32 and kernel32, nothing real."""
 
     def send_input(count: int, events: Any, size: int) -> int:
@@ -315,7 +321,7 @@ def _fake_windll(tick: _Tick, *, hwnd: int = CLIENT_WINDOW, pid: int = 42):
             GetForegroundWindow=foreground_window,
             GetWindowThreadProcessId=window_pid,
         ),
-        "kernel32": _Dll(GetTickCount=lambda: tick.tick),
+        "kernel32": _Dll(GetTickCount=tick_count or (lambda: tick.tick)),
     }
 
     def windll(name: str, use_last_error: bool = False) -> _Dll:
@@ -579,10 +585,14 @@ class PersonInputTickTest(_EventMemoryCase):
         tick.advance(200)
         tick.person_types()
         typed = tick.tick
+        # The person is at the PC: a send this soon is refused.
         tick.advance(300)
+        self.assertIs(fns.send_input(), False)
+        # Once the person has been idle MIN_IDLE_FOR_EVENT_S, the kept tick is theirs.
+        tick.advance(10_000)
         self.assertIs(fns.send_input(), True)
         self.assertEqual(
-            window_foreground._EMPTY_EVENT_WINDOWS, ((5_000_500, 5_000_500, typed),)
+            window_foreground._EMPTY_EVENT_WINDOWS, ((5_010_500, 5_010_500, typed),)
         )
         self.assertEqual(window_foreground.person_input_tick(tick.tick), typed)
 
@@ -924,6 +934,78 @@ class HumanInputTest(_LifecycleCase):
             self.assertEqual(focus.idle_s(), 0.0)
             self.assertEqual(self.lifecycle.record_input_sample(typed), [RUN_ID])
             self.assertEqual(self.lifecycle._human_input_count.get(key, 0), 1)
+
+
+class SendLockPersonCheckTest(_EventMemoryCase):
+    """The event is not sent with a person at the PC, and a failed closing read still closes the window."""
+
+    def bind(
+        self, tick: _Tick, *, tick_count: Callable[[], int] | None = None
+    ) -> window_foreground.Win32ForegroundFns:
+        patcher = mock.patch.object(
+            ctypes, "WinDLL", _fake_windll(tick, tick_count=tick_count), create=True
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return window_foreground.bind_real_win32()
+
+    def test_an_input_idle_time_from_a_last_input_in_the_future_is_zero(self) -> None:
+        # A last input "in the future" is not a reading to trust: 49 days
+        # would send the event with somebody at the PC.
+        tick = _Tick(tick=5_000_000, person_idle_ms=-1_000)
+        fns = self.bind(tick)
+        self.assertEqual(fns.input_idle_s(), 0.0)
+        tick = _Tick(tick=5_000_000, person_idle_ms=-window_foreground._TICK_HALF)
+        fns = self.bind(tick)
+        self.assertEqual(fns.input_idle_s(), 0.0)
+        tick = _Tick(tick=5_000_000, person_idle_ms=window_foreground._TICK_HALF - 1)
+        fns = self.bind(tick)
+        self.assertEqual(fns.input_idle_s(), (window_foreground._TICK_HALF - 1) / 1000.0)
+
+    def test_the_event_is_refused_inside_the_lock_when_the_person_is_not_idle(self) -> None:
+        for idle_ms in (0, 3_000, int(window_foreground.MIN_IDLE_FOR_EVENT_S * 1000) - 1):
+            with self.subTest(idle_ms=idle_ms):
+                tick = _Tick(tick=5_000_000, person_idle_ms=idle_ms)
+                fns = self.bind(tick)
+                self.assertIs(fns.send_input(), False)
+                self.assertEqual(tick.sent, 0)
+                self.assertEqual(window_foreground._EMPTY_EVENT_WINDOWS, ())
+
+    def test_the_event_is_sent_inside_the_lock_at_exactly_the_minimum_idle(self) -> None:
+        tick = _Tick(
+            tick=5_000_000,
+            person_idle_ms=int(window_foreground.MIN_IDLE_FOR_EVENT_S * 1000),
+        )
+        fns = self.bind(tick)
+        self.assertIs(fns.send_input(), True)
+        self.assertEqual(tick.sent, 1)
+
+    def test_the_event_is_refused_inside_the_lock_for_a_person_tick_in_the_future(self) -> None:
+        tick = _Tick(tick=5_000_000, person_idle_ms=-1_000)
+        fns = self.bind(tick)
+        self.assertIs(fns.send_input(), False)
+        self.assertEqual(tick.sent, 0)
+        self.assertEqual(window_foreground._EMPTY_EVENT_WINDOWS, ())
+
+    def test_a_closing_tick_count_failure_still_closes_the_window_and_answers_true(self) -> None:
+        tick = _Tick(tick=5_000_000, person_idle_ms=3_545_000)
+        reads = 0
+
+        def get_tick_count() -> int:
+            nonlocal reads
+            reads += 1
+            if reads > 1:
+                raise OSError("GetTickCount failed")
+            return tick.tick
+
+        fns = self.bind(tick, tick_count=get_tick_count)
+        self.assertIs(fns.send_input(), True)
+        self.assertEqual(tick.sent, 1)
+        # The window is closed with the tick read before SendInput.
+        self.assertEqual(
+            window_foreground._EMPTY_EVENT_WINDOWS, ((5_000_000, 5_000_000, 1_455_000),)
+        )
+        self.assertEqual(window_foreground.person_input_tick(5_000_000), 1_455_000)
 
 
 class _FakeUser32:

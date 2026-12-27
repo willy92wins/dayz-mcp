@@ -16,7 +16,7 @@ import tempfile
 import time
 import urllib.request
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from ctypes import wintypes
 from pathlib import Path, PurePosixPath
 
@@ -536,6 +536,8 @@ def _sealed_root(path: str, *, allow_root_junction: bool) -> dict[str, object]:
 _POLICY_ENV = "DAYZ_MCP_LAUNCHER_POLICY"
 _MAX_POLICY_BYTES = 65_536
 _MOD_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+# Key and alias names safe to print as they are; anything else goes through repr.
+_PLAIN_KEY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,39}")
 _BUILD_SOURCE_BASENAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
 # Required alias keys. Projects may add extras; every alias path must stay
 # inside that project's mission_roots.
@@ -588,96 +590,201 @@ def resolve_launcher_policy_path(cli_path: Path | str | None = None) -> Path:
     return Path(local) / "DayZ_MCP" / "launcher-policy.json"
 
 
-def _validate_root_intent(value: object) -> dict[str, object]:
-    if type(value) is not dict or set(value) != {"allow_root_junction", "path"}:
-        raise ValueError("policy_source_schema")
+class PolicySourceSchemaError(ValueError):
+    """A launcher policy document that does not match the schema.
+
+    str() is the bare ``policy_source_schema`` code callers compare; ``where``
+    names the project by position and mod name (when it has a usable one) and
+    the key that failed. It never carries a value of the file except the mod
+    name and key or alias names.
+    """
+
+    def __init__(self, where: str) -> None:
+        super().__init__("policy_source_schema")
+        self.where = where
+
+
+_ROOT_INTENT_KEYS = frozenset({"allow_root_junction", "path"})
+_POLICY_KEYS = frozenset({"format_version", "projects"})
+
+
+def _policy_key_name(name: object) -> str:
+    """A key or alias name of the file, safe to put in a message."""
+    if type(name) is str and _PLAIN_KEY_NAME.fullmatch(name) is not None:
+        return name
+    return repr(name)[:40]
+
+
+def _policy_key_names(names: Iterable[object]) -> str:
+    return ", ".join(sorted(_policy_key_name(name) for name in names))
+
+
+def _policy_project_label(index: int, project: object) -> str:
+    mod = project.get("mod") if type(project) is dict else None
+    if type(mod) is str and _MOD_NAME.fullmatch(mod) is not None:
+        return f"projects[{index}] ({mod})"
+    return f"projects[{index}]"
+
+
+def _validate_root_intent(value: object, where: str) -> dict[str, object]:
+    if type(value) is not dict:
+        raise PolicySourceSchemaError(f"{where}: must be an object")
+    keys = set(value)
+    missing = _ROOT_INTENT_KEYS - keys
+    if missing:
+        raise PolicySourceSchemaError(f"{where}: missing keys: {_policy_key_names(missing)}")
+    unknown = keys - _ROOT_INTENT_KEYS
+    if unknown:
+        raise PolicySourceSchemaError(f"{where}: unknown keys: {_policy_key_names(unknown)}")
     if type(value["allow_root_junction"]) is not bool:
-        raise ValueError("policy_source_schema")
+        raise PolicySourceSchemaError(
+            f"{where}: allow_root_junction must be true or false"
+        )
     if not _valid_local_absolute_path(value["path"]):
-        raise ValueError("policy_source_schema")
+        raise PolicySourceSchemaError(f"{where}: path must be a local absolute path")
     return value
 
 
-def _validate_root_intent_list(value: object) -> list[dict[str, object]]:
+def _validate_root_intent_list(value: object, where: str) -> list[dict[str, object]]:
     if type(value) is not list or not 1 <= len(value) <= 64:
-        raise ValueError("policy_source_schema")
-    roots = [_validate_root_intent(item) for item in value]
-    folded = [ntpath.normcase(item["path"]) for item in roots]
-    if len(folded) != len(set(folded)):
-        raise ValueError("policy_source_schema")
+        raise PolicySourceSchemaError(f"{where}: must be a list of 1 to 64 roots")
+    roots = [
+        _validate_root_intent(item, f"{where}[{index}]")
+        for index, item in enumerate(value)
+    ]
+    seen: set[str] = set()
+    for index, item in enumerate(roots):
+        folded = ntpath.normcase(item["path"])
+        if folded in seen:
+            raise PolicySourceSchemaError(
+                f"{where}[{index}]: the same path as an earlier root"
+            )
+        seen.add(folded)
     return roots
 
 
 def validate_launcher_policy_source(value: object) -> None:
-    if (
-        type(value) is not dict
-        or set(value) != {"format_version", "projects"}
-        or type(value.get("format_version")) is not int
-        or value["format_version"] != 1
-    ):
-        raise ValueError("policy_source_schema")
+    if type(value) is not dict:
+        raise PolicySourceSchemaError("the policy must be an object")
+    keys = set(value)
+    missing = _POLICY_KEYS - keys
+    if missing:
+        raise PolicySourceSchemaError(f"missing keys: {_policy_key_names(missing)}")
+    unknown = keys - _POLICY_KEYS
+    if unknown:
+        raise PolicySourceSchemaError(f"unknown keys: {_policy_key_names(unknown)}")
+    if type(value["format_version"]) is not int or value["format_version"] != 1:
+        raise PolicySourceSchemaError("format_version")
     projects = value["projects"]
     if type(projects) is not list or not 1 <= len(projects) <= 128:
-        raise ValueError("policy_source_schema")
+        raise PolicySourceSchemaError("projects: must be a list of 1 to 128 projects")
+    allowed_project_keys = (
+        _PROJECT_INTENT_KEYS | {"attestation"} | _EXTRA_ARGS_KEYS | _RETAIL_KEYS
+    )
     seen: set[tuple[str, str]] = set()
-    for project in projects:
-        if type(project) is not dict or not _PROJECT_INTENT_KEYS <= set(project) <= (
-            _PROJECT_INTENT_KEYS | {"attestation"} | _EXTRA_ARGS_KEYS | _RETAIL_KEYS
-        ):
-            raise ValueError("policy_source_schema")
+    for index, project in enumerate(projects):
+        if type(project) is not dict:
+            raise PolicySourceSchemaError(f"projects[{index}]: must be an object")
+        label = _policy_project_label(index, project)
+        keys = set(project)
+        missing = _PROJECT_INTENT_KEYS - keys
+        if missing:
+            raise PolicySourceSchemaError(
+                f"{label}: missing keys: {_policy_key_names(missing)}"
+            )
+        unknown = keys - allowed_project_keys
+        if unknown:
+            raise PolicySourceSchemaError(
+                f"{label}: unknown keys: {_policy_key_names(unknown)}"
+            )
         allow_retail_server = project.get("allow_retail_server")
         if "allow_retail_server" in project and type(allow_retail_server) is not bool:
-            raise ValueError("policy_source_schema")
+            raise PolicySourceSchemaError(
+                f"{label}: allow_retail_server must be true or false"
+            )
         if "retail_server_executable" in project:
-            if allow_retail_server is not True or not valid_retail_server_executable(
-                project["retail_server_executable"]
-            ):
-                raise ValueError("policy_source_schema")
+            if allow_retail_server is not True:
+                raise PolicySourceSchemaError(
+                    f"{label}: retail_server_executable requires allow_retail_server true"
+                )
+            if not valid_retail_server_executable(project["retail_server_executable"]):
+                raise PolicySourceSchemaError(
+                    f"{label}: retail_server_executable must be a DayZServer_x64.exe path"
+                )
         elif allow_retail_server is True:
-            raise ValueError("policy_source_schema")
+            raise PolicySourceSchemaError(
+                f"{label}: allow_retail_server requires retail_server_executable"
+            )
         if "attestation" in project:
             try:
                 parse_attestation(project["attestation"])
             except ValueError:
-                raise ValueError("policy_source_schema") from None
-        for key in _EXTRA_ARGS_KEYS & set(project):
+                raise PolicySourceSchemaError(f"{label}: attestation is not valid") from None
+        for key in sorted(_EXTRA_ARGS_KEYS & keys):
             if type(project[key]) is not list or not valid_extra_args(project[key]):
-                raise ValueError("policy_source_schema")
+                raise PolicySourceSchemaError(
+                    f"{label}: {key} is not a valid extra args list"
+                )
         if type(project["mod"]) is not str or _MOD_NAME.fullmatch(project["mod"]) is None:
-            raise ValueError("policy_source_schema")
-        _validate_root_intent(project["default_source"])
-        dev_root = _validate_root_intent(project["dev_root"])
-        mission_roots = _validate_root_intent_list(project["mission_roots"])
-        mod_roots = _validate_root_intent_list(project["mod_roots"])
+            raise PolicySourceSchemaError(f"{label}: mod must be a valid mod name")
+        _validate_root_intent(project["default_source"], f"{label}: default_source")
+        dev_root = _validate_root_intent(project["dev_root"], f"{label}: dev_root")
+        mission_roots = _validate_root_intent_list(
+            project["mission_roots"], f"{label}: mission_roots"
+        )
+        mod_roots = _validate_root_intent_list(project["mod_roots"], f"{label}: mod_roots")
         mod_root_paths = tuple(item["path"] for item in mod_roots)
         mission_root_paths = tuple(item["path"] for item in mission_roots)
-        if not _valid_string_list(project["default_base_mods"]) or not all(
-            _valid_mod_entry(item, mod_root_paths) for item in project["default_base_mods"]
-        ):
-            raise ValueError("policy_source_schema")
+        base_mods = project["default_base_mods"]
+        if not _valid_string_list(base_mods):
+            raise PolicySourceSchemaError(
+                f"{label}: default_base_mods must be a list of up to 64 distinct names"
+            )
+        if not all(_valid_mod_entry(item, mod_root_paths) for item in base_mods):
+            raise PolicySourceSchemaError(
+                f"{label}: default_base_mods: an entry is not a mod name or a path under mod_roots"
+            )
         for key in ("build_temp_root", "diag_executable", "game_directory", "mods_root"):
             if not _valid_local_absolute_path(project[key]):
-                raise ValueError("policy_source_schema")
+                raise PolicySourceSchemaError(
+                    f"{label}: {key} must be a local absolute path"
+                )
         basename = project["build_source_basename"]
         if basename is not None and (
             type(basename) is not str
             or _BUILD_SOURCE_BASENAME.fullmatch(basename) is None
         ):
-            raise ValueError("policy_source_schema")
+            raise PolicySourceSchemaError(
+                f"{label}: build_source_basename must be null or a plain name"
+            )
         aliases = project["mission_aliases"]
-        if (
-            type(aliases) is not dict
-            or not _MISSION_ALIAS_KEYS.issubset(aliases)
-            or not all(type(key) is str and key for key in aliases)
-            or not all(_valid_local_absolute_path(item) for item in aliases.values())
-            or not all(_path_is_within(item, mission_root_paths) for item in aliases.values())
-        ):
-            raise ValueError("policy_source_schema")
+        if type(aliases) is not dict:
+            raise PolicySourceSchemaError(f"{label}: mission_aliases must be an object")
+        missing_aliases = _MISSION_ALIAS_KEYS - set(aliases)
+        if missing_aliases:
+            raise PolicySourceSchemaError(
+                f"{label}: mission_aliases: missing {', '.join(sorted(missing_aliases))}"
+            )
+        if not all(type(key) is str and key for key in aliases):
+            raise PolicySourceSchemaError(
+                f"{label}: mission_aliases: alias names must be non-empty strings"
+            )
+        for name, item in aliases.items():
+            if not _valid_local_absolute_path(item):
+                raise PolicySourceSchemaError(
+                    f"{label}: mission_aliases: {_policy_key_name(name)} must be a local absolute path"
+                )
+            if not _path_is_within(item, mission_root_paths):
+                raise PolicySourceSchemaError(
+                    f"{label}: mission_aliases: {_policy_key_name(name)} is outside mission_roots"
+                )
         if ntpath.normcase(project["mods_root"]) not in {ntpath.normcase(path) for path in mod_root_paths}:
-            raise ValueError("policy_source_schema")
+            raise PolicySourceSchemaError(f"{label}: mods_root must be one of mod_roots")
         identity = (project["mod"].casefold(), dev_root["path"].casefold())
         if identity in seen:
-            raise ValueError("policy_source_schema")
+            raise PolicySourceSchemaError(
+                f"{label}: the same mod and dev_root as an earlier project"
+            )
         seen.add(identity)
 
 

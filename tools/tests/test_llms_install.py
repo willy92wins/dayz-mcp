@@ -702,14 +702,15 @@ class LlmsInstallDocsTest(unittest.TestCase):
     def test_guide_sells_the_published_wheel_path(self) -> None:
         body = _read("llms-install.md")
         lowered = body.casefold()
+        release = f"v{_project_version()}"
         self.assertNotIn("no clone.", lowered)
         self.assertNotIn("without a clone", lowered)
         self.assertNotIn("sin clonar", lowered)
         self.assertIn(
             "https://github.com/willy92wins/dayz-mcp/releases/download/"
-            "v2.0/dayz-mcp-requirements.txt",
+            f"{release}/dayz-mcp-requirements.txt",
             body,
-            "llms-install.md must point at the published v2.0 requirements "
+            f"llms-install.md must point at the published {release} requirements "
             "asset that the wheel install consumes",
         )
         self.assertNotIn(

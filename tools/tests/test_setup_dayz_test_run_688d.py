@@ -34,6 +34,7 @@ import install_mcp
 from dayz_mcp import launcher_registry, setup_cmd, windows_launcher
 from dayz_mcp.server_cli import reset_instance_context_for_tests
 from tests.pe_helpers import write_fake_x64_pe
+from tests.launcher_policy_helpers import make_fixture_source
 from tests._tiers import slow_test
 
 VANILLA_MISSIONS = (
@@ -1943,6 +1944,8 @@ class PythonPolicyExistingOnlyTest(unittest.TestCase):
                 self.assertEqual(result["state"], "blocked")
                 self.assertEqual(result["missing"], ["policy_invalid"])
                 self.assertIsInstance(result.get("remedy"), str)
+                self.assertNotIn("detail", result)
+                self.assertEqual(result["remedy"], setup_cmd._POLICY_INVALID_REMEDY)
 
     def test_a_policy_the_builder_refuses_is_invalid_without_a_mod_folder(self) -> None:
         self.policy_path.write_text(
@@ -1951,6 +1954,29 @@ class PythonPolicyExistingOnlyTest(unittest.TestCase):
         result = self.plan()
         self.assertEqual(result["state"], "blocked")
         self.assertEqual(result["missing"], ["policy_invalid"])
+
+    def test_a_policy_the_builder_refuses_says_which_key_failed(self) -> None:
+        self.policy_path.write_text(
+            '{"format_version": 1, "projects": []}\n', encoding="utf-8"
+        )
+        result = self.plan()
+        where = "projects: must be a list of 1 to 128 projects"
+        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(result["missing"], ["policy_invalid"])
+        self.assertEqual(result["detail"], where)
+        self.assertEqual(result["remedy"], f"{setup_cmd._POLICY_INVALID_REMEDY}: {where}")
+
+    def test_the_detail_names_the_project_and_the_missing_aliases(self) -> None:
+        source = make_fixture_source(self.root)
+        project = source["projects"][0]
+        del project["mission_aliases"]["livonia"]
+        del project["mission_aliases"]["sakhal"]
+        self.policy_path.write_text(json.dumps(source), encoding="utf-8")
+        result = self.plan()
+        where = "projects[0] (ExampleMod): mission_aliases: missing livonia, sakhal"
+        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(result["detail"], where)
+        self.assertTrue(result["remedy"].endswith(f": {where}"))
 
     def test_a_missing_builder_blocks_without_a_mod_folder(self) -> None:
         self.policy_path.write_text("{}\n", encoding="utf-8")
@@ -1974,6 +2000,59 @@ class PythonPolicyExistingOnlyTest(unittest.TestCase):
                         {"state": "existing", "path": str(self.policy_path)},
                     )
         self.assertEqual(self.policy_path.read_bytes(), before)
+
+
+class PythonPolicyPlanDetailTest(unittest.TestCase):
+    """The other policy_invalid answers of the plan carry the same detail."""
+
+    def setUp(self) -> None:
+        self.temporary = TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.local = self.root / "local"
+        self.policy_path = self.local / "DayZ_MCP" / "launcher-policy.json"
+        self.policy_path.parent.mkdir(parents=True)
+        self.home = self.root / "home"
+        self.source = self.root / "ExampleMod"
+        self.source.mkdir()
+        self.environ = {"LOCALAPPDATA": str(self.local), "USERPROFILE": str(self.home)}
+        self.prerequisites = {
+            name: {"ok": True, "path": str(self.root / name)}
+            for name in setup_cmd._PYTHON_POLICY_PREREQUISITES
+        }
+
+    def plan(self) -> dict[str, object]:
+        return setup_cmd._plan_python_launcher_policy(
+            environ=self.environ,
+            prerequisites=self.prerequisites,
+            item_root=self.root / "item",
+            project_mod="ExampleMod",
+            project_source=str(self.source),
+            project_dev_root=None,
+        )
+
+    def test_an_existing_policy_the_builder_refuses_says_which_key_failed(self) -> None:
+        self.policy_path.write_text(
+            '{"format_version": 1, "projects": []}\n', encoding="utf-8"
+        )
+        result = self.plan()
+        where = "projects: must be a list of 1 to 128 projects"
+        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(result["missing"], ["policy_invalid"])
+        self.assertEqual(result["detail"], where)
+        self.assertEqual(result["remedy"], f"{setup_cmd._POLICY_INVALID_REMEDY}: {where}")
+
+    def test_a_policy_full_of_projects_says_where_when_one_more_is_added(self) -> None:
+        source = make_fixture_source(
+            self.root / "fixture", mods=tuple(f"Mod{index}" for index in range(128))
+        )
+        self.policy_path.write_text(json.dumps(source), encoding="utf-8")
+        result = self.plan()
+        where = "projects: must be a list of 1 to 128 projects"
+        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(result["missing"], ["policy_invalid"])
+        self.assertEqual(result["detail"], where)
+        self.assertTrue(result["remedy"].endswith(f": {where}"))
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires Windows")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import importlib
 import json
 import os
@@ -227,6 +228,117 @@ class LauncherPolicySourceTest(unittest.TestCase):
                 self.assertNotEqual(selected.resolve(), EXAMPLE_POLICY.resolve())
                 with self.assertRaisesRegex(ValueError, "policy_source_missing"):
                     self.builder.load_launcher_policy_source(selected)
+
+
+class PolicySourceSchemaWhereTest(unittest.TestCase):
+    """A refused policy names the project and the key that failed."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.builder = importlib.import_module("build_native_launcher")
+
+    def where(self, document: object) -> str:
+        with self.assertRaises(ValueError) as caught:
+            self.builder.validate_launcher_policy_source(document)
+        error = caught.exception
+        self.assertIsInstance(error, self.builder.PolicySourceSchemaError)
+        self.assertEqual(str(error), "policy_source_schema")
+        return error.where
+
+    def test_a_wrong_format_version_is_named(self) -> None:
+        document = _intent_template()
+        document["format_version"] = 2
+        self.assertEqual(self.where(document), "format_version")
+
+    def test_an_unknown_project_key_is_named(self) -> None:
+        document = _intent_template()
+        document["projects"][0]["foo"] = 1
+        self.assertEqual(
+            self.where(document), "projects[0] (ExampleMod): unknown keys: foo"
+        )
+
+    def test_a_missing_project_key_is_named(self) -> None:
+        document = _intent_template()
+        del document["projects"][0]["mods_root"]
+        self.assertEqual(
+            self.where(document), "projects[0] (ExampleMod): missing keys: mods_root"
+        )
+
+    def test_missing_aliases_are_listed(self) -> None:
+        document = _intent_template()
+        del document["projects"][0]["mission_aliases"]["livonia"]
+        del document["projects"][0]["mission_aliases"]["sakhal"]
+        self.assertEqual(
+            self.where(document),
+            "projects[0] (ExampleMod): mission_aliases: missing livonia, sakhal",
+        )
+
+    def test_a_non_bool_allow_root_junction_is_named(self) -> None:
+        document = _intent_template()
+        document["projects"][0]["dev_root"]["allow_root_junction"] = "yes"
+        self.assertEqual(
+            self.where(document),
+            "projects[0] (ExampleMod): dev_root: allow_root_junction must be true or false",
+        )
+
+    def test_a_repeated_mod_and_dev_root_is_named(self) -> None:
+        document = _intent_template()
+        document["projects"].append(copy.deepcopy(document["projects"][0]))
+        self.assertEqual(
+            self.where(document),
+            "projects[1] (ExampleMod): the same mod and dev_root as an earlier project",
+        )
+
+    def test_a_bad_mod_name_is_left_out_of_the_where(self) -> None:
+        document = _intent_template()
+        document["projects"][0]["mod"] = "not a mod name"
+        self.assertEqual(
+            self.where(document), "projects[0]: mod must be a valid mod name"
+        )
+
+    def test_a_path_value_is_never_in_the_where(self) -> None:
+        document = _intent_template()
+        document["projects"][0]["game_directory"] = r"relative\personal\path"
+        self.assertEqual(
+            self.where(document),
+            "projects[0] (ExampleMod): game_directory must be a local absolute path",
+        )
+        document = _intent_template()
+        document["projects"][0]["mods_root"] = r"C:\Users\someone\elsewhere"
+        self.assertEqual(
+            self.where(document),
+            "projects[0] (ExampleMod): mods_root must be one of mod_roots",
+        )
+
+    def test_an_invented_key_name_is_quoted_and_cut(self) -> None:
+        document = _intent_template()
+        document["projects"][0]["not a key"] = 1
+        self.assertEqual(
+            self.where(document), "projects[0] (ExampleMod): unknown keys: 'not a key'"
+        )
+        long_key = "k" * 60
+        document = _intent_template()
+        document["projects"][0][long_key] = 1
+        self.assertEqual(
+            self.where(document),
+            "projects[0] (ExampleMod): unknown keys: " + repr(long_key)[:40],
+        )
+
+    def test_a_root_list_out_of_range_is_named_by_its_key(self) -> None:
+        document = _intent_template()
+        document["projects"][0]["mod_roots"] = []
+        self.assertEqual(
+            self.where(document),
+            "projects[0] (ExampleMod): mod_roots: must be a list of 1 to 64 roots",
+        )
+
+    def test_the_where_never_carries_a_mission_alias_path(self) -> None:
+        document = _intent_template()
+        document["projects"][0]["mission_aliases"]["chernarus"] = r"C:\Windows"
+        self.assertEqual(
+            self.where(document),
+            "projects[0] (ExampleMod): mission_aliases: chernarus is outside mission_roots",
+        )
 
 
 class SealedRootTest(unittest.TestCase):

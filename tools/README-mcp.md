@@ -681,6 +681,8 @@ The builder refuses anything else with `policy_source_schema`, and the sealed wo
 
 Locate the file with `--policy PATH`, then `DAYZ_MCP_LAUNCHER_POLICY`, then `%LOCALAPPDATA%\DayZ_MCP\launcher-policy.json`. An empty env value is an error, not a fallback. The published example is never selected.
 
+When the builder refuses a policy with `policy_source_schema`, `setup` says which project and key failed: its `detail` names them and the remedy ends with the same phrase.
+
 Exceptional `python -m dayz_mcp.admin_cli` release/reconcile operations require a real interactive TTY, a non-empty reason, and exact typed confirmation. They are not MCP tools and are not a normal queue-bypass mechanism.
 
 ## Steam client DLLs in the AddonBuilder tree
