@@ -18,6 +18,9 @@ LFHELI_TYPES = [
     "LFHeli_HH60G",
     "LFHeli_HH60G_V18",
     "LFHeli_OH1_W",
+    "LFHeli_MH6",
+    "LFHeli_MH6_Transport",
+    "LFHeli_Gaviota",
 ]
 
 # Extracted from willy92wins/LFHeli 0358a4c9 (V1, GA284). Only plain scalar
