@@ -390,11 +390,28 @@ re-measured: the code citations are the 1.30.164289 vanilla scripts.
 ## Fly or fire from a seat
 
 `weapon_aim` and `player_look_at` refuse a seated player (`player_in_vehicle`,
-`in_vehicle`). From a seat `input_trigger(kind="input")` holds a UAInput action
-at a value with `UAInterface.SyncedOverride`. It requires DayZDiag 1.30 (the
-retail client and `DayZServer_x64.exe` do not compile `INPUT_OVERRIDE`; the
-answer there is `input_override_unavailable`) and a PBO that announces
-`input_override`.
+`in_vehicle`). `input_trigger(kind="input")` drives UAInput actions from a
+seat; `authority` picks the side that holds them.
+
+- `authority="client"` (the default) holds them on the client with
+  `UAInterface.SyncedOverride`, so the game's own view actions obey it, and
+  fills `MCPHeldInput` there. It requires DayZDiag 1.30 (the retail client and
+  `DayZServer_x64.exe` do not compile `INPUT_OVERRIDE`; the answer there is
+  `input_override_unavailable`) and a PBO that announces `input_override`.
+- `authority="server"` holds them only in `MCPHeldInput` on the server, for
+  the player `uid` names (empty is the first player), which is what a mod
+  vehicle that the server simulates reads. There is no engine call, so it also
+  works on `DayZServer_x64.exe` and never answers `input_override_unavailable`
+  or `input_override_refused`. Only `phase="press"` (with `ttl_s`, same bounds
+  as the client's) and `phase="release"`; `click` and `hold` are `bad_args`.
+  It answers in the same tick with `window_active` false (`IsAppActive` is the
+  client's) and needs a PBO that announces `input_override_server`; a PBO that
+  does not gets `bridge_capability_missing`.
+
+If the mod reads the action on both sides, make one call per side: each side
+holds its own table and releases it on its own. `restore_gameplay` is a client
+command and does not reach the server's hold; on the server let `phase="release"`
+or `ttl_s` end it.
 
 ### Turn the view
 
@@ -441,17 +458,28 @@ repeat the `press` with new values to move the stick (a press while a press is
 held releases the actions the new map drops, gives the rest the new value and
 restarts `ttl_s`). End with `input_trigger(kind="input", phase="release")`;
 `restore_gameplay`, a player change or death, shutdown and the lease close also
-release them, and `ttl_s` releases them on its own. To **fire a mod's action
-from a passenger seat**, `input_trigger(kind="input", name="UAMyFire")` or
-`inputs={"UAMyFire": 1.0}` with `phase="press"`, `camera_get` before and after
-to see the view turn, then `phase="release"`; `phase="click"` holds it until
-the client's `CommandHandler` has run a full tick after the press.
+release them, and `ttl_s` releases them on its own. The same call with
+`authority="server"` is the server half, for a mod vehicle the server
+simulates: `input_trigger(kind="input", authority="server", phase="press",
+inputs={"UAMyCollectiveUp": 1.0, "UAMyCyclicForward": 0.3}, ttl_s=5)` fills
+only `MCPHeldInput` for that player (`uid`, empty for the first), with no
+engine override and no `SyncedOverride` call, and answers in the same tick
+with `window_active` false. Repeat the `press` to move the stick and end with
+`input_trigger(kind="input", authority="server", phase="release")`; `ttl_s`, a
+death, the player leaving (`GetIdentity()` null), another press that drops an
+action or targets another player, the server's lease close and shutdown also
+release it, and `restore_gameplay` is not sent to the server. To **fire a
+mod's action from a passenger seat**, `input_trigger(kind="input",
+name="UAMyFire")` or `inputs={"UAMyFire": 1.0}` with `phase="press"`,
+`camera_get` before and after to see the view turn, then `phase="release"`;
+`phase="click"` holds it until the client's `CommandHandler` has run a full
+tick after the press.
 
 ### What the answer carries
 
 Each entry of `inputs` is `name`, `input_id` and `value` (what was asked),
 plus `window_active` (`GetGame().IsAppActive()`), read while the override is
-still held.
+still held on the client; the server answers it false.
 
 ## Session shape
 
