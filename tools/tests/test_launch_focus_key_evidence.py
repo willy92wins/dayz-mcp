@@ -666,7 +666,7 @@ class PreviousWindowTest(_Case):
         at = self.tick(guard, 1.0)
         (entry,) = steals(guard)
         self.assert_seconds(entry["prev_front_s"], at - again, "prev_front_s")
-        self.assertEqual(self.desk.kind_reads, [OTHER])
+        self.assertEqual(self.desk.kind_reads, [PERSON, OTHER])
 
 
 class ClassifyWindowTest(unittest.TestCase):

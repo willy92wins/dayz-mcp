@@ -44,6 +44,8 @@ PERSON_E = 20
 EXTRA_PIDS = {PERSON_B: 903, PERSON_C: 904, PERSON_D: 905, PERSON_E: 906}
 TASKBAR = 99
 SHELL_PID = 902
+DESKTOP = 98
+SWITCHER = 96
 
 
 class _Desk(FakeDesktop):
@@ -397,6 +399,172 @@ class WindowGoneTest(_Case):
         summary = guard.summary()
         self.assertEqual((summary["steals"], summary["window_gone"]), (1, 0))
         self.assertIs(self.steals(guard)[-1]["window_gone"], False)
+
+
+class FrontKindTest(_Case):
+    """Shell windows never become the person's application window."""
+
+    def shell(self, hwnd: int) -> None:
+        self.desk.pids[hwnd] = SHELL_PID
+        self.desk.kinds[hwnd] = "shell"
+
+    def test_alt_tab_through_the_switcher_does_not_give_dayz_away(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.setUp()
+                options: dict[str, object] = {"watch_s": 300.0}
+                if late:
+                    options["late_poll_s"] = 0.1
+                guard = self.guard(**options)
+                guard.add_pids([CLIENT_PID, SERVER_PID], foreground_before=PERSON)
+                self.tick(guard)
+                if late:
+                    self.tick(guard, 301.0)
+                step = 0.1 if late else 0.025
+                self.shell(SWITCHER)
+                self.desk.steal(SWITCHER)  # the Alt+Tab list has the front for a moment
+                self.desk.keys = True
+                self.tick(guard, step)
+                self.desk.hidden.add(SWITCHER)  # the list hides when the switch completes
+                self.desk.steal(CLIENT)
+                self.tick(guard, step)
+                self.desk.keys = False
+                self.assertEqual(self.desk.minimizes(), [])
+                summary = guard.summary()
+                self.assertEqual(summary["window_gone"], 0)
+                self.assertIsNone(summary["disarmed"])
+                if late:
+                    self.assertEqual(summary["steals"], 0)
+                else:
+                    self.assertEqual(summary["user_switched"], 1)
+
+    def test_a_shell_window_seen_first_does_not_arm_the_gone_rule(self) -> None:
+        guard = self.guard()
+        self.shell(SWITCHER)
+        self.desk.front = SWITCHER  # the first front window the guard sees
+        self.desk.z = [SWITCHER, OTHER, PERSON]
+        guard.add_pids([CLIENT_PID, SERVER_PID])
+        self.tick(guard)
+        self.desk.keys = True
+        self.tick(guard)
+        self.desk.hidden.add(SWITCHER)
+        self.desk.steal(CLIENT)
+        self.tick(guard)
+        self.desk.keys = False
+        self.assertEqual(self.desk.minimizes(), [])
+        summary = guard.summary()
+        self.assertEqual(
+            (summary["steals"], summary["window_gone"], summary["user_switched"]),
+            (1, 0, 1),
+        )
+
+    def test_a_taskbar_minimize_with_foreground_before_is_given_back(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.setUp()
+                options: dict[str, object] = {"watch_s": 300.0}
+                if late:
+                    options["late_poll_s"] = 0.1
+                guard = self.guard(**options)
+                guard.add_pids([CLIENT_PID, SERVER_PID], foreground_before=PERSON)
+                self.tick(guard)
+                if late:
+                    self.tick(guard, 301.0)
+                step = 0.1 if late else 0.025
+                self.shell(TASKBAR)
+                self.desk.mouse = True
+                self.desk.cursor = TASKBAR
+                self.tick(guard, step)  # the click on the taskbar button
+                self.desk.steal(TASKBAR)
+                self.desk.minimized.add(PERSON)
+                self.tick(guard, step)
+                self.desk.mouse = False
+                self.desk.cursor = SERVER
+                self.desk.steal(SERVER)
+                self.tick(guard, step)
+                self.assertEqual(self.desk.minimizes(), [SERVER])
+                self.assertEqual(self.desk.shows(), [SERVER])
+                summary = guard.summary()
+                self.assertEqual(
+                    (summary["window_gone"], summary["user_switched"]), (1, 0)
+                )
+                self.assertIsNone(summary["disarmed"])
+
+    def test_a_shell_foreground_before_is_not_the_application_window(self) -> None:
+        guard = self.guard()
+        self.shell(TASKBAR)
+        self.desk.front = TASKBAR
+        self.desk.z = [TASKBAR, CLIENT, SERVER, PERSON]
+        guard.add_pids([CLIENT_PID, SERVER_PID], foreground_before=TASKBAR)
+        self.tick(guard)
+        self.desk.person_closes(TASKBAR)
+        self.desk.steal(CLIENT)
+        self.tick(guard)
+        self.assertEqual(self.desk.minimizes(), [])
+        summary = guard.summary()
+        self.assertEqual((summary["no_previous"], summary["window_gone"]), (1, 0))
+
+    def test_extend_with_a_shell_foreground_before_keeps_the_application_window(
+        self,
+    ) -> None:
+        guard = self.guard()
+        guard.add_pids([CLIENT_PID], foreground_before=PERSON)
+        self.tick(guard)
+        self.shell(TASKBAR)
+        self.assertTrue(guard.extend([SERVER_PID], foreground_before=TASKBAR))
+        self.desk.z = [PERSON, SERVER, OTHER]
+        self.desk.person_minimizes(PERSON)
+        self.tick(guard)
+        self.assertEqual(self.desk.minimizes(), [SERVER])
+        self.assertEqual(guard.summary()["window_gone"], 1)
+        self.assertIs(self.steals(guard)[-1]["window_gone"], True)
+
+
+class WindowGoneConsumedTest(_Case):
+    """A window_gone transition is consumed by the steal that handled it."""
+
+    def desktop(self) -> None:
+        self.desk.pids[DESKTOP] = SHELL_PID
+        self.desk.kinds[DESKTOP] = "shell"
+
+    def test_a_window_that_went_away_is_not_gone_again_for_the_next_steal(self) -> None:
+        guard = self.armed()
+        self.desktop()
+        self.desk.z = [PERSON, SERVER, DESKTOP, OTHER]
+        self.desk.person_minimizes(PERSON)  # the front goes to the server
+        self.tick(guard)  # given back: the desktop takes the front
+        self.assertEqual(self.desk.minimizes(), [SERVER])
+        self.assertEqual(self.desk.front, DESKTOP)
+        self.desk.mouse = True
+        self.desk.cursor = CLIENT
+        self.tick(guard, 0.2)  # the person clicks DayZ
+        self.desk.mouse = False
+        self.desk.steal(CLIENT)
+        self.tick(guard)
+        self.assertEqual(self.desk.minimizes(), [SERVER])
+        summary = guard.summary()
+        self.assertEqual(
+            (summary["steals"], summary["window_gone"], summary["user_switched"]),
+            (2, 1, 1),
+        )
+        last = self.steals(guard)[-1]
+        self.assertIs(last["window_gone"], False)
+        self.assertEqual(last["outcome"], "user_switched")
+
+    def test_a_re_activating_dayz_window_uses_up_the_attempts(self) -> None:
+        guard = self.armed()
+        self.desktop()
+        self.desk.z = [PERSON, CLIENT, DESKTOP]
+        self.desk.restore_activates = True  # showing it again brings it to the front
+        self.desk.person_minimizes(PERSON)  # the front goes to the client
+        self.assertEqual(self.desk.front, CLIENT)
+        self.tick(guard)  # gone: client minimized, desktop takes the front, shown again
+        for _ in range(32):
+            self.tick(guard)
+        summary = guard.summary()
+        self.assertEqual(summary["disarmed"], "max_returns")
+        self.assertLess(len(self.desk.minimizes()), 10)
+        self.assertEqual(guard.evidence()["dropped"], 0)
 
 
 class LatePhaseTest(_Case):

@@ -26,7 +26,8 @@ and not while the button stays down; a foreground window that is not
 one of the run's is not a steal and becomes the person window; a run window that
 takes the front is one steal. The guard remembers the person's last application
 window -- the last window in front that is not the run's and that window_kind
-does not call "shell" (asked only when the window in front changes) -- and in
+does not call "shell" (asked as windows come to the front, and for the
+first one only once it is no longer up) -- and in
 every poll whether it is up (a window that exists, is not minimized and is
 visible; without is_visible, one that exists and is not minimized). When that
 window is not up any more and it was up at most INTENT_S ago, the person
@@ -836,6 +837,8 @@ class FocusGuard:
         self._person_kind: str | None = None
         self._app_window: int | None = None
         self._app_up_at: float | None = None
+        # None until a window first seen without asking its kind is classified.
+        self._app_kind: str | None = None
         self._front_seen = False
         self._last_mouse: float | None = None
         self._last_key: float | None = None
@@ -1013,14 +1016,21 @@ class FocusGuard:
         ):
             self._app_window = None
             self._app_up_at = None
+            self._app_kind = None
         if foreground_before:
+            self._front_seen = True
             before = int(foreground_before)
             if self.fns.window_pid(before) not in self._pids:
                 if self._person != before:
                     self._person_since = now
                 self._person = before
-                self._app_window = before
-                self._app_up_at = now
+                kind = self._read_window_kind(before)
+                self._person_kind_for = before
+                self._person_kind = kind
+                if kind != "shell":
+                    self._app_window = before
+                    self._app_up_at = now
+                    self._app_kind = kind
 
     def step(self) -> None:
         # The evidence readers run after the poll, without the lock, so a
@@ -1093,12 +1103,31 @@ class FocusGuard:
             if self._in_steal:
                 self._touch_front(now)
                 return
+            if (
+                self._app_window is not None
+                and not app_up
+                and self._app_kind is None
+            ):
+                # A window first seen without asking its kind counts unless the
+                # reader says "shell"; it is asked once it is no longer up.
+                kind = self._read_window_kind(self._app_window)
+                self._person_kind_for = self._app_window
+                self._person_kind = kind
+                if kind == "shell":
+                    self._app_window = None
+                    self._app_up_at = None
+                else:
+                    self._app_kind = kind
             gone = (
                 self._app_window is not None
                 and not app_up
                 and self._app_up_at is not None
                 and now - self._app_up_at <= self.intent_s
             )
+            if gone:
+                # Consumed by this steal: a later steal inside intent_s is not
+                # another disappearance of the same window.
+                self._app_up_at = None
             if late and not gone:
                 # Late phase: only a steal caused by the person's window going
                 # away is acted on; any other is left alone, uncounted.
@@ -1328,12 +1357,14 @@ class FocusGuard:
         if not self._front_seen:
             self._front_seen = True
             self._app_window = hwnd
+            self._app_kind = None
             return
         kind = self._read_window_kind(hwnd)
         self._person_kind_for = hwnd
         self._person_kind = kind
         if kind != "shell":
             self._app_window = hwnd
+            self._app_kind = kind
 
     def _window_up(self, hwnd: int) -> bool:
         """It exists, it is not minimized and it is visible."""
