@@ -15,6 +15,13 @@ without using up one of the MAX_RETURNS attempts. With late_poll_s the guard
 goes on for the whole run: after the watch it only acts on those steals, polling
 every late_poll_s.
 
+A person who goes to DayZ on purpose keeps it: when their window hides itself,
+minimizes itself or is destroyed, a click on a DayZ window, Alt+Tab or Win+Tab
+(Tab among the names of the switch-key press), or a click on another window such
+as the taskbar from a window that only hid, is not a gone window. The steal then
+follows the usual path inside the watch, and in the late phase it is neither
+acted on nor counted.
+
 No test touches the desktop or starts a thread.
 """
 from __future__ import annotations
@@ -55,13 +62,21 @@ class _Desk(FakeDesktop):
         super().__init__()
         self.kinds: dict[int, object] = {}
         self.kind_reads: list[int] = []
+        self.key_names: tuple[str, ...] = ()
 
     def window_kind(self, hwnd: int):
         self.kind_reads.append(hwnd)
         return self.kinds.get(hwnd, "app")
 
+    def switch_key_names(self):
+        return self.key_names
+
     def fns(self):
-        return replace(super().fns(), window_kind=self.window_kind)
+        return replace(
+            super().fns(),
+            window_kind=self.window_kind,
+            switch_key_names=self.switch_key_names,
+        )
 
 
 class _Case(unittest.TestCase):
@@ -107,6 +122,52 @@ class _Case(unittest.TestCase):
         self.desk.steal(CLIENT)
         self.tick(guard)
         self.assertEqual(self.desk.front, PERSON)
+
+    def phase_guard(self, late: bool, **overrides) -> FocusGuard:
+        """An armed guard inside the watch, or at 301 s with the late phase."""
+        options: dict[str, object] = {"watch_s": 300.0}
+        if late:
+            options["late_poll_s"] = launch_focus.LATE_POLL_S
+        options.update(overrides)
+        guard = self.guard(**options)
+        guard.add_pids([CLIENT_PID, SERVER_PID], foreground_before=PERSON)
+        self.tick(guard)
+        if late:
+            self.tick(guard, 301.0)
+        return guard
+
+    def phase_step(self, late: bool) -> float:
+        return launch_focus.LATE_POLL_S if late else 0.025
+
+    def assert_dayz_kept(self, guard: FocusGuard, late: bool) -> None:
+        self.assertEqual(self.desk.calls, [])
+        summary = guard.summary()
+        self.assertIsNone(summary["disarmed"])
+        self.assertTrue(guard.armed)
+        self.assertEqual(summary["window_gone"], 0)
+        if late:
+            for key in ("steals", "user_switched", "returned", "elsewhere", "failed"):
+                self.assertEqual(summary[key], 0, key)
+            self.assertEqual(
+                [entry["kind"] for entry in guard.evidence()["entries"]], ["arm"]
+            )
+        else:
+            self.assertEqual(
+                (summary["steals"], summary["user_switched"]), (1, 1)
+            )
+            self.assertIs(self.steals(guard)[-1]["window_gone"], False)
+
+    def assert_given_back(self, guard: FocusGuard, target: int) -> None:
+        self.assertIn(target, self.desk.minimizes())
+        self.assertIn(target, self.desk.shows())
+        self.assertNotIn(self.desk.front, (CLIENT, SERVER))
+        summary = guard.summary()
+        self.assertIsNone(summary["disarmed"])
+        self.assertTrue(guard.armed)
+        self.assertEqual((summary["steals"], summary["window_gone"]), (1, 1))
+        self.assertEqual(summary["user_switched"], 0)
+        entry = self.steals(guard)[-1]
+        self.assertIs(entry["window_gone"], True)
 
 
 class WindowGoneTest(_Case):
@@ -567,9 +628,221 @@ class WindowGoneConsumedTest(_Case):
         self.assertEqual(guard.evidence()["dropped"], 0)
 
 
+class PersonChoseDayzTest(_Case):
+    """Going to DayZ on purpose keeps DayZ, though the window left behind
+    hides itself, minimizes itself or is destroyed (inbox 62f0)."""
+
+    def left_behind(self, how: str) -> None:
+        if how == "hides":
+            self.desk.steal(CLIENT)
+            self.desk.program_hides(PERSON)
+        elif how == "minimizes":
+            self.desk.z = [PERSON, CLIENT, SERVER, OTHER]
+            self.desk.person_minimizes(PERSON)
+        else:
+            self.desk.steal(CLIENT)
+            self.desk.person_closes(PERSON)
+        self.assertEqual(self.desk.front, CLIENT)
+
+    def test_a_click_on_dayz_from_a_window_that_goes_away_keeps_dayz(self) -> None:
+        for late in (False, True):
+            for how in ("hides", "minimizes", "is_destroyed"):
+                with self.subTest(late=late, how=how):
+                    self.setUp()
+                    guard = self.phase_guard(late)
+                    step = self.phase_step(late)
+                    self.desk.mouse = True
+                    self.desk.cursor = CLIENT
+                    self.tick(guard, step)  # the click on DayZ
+                    self.desk.mouse = False
+                    self.left_behind(how)
+                    self.tick(guard, step)  # the steal
+                    self.assert_dayz_kept(guard, late)
+
+    def test_alt_tab_from_a_window_that_goes_away_keeps_dayz(self) -> None:
+        for late in (False, True):
+            for how in ("hides", "minimizes", "is_destroyed"):
+                for names in (("alt", "tab"), ("win", "tab")):
+                    with self.subTest(late=late, how=how, names=names):
+                        self.setUp()
+                        guard = self.phase_guard(late)
+                        step = self.phase_step(late)
+                        self.desk.keys = True
+                        self.desk.key_names = names
+                        self.tick(guard, step)  # switch key down; names read after the poll
+                        self.left_behind(how)
+                        self.tick(guard, step)  # the steal
+                        self.desk.keys = False
+                        self.desk.key_names = ()
+                        self.assert_dayz_kept(guard, late)
+
+    def test_without_a_names_reader_alt_tab_does_not_keep_dayz(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.setUp()
+                guard = self.phase_guard(
+                    late, fns=replace(self.desk.fns(), switch_key_names=None)
+                )
+                step = self.phase_step(late)
+                self.desk.history = [CLIENT]
+                self.desk.keys = True
+                self.desk.key_names = ("alt", "tab")  # no reader asks for it
+                self.tick(guard, step)
+                self.desk.program_hides(PERSON)
+                self.assertEqual(self.desk.front, CLIENT)
+                self.tick(guard, step)
+                self.desk.keys = False
+                self.desk.key_names = ()
+                self.assert_given_back(guard, CLIENT)
+
+    def test_a_click_on_the_taskbar_from_a_window_that_hides_keeps_dayz(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.setUp()
+                guard = self.phase_guard(late)
+                step = self.phase_step(late)
+                self.desk.pids[TASKBAR] = SHELL_PID
+                self.desk.kinds[TASKBAR] = "shell"
+                self.desk.mouse = True
+                self.desk.cursor = TASKBAR
+                self.tick(guard, step)  # the click on DayZ's taskbar button
+                self.desk.steal(TASKBAR)  # the taskbar has the front for a moment
+                self.desk.program_hides(PERSON)  # the window hides itself
+                self.tick(guard, step)
+                self.desk.mouse = False
+                self.desk.cursor = CLIENT
+                self.desk.steal(CLIENT)
+                self.tick(guard, step)  # the steal
+                self.assert_dayz_kept(guard, late)
+
+
+class WindowStillGoneTest(_Case):
+    """Ways a window goes away where the person did not choose DayZ are still
+    given back, inside the watch and in the late phase (inbox 62f0)."""
+
+    def test_the_close_button_of_a_window_that_only_hides_is_given_back(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.setUp()
+                guard = self.phase_guard(late)
+                step = self.phase_step(late)
+                self.desk.history = [CLIENT]  # the client had the front before
+                self.desk.mouse = True
+                self.desk.cursor = PERSON
+                self.tick(guard, step)  # the click on its X
+                self.desk.mouse = False
+                self.desk.cursor = CLIENT
+                self.desk.program_hides(PERSON)  # the program hides it instead
+                self.assertEqual(self.desk.front, CLIENT)
+                self.tick(guard, step)
+                self.assert_given_back(guard, CLIENT)
+
+    def test_the_close_button_of_a_window_that_is_destroyed_is_given_back(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.setUp()
+                guard = self.phase_guard(late)
+                step = self.phase_step(late)
+                self.desk.history = [CLIENT]
+                self.desk.mouse = True
+                self.desk.cursor = PERSON
+                self.tick(guard, step)  # the click on its X
+                self.desk.mouse = False
+                self.desk.cursor = CLIENT
+                self.desk.person_closes(PERSON)
+                self.assertEqual(self.desk.front, CLIENT)
+                self.tick(guard, step)
+                self.assert_given_back(guard, CLIENT)
+
+    def test_alt_f4_is_given_back(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.setUp()
+                guard = self.phase_guard(late)
+                step = self.phase_step(late)
+                self.desk.history = [CLIENT]
+                self.desk.keys = True
+                self.desk.key_names = ("alt",)  # no Tab: not Alt+Tab
+                self.tick(guard, step)
+                self.desk.person_closes(PERSON)
+                self.assertEqual(self.desk.front, CLIENT)
+                self.tick(guard, step)
+                self.desk.keys = False
+                self.desk.key_names = ()
+                self.assert_given_back(guard, CLIENT)
+
+    def test_the_minimize_button_is_given_back(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.setUp()
+                guard = self.phase_guard(late)
+                step = self.phase_step(late)
+                self.desk.z = [PERSON, SERVER, OTHER]
+                self.desk.mouse = True
+                self.desk.cursor = PERSON
+                self.tick(guard, step)  # the click on the minimize button
+                self.desk.mouse = False
+                self.desk.cursor = SERVER
+                self.desk.person_minimizes(PERSON)  # the server takes the front
+                self.assertEqual(self.desk.front, SERVER)
+                self.tick(guard, step)
+                self.assert_given_back(guard, SERVER)
+
+    def test_a_minimize_from_the_taskbar_is_given_back(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.setUp()
+                guard = self.phase_guard(late)
+                step = self.phase_step(late)
+                self.desk.pids[TASKBAR] = SHELL_PID
+                self.desk.kinds[TASKBAR] = "shell"
+                self.desk.mouse = True
+                self.desk.cursor = TASKBAR
+                self.tick(guard, step)  # the click on the taskbar button
+                self.desk.steal(TASKBAR)
+                self.desk.minimized.add(PERSON)
+                self.tick(guard, step)
+                self.desk.mouse = False
+                self.desk.cursor = SERVER
+                self.desk.steal(SERVER)
+                self.tick(guard, step)
+                self.assert_given_back(guard, SERVER)
+
+    def test_win_down_is_given_back(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.setUp()
+                guard = self.phase_guard(late)
+                step = self.phase_step(late)
+                self.desk.z = [PERSON, SERVER, OTHER]
+                self.desk.keys = True
+                self.desk.key_names = ("win",)  # no Tab: Win+Down, not Win+Tab
+                self.tick(guard, step)
+                self.desk.person_minimizes(PERSON)  # the server takes the front
+                self.assertEqual(self.desk.front, SERVER)
+                self.tick(guard, step)
+                self.desk.keys = False
+                self.desk.key_names = ()
+                self.assert_given_back(guard, SERVER)
+
+    def test_a_window_that_hides_with_nobody_touching_anything_is_given_back(
+        self,
+    ) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.setUp()
+                guard = self.phase_guard(late)
+                step = self.phase_step(late)
+                self.desk.history = [CLIENT]
+                self.desk.program_hides(PERSON)  # no click, no key
+                self.assertEqual(self.desk.front, CLIENT)
+                self.tick(guard, step)
+                self.assert_given_back(guard, CLIENT)
+
+
 class LatePhaseTest(_Case):
     def test_the_late_poll_constant_and_default(self) -> None:
-        self.assertEqual(launch_focus.LATE_POLL_S, 0.1)
+        self.assertEqual(launch_focus.LATE_POLL_S, 0.05)
         params = inspect.signature(FocusGuard).parameters
         self.assertIsNone(params["late_poll_s"].default)
         self.assertEqual(params["late_poll_s"].kind, inspect.Parameter.KEYWORD_ONLY)

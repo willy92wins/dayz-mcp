@@ -20,7 +20,9 @@ front, or what was in front before. Each steal entry of FocusGuard.evidence() no
   prev_front_s          "unknown") and how long the guard had seen it there
 
 The decision does not change: same outcomes, same counters, same minimize and show
-calls. Windows appear only as categories and ordinals, never as a handle, pid, class,
+calls (since the gone-window round, Tab among the names of a switch-key press
+counts as the person choosing DayZ; see test_launch_focus_window_gone.py).
+Windows appear only as categories and ordinals, never as a handle, pid, class,
 title or executable name. No test touches the desktop, sends input or starts a thread.
 """
 from __future__ import annotations

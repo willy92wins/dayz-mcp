@@ -342,7 +342,7 @@ class LaunchFocusGuardWiringTest(_LifecycleCase):
         self.assertNotIn(RUN_ID, self.lifecycle._focus_guards)
 
     def test_the_lifecycle_passes_the_late_poll_and_the_constant_is_the_modules(self) -> None:
-        self.assertEqual(launch_focus.LATE_POLL_S, 0.1)
+        self.assertEqual(launch_focus.LATE_POLL_S, 0.05)
         self.lifecycle._arm_launch_focus(IDENTITY_A, RUN_ID, 41)
         guard = self.lifecycle._focus_guards[RUN_ID]
         self.assertEqual(guard.late_poll_s, launch_focus.LATE_POLL_S)

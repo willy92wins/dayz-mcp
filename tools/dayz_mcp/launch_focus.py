@@ -31,15 +31,23 @@ first one only once it is no longer up) -- and in
 every poll whether it is up (a window that exists, is not minimized and is
 visible; without is_visible, one that exists and is not minimized). When that
 window is not up any more and it was up at most INTENT_S ago, the person
-minimized or closed it: the steal is given back whatever key or button was
-pressed, and it does not use up one of the MAX_RETURNS attempts. Any other
-steal: intent is checked first (a switch key seen within INTENT_S, or a mouse
-button seen within INTENT_S with the window under the cursor read when the
+minimized or closed it and the steal is given back whatever key or button was
+pressed, without using up one of the MAX_RETURNS attempts -- unless the person
+chose DayZ: a mouse button seen down within INTENT_S whose press fell in a
+window of the run; a switch key seen within INTENT_S with Tab among the names
+of that press (Alt+Tab or Win+Tab; without a names reader this does not apply);
+or a window that only hid (it exists, is not minimized and is_visible says no)
+with a mouse button seen down within INTENT_S that fell in another window. Such
+a steal follows the usual path below, and in the late phase it is left alone
+and not counted; the notice of the window going away is not spent. The window
+at the press and the names of the switch keys are no longer evidence only. Any
+other steal: intent is checked first (a switch key seen within INTENT_S, or a
+mouse button seen within INTENT_S with the window under the cursor read when the
 steal is detected not the person window), then a previous window to give back
 to, then presence (idle_s greater than PRESENT_S), then the attempt limit, then
 identity (verify), and only then the give-back. The window at the press is
-recorded with its provenance, for the evidence only, and what a rule based on
-the press would have decided is logged, never applied. Each steal also records
+recorded with its provenance, and whether a rule based on it would have called
+the steal a switch is logged, never applied. Each steal also records
 whether the person's window had gone away ("window_gone"), how long a run window
 kept the front, the switch keys of the last press, which run window took the
 front, and what was in front before it. Intent and presence are heuristics:
@@ -152,7 +160,8 @@ WATCH_S = 300.0
 POLL_S = 0.025
 # The late phase (inbox 62f0): once the watch of a launch has elapsed, the
 # guard polls at this interval and acts only on the steals of a gone window.
-LATE_POLL_S = 0.1
+# 0.1 s let a click or a Tab press of 80-100 ms slip through.
+LATE_POLL_S = 0.05
 PRESENT_S = 200.0
 INTENT_S = 0.75
 MAX_RETURNS = 3
@@ -1124,6 +1133,10 @@ class FocusGuard:
                 and self._app_up_at is not None
                 and now - self._app_up_at <= self.intent_s
             )
+            if gone and self._chose_dayz(now):
+                # The person went to DayZ: not a window that went away on its
+                # own, and the notice of it going away is not spent.
+                gone = False
             if gone:
                 # Consumed by this steal: a later steal inside intent_s is not
                 # another disappearance of the same window.
@@ -1382,6 +1395,44 @@ class FocusGuard:
             return bool(reader(hwnd))
         except Exception:
             return False
+
+    def _hidden_only(self, hwnd: int) -> bool:
+        """It exists, it is not minimized, and is_visible says it is not visible."""
+        reader = self.fns.is_visible
+        if reader is None:
+            return False
+        try:
+            if not self.fns.is_window(hwnd) or self.fns.is_iconic(hwnd):
+                return False
+            return not bool(reader(hwnd))
+        except Exception:
+            return False
+
+    def _chose_dayz(self, now: float) -> bool:
+        # Within INTENT_S, a press on a run window, Tab among the switch key
+        # names of the last press (Alt+Tab, Win+Tab), or a press on another
+        # window while the person's window only hid: the person chose DayZ.
+        press_recent = (
+            self._last_mouse is not None and now - self._last_mouse <= self.intent_s
+        )
+        if (
+            press_recent
+            and self._press_window is not None
+            and self._is_run_window(self._press_window)
+        ):
+            return True
+        key_recent = (
+            self._last_key is not None and now - self._last_key <= self.intent_s
+        )
+        if key_recent and "tab" in self._key_names:
+            return True
+        return (
+            press_recent
+            and self._app_window is not None
+            and self._press_window is not None
+            and self._press_window != self._app_window
+            and self._hidden_only(self._app_window)
+        )
 
     def _read_rect(
         self, reader: Callable[..., object] | None, hwnd: int | None = None
