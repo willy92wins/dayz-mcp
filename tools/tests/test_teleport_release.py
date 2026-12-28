@@ -56,6 +56,7 @@ WATCH_MEMBERS = (
 )
 
 _STR_LIT = re.compile(r'"(?:\\.|[^"\\])*"')
+_ZERO = EnforceVector((0.0, 0.0, 0.0))
 _TO_STRING = re.compile(r"\b([A-Za-z_][\w.]*)\.ToString\(\)")
 
 
@@ -191,6 +192,8 @@ class _World:
             "GetGame": self._get_game,
             "PlayerBase": SimpleNamespace(Cast=lambda value: value),
             "LinkTo": self._link_to,
+            "SetVelocity": self._set_velocity,
+            "vector": SimpleNamespace(Zero=EnforceVector((0.0, 0.0, 0.0))),
             "s_Armed": False,
             "s_PendingUnlink": False,
             "s_Body": None,
@@ -223,6 +226,9 @@ class _World:
     def _link_to(self, body, vehicle) -> None:
         self.events.append(("link", body, vehicle))
         body.link_calls.append(vehicle)
+
+    def _set_velocity(self, body, velocity) -> None:
+        self.events.append(("velocity", body, EnforceVector(velocity)))
 
     def char(self, *, pos=(0.0, 0.0, 0.0), linked=None, floor=None) -> _Char:
         char = _Char(self.events, pos=pos)
@@ -272,7 +278,14 @@ class TeleportReleaseWatchTest(unittest.TestCase):
         )
         self.assertTrue(self.world.ns["s_PendingUnlink"])
         self.world.tick()
-        self.assertEqual(self.world.events, [("link", char, self.vehicle), ("unlink", char, self.vehicle)])
+        self.assertEqual(
+            self.world.events,
+            [
+                ("link", char, self.vehicle),
+                ("unlink", char, self.vehicle),
+                ("velocity", char, _ZERO),
+            ],
+        )
         self.assertEqual(char.unlink_calls, 1)
         self.assertIsNone(char.linked)
         # The server's correction leaves it standing: nothing more is called
@@ -282,10 +295,10 @@ class TeleportReleaseWatchTest(unittest.TestCase):
         for _ in range(15):
             self.world.tick()
         self.assertTrue(self.world.ns["s_Armed"])
-        self.assertEqual(len(self.world.events), 2)
+        self.assertEqual(len(self.world.events), 3)
         self.world.tick()
         self.assertFalse(self.world.ns["s_Armed"])
-        self.assertEqual(len(self.world.events), 2)
+        self.assertEqual(len(self.world.events), 3)
         self.assertEqual(len(self.world.logs), 1)
 
     def test_message_before_the_jump_on_the_deck_calls_nothing_until_it_arrives(self) -> None:
@@ -304,7 +317,10 @@ class TeleportReleaseWatchTest(unittest.TestCase):
         self.world.tick()
         self.assertEqual(self.world.events, [("link", char, self.vehicle)])
         self.world.tick()
-        self.assertEqual([event[0] for event in self.world.events], ["link", "unlink"])
+        self.assertEqual(
+            [event[0] for event in self.world.events],
+            ["link", "unlink", "velocity"],
+        )
 
     def test_destination_three_metres_from_the_deck_releases_after_the_jump(self) -> None:
         char = self.world.char(pos=(0.0, 0.0, 0.0), linked=self.vehicle, floor=self.vehicle)
@@ -320,7 +336,10 @@ class TeleportReleaseWatchTest(unittest.TestCase):
         self.world.tick()
         self.assertEqual(self.world.events, [("link", char, self.vehicle)])
         self.world.tick()
-        self.assertEqual([event[0] for event in self.world.events], ["link", "unlink"])
+        self.assertEqual(
+            [event[0] for event in self.world.events],
+            ["link", "unlink", "velocity"],
+        )
 
     def test_inside_five_metres_on_the_deck_without_a_jump_ends_after_one_second(self) -> None:
         char = self.world.char(pos=(0.0, 0.0, 0.0), linked=self.vehicle, floor=self.vehicle)
@@ -431,7 +450,11 @@ class TeleportReleaseWatchTest(unittest.TestCase):
         self.assertEqual(other.link_calls, [])
         self.assertEqual(
             self.world.events,
-            [("link", char, self.vehicle), ("unlink", char, self.vehicle)],
+            [
+                ("link", char, self.vehicle),
+                ("unlink", char, self.vehicle),
+                ("velocity", char, _ZERO),
+            ],
         )
         self.assertFalse(self.world.ns["s_PendingUnlink"])
 
@@ -443,7 +466,11 @@ class TeleportReleaseWatchTest(unittest.TestCase):
         self.assertEqual(char.unlink_calls, 1)
         self.assertEqual(
             self.world.events,
-            [("link", char, self.vehicle), ("unlink", char, self.vehicle)],
+            [
+                ("link", char, self.vehicle),
+                ("unlink", char, self.vehicle),
+                ("velocity", char, _ZERO),
+            ],
         )
         self.assertFalse(self.world.ns["s_PendingUnlink"])
 
@@ -454,10 +481,11 @@ class TeleportReleaseWatchTest(unittest.TestCase):
         self.world.tick()
         self.assertEqual(char.unlink_calls, 1)
         self.assertEqual(self.world.events[1], ("unlink", char, self.vehicle))
+        self.assertEqual(self.world.events[2], ("velocity", char, _ZERO))
         self.assertFalse(self.world.ns["s_PendingUnlink"])
         self.assertFalse(self.world.ns["s_Armed"])
         self.world.tick()
-        self.assertEqual(len(self.world.events), 2)
+        self.assertEqual(len(self.world.events), 3)
 
     def test_unlink_runs_on_the_linked_body_when_a_new_message_arrives(self) -> None:
         dest = (100.0, 20.0, 100.0)
@@ -467,7 +495,11 @@ class TeleportReleaseWatchTest(unittest.TestCase):
         self.assertEqual(char.unlink_calls, 1)
         self.assertEqual(
             self.world.events,
-            [("link", char, self.vehicle), ("unlink", char, self.vehicle)],
+            [
+                ("link", char, self.vehicle),
+                ("unlink", char, self.vehicle),
+                ("velocity", char, _ZERO),
+            ],
         )
         self.assertTrue(self.world.ns["s_Armed"])
         target = self.world.ns["s_Target"]
@@ -538,6 +570,8 @@ class TeleportReleaseMissionEndTest(unittest.TestCase):
             self.world.events,
             [("link", char, self.vehicle), ("unlink", char, self.vehicle)],
         )
+        # Mission teardown only lets go; it does not brake.
+        self.assertEqual([event[0] for event in self.world.events], ["link", "unlink"])
         self.assertFalse(self.world.ns["s_PendingUnlink"])
         self.assertIsNone(self.world.ns["s_Body"])
         self.assertFalse(self.world.ns["s_Armed"])
@@ -776,6 +810,14 @@ class TeleportReleaseSourceTest(unittest.TestCase):
         self.assertEqual(shutdown.count("UnlinkFromLocalSpace()"), 1)
         self.assertIn("body.UnlinkFromLocalSpace();", shutdown)
         self.assertEqual(self.source.count("UnlinkFromLocalSpace()"), 2)
+        self.assertEqual(clean(self.source).count("SetVelocity("), 1)
+        brake = "SetVelocity(body, vector.Zero);"
+        self.assertEqual(tick.count("SetVelocity("), 1)
+        self.assertIn(brake, tick)
+        block = _enclosing_block(tick, brake)
+        self.assertIn("body.UnlinkFromLocalSpace();", block)
+        self.assertLess(block.index("body.UnlinkFromLocalSpace();"), block.index(brake))
+        self.assertNotIn("SetVelocity", shutdown)
 
     def test_the_release_file_keeps_no_ref_and_names_whose_teleport_it_is(self) -> None:
         code = clean(self.source)

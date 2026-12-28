@@ -11963,7 +11963,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "it to the deck. A player who was standing on the deck of a "
             "vehicle is released from it by their own client, in whose script "
             "log the release can be read; that needs the addon on that "
-            "client. There is no "
+            "client. Stop the vehicle first: until that release the server "
+            "also carries the player with it. There is no "
             "settle operation: to provoke settlement, walk with player_move, "
             "which drives the local on-foot player only (a uid target is out "
             'of its reach): player_move(speed="walk", phase="hold", hold_s=1) '

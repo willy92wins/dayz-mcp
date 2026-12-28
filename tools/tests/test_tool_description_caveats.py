@@ -77,6 +77,11 @@ class PlayerTeleportSettlementWordingTest(unittest.TestCase):
         # A deck release is the owner client's work and needs the addon there.
         self.assertIn("released from it by their own client", text)
         self.assertIn("needs the addon on that client", text)
+        self.assertIn(
+            "Stop the vehicle first: until that release the server also carries "
+            "the player with it.",
+            text,
+        )
         # No automatic settle operation is promised.
         self.assertIn("There is no settle operation", text)
 

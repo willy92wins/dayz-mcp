@@ -6,11 +6,21 @@
 // stopped. What let go of the vehicle, 2 of 2, was LinkToLocalSpaceOf with the
 // player's transform in the space of the vehicle in one frame and
 // UnlinkFromLocalSpace in the next; UnlinkFromLocalSpace alone and
-// StartCommand_Move did not.
+// StartCommand_Move did not. Measured on 2026-12-28: a player already falling
+// while linked (~44 m/s) let go with that pair (2 of 2) but kept the fall speed
+// and did not stand up (0 of 2); SetVelocity(body, vector.Zero) right after
+// UnlinkFromLocalSpace left it standing 0.2 and 0.4 s later (2 of 2), where
+// StartCommand_Fall(0.1) and StartCommand_Fall(0) did not (0 of 1 each). On the
+// deck of a mod Osprey on the ground (engine running) player_teleport left the
+// player standing 7 of 7 in under 0.5 s, where a plain SetPosition left it
+// falling, 4 of 6. On a Boat_01_Orange in water (engine stopped) 2 of 3 jumps
+// stood; in the third the PC stalled 0.6 s and, until the client released, the
+// server carried the player with the boat 1 m under the terrain before the
+// client received anything, which the client addon cannot avoid.
 //
 // DispatchPlayerTeleport (MCPBridge.c) sends MCP_RPC_TELEPORTED to the owner of
 // the body on every teleport that moves a player on foot; that client arms
-// MCPTeleportReleaseControl, which releases the deck as measured.
+// MCPTeleportReleaseControl, which releases the deck and brakes the fall.
 const int MCP_RPC_TELEPORTED = 78541075;
 
 //! Owner-side watch of a player_teleport on foot (DispatchPlayerTeleport,
@@ -18,11 +28,12 @@ const int MCP_RPC_TELEPORTED = 78541075;
 //! ARRIVE_RADIUS_M horizontally from the destination. Held is arrived, alive,
 //! no parent, no vehicle command, a linked entity and a floor entity that is
 //! not that linked entity (standing on the deck, floor and linked are the same
-//! entity). A held character is released with the measured pair: LinkTo in one
-//! tick and UnlinkFromLocalSpace in the next, and the unlink always runs, on
-//! the body that was linked. Still held RETRY_S after a release, it is released
-//! again. The watch ends after SETTLED_S arrived with a floor and not held, or
-//! WATCH_S after the message. Maintained from MCPClientBridge.OnTick, before
+//! entity). A held character is released with the measured pair and brake:
+//! LinkTo in one tick, then UnlinkFromLocalSpace and SetVelocity(body,
+//! vector.Zero) in the next, and the unlink always runs, on the body that was
+//! linked. Still held RETRY_S after a release, it is released again. The watch
+//! ends after SETTLED_S arrived with a floor and not held, or WATCH_S after the
+//! message. Maintained from MCPClientBridge.OnTick, before
 //! the job runner; with nothing armed it returns before any engine call.
 //! MCPClientBridge.Shutdown calls Shutdown: the pending unlink has no next
 //! tick there, and these 4_World statics outlive the mission.
@@ -114,7 +125,8 @@ class MCPTeleportReleaseControl
 	}
 
 	// The first call of the measured pair (2 of 2 in game, 2026-12-27). The
-	// second one, UnlinkFromLocalSpace, is MaintainFromTick's next tick.
+	// second one, UnlinkFromLocalSpace, is MaintainFromTick's next tick, with
+	// the brake of a fall that was already going.
 	static void LinkTo(PlayerBase body, IEntity vehicle)
 	{
 		vector hull[4];
@@ -156,6 +168,7 @@ class MCPTeleportReleaseControl
 			if (body)
 			{
 				body.UnlinkFromLocalSpace();
+				SetVelocity(body, vector.Zero);
 			}
 			s_SinceReleaseS = 0.0;
 		}
