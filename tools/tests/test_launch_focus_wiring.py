@@ -41,6 +41,7 @@ from tests.dayz_test_tool_helpers import (
     _terminal,
     no_server_boot_wait,
 )
+from tests.launch_focus_helpers import FakeClock
 from tests.lifecycle_helpers import IDENTITY_PAYLOAD
 from tests.process_lifecycle_helpers import (
     IDENTITY_A,
@@ -349,6 +350,10 @@ class LaunchFocusGuardWiringTest(_LifecycleCase):
 
     def test_the_guard_thread_ends_when_the_run_has_no_process_left(self) -> None:
         self.lifecycle._arm_launch_focus(IDENTITY_A, RUN_ID, 41)
+        guard = self.lifecycle._focus_guards[RUN_ID]
+        clock = FakeClock()  # the guard asks for live processes once a second
+        clock.now = guard.clock()
+        guard.clock, guard.sleep = clock, clock.sleep
         self.starts[0]()  # the guard's run() returns once live_pids is empty
         (row,) = self.guard_rows()
         self.assertEqual(row["reason"], "run_ended")
