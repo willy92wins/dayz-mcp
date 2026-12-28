@@ -2494,6 +2494,7 @@ class _ConnGenWorld:
             "MCPInputTriggerControl": quiet,
             "MCPInputOverrideControl": quiet,
             "MCPPlayerMoveControl": quiet,
+            "MCPTeleportReleaseControl": quiet,
             "MCPAnimTimeline": quiet,
             "MCPPlayerTrace": quiet,
             "TickCameraHandoff": lambda: None,

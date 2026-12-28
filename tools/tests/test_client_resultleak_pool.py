@@ -244,6 +244,7 @@ class ClientModel:
             "MCPInputTriggerControl": SimpleNamespace(ReleaseAll=none),
             "MCPInputOverrideControl": SimpleNamespace(ReleaseAll=none),
             "MCPPlayerMoveControl": SimpleNamespace(ShutdownRelease=none),
+            "MCPTeleportReleaseControl": SimpleNamespace(Shutdown=none),
             "StopCameraPath": none,
             "RestoreGameplay": none,
             "ReleaseCamera": none,

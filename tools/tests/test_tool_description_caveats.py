@@ -68,8 +68,20 @@ class PlayerTeleportSettlementWordingTest(unittest.TestCase):
         self.assertIn("does not attest", text)
         self.assertIn("settled at that position", text)
         self.assertIn("moving floor keeps carrying the player", text)
-        # The reported hover is attributed, not asserted as engine fact.
-        self.assertIn("reported, not reproduced", text)
+        # The deck landing is now measured, twice, on one mod aircraft; the
+        # hover claim is gone.
+        self.assertNotIn("reported, not reproduced", text)
+        self.assertIn("measured twice on the deck of a mod aircraft", text)
+        self.assertIn("linked none and a nameless Object as the floor", text)
+        self.assertIn("a short player_move ties it to the deck", text)
+        # A deck release is the owner client's work and needs the addon there.
+        self.assertIn("released from it by their own client", text)
+        self.assertIn("needs the addon on that client", text)
+        self.assertIn(
+            "Stop the vehicle first: until that release the server also carries "
+            "the player with it.",
+            text,
+        )
         # No automatic settle operation is promised.
         self.assertIn("There is no settle operation", text)
 
