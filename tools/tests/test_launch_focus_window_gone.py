@@ -18,9 +18,14 @@ every late_poll_s.
 A person who goes to DayZ on purpose keeps it: when their window hides itself,
 minimizes itself or is destroyed, a click on a DayZ window, Alt+Tab or Win+Tab
 (Tab among the names of the switch-key press), or a click on another window such
-as the taskbar from a window that only hid, is not a gone window. The steal then
-follows the usual path inside the watch, and in the late phase it is neither
-acted on nor counted.
+as the taskbar from a window that only hid, is not a gone window. Only a press
+or switch key that started after the person's window came to the front counts,
+so the Alt+Tab that leaves DayZ is not a choice when the window it reached goes
+away. The steal then follows the usual path inside the watch, and in the late
+phase it is neither acted on nor counted.
+
+The attempt limit ends the 300 s watch and leaves the guard in the late phase,
+not the guard itself: after it only a window that goes away is given back.
 
 No test touches the desktop or starts a thread.
 """
@@ -959,6 +964,269 @@ class LatePhaseTest(_Case):
         self.assertEqual(self.clock.slept[first_late], 0.1)
         self.assertEqual(self.clock.slept[index], 0.025)
         self.assertEqual(set(self.clock.slept), {0.025, 0.1})
+
+
+class MaxReturnsLatePhaseTest(_Case):
+    """The attempt limit ends the 300 s watch, not the guard (inbox 62f0)."""
+
+    def late_guard(self, **overrides) -> FocusGuard:
+        options: dict[str, object] = {
+            "watch_s": 300.0,
+            "poll_s": 0.025,
+            "late_poll_s": launch_focus.LATE_POLL_S,
+        }
+        options.update(overrides)
+        guard = self.guard(**options)
+        guard.add_pids([CLIENT_PID, SERVER_PID], foreground_before=PERSON)
+        self.tick(guard)
+        return guard
+
+    def take_four_times(self, guard: FocusGuard) -> None:
+        for _ in range(3):
+            self.give_back_once(guard)
+        self.assertEqual(len(self.desk.minimizes()), 3)
+        self.desk.steal(CLIENT)
+        self.tick(guard)  # the fourth take: recorded, DayZ stays
+        self.assertEqual(self.desk.front, CLIENT)
+        self.assertEqual(self.steals(guard)[-1]["outcome"], "max_returns")
+
+    def test_a_window_gone_after_the_limit_is_given_back_and_the_guard_ends_with_the_run(
+        self,
+    ) -> None:
+        for how in ("closes", "minimizes"):
+            with self.subTest(how=how):
+                self.setUp()
+                guard = self.late_guard()
+                self.take_four_times(guard)
+                self.assertTrue(guard.armed)
+                self.assertEqual(guard.summary()["window_gone"], 0)
+                self.desk.steal(PERSON)  # the person goes back to their window
+                self.tick(guard, 0.05)
+                if how == "closes":
+                    self.desk.person_closes(PERSON)
+                    target = CLIENT
+                else:
+                    self.desk.z = [PERSON, SERVER, CLIENT, OTHER]
+                    self.desk.person_minimizes(PERSON)
+                    target = SERVER
+                self.assertEqual(self.desk.front, target)
+                self.tick(guard, 0.05)
+                self.assertIn(target, self.desk.minimizes())
+                self.assertIn(target, self.desk.shows())
+                self.assertNotIn(self.desk.front, (CLIENT, SERVER))
+                summary = guard.summary()
+                self.assertEqual((summary["steals"], summary["window_gone"]), (5, 1))
+                self.assertEqual(summary["user_switched"], 0)
+                entry = self.steals(guard)[-1]
+                self.assertIs(entry["window_gone"], True)
+                self.assertNotEqual(entry["outcome"], "max_returns")
+                self.assertTrue(guard.armed)
+                result = guard.run(live_pids=lambda: set(), check_every_s=1.0)
+                self.assertEqual(result["disarmed"], "run_ended")
+
+    def test_without_the_late_poll_the_limit_still_disarms(self) -> None:
+        guard = self.guard(watch_s=300.0, poll_s=0.025)
+        guard.add_pids([CLIENT_PID, SERVER_PID], foreground_before=PERSON)
+        self.tick(guard)
+        for _ in range(3):
+            self.give_back_once(guard)
+        self.desk.steal(CLIENT)
+        self.tick(guard)
+        summary = guard.summary()
+        self.assertEqual(summary["disarmed"], "max_returns")
+        self.assertFalse(guard.armed)
+        self.assertEqual(self.steals(guard)[-1]["outcome"], "max_returns")
+        self.assertEqual(self.desk.front, CLIENT)
+
+    def test_after_the_limit_an_ordinary_steal_is_left_alone_and_extend_restores_it(
+        self,
+    ) -> None:
+        guard = self.late_guard()
+        self.take_four_times(guard)
+        self.assertIsNone(guard.summary()["disarmed"])
+        self.assertTrue(guard.armed)
+        # After the limit the guard is in the late phase: an ordinary steal is
+        # left alone and not counted.
+        self.desk.steal(PERSON)
+        self.tick(guard, 0.05)
+        self.desk.steal(CLIENT)
+        self.tick(guard, 0.05)
+        summary = guard.summary()
+        self.assertEqual((summary["steals"], summary["window_gone"]), (4, 0))
+        self.assertEqual(len(self.desk.minimizes()), 3)
+        self.assertEqual(self.desk.front, CLIENT)
+        # A new launch of the same run brings back its three tries and watch.
+        self.desk.steal(PERSON)
+        self.tick(guard, 0.05)
+        self.assertTrue(guard.extend([SERVER_PID]))
+        self.desk.steal(CLIENT)
+        self.tick(guard, 0.025)
+        self.assertEqual(self.desk.minimizes()[-1], CLIENT)
+        summary = guard.summary()
+        self.assertEqual((summary["steals"], summary["returned"]), (5, 4))
+        self.assertIsNone(summary["disarmed"])
+        self.assertTrue(guard.armed)
+
+
+class PressAgeTest(_Case):
+    """A press or key counts as going to DayZ only if it started after the
+    person's current window came to the front (inbox 62f0)."""
+
+    def alt_tab_to_dayz(self, guard: FocusGuard, step: float) -> None:
+        self.desk.keys = True
+        self.desk.key_names = ("alt", "tab")
+        self.tick(guard, step)
+        self.desk.steal(CLIENT)
+        self.tick(guard, step)
+        self.desk.keys = False
+        self.desk.key_names = ()
+        self.tick(guard, step)  # the keys are released before the next press
+
+    def alt_tab_to(self, guard: FocusGuard, target: int, step: float) -> None:
+        self.desk.keys = True
+        self.desk.key_names = ("alt", "tab")
+        self.tick(guard, step)
+        self.desk.steal(target)
+        self.tick(guard, step)
+        self.desk.keys = False
+        self.desk.key_names = ()
+        self.tick(guard, step)
+
+    def go_away(
+        self, guard: FocusGuard, target: int, how: str, step: float
+    ) -> int:
+        """The person's window target goes away 0.3 s after they arrived at it.
+        Returns the run window that takes the front."""
+        z = [target, SERVER] + [h for h in (CLIENT, OTHER, PERSON) if h != target]
+        if how == "minimizes":
+            self.desk.mouse = True
+            self.desk.cursor = target
+            self.tick(guard, 0.3)
+            self.desk.mouse = False
+            self.desk.z = z
+            self.desk.person_minimizes(target)
+            return SERVER
+        if how == "closes":
+            self.desk.mouse = True
+            self.desk.cursor = target
+            self.tick(guard, 0.3)
+            self.desk.mouse = False
+            self.desk.person_closes(target)
+            return CLIENT
+        if how == "win_down":
+            self.desk.keys = True
+            self.desk.key_names = ("win",)
+            self.tick(guard, 0.3)
+            self.desk.keys = False
+            self.desk.key_names = ()
+            self.desk.z = z
+            self.desk.person_minimizes(target)
+            return SERVER
+        self.tick(guard, 0.3)  # it closes by itself
+        self.desk.person_closes(target)
+        return CLIENT
+
+    def test_leaving_dayz_with_alt_tab_is_not_a_choice_when_the_window_goes_away(
+        self,
+    ) -> None:
+        for late in (False, True):
+            for arrival in ("same", "other"):
+                for how in ("minimizes", "closes", "win_down", "self_closes"):
+                    with self.subTest(late=late, arrival=arrival, how=how):
+                        self.setUp()
+                        guard = self.phase_guard(late)
+                        step = self.phase_step(late)
+                        self.alt_tab_to_dayz(guard, step)
+                        hwnd = PERSON if arrival == "same" else OTHER
+                        self.alt_tab_to(guard, hwnd, step)
+                        run_window = self.go_away(guard, hwnd, how, step)
+                        self.assertEqual(self.desk.front, run_window)
+                        self.tick(guard, step)
+                        self.assertIn(run_window, self.desk.minimizes())
+                        self.assertIn(run_window, self.desk.shows())
+                        self.assertNotIn(self.desk.front, (CLIENT, SERVER))
+                        summary = guard.summary()
+                        self.assertIsNone(summary["disarmed"])
+                        self.assertTrue(guard.armed)
+                        self.assertEqual(summary["window_gone"], 1)
+                        entry = self.steals(guard)[-1]
+                        self.assertIs(entry["window_gone"], True)
+                        self.assertNotEqual(entry["outcome"], "user_switched")
+
+    def arrive_at(
+        self, guard: FocusGuard, hwnd: int, step: float, same: bool
+    ) -> None:
+        if same:
+            self.alt_tab_to_dayz(guard, step)
+            self.alt_tab_to(guard, hwnd, step)
+        else:
+            self.desk.steal(hwnd)
+            self.tick(guard, step)
+
+    def left_behind(self, hwnd: int, how: str) -> None:
+        if how == "hides":
+            self.desk.steal(CLIENT)
+            self.desk.program_hides(hwnd)
+        elif how == "minimizes":
+            self.desk.z = [hwnd, CLIENT, SERVER] + [
+                h for h in (OTHER, PERSON) if h != hwnd
+            ]
+            self.desk.person_minimizes(hwnd)
+        else:
+            self.desk.steal(CLIENT)
+            self.desk.person_closes(hwnd)
+        self.assertEqual(self.desk.front, CLIENT)
+
+    def assert_dayz_kept_after(self, guard: FocusGuard, late: bool, same: bool) -> None:
+        self.assertEqual(self.desk.calls, [])
+        summary = guard.summary()
+        self.assertIsNone(summary["disarmed"])
+        self.assertTrue(guard.armed)
+        self.assertEqual(summary["window_gone"], 0)
+        if late:
+            self.assertEqual((summary["steals"], summary["user_switched"]), (0, 0))
+            self.assertEqual(
+                [entry["kind"] for entry in guard.evidence()["entries"]], ["arm"]
+            )
+        else:
+            expected = 2 if same else 1
+            self.assertEqual(
+                (summary["steals"], summary["user_switched"]),
+                (expected, expected),
+            )
+            entry = self.steals(guard)[-1]
+            self.assertIs(entry["window_gone"], False)
+            self.assertEqual(entry["outcome"], "user_switched")
+
+    def test_a_choice_right_after_arriving_at_a_window_keeps_dayz(self) -> None:
+        for late in (False, True):
+            for arrival in ("other", "same"):
+                for via in ("click", "alt_tab"):
+                    for how in ("hides", "minimizes", "closes"):
+                        with self.subTest(
+                            late=late, arrival=arrival, via=via, how=how
+                        ):
+                            self.setUp()
+                            guard = self.phase_guard(late)
+                            step = self.phase_step(late)
+                            hwnd = OTHER if arrival == "other" else PERSON
+                            self.arrive_at(guard, hwnd, step, arrival == "same")
+                            if via == "click":
+                                self.desk.mouse = True
+                                self.desk.cursor = CLIENT
+                                self.tick(guard, 0.3)
+                                self.desk.mouse = False
+                            else:
+                                self.desk.keys = True
+                                self.desk.key_names = ("alt", "tab")
+                                self.tick(guard, 0.3)
+                            self.left_behind(hwnd, how)
+                            self.tick(guard, step)
+                            self.desk.keys = False
+                            self.desk.key_names = ()
+                            self.assert_dayz_kept_after(
+                                guard, late, arrival == "same"
+                            )
 
 
 if __name__ == "__main__":

@@ -39,13 +39,20 @@ of that press (Alt+Tab or Win+Tab; without a names reader this does not apply);
 or a window that only hid (it exists, is not minimized and is_visible says no)
 with a mouse button seen down within INTENT_S that fell in another window. Such
 a steal follows the usual path below, and in the late phase it is left alone
-and not counted; the notice of the window going away is not spent. The window
+and not counted; the notice of the window going away is not spent. A press or
+switch key counts as going to DayZ only if it started after the person's
+current application window came to the front: the Tab that left DayZ is not a
+new choice when the window it reached goes away. Shell windows do not move that
+moment; returning to the same window after a run window does. The window
 at the press and the names of the switch keys are no longer evidence only. Any
 other steal: intent is checked first (a switch key seen within INTENT_S, or a
 mouse button seen within INTENT_S with the window under the cursor read when the
 steal is detected not the person window), then a previous window to give back
 to, then presence (idle_s greater than PRESENT_S), then the attempt limit, then
-identity (verify), and only then the give-back. The window at the press is
+identity (verify), and only then the give-back. With late_poll_s the attempt
+limit ends the 300 s watch instead of the guard: the steal is logged as
+max_returns, DayZ stays that time, and from then on the guard is in the late
+phase; without late_poll_s it disarms as before. The window at the press is
 recorded with its provenance, and whether a rule based on it would have called
 the steal a switch is logged, never applied. Each steal also records
 whether the person's window had gone away ("window_gone"), how long a run window
@@ -845,6 +852,7 @@ class FocusGuard:
         self._person_kind_for: int | None = None
         self._person_kind: str | None = None
         self._app_window: int | None = None
+        self._app_since: float | None = None
         self._app_up_at: float | None = None
         # None until a window first seen without asking its kind is classified.
         self._app_kind: str | None = None
@@ -1024,6 +1032,7 @@ class FocusGuard:
             and self.fns.window_pid(self._app_window) in self._pids
         ):
             self._app_window = None
+            self._app_since = None
             self._app_up_at = None
             self._app_kind = None
         if foreground_before:
@@ -1038,6 +1047,7 @@ class FocusGuard:
                 self._person_kind = kind
                 if kind != "shell":
                     self._app_window = before
+                    self._app_since = now
                     self._app_up_at = now
                     self._app_kind = kind
 
@@ -1096,11 +1106,16 @@ class FocusGuard:
             is_run = fg != 0 and self.fns.window_pid(fg) in self._pids
             if not is_run:
                 self._close_front(now)
+                from_run = self._in_steal
                 self._in_steal = False
                 if fg != 0:
                     if self._person != fg:
                         self._person_since = now
-                        self._note_front_change_locked(fg)
+                        self._note_front_change_locked(fg, now)
+                    elif from_run and fg == self._app_window:
+                        # Back to the same window after a run window held the
+                        # front: it is their current application window again.
+                        self._app_since = now
                     self._person = fg
             app_up = self._app_window is not None and self._window_up(
                 self._app_window
@@ -1124,6 +1139,7 @@ class FocusGuard:
                 self._person_kind = kind
                 if kind == "shell":
                     self._app_window = None
+                    self._app_since = None
                     self._app_up_at = None
                 else:
                     self._app_kind = kind
@@ -1277,7 +1293,12 @@ class FocusGuard:
                 return
             if not gone and self._attempts >= self.max_returns:
                 steal_entry["outcome"] = "max_returns"
-                self.disarm("max_returns")
+                if self.late_poll_s is None:
+                    self.disarm("max_returns")
+                else:
+                    # The limit ends the 300 s watch, not the guard: from here
+                    # only a window that goes away is still given back.
+                    self._end = now
                 return
             pid = self.fns.window_pid(fg)
             if not self._verified(pid):
@@ -1364,12 +1385,13 @@ class FocusGuard:
             return "unknown"
         return "unknown"
 
-    def _note_front_change_locked(self, hwnd: int) -> None:
+    def _note_front_change_locked(self, hwnd: int, now: float) -> None:
         # Asked once per window that comes to the front, not every poll. With
         # no reader, or an answer other than "shell", the window counts.
         if not self._front_seen:
             self._front_seen = True
             self._app_window = hwnd
+            self._app_since = now
             self._app_kind = None
             return
         kind = self._read_window_kind(hwnd)
@@ -1377,6 +1399,7 @@ class FocusGuard:
         self._person_kind = kind
         if kind != "shell":
             self._app_window = hwnd
+            self._app_since = now
             self._app_kind = kind
 
     def _window_up(self, hwnd: int) -> bool:
@@ -1412,11 +1435,19 @@ class FocusGuard:
         # Within INTENT_S, a press on a run window, Tab among the switch key
         # names of the last press (Alt+Tab, Win+Tab), or a press on another
         # window while the person's window only hid: the person chose DayZ.
+        # Only a press or key that started after the person's current window
+        # came to the front counts.
         press_recent = (
             self._last_mouse is not None and now - self._last_mouse <= self.intent_s
         )
-        if (
+        press_new = (
             press_recent
+            and self._press_at is not None
+            and self._app_since is not None
+            and self._press_at > self._app_since
+        )
+        if (
+            press_new
             and self._press_window is not None
             and self._is_run_window(self._press_window)
         ):
@@ -1424,10 +1455,16 @@ class FocusGuard:
         key_recent = (
             self._last_key is not None and now - self._last_key <= self.intent_s
         )
-        if key_recent and "tab" in self._key_names:
+        if (
+            key_recent
+            and "tab" in self._key_names
+            and self._key_first is not None
+            and self._app_since is not None
+            and self._key_first > self._app_since
+        ):
             return True
         return (
-            press_recent
+            press_new
             and self._app_window is not None
             and self._press_window is not None
             and self._press_window != self._app_window
