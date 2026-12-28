@@ -83,6 +83,10 @@ STEAL_KEYS |= KEY_EVIDENCE_KEYS
 # test_launch_focus_pointer.py pins what it holds.
 POINTER_KEYS = {"pointer"}
 STEAL_KEYS |= POINTER_KEYS
+# A steal caused by the person's window going away (62f0 window gone) adds
+# this one; test_launch_focus_window_gone.py pins what it holds.
+WINDOW_GONE_KEYS = {"window_gone"}
+STEAL_KEYS |= WINDOW_GONE_KEYS
 CATEGORIES = {"run", "person", "other", "none"}
 OUTCOMES = {
     "pending",
@@ -151,7 +155,8 @@ class _GuardCase(unittest.TestCase):
 
     def assert_entry(self, entry: dict, expected: dict) -> None:
         self.assertEqual(
-            set(entry) - KEY_EVIDENCE_KEYS - POINTER_KEYS, set(expected)
+            set(entry) - KEY_EVIDENCE_KEYS - POINTER_KEYS - WINDOW_GONE_KEYS,
+            set(expected),
         )
         for key, want in expected.items():
             got = entry[key]

@@ -17,22 +17,33 @@ guard checks that the window really came back; a window that does not come back 
 reported and the guard disarms. "Returned" is best effort because Windows chooses
 which window to activate.
 
-step() decides in this order: stop when disarmed or when the watch has elapsed;
+step() decides in this order: stop when disarmed; when the watch has elapsed,
+stop with window_elapsed, or, with late_poll_s, go on polling every late_poll_s
+and act only on the steals of the person's window going away (inbox 62f0);
 record a mouse button or a switch key seen down, reading the window under the
 cursor at the press (a button seen down after it was not, or on the first poll)
 and not while the button stays down; a foreground window that is not
 one of the run's is not a steal and becomes the person window; a run window that
-takes the front is one steal, and then intent is checked first (a switch key seen
-within INTENT_S, or a mouse button seen within INTENT_S with the window under the
-cursor read when the steal is detected not the person window), then a previous
-window to give back to, then presence (idle_s greater than PRESENT_S), then the
-attempt limit, then identity (verify), and only then the give-back. The window
-at the press is recorded with its provenance, for the evidence only, and what a
-rule based on the press would have decided is logged, never applied. Each steal
-also records how long a run window kept the front, the switch keys of the last
-press, which run window took the front, and what was in front before it. Intent and
-presence are heuristics: PRESENT_S is a presence heuristic, not a promise that
-Windows grants the foreground.
+takes the front is one steal. The guard remembers the person's last application
+window -- the last window in front that is not the run's and that window_kind
+does not call "shell" (asked only when the window in front changes) -- and in
+every poll whether it is up (a window that exists, is not minimized and is
+visible; without is_visible, one that exists and is not minimized). When that
+window is not up any more and it was up at most INTENT_S ago, the person
+minimized or closed it: the steal is given back whatever key or button was
+pressed, and it does not use up one of the MAX_RETURNS attempts. Any other
+steal: intent is checked first (a switch key seen within INTENT_S, or a mouse
+button seen within INTENT_S with the window under the cursor read when the
+steal is detected not the person window), then a previous window to give back
+to, then presence (idle_s greater than PRESENT_S), then the attempt limit, then
+identity (verify), and only then the give-back. The window at the press is
+recorded with its provenance, for the evidence only, and what a rule based on
+the press would have decided is logged, never applied. Each steal also records
+whether the person's window had gone away ("window_gone"), how long a run window
+kept the front, the switch keys of the last press, which run window took the
+front, and what was in front before it. Intent and presence are heuristics:
+PRESENT_S is a presence heuristic, not a promise that Windows grants the
+foreground.
 
 Win32 callables are injectable so tests never touch the desktop.
 
@@ -138,6 +149,9 @@ FOCUS_MODES = ("keep", "take")
 DEFAULT_FOCUS = "keep"
 WATCH_S = 300.0
 POLL_S = 0.025
+# The late phase (inbox 62f0): once the watch of a launch has elapsed, the
+# guard polls at this interval and acts only on the steals of a gone window.
+LATE_POLL_S = 0.1
 PRESENT_S = 200.0
 INTENT_S = 0.75
 MAX_RETURNS = 3
@@ -237,6 +251,7 @@ class FocusFns:
     cursor_window: Callable[[], int]
     switch_key_names: Callable[[], Iterable[str]] | None = None
     window_kind: Callable[[int], str] | None = None
+    is_visible: Callable[[int], bool] | None = None
     clip_rect: Callable[[], tuple[int, int, int, int] | None] | None = None
     virtual_screen_rect: Callable[[], tuple[int, int, int, int] | None] | None = None
     window_rect: Callable[[int], tuple[int, int, int, int] | None] | None = None
@@ -268,6 +283,8 @@ def bind_real_win32() -> FocusFns:
     user32.IsWindow.restype = wintypes.BOOL
     user32.IsIconic.argtypes = [wintypes.HWND]
     user32.IsIconic.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
     user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.ShowWindowAsync.restype = wintypes.BOOL
     user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
@@ -326,6 +343,9 @@ def bind_real_win32() -> FocusFns:
 
     def is_iconic(hwnd: int) -> bool:
         return bool(user32.IsIconic(hwnd))
+
+    def is_visible(hwnd: int) -> bool:
+        return bool(user32.IsWindowVisible(hwnd))
 
     def minimize(hwnd: int) -> bool:
         return bool(user32.ShowWindowAsync(hwnd, SW_MINIMIZE))
@@ -507,6 +527,7 @@ def bind_real_win32() -> FocusFns:
         cursor_window=cursor_window,
         switch_key_names=switch_key_names,
         window_kind=window_kind,
+        is_visible=is_visible,
         clip_rect=clip_rect,
         virtual_screen_rect=virtual_screen_rect,
         window_rect=window_rect,
@@ -782,6 +803,7 @@ class FocusGuard:
         max_returns: int = MAX_RETURNS,
         settle_s: float = SETTLE_S,
         unresolved_s: float = UNRESOLVED_S,
+        late_poll_s: float | None = None,
         deactivate: bool | None = None,
     ) -> None:
         self.fns = fns
@@ -795,6 +817,7 @@ class FocusGuard:
         self.max_returns = max_returns
         self.settle_s = settle_s
         self.unresolved_s = unresolved_s
+        self.late_poll_s = None if late_poll_s is None else float(late_poll_s)
         # The candidate fix of 62f0: off unless the daemon's environment says
         # otherwise, or the caller decides it for a test.
         self.deactivate = (
@@ -809,6 +832,11 @@ class FocusGuard:
         self._start: float | None = None
         self._end: float | None = None
         self._person: int | None = None
+        self._person_kind_for: int | None = None
+        self._person_kind: str | None = None
+        self._app_window: int | None = None
+        self._app_up_at: float | None = None
+        self._front_seen = False
         self._last_mouse: float | None = None
         self._last_key: float | None = None
         self._press_at: float | None = None
@@ -846,6 +874,7 @@ class FocusGuard:
         self._reason: str | None = None
         self._counters = {
             "steals": 0,
+            "window_gone": 0,
             "returned": 0,
             "elsewhere": 0,
             "failed": 0,
@@ -978,12 +1007,20 @@ class FocusGuard:
         ):
             self._person = None
             self._person_since = None
+        if (
+            self._app_window is not None
+            and self.fns.window_pid(self._app_window) in self._pids
+        ):
+            self._app_window = None
+            self._app_up_at = None
         if foreground_before:
             before = int(foreground_before)
             if self.fns.window_pid(before) not in self._pids:
                 if self._person != before:
                     self._person_since = now
                 self._person = before
+                self._app_window = before
+                self._app_up_at = now
 
     def step(self) -> None:
         # The evidence readers run after the poll, without the lock, so a
@@ -1002,7 +1039,12 @@ class FocusGuard:
             self._refresh_idle()
             if not self.armed:
                 return
-            if self._end is not None and now >= self._end:
+            late = (
+                self.late_poll_s is not None
+                and self._end is not None
+                and now >= self._end
+            )
+            if self._end is not None and now >= self._end and not late:
                 self.disarm("window_elapsed")
                 return
             gap = 0.0 if self._prev_poll_at is None else now - self._prev_poll_at
@@ -1039,13 +1081,33 @@ class FocusGuard:
                 if fg != 0:
                     if self._person != fg:
                         self._person_since = now
+                        self._note_front_change_locked(fg)
                     self._person = fg
+            app_up = self._app_window is not None and self._window_up(
+                self._app_window
+            )
+            if app_up:
+                self._app_up_at = now
+            if not is_run:
                 return
             if self._in_steal:
                 self._touch_front(now)
                 return
+            gone = (
+                self._app_window is not None
+                and not app_up
+                and self._app_up_at is not None
+                and now - self._app_up_at <= self.intent_s
+            )
+            if late and not gone:
+                # Late phase: only a steal caused by the person's window going
+                # away is acted on; any other is left alone, uncounted.
+                self._in_steal = True
+                return
             self._in_steal = True
             self._counters["steals"] += 1
+            if gone:
+                self._counters["window_gone"] += 1
             if self._first_steal_s is None:
                 start = self._start if self._start is not None else now
                 self._first_steal_s = round(now - start, 2)
@@ -1092,6 +1154,7 @@ class FocusGuard:
                 "kind": "steal",
                 "at_s": self._at_s(now),
                 "outcome": "pending",
+                "window_gone": bool(gone),
                 "input": input_kind,
                 "key_age_s": (
                     round(now - self._last_key, 2)
@@ -1158,11 +1221,11 @@ class FocusGuard:
                 "none_front": self._pointer_none_front,
             }
             self._pointer_after.append((steal_entry, pointer_state))
-            if switched:
+            if not gone and switched:
                 steal_entry["outcome"] = "user_switched"
                 self._counters["user_switched"] += 1
                 return
-            if prev is None or not self.fns.is_window(prev):
+            if not gone and (prev is None or not self.fns.is_window(prev)):
                 steal_entry["outcome"] = "no_previous"
                 self._counters["no_previous"] += 1
                 return
@@ -1170,7 +1233,7 @@ class FocusGuard:
                 steal_entry["outcome"] = "away"
                 self._counters["away"] += 1
                 return
-            if self._attempts >= self.max_returns:
+            if not gone and self._attempts >= self.max_returns:
                 steal_entry["outcome"] = "max_returns"
                 self.disarm("max_returns")
                 return
@@ -1181,7 +1244,8 @@ class FocusGuard:
                 self._pids.discard(pid)
                 self._added_at.pop(pid, None)
                 return
-            self._attempts += 1
+            if not gone:
+                self._attempts += 1
             pids = set(self._pids)
             self._give_back_running = True
             self._idle.clear()
@@ -1257,6 +1321,36 @@ class FocusGuard:
         except Exception:
             return "unknown"
         return "unknown"
+
+    def _note_front_change_locked(self, hwnd: int) -> None:
+        # Asked once per window that comes to the front, not every poll. With
+        # no reader, or an answer other than "shell", the window counts.
+        if not self._front_seen:
+            self._front_seen = True
+            self._app_window = hwnd
+            return
+        kind = self._read_window_kind(hwnd)
+        self._person_kind_for = hwnd
+        self._person_kind = kind
+        if kind != "shell":
+            self._app_window = hwnd
+
+    def _window_up(self, hwnd: int) -> bool:
+        """It exists, it is not minimized and it is visible."""
+        try:
+            if not self.fns.is_window(hwnd):
+                return False
+            if self.fns.is_iconic(hwnd):
+                return False
+        except Exception:
+            return False
+        reader = self.fns.is_visible
+        if reader is None:
+            return True
+        try:
+            return bool(reader(hwnd))
+        except Exception:
+            return False
 
     def _read_rect(
         self, reader: Callable[..., object] | None, hwnd: int | None = None
@@ -1695,6 +1789,7 @@ class FocusGuard:
                 return
             pending = self._kind_pending
             self._kind_pending = None
+            cached = (self._person_kind_for, self._person_kind)
         if names_wanted:
             found = self._read_key_names()
             with self._lock:
@@ -1704,7 +1799,10 @@ class FocusGuard:
         if pending is None:
             return
         entry, prev = pending
-        kind = self._read_window_kind(prev)
+        if cached[0] == prev and cached[1] is not None:
+            kind = cached[1]
+        else:
+            kind = self._read_window_kind(prev)
         with self._lock:
             entry["prev_window"] = kind
 
@@ -1847,10 +1945,20 @@ class FocusGuard:
                 if empty:
                     self.disarm("run_ended")
                     continue
-            self.sleep(self.poll_s)
+            self.sleep(self._poll_sleep())
+
+    def _poll_sleep(self) -> float:
+        # After the watch the late phase polls at its own interval.
+        if (
+            self.late_poll_s is not None
+            and self._end is not None
+            and self.clock() >= self._end
+        ):
+            return self.late_poll_s
+        return self.poll_s
 
     def give_back(
-        self, fg: int, prev: int, pids: set[int], verified_pid: int
+        self, fg: int, prev: int | None, pids: set[int], verified_pid: int
     ) -> tuple[str, bool, bool, dict[int, dict]]:
         start = self.clock()
         settle_at = start + self.settle_s

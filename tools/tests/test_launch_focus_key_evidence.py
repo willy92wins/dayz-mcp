@@ -745,6 +745,7 @@ class RealReadersTest(unittest.TestCase):
             GetWindowThreadProcessId=_Call(thread_pid),
             IsWindow=_Call(1),
             IsIconic=_Call(0),
+            IsWindowVisible=_Call(1),
             ShowWindowAsync=_Call(1),
             GetLastInputInfo=_Call(1),
             GetAsyncKeyState=_Call(lambda vk: self.keys.get(vk, 0)),

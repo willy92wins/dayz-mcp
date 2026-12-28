@@ -36,6 +36,7 @@ SERVER_PID = 5002
 SUMMARY_KEYS = {
     "mode",
     "steals",
+    "window_gone",
     "returned",
     "elsewhere",
     "failed",
@@ -620,9 +621,13 @@ class FocusGuardTest(unittest.TestCase):
         self.tick(guard)
         del self.desk.pids[PERSON]
         self.desk.z.remove(PERSON)
+        # Gone for longer than INTENT_S: not a window that just went away, so
+        # the steal is decided as before (62f0: within INTENT_S it is given back).
+        self.tick(guard, 1.0)
         self.steal_and_tick(guard)
         self.assertEqual(self.desk.calls, [])
         self.assertEqual(guard.summary()["no_previous"], 1)
+        self.assertEqual(guard.summary()["window_gone"], 0)
 
     def test_the_window_a_person_moves_to_is_the_one_given_back_to(self) -> None:
         guard = self.guard()
@@ -932,6 +937,7 @@ class RealBindingTest(unittest.TestCase):
             GetWindowThreadProcessId=_Call(thread_pid),
             IsWindow=_Call(1),
             IsIconic=_Call(1),
+            IsWindowVisible=_Call(1),
             ShowWindowAsync=_Call(1),
             GetLastInputInfo=_Call(fill_last_input),
             GetAsyncKeyState=_Call(key_state),
@@ -973,6 +979,7 @@ class RealBindingTest(unittest.TestCase):
                 ),
                 "IsWindow": ([hwnd], wintypes.BOOL),
                 "IsIconic": ([hwnd], wintypes.BOOL),
+                "IsWindowVisible": ([hwnd], wintypes.BOOL),
                 "ShowWindowAsync": ([hwnd, ctypes.c_int], wintypes.BOOL),
                 "GetLastInputInfo": (
                     [ctypes.POINTER(launch_focus.LASTINPUTINFO)],
@@ -1028,6 +1035,7 @@ class RealBindingTest(unittest.TestCase):
         self.assertEqual(bound.window_pid(5), CLIENT_PID)
         self.assertIs(bound.is_window(5), True)
         self.assertIs(bound.is_iconic(5), True)
+        self.assertIs(bound.is_visible(5), True)
         self.assertIs(bound.minimize(5), True)
         self.assertIs(bound.show_no_activate(6), True)
         self.assertEqual(
@@ -1068,6 +1076,8 @@ class RealBindingTest(unittest.TestCase):
         self.assertIs(bound.is_window(5), False)
         user32.IsIconic.answer = 0
         self.assertIs(bound.is_iconic(5), False)
+        user32.IsWindowVisible.answer = 0
+        self.assertIs(bound.is_visible(5), False)
         user32.ShowWindowAsync.answer = 0
         self.assertIs(bound.minimize(5), False)
         # The pointer reads: the clip, the virtual screen, a window and the flags.

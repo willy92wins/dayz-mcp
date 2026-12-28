@@ -31,7 +31,10 @@ class FakeClock:
 
 class FakeDesktop:
     """Top-level windows, the foreground, the cursor, and what Windows does on
-    SW_MINIMIZE (activate the next window in the Z order) and SW_SHOWNOACTIVATE."""
+    SW_MINIMIZE (activate the next visible window in the Z order that is not
+    minimized), SW_SHOWNOACTIVATE and when the window in front goes away:
+    minimized, the next visible window of the Z order that is not minimized
+    gets the front; closed or hidden, the window that had it before."""
 
     def __init__(self) -> None:
         self.pids = {
@@ -43,6 +46,10 @@ class FakeDesktop:
         self.front = PERSON
         self.z = [PERSON, OTHER]
         self.minimized: set[int] = set()
+        # A window its own program hid: still a window, no longer visible.
+        self.hidden: set[int] = set()
+        # The windows that had the foreground before, most recent last.
+        self.history: list[int] = []
         self.calls: list[tuple[str, int]] = []
         self.owners_at_show: list[int] = []
         self.idle = 1.0
@@ -91,10 +98,36 @@ class FakeDesktop:
         self.on_show = None
 
     def steal(self, hwnd: int) -> None:
-        self.front = hwnd
+        self._set_front(hwnd)
         if hwnd in self.z:
             self.z.remove(hwnd)
         self.z.insert(0, hwnd)
+
+    def _set_front(self, hwnd: int, remember: bool = True) -> None:
+        old, self.front = self.front, hwnd
+        if remember and old and old != hwnd:
+            if old in self.history:
+                self.history.remove(old)
+            self.history.append(old)
+
+    def _up(self, hwnd: int) -> bool:
+        return (
+            hwnd in self.pids
+            and hwnd not in self.minimized
+            and hwnd not in self.hidden
+        )
+
+    def _next_visible(self, excluding: int) -> int:
+        for hwnd in self.z:
+            if hwnd != excluding and self._up(hwnd):
+                return hwnd
+        return 0
+
+    def _front_before(self) -> int:
+        for hwnd in reversed(self.history):
+            if self._up(hwnd):
+                return hwnd
+        return 0
 
     def deliver_pending(self) -> None:
         for hwnd in self._pending:
@@ -104,8 +137,32 @@ class FakeDesktop:
     def _apply_minimize(self, hwnd: int) -> None:
         self.minimized.add(hwnd)
         if self.front == hwnd and self.activates_next:
-            below = [w for w in self.z if w != hwnd and w not in self.minimized]
-            self.front = below[0] if below else 0
+            self._set_front(self._next_visible(hwnd))
+
+    def person_minimizes(self, hwnd: int) -> None:
+        """The person minimizes that window: the next visible window of the Z
+        order that is not minimized gets the front."""
+        self._apply_minimize(hwnd)
+
+    def person_closes(self, hwnd: int) -> None:
+        """The person closes that window: the front goes to the window that had
+        it before, wherever it is in the Z order."""
+        self.pids.pop(hwnd, None)
+        if hwnd in self.z:
+            self.z.remove(hwnd)
+        self.minimized.discard(hwnd)
+        self.hidden.discard(hwnd)
+        if hwnd in self.history:
+            self.history.remove(hwnd)
+        if self.front == hwnd:
+            self._set_front(self._front_before(), remember=False)
+
+    def program_hides(self, hwnd: int) -> None:
+        """The program hides its own window: the front goes to the window that
+        had it before."""
+        self.hidden.add(hwnd)
+        if self.front == hwnd:
+            self._set_front(self._front_before(), remember=False)
 
     def foreground(self) -> int:
         return self.front
@@ -118,6 +175,9 @@ class FakeDesktop:
 
     def is_iconic(self, hwnd: int) -> bool:
         return hwnd in self.minimized
+
+    def is_visible(self, hwnd: int) -> bool:
+        return hwnd in self.pids and hwnd not in self.hidden
 
     def minimize(self, hwnd: int) -> bool:
         self.calls.append(("minimize", hwnd))
@@ -223,6 +283,7 @@ class FakeDesktop:
             mouse_down=self.mouse_down,
             switch_keys_down=self.switch_keys_down,
             cursor_window=self.cursor_window,
+            is_visible=self.is_visible,
             clip_rect=self.clip_rect,
             virtual_screen_rect=self.virtual_screen_rect,
             window_rect=self.window_rect,

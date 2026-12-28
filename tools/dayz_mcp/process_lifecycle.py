@@ -6234,6 +6234,7 @@ class ProcessLifecycle:
                     guard = launch_focus.FocusGuard(
                         fns=fns,
                         verify=lambda p, r=run_id: self._focus_pid_owned(r, p),
+                        late_poll_s=launch_focus.LATE_POLL_S,
                     )
                     self._focus_guards[run_id] = guard
                     guard.add_pids(
