@@ -482,13 +482,23 @@ held. The helicopter's settings had `VerticalForceMode` and `AttitudeForceMode`
 at 0, and with both at 0 LFHeli reads its axes on the server. With either at 1,
 which most of its helicopters ship with since 2026-12-26, the pilot's client
 reads them and sends them to the server: hold them on the client, with no
-`authority`. That case was read in its code, not flown.
+`authority`. LFHeli's HH-60G and MH-6 were flown that way on the same version
+of DayZ. The HH-60G took off, stayed between 19.6 and 19.8 m, turned 66
+degrees right and 62 left, moved forward at up to 18 km/h, stopped and landed
+whole. The MH-6 took off, stayed between 11.2 and 12.8 m and landed whole.
+Read the state of the engine and the rotor on the server: with the MH-6 still
+on the ground and its engine running, the pilot's client answered 0 for both
+for 75 seconds.
 
 To **fire from a gunner's seat**, aim with the view actions above and hold the
 mod's trigger: `input_trigger(kind="input", name="UAMyFire", phase="hold",
 hold_s=1)`, or `phase="click"` for one shot, which holds it until the client's
 `CommandHandler` has run a full tick after the press. A mod that reads its
 trigger on the server needs `authority="server"`, with `press` and `release`.
+In LFHeli, the HH-60G's door gun fired 14 rounds while the trigger was held
+for 1.5 seconds and none before or after. The MH-6's rockets are fired from
+the pilot's seat: one for one `click`, and four while the trigger was held for
+3.3 seconds.
 
 ### What the answer carries
 
