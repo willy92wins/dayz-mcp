@@ -20,7 +20,9 @@ front, or what was in front before. Each steal entry of FocusGuard.evidence() no
   prev_front_s          "unknown") and how long the guard had seen it there
 
 The decision does not change: same outcomes, same counters, same minimize and show
-calls. Windows appear only as categories and ordinals, never as a handle, pid, class,
+calls (since the gone-window round, Tab among the names of a switch-key press
+counts as the person choosing DayZ; see test_launch_focus_window_gone.py).
+Windows appear only as categories and ordinals, never as a handle, pid, class,
 title or executable name. No test touches the desktop, sends input or starts a thread.
 """
 from __future__ import annotations
@@ -666,7 +668,7 @@ class PreviousWindowTest(_Case):
         at = self.tick(guard, 1.0)
         (entry,) = steals(guard)
         self.assert_seconds(entry["prev_front_s"], at - again, "prev_front_s")
-        self.assertEqual(self.desk.kind_reads, [OTHER])
+        self.assertEqual(self.desk.kind_reads, [PERSON, OTHER])
 
 
 class ClassifyWindowTest(unittest.TestCase):
@@ -745,6 +747,7 @@ class RealReadersTest(unittest.TestCase):
             GetWindowThreadProcessId=_Call(thread_pid),
             IsWindow=_Call(1),
             IsIconic=_Call(0),
+            IsWindowVisible=_Call(1),
             ShowWindowAsync=_Call(1),
             GetLastInputInfo=_Call(1),
             GetAsyncKeyState=_Call(lambda vk: self.keys.get(vk, 0)),

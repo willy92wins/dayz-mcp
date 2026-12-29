@@ -41,6 +41,7 @@ from tests.dayz_test_tool_helpers import (
     _terminal,
     no_server_boot_wait,
 )
+from tests.launch_focus_helpers import FakeClock
 from tests.lifecycle_helpers import IDENTITY_PAYLOAD
 from tests.process_lifecycle_helpers import (
     IDENTITY_A,
@@ -340,6 +341,29 @@ class LaunchFocusGuardWiringTest(_LifecycleCase):
         self.assertEqual(row["focus"], guard.summary())
         self.assertEqual(row["client"], IDENTITY_A.public_payload())
         self.assertNotIn(RUN_ID, self.lifecycle._focus_guards)
+
+    def test_the_lifecycle_passes_the_late_poll_and_the_constant_is_the_modules(self) -> None:
+        self.assertEqual(launch_focus.LATE_POLL_S, 0.05)
+        self.lifecycle._arm_launch_focus(IDENTITY_A, RUN_ID, 41)
+        guard = self.lifecycle._focus_guards[RUN_ID]
+        self.assertEqual(guard.late_poll_s, launch_focus.LATE_POLL_S)
+
+    def test_the_guard_thread_ends_when_the_run_has_no_process_left(self) -> None:
+        self.lifecycle._arm_launch_focus(IDENTITY_A, RUN_ID, 41)
+        guard = self.lifecycle._focus_guards[RUN_ID]
+        clock = FakeClock()  # the guard asks for live processes once a second
+        clock.now = guard.clock()
+        guard.clock, guard.sleep = clock, clock.sleep
+        self.starts[0]()  # the guard's run() returns once live_pids is empty
+        (row,) = self.guard_rows()
+        self.assertEqual(row["reason"], "run_ended")
+
+    def test_stop_launch_focus_ends_the_guard_thread(self) -> None:
+        self.lifecycle._arm_launch_focus(IDENTITY_A, RUN_ID, 41)
+        self.lifecycle.stop_launch_focus()
+        self.starts[0]()
+        (row,) = self.guard_rows()
+        self.assertEqual(row["reason"], "daemon_stopping")
 
     def test_a_launch_after_the_guard_ended_arms_a_new_one(self) -> None:
         self.lifecycle._arm_launch_focus(IDENTITY_A, RUN_ID, 41)

@@ -4217,19 +4217,22 @@ CLIENT_START_BUDGET_DESCRIPTION = (
     "process starts before its log header and polls after the mission exists."
 )
 FOCUS_DESCRIPTION = (
-    'focus="keep" (default) or focus="take". DayZ brings its own window to '
-    "the front a few seconds after it starts. With focus=\"keep\", for 300 s "
-    "after each launch of the run the daemon takes the foreground away from "
-    "a DayZ window that grabbed it while a person was using the PC (input in "
-    "the last 200 s) and did not switch to DayZ themselves (Alt, a Windows "
-    "key, or a click on the DayZ window just before): it minimizes that "
-    "window, so Windows activates the next window (best effort the one the "
-    "person had), then shows it again without activating it; at most 3 times "
-    "per launch. A DayZ window without the foreground can give "
-    "capture_screenshot a frozen frame and stream textures for minutes; "
-    "dayz_test_foreground asks Windows to bring the client forward and ends "
-    'this for the run. focus="take" leaves the foreground to DayZ, as '
-    "before. The answer reports focus: {mode, set}."
+    'focus="keep" (default) or focus="take". With focus="keep", for 300 s '
+    "after each launch, and for the whole run when the person minimized or "
+    "closed their window, the daemon takes the front from a DayZ window "
+    "grabbing it while a person was using the PC (input in the last 200 s) "
+    "and did not go to DayZ (Alt, a Windows key, or a click on it): it "
+    "minimizes it, Windows activates the next (best effort the person's), "
+    "then shows it again without activating it; at most 3 times per launch, "
+    "and a give-back after the person's window went away does not count "
+    "against that limit, after which only such a give-back is still done. A "
+    "click on DayZ or Alt+Tab takes the person there, and so does its "
+    "taskbar button, except from a program that closes or minimizes itself "
+    "when it loses the front. A DayZ window without the "
+    "foreground can give capture_screenshot a frozen frame and stream "
+    "textures for minutes; dayz_test_foreground ends this. focus=\"take\" "
+    "leaves the foreground to DayZ, as before; use it when a person will "
+    "play that run. The answer reports focus: {mode, set}."
 )
 
 
@@ -9208,21 +9211,24 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
         description=(
             "Cycle: session_release (if holding) -> dayz_test_run -> "
             "session_acquire_wait. "
-            'focus="keep" (default) or focus="take". DayZ brings its own '
-            "window to the front a few seconds after it starts. With "
-            'focus="keep", for 300 s after each launch of the run the daemon '
-            "takes the foreground away from a DayZ window that grabbed it "
-            "while a person was using the PC (input in the last 200 s) and "
-            "did not switch to DayZ themselves (Alt, a Windows key, or a "
-            "click on the DayZ window just before): it minimizes that "
-            "window, so Windows activates the next window (best effort the "
-            "one the person had), then shows it again without activating it; "
-            "at most 3 times per launch. A DayZ window without the "
-            "foreground can give capture_screenshot a frozen frame and "
-            "stream textures for minutes; dayz_test_foreground asks Windows "
-            "to bring the client forward and ends this for the run. "
-            'focus="take" leaves the foreground to DayZ, as before. The '
-            "answer reports focus: {mode, set}. "
+            'focus="keep" (default) or focus="take". With focus="keep", for '
+            "300 s after each launch, and for the whole run when the person "
+            "minimized or closed their window, the daemon takes the front "
+            "from a DayZ window grabbing it while a person was using the PC "
+            "(input in the last 200 s) and did not go to DayZ (Alt, a "
+            "Windows key, or a click on it): it minimizes it, Windows "
+            "activates the next (best effort the person's), then shows it "
+            "again without activating it; at most 3 times per launch, and a "
+            "give-back after the person's window went away does not count "
+            "against that limit, after which only such a give-back is still "
+            "done. A click on DayZ or Alt+Tab takes the person there, and so "
+            "does its taskbar button, except from a program that closes or "
+            "minimizes itself when it loses the front. A DayZ window without "
+            "the foreground can give capture_screenshot a frozen frame and "
+            "stream textures for minutes; dayz_test_foreground ends this. "
+            'focus="take" leaves the foreground to DayZ, as before; use it '
+            "when a person will play that run. The answer reports focus: "
+            "{mode, set}. "
             "Queue and run an approved DayZ test "
             "project; lease ownership and heartbeat remain internal to the "
             "tool. Release any held session lease before calling. The run it "
