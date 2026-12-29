@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.1] - 2026-12-29
+
+Verified on DayZ 1.30.164484: `dayz_test_run` starts the server and the client with this release's PBO, the bridge (version 13) passes its handshake, and `dayz_test_close` closes both in order. The tools are the ones of 2.0. **Update both halves.** Steam updates the mod by itself; with only one half on 2.1, `dayz_test_run` launches nothing and answers `arg_contract_mismatch`. The steps are in `llms-install.md`, "Updating from an earlier version". A clone on 2.0 keeps its native launcher: none of the modules sealed in it has changed.
+
 ### Added
 
 - `input_trigger(kind="input")` drives the actions of a mod's own `inputs.xml`, several at once and each at its value: `inputs={"UAMyCollectiveUp": 1.0, "UAMyCyclicForward": 0.3}`, or `name="UAX"` for one at 1.0 (fb-20261225-120009-4a2a, fb-20261130-144941-5f39). `press` holds them until `release` or `ttl_s`, and another `press` replaces them; `hold` holds `hold_s` and `click` one tick. A death, a change of character, `restore_gameplay`, the end of the lease and a shutdown let them go too. Every name is looked up before anything is held, and a refusal names the action. `input_not_drivable` and `input_denied` are gone.
@@ -22,6 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A launcher policy that `setup` refuses with `policy_source_schema` now names the project and the key that failed, in the answer's `detail` and at the end of its remedy.
 - The empty mouse event that `dayz_test_foreground` sends before asking for the foreground is no longer sent with a person at the PC: a last input in the future no longer reads as 49 days idle, and the idle time is read again inside the send lock; a failed closing tick read no longer leaves the event window open.
 - `telemetry_read` now recognizes three more LFHeli helicopters, `LFHeli_MH6`, `LFHeli_MH6_Transport` and `LFHeli_Gaviota`, which extend the same `LFHeli_Base` class as the other types of the LFHeli adapter.
+- `box_turn`, `dayz-mcp setup` and `desktop_door serve` refuse when they cannot tell whether an app keeps a private copy of the folder they use, instead of going on as if it were the real one: `unreadable` (exit 70), `packaged_shell_unverifiable` (exit 2) and `private_state_copy_unverifiable` (exit 69). `setup --allow-packaged-shell` skips the check, as before (fb-20261222-184618-6273).
+- When `dayz_test_run` refuses with `arg_contract_mismatch`, its remedy now also says what to do on an install from a release: it only spoke of a clone.
 
 ## [2.0] - 2026-12-26
 
