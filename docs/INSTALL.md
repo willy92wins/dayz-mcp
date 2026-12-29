@@ -2,7 +2,7 @@
 
 DayZ-MCP runs on Windows, next to the game it drives. This page is the
 reference: the steps, what the installer does, and the host problems that fail
-closed. The user install — Workshop item plus the v2.0 release wheel, finished
+closed. The user install — Workshop item plus the v2.1 release wheel, finished
 with `dayz-mcp setup --json` — is [llms-install.md](../llms-install.md); the
 short version is [QUICKSTART.md](../QUICKSTART.md). The clone path described
 below is the development install. To remove dayz-mcp from the PC, see

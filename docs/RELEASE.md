@@ -540,7 +540,7 @@ python tools/release/cleanroom.py `
 `--clients` takes `claude,codex`, `claude`, `codex` or `none`; `--claude-exe`
 and `--codex-exe` are passed to `setup` only for the clients requested.
 `--assets` is either a folder holding the five release assets (use it before
-publishing) or a tag such as `v2.0` (use it after publishing), which
+publishing) or a tag such as `v2.1` (use it after publishing), which
 downloads them from the GitHub release.
 
 With a folder, the wheel line of `dayz-mcp-requirements.txt` is checked

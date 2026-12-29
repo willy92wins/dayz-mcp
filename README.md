@@ -73,7 +73,7 @@ PC, because they use different ports. The download includes its mods.
 ## Install
 
 Subscribe to the [DayZ-MCP Workshop item](https://steamcommunity.com/sharedfiles/filedetails/?id=3846741037)
-for the mod; the Python half comes from the v2.0 GitHub release as a wheel
+for the mod; the Python half comes from the v2.1 GitHub release as a wheel
 installed with `uv` into a persistent venv outside any clone, finished with
 `dayz-mcp.exe setup --json`. [llms-install.md](llms-install.md) has the exact
 commands for a person or an AI agent, and [QUICKSTART.md](QUICKSTART.md) is the

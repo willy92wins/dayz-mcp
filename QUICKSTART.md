@@ -1,6 +1,6 @@
 # Quickstart
 
-Install DayZ-MCP from the Steam Workshop item and the v2.0 GitHub release, in
+Install DayZ-MCP from the Steam Workshop item and the v2.1 GitHub release, in
 five steps, and check the installation and connectivity from your agent. An AI agent
 can follow [llms-install.md](llms-install.md), which carries the exact commands;
 this page is the short form. The clone (development) path is in
@@ -29,7 +29,7 @@ inside. If the server verifies signatures (`verifySignatures = 2`, the default o
 retail `DayZServer`), copy `Keys\DayZ_MCP.bikey` from that folder into the
 server's `keys` folder.
 
-**2 — Install uv and the v2.0 release** into a persistent venv outside any clone.
+**2 — Install uv and the v2.1 release** into a persistent venv outside any clone.
 The two `## Commands` blocks in [llms-install.md](llms-install.md) are the full
 recipe: block 1 installs uv from winget and Python 3.14; block 2 downloads the
 release assets with `SHA256SUMS.txt` checked, creates the venv with Python's `venv`
@@ -158,13 +158,13 @@ but only runs them the first time a game is launched from its UI; on a clean
 machine, run those installers yourself first.
 
 **GitHub Release variant (historical).** Do not use the v1.5 addon zip on a current
-(2.0) clone: that zip ships `bridge_version` 12, and this tree expects 13, so
+(2.1) clone: that zip ships `bridge_version` 12, and this tree expects 13, so
 `bridge_status` stays `ready: false` (`version_mismatch`). The v1.5 zip is only
 valid after `git checkout v1.5`, or pack the PBO from this clone (step 3).
 A labelled historical file from that release is
 [VERSION.json](https://github.com/willy92wins/dayz-mcp/releases/download/v1.5/VERSION.json)
 (v1.5; not an install recipe). The Python half of the clone path is still the
-checkout; the v2.0 release also carries the wheel and `dayz-mcp-requirements.txt`
+checkout; the v2.1 release also carries the wheel and `dayz-mcp-requirements.txt`
 for the install above.
 
 **1 — Map the work drive.** DayZ Tools resolve addon sources through `P:\`, and

@@ -288,6 +288,8 @@ class DayzTestRunContractGateTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result["run_id"])
         self.assertIn(OTHER, result["remediation"])
         self.assertIn(EXPECTED, result["remediation"])
+        self.assertIn("dayz-mcp doctor", result["remediation"])
+        self.assertIn("llms-install.md", result["remediation"])
         self.assertEqual(self.reads, [BRIDGE])
         self.launch.assert_not_awaited()
         self.evaluate.assert_not_called()
