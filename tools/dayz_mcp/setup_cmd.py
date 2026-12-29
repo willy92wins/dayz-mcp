@@ -4721,9 +4721,9 @@ def _run_setup(
                                 "setup could not verify where a new file in "
                                 "%LOCALAPPDATA% lands, so it cannot rule out a "
                                 "virtualized %LOCALAPPDATA%. Run dayz-mcp setup "
-                                "from a normal Windows terminal (cmd.exe or "
-                                "PowerShell); if you know this process is not "
-                                "packaged, pass --allow-packaged-shell"
+                                "from a normal Windows terminal (cmd.exe); if "
+                                "you know this process is not packaged, pass "
+                                "--allow-packaged-shell"
                             ),
                         }
                     ]
