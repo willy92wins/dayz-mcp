@@ -92,6 +92,11 @@ REFUSAL_PRIVATE_STATE_COPY = (
     "app's private copy, where the other side never finds desktop-door.json; run "
     "desktop_door serve from a normal shell outside the app"
 )
+REFUSAL_STATE_COPY_UNVERIFIABLE = (
+    "private_state_copy_unverifiable: desktop_door could not verify where a new "
+    "file of this process's %LOCALAPPDATA% lands, so it cannot rule out an app's "
+    "private copy; run desktop_door serve from a normal shell outside the app"
+)
 UNAVAILABLE_LINE = (
     "desktop_door_unavailable: no desktop door answered for this user; start "
     "\"python -m dayz_mcp.desktop_door serve -- <client command>\" in the "
@@ -216,7 +221,11 @@ def _state_private_copy(root: Path, app_virtualization: Any) -> Path | None:
     ancestor = root.parent
     while not ancestor.is_dir():
         if ancestor.parent == ancestor:
-            return None
+            if os.name != "nt":
+                return None
+            raise app_virtualization.PrivateCopyCheckError(
+                f"no existing ancestor directory for {root}"
+            )
         ancestor = ancestor.parent
     return app_virtualization.private_copy_location(ancestor)
 
@@ -482,7 +491,12 @@ def _serve(command: list[str]) -> int:
         _stderr_line(REFUSAL_NO_DESKTOP)
         return EXIT_UNAVAILABLE
     root = RuntimePaths.from_env().root
-    if _state_private_copy(root, app_virtualization) is not None:
+    try:
+        private_copy = _state_private_copy(root, app_virtualization)
+    except app_virtualization.PrivateCopyCheckError:
+        _stderr_line(REFUSAL_STATE_COPY_UNVERIFIABLE)
+        return EXIT_UNAVAILABLE
+    if private_copy is not None:
         _stderr_line(REFUSAL_PRIVATE_STATE_COPY)
         return EXIT_UNAVAILABLE
 

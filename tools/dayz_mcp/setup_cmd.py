@@ -4707,25 +4707,44 @@ def _run_setup(
                 ]
             )
         local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
-        if local_appdata and app_virtualization.private_copy_location(
-            Path(local_appdata)
-        ) is not None:
-            return _reject(
-                [
-                    {
-                        "code": "packaged_shell_unsupported",
-                        "remedy": (
-                            "run dayz-mcp setup from a normal Windows terminal "
-                            "(cmd.exe), outside the packaged app: a new file in "
-                            "%LOCALAPPDATA% lands in an app's private copy, so "
-                            "the daemon and the MCP clients outside cannot see "
-                            "the keyfile, journal or registration it writes. If "
-                            "this process is not packaged, pass "
-                            "--allow-packaged-shell"
-                        ),
-                    }
-                ]
-            )
+        if local_appdata:
+            try:
+                private_copy = app_virtualization.private_copy_location(
+                    Path(local_appdata)
+                )
+            except app_virtualization.PrivateCopyCheckError:
+                return _reject(
+                    [
+                        {
+                            "code": "packaged_shell_unverifiable",
+                            "remedy": (
+                                "setup could not verify where a new file in "
+                                "%LOCALAPPDATA% lands, so it cannot rule out a "
+                                "virtualized %LOCALAPPDATA%. Run dayz-mcp setup "
+                                "from a normal Windows terminal (cmd.exe or "
+                                "PowerShell); if you know this process is not "
+                                "packaged, pass --allow-packaged-shell"
+                            ),
+                        }
+                    ]
+                )
+            if private_copy is not None:
+                return _reject(
+                    [
+                        {
+                            "code": "packaged_shell_unsupported",
+                            "remedy": (
+                                "run dayz-mcp setup from a normal Windows terminal "
+                                "(cmd.exe), outside the packaged app: a new file in "
+                                "%LOCALAPPDATA% lands in an app's private copy, so "
+                                "the daemon and the MCP clients outside cannot see "
+                                "the keyfile, journal or registration it writes. If "
+                                "this process is not packaged, pass "
+                                "--allow-packaged-shell"
+                            ),
+                        }
+                    ]
+                )
 
     if not 1 <= port <= 65535:
         return _reject(

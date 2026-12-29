@@ -26,11 +26,14 @@ or ``m1.espera``.
 When a new file in the shared root lands in an app's private copy,
 ``run`` and ``status --json`` refuse with ``private_queue_copy`` (exit code
 76): the queue this process sees is private to an app, and the turn would
-exclude nobody. Run the same command from outside the app, for example
-through WMI: ``Invoke-CimMethod -ClassName Win32_Process -MethodName Create
--Arguments @{CommandLine='"<python>" -m dayz_mcp.box_turn run --purpose
-<purpose> -- <command>'; CurrentDirectory='<dir>'}``, as ``docs/INSTALL.md``
-explains ("Files created from the app's shells").
+exclude nobody. When the shared root cannot be resolved or the probe cannot
+verify where a new file lands, ``run`` and ``status --json`` fail closed with
+``unreadable`` (exit code 70, ``"read": "box_queue"``). Run the same command
+from outside the app, for example through WMI: ``Invoke-CimMethod -ClassName
+Win32_Process -MethodName Create -Arguments @{CommandLine='"<python>" -m
+dayz_mcp.box_turn run --purpose <purpose> -- <command>';
+CurrentDirectory='<dir>'}``, as ``docs/INSTALL.md`` explains ("Files created
+from the app's shells").
 """
 
 from __future__ import annotations
@@ -124,7 +127,11 @@ def _private_queue_location(root: Path) -> Path | None:
     ancestor = root.parent
     while not ancestor.is_dir():
         if ancestor.parent == ancestor:
-            return None
+            if os.name != "nt":
+                return None
+            raise app_virtualization.PrivateCopyCheckError(
+                f"no existing ancestor directory for {root}"
+            )
         ancestor = ancestor.parent
     return app_virtualization.private_copy_location(ancestor)
 
@@ -132,9 +139,14 @@ def _private_queue_location(root: Path) -> Path | None:
 def _private_queue_refusal() -> int | None:
     try:
         root = shared_box_queue.queue_root()
+        location = _private_queue_location(root)
     except Exception:
-        return None
-    if _private_queue_location(root) is None:
+        sys.stderr.write(
+            "box_turn: cannot verify whether the shared queue root is a "
+            "private copy of an app; refusing to continue.\n"
+        )
+        return _emit("unreadable", 70, "box_queue")
+    if location is None:
         return None
     sys.stderr.write(
         "box_turn: the queue this process sees is private to an app; "
