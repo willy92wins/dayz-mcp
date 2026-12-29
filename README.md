@@ -28,7 +28,7 @@ full surface is in [the tool reference](docs/TOOLS.md).
 
 DayZ-MCP gives an agent hands in the game. It does not teach it to mod. For the
 complete setup, install the [DayZ Modding Knowledge Pack](https://github.com/willy92wins/DayZ-Modding-Knowledge-Pack)
-next to it. It is our other repository: playbooks for Enforce Script, configs, models,
+next to it. It is also ours: playbooks for Enforce Script, configs, models,
 vehicles, animation and UI, and offline tools such as a script linter. With both, the
 agent knows how to write a change and can check it in the running game.
 
@@ -43,6 +43,14 @@ agent knows how to write a change and can check it in the running game.
 
 The pack is optional. Without it, only the three `dayz_knowledge_*` tools have nothing
 to read.
+
+## Related: DayZ Sandbox
+
+[DayZ Sandbox](https://github.com/willy92wins/dayz-sandbox) is another of our projects: a
+free cinema studio for DayZ on your own PC, for Chernarus. You build a scene in the browser,
+put it in the game, shoot it and repeat it, and an AI agent can edit the same scene. It is a
+separate program: neither of the two needs the other, and both can be installed on the same
+PC, because they use different ports. The download includes its mods.
 
 ## Requirements
 
