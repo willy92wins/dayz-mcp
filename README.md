@@ -44,6 +44,14 @@ agent knows how to write a change and can check it in the running game.
 The pack is optional. Without it, only the three `dayz_knowledge_*` tools have nothing
 to read.
 
+## Related: DayZ Sandbox
+
+[DayZ Sandbox](https://github.com/willy92wins/dayz-sandbox) is another of our projects: a
+free cinema studio for DayZ on your own PC, for Chernarus. You build a scene in the browser,
+put it in the game, shoot it and repeat it, and an AI agent can edit the same scene. It is a
+separate program: neither of the two needs the other, and both can be installed on the same
+PC, because they use different ports. The download includes its mods.
+
 ## Requirements
 
 - Windows, with DayZ, DayZ Tools and DayZ Server installed from Steam (the server talks to
