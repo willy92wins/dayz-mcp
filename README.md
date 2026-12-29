@@ -28,7 +28,7 @@ full surface is in [the tool reference](docs/TOOLS.md).
 
 DayZ-MCP gives an agent hands in the game. It does not teach it to mod. For the
 complete setup, install the [DayZ Modding Knowledge Pack](https://github.com/willy92wins/DayZ-Modding-Knowledge-Pack)
-next to it. It is our other repository: playbooks for Enforce Script, configs, models,
+next to it. It is also ours: playbooks for Enforce Script, configs, models,
 vehicles, animation and UI, and offline tools such as a script linter. With both, the
 agent knows how to write a change and can check it in the running game.
 
