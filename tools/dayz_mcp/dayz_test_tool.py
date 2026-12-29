@@ -529,8 +529,11 @@ _ARG_CONTRACT_MISMATCH_REMEDIATION = (
     "the @DayZ_MCP PBO this run would load announces arg contract "
     "{announced}, and this MCP's tools send {expected}, so the server bridge "
     "would refuse the commands that need the contract with "
-    "arg_contract_mismatch. Nothing was launched. Deploy a @DayZ_MCP built "
-    "from this MCP's commit, or use the MCP whose commit built that PBO"
+    "arg_contract_mismatch. Nothing was launched. On an install from a "
+    "release, update the half that is behind: dayz-mcp doctor names it, and "
+    'the steps are in llms-install.md, "Updating from an earlier version". '
+    "From a clone, deploy a @DayZ_MCP built from this MCP's commit, or use "
+    "the MCP whose commit built that PBO"
 )
 _HELD_LEASE_RUN = (
     "session_transition_conflict: release your session lease first - "
