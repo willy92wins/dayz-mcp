@@ -93,6 +93,22 @@ def _player_uids(result: object) -> list[str] | None:
     return uids
 
 
+def _names_a_player(result: object) -> bool:
+    """True when any listed player carries a uid, even in a partial answer."""
+
+    if not isinstance(result, dict):
+        return False
+    players = result.get("players")
+    if not isinstance(players, list):
+        return False
+    return any(
+        isinstance(player, dict)
+        and isinstance(player.get("uid"), str)
+        and bool(player.get("uid"))
+        for player in players
+    )
+
+
 def _empty_players_response(result: object) -> bool:
     """True only for a successful query that listed zero players.
 
@@ -224,6 +240,9 @@ class IdleWarden:
         # (run_id, launch, human, uncertain, launcher, count) of the failed
         # warnings in a row. Kept across cycles; any other key restarts it.
         self._warning_failures: tuple[object, ...] | None = None
+        # (run_id, wall) before which this warden does not warn that run
+        # again. The projection skips the 300 s block for a client_gone row.
+        self._retry_at: tuple[str, float] | None = None
         self._baseline: tuple[tuple[object, ...], ...] = ()
         self._human_mark: float | None = None
         self._uncertain_mark: float | None = None
@@ -275,6 +294,8 @@ class IdleWarden:
             candidate = self._candidate()
             if candidate is None:
                 return "no_candidate"
+            if candidate[1] and self._retry_blocked(candidate[0]):
+                return "warning_blocked"
             return self._begin(candidate)
         except _Stopped:
             self._clear_closing()
@@ -394,6 +415,7 @@ class IdleWarden:
         warned = self._warn(run_id)
         if warned not in {"ok", "no_players_to_warn"}:
             return warned
+        self._warning_failures = None
         return self._countdown(run_id)
 
     def _warn(self, run_id: str) -> str:
@@ -425,6 +447,8 @@ class IdleWarden:
             detail = "query_timeout" if queried is None else "no_players"
             if isinstance(queried, dict) and queried.get("error"):
                 detail = "query_error"
+            if _names_a_player(queried):
+                detail = "players_present"
             return self._warning_failed(run_id, detail)
         for uid in uids:
             self._hook("before_notify")
@@ -493,10 +517,18 @@ class IdleWarden:
         if current != self._baseline:
             return self._fail(run_id, "process_changed")
         if self._silent:
-            # The server may answer again: players it names veto the close.
-            # A query that still fails is the unreachable server itself.
-            if _player_uids(self._bridge("query_all_players", {})):
+            # The server may answer again: one player it names vetoes the
+            # close. A query that still fails is the unreachable server itself.
+            if self._players_answer():
                 return self._warning_failed(run_id, "players_present")
+            # Input can land during that query: sample it again.
+            sample = self._checkpoint(run_id)
+            if sample == "human_input":
+                return self._abort(run_id)
+            if sample is not None:
+                return self._fail(run_id, sample)
+            if self._reacted(run_id):
+                return self._abort(run_id)
         if self._no_players:
             recheck = self._recheck_players_before_close(run_id)
             if recheck is not None:
@@ -590,6 +622,10 @@ class IdleWarden:
         current = self.lifecycle.registered_identities(run_id)
         if current is None or not set(current) <= set(self._baseline):
             return self._fail(run_id, "process_changed")
+        if self._silent and self._players_answer():
+            # A server that came back with players is not stopped.
+            self._warning_failures = None
+            return self._fail(run_id, "players_present")
         self.lifecycle.arm_idle_retirement(run_id, "fallback_stop")
         off = self._switch_off(run_id)
         if off is not None:
@@ -1001,6 +1037,9 @@ class IdleWarden:
             detail = "query_error"
         return self._warning_failed(run_id, detail)
 
+    def _players_answer(self) -> bool:
+        return _names_a_player(self._bridge("query_all_players", {}))
+
     def _failure_key(self, run_id: str) -> tuple[object, ...]:
         # The marks this cycle adopted with, read once.
         return (
@@ -1020,7 +1059,12 @@ class IdleWarden:
         count = held[-1]
         return count if isinstance(count, int) else 0
 
+    def _retry_blocked(self, run_id: str) -> bool:
+        held = self._retry_at
+        return held is not None and held[0] == run_id and self.wall() < held[1]
+
     def _warning_failed(self, run_id: str, detail: str) -> str:
+        self._retry_at = (run_id, self.wall() + WARNING_RETRY_S)
         if detail == "adopt_failed":
             count = self._failed_warnings(run_id)
         elif detail in _UNREACHABLE_DETAILS:

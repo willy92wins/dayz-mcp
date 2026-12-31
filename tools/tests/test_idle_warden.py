@@ -2896,3 +2896,75 @@ class FrozenServerTests(_NoPlayersBase):
         warden._human_mark = self.h.lifecycle.human_input_at("run-x")
 
         self.assertEqual(warden._failed_warnings("run-x"), 0)
+
+    def test_input_during_the_last_query_of_the_silent_close_aborts(self) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE)
+        bridge = self.h.bridge
+        original = bridge.take_result
+
+        def keypress_while_waiting(command_id: int, remove: bool = False):
+            if bridge._cmd.get(command_id) == "query_all_players":
+                # Only the next fresh sample sees this keypress.
+                warden.sample_input = self.h.human_sample
+            return original(command_id, remove)
+
+        bridge.take_result = keypress_while_waiting
+
+        self.assertEqual(warden.run_once(), "countdown_aborted")
+
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
+
+    def test_a_partial_answer_that_names_a_player_never_counts(self) -> None:
+        self.h.abandon()
+        self.h.bridge.scripts["query_all_players"] = {
+            "ok": True,
+            "players": [{"uid": "76561198000000001"}, {"uid": ""}],
+        }
+        self.h.enable()
+        warden = self.h.make_warden()
+
+        outcomes = self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1)
+
+        self.assertEqual(
+            outcomes, ["warning_failed"] * (WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1)
+        )
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(
+            self.idle_events()[-1], ("warning_failed", "players_present; count=0")
+        )
+
+    def test_a_server_back_with_players_is_not_stopped_after_a_silent_close(
+        self,
+    ) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE)
+
+        def recovers(name: str, _warden: IdleWarden) -> None:
+            if name == "waiting_exit":
+                self.h.bridge.scripts.pop("query_all_players", None)
+
+        self.h.phases.append(recovers)
+
+        self.assertEqual(warden.run_once(), "failed")
+
+        self.assertTrue(self.h.windows.posted)
+        self.assertEqual(self.h.guard.terminate_calls, [])
+        self.assertEqual(self.idle_events()[-1], ("failed", "players_present"))
+        self.assertEqual(warden._failed_warnings("run-x"), 0)
+
+    def test_a_client_gone_run_still_waits_between_warnings(self) -> None:
+        self.h.abandon()
+        self.client_exits(still_listed=False)
+        self.h.assert_abandoned(reason="client_gone")
+        warden = self.frozen_warden()
+
+        self.assertEqual(warden.run_once(), "warning_failed")
+        self.again()
+
+        self.assertEqual(warden.run_once(), "warning_blocked")
+        self.h.wall_value += WARNING_RETRY_S + 1
+        self.assertNotEqual(warden.run_once(), "warning_blocked")
