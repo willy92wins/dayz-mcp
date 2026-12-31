@@ -125,7 +125,8 @@ class MCPJobRunner
 		}
 	}
 
-	// Lease close: every job posts through its timeout path, as at its deadline.
+	// Lease close: every job posts through its timeout path, as at its deadline,
+	// except client_perf, which only reads frame times.
 	void AbortAll(MCPJobRunnerOwner owner)
 	{
 		if (!m_Jobs || !owner)
@@ -146,10 +147,47 @@ class MCPJobRunner
 		while (i < ids.Count())
 		{
 			MCPJob job = m_Jobs.Get(ids.Get(i));
-			if (job)
+			if (job && job.kind != "client_perf")
 			{
 				owner.MCP_PostJobTimeout(job);
 				owner.MCP_ClearJobRefs(job);
+				m_Jobs.Remove(ids.Get(i));
+			}
+
+			i = i + 1;
+		}
+	}
+
+	// Every job of one kind posts through its timeout path, as at its deadline.
+	void AbortKind(MCPJobRunnerOwner owner, string kind)
+	{
+		if (!m_Jobs || !owner)
+		{
+			return;
+		}
+
+		array<int> ids = new array<int>();
+		int i = 0;
+		int total = m_Jobs.Count();
+		while (i < total)
+		{
+			MCPJob job = m_Jobs.GetElement(i);
+			if (job && job.kind == kind)
+			{
+				ids.Insert(m_Jobs.GetKey(i));
+			}
+
+			i = i + 1;
+		}
+
+		i = 0;
+		while (i < ids.Count())
+		{
+			MCPJob aborted = m_Jobs.Get(ids.Get(i));
+			if (aborted)
+			{
+				owner.MCP_PostJobTimeout(aborted);
+				owner.MCP_ClearJobRefs(aborted);
 				m_Jobs.Remove(ids.Get(i));
 			}
 

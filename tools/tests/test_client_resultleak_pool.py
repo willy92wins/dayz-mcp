@@ -256,7 +256,7 @@ class ClientModel:
             "m_PollCallbackRefs": Array(),
             "m_PollCallback": None,
             "m_Pending": Array(),
-            "m_JobRunner": SimpleNamespace(Count=lambda: 0, Clear=none),
+            "m_JobRunner": SimpleNamespace(Count=lambda: 0, Clear=none, AbortKind=lambda owner, kind: None),
             "m_Shutdown": False,
             "m_ShutdownReentryLogged": False,
             "m_Dialog": None,

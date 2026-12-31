@@ -468,6 +468,11 @@ class MCPClientBridge extends MCPJobRunnerOwner
 	// outside is refused, never clamped.
 	protected const float ACTOR_EMOTE_WAIT_MIN_S = 0.5;
 	protected const float ACTOR_EMOTE_WAIT_MAX_S = 30.0;
+	// client_perf window_s bounds and job timeout slack in seconds. Mirrors
+	// SERVER_PERF_WINDOW_MIN_S / _MAX_S in server.py and loopback.py.
+	protected const float CLIENT_PERF_WINDOW_MIN_S = 1.0;
+	protected const float CLIENT_PERF_WINDOW_MAX_S = 60.0;
+	protected const float CLIENT_PERF_JOB_SLACK_S = 5.0;
 	//! Capability census of Dispatch(): the exact set of command.cmd branches
 	//! Dispatch() handles before falling to unknown_command, sorted bytewise
 	//! and comma-separated. tools/tests/test_bridge_client_capabilities.py
@@ -476,14 +481,14 @@ class MCPClientBridge extends MCPJobRunnerOwner
 	//! short literals joined with +, split at commas
 	//! (5_Mission\gui\chat\chatline.c:8): the longest single literal in
 	//! vanilla is 237 bytes and this census is longer than that.
-	protected const string CLIENT_POLL_CAPS = "action_cursor,action_hold,action_hold_cancel,action_use,action_use_component,action_use_door,action_use_target,actor_emote,anim_timeline,camera_get,camera_path_play,camera_path_release,camera_set," + "camera_set_focus,chat_read,dev_free_camera_set,engine_set,gameplay_state,hud_set,input_describe,input_override,input_trigger," + "key_press,lease_close_client,player_look_at,player_look_at_release,player_move,player_respawn,player_respawn_survivor,player_trace," + "player_view_set,restore_gameplay,ui_click,ui_dialog,ui_focus,ui_map_set,ui_menu_set,ui_pause,ui_reload_layout,ui_set_text,ui_tree," + "vehicle_control,vehicle_get_in_client,vehicle_release,vehicle_telemetry,vehicle_trace," + "weapon_aim,weapon_fire,weapon_raise,weapon_sights";
+	protected const string CLIENT_POLL_CAPS = "action_cursor,action_hold,action_hold_cancel,action_use,action_use_component,action_use_door,action_use_target,actor_emote,anim_timeline,camera_get,camera_path_play,camera_path_release,camera_set," + "camera_set_focus,chat_read,client_perf,dev_free_camera_set,engine_set,gameplay_state,hud_set,input_describe,input_override,input_trigger," + "key_press,lease_close_client,player_look_at,player_look_at_release,player_move,player_respawn,player_respawn_survivor,player_trace," + "player_view_set,restore_gameplay,ui_click,ui_dialog,ui_focus,ui_map_set,ui_menu_set,ui_pause,ui_reload_layout,ui_set_text,ui_tree," + "vehicle_control,vehicle_get_in_client,vehicle_release,vehicle_telemetry,vehicle_trace," + "weapon_aim,weapon_fire,weapon_raise,weapon_sights";
 	//! Compact announcement sent on every poll as cm=<epoch>.<hex>: the census
 	//! above as a bitmask. Bit order is bridge_readiness.CLIENT_CAPABILITY_BITS
 	//! in tools/dayz_mcp/bridge_readiness.py (append only, never reorder);
 	//! bit i set means the census name at index i is dispatched. Precomputed:
 	//! no runtime code computes it, and the tests tie it bit for bit to
 	//! CLIENT_POLL_CAPS and to Dispatch().
-	protected const string CLIENT_POLL_CAPS_MASK = "1.3ffffffffffff";
+	protected const string CLIENT_POLL_CAPS_MASK = "1.7ffffffffffff";
 
 	protected static ref MCPClientBridge m_Instance;
 
@@ -1352,6 +1357,7 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		int uiMenuJobs;
 		int uiMapJobs;
 		int freeCameraJobs;
+		int perfJobs;
 		if (!m_JobRunner)
 		{
 			return false;
@@ -1384,6 +1390,10 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		blocking = blocking - uiMapJobs;
 		freeCameraJobs = m_JobRunner.CountOfKind("dev_free_camera_set");
 		blocking = blocking - freeCameraJobs;
+		// client_perf only counts frames via GetTickTime and touches no camera,
+		// input or UI state.
+		perfJobs = m_JobRunner.CountOfKind("client_perf");
+		blocking = blocking - perfJobs;
 		return blocking > 0;
 	}
 
@@ -1669,6 +1679,10 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		else if (command.cmd == "chat_read")
 		{
 			postNow = DispatchChatRead(command, result);
+		}
+		else if (command.cmd == "client_perf")
+		{
+			postNow = DispatchClientPerf(command, result);
 		}
 		else if (command.cmd == "ui_pause")
 		{
@@ -6563,7 +6577,108 @@ class MCPClientBridge extends MCPJobRunnerOwner
 			return true;
 		}
 
+		if (job && job.kind == "client_perf")
+		{
+			return IsClientPerfReady(job);
+		}
+
 		return false;
+	}
+
+	// client_perf: measures client frame rate over window_s seconds in a
+	// read-only job timed by GetTickTime; no FPS API is queried.
+	protected bool DispatchClientPerf(MCPCommand command, MCPResult result)
+	{
+		MCPJob job;
+		if (!command.args || !IsFiniteFloat(command.args.window_s) || command.args.window_s < CLIENT_PERF_WINDOW_MIN_S || command.args.window_s > CLIENT_PERF_WINDOW_MAX_S)
+		{
+			result.ok = false;
+			result.error = "bad_args";
+			return true;
+		}
+
+		// One measurement at a time: each running job counts as outstanding
+		// work, and enough of them would stop the poll that brings a
+		// lease_close_client.
+		if (m_JobRunner.CountOfKind("client_perf") > 0)
+		{
+			result.ok = false;
+			result.error = "busy";
+			return true;
+		}
+
+		job = new MCPJob();
+		job.id = command.id;
+		job.kind = "client_perf";
+		job.args = command.args;
+		job.sample_s_target = command.args.window_s;
+		job.deadline_s = m_JobRunner.GetElapsedS() + command.args.window_s + CLIENT_PERF_JOB_SLACK_S;
+		job.tick_poll_sent = result.tick_poll_sent;
+		job.tick_poll_callback = result.tick_poll_callback;
+		job.tick_dispatch = result.tick_dispatch;
+		m_JobRunner.AddJob(job);
+
+		Log("job queued id=" + job.id + " kind=client_perf window_s=" + job.sample_s_target + " deadline_s=" + job.deadline_s);
+		return false;
+	}
+
+	// One call per client frame: m_JobRunner.Tick runs from OnTick ahead of the
+	// poll gate. Same O(1), allocation-free GetTickTime algorithm as
+	// MCPBridge.IsServerPerfReady; partial last seconds are dropped.
+	protected bool IsClientPerfReady(MCPJob job)
+	{
+		float now = GetGame().GetTickTime();
+		float elapsed;
+		int second;
+
+		if (job.phase == 0)
+		{
+			job.sample_start_s = now;
+			job.perf_second_frames = 1;
+			job.phase = 1;
+			return false;
+		}
+
+		elapsed = now - job.sample_start_s;
+		second = Math.Floor(elapsed);
+		while (job.perf_second < second && job.perf_second + 1 <= job.sample_s_target)
+		{
+			if (job.perf_whole_seconds == 0 || job.perf_second_frames < job.perf_min_frames)
+			{
+				job.perf_min_frames = job.perf_second_frames;
+			}
+
+			job.perf_whole_seconds = job.perf_whole_seconds + 1;
+			job.perf_second = job.perf_second + 1;
+			job.perf_second_frames = 0;
+		}
+
+		job.perf_frames = job.perf_frames + 1;
+		job.perf_second_frames = job.perf_second_frames + 1;
+		job.perf_measured_s = elapsed;
+		return elapsed >= job.sample_s_target;
+	}
+
+	// After the window. insufficient_samples when no whole second closed or
+	// fewer than 2 frames were counted; avg_fps and min_fps are left unwritten
+	// and dropped by the tool. No entity counts are populated on the client.
+	protected void PostClientPerfSuccess(MCPJob job)
+	{
+		MCPResult result = new MCPResult();
+		float frames = job.perf_frames;
+		result.id = job.id;
+		result.tick_poll_sent = job.tick_poll_sent;
+		result.tick_poll_callback = job.tick_poll_callback;
+		result.tick_dispatch = job.tick_dispatch;
+		result.insufficient_samples = (job.perf_whole_seconds == 0 || job.perf_frames < 2);
+		if (!result.insufficient_samples)
+		{
+			result.avg_fps = frames / job.perf_measured_s;
+			result.min_fps = job.perf_min_frames;
+		}
+
+		result.ok = true;
+		PostResult(result);
 	}
 
 	// DispatchCameraSet applied the camera and queued this job in SETTLE; the
@@ -7382,6 +7497,12 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		if (job.kind == "lease_close")
 		{
 			PostLeaseCloseJob(job, false);
+			return;
+		}
+
+		if (job.kind == "client_perf")
+		{
+			PostClientPerfSuccess(job);
 			return;
 		}
 
@@ -11083,7 +11204,7 @@ class MCPClientBridge extends MCPJobRunnerOwner
 		// §2.9: interrupt/START debt of this client process, per §2.7 types.
 		AddCloseDebt(census, "action_input_in_flight", MCPHoldControl.InputInFlight(), "action_input_in_flight");
 		bool jobsActive = false;
-		if (m_JobRunner && m_JobRunner.CountExcluding("lease_close") > 0)
+		if (m_JobRunner && m_JobRunner.CountExcluding("lease_close") - m_JobRunner.CountOfKind("client_perf") > 0)
 		{
 			jobsActive = true;
 		}
@@ -11531,6 +11652,13 @@ class MCPClientBridge extends MCPJobRunnerOwner
 				PostActionHoldJob(holdJob);
 				m_ActionHoldCommandId = -1;
 			}
+		}
+
+		// A running client_perf answers timeout before the sink goes, so the
+		// tool does not wait out its own deadline for a mission that ended.
+		if (m_JobRunner)
+		{
+			m_JobRunner.AbortKind(this, "client_perf");
 		}
 
 		// Disconnect the sink after the terminal POSTs: a callback that

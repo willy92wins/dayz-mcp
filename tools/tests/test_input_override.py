@@ -269,7 +269,7 @@ class IngressTest(unittest.TestCase):
             VERSION,
             instance=INST_CLIENT,
             source_pid=PID_CLIENT,
-            cm="1.3ffffffffffff",
+            cm="1.7ffffffffffff",
         )
         self.assertEqual(status, 200, body)
 
@@ -486,19 +486,19 @@ class CapabilityCensusTest(unittest.TestCase):
         self.client = CLIENT_PATH.read_text(encoding="utf-8")
 
     def test_appended_bit_mask_and_fixture(self) -> None:
-        self.assertEqual(CLIENT_CAPABILITY_BITS[-1], COMMAND)
-        self.assertEqual(len(CLIENT_CAPABILITY_BITS), 50)
+        self.assertEqual(CLIENT_CAPABILITY_BITS[49], COMMAND)
+        self.assertEqual(len(CLIENT_CAPABILITY_BITS), 51)
         self.assertIsNone(_BRIDGE_COMMAND_TOOLS["client"][COMMAND])
-        names, reason = parse_capability_mask("client", "1.3ffffffffffff")
+        names, reason = parse_capability_mask("client", "1.7ffffffffffff")
         self.assertEqual(reason, "ok")
         self.assertIn(COMMAND, names or ())
         self.assertEqual(
-            encode_capability_mask("client", CLIENT_CAPABILITY_BITS), "1.3ffffffffffff"
+            encode_capability_mask("client", CLIENT_CAPABILITY_BITS), "1.7ffffffffffff"
         )
         fixture = json.loads(CENSUS_FIXTURE.read_text(encoding="utf-8"))
         self.assertIn(COMMAND, fixture["peers"]["client"])
         self.assertIsNone(fixture["peers"]["client"][COMMAND])
-        self.assertIn('CLIENT_POLL_CAPS_MASK = "1.3ffffffffffff";', self.client)
+        self.assertIn('CLIENT_POLL_CAPS_MASK = "1.7ffffffffffff";', self.client)
         self.assertIn(COMMAND, announced_caps(self.client))
         self.assertEqual(set(announced_caps(self.client)), set(dispatch_census(self.client)))
 

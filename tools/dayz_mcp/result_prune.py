@@ -294,12 +294,12 @@ OWNED_SCALAR_FIELDS: dict[str, frozenset[str]] = {
     # player_view_set read-back (854c), also on view_not_applied.
     "person_view": frozenset({"player_view_set"}),
     "camera_class": frozenset({"player_view_set"}),
-    # server_perf answers from its job (PostServerPerfSuccess). With
+    # server_perf and client_perf answers from their jobs. With
     # insufficient_samples the two rates are the unassigned 0 and the tool
     # drops them.
-    "avg_fps": frozenset({"server_perf"}),
-    "min_fps": frozenset({"server_perf"}),
-    "insufficient_samples": frozenset({"server_perf"}),
+    "avg_fps": frozenset({"server_perf", "client_perf"}),
+    "min_fps": frozenset({"server_perf", "client_perf"}),
+    "insufficient_samples": frozenset({"server_perf", "client_perf"}),
     "length_m": frozenset({"nav_path_query"}),
     # actor_emote's watch (36fa). The tool drops a time its state did not reach.
     "emote_state": frozenset({"actor_emote", "ai_emote"}),

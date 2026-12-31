@@ -2784,6 +2784,22 @@ _COMMAND_CASES: dict[str, tuple[_Case, ...]] = {
         ("timeout_on_the_wire", {"window_s": 10.0, "timeout_s": 1.0}, (False, "bad_args")),
         ("extra_key", {"window_s": 10.0, "extra": None}, (False, "bad_args")),
     ),
+    "client_perf": (
+        ("valid_default", {"window_s": 10.0}, (True, None)),
+        ("window_at_min", {"window_s": 1.0}, (True, None)),
+        ("window_at_max", {"window_s": 60.0}, (True, None)),
+        ("window_json_int", {"window_s": 5}, (True, None)),
+        ("missing_window", {}, (False, "bad_args")),
+        ("window_zero", {"window_s": 0.0}, (False, "bad_args")),
+        ("window_below_min", {"window_s": 0.999}, (False, "bad_args")),
+        ("window_over_max", {"window_s": 61.0}, (False, "bad_args")),
+        ("window_nan", {"window_s": float("nan")}, (False, "bad_args")),
+        ("window_inf", {"window_s": float("inf")}, (False, "bad_args")),
+        ("window_bool", {"window_s": True}, (False, "bad_args")),
+        ("window_string", {"window_s": "10"}, (False, "bad_args")),
+        ("timeout_on_the_wire", {"window_s": 10.0, "timeout_s": 1.0}, (False, "bad_args")),
+        ("extra_key", {"window_s": 10.0, "extra": None}, (False, "bad_args")),
+    ),
     # 0131: three finite numbers for each end and snap_radius in (0, 50], all
     # required on the wire. from is the wire name; from_pos is the tool's.
     "nav_path_query": (

@@ -467,10 +467,10 @@ GENERIC_SCALAR_OWNERS = {
     # 854c: the player_view_set read-back.
     "person_view": ({"player_view_set"}, ""),
     "camera_class": ({"player_view_set"}, ""),
-    # 2427 and 0131: written from the server_perf job and by nav_path_query.
-    "avg_fps": ({"server_perf"}, 0.0),
-    "min_fps": ({"server_perf"}, 0),
-    "insufficient_samples": ({"server_perf"}, 0),
+    # 2427 and 0131: written from the server_perf / client_perf jobs and by nav_path_query.
+    "avg_fps": ({"server_perf", "client_perf"}, 0.0),
+    "min_fps": ({"server_perf", "client_perf"}, 0),
+    "insufficient_samples": ({"server_perf", "client_perf"}, 0),
     "length_m": ({"nav_path_query"}, 0.0),
     # actor_emote's watch (36fa): kept at "" and 0.0 for it and its NPC half
     # ai_emote, dropped elsewhere.

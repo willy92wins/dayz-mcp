@@ -86,7 +86,7 @@ RUNNER_METHODS = (
 # The job kinds HasExclusiveJob leaves out; the tool description names them.
 NON_EXCLUSIVE_KINDS = (
     "ui_dialog", "weapon_action", "input_trigger", "input_override", "player_move",
-    "actor_emote", "ui_menu", "ui_map", "dev_free_camera_set",
+    "actor_emote", "ui_menu", "ui_map", "dev_free_camera_set", "client_perf",
 )
 EXCLUSION_CLAUSE = (
     "busy while an exclusive client job runs, such as camera_set or player_look_at (a "

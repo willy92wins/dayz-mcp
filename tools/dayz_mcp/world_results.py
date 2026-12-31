@@ -204,12 +204,13 @@ def _annotate_entities_reliability(
     return result
 
 
-# server_perf: with insufficient_samples the bridge leaves avg_fps and min_fps
-# unwritten, the flat MCPResult still sends their 0 defaults, and result_prune
-# keeps an owned scalar for its owner whatever the value (inbox 2427). The
-# reply then carries no rate at all, never a 0 that reads as a measure.
+# server_perf / client_perf: with insufficient_samples the bridge leaves
+# avg_fps and min_fps unwritten, the flat MCPResult still sends their 0
+# defaults, and result_prune keeps an owned scalar for its owner whatever the
+# value. The reply then carries no rate at all, never a 0 that reads as a
+# measure.
 def _server_perf_reply(result: dict[str, Any]) -> dict[str, Any]:
-    """Drop avg_fps and min_fps from a server_perf answer with insufficient_samples."""
+    """Drop avg_fps and min_fps from a perf answer with insufficient_samples."""
     if not isinstance(result, dict) or not result.get("insufficient_samples"):
         return result
     return {

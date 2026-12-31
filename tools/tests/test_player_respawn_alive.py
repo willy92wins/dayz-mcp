@@ -38,7 +38,7 @@ SIGNATURE = "protected bool DispatchPlayerRespawn(MCPCommand command, MCPResult 
 BRIDGE = (addon_root() / "scripts" / "5_Mission" / "MCPClientBridge.c").read_text(encoding="utf-8")
 CHANGELOG = (Path(__file__).resolve().parents[2] / "CHANGELOG.md").read_text(encoding="utf-8")
 VERSION = f"{EXPECTED_BRIDGE_VERSION}~1.30"
-CLIENT_MASK = "1.3ffffffffffff"
+CLIENT_MASK = "1.7ffffffffffff"
 CUSTOM = 0
 RANDOM = 1
 CLASS = "SurvivorM_Manua"

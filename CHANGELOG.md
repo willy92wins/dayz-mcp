@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `server_perf` gains `peer`: `"server"` (default, unchanged) or `"client"`. `peer="client"` sends the internal `client_perf` command to the client bridge over the same `window_s` (1 to 60 s), counts client frames with the same `GetTickTime` algorithm (average FPS over the measured window, minimum whole-second FPS, partial last second dropped, `insufficient_samples` dropping `avg_fps` and `min_fps`), and returns `avg_fps`, `min_fps`, `insufficient_samples` and `peer="client"` without `counts`. It requires no lease, does not touch window focus or the focus guard, and is kept across `lease_close_client` like `server_perf` on the server. Appended to `CLIENT_CAPABILITY_BITS` (`CLIENT_POLL_CAPS_MASK` `1.7ffffffffffff`, `MCP_BRIDGE_VERSION` stays `13`); a client PBO built without `client_perf` answers `bridge_capability_missing`.
+
 ## [2.1] - 2026-12-29
 
 Verified on DayZ 1.30.164484: `dayz_test_run` starts the server and the client with this release's PBO, the bridge (version 13) passes its handshake, and `dayz_test_close` closes both in order. The tools are the ones of 2.0. **Update both halves.** Steam updates the mod by itself; with only one half on 2.1, `dayz_test_run` launches nothing and answers `arg_contract_mismatch`. The steps are in `llms-install.md`, "Updating from an earlier version". A clone on 2.0 keeps its native launcher: none of the modules sealed in it has changed.

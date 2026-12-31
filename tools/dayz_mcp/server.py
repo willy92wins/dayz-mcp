@@ -13921,13 +13921,18 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "Measure the server's frame rate over window_s seconds "
             f"({SERVER_PERF_WINDOW_MIN_S:g} to {SERVER_PERF_WINDOW_MAX_S:g}, "
             "default 10) and count its entities. It changes nothing and needs "
-            "no lease. The bridge counts the frames the server runs during the "
-            "window and times them with GetTickTime; no FPS API is asked. "
-            "avg_fps is the frames over the measured seconds and min_fps the "
-            "fewest frames in any whole second of the window (a partial last "
-            "second is dropped). insufficient_samples is 1 when the window "
-            "held no whole second or fewer than 2 frames, and the answer then "
-            "carries no avg_fps and no min_fps. counts is read once, after the "
+            "no lease. peer is 'server' (default) or 'client'. Both peers "
+            "count frames during the window with the same algorithm timed by "
+            "GetTickTime; no FPS API is asked. avg_fps is the frames over the "
+            "measured seconds and min_fps the fewest frames in any whole "
+            "second of the window (a partial last second is dropped). "
+            "insufficient_samples is 1 when the window held no whole second "
+            "or fewer than 2 frames, and the answer then carries no avg_fps "
+            "and no min_fps. With peer='client' the tool sends client_perf to "
+            "the client bridge, returns avg_fps, min_fps, "
+            "insufficient_samples and peer='client' without counts (entities "
+            "live on the server), and does not touch window focus or the "
+            "focus guard. With peer='server', counts is read once, after the "
             "window has closed, in one pass over the dynamic entities of the "
             "whole map (SceneGetEntitiesInBox, which takes what touches or "
             "overlaps the box), each entry it returns counted once, in the "
@@ -13940,14 +13945,20 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "call answers after the window "
             "and holds this session's tool calls until then; the tool waits at "
             f"least window_s + {SERVER_PERF_SLACK_S:g} s. Errors: bad_args, "
-            "timeout, world_unavailable, and bridge_capability_missing or "
+            "timeout, world_unavailable, busy (peer='client', while another "
+            "client measurement runs), and bridge_capability_missing or "
             "arg_contract_mismatch from a PBO built before this verb."
         )
     )
     async def server_perf(
         window_s: StrictFloat = 10.0,
+        peer: StrictStr = "server",
         timeout_s: StrictFloat = DEFAULT_TOOL_TIMEOUT_S,
     ) -> dict[str, Any]:
+        if peer not in ("server", "client"):
+            raise ToolError(
+                _bad_args("peer", peer, "be one of 'server' or 'client'")
+            )
         window_value = _require_range(
             window_s,
             SERVER_PERF_WINDOW_MIN_S,
@@ -13960,11 +13971,16 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             ),
         )
         timeout = max(_timeout(timeout_s), window_value + SERVER_PERF_SLACK_S)
+        cmd = "client_perf" if peer == "client" else "server_perf"
         async with runtime.tool_lock:
             result = await runtime.call_bridge(
-                "server_perf", {"window_s": window_value}, "server", timeout
+                cmd, {"window_s": window_value}, peer, timeout
             )
-        return _server_perf_reply(result)
+        reply = _server_perf_reply(result)
+        if peer == "client" and isinstance(reply, dict) and reply.get("ok"):
+            reply = {key: value for key, value in reply.items() if key != "counts"}
+            reply["peer"] = "client"
+        return reply
 
     @app.tool(
         description=(
@@ -14642,8 +14658,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "(restore_gameplay first) and busy while an exclusive client job "
             "runs, such as camera_set or player_look_at (a ui_dialog, "
             "weapon_action, input_trigger, input_override, player_move, "
-            "actor_emote, ui_menu, "
-            "ui_map or dev_free_camera_set job does not count). "
+            "actor_emote, ui_menu, ui_map, dev_free_camera_set or "
+            "client_perf job does not count). "
             "After the settle the view is already set, and no_player answers "
             "when the player is gone by then, script_camera when camera_set's "
             "camera is mounted by then."

@@ -676,6 +676,7 @@ class LeaseCloseCensusTests(unittest.TestCase):
         game = type("G", (), {"GetPlayer": lambda self: player, "GetMission": lambda self: mission, "GetUIManager": lambda self: ui})()
         runner = type("R", (), {
             "CountExcluding": lambda self, kind: 1 if "jobs" in active else 0,
+            "CountOfKind": lambda self, kind: 0,
             "GetElapsedS": lambda self: 0.0,
         })()
         ns = {
@@ -3186,7 +3187,7 @@ class LeaseCloseDeliverable5Tests(unittest.TestCase):
                 "m_ControlsSuppressed": False,
                 "m_Dialog": None,
                 "m_UiPreviewRoot": None,
-                "m_JobRunner": _NS(CountExcluding=lambda _k: 0, GetElapsedS=lambda: 0.0),
+                "m_JobRunner": _NS(CountExcluding=lambda _k: 0, CountOfKind=lambda _k: 0, GetElapsedS=lambda: 0.0),
                 "m_MCPEmoteStarted": False,
                 "m_MCPPauseQueued": False,
                 "m_MCPPauseMenu": None,

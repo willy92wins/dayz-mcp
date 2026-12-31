@@ -83,6 +83,7 @@
       "camera_set": "camera_set",
       "camera_set_focus": null,
       "chat_read": "chat_read",
+      "client_perf": null,
       "dev_free_camera_set": "dev_free_camera_set",
       "engine_set": "engine_set",
       "gameplay_state": "gameplay_state",

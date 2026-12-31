@@ -80,6 +80,7 @@ READ_ONLY = {
     "action_cursor",
     "action_cursor_ids",
     "server_perf",
+    "client_perf",
     "nav_path_query",
     "players_visibility",
     "scene_entities",
