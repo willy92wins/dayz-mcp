@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The idle warden now closes a run whose client has died. It adopted the run and then took the dead client for a process that changed under it, gave the run back and started its idle clock again, every ten minutes; on 2026-12-30 (run 3e92f14a, a frozen server) that kept the box for seven hours. A run whose every client record is gone by pid and creation time is closed with no warning, the server first by `WM_CLOSE` and then by the identity stop. A replaced client with one live record is not gone.
+- A server that never answers the warning (frozen, or its binding gone) no longer keeps the run either: after 3 failed warnings in a row, with no input and no launcher request since the first, the warden counts down its 60 s without the warning, still aborting on input, and closes. Each failed warning is now in the audit as `idle_timeout` `warning_failed`, with its detail and count (fb-20261230-103603-df05).
+
 ## [2.1] - 2026-12-29
 
 Verified on DayZ 1.30.164484: `dayz_test_run` starts the server and the client with this release's PBO, the bridge (version 13) passes its handshake, and `dayz_test_close` closes both in order. The tools are the ones of 2.0. **Update both halves.** Steam updates the mod by itself; with only one half on 2.1, `dayz_test_run` launches nothing and answers `arg_contract_mismatch`. The steps are in `llms-install.md`, "Updating from an earlier version". A clone on 2.0 keeps its native launcher: none of the modules sealed in it has changed.

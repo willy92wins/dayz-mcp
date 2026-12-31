@@ -8,7 +8,10 @@ was already on and sees the file go off releases what it holds and closes
 nothing.
 
 When on, an ``abandoned`` run is warned and closed 60 s later unless someone
-reacts. A confirmed-dead client skips the warning. After a successful close
+reacts. A confirmed-dead client skips the warning, and so does a run whose
+every client record is already gone by identity. After
+``WARNING_FAILURES_BEFORE_SILENT_CLOSE`` failed warnings in a row with no
+reaction, the countdown runs without the warning (df05). After a successful close
 the warden waits, within ``EXIT_WAIT_S``, until every launched role has exited
 the process-guard snapshot, then reaps. ``run_not_reapable`` while a process
 of the run is still alive waits and retries until that budget is spent. A
@@ -32,6 +35,7 @@ from typing import Callable
 from dayz_mcp.process_lifecycle import (
     RUN_IDLE_CUT_S,
     _ACTIVE_STATES,
+    _PLAYER_ROLES,
     ProcessLifecycle,
     idle_destruction_guard,
 )
@@ -45,6 +49,10 @@ WARNING_SHOW_S = 60
 COUNTDOWN_S = 60.0
 EXIT_WAIT_S = 45.0
 WARNING_RETRY_S = 300.0
+# df05: after this many failed warnings in a row on the same run, with no
+# input or launcher request since the first, the warden counts down and closes
+# without the warning. A frozen server never answers query_all_players.
+WARNING_FAILURES_BEFORE_SILENT_CLOSE = 3
 BRIDGE_TIMEOUT_S = 5.0
 WARDEN_INTERVAL_S = 5.0
 POLL_S = 1.0
@@ -197,6 +205,14 @@ class IdleWarden:
         self.run_id: str | None = None
         self._launch = ""
         self._dead = False
+        # df05: every client/offline record was already gone when adopted.
+        # Nobody can play in it; those records are not a change to abort on.
+        self._players_gone = False
+        # df05: True when this cycle skips the warning after repeated failures.
+        self._silent = False
+        # (run_id, launch, human, uncertain, launcher, count) of the failed
+        # warnings in a row. Kept across cycles; any other key restarts it.
+        self._warning_failures: tuple[object, ...] | None = None
         self._baseline: tuple[tuple[object, ...], ...] = ()
         self._human_mark: float | None = None
         self._uncertain_mark: float | None = None
@@ -257,6 +273,8 @@ class IdleWarden:
         run_id, dead, launch = candidate
         self.run_id = run_id
         self._dead = dead
+        self._players_gone = False
+        self._silent = False
         self._launch = launch
         self.operation_id = uuid.uuid4().hex
         status, body = self.coordinator.enqueue(
@@ -327,7 +345,21 @@ class IdleWarden:
             if isinstance(adopted, dict) and adopted.get("error") == "run_protected":
                 return self._not_adopted()
             return self._warning_failed(run_id, "adopt_failed")
-        if not self._dead and adopted.get("dispatchable") is not True:
+        if self._players_already_gone(run_id):
+            self._dead = True
+            self._players_gone = True
+            self.lifecycle.audit_idle_timeout(
+                self.client, run_id, "warning_skipped", "players_gone"
+            )
+        if not self._dead and self._failed_warnings(run_id) >= (
+            WARNING_FAILURES_BEFORE_SILENT_CLOSE
+        ):
+            self._silent = True
+        if (
+            not self._dead
+            and not self._silent
+            and adopted.get("dispatchable") is not True
+        ):
             return self._warning_failed(run_id, "not_dispatchable")
         baseline = self.lifecycle.registered_identities(run_id)
         if baseline is None:
@@ -342,6 +374,12 @@ class IdleWarden:
         if self._dead:
             return self._close(run_id)
         self.lifecycle.mark_closing(run_id)
+        if self._silent:
+            self.log(f"WARDEN: {run_id} warning_skipped: warning_unreachable")
+            self.lifecycle.audit_idle_timeout(
+                self.client, run_id, "warning_skipped", "warning_unreachable"
+            )
+            return self._countdown(run_id)
         warned = self._warn(run_id)
         if warned not in {"ok", "no_players_to_warn"}:
             return warned
@@ -437,7 +475,7 @@ class IdleWarden:
             return self._abort(run_id)
         if not self._heartbeat():
             return self._fail(run_id, "lease_lost")
-        reason = self._gate(run_id, allow_gone=False)
+        reason = self._gate(run_id, allow_gone=self._players_gone)
         if reason:
             return self._fail(run_id, reason)
         current = self.lifecycle.registered_identities(run_id)
@@ -464,7 +502,9 @@ class IdleWarden:
             return off
         if self._reacted(run_id):
             return self._abort(run_id)
-        guard = self._destruction_guard(run_id, "close", allow_gone=False)
+        guard = self._destruction_guard(
+            run_id, "close", allow_gone=self._players_gone
+        )
         with idle_destruction_guard(guard):
             closed = self.lifecycle.close_run(self.client, self.token, run_id)
         if isinstance(closed, dict) and closed.get("outcome") == "partial_close":
@@ -702,12 +742,35 @@ class IdleWarden:
         kinds = self.lifecycle.registered_process_kinds(run_id)
         if kinds is None:
             return "run_missing"
-        if kinds["unknown"] or kinds["foreign"] or kinds["gone"]:
+        if kinds["unknown"] or kinds["foreign"]:
+            return "process_changed"
+        if kinds["gone"] and not self._players_gone:
             return "process_changed"
         current = self.lifecycle.registered_identities(run_id)
         if current != self._baseline:
             return "process_changed"
         return None
+
+    def _players_already_gone(self, run_id: str) -> bool:
+        """True when every client/offline record is gone and the rest is owned.
+
+        Read by identity (pid and creation time), so a reused pid is gone,
+        never ours. A replaced client with one live record is not gone. Any
+        unknown or foreign record, or no player record at all, is False.
+        """
+
+        run = self.lifecycle.manifest.get(run_id)
+        if run is None:
+            return False
+        buckets, _reason = self.lifecycle._partition_registered_processes(
+            run.processes
+        )
+        if buckets["unknown"] or buckets["foreign"] or not buckets["owned"]:
+            return False
+        players = {r.pid for r in run.processes if r.role in _PLAYER_ROLES}
+        others = {r.pid for r in run.processes if r.role not in _PLAYER_ROLES}
+        gone = set(buckets["gone"])
+        return bool(players) and players <= gone and not (others & gone)
 
     def _gate(self, run_id: str, *, allow_gone: bool) -> str | None:
         return self.lifecycle.idle_close_gate(
@@ -922,7 +985,31 @@ class IdleWarden:
             detail = "query_error"
         return self._warning_failed(run_id, detail)
 
+    def _failure_key(self, run_id: str) -> tuple[object, ...]:
+        return (
+            run_id,
+            self._launch,
+            self.lifecycle.human_input_at(run_id),
+            self.lifecycle.uncertain_input_at(run_id),
+            self.lifecycle.launcher_request_at(run_id),
+        )
+
+    def _failed_warnings(self, run_id: str) -> int:
+        """Failed warnings in a row on this run with no reaction since."""
+
+        held = self._warning_failures
+        if held is None or tuple(held[:-1]) != self._failure_key(run_id):
+            return 0
+        count = held[-1]
+        return count if isinstance(count, int) else 0
+
     def _warning_failed(self, run_id: str, detail: str) -> str:
+        count = self._failed_warnings(run_id) + 1
+        self._warning_failures = (*self._failure_key(run_id), count)
+        self.log(f"WARDEN: {run_id} warning_failed: {detail} ({count})")
+        self.lifecycle.audit_idle_timeout(
+            self.client, run_id, "warning_failed", f"{detail}; count={count}"
+        )
         previous = self.lifecycle.ownerless_since(run_id)
         self._clear_closing()
         released = self._apply_release("warning_failed")
