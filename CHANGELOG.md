@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The idle warden now closes a run whose client has died. It adopted the run and then took the dead client for a process that changed under it, gave the run back and started its idle clock again, every ten minutes; on 2026-12-30 (run 3e92f14a, a frozen server) that kept the box for seven hours. A run whose every client record is gone by pid and creation time is closed with no warning, the server first by `WM_CLOSE` and then by the identity stop. A replaced client with one live record is not gone.
 - A server that never answers the warning (frozen, or its binding gone) no longer keeps the run either: after 3 failed warnings in a row, with no input and no launcher request since the first, the warden counts down its 60 s without the warning, still aborting on input, and closes. Each failed warning is now in the audit as `idle_timeout` `warning_failed`, with its detail and count (fb-20261230-103603-df05).
+- `dayz_test_run(on_busy="queue")` keeps its place in the queue when the call is repeated: a wait that only ran out of time no longer leaves the queue. Its answer says `box_place_kept_s` (120), and the same session's next queued call with the same `priority` goes on from that place, as `box_turn` already did; any other next call leaves it, and the queue drops it on its own 120 s after the last look. Before, each repeat went to the end, behind whoever had joined meanwhile, while `wait_for_box_s` is capped at 600 s (fb-20261230-104149-a6d8).
 
 ## [2.1] - 2026-12-29
 

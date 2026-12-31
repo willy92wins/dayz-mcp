@@ -1177,7 +1177,9 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rejoined, [True])
         return payload
 
-    def _assert_the_proven_refusal(self, payload: dict[str, object]) -> None:
+    def _assert_the_proven_refusal(
+        self, payload: dict[str, object], *, kept: bool = False
+    ) -> None:
         self.assertEqual(len(self.launches), 1)
         self.assertEqual(payload["status"], "failed")
         self.assertEqual(payload["error_code"], "active_run_exists")
@@ -1185,8 +1187,14 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["occupied_by_session"], "a4317999-9c5")
         self.assertIsNone(payload["run_id"])
         self.assertIs(payload["box_requeued"], True)
-        # The ticket of the second wait, claimed or not, is left behind.
-        self.assertTrue(self._queue_empty())
+        if kept:
+            # a6d8: a second wait that only ran out of time, without a claim,
+            # keeps its place for the next queued call.
+            self.assertEqual(payload["box_place_kept_s"], 120.0)
+            self.assertEqual(len(self.box.coordinator.box_queue_public()), 1)
+        else:
+            # The ticket of a second wait that sent a claim is left behind.
+            self.assertTrue(self._queue_empty())
         self.assertEqual(self.box.coordinator.box_claim_public()["claimed"], False)
 
     @slow_test
@@ -1194,7 +1202,7 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         self._assert_the_proven_refusal(
-            await self._requeue_with_a_late_reply(late="join")
+            await self._requeue_with_a_late_reply(late="join"), kept=True
         )
 
     @slow_test
@@ -1237,7 +1245,9 @@ class BoxTakenDuringBuildTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(payload["box_requeued"], True)
         self.assertIsNone(payload["run_id"])
         self.assertEqual(payload["occupied_by_session"], "a4317999-9c5")
-        self.assertTrue(self._queue_empty())
+        # a6d8: the second wait only ran out of time: its place is kept.
+        self.assertEqual(payload["box_place_kept_s"], 120.0)
+        self.assertEqual(len(self.box.coordinator.box_queue_public()), 1)
 
     @slow_test
     async def test_the_description_says_what_a_lost_box_does(self) -> None:
