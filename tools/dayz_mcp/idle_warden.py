@@ -243,6 +243,7 @@ class IdleWarden:
         # (run_id, wall) before which this warden does not warn that run
         # again. The projection skips the 300 s block for a client_gone row.
         self._retry_at: tuple[str, float] | None = None
+        self._key_of_attempt: tuple[object, ...] | None = None
         self._baseline: tuple[tuple[object, ...], ...] = ()
         self._human_mark: float | None = None
         self._uncertain_mark: float | None = None
@@ -389,6 +390,7 @@ class IdleWarden:
         self._human_mark = self.lifecycle.human_input_at(run_id)
         self._uncertain_mark = self.lifecycle.uncertain_input_at(run_id)
         self._launcher_mark = self.lifecycle.launcher_request_at(run_id)
+        self._key_of_attempt = None
         # Decided on the marks just taken: input after them is a reaction.
         if not self._dead and self._failed_warnings(run_id) >= (
             WARNING_FAILURES_BEFORE_SILENT_CLOSE
@@ -510,33 +512,28 @@ class IdleWarden:
             return self._abort(run_id)
         if not self._heartbeat():
             return self._fail(run_id, "lease_lost")
-        if self._silent:
+        reason = self._gate(run_id, allow_gone=self._players_gone)
+        if reason:
+            return self._fail(run_id, reason)
+        # Then the bridge queries; the gate, the identities and a fresh input
+        # sample are read again after them, right before the close.
+        if self._silent and self._players_answer():
             # The server may answer again: one player it names vetoes the
             # close. A query that still fails is the unreachable server itself.
-            if self._players_answer():
-                return self._warning_failed(run_id, "players_present")
-            # The gate below runs after it. Input can land during that query: sample it again.
-            sample = self._checkpoint(run_id)
-            if sample == "human_input":
-                return self._abort(run_id)
-            if sample is not None:
-                return self._fail(run_id, sample)
-            if self._reacted(run_id):
-                return self._abort(run_id)
+            return self._warning_failed(run_id, "players_present")
+        if self._no_players:
+            recheck = self._recheck_players_before_close(run_id)
+            if recheck is not None:
+                return recheck
         reason = self._gate(run_id, allow_gone=self._players_gone)
         if reason:
             return self._fail(run_id, reason)
         current = self.lifecycle.registered_identities(run_id)
         if current != self._baseline:
             return self._fail(run_id, "process_changed")
-        if self._no_players:
-            recheck = self._recheck_players_before_close(run_id)
-            if recheck is not None:
-                return recheck
-            # P1-4: the last input sample was taken before the players
-            # re-query; a keypress can land during that query. Sample the
-            # input again now (a real fresh read, not the marks already on
-            # file) and refuse anything but a clean quiet sample.
+        if self._silent or self._no_players:
+            # Input can land during the query or the gate: a real fresh read,
+            # not the marks already on file, and only a quiet sample passes.
             sample = self._checkpoint(run_id)
             if sample == "human_input":
                 return self._abort(run_id)
@@ -1043,6 +1040,15 @@ class IdleWarden:
     def _players_answer(self) -> bool:
         return _names_a_player(self._bridge("query_all_players", {}))
 
+    def _attempt_key(self, run_id: str) -> tuple[object, ...]:
+        """The streak key, captured once per attempt: compare and store agree."""
+
+        held = self._key_of_attempt
+        if held is None or held[0] != run_id:
+            held = self._failure_key(run_id)
+            self._key_of_attempt = held
+        return held
+
     def _failure_key(self, run_id: str) -> tuple[object, ...]:
         # The marks this cycle adopted with, read once, and the server
         # binding: a new server instance starts the count again.
@@ -1063,7 +1069,7 @@ class IdleWarden:
         """Failed warnings in a row on this run with no reaction since."""
 
         held = self._warning_failures
-        if held is None or tuple(held[:-1]) != self._failure_key(run_id):
+        if held is None or tuple(held[:-1]) != self._attempt_key(run_id):
             return 0
         count = held[-1]
         return count if isinstance(count, int) else 0
@@ -1078,7 +1084,7 @@ class IdleWarden:
             count = self._failed_warnings(run_id)
         elif detail in _UNREACHABLE_DETAILS:
             count = self._failed_warnings(run_id) + 1
-            self._warning_failures = (*self._failure_key(run_id), count)
+            self._warning_failures = (*self._attempt_key(run_id), count)
         else:
             # The server answered (players named, a binding change): the
             # next warning starts from zero.

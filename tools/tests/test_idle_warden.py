@@ -2894,6 +2894,7 @@ class FrozenServerTests(_NoPlayersBase):
         self.h.human_input(time.time())
         # The next adoption reads the marks again.
         warden._human_mark = self.h.lifecycle.human_input_at("run-x")
+        warden._key_of_attempt = None
 
         self.assertEqual(warden._failed_warnings("run-x"), 0)
 
@@ -3003,6 +3004,7 @@ class FrozenServerTests(_NoPlayersBase):
         self.assertEqual(warden._failed_warnings("run-x"), 2)
 
         self.h.bridge.token = "instance-2|1|9|2026-09-29T00:00:00Z"
+        warden._key_of_attempt = None  # the next attempt reads it again
 
         self.assertEqual(warden._failed_warnings("run-x"), 0)
 
@@ -3030,3 +3032,49 @@ class FrozenServerTests(_NoPlayersBase):
         self.assertEqual(
             self.idle_events()[-1], ("warning_failed", "players_present; count=0")
         )
+
+    def test_input_during_the_last_gate_of_the_silent_close_aborts(self) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE)
+        lifecycle = self.h.lifecycle
+        original = lifecycle.idle_close_gate
+        calls = {"n": 0}
+
+        def keypress_after_the_gate(*args, **kwargs):
+            result = original(*args, **kwargs)
+            calls["n"] += 1
+            if calls["n"] == 2:
+                # Only the next fresh sample sees this keypress.
+                warden.sample_input = self.h.human_sample
+            return result
+
+        lifecycle.idle_close_gate = keypress_after_the_gate
+
+        self.assertEqual(warden.run_once(), "countdown_aborted")
+
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(self.h.windows.posted, [])
+
+    def test_a_scan_lost_during_the_zero_player_recheck_closes_nothing(
+        self,
+    ) -> None:
+        self.h.abandon()
+        self.h.bridge.scripts["query_all_players"] = {"ok": True, "players": []}
+        bridge = self.h.bridge
+        original = bridge.take_result
+        queries = {"n": 0}
+
+        def scan_lost_on_the_recheck(command_id: int, remove: bool = False):
+            if bridge._cmd.get(command_id) == "query_all_players":
+                queries["n"] += 1
+                if queries["n"] == 2:
+                    self.h.diag_known = False
+            return original(command_id, remove)
+
+        bridge.take_result = scan_lost_on_the_recheck
+
+        self.assertEqual(self.h.drive(), "failed")
+
+        self.assertEqual(queries["n"], 2)
+        self.assertEqual(self.h.windows.posted, [])
