@@ -2748,7 +2748,25 @@ class FrozenServerTests(_NoPlayersBase):
         if not still_listed:
             self.h.live.remove(802)
 
-    def test_dead_client_is_closed_instead_of_aborted_every_pass(self) -> None:
+    def again(self) -> None:
+        # The 300 s block ends and the input signal stays good.
+        self.h.lifecycle._warning_blocked_until.clear()
+        self.h.wall_value = time.time()
+        self.h.good_signal(self.h.wall_value)
+
+    def passes(self, warden: IdleWarden, count: int) -> list[str]:
+        outcomes = []
+        for _ in range(count):
+            outcomes.append(warden.run_once())
+            self.again()
+        return outcomes
+
+    def frozen_warden(self) -> IdleWarden:
+        self.h.bridge.scripts["query_all_players"] = None
+        self.h.enable()
+        return self.h.make_warden(bridge_timeout_s=0.0)
+
+    def test_dead_client_is_warned_and_closed_instead_of_aborted(self) -> None:
         self.h.abandon()
         self.client_exits(still_listed=False)
         self.h.assert_abandoned(reason="client_gone")
@@ -2756,9 +2774,12 @@ class FrozenServerTests(_NoPlayersBase):
 
         self.assertEqual(self.h.drive(), "orderly")
 
-        self.assertEqual(self.h.bridge.calls, [])
+        # Someone else may be on its server: the warning still goes out.
+        self.assertEqual(
+            self.h.commands(),
+            ["query_all_players", "notify_players", "notify_players"],
+        )
         self.assertEqual(self.h.windows.posted, [(1801, 0x0010)])
-        self.assertIn(("warning_skipped", "players_gone"), self.idle_events())
         self.h.assert_retired("orderly")
 
     def test_gone_client_still_listed_and_frozen_server_is_stopped(self) -> None:
@@ -2766,14 +2787,18 @@ class FrozenServerTests(_NoPlayersBase):
         self.client_exits(still_listed=True)
         self.h.assert_abandoned()
         self.assertIsNone(self.h.row(self.h.wall_value)["use_reason"])
-        self.h.bridge.scripts["query_all_players"] = None
+        warden = self.frozen_warden()
 
-        self.assertEqual(self.h.drive(bridge_timeout_s=0.0), "fallback_stop")
+        outcomes = self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1)
 
-        self.assertEqual(self.h.bridge.calls, [])
+        self.assertEqual(
+            outcomes,
+            ["warning_failed"] * WARNING_FAILURES_BEFORE_SILENT_CLOSE
+            + ["fallback_stop"],
+        )
+        self.assertNotIn("notify_players", self.h.commands())
         self.assertEqual(self.h.windows.posted, [(1801, 0x0010)])
         self.assertEqual(self.h.store.get("run-x").state, "EXITED")
-        self.assertIn(("warning_skipped", "players_gone"), self.idle_events())
 
     def test_replaced_client_with_a_live_record_is_not_treated_as_gone(self) -> None:
         records = [
@@ -2787,34 +2812,23 @@ class FrozenServerTests(_NoPlayersBase):
         self.assertNotEqual(self.h.drive(), "orderly")
 
         self.assertEqual(self.h.windows.posted, [])
-        self.assertNotIn(("warning_skipped", "players_gone"), self.idle_events())
         self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
-
-    def again(self) -> None:
-        # The 300 s block ends and the input signal stays good.
-        self.h.lifecycle._warning_blocked_until.clear()
-        self.h.wall_value = time.time()
-        self.h.good_signal(self.h.wall_value)
 
     def test_frozen_server_closes_after_repeated_failed_warnings(self) -> None:
         self.h.abandon()
-        self.h.bridge.scripts["query_all_players"] = None
         self.h.phases.append(self.h.on_exit)
-        self.h.enable()
-        warden = self.h.make_warden(bridge_timeout_s=0.0)
+        warden = self.frozen_warden()
 
-        outcomes = []
-        for _ in range(WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1):
-            outcomes.append(warden.run_once())
-            self.again()
+        outcomes = self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1)
 
         self.assertEqual(
             outcomes,
             ["warning_failed"] * WARNING_FAILURES_BEFORE_SILENT_CLOSE + ["orderly"],
         )
+        # One query per failed warning, and one more just before the close.
         self.assertEqual(
             self.h.commands(),
-            ["query_all_players"] * WARNING_FAILURES_BEFORE_SILENT_CLOSE,
+            ["query_all_players"] * (WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1),
         )
         events = self.idle_events()
         self.assertEqual(
@@ -2827,14 +2841,42 @@ class FrozenServerTests(_NoPlayersBase):
         self.assertIn(("warning_skipped", "warning_unreachable"), events)
         self.h.assert_retired("orderly")
 
+    def test_players_named_before_the_silent_close_veto_it(self) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE)
+        # The server answers again and names two players.
+        del self.h.bridge.scripts["query_all_players"]
+
+        self.assertEqual(warden.run_once(), "warning_failed")
+
+        self.assertNotIn("notify_players", self.h.commands())
+        self.assertEqual(
+            self.idle_events()[-1], ("warning_failed", "players_present; count=0")
+        )
+
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
+        self.assertEqual(warden._failed_warnings("run-x"), 0)
+
+    def test_failed_notify_to_named_players_does_not_count(self) -> None:
+        self.h.abandon()
+        self.h.bridge.scripts["notify_players"] = {"ok": False, "error": "x"}
+        self.h.enable()
+        warden = self.h.make_warden()
+
+        outcomes = self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE + 2)
+
+        self.assertEqual(
+            outcomes, ["warning_failed"] * (WARNING_FAILURES_BEFORE_SILENT_CLOSE + 2)
+        )
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertNotIn(("warning_skipped", "warning_unreachable"), self.idle_events())
+
     def test_human_input_during_the_silent_countdown_aborts(self) -> None:
         self.h.abandon()
-        self.h.bridge.scripts["query_all_players"] = None
-        self.h.enable()
-        warden = self.h.make_warden(bridge_timeout_s=0.0)
-        for _ in range(WARNING_FAILURES_BEFORE_SILENT_CLOSE):
-            self.assertEqual(warden.run_once(), "warning_failed")
-            self.again()
+        warden = self.frozen_warden()
+        self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE)
         warden.sample_input = self.h.human_sample
 
         self.assertEqual(warden.run_once(), "countdown_aborted")
@@ -2845,12 +2887,12 @@ class FrozenServerTests(_NoPlayersBase):
 
     def test_input_after_a_failed_warning_restarts_the_count(self) -> None:
         self.h.abandon()
-        self.h.bridge.scripts["query_all_players"] = None
-        self.h.enable()
-        warden = self.h.make_warden(bridge_timeout_s=0.0)
+        warden = self.frozen_warden()
         self.assertEqual(warden.run_once(), "warning_failed")
         self.assertEqual(warden._failed_warnings("run-x"), 1)
 
         self.h.human_input(time.time())
+        # The next adoption reads the marks again.
+        warden._human_mark = self.h.lifecycle.human_input_at("run-x")
 
         self.assertEqual(warden._failed_warnings("run-x"), 0)

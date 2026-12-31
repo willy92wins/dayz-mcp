@@ -8,10 +8,11 @@ was already on and sees the file go off releases what it holds and closes
 nothing.
 
 When on, an ``abandoned`` run is warned and closed 60 s later unless someone
-reacts. A confirmed-dead client skips the warning, and so does a run whose
-every client record is already gone by identity. After
-``WARNING_FAILURES_BEFORE_SILENT_CLOSE`` failed warnings in a row with no
-reaction, the countdown runs without the warning (df05). After a successful close
+reacts. A confirmed-dead client skips the warning. Client records already
+gone by identity are not a change to abort on (df05). After
+``WARNING_FAILURES_BEFORE_SILENT_CLOSE`` warnings in a row that found the
+server unreachable, with no reaction, the countdown runs without the warning
+and a server that names players before the close still vetoes it. After a successful close
 the warden waits, within ``EXIT_WAIT_S``, until every launched role has exited
 the process-guard snapshot, then reaps. ``run_not_reapable`` while a process
 of the run is still alive waits and retries until that budget is spent. A
@@ -53,6 +54,16 @@ WARNING_RETRY_S = 300.0
 # input or launcher request since the first, the warden counts down and closes
 # without the warning. A frozen server never answers query_all_players.
 WARNING_FAILURES_BEFORE_SILENT_CLOSE = 3
+# Only failures that say the server cannot be reached count toward it.
+_UNREACHABLE_DETAILS = frozenset(
+    {
+        "not_dispatchable",
+        "binding_unavailable",
+        "query_timeout",
+        "query_error",
+        "no_players",
+    }
+)
 BRIDGE_TIMEOUT_S = 5.0
 WARDEN_INTERVAL_S = 5.0
 POLL_S = 1.0
@@ -345,12 +356,19 @@ class IdleWarden:
             if isinstance(adopted, dict) and adopted.get("error") == "run_protected":
                 return self._not_adopted()
             return self._warning_failed(run_id, "adopt_failed")
-        if self._players_already_gone(run_id):
-            self._dead = True
-            self._players_gone = True
-            self.lifecycle.audit_idle_timeout(
-                self.client, run_id, "warning_skipped", "players_gone"
-            )
+        # The gone client records stop being a change, but the run is still
+        # warned: someone else may be playing on its server.
+        self._players_gone = self._players_already_gone(run_id)
+        if self._players_gone:
+            self._dead = False
+        baseline = self.lifecycle.registered_identities(run_id)
+        if baseline is None:
+            return self._fail(run_id, "run_missing")
+        self._baseline = baseline
+        self._human_mark = self.lifecycle.human_input_at(run_id)
+        self._uncertain_mark = self.lifecycle.uncertain_input_at(run_id)
+        self._launcher_mark = self.lifecycle.launcher_request_at(run_id)
+        # Decided on the marks just taken: input after them is a reaction.
         if not self._dead and self._failed_warnings(run_id) >= (
             WARNING_FAILURES_BEFORE_SILENT_CLOSE
         ):
@@ -361,13 +379,6 @@ class IdleWarden:
             and adopted.get("dispatchable") is not True
         ):
             return self._warning_failed(run_id, "not_dispatchable")
-        baseline = self.lifecycle.registered_identities(run_id)
-        if baseline is None:
-            return self._fail(run_id, "run_missing")
-        self._baseline = baseline
-        self._human_mark = self.lifecycle.human_input_at(run_id)
-        self._uncertain_mark = self.lifecycle.uncertain_input_at(run_id)
-        self._launcher_mark = self.lifecycle.launcher_request_at(run_id)
         self._hook("adopted")
         if self._reacted(run_id) or self._drift(run_id):
             return self._abort(run_id)
@@ -481,6 +492,11 @@ class IdleWarden:
         current = self.lifecycle.registered_identities(run_id)
         if current != self._baseline:
             return self._fail(run_id, "process_changed")
+        if self._silent:
+            # The server may answer again: players it names veto the close.
+            # A query that still fails is the unreachable server itself.
+            if _player_uids(self._bridge("query_all_players", {})):
+                return self._warning_failed(run_id, "players_present")
         if self._no_players:
             recheck = self._recheck_players_before_close(run_id)
             if recheck is not None:
@@ -986,12 +1002,13 @@ class IdleWarden:
         return self._warning_failed(run_id, detail)
 
     def _failure_key(self, run_id: str) -> tuple[object, ...]:
+        # The marks this cycle adopted with, read once.
         return (
             run_id,
             self._launch,
-            self.lifecycle.human_input_at(run_id),
-            self.lifecycle.uncertain_input_at(run_id),
-            self.lifecycle.launcher_request_at(run_id),
+            self._human_mark,
+            self._uncertain_mark,
+            self._launcher_mark,
         )
 
     def _failed_warnings(self, run_id: str) -> int:
@@ -1004,8 +1021,16 @@ class IdleWarden:
         return count if isinstance(count, int) else 0
 
     def _warning_failed(self, run_id: str, detail: str) -> str:
-        count = self._failed_warnings(run_id) + 1
-        self._warning_failures = (*self._failure_key(run_id), count)
+        if detail == "adopt_failed":
+            count = self._failed_warnings(run_id)
+        elif detail in _UNREACHABLE_DETAILS:
+            count = self._failed_warnings(run_id) + 1
+            self._warning_failures = (*self._failure_key(run_id), count)
+        else:
+            # The server answered (players named, a binding change): the
+            # next warning starts from zero.
+            count = 0
+            self._warning_failures = None
         self.log(f"WARDEN: {run_id} warning_failed: {detail} ({count})")
         self.lifecycle.audit_idle_timeout(
             self.client, run_id, "warning_failed", f"{detail}; count={count}"
@@ -1219,9 +1244,10 @@ class IdleWarden:
         guard: dict[str, object] = {
             "expected": self._baseline,
             "allow_gone": allow_gone,
-            "human_at": self.lifecycle.human_input_at(run_id),
-            "uncertain_at": self.lifecycle.uncertain_input_at(run_id),
-            "launcher_at": self.lifecycle.launcher_request_at(run_id),
+            # The marks of adoption: input absorbed after them still refuses.
+            "human_at": self._human_mark,
+            "uncertain_at": self._uncertain_mark,
+            "launcher_at": self._launcher_mark,
             "wall": self.wall(),
             "operation": operation,
             "session_id": self.client.session_id,
