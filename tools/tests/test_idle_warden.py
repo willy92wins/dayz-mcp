@@ -25,6 +25,7 @@ from dayz_mcp.idle_warden import (
     EXIT_WAIT_S,
     WARNING_RETRY_S,
     WARNING_TEXT,
+    WARNING_FAILURES_BEFORE_SILENT_CLOSE,
     IdleWarden,
     idle_warden_identity,
     install_idle_warden,
@@ -414,8 +415,15 @@ class IdleWardenTest(unittest.TestCase):
         generation: str | None = GENERATION,
         run_id: str = "run-x",
         signal: bool = True,
+        processes=None,
     ) -> float:
-        self.add_run(run_id, owner="A", generation=generation, live=not dead)
+        self.add_run(
+            run_id,
+            owner="A",
+            generation=generation,
+            live=not dead,
+            processes=processes,
+        )
         self.assertEqual(self.lifecycle.release_owner("A", "lease-A"), [run_id])
         # adopt_run classifies with its own clock (time.time). Backdate the
         # ownerless stamp so that clock and the warden's wall agree on the cut.
@@ -2720,3 +2728,353 @@ class WarningFailureProjectionTests(_NoPlayersBase):
         self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
 
 
+
+
+class FrozenServerTests(_NoPlayersBase):
+    """df05: a frozen server or a dead client no longer keeps the box for hours."""
+
+    def idle_events(self) -> list[tuple[object, object]]:
+        return [
+            (event.get("decision"), event.get("detail"))
+            for event in self.h.audit.events
+            if event.get("event") == "idle_timeout"
+        ]
+
+    def client_exits(self, *, still_listed: bool) -> None:
+        # The guard reads pid 802 by identity: gone. A diag scan that still
+        # lists the pid keeps use_reason null (run 3e92f14a, dead_roles client).
+        self.h.guard.snapshots[802] = {"error": "process_not_found", "exit_code": 4}
+        self.h.windows.hwnd_of.pop(802, None)
+        if not still_listed:
+            self.h.live.remove(802)
+
+    def again(self) -> None:
+        # The 300 s block ends and the input signal stays good.
+        self.h.lifecycle._warning_blocked_until.clear()
+        self.h.wall_value = time.time()
+        self.h.good_signal(self.h.wall_value)
+
+    def passes(self, warden: IdleWarden, count: int) -> list[str]:
+        outcomes = []
+        for _ in range(count):
+            outcomes.append(warden.run_once())
+            self.again()
+        return outcomes
+
+    def frozen_warden(self) -> IdleWarden:
+        self.h.bridge.scripts["query_all_players"] = None
+        self.h.enable()
+        return self.h.make_warden(bridge_timeout_s=0.0)
+
+    def test_dead_client_is_warned_and_closed_instead_of_aborted(self) -> None:
+        self.h.abandon()
+        self.client_exits(still_listed=False)
+        self.h.assert_abandoned(reason="client_gone")
+        self.h.phases.append(self.h.on_exit)
+
+        self.assertEqual(self.h.drive(), "orderly")
+
+        # Someone else may be on its server: the warning still goes out.
+        self.assertEqual(
+            self.h.commands(),
+            ["query_all_players", "notify_players", "notify_players"],
+        )
+        self.assertEqual(self.h.windows.posted, [(1801, 0x0010)])
+        self.h.assert_retired("orderly")
+
+    def test_gone_client_still_listed_and_frozen_server_is_stopped(self) -> None:
+        self.h.abandon()
+        self.client_exits(still_listed=True)
+        self.h.assert_abandoned()
+        self.assertIsNone(self.h.row(self.h.wall_value)["use_reason"])
+        warden = self.frozen_warden()
+
+        outcomes = self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1)
+
+        self.assertEqual(
+            outcomes,
+            ["warning_failed"] * WARNING_FAILURES_BEFORE_SILENT_CLOSE
+            + ["fallback_stop"],
+        )
+        self.assertNotIn("notify_players", self.h.commands())
+        self.assertEqual(self.h.windows.posted, [(1801, 0x0010)])
+        self.assertEqual(self.h.store.get("run-x").state, "EXITED")
+
+    def test_replaced_client_with_a_live_record_is_not_treated_as_gone(self) -> None:
+        records = [
+            process(801, role="server"),
+            process(802, role="client"),
+            process(803, role="client"),
+        ]
+        self.h.abandon(processes=records)
+        self.h.guard.snapshots[802] = {"error": "process_not_found", "exit_code": 4}
+
+        self.assertNotEqual(self.h.drive(), "orderly")
+
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
+
+    def test_frozen_server_closes_after_repeated_failed_warnings(self) -> None:
+        self.h.abandon()
+        self.h.phases.append(self.h.on_exit)
+        warden = self.frozen_warden()
+
+        outcomes = self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1)
+
+        self.assertEqual(
+            outcomes,
+            ["warning_failed"] * WARNING_FAILURES_BEFORE_SILENT_CLOSE + ["orderly"],
+        )
+        # One query per failed warning, and one more just before the close.
+        self.assertEqual(
+            self.h.commands(),
+            ["query_all_players"] * (WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1),
+        )
+        events = self.idle_events()
+        self.assertEqual(
+            events[:WARNING_FAILURES_BEFORE_SILENT_CLOSE],
+            [
+                ("warning_failed", f"query_timeout; count={count}")
+                for count in range(1, WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1)
+            ],
+        )
+        self.assertIn(("warning_skipped", "warning_unreachable"), events)
+        self.h.assert_retired("orderly")
+
+    def test_players_named_before_the_silent_close_veto_it(self) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE)
+        # The server answers again and names two players.
+        del self.h.bridge.scripts["query_all_players"]
+
+        self.assertEqual(warden.run_once(), "warning_failed")
+
+        self.assertNotIn("notify_players", self.h.commands())
+        self.assertEqual(
+            self.idle_events()[-1], ("warning_failed", "players_present; count=0")
+        )
+
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
+        self.assertEqual(warden._failed_warnings("run-x"), 0)
+
+    def test_failed_notify_to_named_players_does_not_count(self) -> None:
+        self.h.abandon()
+        self.h.bridge.scripts["notify_players"] = {"ok": False, "error": "x"}
+        self.h.enable()
+        warden = self.h.make_warden()
+
+        outcomes = self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE + 2)
+
+        self.assertEqual(
+            outcomes, ["warning_failed"] * (WARNING_FAILURES_BEFORE_SILENT_CLOSE + 2)
+        )
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertNotIn(("warning_skipped", "warning_unreachable"), self.idle_events())
+
+    def test_human_input_during_the_silent_countdown_aborts(self) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE)
+        warden.sample_input = self.h.human_sample
+
+        self.assertEqual(warden.run_once(), "countdown_aborted")
+
+        self.assertIn(("warning_skipped", "warning_unreachable"), self.idle_events())
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
+
+    def test_input_after_a_failed_warning_restarts_the_count(self) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.assertEqual(warden.run_once(), "warning_failed")
+        self.assertEqual(warden._failed_warnings("run-x"), 1)
+
+        self.h.human_input(time.time())
+        # The next adoption reads the marks again.
+        warden._human_mark = self.h.lifecycle.human_input_at("run-x")
+        warden._key_of_attempt = None
+
+        self.assertEqual(warden._failed_warnings("run-x"), 0)
+
+    def test_input_during_the_last_query_of_the_silent_close_aborts(self) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE)
+        bridge = self.h.bridge
+        original = bridge.take_result
+
+        def keypress_while_waiting(command_id: int, remove: bool = False):
+            if bridge._cmd.get(command_id) == "query_all_players":
+                # Only the next fresh sample sees this keypress.
+                warden.sample_input = self.h.human_sample
+            return original(command_id, remove)
+
+        bridge.take_result = keypress_while_waiting
+
+        self.assertEqual(warden.run_once(), "countdown_aborted")
+
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(self.h.store.get("run-x").state, "RUNNING_IDLE")
+
+    def test_a_partial_answer_that_names_a_player_never_counts(self) -> None:
+        self.h.abandon()
+        self.h.bridge.scripts["query_all_players"] = {
+            "ok": True,
+            "players": [{"uid": "76561198000000001"}, {"uid": ""}],
+        }
+        self.h.enable()
+        warden = self.h.make_warden()
+
+        outcomes = self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1)
+
+        self.assertEqual(
+            outcomes, ["warning_failed"] * (WARNING_FAILURES_BEFORE_SILENT_CLOSE + 1)
+        )
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(
+            self.idle_events()[-1], ("warning_failed", "players_present; count=0")
+        )
+
+    def test_a_server_back_with_players_is_not_stopped_after_a_silent_close(
+        self,
+    ) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE)
+
+        def recovers(name: str, _warden: IdleWarden) -> None:
+            if name == "waiting_exit":
+                self.h.bridge.scripts.pop("query_all_players", None)
+
+        self.h.phases.append(recovers)
+
+        self.assertEqual(warden.run_once(), "failed")
+
+        self.assertTrue(self.h.windows.posted)
+        self.assertEqual(self.h.guard.terminate_calls, [])
+        self.assertEqual(self.idle_events()[-1], ("failed", "players_present"))
+        self.assertEqual(warden._failed_warnings("run-x"), 0)
+
+    def test_a_client_gone_run_still_waits_between_warnings(self) -> None:
+        self.h.abandon()
+        self.client_exits(still_listed=False)
+        self.h.assert_abandoned(reason="client_gone")
+        warden = self.frozen_warden()
+
+        self.assertEqual(warden.run_once(), "warning_failed")
+        self.again()
+
+        self.assertEqual(warden.run_once(), "warning_blocked")
+        self.h.wall_value += WARNING_RETRY_S + 1
+        self.assertNotEqual(warden.run_once(), "warning_blocked")
+
+    def test_a_scan_lost_during_the_query_before_the_stop_stops_nothing(
+        self,
+    ) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE)
+        bridge = self.h.bridge
+        original = bridge.take_result
+        state = {"exit_wait": False}
+
+        def scan_lost_while_waiting(command_id: int, remove: bool = False):
+            if state["exit_wait"] and bridge._cmd.get(command_id) == "query_all_players":
+                self.h.diag_known = False
+            return original(command_id, remove)
+
+        def mark(name: str, _warden: IdleWarden) -> None:
+            if name == "waiting_exit":
+                state["exit_wait"] = True
+
+        bridge.take_result = scan_lost_while_waiting
+        self.h.phases.append(mark)
+
+        self.assertEqual(warden.run_once(), "failed")
+
+        self.assertTrue(self.h.windows.posted)
+        self.assertEqual(self.h.guard.terminate_calls, [])
+
+    def test_a_new_server_binding_starts_the_count_again(self) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, 2)
+        self.assertEqual(warden._failed_warnings("run-x"), 2)
+
+        self.h.bridge.token = "instance-2|1|9|2026-09-29T00:00:00Z"
+        warden._key_of_attempt = None  # the next attempt reads it again
+
+        self.assertEqual(warden._failed_warnings("run-x"), 0)
+
+    def test_a_partial_answer_in_the_zero_player_recheck_does_not_count(
+        self,
+    ) -> None:
+        self.h.abandon()
+        answers = [
+            {"ok": True, "players": []},
+            {"ok": True, "players": [{"uid": "76561198000000001"}, {"uid": ""}]},
+        ]
+        bridge = self.h.bridge
+        original = bridge.take_result
+
+        def scripted(command_id: int, remove: bool = False):
+            if bridge._cmd.get(command_id) == "query_all_players" and answers:
+                return answers.pop(0)
+            return original(command_id, remove)
+
+        bridge.take_result = scripted
+
+        self.assertEqual(self.h.drive(), "warning_failed")
+
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(
+            self.idle_events()[-1], ("warning_failed", "players_present; count=0")
+        )
+
+    def test_input_during_the_last_gate_of_the_silent_close_aborts(self) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE)
+        lifecycle = self.h.lifecycle
+        original = lifecycle.idle_close_gate
+        calls = {"n": 0}
+
+        def keypress_after_the_gate(*args, **kwargs):
+            result = original(*args, **kwargs)
+            calls["n"] += 1
+            if calls["n"] == 2:
+                # Only the next fresh sample sees this keypress.
+                warden.sample_input = self.h.human_sample
+            return result
+
+        lifecycle.idle_close_gate = keypress_after_the_gate
+
+        self.assertEqual(warden.run_once(), "countdown_aborted")
+
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(self.h.windows.posted, [])
+
+    def test_a_scan_lost_during_the_zero_player_recheck_closes_nothing(
+        self,
+    ) -> None:
+        self.h.abandon()
+        self.h.bridge.scripts["query_all_players"] = {"ok": True, "players": []}
+        bridge = self.h.bridge
+        original = bridge.take_result
+        queries = {"n": 0}
+
+        def scan_lost_on_the_recheck(command_id: int, remove: bool = False):
+            if bridge._cmd.get(command_id) == "query_all_players":
+                queries["n"] += 1
+                if queries["n"] == 2:
+                    self.h.diag_known = False
+            return original(command_id, remove)
+
+        bridge.take_result = scan_lost_on_the_recheck
+
+        self.assertEqual(self.h.drive(), "failed")
+
+        self.assertEqual(queries["n"], 2)
+        self.assertEqual(self.h.windows.posted, [])
