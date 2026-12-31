@@ -8206,8 +8206,14 @@ async def execute_wait_for_box(
     until: float | None = None,
     priority: str = "normal",
     priority_reason: str | None = None,
+    resume_ticket: str | None = None,
 ) -> dict[str, Any]:
     """Wait until the box is free and this waiter is FIFO head.
+
+    ``resume_ticket`` is a ticket an earlier wait of this session kept when
+    its budget ran out (a6d8): the first join touches it, so the wait goes on
+    from that place. A ticket the queue no longer has is answered
+    ``box_ticket_invalid`` and the wait joins at the end, as without it.
 
     ``priority="high"`` joins the shared FIFO ahead of its waiting normal
     turns (never of a claimed head): the ticket is seated there, and every
@@ -8256,7 +8262,9 @@ async def execute_wait_for_box(
     interval = BOX_WAIT_POLL_S if poll_interval_s is None else poll_interval_s
     poll = max(float(interval), BOX_WAIT_MIN_POLL_S)
     deadline = clock() + float(wait_s) if until is None else float(until)
-    ticket: str | None = None
+    ticket: str | None = resume_ticket if resume_ticket else None
+    # Once a claim was sent, the ticket may hold the box: it is never kept.
+    claim_sent = False
     box = empty_box(occupied=True)
     session_id = str(getattr(getattr(client, "identity", None), "session_id", "") or "")
     join_task: asyncio.Task[Any] | None = None
@@ -8279,6 +8287,8 @@ async def execute_wait_for_box(
         ended: dict[str, Any] = {"ok": False, "ticket": ticket, "box": last_plain_box or box}
         if error is not None and until is None:
             ended["error"] = error
+        if claim_sent:
+            ended["claim_sent"] = True
         return ended
 
     def failed_read_ended() -> dict[str, Any] | None:
@@ -8407,6 +8417,7 @@ async def execute_wait_for_box(
                             # The lock was held past the end: no claim out of
                             # budget; the caller releases the ticket.
                             return out_of_time()
+                        claim_sent = True
                         join_task = asyncio.create_task(
                             client.session_box_status(
                                 wait=True, ticket=ticket, claim=True
@@ -8799,6 +8810,12 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
     skills_catalog.install(app, catalog)
     setattr(app, skills_catalog.APP_CATALOG_ATTR, catalog)
     register_knowledge_tools(app)
+
+    # a6d8: the FIFO ticket (and its priority) that the last dayz_test_run
+    # with on_busy="queue" kept when its wait budget ran out. The next call
+    # takes it, and resumes from that place or leaves it; the queue drops it
+    # on its own WAITING_TTL_S after the last touch.
+    kept_box_place: dict[str, tuple[str, str]] = {}
 
     def _client_runtime() -> ClientRuntime:
         if config.mode != "client" or not isinstance(runtime, ClientRuntime):
@@ -9275,6 +9292,11 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             "sleeping). on_busy=\"queue\" waits in that FIFO (wait_for_box_s "
             "when >0, else the 600s cap) instead of failing at once; busy "
             "rejections include queue_offer, or null when waiting cannot help. "
+            "A queued call whose wait only ran out of time keeps its FIFO place "
+            f"for box_place_kept_s ({shared_box_queue.WAITING_TTL_S:g} s): the "
+            "same session's next "
+            "on_busy=\"queue\" call with the same priority resumes from it; "
+            "any other next call leaves it. "
             "priority=\"high\" (default \"normal\") joins that FIFO ahead of its "
             "waiting normal turns, FIFO among priority ones, and needs a short "
             "priority_reason for the audit; it evicts nothing and interrupts no "
@@ -9591,6 +9613,26 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 failed["error_code"] = wait_error_code
             return failed
 
+        def keep_place(waited: dict[str, Any], failed: dict[str, Any]) -> None:
+            """a6d8: a queued wait that only ran out of time keeps its ticket.
+
+            The same session's next queued call resumes from that place. A
+            wait that ended for any other reason, or that sent a claim, still
+            leaves the FIFO in the finally."""
+
+            nonlocal box_ticket
+            if (
+                on_busy != "queue"
+                or waited.get("error") is not None
+                or waited.get("claim_sent")
+                or not isinstance(box_ticket, str)
+                or not box_ticket
+            ):
+                return
+            kept_box_place["place"] = (box_ticket, priority)
+            box_ticket = None
+            failed["box_place_kept_s"] = shared_box_queue.WAITING_TTL_S
+
         async def release_box() -> None:
             nonlocal box_ticket, claim_task
             if claim_task is not None:
@@ -9741,6 +9783,9 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 return None, None
             return row, _client_extension_cause(box, row)
 
+        # Taken by this call: resumed by its wait, or left in the finally.
+        kept = kept_box_place.pop("place", None)
+        resume_ticket: str | None = None
         try:
             if on_busy == "queue":
                 peeked = await peek_box()
@@ -9782,6 +9827,14 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                 and _box_failed_read(peeked) is None
                 and extension_exempt(peeked)
             )
+            if kept is not None:
+                if not skip_box_wait and on_busy == "queue" and kept[1] == priority:
+                    resume_ticket = kept[0]
+                else:
+                    # Not resumed: it leaves the FIFO before this call waits
+                    # or launches, so it holds up nobody.
+                    await _release_box_wait_ticket(client, kept[0])
+                kept = None
             if not skip_box_wait and (on_busy == "queue" or wait_s > 0.0):
                 await report("queued", "waiting for box")
                 wait_budget = wait_s
@@ -9806,6 +9859,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     abort_if=abort,
                     priority=priority,
                     priority_reason=priority_reason,
+                    resume_ticket=resume_ticket,
                 )
                 ticket = waited.get("ticket")
                 box_ticket = ticket if isinstance(ticket, str) else None
@@ -9827,6 +9881,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                         )
                         if waited.get("error") is None:
                             failed.update(_retail_box_fields(waited.get("box")))
+                        keep_place(waited, failed)
                         return annotated(wait_failed(waited, failed))
                 if box_ticket:
                     turn_box = waited.get("box")
@@ -10134,6 +10189,7 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
                     if waited.get("error") is None:
                         failed.update(_retail_box_fields(seen))
                     failed["box_requeued"] = True
+                    keep_place(waited, failed)
                     return annotated(failed)
                 if box_ticket:
                     claim_task = asyncio.create_task(
@@ -10221,6 +10277,8 @@ def build_app(config: ServerConfig) -> tuple[FastMCP, Any]:
             return annotated(result)
         finally:
             await release_box()
+            if kept is not None:
+                await _release_box_wait_ticket(client, kept[0])
 
     @app.tool(
         description=(
