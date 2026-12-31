@@ -15,7 +15,7 @@ from dayz_mcp import server, shared_box_queue
 from dayz_mcp.server import ServerConfig
 from tests.client_helpers import _fixture_client_runtime
 from tests.mcp_helpers import _content_json
-from tests.test_fb_2223_box_queue_offer import (
+from tests.box_fifo_harness_helpers import (
     _LAUNCH_OK,
     _BoxHarness,
     _config,
