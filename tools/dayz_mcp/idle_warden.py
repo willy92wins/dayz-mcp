@@ -510,18 +510,12 @@ class IdleWarden:
             return self._abort(run_id)
         if not self._heartbeat():
             return self._fail(run_id, "lease_lost")
-        reason = self._gate(run_id, allow_gone=self._players_gone)
-        if reason:
-            return self._fail(run_id, reason)
-        current = self.lifecycle.registered_identities(run_id)
-        if current != self._baseline:
-            return self._fail(run_id, "process_changed")
         if self._silent:
             # The server may answer again: one player it names vetoes the
             # close. A query that still fails is the unreachable server itself.
             if self._players_answer():
                 return self._warning_failed(run_id, "players_present")
-            # Input can land during that query: sample it again.
+            # The gate below runs after it. Input can land during that query: sample it again.
             sample = self._checkpoint(run_id)
             if sample == "human_input":
                 return self._abort(run_id)
@@ -529,6 +523,12 @@ class IdleWarden:
                 return self._fail(run_id, sample)
             if self._reacted(run_id):
                 return self._abort(run_id)
+        reason = self._gate(run_id, allow_gone=self._players_gone)
+        if reason:
+            return self._fail(run_id, reason)
+        current = self.lifecycle.registered_identities(run_id)
+        if current != self._baseline:
+            return self._fail(run_id, "process_changed")
         if self._no_players:
             recheck = self._recheck_players_before_close(run_id)
             if recheck is not None:
@@ -616,16 +616,17 @@ class IdleWarden:
             return off
         if not self._heartbeat():
             return self._fail(run_id, "lease_lost")
+        if self._silent and self._players_answer():
+            # A server that came back with players is not stopped. Asked
+            # before the gate, so the gate's scan is the newer read.
+            self._warning_failures = None
+            return self._fail(run_id, "players_present")
         reason = self._gate(run_id, allow_gone=True)
         if reason:
             return self._fail(run_id, reason)
         current = self.lifecycle.registered_identities(run_id)
         if current is None or not set(current) <= set(self._baseline):
             return self._fail(run_id, "process_changed")
-        if self._silent and self._players_answer():
-            # A server that came back with players is not stopped.
-            self._warning_failures = None
-            return self._fail(run_id, "players_present")
         self.lifecycle.arm_idle_retirement(run_id, "fallback_stop")
         off = self._switch_off(run_id)
         if off is not None:
@@ -1035,16 +1036,24 @@ class IdleWarden:
         detail = "query_timeout" if queried is None else "no_players"
         if isinstance(queried, dict) and queried.get("error"):
             detail = "query_error"
+        if _names_a_player(queried):
+            detail = "players_present"
         return self._warning_failed(run_id, detail)
 
     def _players_answer(self) -> bool:
         return _names_a_player(self._bridge("query_all_players", {}))
 
     def _failure_key(self, run_id: str) -> tuple[object, ...]:
-        # The marks this cycle adopted with, read once.
+        # The marks this cycle adopted with, read once, and the server
+        # binding: a new server instance starts the count again.
+        try:
+            binding = self.bridge.bound_instance_token(run_id, "server")
+        except Exception:
+            binding = None
         return (
             run_id,
             self._launch,
+            binding if isinstance(binding, str) else None,
             self._human_mark,
             self._uncertain_mark,
             self._launcher_mark,

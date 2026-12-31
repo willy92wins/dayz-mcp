@@ -2968,3 +2968,65 @@ class FrozenServerTests(_NoPlayersBase):
         self.assertEqual(warden.run_once(), "warning_blocked")
         self.h.wall_value += WARNING_RETRY_S + 1
         self.assertNotEqual(warden.run_once(), "warning_blocked")
+
+    def test_a_scan_lost_during_the_query_before_the_stop_stops_nothing(
+        self,
+    ) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, WARNING_FAILURES_BEFORE_SILENT_CLOSE)
+        bridge = self.h.bridge
+        original = bridge.take_result
+        state = {"exit_wait": False}
+
+        def scan_lost_while_waiting(command_id: int, remove: bool = False):
+            if state["exit_wait"] and bridge._cmd.get(command_id) == "query_all_players":
+                self.h.diag_known = False
+            return original(command_id, remove)
+
+        def mark(name: str, _warden: IdleWarden) -> None:
+            if name == "waiting_exit":
+                state["exit_wait"] = True
+
+        bridge.take_result = scan_lost_while_waiting
+        self.h.phases.append(mark)
+
+        self.assertEqual(warden.run_once(), "failed")
+
+        self.assertTrue(self.h.windows.posted)
+        self.assertEqual(self.h.guard.terminate_calls, [])
+
+    def test_a_new_server_binding_starts_the_count_again(self) -> None:
+        self.h.abandon()
+        warden = self.frozen_warden()
+        self.passes(warden, 2)
+        self.assertEqual(warden._failed_warnings("run-x"), 2)
+
+        self.h.bridge.token = "instance-2|1|9|2026-09-29T00:00:00Z"
+
+        self.assertEqual(warden._failed_warnings("run-x"), 0)
+
+    def test_a_partial_answer_in_the_zero_player_recheck_does_not_count(
+        self,
+    ) -> None:
+        self.h.abandon()
+        answers = [
+            {"ok": True, "players": []},
+            {"ok": True, "players": [{"uid": "76561198000000001"}, {"uid": ""}]},
+        ]
+        bridge = self.h.bridge
+        original = bridge.take_result
+
+        def scripted(command_id: int, remove: bool = False):
+            if bridge._cmd.get(command_id) == "query_all_players" and answers:
+                return answers.pop(0)
+            return original(command_id, remove)
+
+        bridge.take_result = scripted
+
+        self.assertEqual(self.h.drive(), "warning_failed")
+
+        self.assertEqual(self.h.windows.posted, [])
+        self.assertEqual(
+            self.idle_events()[-1], ("warning_failed", "players_present; count=0")
+        )
