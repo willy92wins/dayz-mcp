@@ -1104,6 +1104,12 @@ class RunToolTest(_ToolCase):
     def _assert_fifo_left(self) -> None:
         self.assertEqual(self.daemon.fixture.coordinator.box_queue_public(), [])
 
+    def _assert_place_kept(self, payload: dict[str, object]) -> None:
+        # a6d8: a queued wait that only ran out of time keeps its FIFO place
+        # for the same session's next queued call.
+        self.assertEqual(payload["box_place_kept_s"], 120.0)
+        self.assertEqual(len(self.daemon.fixture.coordinator.box_queue_public()), 1)
+
     @slow_test
     async def test_queue_waits_for_the_retail_to_close_and_launches_once(self) -> None:
         self.daemon.probe = _RETAIL
@@ -1136,7 +1142,7 @@ class RunToolTest(_ToolCase):
         self.assertEqual(self.claims, [])
         self.assertEqual(self.launches, 0)
         self.assertNotIn("UsuarioFicticio", json.dumps(payload))
-        self._assert_fifo_left()
+        self._assert_place_kept(payload)
         self.daemon.assert_untouched(self)
 
     @slow_test
@@ -1232,7 +1238,7 @@ class RunToolTest(_ToolCase):
         self.assertEqual(payload["retail_processes"], _RETAIL_PROCESSES)
         self.assertIs(payload["box_requeued"], True)
         self.assertEqual((self.launches, self.claims), (1, [False]))
-        self._assert_fifo_left()
+        self._assert_place_kept(payload)
 
     @slow_test
     async def test_a_named_refusal_that_waiting_cannot_end_is_answered_at_once(self) -> None:
